@@ -15,6 +15,17 @@ function fixture() {
   return {root,dir};
 }
 
+test('superseded attempt manifest schemas are explicit gaps, never decoded attempts',()=>{
+  const {root}=fixture();
+  writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v2',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'success'}));
+  mkdirSync(join(root,'normalization/ponmlkjihgfedcba'),{recursive:true});
+  writeFileSync(join(root,'normalization/ponmlkjihgfedcba/manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v6',normalization_attempt_id:'ponmlkjihgfedcba',outcome:'success'}));
+  const report=inspectRun(root);
+  for(const path of ['providers/grok/review/abcdefghijklmnop/manifest.json','normalization/ponmlkjihgfedcba/manifest.json'])
+    assert.ok(report.gaps.some(g=>g.path===path && g.reason==='attempt manifest schema unsupported'),path);
+  assert.deepEqual(report.attempts,[]);
+});
+
 test('normalization verifies Agent Layer call captures without inventing a top-level capture',()=>{
   const {root}=fixture();
   const attempt='normalization/ponmlkjihgfedcba', capture=attempt+'/evidence/extract-0-call-01';
@@ -32,7 +43,7 @@ test('normalization verifies Agent Layer call captures without inventing a top-l
   function manifest(calls) {
     const log=Buffer.from(JSON.stringify(calls));
     writeFileSync(join(root,attempt,'call-log'),log);
-    writeFileSync(join(root,attempt,'manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v6',call_log:{path:'call-log',size_bytes:log.length,sha256:createHash('sha256').update(log).digest('hex')}}));
+    writeFileSync(join(root,attempt,'manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v7',call_log:{path:'call-log',size_bytes:log.length,sha256:createHash('sha256').update(log).digest('hex')}}));
   }
   manifest([{call_id:'extract-0-call-01',execution_evidence:ref}]);
   let report=inspectRun(root);
@@ -58,7 +69,7 @@ test('invalid normalization call-log identity is rejected before parsing its sib
   mkdirSync(join(root,attempt),{recursive:true});
   const body=Buffer.from('not JSON');
   writeFileSync(join(root,attempt,'native-output'),body);
-  writeFileSync(join(root,attempt,'manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v6',call_log:{path:'native-output',size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}}));
+  writeFileSync(join(root,attempt,'manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v7',call_log:{path:'native-output',size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}}));
   const gaps=inspectRun(root).gaps.filter(g=>g.path===attempt+'/manifest.json');
   assert.deepEqual(gaps,[{path:attempt+'/manifest.json',reason:'normalization call-log reference invalid'}]);
 });
@@ -141,7 +152,7 @@ test('retained reconciliation failures surface correlation and missing completio
   const {root,dir}=fixture();
   const rel='providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures/0-request-123.json';
   mkdirSync(join(root,'providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures'),{recursive:true});
-  const record={schema_version:'provider-reconciliation-failure.v1',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0,correlation_id:'request-123',path:rel,workflow_error:'ECS.AccessDeniedException',phase:'provider_manifest_persistence',code:'manifest_write_failed',service:{service:'S3',operation:'PutObject',code:'AccessDenied',http_status:403,request_id:'s3-request',transport:'service',message:'private SDK text'},cause:'private Cause',Environment:{secret:'private token'}};
+  const record={schema_version:'provider-reconciliation-failure.v2',detail:'provider attempt manifest could not be written',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0,correlation_id:'request-123',path:rel,workflow_error:'ECS.AccessDeniedException',phase:'provider_manifest_persistence',code:'manifest_write_failed',service:{service:'S3',operation:'PutObject',code:'AccessDenied',http_status:403,request_id:'s3-request',transport:'service',message:'private SDK text'},cause:'private Cause',Environment:{secret:'private token'}};
   writeFileSync(join(root,rel),JSON.stringify(record));
   let report=inspectRun(root);
   assert.equal(report.reconciliations.length,1);
@@ -201,18 +212,12 @@ test('v2 reconciliation failures surface the reviewer instance and bounded autho
     assert.ok(report.gaps.some(g=>g.path===rel && g.reason==='reconciliation failure detail missing or invalid'));
     assert.ok(!JSON.stringify(report).includes('private'));
   }
-  // v1 records carry neither field.
-  const {schema_version:_s,reviewer_id:_r,detail:_d,...v1}=record;
-  writeFileSync(join(root,rel),JSON.stringify({schema_version:'provider-reconciliation-failure.v1',...v1,reviewer_id:'ignored',detail:'ignored'}));
-  report=inspectRun(root);
-  assert.equal(report.reconciliations.length,1);
-  assert.equal(report.reconciliations[0].reviewer_id,undefined);
-  assert.equal(report.reconciliations[0].detail,undefined);
+
 });
 
 test('launch attempt bounds stay synchronized across artifact layers',()=>{
   const launch=JSON.parse(readFileSync('schemas/provider-launch-evidence.v1.schema.json','utf8'));
-  const failure=JSON.parse(readFileSync('schemas/provider-reconciliation-failure.v1.schema.json','utf8'));
+  const failure=JSON.parse(readFileSync('schemas/provider-reconciliation-failure.v2.schema.json','utf8'));
   assert.equal(launch.properties.launch_attempt.maximum,2);
   assert.equal(launch.properties.launch_attempt.minimum,0);
   assert.equal(failure.properties.launch_attempt.maximum,2);
@@ -319,7 +324,7 @@ test('complete execution_evidence without a downloaded index is a gap',()=>{
   const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
   mkdirSync(attempt,{recursive:true});
   writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
-    schema_version:'provider-attempt-manifest.v2',
+    schema_version:'provider-attempt-manifest.v3',
     provider:'grok',
     provider_attempt_id:'abcdefghijklmnop',
     execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:2,sha256:'0'.repeat(64)}
@@ -333,7 +338,7 @@ test('provider manifest without execution_evidence is a declared gap',()=>{
   const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
   mkdirSync(attempt,{recursive:true});
   writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
-    schema_version:'provider-attempt-manifest.v2',
+    schema_version:'provider-attempt-manifest.v3',
     provider:'grok',
     provider_attempt_id:'abcdefghijklmnop'
   }));
@@ -358,22 +363,6 @@ test('orchestration manifest verifies launch evidence without inventing native e
   assert.ok(!report.gaps.some(g=>g.reason==='referenced evidence index missing'));
 });
 
-test('legacy orchestration-labelled manifests still require execution evidence',()=>{
-  const {root}=fixture();
-  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
-  mkdirSync(attempt,{recursive:true});
-  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
-    schema_version:'provider-attempt-manifest.v2',
-    provider:'grok',
-    provider_attempt_id:'abcdefghijklmnop',
-    recorded_by:'orchestration',
-    launch_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/launch/0.json',size_bytes:2,sha256:'0'.repeat(64)}
-  }));
-  const report=inspectRun(root);
-  assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing'));
-  assert.equal(report.launches.length,0);
-});
-
 test('invalid run-manifest is a gap not a crash',()=>{
   const {root}=fixture();
   writeFileSync(join(root,'run-manifest.json'),'{');
@@ -390,7 +379,7 @@ test('undefined run identities do not satisfy provider completion matching',()=>
   writeFileSync(join(root,'run-manifest.json'),JSON.stringify({head_commit:'a'.repeat(40)}));
   const rel='providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures/0-request-123.json';
   mkdirSync(join(root,'providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures'),{recursive:true});
-  writeFileSync(join(root,rel),JSON.stringify({schema_version:'provider-reconciliation-failure.v1',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0,correlation_id:'request-123',path:rel,workflow_error:'ECS.AccessDeniedException',phase:'provider_manifest_persistence',code:'manifest_write_failed'}));
+  writeFileSync(join(root,rel),JSON.stringify({schema_version:'provider-reconciliation-failure.v2',detail:'provider attempt manifest could not be written',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0,correlation_id:'request-123',path:rel,workflow_error:'ECS.AccessDeniedException',phase:'provider_manifest_persistence',code:'manifest_write_failed'}));
   writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed'}));
   const report=inspectRun(root);
   assert.ok(report.gaps.some(g=>g.reason==='provider completion missing after reconciliation failure') || report.gaps.some(g=>g.reason==='reconciliation failure evidence identity invalid'));
@@ -413,7 +402,7 @@ test('incomplete execution_evidence without an index is a declared gap',()=>{
   const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
   mkdirSync(attempt,{recursive:true});
   writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
-    schema_version:'provider-attempt-manifest.v2',
+    schema_version:'provider-attempt-manifest.v3',
     provider:'grok',
     provider_attempt_id:'abcdefghijklmnop',
     execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:false,gap:'capture incomplete'}
@@ -517,11 +506,10 @@ test('successful native review requires its verified extraction record',()=>{
   assert.ok(report.gaps.some(g=>g.reason==='extraction record missing for successful native review'));
 });
 
-test('missing extraction is a gap unless the run predates per-source extraction',()=>{
+test('every successful native review requires an extraction record',()=>{
   const {root}=extractionRun({extraction:false});
   assert.ok(inspectRun(root).gaps.some(g=>g.reason==='extraction record missing for successful native review' && g.path==='providers/codex/review/'+attempt+'/manifest.json'));
-  put(root,'normalization/'+norm+'/manifest.json',{schema_version:'normalization-attempt-manifest.v6',run_id:run,normalization_attempt_id:norm,outcome:'failed',execution_evidence:{path:'x',complete:false,gap:'capture incomplete'}});
-  assert.ok(!inspectRun(root).gaps.some(g=>g.reason==='extraction record missing for successful native review'));
+
 });
 
 test('orchestration-recorded extraction failure retains task identity without its cause',()=>{

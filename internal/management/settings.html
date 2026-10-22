@@ -55,7 +55,7 @@
   <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if and .Settings.Error .Settings.EditsSubmitted}}true{{else}}false{{end}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="revision" value="{{.Settings.Revision}}">
-    <input type="hidden" name="reviewer_list_version" value="{{if .Settings.LegacyStageForm}}2{{else}}4{{end}}">
+    <input type="hidden" name="reviewer_list_version" value="4">
     <input type="hidden" name="repository" value="{{if .Settings.Repository.ID}}{{.Settings.Repository.ID}}{{end}}">
     <!-- The first submit control is the browser's Enter-key action. -->
     <button type="submit" hidden>Save settings</button>
@@ -93,7 +93,7 @@
 {{define "settings-row"}}
     <section class="card settings-reviewer {{if .Error}}invalid{{end}}" aria-labelledby="{{.ID}}_heading" {{if not .Synthesis}}data-reviewer-id="{{.ID}}" data-provider="{{.Provider}}"{{else}}id="{{.ID}}-section" data-stage-id="{{.ID}}" data-provider="{{.Provider}}"{{end}}>
       <div class="reviewer-heading"><h3 id="{{.ID}}_heading">{{.Name}}</h3></div>
-      {{if and (eq .Provider "claude") (not .Synthesis)}}<p class="muted">Claude defaults to high reasoning effort and medium review intensity. Reasoning effort controls model reasoning; review intensity controls the native /review level. These controls are independent. Previously saved reasoning selections are preserved.</p>{{end}}
+      {{if and (eq .Provider "claude") (not .Synthesis)}}<p class="muted">Claude defaults to high reasoning effort and medium review intensity. Reasoning effort controls model reasoning; review intensity controls the native /review level. These controls are independent.</p>{{end}}
       {{if and .Repository .Synthesis}}{{template "block-inheritance" .}}{{end}}
       {{if and .Repository .Inherited}}<noscript>
         <p class="muted">To customize this block without JavaScript, clear its installation checkbox and save once. Its displayed values will become editable.</p>
@@ -143,7 +143,7 @@
           </div>{{end}}
         </div>
       </fieldset>
-      {{if not .Synthesis}}<div class="actions" data-reviewer-actions><button type="button" data-action="duplicate">Duplicate</button><button type="button" data-action="up" aria-label="Move {{.Label}} up">Move up</button><button type="button" data-action="down" aria-label="Move {{.Label}} down">Move down</button><button type="button" data-action="remove">Remove</button></div>{{end}}
+      {{if not .Synthesis}}<div class="actions" data-reviewer-actions><button class="secondary" type="button" data-action="duplicate">Duplicate</button><button class="secondary" type="button" data-action="up" aria-label="Move {{.Label}} up">Move up</button><button class="secondary" type="button" data-action="down" aria-label="Move {{.Label}} down">Move down</button><button class="secondary danger" type="button" data-action="remove">Remove</button></div>{{end}}
       {{if .Error}}<p class="field-error" id="{{.ID}}_error">{{.Error}}</p>{{end}}
     </section>
 {{end}}

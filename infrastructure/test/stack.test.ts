@@ -1011,9 +1011,7 @@ test("management is limited to sign-in, repository checks and provider connectio
     expect(JSON.stringify(setupStatements)).not.toContain(secret);
   for (const [action, resource] of [
     ["states:ListExecutions", ":stateMachine:MultiAgentReviewerInstaller"],
-    ["states:ListExecutions", ":stateMachine:MarBrowserInstaller"],
     ["states:DescribeExecution", ":execution:MultiAgentReviewerInstaller:*"],
-    ["states:DescribeExecution", ":execution:MarBrowserInstaller:*"],
   ])
     expect(
       JSON.stringify(statements.filter((s) => actionsOf(s).includes(action))),

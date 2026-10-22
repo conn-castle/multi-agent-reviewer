@@ -6,7 +6,7 @@ STAGES = {
     "waiting_github": "installing", "downloading": "installing",
     "installing": "installing", "connect_github": "github_setup",
     "connecting_github": "github_connecting", "confirm_installation": "confirm_installation",
-    "completing": "completing", "complete": "aws_complete",
+    "completing": "completing", "linking_account": "completing", "complete": "aws_complete",
     "paused": "needs_attention", "failed": "needs_attention",
 }
 
@@ -16,7 +16,7 @@ HANDOFF = re.compile(r"v1\.[A-Za-z0-9_-]{60,1400}")
 # user or on recovery: one report a minute keeps their heartbeat fresh. Until
 # connect_github carries the private setup link, the wizard is still waiting
 # on AWS for it (for the first ten minutes of that phase).
-ACTIVE = {"starting", "verifying_administrator", "downloading", "installing", "connecting_github", "completing"}
+ACTIVE = {"starting", "verifying_administrator", "downloading", "installing", "connecting_github", "completing", "linking_account"}
 
 
 def deliver():

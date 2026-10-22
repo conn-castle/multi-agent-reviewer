@@ -3,6 +3,7 @@ package branding
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 )
 
 var errMissingMarker = errors.New("brand asset is missing a required marker")
@@ -45,6 +48,8 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request) bool {
 		name, contentType = "STIXTwoText-Regular.otf", "font/otf"
 	case "/fonts/inter-OFL.txt", "/fonts/sora-OFL.txt", "/fonts/STIX-COPYRIGHT.txt":
 		name, contentType = strings.TrimPrefix(r.URL.Path, "/fonts/"), "text/plain; charset=utf-8"
+	case "/assets/journey.css":
+		name, contentType = "journey.css", "text/css; charset=utf-8"
 	case "/assets/github-app-logo.png":
 		name, contentType = "github-app-logo.png", "image/png"
 	default:
@@ -73,6 +78,9 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
+	if name == "journey.css" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 	return true
 }
@@ -101,7 +109,8 @@ func applyPathTransform(path string, data []byte) ([]byte, error) {
 // GitHub App and dashboard sign-in/finish), matching the website's
 // installation wizard so the origins read as one flow. Pages link
 // /github/setup.css for its styles.
-const Journey = `{{define "journey-header"}}<header><span class="brand"><img src="/assets/logo.svg" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span><span class="site-label">Your AWS account</span></header>{{end}}` +
+const Journey = `{{define "journey-head"}}<link rel="stylesheet" href="/assets/journey.css">{{end}}{{define "journey-header"}}<header><span class="brand"><img src="/assets/logo.svg" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span><span class="site-context"><span class="site-label">Your AWS account</span><a href="` + licensing.Origin + `/account#installations" target="_blank" rel="noopener noreferrer">Your installations ↗</a></span></header>{{end}}` +
+	`{{define "journey-context"}}{{if .Account}}<dl class="context" aria-label="Installation details"><div><dt>AWS account</dt><dd>{{.Account}}</dd></div><div><dt>Region</dt><dd>{{.Region}}</dd></div><div><dt>GitHub administrator</dt><dd>@{{.Administrator}}</dd></div></dl>{{end}}{{end}}` +
 	`{{define "journey-footer"}}<footer><div><span>Multi-Agent Reviewer</span><span>Runs in your AWS account. Your credentials stay there.</span></div></footer>{{end}}` +
 	`{{define "journey-intro"}}<p class="overline">Your AWS installation</p><h1 id="journey-title">Let’s get MAR up and running.</h1><p class="intro">Follow your installation here. We’ll let you know when there’s something to do.</p>{{end}}` +
 	`{{define "journey-steps"}}<ol class="milestones" aria-label="Installation progress">{{range .}}<li{{if .Class}} class="{{.Class}}"{{end}}{{if .Current}} aria-current="step"{{end}}><span class="step-number" aria-hidden="true">{{.Number}}</span><span>{{.Label}}<small>{{.State}}</small></span></li>{{end}}</ol>{{end}}` +
@@ -150,4 +159,16 @@ func StepLabel(current, done int) string {
 		return "Installation status"
 	}
 	return fmt.Sprintf("Step %d of 3 · %s", current+1, journeySteps[current])
+}
+
+// Installation identifies the customer-hosted instance on authorized pages.
+type Installation struct{ Account, Region, Administrator string }
+type installationKey struct{}
+
+func WithInstallation(ctx context.Context, installation Installation) context.Context {
+	return context.WithValue(ctx, installationKey{}, installation)
+}
+func InstallationFrom(ctx context.Context) Installation {
+	installation, _ := ctx.Value(installationKey{}).(Installation)
+	return installation
 }

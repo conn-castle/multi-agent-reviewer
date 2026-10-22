@@ -67,16 +67,15 @@ sessions, caches, or memories. Review-time credential refresh updates the shared
 missing credentials, and detached credential links are explicit failures.
 Shared storage is not a guarantee against native refresh races.
 
-Local `demo-native` and `review-pr` mount `.mar-auth/<provider>/`, importing only
-credentials from the old workspace directory on first use. They do not mount
+Local `demo-native` and `review-pr` mount credential stores in `.mar-auth/<provider>/`. They do not import native homes or mount
 developer homes or copy credentials back to them. Antigravity may also receive the host's
 already-authorized Secret Service token as a read-only `/antigravity-secret`
 file. Hosted Claude uses a subscription setup token supplied through
 `CLAUDE_CODE_OAUTH_TOKEN`. Local Claude can use the same setup-token contract
 through `MAR_CLAUDE_SETUP_TOKEN_FILE`: a private regular file mounted read-only,
 loaded before native execution and excluded from command arguments and evidence.
-Native qualification requires this path. The legacy local `.credentials.json`
-link remains supported only with its existing fail-closed replacement check;
+Native qualification requires this path. The native `.credentials.json`
+credential-file path uses a fail-closed replacement check;
 it does not qualify hosted authentication and can fail on native atomic writes.
 `cloud-stage auth` runs browser-driven native login in a fresh home and persists
 only credentials. `hosted-auth` starts native auth tasks for other providers,

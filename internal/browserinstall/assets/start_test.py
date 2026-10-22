@@ -1,4 +1,6 @@
 # Offline tests of the actual packaged handlers, not copies of their logic.
+import base64
+import re
 import contextlib
 import copy
 import hashlib
@@ -32,7 +34,7 @@ class AWS:
     def get_parameter(self, Name, **_):
         if Name not in self.parameters:
             raise ClientError("ParameterNotFound")
-        return {"Parameter": {"Value": self.parameters[Name]}}
+        return {"Parameter": {"Value": self.parameters[Name], "Type": "SecureString"}}
 
     def put_parameter(self, Name, Value, Overwrite, **_):
         if Name in self.parameters and not Overwrite:
@@ -64,8 +66,8 @@ class AWS:
 class Controls(unittest.TestCase):
     def setUp(self):
         self.aws = AWS()
-        self.env = {"MAR_INSTALL_WORKFLOW": "arn:aws:states:us-east-1:123456789012:stateMachine:MultiAgentReviewerInstaller", "MAR_INSTALLATION_ID": "c39b4041-1eb8-4811-9654-23ebd3e24a43", "MAR_RELEASE_ID": "a"*64, "MAR_INITIAL_ADMIN_ID": "77", "MAR_SETUP_TOKEN": "s"*43, "MAR_DOWNLOAD_TOKEN": "d"*43, "MAR_PROGRESS_URL": "https://example.lambda-url.us-east-1.on.aws/", "AWS_REGION": "us-east-1"}
-        self.patchers = [patch.dict(os.environ,self.env), patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=lambda _, **kwargs:self.aws), "botocore.config": types.SimpleNamespace(Config=lambda **kwargs:kwargs), "botocore.exceptions":types.SimpleNamespace(ClientError=ClientError)})]
+        self.env = {"MAR_EXPECTED_ACCOUNT": "123456789012", "MAR_INSTALL_WORKFLOW": "arn:aws:states:us-east-1:123456789012:stateMachine:MultiAgentReviewerInstaller", "MAR_INSTALLATION_ID": "c39b4041-1eb8-4811-9654-23ebd3e24a43", "MAR_RELEASE_ID": "a"*64, "MAR_INITIAL_ADMIN_ID": "77", "MAR_SETUP_TOKEN": "s"*43, "MAR_DOWNLOAD_TOKEN": "d"*43, "MAR_PROGRESS_URL": "https://example.lambda-url.us-east-1.on.aws/", "AWS_REGION": "us-east-1"}
+        self.patchers = [patch.dict(os.environ,self.env), patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=lambda _, **kwargs:self.aws, Session=lambda:types.SimpleNamespace(get_credentials=lambda:types.SimpleNamespace(get_frozen_credentials=lambda:None))), "botocore.auth":types.SimpleNamespace(SigV4Auth=lambda *_args:types.SimpleNamespace(add_auth=lambda _request:None)), "botocore.awsrequest":types.SimpleNamespace(AWSRequest=lambda **kwargs:types.SimpleNamespace(headers=kwargs["headers"])), "botocore.config": types.SimpleNamespace(Config=lambda **kwargs:kwargs), "botocore.exceptions":types.SimpleNamespace(ClientError=ClientError)})]
         for item in self.patchers:
             item.start()
             self.addCleanup(item.stop)
@@ -73,6 +75,11 @@ class Controls(unittest.TestCase):
         base = Path(__file__).parent
         for name in ["start", "preflight", "progress"]:
             module = types.ModuleType(name)
+            if name == "progress":
+                branding = base.parent.parent / "branding" / "assets"
+                shared = (branding / "journey.css").read_text() + "\n" + (base.parent.parent / "githubonboarding" / "setup.css").read_text()
+                module.JOURNEY_CSS = re.sub(r"@font-face\s*\{[^}]*\}", "", shared)
+                module.JOURNEY_LOGO = "data:image/svg+xml;base64," + base64.b64encode((branding / "logo.svg").read_bytes()).decode()
             exec(compile((base/"control.py").read_text()+"\n"+(base/(name+".py")).read_text(),name,"exec"),module.__dict__)
             self.modules[name] = module
         self.starter = self.modules["start"]
@@ -158,6 +165,21 @@ class Controls(unittest.TestCase):
         self.assertEqual(json.loads(self.http.call_args.args[0].data)["Status"],"FAILED")
         self.assertEqual(len(self.aws.starts),1)
 
+    def test_account_link_secret_stays_private_and_is_registered_once_across_retries(self):
+        c=self.create();mod=self.modules["preflight"]
+        captured=[]
+        def profile(_path, body, _token):
+            captured.append(body)
+            return 503, {"error":"github_unavailable"}, {"retry-after":"60"}
+        with patch.object(mod,"vendor",side_effect=profile):
+            state=mod.normalize({},c["execution"])
+            mod.verify(state);mod.verify(state)
+        secret=self.aws.parameters["/multi-agent-reviewer/license/setup-link/"+c["installation"]]
+        self.assertEqual(captured[0]["connection_hash"],hashlib.sha256(secret.encode()).hexdigest())
+        self.assertEqual(captured[0]["connection_hash"],captured[1]["connection_hash"])
+        self.assertNotIn(secret,json.dumps(captured))
+        self.assertNotIn(secret,json.dumps({k:v for k,v in self.aws.parameters.items() if k.startswith("/multi-agent-reviewer/setup/")}))
+
     def test_preflight_rate_wait_before_identity_and_bounded_pauses(self):
         c = self.create(); mod=self.modules["preflight"]
         state=mod.handler({"operation":"prepare","execution":c["execution"],"input":json.loads(mod.bootstrap_input(c["execution"]))},None)
@@ -185,6 +207,8 @@ class Controls(unittest.TestCase):
         with patch.object(mod,"vendor",return_value=(200,profile,{})):
             self.assertEqual(mod.handler({"operation":"verify","state":state},None)["verification"]["status"],"ready")
         before=mod.read("identity")
+        self.assertEqual(before["account"],"123456789012")
+        self.assertEqual(before["region"],"us-east-1")
         self.assertEqual(mod.read("download-authorization"),{"token":"d"*43,"installation_id":c["installation"],"release_id":c["release"],"expires_at":profile["expires_at"]})
         with patch.object(mod,"vendor",side_effect=AssertionError("saved identity must not requery")):
             self.assertEqual(mod.handler({"operation":"verify","state":state},None)["verification"]["status"],"ready")
@@ -249,7 +273,7 @@ class Controls(unittest.TestCase):
         anonymous=mod.handler(event,None)
         self.assertEqual(anonymous["statusCode"],200)
         self.assertIn("history.replaceState",anonymous["body"])
-        self.assertNotIn("starting",anonymous["body"])
+        self.assertNotIn("starting",anonymous["body"]);self.assertNotIn("123456789012",anonymous["body"])
         event["requestContext"]["http"]["method"]="POST";event["rawPath"]="/session"
         event["headers"].update({"origin":"https://"+domain,"content-type":"application/json","x-mar-setup":"1"});event["body"]=json.dumps({"token":"s"*43})
         session=mod.handler(event,None)
@@ -259,7 +283,7 @@ class Controls(unittest.TestCase):
         self.assertEqual(mod.handler(event,None)["statusCode"],403)
         event["requestContext"]["http"]["method"]="GET";event["rawPath"]="/"
         page=mod.handler(event,None)
-        self.assertEqual(page["statusCode"],200);self.assertIn("starting",page["body"])
+        self.assertEqual(page["statusCode"],200);self.assertIn("AWS setup is running.",page["body"]);self.assertIn("AWS account 123456789012",page["body"])
         self.assertIn("nonce-",page["headers"]["Content-Security-Policy"])
         # Authorized Renew on controls without a valid proof gets the fixed
         # support action, not retry advice, and registers nothing.
@@ -454,7 +478,7 @@ class Controls(unittest.TestCase):
     def test_current_execution_failure_replaces_stale_same_second_pause(self):
         c=self.create();mod=self.modules["preflight"]
         mod.pause(c,"download_expired","Download authorization expired. Renew download access.")
-        mod.write("identity",{"release":c["release"],"admin":{"id":77,"login":"octo","type":"User"}})
+        mod.write("identity",{"account":"123456789012","region":"us-east-1","release":c["release"],"admin":{"id":77,"login":"octo","type":"User"}})
         second=mod.execution_arn("resume-x")
         # Explicit execution provenance works even if wall-clock timestamps match.
         state=mod.handler({"operation":"prepare","input":{},"execution":second},None)
@@ -464,7 +488,7 @@ class Controls(unittest.TestCase):
         result=mod.handler({"operation":"failure","state":state},None)
         self.assertEqual(result["status"],"paused")
         current=mod.read("progress")
-        self.assertEqual(current["reason"],"build_failed")
+        self.assertEqual(current["reason"],"build_capacity_exceeded")
         self.assertEqual(current["execution"],second)
         self.assertIn("CodeBuild concurrent-build quota",current["message"])
         self.assertIn("No build log may exist",current["message"])

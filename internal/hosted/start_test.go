@@ -24,9 +24,9 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := snapshot.Settings.Reviewers["claude"]
+	v := snapshot.Settings.Instances[providerIndex("claude")].Reviewer
 	v.Enabled = false
-	snapshot.Settings.Reviewers["claude"] = v
+	snapshot.Settings.Instances[providerIndex("claude")].Reviewer = v
 	for _, providers := range [][]string{nil, {}, {"codex"}} {
 		input, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: providers})
 		if err != nil {
@@ -58,9 +58,10 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: []string{" claude"}}); err == nil {
 		t.Fatal("trimmed disabled reviewer accepted")
 	}
-	for p, v := range snapshot.Settings.Reviewers {
+	for _, fixtureReviewer := range snapshot.Settings.ReviewerInstances() {
+		p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 		v.Enabled = false
-		snapshot.Settings.Reviewers[p] = v
+		snapshot.Settings.Instances[providerIndex(p)].Reviewer = v
 	}
 	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot}); err == nil {
 		t.Fatal("all-disabled started")
@@ -478,16 +479,17 @@ func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claude := snapshot.Settings.Reviewers["claude"]
+	claude := snapshot.Settings.Instances[providerIndex("claude")].Reviewer
 	claude.Enabled = false
-	snapshot.Settings.Reviewers["claude"] = claude
+	snapshot.Settings.Instances[providerIndex("claude")].Reviewer = claude
 	disabled, err := reviewsettings.Empty().Resolve(42)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for p, v := range disabled.Settings.Reviewers {
+	for _, fixtureReviewer := range disabled.Settings.ReviewerInstances() {
+		p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 		v.Enabled = false
-		disabled.Settings.Reviewers[p] = v
+		disabled.Settings.Instances[providerIndex(p)].Reviewer = v
 	}
 	fixture := StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true}
 	with := func(change func(*StartOptions)) StartOptions {

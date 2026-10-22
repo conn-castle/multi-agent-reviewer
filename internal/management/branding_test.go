@@ -19,6 +19,7 @@ func TestBrandingAvailableBeforeConfiguration(t *testing.T) {
 		return Config{}, ErrMissing
 	}}
 	for _, tc := range []struct{ path, media string }{
+		{"/assets/journey.css", "text/css; charset=utf-8"}, {"/fonts/inter-variable.ttf", "font/ttf"}, {"/fonts/STIXTwoText-Regular.otf", "font/otf"},
 		{"/favicon.svg", "image/svg+xml"}, {"/favicon.ico", "image/x-icon"},
 		{"/assets/logo.svg", "image/svg+xml"}, {"/assets/logo-dark.svg", "image/svg+xml"},
 		{"/apple-touch-icon.png", "image/png"}, {"/assets/github-app-logo.png", "image/png"},
@@ -74,7 +75,7 @@ func TestManagementBrandingOnLockedPage(t *testing.T) {
 	h := Handler{Config: func(context.Context) (Config, error) { return Config{}, ErrMissing }}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
-	for _, want := range []string{"/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/assets/logo-dark.svg"} {
+	for _, want := range []string{"/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/assets/logo.svg"} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Errorf("page missing %s", want)
 		}

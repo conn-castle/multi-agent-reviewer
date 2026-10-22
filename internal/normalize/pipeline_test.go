@@ -160,7 +160,7 @@ func singletonGroups(findings []groupingFinding) any {
 }
 
 func coreWork(t *testing.T) PipelineWork {
-	return PipelineWork{Model: "configured", Reasoning: "high", Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)}
+	return PipelineWork{Agent: "codex", Model: "configured", Reasoning: "high", Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)}
 }
 
 // extractAll runs one independent extraction per available source.

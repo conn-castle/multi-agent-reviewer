@@ -159,7 +159,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 	cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Prefix: "native", Provider: reviewer.Codex, Operation: "extract", Result: ref}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := NewCodex(cfg).Normalize(ctx, req); err != nil {
+	if err := NewDispatch(cfg).Normalize(ctx, req); err != nil {
 		// TempDir cleanup removes this synthetic fixture's private dispatch
 		// records. Keep bounded failure diagnostics in the test log first.
 		indexRaw, readErr := readBoundedFile(filepath.Join(dir, "evidence", "index.json"), 1<<20, "fixture evidence index")

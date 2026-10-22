@@ -22,16 +22,17 @@ import (
 
 //go:embed page.html
 var pageHTML string
-var pageTemplate = template.Must(template.New("management").Parse(pageHTML + settingsHTML + branding.Templates))
+var pageTemplate = template.Must(template.New("management").Parse(pageHTML + settingsHTML + branding.Templates + branding.Journey))
 
 // Until AWS installation completes, sign-in and Finish setup continue the
 // installation wizard of the private setup pages, using their stylesheet.
-var bootstrapTemplate = template.Must(template.New("bootstrap").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Heading}} · MAR installation</title>{{template "brand-head"}}<link rel="stylesheet" href="/github/setup.css"></head><body>{{template "journey-header"}}<main><section aria-labelledby="journey-title">{{template "journey-intro"}}{{if and .User.ID (ne .User.ID .Owner.ID)}}<dl class="context" aria-label="Installation details"><div><dt>Signed in as</dt><dd>@{{.User.Login}}</dd></div><div><dt>GitHub administrator</dt><dd>@{{.Owner.Login}}</dd></div></dl>{{end}}<div class="panel">{{template "journey-steps" .Steps}}<section class="current" aria-labelledby="current-title"><p class="step-label">{{.StepLabel}}</p><h2 id="current-title">{{.Heading}}</h2><p class="description" role="status">{{.Description}}</p>{{template "journey-guidance" .}}` +
+var bootstrapTemplate = template.Must(template.New("bootstrap").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Heading}} · MAR installation</title>{{template "brand-head"}}{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css"></head><body>{{template "journey-header"}}<main><section aria-labelledby="journey-title">{{template "journey-intro"}}{{template "journey-context" .Installation}}{{if and .User.ID (ne .User.ID .Owner.ID)}}<dl class="context" aria-label="Installation details"><div><dt>Signed in as</dt><dd>@{{.User.Login}}</dd></div><div><dt>GitHub administrator</dt><dd>@{{.Owner.Login}}</dd></div></dl>{{end}}<div class="panel">{{template "journey-steps" .Steps}}<section class="current" aria-labelledby="current-title"><p class="step-label">{{.StepLabel}}</p><h2 id="current-title">{{.Heading}}</h2><p class="description" role="status">{{.Description}}</p>{{template "journey-guidance" .}}` +
 	`{{if not .User.ID}}<form method="post" action="/auth/login"><div class="actions"><button type="submit">Sign in with GitHub</button><p>Only the approved GitHub administrator can sign in. There’s no separate password.</p></div></form>` +
 	`{{else if .Finish}}<form method="post" action="/setup/complete"><input type="hidden" name="csrf" value="{{.CSRF}}"><div class="actions"><button>Finish setup</button></div></form>{{end}}` +
 	`{{if .User.ID}}<div class="status-footer"><p class="muted"><a href="/setup">View installation progress</a></p><form method="post" action="/auth/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="text-button">Sign out</button></form></div>{{end}}</section></div></section></main>{{template "journey-footer"}}</body></html>` + branding.Templates + branding.Journey))
 
 type bootstrapPage struct {
+	Installation                                  branding.Installation
 	User, Owner                                   User
 	CSRF                                          string
 	Finish                                        bool
@@ -42,7 +43,7 @@ type bootstrapPage struct {
 // renderBootstrap shows dashboard sign-in and Finish setup as installation
 // steps. ready reports whether GitHub App installation is verified.
 func renderBootstrap(ctx context.Context, w http.ResponseWriter, c Config, s Record, ready bool) {
-	p := bootstrapPage{User: s.User, Owner: c.Owner, CSRF: s.CSRF}
+	p := bootstrapPage{User: s.User, Owner: c.Owner, CSRF: s.CSRF, Installation: branding.InstallationFrom(ctx)}
 	current, done := 2, 2
 	switch {
 	case s.User.ID == 0:
@@ -81,6 +82,8 @@ const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
+	SetupContext  func(*http.Request) (branding.Installation, error)
+	Installation  func(context.Context) (branding.Installation, error)
 	Setup         http.Handler
 	Bootstrap     bool
 	CompleteSetup func(context.Context) error
@@ -98,6 +101,8 @@ type Handler struct {
 }
 
 type page struct {
+	AccountLinked        bool
+	InstallationContext  branding.Installation
 	Settings             *settingsView
 	Title, Message, CSRF string
 	User, Owner          User
@@ -113,8 +118,9 @@ type page struct {
 	ProviderMessage      string
 	// GitHubFailed marks a GitHub readiness failure, whose installation
 	// settings link (when known) is where the owner fixes it.
-	GitHubFailed bool
-	Ready        bool
+	GitHubFailed                                      bool
+	Ready                                             bool
+	NextTitle, NextAction, NextURL, AccountConnection string
 }
 
 func (h Handler) now() time.Time {
@@ -139,6 +145,7 @@ func readCookie(r *http.Request, name string) string {
 }
 
 func render(ctx context.Context, w http.ResponseWriter, status int, p page) {
+	p.InstallationContext = branding.InstallationFrom(ctx)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := pageTemplate.Execute(w, p); err != nil {
@@ -208,6 +215,27 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if r.URL.Path == "/setup" || strings.HasPrefix(r.URL.Path, "/setup/") && r.URL.Path != "/setup/complete" {
 		if h.Setup != nil {
+			// A signed-in administrator keeps the instance identity on read-only setup
+			// pages too, after the short-lived setup cookie has expired.
+			if _, cookieErr := r.Cookie(sessionCookie); cookieErr == nil && h.Installation != nil {
+				c, configErr := h.Config(ctx)
+				if configErr == nil {
+					if _, sessionErr := h.session(r, c); sessionErr == nil {
+						identity, identityErr := h.Installation(ctx)
+						if identityErr != nil {
+							unavailable(ctx, w, "installation_identity_failed", identityErr)
+							return
+						}
+						r = r.WithContext(branding.WithInstallation(ctx, identity))
+					} else if !errors.Is(sessionErr, ErrMissing) {
+						unavailable(ctx, w, "session_read", sessionErr)
+						return
+					}
+				} else if !errors.Is(configErr, ErrMissing) {
+					unavailable(ctx, w, "config_load", configErr)
+					return
+				}
+			}
 			h.Setup.ServeHTTP(w, r)
 			return
 		}
@@ -280,6 +308,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					unavailable(ctx, w, "setup_readiness_failed", err)
 					return
 				}
+				if h.SetupContext != nil {
+					identity, err := h.SetupContext(r)
+					if err != nil {
+						unavailable(ctx, w, "installation_identity_failed", err)
+						return
+					}
+					ctx = branding.WithInstallation(ctx, identity)
+				}
 				renderBootstrap(ctx, w, c, Record{}, ready)
 				return
 			}
@@ -296,6 +332,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		unavailable(ctx, w, "session_read", err)
 		return
+	}
+	if h.Installation != nil {
+		identity, identityErr := h.Installation(ctx)
+		if identityErr != nil {
+			unavailable(ctx, w, "installation_identity_failed", identityErr)
+			return
+		}
+		ctx = branding.WithInstallation(ctx, identity)
 	}
 	// Every later record of this request names the signed-in administrator,
 	// including records that dependencies log with this context.
@@ -599,5 +643,6 @@ func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record
 	if h.Connections != nil {
 		h.readiness(r.Context(), &p)
 	}
+	h.dashboardNext(r.Context(), &p)
 	render(r.Context(), w, 200, p)
 }

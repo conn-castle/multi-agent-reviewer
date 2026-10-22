@@ -463,38 +463,3 @@ func TestFindingCodeFidelityContainerContentAtCLIAndHost(t *testing.T) {
 		})
 	}
 }
-
-func TestRetainedV4ExtractionRequiresLegacyInstructionVersion(t *testing.T) {
-	const source = "The pattern `\\\\n` is significant."
-	doc := FindingDocument{Version: "source-extraction.v4", SourceSHA256: sha256Hex([]byte(source)), NextID: 2, Complete: true,
-		Selections: []FindingSelection{{ID: "entry-1", Kind: "finding", Start: 0, End: len(source), Comment: "### Pattern\n\nThe pattern `\\n` is significant."}}}
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider := ProviderSource{Provider: "grok", Body: []byte(source)}
-	if _, err := ValidateExtraction(provider, raw); reviewer.Classify(err) != reviewer.InvalidOutput {
-		t.Fatalf("v4 artifact bypassed live v5 contract: %v", err)
-	}
-	retained, err := ValidateExtractionForInstruction(provider, raw, LegacyExtractionInstructionVersion)
-	if err != nil || len(retained) != 1 || retained[0].Comment != doc.Selections[0].Comment {
-		t.Fatalf("historical evidence was rewritten or rejected: %+v %v", retained, err)
-	}
-	if _, err := ValidateExtractionForInstruction(provider, raw, ExtractionInstructionVersion); reviewer.Classify(err) != reviewer.InvalidOutput {
-		t.Fatalf("v7 instruction accepted v4 evidence: %v", err)
-	}
-	doc.Selections[0].Comment = "### Pattern\n\n<code>historical()</code>"
-	legacyHTML, _ := json.Marshal(doc)
-	if _, err := ValidateExtractionForInstruction(provider, legacyHTML, LegacyExtractionInstructionVersion); err != nil {
-		t.Fatalf("new HTML rule was applied retroactively to v4 evidence: %v", err)
-	}
-	withNewField := strings.Replace(string(raw), `"kind":"finding"`, `"kind":"finding","code_sources":null`, 1)
-	if _, err := ValidateExtractionForInstruction(provider, []byte(withNewField), LegacyExtractionInstructionVersion); reviewer.Classify(err) != reviewer.InvalidOutput {
-		t.Fatalf("v4 evidence accepted a field its original strict decoder rejected: %v", err)
-	}
-	s := newToolSession(t, source)
-	if err := os.WriteFile(s.state, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s.fail("state", "", "list")
-}

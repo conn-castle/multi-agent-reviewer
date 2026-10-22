@@ -8,8 +8,7 @@ input; each operation records the hash of its submission-tool help text.
 The reviewed checkout and mechanical diff are immutable run artifacts. Print-mode
 guidance is part of each versioned extraction/grouping instruction and correction
 file; retained call instructions and correction feedback contain those exact bytes.
-Historical extraction instructions v6–v8 and grouping instructions v4–v7 remain
-decodable under their original document contracts.
+Only the current extraction and grouping instruction versions are decodable.
 
 ## Product instructions and native entrypoints
 
@@ -80,10 +79,6 @@ Do not claim that a particular file was read without emitted evidence.
 - `docker/Dockerfile`: pinned native versions and container execution environment.
 - `schemas/normalized-review.v3.schema.json`: final host-rendered publication
   contract, not a native review rubric.
-- `schemas/normalized-review-draft.v1.schema.json`,
-  `schemas/finding-disposition.v1.schema.json`,
-  `schemas/review-reconciliation.v1.schema.json`: historical contracts only;
-  the new pipeline does not execute these operations.
 
 ## Development-agent instructions, separate from the product
 

@@ -132,6 +132,8 @@ func TestAcceptedWebhookLogsEveryDependency(t *testing.T) {
 	h := testHandler(&fakeStarter{})
 	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	h.Settings = settingsStore{doc: reviewsettings.Empty()}
+	h.Store = &recordingStore{objects: map[string][]byte{}}
+	h.Deployment = testDeployment
 	out, err := h.Handle(context.Background(), signedRequest("opened"))
 	if err != nil || out.StatusCode != 202 {
 		t.Fatalf("response=%+v err=%v", out, err)
@@ -274,7 +276,7 @@ func TestInputFailuresNameTheCauseAndDistinguishStorageFromRejection(t *testing.
 func TestRosterOverTheLimitIsRefusedBeforeAnyWork(t *testing.T) {
 	overLimit := func() reviewsettings.Document {
 		d := reviewsettings.Empty()
-		d.Defaults.Reviewers = nil
+		d.Defaults.Instances = []reviewsettings.Instance{}
 		for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
 			d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("grok-%02d", i), Label: "Grok", Provider: "grok", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}})
 		}
@@ -340,7 +342,7 @@ func TestInvalidSettingsDecisionNamesTheRejectedField(t *testing.T) {
 	h := testHandler(&fakeStarter{})
 	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	d := reviewsettings.Empty()
-	d.Defaults.Synthesis.Model = ""
+	d.Defaults.Normalization.Model = ""
 	h.Settings = settingsStore{doc: d}
 	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
 	if err != nil || out.StatusCode != 503 {
@@ -351,7 +353,7 @@ func TestInvalidSettingsDecisionNamesTheRejectedField(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &decision); err != nil {
 		t.Fatal(err)
 	}
-	if decision["msg"] != "webhook_decision" || decision["operation"] != "resolve_settings" || decision["detail"] != "synthesis: model must be a provider model ID (1–128 characters, no spaces)" {
+	if decision["msg"] != "webhook_decision" || decision["operation"] != "resolve_settings" || decision["detail"] != "normalization: model must be a provider model ID (1–128 characters, no spaces)" {
 		t.Fatalf("decision = %v", decision)
 	}
 }
@@ -515,22 +517,22 @@ func TestMisconfigurationDecisionNamesTheSetting(t *testing.T) {
 
 // Instance settings whose repository override passes the generic selection
 // check but not the provider check are rejected when the input is created.
-func TestInputCreationFailureNamesItsOperation(t *testing.T) {
+func TestInvalidStoredReviewerSelectionIsRefusedBeforeInputCreation(t *testing.T) {
 	var logs bytes.Buffer
 	starter := &fakeStarter{}
 	h := testHandler(starter)
 	h.Logger = logctx.NewJSONLogger(&logs)
 	d := reviewsettings.Empty()
-	d.Defaults.Reviewers = nil
+
 	d.Defaults.Instances = []reviewsettings.Instance{{ID: "claude", Label: "Claude", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "claude-opus", Reasoning: "high"}}}}
-	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "claude-opus", Reasoning: "minimal"}}}}
+	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "claude-opus", Reasoning: "minimal"}}})}
 	h.Settings = settingsStore{doc: d}
 	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-	if err != nil || out.StatusCode != 500 || len(starter.calls) != 0 {
+	if err != nil || out.StatusCode != 503 || len(starter.calls) != 0 {
 		t.Fatalf("response=%+v starts=%d err=%v", out, len(starter.calls), err)
 	}
 	decision := lastRecord(t, &logs, "webhook_decision")
-	if decision["level"] != "ERROR" || decision["operation"] != "create_execution_input" || decision["code"] != "settings_invalid" || decision["detail"] != "reviewer claude: Claude review reasoning must be low, medium, high, xhigh, or max" {
+	if decision["level"] != "ERROR" || decision["operation"] != "resolve_settings" || decision["detail"] != "reviewer claude: Claude review reasoning must be low, medium, high, xhigh, or max" {
 		t.Fatalf("decision = %v", decision)
 	}
 }
@@ -543,7 +545,7 @@ func TestDecisionCountsEnabledReviewerInstances(t *testing.T) {
 	h.Store = &recordingStore{objects: map[string][]byte{}}
 	h.Deployment = testDeployment
 	d := reviewsettings.Empty()
-	d.Defaults.Reviewers = nil
+	d.Defaults.Instances = []reviewsettings.Instance{}
 	for _, id := range []string{"grok-a", "grok-b"} {
 		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: id, Label: id, Provider: "grok", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}})
 	}

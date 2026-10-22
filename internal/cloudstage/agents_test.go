@@ -16,7 +16,7 @@ import (
 )
 
 func TestNormalizeEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *testing.T) {
-	for _, agent := range []string{reviewer.Claude, reviewer.Grok, ""} {
+	for _, agent := range []string{reviewer.Claude, reviewer.Grok, reviewer.Codex} {
 		for _, tc := range []struct {
 			name, path, phase, diagnostic string
 		}{
@@ -30,9 +30,6 @@ func TestNormalizeEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *testi
 				records := captureStageLogs(t)
 				out, err := runStage(t, Normalize, store, NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Agent: agent, NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
 				wantAgent := agent
-				if wantAgent == "" {
-					wantAgent = reviewer.Codex
-				}
 				var failure *reviewer.Error
 				if !errors.As(err, &failure) || failure.Provider != wantAgent || failure.Classification != stage.ClassificationArtifactTransfer {
 					t.Fatalf("early failure lost scheduled stage identity: outcome=%+v err=%v", out, err)

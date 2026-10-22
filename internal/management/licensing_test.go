@@ -64,6 +64,7 @@ type licenseFixture struct {
 	parameters             *privateLicenseParameters
 	approved, outage, deny bool
 	htmlFailure            bool
+	claimRateOnce          bool
 	starts, claims, reads  int
 	installation           string
 }
@@ -80,6 +81,21 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "private, no-store")
 		switch r.URL.Path {
+		case "/api/installation-downloads/connect":
+			var input struct {
+				Installation string            `json:"installation_id"`
+				Release      string            `json:"release_id"`
+				Link         string            `json:"link_id"`
+				Identity     map[string]string `json:"aws_identity"`
+			}
+			if json.NewDecoder(r.Body).Decode(&input) != nil || input.Installation != f.installation || input.Link != qaAttempt || input.Release != strings.Repeat("a", 64) || input.Identity["binding"] == "" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("p", 43) {
+				t.Error("automatic connection lost its private binding")
+			}
+			if f.parameters.values[licensePrefix+"claim/"+qaAttempt] != qaClaim {
+				t.Error("approved before persisting private delivery")
+			}
+			f.approved = true
+			json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
 		case "/api/installation-links":
 			f.starts++
 			var input map[string]string
@@ -91,6 +107,12 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 			json.NewEncoder(w).Encode(licensing.Attempt{ID: qaAttempt, URL: licensing.Origin + "/connect?code=" + strings.Repeat("a", 32), Secret: qaClaim, Expires: time.Now().Add(15 * time.Minute).UTC().Format(time.RFC3339), Poll: 2})
 		case "/api/installation-links/" + qaAttempt + "/claim":
 			f.claims++
+			if f.claimRateOnce && f.claims == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(429)
+				json.NewEncoder(w).Encode(map[string]string{"error": "claim_limit", "message": "Wait"})
+				return
+			}
 			if r.Header.Get("Authorization") != "Bearer "+qaClaim {
 				t.Error("claim did not use private secret")
 			}
@@ -462,4 +484,51 @@ func TestBrowserInstallationLicenseIdentityIsDurableAndCannotBeReplaced(t *testi
 	if parameters.values[licensePrefix+"installation"] != qaAccount {
 		t.Fatal("identity changed")
 	}
+}
+
+func TestAutomaticSetupConnectionRecoversSavedKeyAndDoesNotReconnect(t *testing.T) {
+	f := newLicenseFixture(t)
+	f.h.Licensing.SignSetup = func(_ context.Context, binding string) (map[string]string, error) {
+		return map[string]string{"binding": binding}, nil
+	}
+	id := "77948869-2fd2-427c-86c6-23b6b1676dbe"
+	if err := SeedLicenseIdentity(context.Background(), f.parameters, id); err != nil {
+		t.Fatal(err)
+	}
+	f.outage = true
+	f.claimRateOnce = true
+	err := f.h.Licensing.ConnectSetup(context.Background(), id, strings.Repeat("a", 64), strings.Repeat("p", 43), "AWS account 123456789012")
+	if err == nil {
+		t.Fatal("unconfirmed account link was reported as complete")
+	}
+	if f.parameters.values[licensePrefix+"key/"+qaAttempt] != qaKey {
+		t.Fatal("interrupted promotion lost the saved key")
+	}
+	f.outage = false
+	pending, _ := f.store.Get(context.Background(), "licensing", "state")
+	pending.License.Pending.Expires = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	f.store.records["licensing/state"] = pending
+	if err := f.h.Licensing.ConnectSetup(context.Background(), id, strings.Repeat("a", 64), strings.Repeat("p", 43), "AWS account 123456789012"); err != nil {
+		t.Fatal(err)
+	}
+	if f.starts != 1 || f.claims != 2 {
+		t.Fatal("retry created or claimed a second private delivery")
+	}
+	r, err := f.store.Get(context.Background(), "licensing", "state")
+	if err != nil || r.License.Connection != "connected" || r.License.AccountID != qaAccount || r.License.Status != "trial_not_started" {
+		t.Fatal("automatic setup did not preserve account/trial state")
+	}
+	if err := f.h.Licensing.ConnectSetup(context.Background(), id, strings.Repeat("a", 64), strings.Repeat("p", 43), "AWS account 123456789012"); err != nil {
+		t.Fatal(err)
+	}
+	before := f.starts
+	r.License.Connection = "disconnected"
+	f.store.records["licensing/state"] = r
+	if err := f.h.Licensing.ConnectSetup(context.Background(), id, strings.Repeat("a", 64), strings.Repeat("p", 43), "AWS account 123456789012"); err == nil {
+		t.Fatal("automatic setup silently reconnected a disconnected installation")
+	}
+	if f.starts != before {
+		t.Fatal("disconnected setup started another attempt")
+	}
+	noLicenseSecrets(t, f, httptest.NewRecorder())
 }

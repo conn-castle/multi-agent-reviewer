@@ -59,7 +59,7 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 					}
 					json.NewDecoder(r.Body).Decode(&in)
 					w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-					if strings.Contains(in.Name, "/license/") {
+					if strings.Contains(in.Name, "/license/") && !strings.Contains(in.Name, "/setup-link/") {
 						w.WriteHeader(400)
 						fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
 						return
@@ -105,7 +105,7 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 				}
 				var request map[string]any
 				json.NewDecoder(r.Body).Decode(&request)
-				if request["admin_id"] != float64(77) || request["installation_id"] != installation || request["release_id"] != release || len(request) != 3 {
+				if request["admin_id"] != float64(77) || request["installation_id"] != installation || request["release_id"] != release || len(request) != 5 || request["connection_hash"] == nil {
 					t.Fatal("wrong profile binding")
 				}
 				body := tc.body
@@ -125,7 +125,7 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 				}
 				return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": {"https://attacker.invalid"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Token: strings.Repeat("d", 43), Phase: "bootstrap"})
+			err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Token: strings.Repeat("d", 43), Phase: "bootstrap", CacheBucket: "control-cache"})
 			if err == nil || calls != 1 {
 				t.Fatalf("expected one bounded call and fixture stop: %v calls=%d", err, calls)
 			}
@@ -160,7 +160,7 @@ func TestAWSWorkerRejectsDifferentApprovedOwnerWithoutChangingSetup(t *testing.T
 				t.Errorf("read unrelated setup before checking ownership: %s", request["Name"])
 			}
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-			json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]any{"Name": request["Name"], "Value": `{"admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + strings.Repeat("a", 64) + `"}`}})
+			json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]any{"Name": request["Name"], "Value": `{"account":"123456789012","region":"us-east-1","admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + strings.Repeat("a", 64) + `"}`}})
 			return
 		}
 		if strings.HasSuffix(target, ".PutParameter") {
@@ -176,7 +176,7 @@ func TestAWSWorkerRejectsDifferentApprovedOwnerWithoutChangingSetup(t *testing.T
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-only-secret")
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	t.Setenv("AWS_ENDPOINT_URL", server.URL)
-	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 99, ReleaseID: strings.Repeat("a", 64), Phase: "complete"})
+	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 99, ReleaseID: strings.Repeat("a", 64), Phase: "complete", CacheBucket: "control-cache"})
 	if err == nil || !strings.Contains(err.Error(), "another administrator") {
 		t.Fatalf("wrong owner was not rejected explicitly: %v", err)
 	}
@@ -189,10 +189,11 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	release := strings.Repeat("a", 64)
 	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
 	token := strings.Repeat("s", 43)
-	identity := `{"admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + release + `"}`
-	cache := `{"Bucket":"customer-cache","Release":"` + release + `","WorkerSHA":"` + strings.Repeat("b", 64) + `","WorkerKey":"worker","ManifestKey":"release.json"}`
+	identity := `{"account":"123456789012","region":"us-east-1","admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + release + `"}`
+	cache := `{"Bucket":"customer-cache","Release":"` + release + `","WorkerSHA":"` + strings.Repeat("b", 64) + `","WorkerKey":"worker","ManifestKey":"release.json","BundleKey":"bundle.tar","BundleSHA":"` + strings.Repeat("c", 64) + `"}`
 	values := map[string]string{
 		"/multi-agent-reviewer/setup/identity":         identity,
+		"/multi-agent-reviewer/setup/control":          `{"installation":"` + installation + `","release":"` + release + `"}`,
 		"/multi-agent-reviewer/setup/cache":            cache,
 		"/multi-agent-reviewer/setup/progress":         `{"phase":"failed","message":"Installation stopped","release":"` + release + `"}`,
 		"/multi-agent-reviewer/license/installation":   installation,
@@ -262,7 +263,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	t.Setenv("MAR_INSTALL_EXECUTION", "")
 	t.Setenv("AWS_MAX_ATTEMPTS", "1")
 	start := time.Now()
-	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), Callback: Callback{RequestID: "setup-link-renewal"}})
+	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +276,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	}
 	for _, phase := range []string{"connecting_github", "confirm_installation", "completing", "complete"} {
 		values["/multi-agent-reviewer/setup/progress"] = `{"phase":"` + phase + `","message":"Retained progress","release":"` + release + `"}`
-		if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
+		if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
 			t.Fatal(err)
 		}
 		if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
@@ -287,7 +288,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	}
 	values["/multi-agent-reviewer/setup/progress"] = `{"phase":"failed","message":"Installation stopped","release":"` + release + `"}`
 	values["/multi-agent-reviewer/setup/github-connected"] = `"` + release + `"`
-	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
+	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
@@ -314,7 +315,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	if values["/multi-agent-reviewer/setup/identity"] != identity || values["/multi-agent-reviewer/setup/cache"] != cache || values["/multi-agent-reviewer/license/installation"] != installation || values["/multi-agent-reviewer/github-app/private-key"] != "synthetic-retained-credential" {
 		t.Fatal("renewal replaced surviving approval, identity, cache or credentials")
 	}
-	// A public interface-3 bootstrap retry may reuse cache and identity but
+	// A bootstrap retry may reuse cache and identity but
 	// cannot revive even an expired setup attempt through the worker.
 	originalAttempt := values["/multi-agent-reviewer/setup/attempt"]
 	expiredAttempt := fmt.Sprintf(`{"digest":%q,"expires":1}`, attempt.Digest)
@@ -336,10 +337,10 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 		t.Fatal("public cache resume renewed expired 24-hour setup authority")
 	}
 	values["/multi-agent-reviewer/setup/attempt"] = originalAttempt
-	approved := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), Callback: Callback{RequestID: "setup-link-renewal"}}
+	approved := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}
 	retained := map[string]string{}
 	for key, value := range values {
-		if !strings.HasSuffix(key, "/progress") && !strings.HasSuffix(key, "/attempt") && !strings.Contains(key, "/bootstrap-result/") {
+		if !strings.HasSuffix(key, "/progress") && !strings.HasSuffix(key, "/attempt") && !strings.Contains(key, "/bootstrap-result/") && !strings.HasSuffix(key, "/bootstrap-outcome") {
 			retained[key] = value
 		}
 	}
@@ -458,7 +459,7 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 	release := bundle.ID()
 	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
 	values := map[string]string{
-		"/multi-agent-reviewer/setup/identity":       `{"admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + release + `"}`,
+		"/multi-agent-reviewer/setup/identity":       `{"account":"123456789012","region":"us-east-1","admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + release + `"}`,
 		"/multi-agent-reviewer/license/installation": installation,
 	}
 	attempted := false
@@ -569,7 +570,7 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 		t.Fatalf("fixture did not reach quota rejection: %v", err)
 	}
 	authored := values["/multi-agent-reviewer/setup/progress"]
-	if !strings.Contains(authored, "10 available unreserved concurrency slots") {
+	if !strings.Contains(authored, "10 available unreserved Lambda concurrency slots") {
 		t.Fatal("worker lost quota guidance")
 	}
 	command := exec.CommandContext(context.Background(), "python3", "-B", "-c", `

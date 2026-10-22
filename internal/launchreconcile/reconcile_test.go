@@ -138,7 +138,7 @@ func TestReconcilePreservesCommittedNativeFailureAfterProcessStarted(t *testing.
 	store, event := fixture(t)
 	runRaw := store.objects["runs/"+event.RunID+"/run-manifest.json"]
 	runSize, runSHA := artifacts.HashBytes(runRaw)
-	settings := reviewsettings.Defaults().Reviewers[event.Provider].Selection
+	settings := reviewsettings.DefaultReviewer(event.Provider).Selection
 	exitCode := 1
 	manifest := manifests.ProviderAttempt{
 		SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID,
@@ -463,16 +463,16 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 		{name: "provider mismatch", phase: "canonical_run", code: "provider_mismatch", detail: "reviewer provider differs from frozen run settings", mutate: func(store *memoryStore, event *Event) {
 			rewriteRun(t, store, event.RunID, func(run *prepare.Manifest) {
 				run.Settings.Settings.Instances = []reviewsettings.Instance{{ID: "antigravity", Label: "Antigravity", Provider: "grok", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}}}
-				run.Settings.Settings.Reviewers = nil
+
 			})
 		}},
 		// A disabled selected instance fails canonical manifest validation, so
 		// the later selection_failed branch is unreachable from a stored run.
 		{name: "run manifest disables the reviewer", phase: "canonical_run", code: "run_manifest_invalid", detail: "run settings disable selected reviewer antigravity", mutate: func(store *memoryStore, event *Event) {
 			rewriteRun(t, store, event.RunID, func(run *prepare.Manifest) {
-				reviewer := run.Settings.Settings.Reviewers["antigravity"]
+				reviewer := run.Settings.Settings.Instances[providerIndex("antigravity")].Reviewer
 				reviewer.Enabled = false
-				run.Settings.Settings.Reviewers["antigravity"] = reviewer
+				run.Settings.Settings.Instances[providerIndex("antigravity")].Reviewer = reviewer
 			})
 		}},
 		{name: "invalid existing evidence", phase: "launch_evidence_validation", code: "invalid_existing_evidence", detail: "existing launch evidence is invalid", mutate: func(store *memoryStore, event *Event) {

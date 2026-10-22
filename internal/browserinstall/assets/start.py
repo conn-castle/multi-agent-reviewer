@@ -85,11 +85,10 @@ def initial_records(proposed, properties, replace=False):
 
 
 def existing_account_installation(stack_id):
-    # Legacy roles do not consistently carry CloudFormation ownership tags.
     # Inspect actual stacks in enabled regions; service failure is never absence.
     from concurrent.futures import ThreadPoolExecutor
     regions = aws_client("ec2").describe_regions()["Regions"]
-    names = ["MultiAgentReviewer", "MultiAgentReviewerSetup", "MarBrowserSetup"]
+    names = ["MultiAgentReviewer", "MultiAgentReviewerSetup"]
     current_region = os.environ["AWS_REGION"]
     saved = read("control")
     own_control = saved and saved.get("installation") == os.environ["MAR_INSTALLATION_ID"] and saved.get("release") == os.environ["MAR_RELEASE_ID"] and saved.get("admin") == int(os.environ["MAR_INITIAL_ADMIN_ID"])

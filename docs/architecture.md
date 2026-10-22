@@ -83,8 +83,8 @@ valid review. See the [instruction inventory](agent-instructions.md) and
 Each stage dispatches through the same Agent Layer adapter and validated local
 tools. Hosted routing uses that agent's existing provider image and credentials;
 no task receives all providers' credentials. Independent stage selections are
-frozen in the admitted run snapshot. Older shared `synthesis` selections resolve
-to Codex for both stages, including historical repository overrides. Compact
+frozen in the admitted run snapshot. Each settings block stores its complete
+current selection; a repository either inherits it or supplies a complete block. Compact
 workflow envelopes carry agent-only scheduling hints derived from the immutable
 settings; hydration and stage execution verify them against the canonical data.
 
@@ -116,8 +116,7 @@ For MAR-controlled extraction and grouping, final agent chat is retained only
 as diagnostic evidence: application results and completion come from validated
 tool state. Vendor-native raw reviewer prose is the intentional exception.
 Native completion and process shutdown still must succeed independently of tool
-completion. Grouping history keeps the legacy `finding_artifact` field names
-for compatibility; its snapshots contain group documents and use the
+completion. Grouping snapshots contain group documents and use the
 `group-artifact` execution-evidence stream.
 
 Validation currently limits native bodies to 1 MiB, diffs to 8 MiB, publication

@@ -425,7 +425,7 @@ func prepareDispatchProject(ctx context.Context, spec reviewer.ProcessSpec) erro
 }
 
 func (d *dispatchConversation) selectedAgent() string {
-	return (Request{Agent: d.agent}).SelectedAgent()
+	return d.agent
 }
 
 func prepareAgentDispatchProject(ctx context.Context, spec reviewer.ProcessSpec, agent string) error {

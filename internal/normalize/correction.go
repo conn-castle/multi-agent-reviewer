@@ -13,8 +13,7 @@ import (
 
 func correctionHistoryPath(output string) string { return output + ".turns.json" }
 
-// Artifact fields retain their legacy finding_artifact JSON names for history
-// compatibility; for grouping they hold the complete group-tool document.
+// Artifact fields hold the complete extraction or group-tool document.
 // TurnRecord binds validation and correction to the exact native session.
 // SessionID is the Agent Layer conversation handle used for continuation;
 // ProviderSessionID is the vendor session Agent Layer recorded for the turn.

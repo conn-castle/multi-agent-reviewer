@@ -305,7 +305,7 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	// The owner chose a different App name on GitHub. Connection must use
 	// the returned identity rather than requiring the suggested name.
-	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AppName: "MAR conn-castle", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
@@ -366,7 +366,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 		t.Fatal(err)
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
-	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AppName: "MAR conn-castle test", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle test", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
@@ -580,7 +580,7 @@ func newConnectEnv(t *testing.T, state string, expiresIn time.Duration) *connect
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	e := &connectEnv{now: time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC), state: state}
-	e.req = Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AppName: "MAR conn-castle " + state[:6], ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: e.now.Add(expiresIn)}
+	e.req = Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle " + state[:6], ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: e.now.Add(expiresIn)}
 	e.result = Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(e.req)
 	e.params = &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}

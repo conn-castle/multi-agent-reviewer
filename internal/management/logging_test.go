@@ -875,11 +875,11 @@ func TestSettingsClientOutcomesAreLoggedAsRejections(t *testing.T) {
 		fields       map[string]any
 	}{
 		{"GET", "/settings?repository=99", nil, 403, "repository_inaccessible", nil},
-		{"POST", "/settings", url.Values{"csrf": {token}, "remove_inaccessible": {"42"}, "revision": {"0"}}, 403, "repository_accessible", map[string]any{"repository_id": 42}},
-		{"POST", "/settings", url.Values{"csrf": {token}, "remove_inaccessible": {"55"}, "revision": {"0"}}, 403, "override_absent", nil},
-		{"POST", "/settings", url.Values{"csrf": {token}, "revision": {"not-a-revision"}}, 400, "settings_revision_invalid", nil},
-		{"POST", "/settings", url.Values{"csrf": {token}, "remove_inaccessible": {"77"}, "revision": {"9"}}, 409, "settings_revision_conflict", map[string]any{"repository_id": "77", "detail": "settings changed in another session; reload before saving"}},
-		{"POST", "/settings", url.Values{"csrf": {token}, "revision": {"0"}, "codex_model": {"--submitted-invalid"}}, 400, "settings_invalid", map[string]any{"repository_id": 0, "field": "model"}},
+		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "remove_inaccessible": {"42"}, "revision": {"0"}}, 403, "repository_accessible", map[string]any{"repository_id": 42}},
+		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "remove_inaccessible": {"55"}, "revision": {"0"}}, 403, "override_absent", nil},
+		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "revision": {"not-a-revision"}}, 400, "settings_revision_invalid", nil},
+		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "remove_inaccessible": {"77"}, "revision": {"9"}}, 409, "settings_revision_conflict", map[string]any{"repository_id": "77", "detail": "settings changed in another session; reload before saving"}},
+		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "revision": {"0"}, "reviewer_order": {"codex"}, "codex_provider": {"codex"}, "codex_label": {"Codex"}, "codex_model": {"--submitted-invalid"}, "codex_reasoning": {"low"}}, 400, "settings_invalid", map[string]any{"repository_id": 0, "field": "model"}},
 	} {
 		if w := f.request(tc.method, tc.path, tc.form, owner); w.Code != tc.status {
 			t.Fatalf("%s %v status=%d, want %d", tc.path, tc.form, w.Code, tc.status)
@@ -1037,7 +1037,7 @@ func TestRepositoryListReadinessStatesAreLoggedAndNamed(t *testing.T) {
 		status                                 InstallationStatus
 	}{
 		{"no repositories", "no_repositories", "Choose at least one repository for the GitHub App.", "", InstallationStatus{}},
-		{"list incomplete", "list_incomplete", "1 repositories loaded; reload to finish the list", "", InstallationStatus{Repositories: listed, Total: 2, Incomplete: true}},
+		{"list incomplete", "list_incomplete", "1 repository loaded; reload to finish the list", "", InstallationStatus{Repositories: listed, Total: 2, Incomplete: true}},
 		{"list truncated", "list_truncated", fmt.Sprintf("1500 repositories authorized; this page lists only the first %d", MaxListedRepositories), "reload", InstallationStatus{Repositories: make([]Repository, MaxListedRepositories), Total: 1500, Incomplete: true, Truncated: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1088,7 +1088,7 @@ func TestSettingsForATruncatedRepositoryListNameTheLimit(t *testing.T) {
 		form                 url.Values
 	}{
 		{"GET", "/settings?repository=99", "load_repository", nil},
-		{"POST", "/settings", "remove_override", url.Values{"csrf": {token}, "remove_inaccessible": {"77"}, "revision": {"0"}}},
+		{"POST", "/settings", "remove_override", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "remove_inaccessible": {"77"}, "revision": {"0"}}},
 	} {
 		logs := captureLogs(t)
 		w := f.request(tc.method, tc.path, tc.form, owner)

@@ -20,18 +20,29 @@ export default function SiteFrame({
       <a className="skip" href="#main">
         Skip to content
       </a>
-      {workspace ? (
+      {workspace || installation ? (
         children
       ) : (
-        <div className="shell">
-          <Header
-            authenticationReady={authenticationReady}
-            installation={installation}
-          />
-          <main id="main">{children}</main>
-          <Footer installation={installation} />
-        </div>
+        <PublicFrame authenticationReady={authenticationReady}>
+          {children}
+        </PublicFrame>
       )}
     </>
+  );
+}
+
+export function PublicFrame({
+  children,
+  authenticationReady,
+}: {
+  children: ReactNode;
+  authenticationReady: boolean;
+}) {
+  return (
+    <div className="shell">
+      <Header authenticationReady={authenticationReady} />
+      <main id="main">{children}</main>
+      <Footer />
+    </div>
   );
 }

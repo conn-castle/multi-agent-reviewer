@@ -53,12 +53,13 @@ export function renewalVerifierChange(
   downloadHash: string,
   grant: DownloadAuthorization,
 ) {
-  return grant.release.installer_interface === 4
-    ? change(`installation-renewal-key/${hash(renewalProof(downloadHash))}`, {
-        installation: grant.installation,
-        release: grant.release.release_id,
-      })
-    : null;
+  return change(
+    `installation-renewal-key/${hash(renewalProof(downloadHash))}`,
+    {
+      installation: grant.installation,
+      release: grant.release.release_id,
+    },
+  );
 }
 export class DownloadRenewals {
   readonly store: LicenseStore;

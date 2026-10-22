@@ -184,6 +184,25 @@ test('build input evidence is sorted, deterministic and invariant under excluded
   assert.ok(!before.records.some(record=>record.path.includes('testdata') || record.path.endsWith('_test.go')));
 });
 
+test('build input evidence ignores Python cache and bytecode but hashes Python source',()=>{
+  const repo=buildInputsFixture();
+  mkdirSync(join(repo,'internal/assets/__pycache__'),{recursive:true});
+  writeFileSync(join(repo,'internal/assets/tool.py'),'print("source")\n');
+  writeFileSync(join(repo,'internal/assets/__pycache__/tool.cpython-314.pyc'),'bytecode before');
+  writeFileSync(join(repo,'internal/assets/stale.pyc'),'bytecode before');
+  const before=captureBuildInputs(repo);
+  writeFileSync(join(repo,'internal/assets/__pycache__/tool.cpython-314.pyc'),'bytecode after');
+  writeFileSync(join(repo,'internal/assets/__pycache__/added.cpython-314.opt-1.pyc'),'added');
+  writeFileSync(join(repo,'internal/assets/stale.pyc'),'bytecode after');
+  writeFileSync(join(repo,'internal/assets/legacy.pyo'),'added');
+  mkdirSync(join(repo,'cmd/__pycache__'));
+  assert.deepEqual(captureBuildInputs(repo),before);
+  assert.ok(!before.records.some(record=>record.path.includes('__pycache__') || /\.py[cod]$/.test(record.path)));
+  assert.ok(before.records.some(record=>record.path==='internal/assets/tool.py' && record.type==='file'));
+  writeFileSync(join(repo,'internal/assets/tool.py'),'print("changed")\n');
+  assert.notEqual(captureBuildInputs(repo).inputs_sha256,before.inputs_sha256);
+});
+
 test('build input evidence exposes production, untracked and mode changes',()=>{
   const repo=buildInputsFixture();
   let before=captureBuildInputs(repo).inputs_sha256;
@@ -216,7 +235,7 @@ test('build input evidence hashes symlink targets without traversing or disclosi
 });
 
 test('build input evidence rejects unsupported filters, COPY roots and ignore overrides',()=>{
-  for(const rule of ['!internal/main.go','**/*.go','other/../internal']) {
+  for(const rule of ['!internal/main.go','**/*.go','**/*.py','**/*.py[co]','other/../internal']) {
     const repo=buildInputsFixture();
     writeFileSync(join(repo,'.dockerignore'),readFileSync(join(repo,'.dockerignore'),'utf8')+'\n'+rule+'\n');
     assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerignore'});

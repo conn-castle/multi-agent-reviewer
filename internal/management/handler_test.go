@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 )
 
 type memoryStore struct {
@@ -582,5 +583,34 @@ func TestBootstrapCompletionRequiresApprovedOwnerSessionAndCSRF(t *testing.T) {
 	}
 	if w := f.request("GET", "/settings", nil, session); w.Code != 409 {
 		t.Fatal("incomplete installation exposed review configuration")
+	}
+}
+
+func TestAuthenticatedPagesKeepInstallationIdentity(t *testing.T) {
+	f := newFixture(t)
+	reads := 0
+	f.h.Installation = func(context.Context) (branding.Installation, error) {
+		reads++
+		return branding.Installation{Account: "123456789012", Region: "us-east-1", Administrator: "owner"}, nil
+	}
+	if body := f.request("GET", "/", nil).Body.String(); strings.Contains(body, "123456789012") || reads != 0 {
+		t.Fatal("anonymous page exposed installation context")
+	}
+	cookie := f.login(t)
+	body := f.request("GET", "/", nil, cookie).Body.String()
+	if !strings.Contains(body, "123456789012") || !strings.Contains(body, "us-east-1") || !strings.Contains(body, "@owner") {
+		t.Fatal("authenticated workspace lost installation identity")
+	}
+	f.h.Bootstrap = true
+	body = f.request("GET", "/", nil, cookie).Body.String()
+	if !strings.Contains(body, "123456789012") || !strings.Contains(body, "us-east-1") {
+		t.Fatal("finish setup lost installation identity")
+	}
+	f.h.SetupContext = func(*http.Request) (branding.Installation, error) {
+		return branding.Installation{Account: "123456789012", Region: "us-east-1", Administrator: "owner"}, nil
+	}
+	body = f.request("GET", "/", nil).Body.String()
+	if !strings.Contains(body, "123456789012") || !strings.Contains(body, "Sign in with GitHub") || strings.Contains(body, `action="/setup/complete"`) {
+		t.Fatal("setup authorization did not preserve context without granting dashboard permission")
 	}
 }

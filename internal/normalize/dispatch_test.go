@@ -45,7 +45,7 @@ func TestDispatchMalformedLaunchRecoversNewInvocation(t *testing.T) {
 				}
 				return result, err
 			})
-			if err := NewCodex(cfg).Normalize(context.Background(), req); err == nil {
+			if err := NewDispatch(cfg).Normalize(context.Background(), req); err == nil {
 				t.Fatal("malformed launch accepted")
 			}
 			turns := readTurns(t, req.OutputPath)
@@ -88,7 +88,7 @@ func TestDispatchContinuationMustResumeRecordedSession(t *testing.T) {
 				}
 			}}
 			cfg, req := correctionFixture(t, r)
-			err := NewCodex(cfg).Normalize(context.Background(), req)
+			err := NewDispatch(cfg).Normalize(context.Background(), req)
 			if reviewer.Classify(err) != reviewer.InvalidOutput || !strings.Contains(err.Error(), "Agent Layer") {
 				t.Fatalf("session mismatch accepted or misclassified: %v", err)
 			}
@@ -108,7 +108,7 @@ func TestDispatchContinuationMustResumeRecordedSession(t *testing.T) {
 			return submitGroupingFixture(t, spec, validSelection), handle
 		}}
 		cfg, req := correctionFixture(t, r)
-		if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+		if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 			t.Fatal(err)
 		}
 		var specs []reviewer.ProcessSpec
@@ -150,7 +150,7 @@ func TestDispatchTransportFailureDoesNotAskModelToCorrect(t *testing.T) {
 				}
 				return result, err
 			})
-			if err := NewCodex(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.NativeFailed {
+			if err := NewDispatch(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.NativeFailed {
 				t.Fatalf("wrong classification: %v", err)
 			}
 		})
@@ -179,7 +179,7 @@ func TestDispatchRecoveryInspectionFailureStillCancelsExactWorker(t *testing.T) 
 		}
 		return result, err
 	})
-	if err := NewCodex(cfg).Normalize(context.Background(), req); err == nil {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); err == nil {
 		t.Fatal("launch failure accepted")
 	}
 	if launched == "" || cancelled != launched {
@@ -215,7 +215,7 @@ func TestDispatchCompletedWaitPreservesStopProofWhenCallerCancels(t *testing.T) 
 		}
 		return result, err
 	})
-	if err := NewCodex(cfg).Normalize(ctx, req); reviewer.Classify(err) != reviewer.Cancelled {
+	if err := NewDispatch(cfg).Normalize(ctx, req); reviewer.Classify(err) != reviewer.Cancelled {
 		t.Fatalf("deadline policy changed: %v", err)
 	}
 	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
@@ -265,7 +265,7 @@ func TestExtractionDiscardsStateWhenAnswerContainsCredentials(t *testing.T) {
 	cfg, req := correctionFixture(t, r)
 	req.Operation = OpExtract
 	cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{"synthetic-private-token"}}
-	if err := NewCodex(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
 		t.Fatalf("unexpected result: %v", err)
 	}
 	if _, err := os.Lstat(state); !os.IsNotExist(err) {
@@ -380,7 +380,7 @@ sleep 60
 	ref := &reviewer.EvidenceReference{}
 	evidence := filepath.Join(filepath.Dir(req.OutputPath), "evidence")
 	cfg.Evidence = &reviewer.EvidenceConfig{Directory: evidence, Prefix: "cancel", Result: ref}
-	err := NewCodex(cfg).Normalize(ctx, req)
+	err := NewDispatch(cfg).Normalize(ctx, req)
 	t.Logf("cancellation outcome: %v", err)
 	if reviewer.Classify(err) != reviewer.Cancelled {
 		logFixtureDispatchFailures(t, cfg.Runtime)
@@ -450,11 +450,11 @@ func TestDispatchCodexUsageLimitIsUsageLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			req := Request{Operation: OpExtract, Model: "gpt-5.6-luna", Reasoning: "xhigh", InputPath: writeFile(t, root, "source.md", "native review body\n"), SchemaPath: writeFile(t, root, "schema.json", extractionSchema), OutputPath: filepath.Join(root, "output.json")}
+			req := Request{Agent: "codex", Operation: OpExtract, Model: "gpt-5.6-luna", Reasoning: "xhigh", InputPath: writeFile(t, root, "source.md", "native review body\n"), SchemaPath: writeFile(t, root, "schema.json", extractionSchema), OutputPath: filepath.Join(root, "output.json")}
 			cfg := reviewer.Config{AuthSource: auth, Runtime: filepath.Join(root, "runtime")}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			err := NewCodex(cfg).Normalize(ctx, req)
+			err := NewDispatch(cfg).Normalize(ctx, req)
 			if reviewer.Classify(err) != reviewer.UsageLimit {
 				logFixtureDispatchFailures(t, cfg.Runtime)
 				t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)

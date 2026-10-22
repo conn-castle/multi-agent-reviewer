@@ -16,6 +16,7 @@ export type Change = {
   pk: string;
   sk: string;
   data: unknown | null;
+  checkOnly?: boolean;
 };
 export type Lease = Saved<{ token: string; until: number }>;
 const key = (pk: string, sk: string) => ({ pk: { S: pk }, sk: { S: sk } });
@@ -105,36 +106,6 @@ export class LicenseStore {
     } while (cursor && (!limit || records.length < limit));
     return records;
   }
-  async installationStartDates(account: string): Promise<Map<string, string>> {
-    const dates = new Map<string, string>();
-    let cursor: Record<string, AttributeValue> | undefined;
-    do {
-      const result = await this.client.send(
-        new QueryCommand({
-          TableName: this.table,
-          ConsistentRead: true,
-          KeyConditionExpression: "pk = :pk AND begins_with(sk, :prefix)",
-          ExpressionAttributeValues: {
-            ":pk": { S: `account/${account}` },
-            ":prefix": { S: "download/" },
-          },
-          ProjectionExpression: "#installation, requestedAt",
-          ExpressionAttributeNames: { "#installation": "installation" },
-          ExclusiveStartKey: cursor,
-        }),
-      );
-      for (const item of result.Items ?? []) {
-        const id = item.installation?.S,
-          requested = item.requestedAt?.S;
-        if (!id || !requested || !Number.isFinite(Date.parse(requested)))
-          throw new Error("Installation download history is invalid.");
-        const date = new Date(requested).toISOString();
-        if (!dates.has(id) || date < dates.get(id)!) dates.set(id, date);
-      }
-      cursor = result.LastEvaluatedKey;
-    } while (cursor);
-    return dates;
-  }
   async save(changes: Change[], lease?: Lease) {
     try {
       await this.client.send(
@@ -170,6 +141,10 @@ export class LicenseStore {
                 ConditionExpression: condition,
                 ExpressionAttributeValues: values,
               };
+              if (change.checkOnly)
+                return {
+                  ConditionCheck: { ...common, Key: key(change.pk, change.sk) },
+                };
               return change.data === null
                 ? { Delete: { ...common, Key: key(change.pk, change.sk) } }
                 : {
@@ -354,4 +329,15 @@ export function change<T>(
   sk = "value",
 ): Change {
   return { pk, sk, data, before };
+}
+
+// Guard a transaction with the canonical record without changing its revision.
+export function check(saved: Saved<unknown>): Change {
+  return {
+    pk: saved.pk,
+    sk: saved.sk,
+    before: saved,
+    data: saved.data,
+    checkOnly: true,
+  };
 }

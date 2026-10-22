@@ -12,19 +12,12 @@ var definitionPrefix = regexp.MustCompile(`^arn:[a-z0-9-]+:ecs:[a-z0-9-]+:[0-9]{
 var definitionName = regexp.MustCompile(`^[A-Za-z0-9_-]+:[1-9][0-9]*$`)
 
 // DecodeDefinitions expands the compact deployment configuration into the exact
-// ARN/image pins used by both handlers. Old installations retain their map form.
+// ARN/image pins used by both handlers.
 func DecodeDefinitions(body []byte) (map[string]Definition, error) {
 	invalid := errors.New("completion definitions configuration is invalid")
 	var fields map[string]json.RawMessage
 	if len(body) > 64<<10 || json.Unmarshal(body, &fields) != nil || len(fields) == 0 {
 		return nil, invalid
-	}
-	if _, compact := fields["version"]; !compact {
-		var definitions map[string]Definition
-		if json.Unmarshal(body, &definitions) != nil || len(definitions) == 0 {
-			return nil, invalid
-		}
-		return definitions, nil
 	}
 	var config struct {
 		Version     int      `json:"version"`

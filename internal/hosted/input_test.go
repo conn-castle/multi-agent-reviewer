@@ -224,7 +224,7 @@ func (s *recordingStore) GetExact(_ context.Context, _, key string, dest io.Writ
 func TestAdmittedRosterFitsWorkflowStateAfterWorstCaseResults(t *testing.T) {
 	settings := func(n int) reviewsettings.Snapshot {
 		d := reviewsettings.Empty()
-		d.Defaults.Reviewers = nil
+		d.Defaults.Instances = []reviewsettings.Instance{}
 		for i := 0; i < n; i++ {
 			id := fmt.Sprintf("r%063d", i) // the longest valid instance ID
 			d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: id, Label: "Antigravity", Provider: "antigravity", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gemini-3.8-flash-low", Reasoning: "low"}}})
@@ -315,7 +315,7 @@ func TestEncodeExecutionRejectsScheduleOverStateQuotaBeforeStoring(t *testing.T)
 // redelivery like a new one, instead of starting an over-limit workflow.
 func TestReuseStoredExecutionRefusesInputStoredOverTheRosterLimit(t *testing.T) {
 	d := reviewsettings.Empty()
-	d.Defaults.Reviewers = nil
+	d.Defaults.Instances = []reviewsettings.Instance{}
 	for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
 		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%02d", i), Label: "Codex", Provider: "codex", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}})
 	}

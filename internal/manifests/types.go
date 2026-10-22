@@ -106,21 +106,17 @@ type NormalizationAttempt struct {
 	RawModelOutputSHA256      string              `json:"raw_model_output_sha256,omitempty"`
 	Instruction               *VersionedObject    `json:"instruction,omitempty"`
 	OutputSchema              *VersionedObject    `json:"output_schema,omitempty"`
-	ModelInput                *RetainedObject     `json:"model_input,omitempty"`
 	NormalizedOutput          *RetainedObject     `json:"normalized_output,omitempty"`
-	DraftOutput               *RetainedObject     `json:"draft_output,omitempty"`
 	CallLog                   *RetainedObject     `json:"call_log,omitempty"`
 	Warnings                  *RetainedObject     `json:"warnings,omitempty"`
 	DiscardedNormalizedOutput *DiscardedObject    `json:"discarded_normalized_output,omitempty"`
 }
 
 // NormalizationInput binds a run-scoped normalization attempt to immutable
-// objects. ModelInput exists only in released v5/v6 history, where it copied
-// native bodies; v7 grouping reads verified extractions instead.
+// objects. Grouping reads verified per-reviewer extractions.
 type NormalizationInput struct {
 	RunManifest LinkedObject                 `json:"run_manifest"`
 	Diff        LinkedObject                 `json:"diff"`
-	ModelInput  *LinkedObject                `json:"model_input,omitempty"`
 	Providers   []NormalizationProviderInput `json:"providers"`
 }
 

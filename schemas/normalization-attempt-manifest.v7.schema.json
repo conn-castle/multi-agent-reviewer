@@ -8,6 +8,7 @@
     "schema_version",
     "run_id",
     "normalization_attempt_id",
+    "agent",
     "model",
     "reasoning",
     "outcome",
@@ -56,7 +57,16 @@
         }
       }
     },
-    "agent": {"type": "string", "enum": ["codex", "claude", "antigravity", "grok", "muse"]},
+    "agent": {
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "grok",
+        "muse"
+      ]
+    },
     "model": {
       "type": "string",
       "minLength": 1
@@ -183,7 +193,8 @@
           "call_log",
           "warnings",
           "instruction",
-          "output_schema"
+          "output_schema",
+          "agent"
         ],
         "properties": {
           "classification": {
@@ -353,7 +364,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "enum": ["duplicate-selection.v4", "duplicate-selection.v5", "duplicate-selection.v6", "duplicate-selection.v7", "duplicate-selection.v8"]
+          "const": "duplicate-selection.v8"
         }
       }
     },

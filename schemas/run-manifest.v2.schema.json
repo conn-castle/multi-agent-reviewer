@@ -17,56 +17,118 @@
     "artifacts"
   ],
   "properties": {
-    "selected_reviewers": {"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"}},
+    "selected_reviewers": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+      }
+    },
     "admission": {
-      "type": "object", "additionalProperties": false,
-      "required": ["run_id", "ordinal", "automatic", "followups", "head", "base"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "ordinal",
+        "automatic",
+        "followups",
+        "head",
+        "base"
+      ],
       "properties": {
-        "run_id": {"type": "string", "pattern": "^[a-z0-9]{16}$"},
-        "ordinal": {"type": "integer", "minimum": 1},
-        "automatic": {"type": "boolean"},
-        "followups": {"type": "integer", "minimum": 0},
-        "head": {"$ref": "#/$defs/commit"},
-        "base": {"$ref": "#/$defs/commit"},
-        "checkpoint": {"$ref": "#/$defs/checkpoint"}
+        "run_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{16}$"
+        },
+        "ordinal": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "automatic": {
+          "type": "boolean"
+        },
+        "followups": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "head": {
+          "$ref": "#/$defs/commit"
+        },
+        "base": {
+          "$ref": "#/$defs/commit"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/checkpoint"
+        }
       }
     },
     "review_range": {
-      "type": "object", "additionalProperties": false,
-      "required": ["scope", "base_commit", "reason"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "base_commit",
+        "reason"
+      ],
       "properties": {
-        "scope": {"enum": ["full", "incremental"]},
-        "base_commit": {"$ref": "#/$defs/commit"},
-        "reason": {"type": "string", "minLength": 1}
+        "scope": {
+          "enum": [
+            "full",
+            "incremental"
+          ]
+        },
+        "base_commit": {
+          "$ref": "#/$defs/commit"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "settings": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["revision", "repository_id", "settings"],
+      "required": [
+        "revision",
+        "repository_id",
+        "settings"
+      ],
       "properties": {
-        "revision": {"type": "integer", "minimum": 0},
-        "repository_id": {"type": "integer", "minimum": 1},
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repository_id": {
+          "type": "integer",
+          "minimum": 1
+        },
         "settings": {
-          "type": "object", "additionalProperties": false,
-          "required": ["synthesis"],
-          "oneOf": [{"required":["reviewers"]},{"required":["reviewer_instances"],"properties":{"reviewer_instances":{"type":"array"}}}],
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reviewer_instances",
+            "normalization",
+            "combination"
+          ],
           "properties": {
-            "reviewer_instances": {"type":["array","null"],"items":{"$ref":"#/$defs/instance"}},
-            "automatic_followups": {"type": "integer", "minimum": 0},
-            "synthesis": {"$ref": "#/$defs/selection"},
-            "normalization": {"$ref": "#/$defs/agentSelection"},
-            "combination": {"$ref": "#/$defs/agentSelection"},
-            "reviewers": {
-              "type": "object", "additionalProperties": false,
-              "required": ["codex", "claude", "antigravity", "grok"],
-              "properties": {
-                "codex": {"$ref": "#/$defs/reviewer"},
-                "claude": {"$ref": "#/$defs/reviewer"},
-                "antigravity": {"$ref": "#/$defs/reviewer"},
-                "grok": {"$ref": "#/$defs/reviewer"},
-                "muse": {"$ref": "#/$defs/reviewer"}
+            "reviewer_instances": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/instance"
               }
+            },
+            "automatic_followups": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "normalization": {
+              "$ref": "#/$defs/agentSelection"
+            },
+            "combination": {
+              "$ref": "#/$defs/agentSelection"
             }
           }
         }
@@ -82,7 +144,10 @@
     "repository": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["owner", "name"],
+      "required": [
+        "owner",
+        "name"
+      ],
       "properties": {
         "owner": {
           "type": "string",
@@ -133,43 +198,121 @@
   },
   "$defs": {
     "instance": {
-      "type":"object","additionalProperties":false,
-      "required":["id","label","provider","enabled","model","reasoning"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "provider",
+        "enabled",
+        "model",
+        "reasoning"
+      ],
       "properties": {
-        "id":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
-        "label":{"type":"string","minLength":1,"maxLength":100},
-        "provider":{"enum":["codex","claude","antigravity","grok","muse"]},
-        "enabled":{"type":"boolean"},"model":{"$ref":"#/$defs/model"},"reasoning":{"$ref":"#/$defs/reasoning"},
-        "review_intensity":{"enum":["low","medium","high"]}
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "provider": {
+          "enum": [
+            "codex",
+            "claude",
+            "antigravity",
+            "grok",
+            "muse"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "model": {
+          "$ref": "#/$defs/model"
+        },
+        "reasoning": {
+          "$ref": "#/$defs/reasoning"
+        },
+        "review_intensity": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
       }
     },
-    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "checkpoint": {
-      "type": "object", "additionalProperties": false,
-      "required": ["ordinal", "head", "base"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ordinal",
+        "head",
+        "base"
+      ],
       "properties": {
-        "ordinal": {"type": "integer", "minimum": 1},
-        "head": {"$ref": "#/$defs/commit"},
-        "base": {"$ref": "#/$defs/commit"}
+        "ordinal": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "$ref": "#/$defs/commit"
+        },
+        "base": {
+          "$ref": "#/$defs/commit"
+        }
       }
     },
-    "model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
-    "reasoning": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
-    "agentSelection": {"type": "object", "additionalProperties": false, "required": ["agent", "model", "reasoning"], "properties": {"agent": {"type": "string", "enum": ["codex", "claude", "antigravity", "grok", "muse"]}, "model": {"$ref": "#/$defs/model"}, "reasoning": {"$ref": "#/$defs/reasoning"}}},
-    "selection": {
-      "type": "object", "additionalProperties": false,
-      "required": ["model", "reasoning"],
-      "properties": {"model": {"$ref": "#/$defs/model"}, "reasoning": {"$ref": "#/$defs/reasoning"}}
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"
     },
-    "reviewer": {
-      "type": "object", "additionalProperties": false,
-      "required": ["enabled", "model", "reasoning"],
-      "properties": {"enabled": {"type": "boolean"}, "model": {"$ref": "#/$defs/model"}, "reasoning": {"$ref": "#/$defs/reasoning"}, "review_intensity": {"type": "string", "enum": ["low", "medium", "high"]}}
+    "reasoning": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+    },
+    "agentSelection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agent",
+        "model",
+        "reasoning"
+      ],
+      "properties": {
+        "agent": {
+          "type": "string",
+          "enum": [
+            "codex",
+            "claude",
+            "antigravity",
+            "grok",
+            "muse"
+          ]
+        },
+        "model": {
+          "$ref": "#/$defs/model"
+        },
+        "reasoning": {
+          "$ref": "#/$defs/reasoning"
+        }
+      }
     },
     "artifact": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["path", "size_bytes", "sha256"],
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256"
+      ],
       "properties": {
         "path": {
           "type": "string",

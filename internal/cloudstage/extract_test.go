@@ -50,17 +50,19 @@ func fixtureRun(t *testing.T, providers ...string) (*memStore, []ProviderWork) {
 	}
 	var selected []ProviderWork
 	d := reviewsettings.Empty()
-	for name, item := range d.Defaults.Reviewers {
+	for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
+		name, item := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 		item.Enabled = false
-		d.Defaults.Reviewers[name] = item
+		d.Defaults.Instances[providerIndex(name)].Reviewer = item
 	}
 	for i, provider := range providers {
 		selected = append(selected, ProviderWork{Provider: provider, ReviewerID: provider, ProviderAttemptID: provider + strings.Repeat("0", 15-len(provider)) + string(rune('1'+i))})
-		item := d.Defaults.Reviewers[provider]
+		item := d.Defaults.Instances[providerIndex(provider)].Reviewer
 		item.Enabled = true
-		d.Defaults.Reviewers[provider] = item
+		d.Defaults.Instances[providerIndex(provider)].Reviewer = item
 	}
-	d.Defaults.Synthesis = reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}
+	d.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
+	d.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
 	snapshot, err := d.Resolve(1)
 	if err != nil {
 		t.Fatal(err)
@@ -95,14 +97,14 @@ func reviewBranch(t *testing.T, store *memStore, p ProviderWork, productOutcome 
 }
 
 func extractRequest(p ProviderWork) ExtractRequest {
-	return ExtractRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: fixtureNorm, Fixture: true}
+	return ExtractRequest{Agent: "codex", RunID: fixtureRunID, Bucket: "mar-dev-bucket", ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: fixtureNorm, Fixture: true}
 }
 
 func extractionManifest(t *testing.T, store *memStore, key string) (manifests.ExtractionAttempt, bool) {
 	t.Helper()
 	raw, ok := store.objects["runs/"+fixtureRunID+"/"+manifests.ExtractionAttemptPath(key, fixtureNorm)]
 	if !ok {
-		return manifests.ExtractionAttempt{}, false
+		return manifests.ExtractionAttempt{Agent: "codex"}, false
 	}
 	m, err := manifests.DecodeExtractionAttempt(raw)
 	if err != nil {

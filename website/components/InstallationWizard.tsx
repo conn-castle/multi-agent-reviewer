@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActionIcon,
+  installationSteps,
   WaitIcon,
   RefreshStatus,
   StepEstimate,
@@ -10,7 +11,7 @@ import {
   useInstallationProgress,
   type ServerClock,
 } from "./InstallationProgress";
-import type { ContinuingInstallation } from "./InstallationContinue";
+import type { Installation as ContinuingInstallation } from "./Installations";
 import type {
   InstallationProgress as Progress,
   InstallationStage,
@@ -29,32 +30,12 @@ export type WizardContext = {
   accountId: string;
   region: string;
   admin: string;
-  mode: "console" | "sso";
+  mode: "console" | "sso" | null;
   portalHost?: string;
 };
 
 // The overall installation steps, shared with the private AWS setup pages.
-const journeySteps = ["Prepare AWS", "Connect GitHub", "Finish setup"];
-
-// The details form belongs to the first overall step.
-export function OnboardingHeader() {
-  return (
-    <>
-      <a className="back" href="/">
-        ← Back to home
-      </a>
-      <nav className="install-steps" aria-label="Setup steps">
-        {journeySteps.map((label, index) =>
-          index ? (
-            <span key={label}>{`${index + 1} · ${label}`}</span>
-          ) : (
-            <strong key={label} aria-current="step">{`1 · ${label}`}</strong>
-          ),
-        )}
-      </nav>
-    </>
-  );
-}
+const journeySteps = installationSteps;
 
 // What the current step shows. Steps before `done` are confirmed complete;
 // `current` is the displayed step, including its completion before Continue
@@ -188,7 +169,10 @@ function GuideSteps({ context }: { context: WizardContext }) {
         acknowledge the IAM permissions and choose <strong>Create stack</strong>
         .
       </li>
-      <li>Come back to this MAR tab. Progress appears here automatically.</li>
+      <li>
+        When the setup stack shows <strong>CREATE_COMPLETE</strong>, come back
+        to this MAR tab. Progress appears here automatically.
+      </li>
     </ol>
   );
 }
@@ -230,6 +214,9 @@ export default function InstallationWizard({
       className="setup installation-setup install-wizard journey"
       aria-labelledby="wizard-title"
     >
+      <a className="back" href="/account#installations">
+        ← Your installations
+      </a>
       <p className="journey-overline">Your AWS installation</p>
       <h1 id="wizard-title" tabIndex={-1} ref={heading}>
         Let’s get MAR up and running.
@@ -241,7 +228,7 @@ export default function InstallationWizard({
       <dl className="install-wizard-context" aria-label="Installation details">
         <div>
           <dt>AWS account</dt>
-          <dd>{context.accountId || "Not recorded"}</dd>
+          <dd>{context.accountId}</dd>
         </div>
         <div>
           <dt>Region</dt>
@@ -251,14 +238,16 @@ export default function InstallationWizard({
           <dt>GitHub administrator</dt>
           <dd>@{context.admin}</dd>
         </div>
-        <div>
-          <dt>AWS sign-in</dt>
-          <dd>
-            {context.mode === "sso"
-              ? "IAM Identity Center (SSO)"
-              : "AWS console"}
-          </dd>
-        </div>
+        {context.mode && (
+          <div>
+            <dt>AWS sign-in</dt>
+            <dd>
+              {context.mode === "sso"
+                ? "IAM Identity Center (SSO)"
+                : "AWS console"}
+            </dd>
+          </div>
+        )}
       </dl>
       <div className="install-wizard-panel journey-panel">
         {launched ? (
@@ -282,7 +271,7 @@ export default function InstallationWizard({
               next: "AWS prepares your MAR dashboard using the permissions you approve.",
             }}
           >
-            <GuideSteps context={context} />
+            {context.mode && <GuideSteps context={context} />}
             <div className="journey-actions">
               {/* aria-disabled keeps keyboard focus here while preparing. */}
               <button
@@ -353,6 +342,13 @@ const usable = (ticket: Ticket | null): ticket is Ticket => {
   );
 };
 
+// GitHub completion continues straight to dashboard sign-in/Finish setup,
+// rather than repeating the completed-step confirmation on another page.
+const ticketDestination = (ticket: Ticket) =>
+  ticket.stage === "confirm_installation"
+    ? new URL(ticket.url).origin + "/"
+    : ticket.url;
+
 // The current step for a fresh report, by reported stage.
 const reported: Record<InstallationStage, View> = {
   setup_started: {
@@ -389,7 +385,7 @@ const reported: Record<InstallationStage, View> = {
   github_connecting: {
     current: 1,
     done: 1,
-    busy: true,
+    busy: false,
     title: "Connecting GitHub.",
     description:
       "GitHub setup is running on your private setup page in AWS. GitHub credentials stay in your AWS account.",
@@ -421,16 +417,16 @@ const reported: Record<InstallationStage, View> = {
     current: null,
     done: 3,
     confirmed: true,
-    title: "Your AWS installation is ready.",
+    title: "Your AWS resources are ready.",
     description:
-      "AWS setup is complete and GitHub is connected. AWS completion alone doesn’t connect your review providers, agents or MAR account.",
+      "AWS resources are ready, GitHub is connected, and this installation is linked to your MAR account. Continue to your workspace to connect the providers for your reviews.",
     action: (
       <>
         Open the setup stack in AWS, then choose <strong>Outputs</strong> →{" "}
         <strong>ContinueSetup</strong> to open your MAR dashboard.
       </>
     ),
-    next: "Follow instructions in the MAR dashboard to finish setup.",
+    next: "Connect the required review providers in your workspace, then start your first review.",
   },
   needs_attention: {
     current: null,
@@ -530,7 +526,7 @@ function LaunchedJourney({
         const requested = continueRequested.current;
         if (requested !== null && usable(next)) {
           continueRequested.current = null;
-          assign(next.url);
+          assign(ticketDestination(next));
         } else if (requested !== null && run > requested) {
           continueRequested.current = null;
           setOpening(false);
@@ -578,7 +574,7 @@ function LaunchedJourney({
   // A verified link whose sealed deadline passes is never opened.
   const lapsed =
     expired || Boolean(ticket && ticket.expires <= serverNow(ticket.clock));
-  // Bounded wait for a link that older releases never send. Polling continues,
+  // A delayed handoff remains recoverable. Polling continues,
   // and each refresh rechecks whether 90 seconds have passed.
   const waiting =
     handoffStages.includes(stage) &&
@@ -609,15 +605,12 @@ function LaunchedJourney({
       return;
     }
     setOpening(true);
-    assign(next.url);
+    assign(ticketDestination(next));
   }, [installation.id, status.refresh, opening, assign]);
 
-  const { progress, error, checked, clock, supported } = status;
+  const { progress, error, checked, clock } = status;
   const last = progress ? reported[progress.stage] : null;
-  const setupStack = awsSetupConsoleURL(
-    context.region,
-    installation.installer_interface,
-  );
+  const setupStack = awsSetupConsoleURL(context.region);
   const stackLink = (
     <a
       className="button secondary"
@@ -637,15 +630,7 @@ function LaunchedJourney({
     description,
   });
   let view: View;
-  if (supported === false)
-    view = {
-      current: null,
-      done: 0,
-      title: "Live progress isn’t available for this release",
-      description:
-        "This installation uses an older release without automatic progress reporting. Open the existing setup stack’s Outputs → ContinueSetup for its current status and next action.",
-    };
-  else if (error)
+  if (error)
     view = historical(
       "Automatic status is unavailable",
       "We could not refresh installation status. Updates will retry automatically; your AWS installation continues independently. Open ContinueSetup for current progress.",
@@ -653,7 +638,7 @@ function LaunchedJourney({
   else if (status.stale)
     view = historical(
       "Waiting for a fresh AWS update",
-      "The last report is more than three minutes old. Check ContinueSetup for the current state; a delayed update does not mean installation failed.",
+      "The last report is more than three minutes old. Open the setup stack in AWS to check its current state. A delayed update does not mean installation failed.",
     );
   else if (!checked)
     view = {
@@ -667,11 +652,16 @@ function LaunchedJourney({
     view = {
       current: 0,
       done: 0,
-      busy: true,
-      title: "Approve setup in the AWS tab.",
-      description:
-        "Sign in to AWS and choose Create stack, then return here. No AWS report has arrived yet, so this page can’t confirm that setup has started.",
-      action: "Finish signing in to AWS and choose Create stack.",
+      busy: false,
+      title: handoffURL
+        ? "Approve setup in the AWS tab."
+        : "Continue your saved AWS setup.",
+      description: handoffURL
+        ? "Sign in to AWS and choose Create stack, then return here. No AWS report has arrived yet, so this page can’t confirm that setup has started."
+        : "Your setup is saved, but AWS hasn’t reported progress yet. If you already chose Create stack, check that setup in AWS. If you haven’t, review your saved details to reopen approval.",
+      action: handoffURL
+        ? "Finish signing in to AWS and choose Create stack."
+        : "Check your existing setup stack, or review AWS details if setup hasn’t started.",
       next: "Once you start installation, it may take a few minutes for progress to appear here.",
     };
   else view = last!;
@@ -680,11 +670,11 @@ function LaunchedJourney({
   const completeWithDashboard =
     progress?.stage === "aws_complete" && dashboardOrigin !== null;
   if (completeWithDashboard)
-    view = { ...view, action: "Open your MAR dashboard." };
+    view = { ...view, action: "Continue to your workspace." };
   const handoff = !error && !status.stale && handoffStages.includes(stage);
   return (
     <Journey view={view}>
-      {checked && !error && supported !== false && !progress && (
+      {checked && !error && !progress && handoffURL && (
         <StepEstimate
           stage="waiting"
           started={null}
@@ -695,9 +685,9 @@ function LaunchedJourney({
       {
         // Until AWS reports, the same approval stays available, even while
         // status can't be checked.
-        supported !== false && !progress && (
+        !progress && (
           <>
-            <GuideSteps context={context} />
+            {handoffURL && <GuideSteps context={context} />}
             {handoffURL && (
               <div className="journey-actions">
                 <button
@@ -709,6 +699,17 @@ function LaunchedJourney({
                 >
                   Open AWS ↗
                 </button>
+              </div>
+            )}
+            {!handoffURL && (
+              <div className="journey-actions">
+                {stackLink}
+                <a
+                  className="button secondary"
+                  href={`/install?installation=${installation.id}`}
+                >
+                  Review AWS setup details
+                </a>
               </div>
             )}
             {popupBlocked && (
@@ -762,7 +763,7 @@ function LaunchedJourney({
       {completeWithDashboard ? (
         <div className="journey-actions">
           <a className="button" href={`${dashboardOrigin}/`}>
-            Open your MAR →
+            Continue to your workspace →
           </a>
         </div>
       ) : (
@@ -784,6 +785,12 @@ function LaunchedJourney({
           >
             {opening ? "Opening AWS…" : "Continue →"}
           </button>
+          {ready && !opening && (
+            <p className="quiet-note">
+              Next, continue in your private MAR dashboard in AWS account{" "}
+              {context.accountId}. Your setup progress continues there.
+            </p>
+          )}
           {opening && (
             <p role="status">
               Opening your MAR installation in your AWS account. This may take a
@@ -825,9 +832,7 @@ function LaunchedJourney({
       <RefreshStatus
         refreshing={status.refreshing}
         clock={clock}
-        automatic={
-          !paused && supported !== false && progress?.stage !== "aws_complete"
-        }
+        automatic={!paused && progress?.stage !== "aws_complete"}
         onRefresh={status.refresh}
       />
     </Journey>

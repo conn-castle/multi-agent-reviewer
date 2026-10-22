@@ -92,7 +92,7 @@ The customer reports once a minute during installation, retries outages without
 blocking deployment, and stops after acknowledged AWS completion. Terminal AWS
 completion does not imply provider readiness or licensing connection. See
 [browser installation](browser-installation.md#automatic-status-and-one-installation-per-aws-account-interface-4)
-for uniqueness, ordering, stale display and legacy migration constraints.
+for uniqueness, ordering, stale display and cleanup constraints.
 This is an explicitly approved exception to the earlier outbound boundary;
 periodic review telemetry remains outside it.
 
@@ -240,7 +240,9 @@ limited to the management and licensing-control paths.
 
 Browser launch `POST /api/account/install` takes `{ "use": "commercial" | "noncommercial", "confirmed": true }` under the signed-in owner's same-origin session. An optional `installation_id` retries an existing owner-bound, unlinked installation, keeping its saved declaration and ID; the transaction checks its exact revision and issues a fresh limited grant. Other accounts, changed declarations and installations that have begun linking are rejected. A new launch uses a single DynamoDB transaction to reserve a random installation ID, its owner/account, explicit use and account membership together with the limited download grant and attribution ledger. The launch response supplies `installation_id`; AWS retains this opaque identity in its existing private licensing identity parameter. It is not an AWS account number. Download attribution now also records the opaque installation ID; that ledger holds only account, installation, release and request time. Separately, the installation record keeps the owner-entered selection (GitHub administrator ID/login, AWS account ID and region) for display, retries and destination admission. No AWS credentials, GitHub credentials, repository data or customer AWS configuration are collected.
 
-Each installation record is the licensing authority for its declaration. The account's old `use` attribute is read only to migrate existing undeclared installation records with conditional writes; it is excluded from account HTTP responses and cannot be changed through the old account-wide endpoint. New declarations never inherit that legacy value. Missing declarations fail explicitly until selected; they never silently grant free use.
+Each installation record is the licensing authority for its declaration. A current
+record always stores its explicit use and original creation date. Account-wide use,
+historical download-ledger backfills and data migrations are not supported.
 
 `GET /api/account/installations` includes each installation's `use` and `revision`. Owner-authenticated, same-origin `POST /api/account/installations/use` takes `{ "installation_id": "<opaque UUID>", "revision": 0, "use": "commercial" | "noncommercial", "confirmed": true }`. It checks account/owner membership and exact installation revision under the installation lease, then persists only that installation's declaration. Other installations, seats, subscription and original trial remain unchanged. Reconnect retains the declaration. The account's `/api/account/license` response is `{ "trial": { "status": "trial_not_started" | "trial_active" | "trial_expired", ...dates } }`, a shared trial summary, not an account-wide use declaration.
 

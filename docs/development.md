@@ -27,17 +27,15 @@ and known limits. Formatting/build/infra checks are separate from `qualify local
 
 ## Local native diagnostics
 
-Ignored credential-only stores are `.mar-auth/<provider>/`; initially imported
-native credentials become their canonical local source. Never share native homes,
+Ignored credential-only stores are `.mar-auth/<provider>/`; native credentials there are their canonical local source. Never share native homes,
 memories, sessions, or caches. The default local roster is Codex, Claude,
-Antigravity, and Grok. Initial imports use workspace `.codex`, `.claude-config`,
-`.agy`, and `.grok-config`, respectively. See the canonical
+Antigravity, and Grok. Credentials must be placed in the provider’s canonical store. See the canonical
 [auth path mapping](../internal/containerrun/names.go). Local Claude also accepts
 a native setup token through a private `MAR_CLAUDE_SETUP_TOKEN_FILE`; the legacy
 credential-file path can fail on native atomic replacement. Antigravity can
 project an already-authorized host Secret Service token without mounting its
 session bus. See [container authentication](container-stages.md#runtime-requirements). Select Muse explicitly after importing its native OAuth
-`auth.json` into `.muse-config` or the canonical store. Never supply metered API keys.
+`auth.json` into `.mar-auth/muse/`. Never supply metered API keys.
 
 ```bash
 go run ./cmd/reviewer demo-native
@@ -59,8 +57,9 @@ Claude reasoning effort and native review intensity are distinct.
 ## Local real-PR review
 
 Use a disposable external PR, Docker PostgreSQL, `gh` authentication, a configured
-AWS region, and a development S3 bucket. Create a fresh database only when needed;
-never delete the PostgreSQL volume to recover a stale schema. For example:
+AWS region, and a development S3 bucket. Only the current schema is supported:
+use a fresh database rather than one created by older source, which is not
+detected or migrated. Never delete the PostgreSQL volume. For example:
 
 ```bash
 docker compose up -d --wait

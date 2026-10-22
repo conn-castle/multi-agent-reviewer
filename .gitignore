@@ -46,3 +46,7 @@
 
 # Playwright CLI browser snapshots and session artifacts.
 .playwright-cli/
+
+# Python test/runtime bytecode is generated locally.
+__pycache__/
+*.py[cod]

@@ -20,7 +20,7 @@ import (
 func identicalOpusRoster(t *testing.T, count int) reviewsettings.Snapshot {
 	t.Helper()
 	d := reviewsettings.Empty()
-	d.Defaults.Reviewers = nil
+	d.Defaults.Instances = []reviewsettings.Instance{}
 	for i := 0; i < count; i++ {
 		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("opus-%d", i), Label: "Opus", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
 	}

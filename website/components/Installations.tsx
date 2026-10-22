@@ -1,20 +1,24 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { InstallationStage } from "../lib/installation-status";
 import { readJSONResponse } from "../lib/client-response";
 import InstallationProgress from "./InstallationProgress";
 import {
   awsSetupConsoleURL,
+  isInstallationSelection,
   type InstallationSelection,
 } from "../lib/installation-selection";
 export type Installation = {
   id: string;
   label: string;
   status: string;
-  use: "commercial" | "noncommercial" | null;
+  use: "commercial" | "noncommercial";
   revision: number;
-  created_at?: string | null;
+  created_at: string;
+  aws_stage: InstallationStage | null;
   selection?: InstallationSelection | null;
-  installer_interface?: number;
+  // Derived by the server, which still authorizes cleanup itself.
+  cleanup_available: boolean;
 };
 export const validInstallations = (value: { installations?: unknown }) =>
   Array.isArray(value.installations) &&
@@ -24,26 +28,13 @@ export const validInstallations = (value: { installations?: unknown }) =>
       typeof item.id === "string" &&
       typeof item.label === "string" &&
       typeof item.status === "string" &&
-      (item.use === null ||
-        ["commercial", "noncommercial"].includes(item.use)) &&
+      typeof item.cleanup_available === "boolean" &&
+      ["commercial", "noncommercial"].includes(item.use) &&
       Number.isSafeInteger(item.revision) &&
-      (item.created_at == null ||
-        (typeof item.created_at === "string" &&
-          Number.isFinite(Date.parse(item.created_at)))) &&
-      (item.selection == null ||
-        (item.selection.administrator &&
-          Number.isSafeInteger(item.selection.administrator.id) &&
-          item.selection.administrator.id > 0 &&
-          typeof item.selection.administrator.login === "string" &&
-          /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(
-            item.selection.administrator.login,
-          ) &&
-          typeof item.selection.region === "string" &&
-          /^(us|eu|ap|sa|ca|me|af|il|mx)-[a-z]+-\d+$/.test(
-            item.selection.region,
-          ) &&
-          (item.selection.awsAccountId === null ||
-            /^\d{12}$/.test(item.selection.awsAccountId)))),
+      typeof item.created_at === "string" &&
+      Number.isFinite(Date.parse(item.created_at)) &&
+      (item.status !== "unlinked" || item.selection) &&
+      (item.selection == null || isInstallationSelection(item.selection)),
   );
 async function readInstallations(): Promise<Installation[]> {
   const response = await fetch("/api/account/installations", {
@@ -57,7 +48,20 @@ async function readInstallations(): Promise<Installation[]> {
   );
   return value.installations;
 }
-function installationStatus(status: string) {
+function installationStatus(status: string, stage?: InstallationStage | null) {
+  if (status === "unlinked") {
+    if (!stage) return "Waiting for AWS";
+    return {
+      setup_started: "Preparing AWS",
+      installing: "Preparing AWS",
+      github_setup: "Connect GitHub",
+      github_connecting: "Connecting GitHub",
+      confirm_installation: "Finish AWS setup",
+      completing: "Finishing AWS setup",
+      aws_complete: "AWS setup complete",
+      needs_attention: "Needs attention",
+    }[stage];
+  }
   switch (status) {
     case "connected":
       return "Connected";
@@ -65,8 +69,6 @@ function installationStatus(status: string) {
       return "Disconnected";
     case "connection_incomplete":
       return "Connection incomplete";
-    case "unlinked":
-      return "Setup incomplete";
     case "pending":
       return "Connecting";
     default:
@@ -74,7 +76,7 @@ function installationStatus(status: string) {
   }
 }
 const ignoreKnownProgress = () => {};
-function installationIdentity(item: Installation) {
+export function installationIdentity(item: Installation) {
   const name = item.selection?.awsAccountId
     ? `AWS account ${item.selection.awsAccountId}`
     : item.label;
@@ -102,12 +104,10 @@ export default function Installations({
   initial,
   onChange,
   selectedSeats,
-  billedSeats,
 }: {
   initial?: Installation[];
   onChange?: (items: Installation[]) => void;
   selectedSeats: number;
-  billedSeats: number;
 }) {
   const [items, setItems] = useState<Installation[]>(initial ?? []),
     [loading, setLoading] = useState(initial === undefined);
@@ -222,11 +222,19 @@ export default function Installations({
           <div className="installation-overview">
             <p>
               <strong>
-                {items.length}{" "}
-                {items.length === 1 ? "installation" : "installations"}
+                {
+                  items.filter((item) =>
+                    ["unlinked", "pending", "connection_incomplete"].includes(
+                      item.status,
+                    ),
+                  ).length
+                }{" "}
+                to finish ·{" "}
+                {items.filter((item) => item.status === "connected").length}{" "}
+                connected
               </strong>
             </p>
-            <span>Choose a status for connection details.</span>
+            <span>Continue a setup or choose a status for details.</span>
           </div>
           <div className="installation-table-frame">
             <table
@@ -244,7 +252,10 @@ export default function Installations({
                     Date started
                   </th>
                   <th scope="col">License type</th>
-                  <th scope="col">Connection</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">
+                    <span className="sr-only">Actions</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -253,38 +264,24 @@ export default function Installations({
                     <td data-label="AWS account / region">
                       <div className="installation-identity">
                         <strong className="installation-name installation-account-id">
-                          {item.selection?.awsAccountId ??
-                            "Account not recorded"}
+                          {item.selection
+                            ? item.selection.awsAccountId
+                            : item.label}
                         </strong>
-                        {item.selection ? (
-                          <a
-                            className="installation-aws-link"
-                            href={awsSetupConsoleURL(
-                              item.selection.region,
-                              item.installer_interface,
-                            )}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            aria-label={`Open AWS setup stack in ${item.selection.region} for ${item.selection.awsAccountId ?? item.label}`}
-                            title={`Open setup stack in AWS. Check that you are signed in to ${item.selection.awsAccountId ?? "the installation’s AWS account"}.`}
-                          >
-                            {item.selection.region}
-                            <svg viewBox="0 0 20 20" aria-hidden="true">
-                              <path d="M8 4H4v12h12v-4M10 3h7v7M9 11l8-8" />
-                            </svg>
-                          </a>
-                        ) : (
+                        <span className="installation-detail">
+                          {item.selection
+                            ? item.selection.region
+                            : "Installed with the MAR CLI"}
+                        </span>
+                      </div>
+                      {item.selection &&
+                        item.label.trim() &&
+                        item.label.trim().toLowerCase() !==
+                          "aws installation" && (
                           <span className="installation-detail">
-                            Region not recorded
+                            {item.label}
                           </span>
                         )}
-                      </div>
-                      {item.label.trim().toLowerCase() !==
-                        "aws installation" && (
-                        <span className="installation-detail">
-                          {item.label}
-                        </span>
-                      )}
                     </td>
                     <td data-label="GitHub setup admin">
                       {item.selection ? (
@@ -295,28 +292,19 @@ export default function Installations({
                           @{item.selection.administrator.login}
                         </span>
                       ) : (
-                        <span className="installation-detail">
-                          Not recorded
-                        </span>
+                        <span className="installation-detail">—</span>
                       )}
                     </td>
                     <td data-label="Date started">
-                      {item.created_at ? (
-                        <time dateTime={item.created_at}>
-                          {new Date(item.created_at).toLocaleDateString(
-                            undefined,
-                            {
-                              year: "numeric",
-                              month: "short",
-                              day: "numeric",
-                            },
-                          )}
-                        </time>
-                      ) : (
-                        <span className="installation-detail">
-                          Not recorded
-                        </span>
-                      )}
+                      <time
+                        dateTime={item.created_at}
+                        title={new Date(item.created_at).toLocaleString()}
+                      >
+                        {new Date(item.created_at).toLocaleDateString(
+                          undefined,
+                          { year: "numeric", month: "short", day: "numeric" },
+                        )}
+                      </time>
                     </td>
                     <td data-label="License type">
                       <div className="installation-license-type">
@@ -327,15 +315,6 @@ export default function Installations({
                               ? "Commercial"
                               : "Not selected"}
                         </span>
-                        {item.use === "commercial" && (
-                          <span
-                            className="installation-license-count"
-                            title="Account-wide billed seats, shared across all commercial installations"
-                          >
-                            {billedSeats} billed{" "}
-                            {billedSeats === 1 ? "seat" : "seats"}
-                          </span>
-                        )}
                         {item.use === "noncommercial" && (
                           <span className="installation-license-count">
                             Free
@@ -358,19 +337,43 @@ export default function Installations({
                         </button>
                       </div>
                     </td>
-                    <td data-label="Connection">
+                    <td data-label="Status">
                       <button
                         className={`installation-state ${item.status}`}
-                        aria-label={`${installationStatus(item.status)}. View details for ${installationIdentity(item)}`}
+                        aria-label={`${installationStatus(item.status, item.aws_stage)}. View details for ${installationIdentity(item)}`}
                         aria-haspopup="dialog"
                         onClick={() => setViewing(item)}
                       >
                         <StatusIcon status={item.status} />
-                        {installationStatus(item.status)}
+                        {installationStatus(item.status, item.aws_stage)}
                         <svg viewBox="0 0 20 20" aria-hidden="true">
                           <path d="m8 5 5 5-5 5" />
                         </svg>
                       </button>
+                    </td>
+                    <td data-label="Actions">
+                      <div className="installation-actions">
+                        <a
+                          className="installation-continue"
+                          href={`/install?installation=${item.id}&step=continue`}
+                        >
+                          {[
+                            "unlinked",
+                            "pending",
+                            "connection_incomplete",
+                          ].includes(item.status)
+                            ? "Continue setup →"
+                            : "Manage →"}
+                        </a>
+                        {item.cleanup_available && (
+                          <a
+                            className="installation-remove"
+                            href={`/install?installation=${item.id}&step=cleanup`}
+                          >
+                            Clean up setup
+                          </a>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -389,27 +392,13 @@ export default function Installations({
               </a>
             </p>
           )}
-          <details className="help-disclosure installation-metadata-help">
-            <summary>About installation dates and administrators</summary>
-            <p>
-              Date started is when setup began, including installations still in
-              progress.
-            </p>
-            <p>
-              GitHub setup admin records the person selected during setup. It
-              does not update when administrators or GitHub usernames change.
-              Manage current administrators in your AWS dashboard; changing the
-              owner requires an authorized AWS operator.
-            </p>
-          </details>
         </section>
       ) : (
         <section className="empty-state">
-          <h2>No linked installations</h2>
+          <h2>Your first installation starts here.</h2>
           <p>
-            Start by installing MAR in your AWS account. If you already have an
-            installation, choose Connect MAR account in its AWS dashboard and
-            approve the connection here. No keys to copy.
+            Set up MAR in your AWS account. You can leave along the way and
+            continue your saved setup here.
           </p>
         </section>
       )}
@@ -439,7 +428,7 @@ export default function Installations({
                   Installation details
                 </span>
                 <h2 id="installation-progress-title">
-                  {installationStatus(viewing.status)}
+                  {installationStatus(viewing.status, viewing.aws_stage)}
                 </h2>
               </div>
               <button
@@ -450,29 +439,33 @@ export default function Installations({
                 ×
               </button>
             </div>
-            <dl className="installation-modal-context">
-              <div>
-                <dt>AWS account</dt>
-                <dd>{viewing.selection?.awsAccountId ?? "Not recorded"}</dd>
-              </div>
-              <div>
-                <dt>Region</dt>
-                <dd>{viewing.selection?.region ?? "Not recorded"}</dd>
-              </div>
-              <div>
-                <dt>GitHub setup admin</dt>
-                <dd>
-                  {viewing.selection
-                    ? `@${viewing.selection.administrator.login}`
-                    : "Not recorded"}
-                </dd>
-              </div>
-            </dl>
-            <InstallationProgress
-              installation={viewing}
-              onKnown={ignoreKnownProgress}
-              showSteps
-            />
+            {viewing.selection && (
+              <dl className="installation-modal-context">
+                <div>
+                  <dt>AWS account</dt>
+                  <dd>{viewing.selection.awsAccountId}</dd>
+                </div>
+                <div>
+                  <dt>Region</dt>
+                  <dd>{viewing.selection.region}</dd>
+                </div>
+                <div>
+                  <dt>GitHub setup admin</dt>
+                  <dd>
+                    {viewing.selection
+                      ? `@${viewing.selection.administrator.login}`
+                      : "Not recorded"}
+                  </dd>
+                </div>
+              </dl>
+            )}
+            {viewing.selection && (
+              <InstallationProgress
+                installation={viewing}
+                onKnown={ignoreKnownProgress}
+                showSteps
+              />
+            )}
             {!["unlinked", "pending"].includes(viewing.status) && (
               <div className="installation-connection-detail">
                 <h3>MAR account connection</h3>
@@ -491,34 +484,13 @@ export default function Installations({
               <button onClick={() => setViewing(null)}>Close</button>
               <a
                 className="button primary"
-                href={
-                  viewing.selection &&
-                  ["unlinked", "pending"].includes(viewing.status)
-                    ? awsSetupConsoleURL(
-                        viewing.selection.region,
-                        viewing.installer_interface,
-                      )
-                    : `/install?installation=${viewing.id}&step=continue`
-                }
-                target={
-                  viewing.selection &&
-                  ["unlinked", "pending"].includes(viewing.status)
-                    ? "_blank"
-                    : undefined
-                }
-                rel={
-                  viewing.selection &&
-                  ["unlinked", "pending"].includes(viewing.status)
-                    ? "noopener noreferrer"
-                    : undefined
-                }
+                href={`/install?installation=${viewing.id}&step=continue`}
               >
-                {viewing.selection &&
-                ["unlinked", "pending"].includes(viewing.status)
-                  ? "Open AWS setup ↗"
-                  : viewing.status === "connected"
-                    ? "Manage installation →"
-                    : "Continue setup →"}
+                {["unlinked", "pending", "connection_incomplete"].includes(
+                  viewing.status,
+                )
+                  ? "Continue setup →"
+                  : "Manage installation →"}
               </a>
             </div>
           </>

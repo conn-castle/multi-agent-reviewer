@@ -215,13 +215,8 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 		return err
 	}
 	admin := management.User{ID: attempt.AdminID, Login: attempt.Admin, Type: "User"}
-	if admin.ID == 0 {
-		// Legacy CLI attempts predate frozen identities. New requests always
-		// carry the resolved ID, and browser requests must supply AWS's ID.
-		admin, err = mg.Lookup(ctx, attempt.Admin)
-		if err != nil {
-			return fail("admin_invalid", "validate legacy GitHub administrator: "+err.Error(), err)
-		}
+	if admin.ID <= 0 {
+		return fail("admin_invalid", "The approved GitHub administrator identity is missing", nil)
 	}
 	if _, err = management.ConfigureGeneratedOwner(ctx, clients.SSM, admin, result.ClientID, result.ClientSecret); err != nil {
 		return fail("management_config_failed", "configure management sign-in: "+err.Error(), err)

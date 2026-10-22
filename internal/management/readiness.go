@@ -102,8 +102,11 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 			p.ProviderMessage = settingsMessage
 			p.Ready = false
 		}
-		for _, provider := range p.Providers {
-			if required[provider.Provider] && !provider.Connected {
+		for i := range p.Providers {
+			provider := &p.Providers[i]
+			provider.RequirementsKnown = true
+			provider.Required = required[provider.Provider]
+			if provider.Required && !provider.Connected {
 				p.Ready = false
 			}
 		}
@@ -116,10 +119,16 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	if p.Installation.Incomplete {
 		listNotReady(ctx, "list_incomplete", p.Installation)
 		p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories loaded; reload to finish the list", len(p.Installation.Repositories))
+		if len(p.Installation.Repositories) == 1 {
+			p.GitHubMessage = "GitHub access verified · 1 repository loaded; reload to finish the list"
+		}
 		p.Ready = false
 		return
 	}
 	p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized", p.Installation.Total)
+	if p.Installation.Total == 1 {
+		p.GitHubMessage = "GitHub access verified · 1 repository authorized"
+	}
 }
 
 // The workspace covers installation defaults and the effective reviewer lists
@@ -206,7 +215,7 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 				continue
 			}
 			settings = snapshot.Settings
-			// Stored legacy lists remain readable for repair. Apply the execution
+			// Invalid stored lists remain readable for repair. Apply the execution
 			// limit here too, before claiming those repositories are ready.
 			if err := settings.ValidateRoster(); err != nil {
 				readinessFailed(ctx, 200, "settings_roster", err, "repository_id", repository.ID, "repository", repository.Name)

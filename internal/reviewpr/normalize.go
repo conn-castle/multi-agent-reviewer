@@ -169,7 +169,7 @@ type dockerNormalizer struct {
 }
 
 func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
-	agent := req.SelectedAgent()
+	agent := req.Agent
 	call := d.call.Add(1)
 	key, err := artifacts.RunKey(d.runID, fmt.Sprintf("%s/call-%02d", d.evidence, call))
 	if err != nil {

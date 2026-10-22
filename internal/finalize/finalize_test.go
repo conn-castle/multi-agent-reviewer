@@ -143,60 +143,6 @@ func TestFinalizeRecordsFailureWithoutGitHub(t *testing.T) {
 	}
 }
 
-func TestVerifiedProviderAvailabilityIsVisibleExactlyOnce(t *testing.T) {
-	line := "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."
-	review := normalize.Review{Event: normalize.EventComment}
-	providers := []manifests.ProviderAttempt{{Provider: reviewer.Antigravity, Model: "gemini", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
-	for _, existing := range []string{line, "Antigravity · gemini unavailable (launch_failed)."} {
-		review.OverallMarkdown = "Summary.\n\n" + existing
-		appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
-		if strings.Count(review.OverallMarkdown, "Antigravity · gemini unavailable") != 1 || !strings.Contains(review.OverallMarkdown, existing) {
-			t.Fatalf("availability duplicated or rewritten: %s", review.OverallMarkdown)
-		}
-	}
-	review.OverallMarkdown = "Summary."
-	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
-	if !strings.Contains(review.OverallMarkdown, "Antigravity · gemini unavailable (launch_failed).") {
-		t.Fatalf("verified failed provider omitted: %s", review.OverallMarkdown)
-	}
-	labeled := manifests.ProviderAttempt{Provider: reviewer.Claude, Model: "opus", ReviewerID: "reviewer-00000000-0000-4000-8000-000000000001", ReviewerLabel: "Opus comparison", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}
-	review.OverallMarkdown = "Summary."
-	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, []manifests.ProviderAttempt{labeled})
-	if !strings.Contains(review.OverallMarkdown, "Opus comparison") || strings.Contains(review.OverallMarkdown, labeled.ReviewerID) {
-		t.Fatalf("labeled availability=%s", review.OverallMarkdown)
-	}
-}
-
-func TestVerifiedProviderAvailabilityPreservesNearLimitUTF8Finding(t *testing.T) {
-	original := "Original finding: " + strings.Repeat("界", (normalize.MaxOverallMarkdownBytes-len("Original finding: "))/len("界"))
-	review := normalize.Review{OverallMarkdown: original, Event: normalize.EventComment}
-	providers := []manifests.ProviderAttempt{{Provider: reviewer.Antigravity, Model: "gemini", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
-	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
-	if !strings.HasPrefix(review.OverallMarkdown, original) || review.OverallMarkdown[:len(original)] != original {
-		t.Fatal("availability annotation rewrote or dropped the original UTF-8 finding")
-	}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
-	if err != nil {
-		t.Fatalf("publication reserve did not accommodate availability annotation: %v", err)
-	}
-	if !strings.Contains(rendered.Body, original) || !strings.Contains(rendered.Body, "Antigravity · gemini unavailable (launch_failed).") {
-		t.Fatal("rendered review lost the original finding or availability annotation")
-	}
-}
-
-func TestVerifiedProviderAvailabilityFailsAtGenuineRenderedLimitWithoutTruncation(t *testing.T) {
-	original := strings.Repeat("x", normalize.MaxOverallMarkdownBytes)
-	review := normalize.Review{OverallMarkdown: original, Event: normalize.EventComment}
-	providers := []manifests.ProviderAttempt{{Provider: reviewer.Grok, Model: strings.Repeat("m", normalize.PublicationReserveBytes+1), Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
-	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
-	if !strings.HasPrefix(review.OverallMarkdown, original) {
-		t.Fatal("availability annotation truncated the original finding")
-	}
-	if _, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review); err == nil || !strings.Contains(err.Error(), "exceeds the GitHub body limit") {
-		t.Fatalf("genuine total body overflow did not fail explicitly: %v", err)
-	}
-}
-
 func TestFinalizeOmitsClassificationWhenAllProvidersFailed(t *testing.T) {
 	fx := newFixture(t)
 	fx.run.SelectedReviewers = []string{reviewer.Codex, reviewer.Grok}
@@ -253,8 +199,8 @@ func TestFinalizePersistsReviewerKeysForRepeatedInstances(t *testing.T) {
 	fx := newFixture(t)
 	fx.run.SelectedReviewers = []string{"opus-low", "opus-medium"}
 	settings := reviewsettings.Defaults()
-	claude := settings.Reviewers[reviewer.Claude]
-	settings.Reviewers = nil
+	claude := settings.Instances[providerIndex(reviewer.Claude)].Reviewer
+
 	settings.Instances = []reviewsettings.Instance{{ID: "opus-low", Label: "Opus low", Provider: reviewer.Claude, Reviewer: claude}, {ID: "opus-medium", Label: "Opus medium", Provider: reviewer.Claude, Reviewer: claude}}
 	fx.run.Settings = &reviewsettings.Snapshot{RepositoryID: fx.run.Repository.ID, Revision: 1, Settings: settings}
 	runRaw := fx.putJSON("run-manifest.json", fx.run)
@@ -638,46 +584,6 @@ func TestVerifyRejectsTamperedInstruction(t *testing.T) {
 	}
 }
 
-func TestVerifyRetainedExtractionUsesItsInstructionVersion(t *testing.T) {
-	for _, tc := range []struct {
-		name, instruction string
-		valid             bool
-	}{
-		{"legacy v6 with v4 document", normalize.LegacyExtractionInstructionVersion, true},
-		{"current v9 with v4 document", normalize.ExtractionInstructionVersion, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fx := newFixture(t)
-			var doc normalize.FindingDocument
-			if err := json.Unmarshal(fx.extracted, &doc); err != nil {
-				t.Fatal(err)
-			}
-			doc.Version = "source-extraction.v4"
-			fx.extracted, _ = json.Marshal(doc)
-			path := manifests.ExtractionPath(reviewer.Codex, fx.normID, manifests.ExtractionOutputName)
-			fx.putBytes(path, fx.extracted)
-			fx.extraction.ExtractionOutput.SizeBytes, fx.extraction.ExtractionOutput.SHA256 = artifacts.HashBytes(fx.extracted)
-			if tc.instruction == normalize.LegacyExtractionInstructionVersion {
-				instruction := []byte("retained v6 extraction instruction fixture")
-				path = manifests.ExtractionPath(reviewer.Codex, fx.normID, manifests.ExtractionInstructionName)
-				fx.putBytes(path, instruction)
-				fx.extraction.Instruction.SizeBytes, fx.extraction.Instruction.SHA256 = artifacts.HashBytes(instruction)
-			}
-			fx.extraction.Instruction.Version = tc.instruction
-			fx.putManifests()
-			pub := &FakePublisher{Login: "publisher"}
-			result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub})
-			if tc.valid {
-				if err != nil || !result.Created || pub.Creates != 1 {
-					t.Fatalf("retained extraction was not verified and published: %+v %v creates=%d", result, err, pub.Creates)
-				}
-			} else if err == nil || pub.Creates != 0 {
-				t.Fatalf("mismatched retained extraction was published: %+v %v creates=%d", result, err, pub.Creates)
-			}
-		})
-	}
-}
-
 type fixture struct {
 	t          *testing.T
 	store      *memStore
@@ -760,7 +666,7 @@ func newFixture(t *testing.T) *fixture {
 		NativeOutput:   &manifests.RetainedObject{Path: "native-output", SizeBytes: int64(len(fx.native)), SHA256: sumOf(fx.native)},
 	}
 	extractInstruction, extractVersion, _ := normalize.InstructionFor(normalize.OpExtract)
-	fx.extraction = manifests.ExtractionAttempt{
+	fx.extraction = manifests.ExtractionAttempt{Agent: "codex",
 		SchemaVersion:          manifests.ExtractionAttemptSchema,
 		RunID:                  fx.runID,
 		Provider:               reviewer.Codex,
@@ -779,7 +685,7 @@ func newFixture(t *testing.T) *fixture {
 		ExecutionEvidence:      &reviewer.EvidenceReference{Path: manifests.ExtractionPath(reviewer.Codex, fx.normID, "evidence/call-1/index.json"), SizeBytes: int64(len(fx.evidence)), SHA256: sumOf(fx.evidence), Complete: true},
 	}
 	groupInstruction, groupVersion, _ := normalize.InstructionFor(normalize.OpGroup)
-	fx.norm = manifests.NormalizationAttempt{
+	fx.norm = manifests.NormalizationAttempt{Agent: "codex",
 		SchemaVersion:          manifests.NormalizationAttemptSchema,
 		RunID:                  fx.runID,
 		NormalizationAttemptID: fx.normID,

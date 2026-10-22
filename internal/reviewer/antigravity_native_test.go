@@ -19,7 +19,7 @@ func TestAntigravityNativeOfflineDeadline(t *testing.T) {
 	if os.Getenv("MAR_ANTIGRAVITY_NATIVE_TEST") != "1" {
 		t.Skip("run in the pinned Antigravity image with networking disabled")
 	}
-	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "antigravity-1.4.4-4783783166214144" {
+	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "antigravity-1.4.5-4952523841339392" {
 		t.Fatal("requires pinned Antigravity image and trusted root parent")
 	}
 	interfaces, err := net.Interfaces()
@@ -33,7 +33,7 @@ func TestAntigravityNativeOfflineDeadline(t *testing.T) {
 	}
 	binary := "/opt/providers/antigravity/agy"
 	version, err := exec.Command(binary, "--version").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(version)) != "1.4.4" {
+	if err != nil || strings.TrimSpace(string(version)) != "1.4.5" {
 		t.Fatalf("unexpected pinned binary version: %q %v", version, err)
 	}
 	for _, layout := range []string{"flat", "nested"} {

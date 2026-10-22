@@ -30,7 +30,7 @@ func workflow(ctx context.Context, p Parameters) (string, error) {
 		return "", err
 	}
 	a, err := arn.Parse(machine)
-	if err != nil || a.Partition != "aws" || a.Service != "states" || a.Region == "" || len(a.AccountID) != 12 || (a.Resource != "stateMachine:MultiAgentReviewerInstaller" && a.Resource != "stateMachine:MarBrowserInstaller") {
+	if err != nil || a.Partition != "aws" || a.Service != "states" || a.Region == "" || len(a.AccountID) != 12 || a.Resource != "stateMachine:MultiAgentReviewerInstaller" {
 		return "", fail("setup_workflow_invalid", "Installation workflow identity is invalid", nil)
 	}
 	return machine, nil
@@ -130,7 +130,7 @@ func submitBuild(ctx context.Context, client BrowserBuilds, machine string, reco
 // BuildStatus is the installer workflow's state. While an execution runs,
 // Running is that execution's ARN, the identity installer progress records,
 // so a new run can be told apart from the one that reported a stop.
-type BuildStatus struct{ State, Running string }
+type BuildStatus struct{ State, Running, Execution string }
 
 func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters, store management.ConnectionStore, release string) (BuildStatus, error) {
 	machine, err := workflow(ctx, p)
@@ -233,7 +233,7 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 	}
 	switch newest.Status {
 	case types.ExecutionStatusSucceeded, types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
-		return BuildStatus{State: string(newest.Status)}, nil
+		return BuildStatus{State: string(newest.Status), Execution: aws.ToString(newest.ExecutionArn)}, nil
 	default:
 		return BuildStatus{}, fail("setup_workflow_invalid", "AWS returned an unknown installation execution state", nil)
 	}

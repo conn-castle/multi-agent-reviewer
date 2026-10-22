@@ -205,6 +205,9 @@ func compactExecution(input ExecutionInput, ident manifests.FixedObjectIdentity)
 // can reach still fits: the Map merges one typed result per provider into
 // this input, and the join runs only after every reviewer has finished.
 func workflowPayload(input ExecutionInput) ([]byte, error) {
+	if input.StageAgents == nil {
+		input.StageAgents = cloudstage.StageAgentsFor(input.Settings)
+	}
 	raw, err := json.Marshal(input)
 	if err != nil {
 		return nil, failure.Wrap("execution input could not be encoded", err)

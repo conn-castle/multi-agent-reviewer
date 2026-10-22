@@ -88,7 +88,7 @@ func TestWebhookAdmissionSequence(t *testing.T) {
 		{ID: "first", Label: "First", Provider: "codex", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-sol", Reasoning: "high"}}},
 		{ID: "second", Label: "Second", Provider: "codex", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-sol", Reasoning: "medium"}}},
 	}
-	settings.Reviewers = nil
+
 	settings.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
 	settings.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
 	document := reviewsettings.Document{Revision: 8, Defaults: settings, Repositories: map[string]reviewsettings.Override{}}
@@ -180,7 +180,7 @@ func TestWebhookAdmissionSequence(t *testing.T) {
 			if input.Deployment == nil {
 				t.Fatal("execution input lost deployment configuration")
 			}
-			if input.Settings == nil || input.Settings.Revision != document.Revision || input.Settings.RepositoryID != 42 || !reflect.DeepEqual(input.Settings.Settings.Instances, document.Defaults.Instances) || input.Settings.Settings.Synthesis != document.Defaults.Synthesis {
+			if input.Settings == nil || input.Settings.Revision != document.Revision || input.Settings.RepositoryID != 42 || !reflect.DeepEqual(input.Settings.Settings.Instances, document.Defaults.Instances) || input.Settings.Settings.NormalizationSelection() != document.Defaults.NormalizationSelection() {
 				t.Fatalf("execution input did not freeze configured reviewers/models/revision: %+v", input.Settings)
 			}
 			if input.Settings.Settings.NormalizationSelection() != *settings.Normalization || input.Settings.Settings.CombinationSelection() != *settings.Combination {

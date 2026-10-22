@@ -125,7 +125,7 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 		if agent == "" {
 			agent = req.Agent
 		}
-		return out, reviewerClass((normalize.Request{Agent: agent}).SelectedAgent(), stage.ClassificationArtifactTransfer, "manifest", "extraction manifest could not be uploaded")
+		return out, reviewerClass(agent, stage.ClassificationArtifactTransfer, "manifest", "extraction manifest could not be uploaded")
 	}
 	out := Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: manifest.Classification}
 	return withFailureDetail(out, committed.Err), nil
@@ -133,5 +133,5 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 
 func uncommittedExtract(req ExtractRequest, class reviewer.Classification, message string) (Outcome, error) {
 	out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(class)}
-	return out, reviewerClass((normalize.Request{Agent: req.Agent}).SelectedAgent(), class, "launch", message)
+	return out, reviewerClass(req.Agent, class, "launch", message)
 }

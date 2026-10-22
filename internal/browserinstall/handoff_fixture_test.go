@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
@@ -99,6 +100,26 @@ func TestWriteSetupHandoffFixture(t *testing.T) {
 	}
 	raw, _ := json.Marshal(fixture)
 	if err := os.WriteFile(filepath.Join(dir, "handoff.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Cross-language contract: the website validates headers emitted by the actual
+// installer signer. All signing credentials here are synthetic and offline.
+func TestWriteAWSSetupIdentityFixture(t *testing.T) {
+	destination := os.Getenv("MAR_SETUP_IDENTITY_FIXTURE")
+	if destination == "" {
+		t.Skip("website contract test supplies its scratch destination")
+	}
+	headers, err := setupAWSIdentity(context.Background(), aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("ASIAEXAMPLE0000000000", "synthetic-secret", "synthetic-session-token")}, "c39b4041-1eb8-4811-9654-23ebd3e24a43:"+strings.Repeat("a", 64)+":"+strings.Repeat("b", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(destination, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
 }

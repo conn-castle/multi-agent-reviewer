@@ -24,7 +24,7 @@ func TestGrokNativeRepositoryDiscovery(t *testing.T) {
 	if os.Getenv("MAR_GROK_NATIVE_TEST") != "1" {
 		t.Skip("run in a built Grok image with MAR_GROK_NATIVE_TEST=1")
 	}
-	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "grok-1.0.62" {
+	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "grok-1.0.67" {
 		t.Fatal("requires the pinned Grok image's trusted root parent")
 	}
 	root := t.TempDir()

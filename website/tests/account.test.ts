@@ -37,7 +37,6 @@ function fixture() {
             id: crypto.randomUUID(),
             owner,
             revision: 0,
-            use: null,
             createdAt: "2026-10-09T00:00:00Z",
           },
           github: [],
@@ -116,7 +115,7 @@ test("website accounts are private and navigation never declares installation us
       .status,
     404,
   );
-  assert.equal(f.records.get("owner-a")!.account.use, null);
+  assert.equal("use" in f.records.get("owner-a")!.account, false);
 });
 test("account seat mutations enforce same-origin without requiring an account-wide declaration", async () => {
   for (const origin of [

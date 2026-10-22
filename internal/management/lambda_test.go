@@ -20,7 +20,7 @@ func TestProductionAdapterSavesTwentyUIShapedReviewerEntries(t *testing.T) {
 			f.h.Settings = store
 			cookie := f.login(t)
 			page := f.request("GET", "/settings", nil, cookie)
-			form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "reviewer_list_version": {"1"}, "synthesis_model": {"gpt-5.6-luna"}, "synthesis_reasoning": {"low"}}
+			form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "reviewer_list_version": {"4"}, "automatic_followups": {"2"}, "_normalization_agent": {"codex"}, "_normalization_model": {"gpt-5.6-luna"}, "_normalization_reasoning": {"low"}, "_combination_agent": {"codex"}, "_combination_model": {"gpt-5.6-luna"}, "_combination_reasoning": {"low"}}
 			for i := 0; i < 20; i++ {
 				id := fmt.Sprintf("reviewer-00000000-0000-4000-8000-%012d", i)
 				form.Add("reviewer_order", id)

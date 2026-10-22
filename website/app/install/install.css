@@ -1,0 +1,174 @@
+/* The installer uses the account canvas without changing account navigation. */
+.account-workspace .setup.installation-setup {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 12px 0 64px;
+}
+.account-workspace .installation-setup h1 {
+  max-width: 780px;
+}
+.account-workspace .installation-setup .lead {
+  max-width: 680px;
+}
+.account-workspace .installation-setup .install-grid {
+  margin-top: 40px;
+}
+.account-workspace .installation-setup .summary {
+  background: var(--surface);
+}
+.account-workspace .installation-setup .button {
+  text-decoration: none;
+}
+@media (max-width: 760px) {
+  .account-workspace .setup.installation-setup {
+    padding-top: 0;
+  }
+}
+
+.install-sign-in,
+.installation-access {
+  max-width: 720px;
+  padding: 32px 0;
+  border-top: 1px solid var(--line);
+  margin-top: 32px;
+}
+.install-sign-in p,
+.installation-access p {
+  color: var(--muted);
+  margin-bottom: 20px;
+}
+.installation-access h2 {
+  font-size: 22px;
+}
+.account-workspace .installation-continue {
+  display: inline-block;
+  color: var(--coral);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.account-workspace .installation-table td:last-child {
+  text-align: right;
+}
+.installation-setup .button:not(.secondary) {
+  background: var(--coral);
+  border-color: var(--coral);
+  color: #fff;
+}
+.installation-setup .button:not(.secondary):not(:disabled):hover {
+  background: #793327;
+  border-color: #793327;
+}
+.installation-setup .install-admin-confirmation {
+  padding: 16px 0 0;
+}
+.installation-setup .install-field > .quiet-note {
+  margin: 8px 0 0;
+}
+.installation-setup .install-field-error:empty {
+  display: none;
+}
+.installation-setup .install-field > input,
+.installation-setup .install-field > select {
+  width: 100%;
+}
+
+.cleanup-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 290px;
+  gap: 48px;
+  margin-top: 32px;
+}
+.cleanup-layout .summary {
+  align-self: start;
+}
+.cleanup-started {
+  border: 0;
+  padding: 0 0 24px;
+  margin: 0 0 24px;
+  border-bottom: 1px solid var(--line);
+}
+.cleanup-started legend {
+  font-size: 18px;
+  font-weight: 600;
+  margin-bottom: 16px;
+}
+.cleanup-started .confirm {
+  margin: 12px 0;
+}
+.cleanup-steps {
+  padding-left: 24px;
+  margin: 28px 0;
+}
+.cleanup-steps > li {
+  padding-left: 8px;
+  margin: 0 0 32px;
+}
+.cleanup-steps li::marker {
+  font-weight: 600;
+  color: var(--coral);
+}
+.installation-cleanup h2 {
+  font-size: 20px;
+  line-height: 1.4;
+}
+.installation-cleanup details {
+  margin-top: 16px;
+}
+.installation-cleanup summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--coral);
+}
+.installation-cleanup details p,
+.installation-cleanup details ul {
+  margin-top: 16px;
+}
+.installation-cleanup details li {
+  margin-bottom: 12px;
+}
+.cleanup-remove {
+  border-top: 1px solid var(--line);
+  margin-top: 32px;
+  padding-top: 28px;
+}
+.cleanup-remove .confirm {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin: 24px 0;
+}
+.cleanup-remove input {
+  flex: none;
+  margin-top: 5px;
+}
+@media (max-width: 1100px) {
+  .cleanup-layout {
+    grid-template-columns: 1fr;
+    gap: 32px;
+  }
+  .cleanup-layout > .summary {
+    max-width: none;
+  }
+}
+
+.installation-setup > .back {
+  display: block;
+  width: fit-content;
+  margin-bottom: 24px;
+}
+.installation-setup > .mini-label {
+  display: block;
+  margin-bottom: 12px;
+}
+
+.installation-setup .install-sign-in-field {
+  max-width: 420px;
+  margin-top: 12px;
+}
+
+/* Preserve the wizard's heading hierarchy inside the account frame. */
+.account-workspace .installation-setup .journey-current h2 {
+  font: 400 clamp(26px, 3vw, 33px)/1.2 var(--serif);
+  letter-spacing: -0.3px;
+  margin: 0 0 14px;
+}

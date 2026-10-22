@@ -5,6 +5,7 @@ import {
   type AccountUse,
 } from "./account.ts";
 import type { Installation } from "./licensing.ts";
+import { awsRegions } from "./installation-selection.ts";
 import type { Saved } from "./license-store.ts";
 import { data, json, sameOrigin } from "./license-http.ts";
 
@@ -15,8 +16,7 @@ export type ReleaseArtifact = {
   bytes: number;
 };
 export type InstallationRelease = {
-  // Absent means the original interface 1 starter template.
-  installer_interface?: 1 | 2 | 3 | 4;
+  installer_interface: 4;
   version: string;
   release_id: string;
   template_url: string;
@@ -35,6 +35,11 @@ export type DownloadAuthorization = {
 };
 export type DownloadDependencies = {
   profileReady?(): Promise<unknown>;
+  registerConnection?(
+    grant: DownloadAuthorization,
+    proofHash: string,
+    identity: unknown,
+  ): Promise<void>;
   profile?(
     id: number | string,
   ): Promise<{ id: number; login: string; type: string }>;
@@ -45,7 +50,6 @@ export type DownloadDependencies = {
   release(): Promise<InstallationRelease | null>;
   destination?(account: string, awsAccount: string): Promise<string | null>;
   installation(id: string): Promise<Saved<Installation> | null>;
-  originalRelease(installation: Installation): Promise<string | null>;
   save(
     hash: string,
     authorization: DownloadAuthorization,
@@ -71,7 +75,7 @@ const digest = (token: string) =>
 export function validRelease(release: InstallationRelease): boolean {
   if (
     !release.qualified ||
-    ![undefined, 1, 2, 3, 4].includes(release.installer_interface) ||
+    release.installer_interface !== 4 ||
     !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(release.version) ||
     !/^[a-f\d]{64}$/.test(release.release_id)
   )
@@ -134,7 +138,7 @@ export async function handleInstallationDownload(
           !Number.isSafeInteger(value.admin_id) ||
           (value.admin_id as number) <= 0 ||
           typeof value.region !== "string" ||
-          !/^(us|eu|ap|sa|ca|me|af|il|mx)-[a-z]+-\d+$/.test(value.region) ||
+          !awsRegions.includes(value.region) ||
           (value.aws_account_id !== undefined &&
             (typeof value.aws_account_id !== "string" ||
               !/^\d{12}$/.test(value.aws_account_id)))
@@ -178,6 +182,12 @@ export async function handleInstallationDownload(
             "installation_not_found",
             "This installation is not associated with your MAR account.",
           );
+        if (saved.data.status === "removed")
+          throw new AccountError(
+            410,
+            "setup_removed",
+            "This setup was removed from MAR. Start a new installation from your account.",
+          );
         if (saved.data.status !== "unlinked")
           throw new AccountError(
             409,
@@ -194,7 +204,7 @@ export async function handleInstallationDownload(
       }
       await deps.limit(owner);
       const available = await deps.release();
-      const release = existing?.data.release ?? available;
+      const release = existing ? existing.data.release : available;
       if (
         !available ||
         !validRelease(available) ||
@@ -206,30 +216,18 @@ export async function handleInstallationDownload(
           message:
             "Browser installation is not available yet. No AWS resources have been created.",
         });
+      if (!deps.destination)
+        throw new Error("AWS destination admission is not configured.");
       if (
-        existing &&
-        !existing.data.release &&
-        (await deps.originalRelease(existing.data)) !== release.release_id
+        typeof value.aws_account_id !== "string" ||
+        !/^\d{12}$/.test(value.aws_account_id) ||
+        value.admin_id === undefined
       )
         throw new AccountError(
-          409,
-          "installation_release_missing",
-          "The original release for this saved installation cannot be established from its download history and available manifest. Recover it from its original AWS starter stack and approved release; a current release cannot replace its saved setup.",
+          400,
+          "aws_account_required",
+          "Enter the 12-digit destination AWS account ID.",
         );
-      if (release.installer_interface === 4) {
-        if (!deps.destination)
-          throw new Error("AWS destination admission is not configured.");
-        if (
-          typeof value.aws_account_id !== "string" ||
-          !/^\d{12}$/.test(value.aws_account_id) ||
-          value.admin_id === undefined
-        )
-          throw new AccountError(
-            400,
-            "aws_account_required",
-            "Enter the 12-digit destination AWS account ID. MAR supports one installation per AWS account across all regions.",
-          );
-      }
       if (value.aws_account_id !== undefined && deps.destination) {
         const destination = await deps.destination(
           account.id,
@@ -238,7 +236,7 @@ export async function handleInstallationDownload(
         if (destination && destination !== existing?.data.id)
           throw new InstallationExistsError(destination);
       }
-      if ((release.installer_interface ?? 1) >= 3) {
+      {
         if (!deps.profileReady)
           throw new AccountError(
             503,
@@ -266,7 +264,7 @@ export async function handleInstallationDownload(
           );
         selection = {
           administrator: { id: admin.id, login: admin.login },
-          awsAccountId: (value.aws_account_id as string | undefined) ?? null,
+          awsAccountId: value.aws_account_id as string,
           region: value.region as string,
         };
         if (
@@ -275,8 +273,7 @@ export async function handleInstallationDownload(
           (existing?.data.selection.administrator.id !==
             selection.administrator.id ||
             existing?.data.selection.region !== selection.region ||
-            (existing.data.selection.awsAccountId !== null &&
-              existing.data.selection.awsAccountId !== selection.awsAccountId))
+            existing.data.selection.awsAccountId !== selection.awsAccountId)
         )
           throw new AccountError(
             409,
@@ -284,15 +281,7 @@ export async function handleInstallationDownload(
             "Keep the original administrator, AWS account and region when retrying this installation.",
           );
       }
-      if (existing?.data.selection) {
-        selection = {
-          ...existing.data.selection,
-          awsAccountId:
-            existing.data.selection.awsAccountId ??
-            selection?.awsAccountId ??
-            null,
-        };
-      }
+      if (existing) selection = existing.data.selection;
       const token = randomBytes(32).toString("base64url");
       const installation = existing?.data.id ?? randomUUID();
       const requestedAt = new Date(deps.now()).toISOString();
@@ -316,10 +305,11 @@ export async function handleInstallationDownload(
         version: release.version,
         release_id: release.release_id,
         template_url: release.template_url,
-        installer_interface: release.installer_interface ?? 1,
+        installer_interface: release.installer_interface,
         worker_sha256: release.artifacts.worker.sha256,
         bundle_sha256: release.artifacts.bundle.sha256,
-        created_at: existing ? (existing.data.createdAt ?? null) : requestedAt,
+        revision: existing?.version ?? 0,
+        created_at: existing ? existing.data.createdAt : requestedAt,
         selection: selection ?? null,
       });
     }
@@ -348,17 +338,23 @@ export async function handleInstallationDownload(
       return json(401, {
         error: "download_expired",
         message:
-          "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration. If retained controls report work or cannot prove the prior execution absent, preserve them and ask MAR support to inspect /multi-agent-reviewer/setup/control.execution plus identity/cache/build/selection and MultiAgentReviewer/MarAssets; do not delete setup/*.",
+          "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup) is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration. If retained controls report work or cannot prove the prior execution absent, preserve them and ask MAR support to inspect /multi-agent-reviewer/setup/control.execution plus identity/cache/build/selection and MultiAgentReviewer/MarAssets; do not delete setup/*.",
       });
     if (!validRelease(saved.release))
       throw new Error("Saved installation release is invalid.");
     if (profile) {
-      const value = await data(request, [
-        "installation_id",
-        "release_id",
-        "admin_id",
-        "organization_login",
-      ]);
+      const value = await data(
+        request,
+        [
+          "installation_id",
+          "release_id",
+          "admin_id",
+          "organization_login",
+          "connection_hash",
+          "aws_identity",
+        ],
+        16_384,
+      );
       const organization = value.organization_login;
       const organizationLookup =
         typeof organization === "string" &&
@@ -388,6 +384,35 @@ export async function handleInstallationDownload(
         throw new Error("Profile transport is not configured.");
       try {
         await deps.profileLimit(digest(authorization.slice(7)), saved);
+        if (
+          value.aws_identity !== undefined &&
+          value.connection_hash === undefined
+        )
+          throw new AccountError(
+            400,
+            "connection_proof",
+            "The setup proof is incomplete.",
+          );
+        if (value.connection_hash !== undefined) {
+          const installation = await deps.installation(saved.installation);
+          if (
+            !deps.registerConnection ||
+            typeof value.connection_hash !== "string" ||
+            !/^[a-f0-9]{64}$/.test(value.connection_hash) ||
+            organization !== undefined ||
+            value.admin_id !== installation?.data.selection?.administrator.id
+          )
+            throw new AccountError(
+              403,
+              "connection_binding",
+              "Private account linking requires the original setup administrator.",
+            );
+          await deps.registerConnection(
+            saved,
+            value.connection_hash,
+            value.aws_identity,
+          );
+        }
         const account = await deps.profile(
           organizationLookup ? organization : (value.admin_id as number),
         );
@@ -421,13 +446,25 @@ export async function handleInstallationDownload(
           expires_at: saved.expiresAt,
         });
       } catch (error) {
-        if (error instanceof AccountError)
+        if (error instanceof AccountError) {
+          const requestId =
+            "requestId" in error ? error.requestId : randomUUID();
+          if (error.code.startsWith("connection_"))
+            console.error(
+              JSON.stringify({
+                level: "error",
+                event: "installation_account_registration_failed",
+                request_id: requestId,
+                error_code: error.code,
+                http_status: error.status,
+              }),
+            );
           return json(
             error.status,
             {
               error: error.code,
               message: error.message,
-              request_id: "requestId" in error ? error.requestId : undefined,
+              request_id: requestId,
               installation_id: saved.installation,
               release_id: saved.release.release_id,
               expires_at: saved.expiresAt,
@@ -436,6 +473,7 @@ export async function handleInstallationDownload(
               ? { "Retry-After": String(error.retryAfter) }
               : {},
           );
+        }
         throw error;
       }
     }

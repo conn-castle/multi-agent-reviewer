@@ -148,7 +148,7 @@ func TestGroupingIgnoresFinalChatAndRequiresToolFinish(t *testing.T) {
 				return `{"groups":[],"warnings":[]}`, handle
 			}}
 			cfg, req := correctionFixture(t, r)
-			if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+			if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 				t.Fatal(err)
 			}
 			raw, _ := os.ReadFile(req.OutputPath)
@@ -185,7 +185,7 @@ func TestGroupingDiscardsCredentialBearingArtifact(t *testing.T) {
 	}}
 	cfg, req := correctionFixture(t, r)
 	cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{"synthetic-private-token"}}
-	if err := NewCodex(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
 		t.Fatalf("unsafe artifact accepted: %v", err)
 	}
 	if _, err := os.Stat(state); !os.IsNotExist(err) {

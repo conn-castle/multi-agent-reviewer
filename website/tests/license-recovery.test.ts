@@ -477,6 +477,8 @@ test("reconnect shows pending delivery without reviving disconnected keys or inv
       change("installation/installation", {
         id: link.installation,
         label: "fixture",
+        use: "commercial",
+        createdAt: new Date(now).toISOString(),
         account: account.id,
         owner: account.owner,
         status,

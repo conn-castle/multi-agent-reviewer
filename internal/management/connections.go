@@ -31,13 +31,13 @@ var connectionScript []byte
 
 type ConnectionAttempt struct {
 	Submitted       bool   `json:"submitted,omitempty"`
-	Provider        string `json:"provider,omitempty"`
+	Provider        string `json:"provider"`
 	Input           string `json:"input"`
 	ID              string `json:"id"`
 	HandoffID       string `json:"handoff_id"`
 	Machine         string `json:"machine"`
 	Created         int64  `json:"created"`
-	ResultParameter string `json:"result_parameter,omitempty"`
+	ResultParameter string `json:"result_parameter"`
 }
 
 type ConnectionStore interface {
@@ -61,12 +61,12 @@ type Connections struct {
 }
 
 type connectionView struct {
-	Attempt, State, Message, Code, URL string
-	Refresh, Start, Resume             bool
-	Provider, Name                     string
-	Response, Connected                bool
-	Account                            *authhandoff.Account
-	AccountNote                        string
+	Attempt, State, Message, Code, URL               string
+	Refresh, Start, Resume                           bool
+	Provider, Name                                   string
+	Response, Connected, Required, RequirementsKnown bool
+	Account                                          *authhandoff.Account
+	AccountNote                                      string
 }
 
 // Client outcomes of a connection request. The handler renders them as 409
@@ -102,9 +102,6 @@ func (c *Connections) forProvider(provider string) *Connections {
 
 func (a ConnectionAttempt) request() cloudstage.AuthRequest {
 	p := a.Provider
-	if p == "" {
-		p = "codex"
-	}
 	prefix := cloudstage.AuthHandoffPrefix + "/ui-" + p + "/" + a.ID
 	r := cloudstage.AuthRequest{Provider: p, AttemptID: a.ID, HandoffID: a.HandoffID, CheckpointParameter: prefix + "/checkpoint", ResultParameter: a.ResultParameter}
 	if p == "antigravity" || p == "claude" {
@@ -118,6 +115,9 @@ func (a ConnectionAttempt) arn() string {
 }
 
 func (c *Connections) handoff(a ConnectionAttempt) (*authhandoff.Handoff, error) {
+	if a.ResultParameter == "" {
+		return nil, failAttempt("connection_record_invalid", "stored connection result binding is missing", a.ID, nil)
+	}
 	r := a.request()
 	raw, _ := json.Marshal(r)
 	if _, err := cloudstage.DecodeAuth(raw); err != nil {
@@ -151,8 +151,7 @@ func (c *Connections) current(ctx context.Context) (Record, error) {
 	return r, nil
 }
 
-// catalogConnected uses the durable connection receipt before consulting old
-// workflow history, without the interactive connection page's cleanup writes.
+// catalogConnected reads the canonical durable credential receipt.
 func (c *Connections) catalogConnected(ctx context.Context, record Record) (bool, error) {
 	if record.Connection == nil {
 		return false, nil
@@ -162,39 +161,16 @@ func (c *Connections) catalogConnected(ctx context.Context, record Record) (bool
 	if err != nil {
 		return false, err
 	}
-	connected, _, err := handoff.Connection(ctx)
-	if err != nil || connected {
-		return connected, err
-	}
-	// Older sign-ins did not publish receipts. Preserve their existing success
-	// check while the workflow remains available; never assume a missing receipt
-	// or execution proves authentication.
-	output, err := c.Executions.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(attempt.arn())})
-	var missing *sfntypes.ExecutionDoesNotExist
-	if errors.As(err, &missing) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if output == nil {
-		return false, errors.New("connection execution response is absent")
-	}
-	return output.Status == sfntypes.ExecutionStatusSucceeded, nil
+	return handoff.Connected(ctx)
 }
 
-func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v connectionView, resultErr error) {
-	defer func() {
-		v.Provider, v.Name = c.provider(), providerNames[c.provider()]
-		v.State = strings.ReplaceAll(v.State, "Codex", v.Name)
-		v.Message = strings.ReplaceAll(v.Message, "Codex", v.Name)
-	}()
-	v = connectionView{State: "Not connected", Message: "Connect your account to complete review setup. Accounts previously configured outside this page need a connection check.", Start: true}
+func (c *Connections) status(ctx context.Context, r Record, now time.Time) (connectionView, error) {
+	name := providerNames[c.provider()]
+	v := connectionView{Provider: c.provider(), Name: name, State: "Not connected", Message: "Connect your account to complete review setup.", Start: true}
 	if r.Connection == nil {
 		return v, nil
 	}
 	a := *r.Connection
-	name := providerNames[c.provider()]
 	v.Attempt = a.ID
 	out, err := c.Executions.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(a.arn())})
 	var missing *sfntypes.ExecutionDoesNotExist
@@ -225,7 +201,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 			if c.provider() == "claude" {
 				v.AccountNote = "Claude does not provide account identity through this setup-token sign-in."
 			} else {
-				v.AccountNote = "Account identity is unavailable for this sign-in. Older connections did not record it, and some provider credentials do not include it."
+				v.AccountNote = "This provider did not include account identity in its saved sign-in credential."
 			}
 		} else if account.Email == "" {
 			v.AccountNote = "This provider did not include an email in the saved sign-in credential."
@@ -245,7 +221,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 	}
 	switch out.Status {
 	case sfntypes.ExecutionStatusRunning:
-		v.State, v.Message, v.Start, v.Refresh = "Starting Codex", "Starting a private login task. The approval link will appear here automatically. This usually takes less than a minute.", false, true
+		v.State, v.Message, v.Start, v.Refresh = "Starting "+name, "Starting a private login task. The approval link will appear here automatically. This usually takes less than a minute.", false, true
 		checkpoint, found, err := handoff.PeekCheckpoint(ctx)
 		if err != nil {
 			return v, failAttempt("connection_checkpoint_read_failed", name+" approval instruction could not be read", a.ID, err)
@@ -254,7 +230,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 			if !cloudstage.ValidApprovalCheckpoint(c.provider(), checkpoint) {
 				return v, failAttempt("connection_checkpoint_invalid", name+" returned an invalid approval instruction", a.ID, nil)
 			}
-			v.State, v.Message = "Approve in your browser", "Open the Codex approval page and enter this one-time code. Return here after approving; this page checks progress automatically."
+			v.State, v.Message = "Approve in your browser", "Open the "+name+" approval page and enter this one-time code. Return here after approving; this page checks progress automatically."
 			v.Code, v.URL = checkpoint.Code, checkpoint.URL
 			v.Response = checkpoint.ResponseShape == "authorization-code"
 			if v.Response {
@@ -268,11 +244,11 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 			}
 		}
 	case sfntypes.ExecutionStatusSucceeded:
-		v.Connected = true
-		v.State, v.Message = "Codex sign-in completed", "The native login task completed and stored its credentials in this installation. This confirms the last sign-in, not ongoing account access or that GitHub review setup is complete."
-		v.AccountNote = "Account identity was not captured for this older sign-in. Reconnect to check whether the provider supplies it."
+		slog.ErrorContext(ctx, "connection_result_missing", "provider", c.provider(), "attempt_id", a.ID)
+		v.State, v.Message = "Sign-in could not be confirmed", "AWS finished the sign-in task without a saved connection receipt. Start a new connection check. If it happens again, ask your AWS operator to inspect this attempt’s authentication logs."
+		v.Start = true
 	case sfntypes.ExecutionStatusFailed:
-		v.State, v.Message = "Connection task failed", "The login task did not complete all steps successfully. Credentials may have been saved if only checkpoint cleanup failed. You can retry; if it keeps failing, ask your AWS operator to inspect the Codex authentication task logs."
+		v.State, v.Message = "Connection task failed", "The login task did not complete all steps successfully. Credentials may have been saved if only checkpoint cleanup failed. You can retry; if it keeps failing, ask your AWS operator to inspect the "+name+" authentication task logs."
 	case sfntypes.ExecutionStatusTimedOut, sfntypes.ExecutionStatusAborted:
 		v.State, v.Message = "Connection expired", "The login did not finish within its time limit. AWS may still be stopping the task."
 		// Integrated cancellation is best effort. Leave the native task's own
@@ -299,11 +275,6 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 		}
 	default:
 		return v, failAttempt("connection_status_unexpected", name+" connection has an unexpected execution status", a.ID, nil)
-	}
-	if out.Status != sfntypes.ExecutionStatusRunning {
-		if err := handoff.Cleanup(ctx); err != nil {
-			return v, failAttempt("connection_cleanup_failed", name+" connection handoff cleanup failed", a.ID, err)
-		}
 	}
 	return v, nil
 }

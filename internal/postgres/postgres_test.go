@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -98,7 +97,6 @@ func TestIsRetryableDatabaseError(t *testing.T) {
 		{name: "invalid_auth_spec", err: &pgconn.PgError{Code: "28000"}, retryable: false},
 		{name: "db_missing", err: &pgconn.PgError{Code: "3D000"}, retryable: false},
 		{name: "permission_denied", err: &pgconn.PgError{Code: "42501"}, retryable: false},
-		{name: "stale_schema", err: fmt.Errorf("database schema is stale; point MAR_DATABASE_URL at a fresh database in the existing PostgreSQL container (see docs/agent-layer/COMMANDS.md)"), retryable: false},
 		{name: "schema_not_applied", err: fmt.Errorf("database schema could not be applied"), retryable: false},
 		{name: "connection_failure", err: &pgconn.PgError{Code: "08006"}, retryable: true},
 		{name: "cannot_connect_now_starting_up", err: &pgconn.PgError{Code: "57P03"}, retryable: true},
@@ -405,38 +403,6 @@ func TestRecordPersistsDistinctReviewerInstances(t *testing.T) {
 	}
 }
 
-func TestUsageLimitUpgradePreservesOldRowsAndIsRepeatable(t *testing.T) {
-	db := openTestDB(t)
-	ctx := context.Background()
-	tx, err := db.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	// Transaction-local tables isolate the historical constraint fixture from
-	// the user's database. Nothing is deleted or replaced outside this rollback.
-	schema := "status_test_" + uniqueRunID(t)
-	_, err = tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+`; CREATE TABLE review_runs (normalization_classification TEXT CONSTRAINT review_runs_normalization_classification_check CHECK (normalization_classification IN ('native_failed'))); CREATE TABLE stage_attempts (stage TEXT NOT NULL DEFAULT 'provider', classification TEXT CONSTRAINT stage_attempts_classification_check CHECK (classification IN ('native_failed'))); INSERT INTO review_runs (normalization_classification) VALUES ('native_failed'); INSERT INTO stage_attempts (classification) VALUES ('native_failed');`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	migration := schemaSQL[strings.Index(schemaSQL, "-- Widen the existing"):]
-	for i := 0; i < 2; i++ {
-		if _, err := tx.Exec(ctx, migration); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := tx.Exec(ctx, "INSERT INTO review_runs (normalization_classification) VALUES ('usage_limit'); INSERT INTO stage_attempts (classification) VALUES ('usage_limit')"); err != nil {
-		t.Fatal(err)
-	}
-	for _, table := range []string{"review_runs", "stage_attempts"} {
-		var count int
-		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&count); err != nil || count != 2 {
-			t.Fatalf("table=%s count=%d err=%v", table, count, err)
-		}
-	}
-}
-
 func TestRecordRollsBackWhenLaterRowConflicts(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
@@ -457,45 +423,6 @@ func TestRecordRollsBackWhenLaterRowConflicts(t *testing.T) {
 	}
 	if runs != 0 || attempts != 0 {
 		t.Fatalf("transaction leaked runs=%d attempts=%d", runs, attempts)
-	}
-}
-
-func TestRejectStaleSchemaUsesSearchPathRelation(t *testing.T) {
-	db := openTestDB(t)
-	ctx := context.Background()
-	tx, err := db.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	probe := "probe_" + uniqueRunID(t)
-	decoy := "decoy_" + uniqueRunID(t)
-	if _, err := tx.Exec(ctx, `CREATE SCHEMA `+probe); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `CREATE SCHEMA `+decoy); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `CREATE TABLE `+decoy+`.review_runs (github_review_id bigint)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `CREATE TABLE `+probe+`.review_runs (run_id text)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `SELECT set_config('search_path', $1, true)`, probe+","+decoy); err != nil {
-		t.Fatal(err)
-	}
-	if err := rejectStaleSchema(ctx, tx); err == nil || !strings.Contains(err.Error(), "stale") {
-		t.Fatalf("err=%v", err)
-	}
-	if _, err := tx.Exec(ctx, `ALTER TABLE `+probe+`.review_runs ADD COLUMN github_review_id bigint, ADD COLUMN selected_providers text[]`); err != nil {
-		t.Fatal(err)
-	}
-	if err := rejectStaleSchema(ctx, tx); err == nil || !strings.Contains(err.Error(), "stale") {
-		t.Fatalf("obsolete provider roster schema accepted: %v", err)
-	}
-	if err := rejectStaleSchema(ctx, tx); err == nil || !strings.Contains(err.Error(), "selected_providers") || !strings.Contains(err.Error(), "preserve existing data") || strings.Contains(err.Error(), "container") || strings.Contains(err.Error(), "MAR_DATABASE_URL") {
-		t.Fatalf("stale-schema advice must identify the incompatible shape without assuming local Docker: %v", err)
 	}
 }
 
@@ -594,118 +521,5 @@ func TestRecordPersistsMuseAttempts(t *testing.T) {
 				t.Fatalf("stored attempt: scope=%s reviewer=%s outcome=%s", scope, reviewerID, storedOutcome)
 			}
 		})
-	}
-}
-
-func TestMuseScopeUpgradePreservesHistoryAndIsRepeatable(t *testing.T) {
-	legacy := strings.Split(schemaSQL, "-- Allow Muse attempts")[0]
-	legacy = strings.Replace(legacy, "CONSTRAINT stage_attempts_provider_scope_check CHECK", "CHECK", 1)
-	legacy = strings.Replace(legacy, "'grok', 'muse'", "'grok'", 1)
-	historical, err := os.ReadFile("testdata/stage_attempts_pre_20260918.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	historicalSchema := strings.Split(schemaSQL, "CREATE TABLE IF NOT EXISTS stage_attempts")[0] + string(historical)
-	for name, fixture := range map[string]string{
-		"post_reorder":             legacy,
-		"pre_reorder":              historicalSchema,
-		"renamed_scope_constraint": historicalSchema + "ALTER TABLE stage_attempts RENAME CONSTRAINT stage_attempts_check1 TO operator_scope_constraint;",
-	} {
-		t.Run(name, func(t *testing.T) { testMuseScopeUpgrade(t, fixture) })
-	}
-}
-
-func testMuseScopeUpgrade(t *testing.T, legacy string) {
-	t.Helper()
-	db := openTestDB(t)
-	ctx := context.Background()
-	tx, err := db.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	schema := "muse_test_" + uniqueRunID(t)
-	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, legacy); err != nil {
-		t.Fatal(err)
-	}
-	var retainedCheckName, retainedCheckDefinition string
-	if err := tx.QueryRow(ctx, `SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
-WHERE conrelid='stage_attempts'::regclass AND contype='c'
-  AND pg_get_constraintdef(oid) LIKE '%retained_output_path%retained_output_size_bytes%retained_output_sha256%'`).Scan(&retainedCheckName, &retainedCheckDefinition); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC().Truncate(time.Second)
-	runID := uniqueRunID(t)
-	if err := insertOrVerifyRun(ctx, tx, baseRun(runID, now)); err != nil {
-		t.Fatal(err)
-	}
-	old := failedAttempt(runID, "codex", "codexattempt0001", strings.Repeat("d", 64), now)
-	if err := insertOrVerifyAttempt(ctx, tx, old); err != nil {
-		t.Fatal(err)
-	}
-	assertRejected := func(stage, scope string) {
-		t.Helper()
-		savepoint, err := tx.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		attempt := failedAttempt(runID, scope, "rejectedattempt1", strings.Repeat("e", 64), now)
-		attempt.Stage = stage
-		if stage == "normalization" {
-			attempt.ReviewerID = ""
-		}
-		err = insertOrVerifyAttempt(ctx, savepoint, attempt)
-		if rollbackErr := savepoint.Rollback(ctx); rollbackErr != nil {
-			t.Fatal(rollbackErr)
-		}
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
-			t.Fatalf("stage=%s scope=%s: wanted check violation, got %v", stage, scope, err)
-		}
-	}
-	assertRejected("provider", "muse")
-	for i := 0; i < 2; i++ {
-		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var actualDefinition string
-	if err := tx.QueryRow(ctx, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='stage_attempts'::regclass AND conname=$1", retainedCheckName).Scan(&actualDefinition); err != nil || actualDefinition != retainedCheckDefinition {
-		t.Fatalf("retained output check changed: %v", err)
-	}
-	savepoint, err := tx.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = savepoint.Exec(ctx, `UPDATE stage_attempts SET outcome='success', classification='success',
-retained_output_path='output.txt' WHERE run_id=$1 AND attempt_id=$2`, runID, old.AttemptID)
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != retainedCheckName {
-		t.Fatalf("output without size and digest was not rejected by the retained output check: %v", err)
-	}
-	if err := savepoint.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for i, scope := range []string{"codex", "claude", "antigravity", "grok", "muse", "aggregate"} {
-		attempt := failedAttempt(runID, scope, fmt.Sprintf("attempt%09d", i), strings.Repeat("f", 64), now)
-		if scope == "aggregate" {
-			attempt.Stage, attempt.ReviewerID = "normalization", ""
-		}
-		if err := insertOrVerifyAttempt(ctx, tx, attempt); err != nil {
-			t.Fatalf("scope=%s: %v", scope, err)
-		}
-	}
-	var count int
-	if err := tx.QueryRow(ctx, "SELECT count(*) FROM stage_attempts WHERE run_id=$1 AND attempt_id=$2", runID, old.AttemptID).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("historical attempt missing: count=%d err=%v", count, err)
-	}
-	if err := insertOrVerifyAttempt(ctx, tx, old); err != nil {
-		t.Fatalf("historical attempt changed: %v", err)
-	}
-	for _, pair := range [][2]string{{"provider", "unknown"}, {"provider", "aggregate"}, {"normalization", "muse"}} {
-		assertRejected(pair[0], pair[1])
 	}
 }

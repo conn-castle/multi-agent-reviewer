@@ -1156,7 +1156,7 @@ func selection(run prepare.Manifest, provider string) (string, string, error) {
 		s := item.Selection
 		return s.Model, s.Reasoning, nil
 	}
-	s := reviewsettings.Defaults().Reviewers[provider].Selection
+	s := reviewsettings.DefaultReviewer(provider).Selection
 	return s.Model, s.Reasoning, nil
 }
 

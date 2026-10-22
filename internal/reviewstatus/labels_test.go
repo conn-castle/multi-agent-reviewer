@@ -46,7 +46,7 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 			json.Unmarshal(h.objects["run-manifest.json"], &run)
 			run.SelectedReviewers = []string{tc.provider, "second-reviewer"}
 			settings := reviewsettings.Defaults()
-			selection := settings.Reviewers[tc.provider].Selection
+			selection := settings.Instances[providerIndex(tc.provider)].Reviewer.Selection
 			if tc.provider == "grok" {
 				selection.Model = "grok-4.7"
 				selection.Reasoning = "medium"
@@ -64,7 +64,7 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 				{ID: tc.provider, Provider: tc.provider, Label: tc.label, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: selection}},
 				{ID: "second-reviewer", Provider: tc.provider, Label: tc.label, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: secondSelection}},
 			}
-			settings.Reviewers = nil
+
 			run.Settings = &reviewsettings.Snapshot{RepositoryID: 1, Revision: 13, Settings: settings}
 			h.put("run-manifest.json", run)
 			for i := range h.input.Providers {

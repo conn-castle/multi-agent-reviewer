@@ -1,3 +1,4 @@
+import { setupIdentity, setupSTS } from "./setup-identity-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
@@ -5,7 +6,6 @@ import {
   DynamoDBClient,
   CreateTableCommand,
   GetItemCommand,
-  UpdateItemCommand,
 } from "@aws-sdk/client-dynamodb";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { LicenseStore, change } from "../lib/license-store.ts";
@@ -25,6 +25,7 @@ import {
   handleInstallationDownload,
   type InstallationRelease,
 } from "../lib/installation-downloads.ts";
+import { registerSetupConnection } from "../lib/installation-connection.ts";
 import { installationDownloads } from "../lib/installation-downloads-aws.ts";
 import { handleAccount } from "../lib/account-http.ts";
 
@@ -162,6 +163,7 @@ test(
         ),
       );
     const release: InstallationRelease = {
+      installer_interface: 4,
       version: "v1.2.3",
       release_id: "a".repeat(64),
       template_url:
@@ -185,6 +187,15 @@ test(
     const downloadDeps = installationDownloads();
     downloadDeps.owner = async () => account.owner;
     downloadDeps.release = async () => release;
+    downloadDeps.profileReady = async () => {};
+    downloadDeps.registerConnection = (grant, digest, identity) =>
+      registerSetupConnection(
+        service,
+        grant,
+        digest,
+        identity,
+        setupSTS("112345678901"),
+      );
     downloadDeps.profile = async (id) => ({
       id: Number(id),
       login: "confirmed-admin",
@@ -200,17 +211,25 @@ test(
           use,
           confirmed: true,
           ...(installation ? { installation_id: installation } : {}),
-          ...(details
-            ? {
-                admin_id: 77,
-                aws_account_id: "012345678901",
-                region: "us-east-1",
-              }
-            : {}),
+          admin_id: 77,
+          aws_account_id: installation
+            ? (await dependencies.store.get<Installation>(
+                `installation/${installation}`,
+              ))!.data.selection!.awsAccountId
+            : use === "commercial"
+              ? details
+                ? "012345678901"
+                : "212345678901"
+              : "112345678901",
+          region: "us-east-1",
         }),
         downloadDeps,
       );
-      assert.equal(response.status, 200);
+      assert.equal(
+        response.status,
+        200,
+        JSON.stringify(await response.clone().json()),
+      );
       return response.json();
     };
     const connect = async (id: string, use?: string) => {
@@ -276,6 +295,36 @@ test(
       const free = await launch("noncommercial"),
         commercial = await launch("commercial", undefined, true);
       assert.notEqual(free.installation_id, commercial.installation_id);
+      const initialProfile = (digest: string, admin = 77) =>
+        handleInstallationDownload(
+          request(
+            "/api/installation-downloads/profile",
+            {
+              installation_id: free.installation_id,
+              release_id: free.release_id,
+              admin_id: admin,
+              connection_hash: digest,
+              aws_identity: setupIdentity(
+                free.installation_id,
+                free.release_id,
+                digest,
+                now,
+              ),
+            },
+            free.token,
+          ),
+          downloadDeps,
+        );
+      const privateHash = "e".repeat(64);
+      const verified = await initialProfile(privateHash);
+      assert.equal(verified.status, 200, await verified.clone().text());
+      assert.equal(
+        JSON.stringify(await verified.json()).includes(privateHash),
+        false,
+      );
+      assert.equal((await initialProfile(privateHash)).status, 200);
+      assert.equal((await initialProfile("f".repeat(64))).status, 409);
+      assert.equal((await initialProfile(privateHash, 88)).status, 403);
       const disconnected = await safely("disconnect_unlinked", () =>
         handleInstallationAccount(
           request("/api/account/installations/disconnect", {
@@ -305,40 +354,12 @@ test(
       );
       assert.equal(historyReads, 0, "saved dates need no ledger scan");
       service = new Licensing(dependencies);
-      const reserved = await dependencies.store.get<Installation>(
-        `installation/${free.installation_id}`,
-      );
-      const {
-        release: _savedRelease,
-        createdAt: _oldDate,
-        ...legacyReservation
-      } = reserved!.data;
-      await dependencies.store.save([
-        change(reserved!.pk, legacyReservation, reserved),
-      ]);
       const originalRelease = structuredClone(release);
       release.version = "v1.2.4";
       release.release_id = "d".repeat(64);
       for (const artifact of Object.values(release.artifacts))
         artifact.key = artifact.key.replace("v1.2.3", "v1.2.4");
       const newerRelease = structuredClone(release);
-      const unknownLegacyRetry = await handleInstallationDownload(
-        request("/api/account/install", {
-          use: "noncommercial",
-          confirmed: true,
-          installation_id: free.installation_id,
-        }),
-        downloadDeps,
-      );
-      assert.equal(unknownLegacyRetry.status, 409);
-      Object.assign(release, originalRelease);
-      const recoveredLegacy = await launch(
-        "noncommercial",
-        free.installation_id,
-      );
-      assert.equal(recoveredLegacy.release_id, free.release_id);
-      assert.equal(recoveredLegacy.installation_id, free.installation_id);
-      Object.assign(release, newerRelease);
       const retry = await launch("noncommercial", free.installation_id);
       assert.equal(retry.installation_id, free.installation_id);
       assert.notEqual(retry.token, free.token);
@@ -391,7 +412,7 @@ test(
         store: new LicenseStore(counting, table, () => now),
       });
       const rows = (await (await manage()).json()).installations;
-      assert.equal(historyReads, 1, "legacy dates read the ledger once");
+      assert.equal(historyReads, 0, "saved dates need no ledger scan");
       assert.equal(
         rows.length,
         2,
@@ -408,7 +429,7 @@ test(
       assert.equal(
         rows.find((i: any) => i.id === free.installation_id).created_at,
         free.created_at,
-        "legacy date comes from the original ledger entry, not a retry",
+        "retry preserves the original start date",
       );
       assert.deepEqual(
         rows.find((i: any) => i.id === commercial.installation_id).selection,
@@ -452,7 +473,7 @@ test(
         JSON.parse(raw.Item!.data.S!).release.release_id,
         free.release_id,
       );
-      assert.equal((await accounts.account(account.id)).use, null);
+      assert.equal("use" in (await accounts.account(account.id)), false);
       const personal = await connect(free.installation_id),
         work = await connect(commercial.installation_id);
       assert.equal(personal.shown.use, "noncommercial");
@@ -552,52 +573,6 @@ test(
       assert.equal(
         (await service.accountTrial(account.id)).trial_started_at,
         trial.trial_started_at,
-      );
-      // Legacy records are copied once; later legacy changes cannot override a saved installation declaration.
-      await client.send(
-        new UpdateItemCommand({
-          TableName: table,
-          Key: { pk: { S: `account/${account.id}` }, sk: { S: "account" } },
-          UpdateExpression: "SET #use = :use",
-          ExpressionAttributeNames: { "#use": "use" },
-          ExpressionAttributeValues: { ":use": { S: "commercial" } },
-        }),
-      );
-      const legacy = crypto.randomUUID();
-      await dependencies.store.save([
-        change(`installation/${legacy}`, {
-          id: legacy,
-          account: account.id,
-          owner: account.owner,
-          label: "Legacy",
-          status: "connected",
-        }),
-        change(
-          `account/${account.id}`,
-          { installation: legacy },
-          null,
-          `installation/${legacy}`,
-        ),
-      ]);
-      assert.equal(
-        (await service.installations(account)).find((i) => i.id === legacy)!
-          .use,
-        "commercial",
-      );
-      await client.send(
-        new UpdateItemCommand({
-          TableName: table,
-          Key: { pk: { S: `account/${account.id}` }, sk: { S: "account" } },
-          UpdateExpression: "SET #use = :use",
-          ExpressionAttributeNames: { "#use": "use" },
-          ExpressionAttributeValues: { ":use": { S: "noncommercial" } },
-        }),
-      );
-      service = new Licensing(dependencies);
-      assert.equal(
-        (await service.license({ account: account.id, installation: legacy }))
-          .use,
-        "commercial",
       );
       assert.equal((await read(work.key)).use, "commercial");
       // A manually installed instance can declare its use at its first authenticated approval.

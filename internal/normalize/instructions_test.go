@@ -68,7 +68,7 @@ func TestExtractionCallRecordsHashOfHelpTheAgentReads(t *testing.T) {
 	want := fmt.Sprintf("%x", sha256.Sum256(help.Bytes()))
 	source := ProviderSource{Provider: "codex", Model: "m", Classification: "success", Body: []byte("The lock is released twice.")}
 	n := &credentialContractNormalizer{responses: []string{"use-finding-tool"}}
-	extracted, err := RunExtraction(context.Background(), n, PipelineWork{Model: "m", Reasoning: "high", WorkDir: t.TempDir()}, source)
+	extracted, err := RunExtraction(context.Background(), n, PipelineWork{Agent: "codex", Model: "m", Reasoning: "high", WorkDir: t.TempDir()}, source)
 	if err != nil || len(extracted.Log) != 1 {
 		t.Fatalf("extraction failed: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestExtractionCallRecordsHashOfHelpTheAgentReads(t *testing.T) {
 		t.Fatal("extraction call did not retain its instruction bytes")
 	}
 	g := &credentialContractNormalizer{responses: []string{`{"groups":[{"members":["` + extracted.Findings[0].ID + `"],"representative":"` + extracted.Findings[0].ID + `","rationale":"Only finding."}],"warnings":[]}`}}
-	grouped, err := RunGrouping(context.Background(), g, PipelineWork{Model: "m", Reasoning: "high", WorkDir: t.TempDir(), Diff: []byte(sampleDiff)}, []ProviderSource{source}, extracted.Findings)
+	grouped, err := RunGrouping(context.Background(), g, PipelineWork{Agent: "codex", Model: "m", Reasoning: "high", WorkDir: t.TempDir(), Diff: []byte(sampleDiff)}, []ProviderSource{source}, extracted.Findings)
 	if err != nil || len(grouped.Log) != 1 || grouped.Log[0].FindingHelpSHA256 != "" || grouped.Log[0].GroupingHelpSHA256 != sha256Hex([]byte(groupToolHelp)) {
 		t.Fatalf("grouping call must not claim finding help: %v %+v", err, grouped.Log)
 	}

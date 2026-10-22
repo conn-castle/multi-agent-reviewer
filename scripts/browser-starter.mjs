@@ -56,16 +56,26 @@ export function browserStarter() {
   }};
   const machineArn = sub('arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:MultiAgentReviewerInstaller');
   const executionArn = sub('arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:MultiAgentReviewerInstaller:*');
-  const controlEnvironment = { MAR_INSTALL_WORKFLOW: machineArn, MAR_INSTALLATION_ID: ref('InstallationID'), MAR_RELEASE_ID: ref('ReleaseID'), MAR_INITIAL_ADMIN_ID: ref('AdminID'), MAR_SETUP_TOKEN: ref('SetupToken'), MAR_DOWNLOAD_TOKEN: ref('DownloadToken') };
+  const controlEnvironment = { MAR_EXPECTED_ACCOUNT: ref('ExpectedAWSAccount'), MAR_INSTALL_WORKFLOW: machineArn, MAR_INSTALLATION_ID: ref('InstallationID'), MAR_RELEASE_ID: ref('ReleaseID'), MAR_INITIAL_ADMIN_ID: ref('AdminID'), MAR_SETUP_TOKEN: ref('SetupToken'), MAR_DOWNLOAD_TOKEN: ref('DownloadToken') };
   const { MAR_DOWNLOAD_TOKEN: _downloadToken, ...progressEnvironment } = controlEnvironment;
   const { MAR_SETUP_TOKEN: _setupToken, ...taskEnvironment } = controlEnvironment;
   const setupArn = key => sub(`arn:\${AWS::Partition}:ssm:\${AWS::Region}:\${AWS::AccountId}:parameter/multi-agent-reviewer/setup/${key}`);
-  const lambdaRole = statements => ({ Type: 'AWS::IAM::Role', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: {
+  const lambdaRole = (statements, roleName) => ({ Type: 'AWS::IAM::Role', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: {
+    ...(roleName ? { RoleName: roleName } : {}),
     AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: { Service: 'lambda.amazonaws.com' }, Action: 'sts:AssumeRole' }] },
     ManagedPolicyArns: [sub('arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole')],
     Policies: [{ PolicyName: 'InstallerControls', PolicyDocument: { Version: '2012-10-17', Statement: statements } }],
   }});
-  const code = name => asset('control.py') + '\n' + asset(name);
+  const code = name => {
+    const source = asset('control.py') + '\n' + asset(name);
+    if (name !== 'progress.py') return source;
+    const shared = fs.readFileSync(new URL('../internal/branding/assets/journey.css', import.meta.url), 'utf8');
+    const setup = fs.readFileSync(new URL('../internal/githubonboarding/setup.css', import.meta.url), 'utf8');
+    // This control page must work before any dashboard/font endpoint exists.
+    const css = (shared + '\n' + setup).replace(/@font-face\s*\{[^}]*\}/g, '');
+    const logo = fs.readFileSync(new URL('../internal/branding/assets/logo.svg', import.meta.url));
+    return 'JOURNEY_CSS = ' + JSON.stringify(css) + '\nJOURNEY_LOGO = ' + JSON.stringify('data:image/svg+xml;base64,' + logo.toString('base64')) + '\n' + source;
+  };
 
   return {
     AWSTemplateFormatVersion: '2010-09-09',
@@ -121,10 +131,11 @@ export function browserStarter() {
       StatusInvokeConfig: { Type: 'AWS::Lambda::EventInvokeConfig', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { FunctionName: ref('StatusReporter'), Qualifier: '$LATEST', MaximumRetryAttempts: 0, MaximumEventAgeInSeconds: 60 } },
       StatusPermission: { Type: 'AWS::Lambda::Permission', Properties: { Action: 'lambda:InvokeFunction', FunctionName: ref('StatusReporter'), Principal: 'events.amazonaws.com', SourceArn: get('StatusSchedule','Arn') } },
       ControlRole: lambdaRole([
+        { Effect: 'Allow', Action: ['ssm:GetParameter', 'ssm:PutParameter'], Resource: sub('arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/multi-agent-reviewer/license/setup-link/${InstallationID}') },
         { Effect: 'Allow', Action: 'ssm:GetParameter', Resource: ['control', 'identity', 'attempt', 'progress', 'download-authorization', 'bootstrap-outcome'].map(setupArn) },
         { Effect: 'Allow', Action: 'ssm:PutParameter', Resource: ['identity', 'attempt', 'progress', 'download-authorization', 'setup-renewal-execution'].map(setupArn) },
         { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: sub('arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/MultiAgentReviewer/*') },
-      ]),
+      ], 'MultiAgentReviewerInstallerControl'),
       ControlTask: { Type: 'AWS::Lambda::Function', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { Runtime: 'python3.13', Handler: 'index.handler', Role: get('ControlRole', 'Arn'), Timeout: 50, Environment: { Variables: taskEnvironment }, Code: { ZipFile: code('preflight.py') } } },
       ProgressRole: lambdaRole([
         { Effect: 'Allow', Action: 'ssm:GetParameter', Resource: ['control', 'attempt', 'progress', 'bootstrap-outcome', 'setup-renewal-execution', 'renewal/*'].map(setupArn) },
@@ -150,7 +161,7 @@ export function browserStarter() {
       }},
       StarterRole: lambdaRole([
         { Effect: 'Allow', Action: 'ec2:DescribeRegions', Resource: '*' },
-        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: ['MultiAgentReviewer','MultiAgentReviewerSetup','MarBrowserSetup'].map(name=>sub(`arn:\${AWS::Partition}:cloudformation:*:\${AWS::AccountId}:stack/${name}/*`)) },
+        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: ['MultiAgentReviewer','MultiAgentReviewerSetup'].map(name=>sub(`arn:\${AWS::Partition}:cloudformation:*:\${AWS::AccountId}:stack/${name}/*`)) },
         { Effect: 'Allow', Action: 'states:StartExecution', Resource: machineArn },
         { Effect: 'Allow', Action: 'states:DescribeExecution', Resource: executionArn },
         { Effect: 'Allow', Action: 'ssm:GetParameter', Resource: ['control', 'attempt', 'progress', 'workflow', 'download-authorization', 'identity', 'cache', 'execution', 'build', 'selection', 'bootstrap-outcome', 'github-connected', 'complete', 'setup-renewal-execution'].map(setupArn) },

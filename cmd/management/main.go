@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -15,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
@@ -99,6 +102,18 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	appID, _ := strconv.ParseInt(getenv("MAR_GITHUB_APP_ID"), 10, 64)
 	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
+	h.SetupContext = func(r *http.Request) (branding.Installation, error) {
+		return githubonboarding.SetupInstallation(r, p, time.Now())
+	}
+	h.Installation = func(ctx context.Context) (branding.Installation, error) {
+		var identity githubonboarding.BrowserIdentity
+		err := githubonboarding.ReadSetup(ctx, p, "identity", &identity)
+		// CLI installations have no browser setup identity.
+		if errors.Is(err, management.ErrMissing) {
+			return branding.Installation{}, nil
+		}
+		return branding.Installation{Account: identity.Account, Region: identity.Region, Administrator: identity.Admin.Login}, err
+	}
 	// The installer workflow's state, read by both function modes.
 	setupStatus := func(ctx context.Context) (githubonboarding.BuildStatus, error) {
 		var identity githubonboarding.BrowserIdentity
@@ -110,7 +125,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	if getenv("MAR_BOOTSTRAP") == "1" {
 		h.Bootstrap = true
 		h.Onboarding = githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}, Status: setupStatus}
-		h.Setup = githubonboarding.BrowserSetup{Parameters: p, GitHub: management.NewGitHub(), Status: setupStatus, Start: func(ctx context.Context) error {
+		h.Setup = githubonboarding.BrowserSetup{Parameters: p, Status: setupStatus, Start: func(ctx context.Context) error {
 			var identity githubonboarding.BrowserIdentity
 			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
 				return err

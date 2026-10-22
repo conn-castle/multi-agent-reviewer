@@ -24,10 +24,25 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	identity := BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: management.User{ID: 77, Login: "approved-admin", Type: "User"}, Release: strings.Repeat("a", 64)}
+	if raw := os.Getenv("MAR_BROWSER_FIXTURE_IDENTITY"); raw != "" {
+		var selected struct {
+			Account, Region, Administrator string
+			AdminID                        int64
+		}
+		if err := json.Unmarshal([]byte(raw), &selected); err != nil {
+			t.Fatal(err)
+		}
+		identity.Account, identity.Region, identity.Admin = selected.Account, selected.Region, management.User{ID: selected.AdminID, Login: selected.Administrator, Type: "User"}
+	}
+	selectedOwner := Owner{ID: 42, Login: "example-org", Type: "Organization"}
+	if os.Getenv("MAR_BROWSER_FIXTURE_IDENTITY") != "" {
+		selectedOwner = Owner{ID: identity.Admin.ID, Login: identity.Admin.Login, Type: "User"}
+	}
 	now := time.Now()
 	token := strings.Repeat("s", 43)
 	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
-	for key, value := range map[string]any{"identity": BrowserIdentity{Admin: management.User{ID: 77, Login: "approved-admin", Type: "User"}, Release: strings.Repeat("a", 64)}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}, "progress": BrowserProgress{Phase: "connect_github", Message: "Connect GitHub"}} {
+	for key, value := range map[string]any{"identity": identity, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}, "progress": BrowserProgress{Phase: "connect_github", Message: "Connect GitHub"}} {
 		if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
 			t.Fatal(err)
 		}
@@ -44,7 +59,26 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for name, owner := range map[string]string{"found": "approved-admin", "error": "other-user"} {
+	redemption := httptest.NewRecorder()
+	h.ServeHTTP(redemption, httptest.NewRequest("GET", "https://customer.example/setup?token="+token, nil))
+	if redemption.Code != 303 {
+		t.Fatal("setup token did not redeem")
+	}
+	response, _ := json.Marshal(map[string]any{"status": redemption.Code, "headers": redemption.Header()})
+	if err := os.WriteFile(filepath.Join(dir, "browser-setup-entry.json"), response, 0600); err != nil {
+		t.Fatal(err)
+	}
+	welcome := httptest.NewRecorder()
+	welcomeRequest := httptest.NewRequest("GET", "https://customer.example/setup/welcome", nil)
+	welcomeRequest.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+	h.ServeHTTP(welcome, welcomeRequest)
+	if welcome.Code != 200 {
+		t.Fatal("welcome page failed")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "browser-setup-welcome.html"), welcome.Body.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, owner := range map[string]string{"found": identity.Admin.Login, "error": "other-user"} {
 		lookup := httptest.NewRequest("POST", "https://customer.example/setup/lookup", strings.NewReader("kind=User&organization=&owner="+owner))
 		lookup.Header.Set("Origin", "https://customer.example")
 		lookup.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -61,12 +95,12 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		if name == "connected" || name == "deploying" {
 			phase = "confirm_installation"
 		}
-		_ = WriteSetup(context.Background(), p, "selection", Owner{ID: 42, Login: "example-org", Type: "Organization"}, true)
-		_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: phase, Execution: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-1", Release: strings.Repeat("a", 64), Message: "Preparing your GitHub setup in AWS."}, true)
+		_ = WriteSetup(context.Background(), p, "selection", selectedOwner, true)
+		_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: phase, Execution: "arn:aws:states:" + identity.Region + ":" + identity.Account + ":execution:MultiAgentReviewerInstaller:github-1", Release: strings.Repeat("a", 64), Message: "Preparing your GitHub setup in AWS."}, true)
 		if name != "preparing" {
 			_ = WriteSetup(context.Background(), p, "onboarding", strings.Repeat("a", 43), true)
 			state := strings.Repeat("a", 43)
-			request := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "approved-admin", AdminID: 77, AppName: "MAR example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+			request := Request{State: state, Owner: selectedOwner.Login, OwnerType: selectedOwner.Type, OwnerID: selectedOwner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, AppName: "MAR " + selectedOwner.Login, ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
 			raw, _ := json.Marshal(request)
 			p.values[path(state, "request")] = string(raw)
 		}
@@ -77,7 +111,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		h.Status = func(context.Context) (BuildStatus, error) {
 			if active {
 				// A run other than the one that wrote the progress.
-				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-2"}, nil
+				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:" + identity.Region + ":" + identity.Account + ":execution:MultiAgentReviewerInstaller:complete-2"}, nil
 			}
 			return BuildStatus{State: "SUCCEEDED"}, nil
 		}
@@ -90,11 +124,11 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 	// A request that no longer matches the approved installation is a
 	// definitive answer while the workflow still runs.
 	{
-		_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "connecting_github", Execution: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-1", Release: strings.Repeat("a", 64), Message: "Preparing your GitHub setup in AWS."}, true)
+		_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "connecting_github", Execution: "arn:aws:states:" + identity.Region + ":" + identity.Account + ":execution:MultiAgentReviewerInstaller:github-1", Release: strings.Repeat("a", 64), Message: "Preparing your GitHub setup in AWS."}, true)
 		delete(p.values, SetupPrefix+"complete")
 		state := strings.Repeat("a", 43)
 		saved := p.values[path(state, "request")]
-		request := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 43, Admin: "approved-admin", AdminID: 77, AppName: "MAR example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+		request := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 43, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, AppName: "MAR " + selectedOwner.Login, ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
 		raw, _ := json.Marshal(request)
 		p.values[path(state, "request")] = string(raw)
 		h.Status = func(context.Context) (BuildStatus, error) { return BuildStatus{State: "RUNNING"}, nil }
@@ -110,7 +144,16 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 	}
 	// The callback bridge uses the real onboarding handler and canonical
 	// worker status, including a saved App whose installer has stopped.
-	bridge, parameters, _, state, _ := fixture(t)
+	bridge, parameters, _, state, bridgeRequest := fixture(t)
+	if os.Getenv("MAR_BROWSER_FIXTURE_IDENTITY") != "" {
+		bridge.Now = func() time.Time { return now }
+		bridgeRequest.Owner, bridgeRequest.OwnerType, bridgeRequest.OwnerID = selectedOwner.Login, selectedOwner.Type, selectedOwner.ID
+		bridgeRequest.Admin, bridgeRequest.AdminID, bridgeRequest.AppName, bridgeRequest.ExpiresAt = identity.Admin.Login, identity.Admin.ID, "MAR "+selectedOwner.Login, now.Add(time.Hour)
+		raw, _ := json.Marshal(bridgeRequest)
+		parameters.values[path(state, "request")] = string(raw)
+		_ = WriteSetup(context.Background(), parameters, "identity", identity, true)
+		_ = WriteSetup(context.Background(), parameters, "attempt", BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}, true)
+	}
 	parameters.values[path(state, "complete")] = "mar-test"
 	for _, name := range []string{"github-waiting", "github-ready", "github-stopped", "github-unavailable"} {
 		bridge.Status = func(context.Context) (BuildStatus, error) {
@@ -128,6 +171,9 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		}
 		request := httptest.NewRequest("GET", "https://customer.example/github/setup?state="+state+"&flow=browser", nil)
 		request.Header.Set("X-MAR-Status", "1")
+		if os.Getenv("MAR_BROWSER_FIXTURE_IDENTITY") != "" {
+			request.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		}
 		result := httptest.NewRecorder()
 		bridge.ServeHTTP(result, request)
 		if name == "github-stopped" {
@@ -170,12 +216,21 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 	// same page read-only until AWS reports completion.
 	final := h
 	final.Final = true
-	for name, phase := range map[string]string{"final-completing": "completing", "final-complete": "complete"} {
-		_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: phase, Release: strings.Repeat("a", 64)}, true)
-		running := phase == "completing"
+	for name, phase := range map[string]string{"final-completing": "completing", "final-linking": "linking_account", "final-complete": "complete", "final-link-failed": "failed"} {
+		reason, message := "", ""
+		if phase == "failed" {
+			reason = "account_connection_failed"
+			message = SetupFailureMessage(reason)
+			_ = WriteSetup(context.Background(), p, "complete", strings.Repeat("a", 64), true)
+		}
+		_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: phase, Reason: reason, Message: message, Release: strings.Repeat("a", 64)}, true)
+		running := phase == "completing" || phase == "linking_account"
 		final.Status = func(context.Context) (BuildStatus, error) {
 			if running {
-				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-2"}, nil
+				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:" + identity.Region + ":" + identity.Account + ":execution:MultiAgentReviewerInstaller:complete-2"}, nil
+			}
+			if phase == "failed" {
+				return BuildStatus{State: "FAILED"}, nil
 			}
 			return BuildStatus{State: "SUCCEEDED"}, nil
 		}

@@ -1,10 +1,8 @@
 package containerrun
 
 import (
-	"os"
 	"path/filepath"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -15,38 +13,15 @@ type Selection = reviewsettings.Selection
 // including opt-in Muse.
 var Defaults = func() map[string]Selection {
 	selections := map[string]Selection{}
-	for p, r := range reviewsettings.Defaults().Reviewers {
-		selections[p] = r.Selection
+	for _, r := range reviewsettings.Defaults().ReviewerInstances() {
+		selections[r.Provider] = r.Selection
 	}
 	return selections
 }()
 
-// AuthDir is the gitignored host auth directory for a provider.
-func AuthDir(provider string) string {
-	switch provider {
-	case reviewer.Codex:
-		return ".codex"
-	case reviewer.Claude:
-		return ".claude-config"
-	case reviewer.Antigravity:
-		return ".agy"
-	case reviewer.Grok:
-		return ".grok-config"
-	case reviewer.Muse:
-		return ".muse-config"
-	default:
-		return ""
-	}
-}
-
-// AuthPath prefers the canonical product store once it exists. The legacy
-// workspace directory is only an initial import source, never a refresh sink.
+// AuthPath is the canonical gitignored product credential directory.
 func AuthPath(repoRoot, provider string) string {
-	shared := filepath.Join(repoRoot, ".mar-auth", provider)
-	if _, err := os.Lstat(shared); !os.IsNotExist(err) {
-		return shared
-	}
-	return filepath.Join(repoRoot, AuthDir(provider))
+	return filepath.Join(repoRoot, ".mar-auth", provider)
 }
 
 // ImageName is the local image tag for a provider.

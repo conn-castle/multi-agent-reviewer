@@ -244,10 +244,10 @@ func newFixture(t *testing.T) *fixture {
 	var work []cloudstage.ProviderWork
 	for i, provider := range []string{"antigravity", "antigravity", "claude", "claude", "grok", "codex"} {
 		id := fmt.Sprintf("reviewer%d", i)
-		settings.Instances = append(settings.Instances, reviewsettings.Instance{ID: id, Label: id, Provider: provider, Reviewer: settings.Reviewers[provider]})
+		settings.Instances = append(settings.Instances, reviewsettings.Instance{ID: id, Label: id, Provider: provider, Reviewer: reviewsettings.DefaultReviewer(provider)})
 		work = append(work, cloudstage.ProviderWork{ReviewerID: id, Provider: provider, ProviderAttemptID: fmt.Sprintf("nativeattempt%03d", i)})
 	}
-	settings.Reviewers = nil
+
 	snapshot := &reviewsettings.Snapshot{Revision: 1, RepositoryID: 42, Settings: settings}
 	manifest := prepare.Manifest{SchemaVersion: manifests.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "repo", ID: 42}, PullRequest: 31, BaseCommit: strings.Repeat("b", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("b", 40), PreparedAt: "2026-09-26T12:00:00Z", Settings: snapshot, SelectedReviewers: cloudstage.SelectedReviewers(work)}
 	for p, b := range map[string][]byte{"checkout.tar.gz": []byte("pinned checkout"), "diff.patch": []byte("diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-old\n+new\n")} {
@@ -373,7 +373,7 @@ func (f *fixture) extract(t *testing.T, p cloudstage.ProviderWork, norm string, 
 	if limit {
 		e = &reviewer.Error{Classification: reviewer.UsageLimit, Message: "fixture quota exhausted"}
 	} else {
-		result, e = normalize.RunExtraction(ctx, model{evidence: "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), norm, "evidence/index.json")}, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
+		result, e = normalize.RunExtraction(ctx, model{evidence: "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), norm, "evidence/index.json")}, normalize.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
 		for i := range result.Log {
 			if result.Log[i].ExecutionEvidence != nil {
 				result.Log[i].ExecutionEvidence.Path = "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), norm, "evidence/index.json")

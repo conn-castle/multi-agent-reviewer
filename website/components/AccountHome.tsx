@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import type { Installation } from "./Installations";
+import { installationIdentity, type Installation } from "./Installations";
 
 export default function AccountHome({
   installations,
@@ -60,14 +60,16 @@ export default function AccountHome({
               >
                 {installations.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {item.label} · {item.id.slice(0, 8)}
+                    {installationIdentity(item)}
                   </option>
                 ))}
               </select>
             </label>
           ) : (
             installation && (
-              <p className="setup-installation-name">{installation.label}</p>
+              <p className="setup-installation-name">
+                {installationIdentity(installation)}
+              </p>
             )
           )}
           {installation && (
@@ -176,8 +178,7 @@ export default function AccountHome({
             <p>
               Use your saved dashboard link, or open the{" "}
               <strong>MultiAgentReviewerSetup</strong> stack in AWS
-              CloudFormation (MarBrowserSetup for an earlier installation),
-              choose <strong>Outputs</strong>, then{" "}
+              CloudFormation, choose <strong>Outputs</strong>, then{" "}
               <strong>ContinueSetup</strong>. Use the AWS account and region
               where you started installation.
             </p>

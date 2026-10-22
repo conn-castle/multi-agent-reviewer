@@ -539,7 +539,7 @@ func TestHostedCommandsReportMissingRequiredFlagsAsCommandInvalid(t *testing.T) 
 // the empty Clients would panic on first use.
 func TestHostedStartRefusesTooManyReviewersWithTheLimitMessage(t *testing.T) {
 	d := reviewsettings.Empty()
-	d.Defaults.Reviewers = nil
+	d.Defaults.Instances = []reviewsettings.Instance{}
 	for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
 		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%d", i), Label: "Codex", Provider: reviewer.Codex, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.5", Reasoning: "high"}}})
 	}
@@ -794,7 +794,7 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 			commit(objects, manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), attempt(started.Providers[0], tc.codex, detail))
 			commit(objects, manifests.ProviderAttemptPath(reviewer.Claude, "claudeattempt001"), attempt(started.Providers[1], reviewer.Success, ""))
 			if tc.norm {
-				commit(objects, manifests.NormalizationAttemptPath(started.NormalizationAttemptID), manifests.NormalizationAttempt{SchemaVersion: manifests.NormalizationAttemptSchema, RunID: started.RunID, NormalizationAttemptID: started.NormalizationAttemptID,
+				commit(objects, manifests.NormalizationAttemptPath(started.NormalizationAttemptID), manifests.NormalizationAttempt{Agent: "codex", SchemaVersion: manifests.NormalizationAttemptSchema, RunID: started.RunID, NormalizationAttemptID: started.NormalizationAttemptID,
 					Model: "m", Reasoning: "r", Outcome: "failed", Classification: string(reviewer.UsageLimit), StartedAt: "2026-09-26T12:56:24Z", CompletedAt: "2026-09-26T12:56:25Z", ElapsedMS: 688})
 			}
 			logs := captureLogs(t)

@@ -370,7 +370,7 @@ func pr29Pipeline(t *testing.T, run string, corpus []pr29Source, agent pr29Agent
 		t.Fatal(err)
 	}
 	work := func() normalize.PipelineWork {
-		return normalize.PipelineWork{Model: "controlled", Reasoning: "high", WorkDir: t.TempDir(), Diff: diff, Schemas: schemas}
+		return normalize.PipelineWork{Agent: "codex", Model: "controlled", Reasoning: "high", WorkDir: t.TempDir(), Diff: diff, Schemas: schemas}
 	}
 	var sources []normalize.ProviderSource
 	var findings []normalize.SourceFinding

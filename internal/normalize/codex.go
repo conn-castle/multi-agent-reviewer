@@ -29,7 +29,7 @@ func (n DispatchNormalizer) Normalize(ctx context.Context, req Request) (returne
 	if err != nil {
 		return err
 	}
-	agent := req.SelectedAgent()
+	agent := req.Agent
 	binary, err := n.ResolveBinary(agent, "al", "/usr/local/bin/al")
 	if err != nil {
 		return err
@@ -289,7 +289,7 @@ func saveRawOutput(dest string, body []byte) error {
 }
 
 func validateNormalizeRequest(req Request) error {
-	if !reviewsettings.Known(req.SelectedAgent()) {
+	if !reviewsettings.Known(req.Agent) {
 		return classified(reviewer.InvalidRequest, "request", "normalizer agent is unsupported")
 	}
 	switch {
@@ -310,8 +310,8 @@ func validateNormalizeRequest(req Request) error {
 	case req.Reasoning == "":
 		return classified(reviewer.InvalidRequest, "request", "reasoning is required")
 	}
-	if req.SelectedAgent() == reviewer.Antigravity {
-		selection := reviewsettings.AgentSelection{Agent: req.SelectedAgent(), Selection: reviewsettings.Selection{Model: req.Model, Reasoning: req.Reasoning}}
+	if req.Agent == reviewer.Antigravity {
+		selection := reviewsettings.AgentSelection{Agent: req.Agent, Selection: reviewsettings.Selection{Model: req.Model, Reasoning: req.Reasoning}}
 		if err := selection.Validate(); err != nil {
 			return classified(reviewer.InvalidRequest, "request", err.Error())
 		}

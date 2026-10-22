@@ -69,7 +69,7 @@
     if (!automatic) {
       if (notice()) notice().textContent = "";
       button?.setAttribute("aria-disabled", "true");
-      if (button)
+      if (button && form)
         button.textContent = lookupRequest
           ? "Looking up…"
           : form
@@ -160,6 +160,8 @@
         form ||
         changeOwner ||
         next.dataset.state !== current.dataset.state ||
+        next.querySelector(".status")?.innerHTML !== current.querySelector(".status")?.innerHTML ||
+        next.querySelector(".setup-status")?.innerHTML !== current.querySelector(".setup-status")?.innerHTML ||
         (!response.ok && !automatic)
       ) {
         // Keep keyboard focus on the same control when it still exists.
@@ -195,7 +197,7 @@
       if (checked) {
         checked.classList.remove("check-error");
         checked.setAttribute("aria-live", automatic ? "off" : "polite");
-        checked.textContent = `Checked ${new Date().toLocaleTimeString()}${next.dataset.poll === "true" ? " · Updates automatically" : ""}`;
+        checked.textContent = `Checked ${new Date().toISOString().slice(11, 19) + " UTC"}${next.dataset.poll === "true" ? " · Updates automatically" : ""}`;
       }
     } catch {
       // A check cancelled for a submission reports nothing.

@@ -49,7 +49,7 @@ func TestCodexNormalizerSupplementaryCaptureDoesNotReplaceOutcome(t *testing.T) 
 				}
 				return result, err
 			})
-			err := NewCodex(cfg).Normalize(context.Background(), req)
+			err := NewDispatch(cfg).Normalize(context.Background(), req)
 			want := reviewer.Success
 			if fail {
 				want = reviewer.NativeFailed
@@ -96,7 +96,7 @@ func TestCodexNormalizerElevenCorrectionsRetainCompleteEvidence(t *testing.T) {
 	if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: dir, Prefix: "native", Provider: reviewer.Codex, Operation: "group", Result: ref}); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	if !ref.Complete || len(readTurns(t, req.OutputPath)) != 11 {

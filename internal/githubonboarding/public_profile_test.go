@@ -20,7 +20,7 @@ type profileRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f profileRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestInterface3BrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) {
+func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) {
 	now := time.Now().UTC()
 	release := strings.Repeat("a", 64)
 	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
@@ -173,4 +173,34 @@ func TestInterface3BrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *t
 	if w := request("/setup/lookup", ""); !strings.Contains(w.Body.String(), "Renew download access") || calls != before+2 {
 		t.Fatal("rejected starter marker has no renewal action")
 	}
+}
+
+// The browser setup resolves organizations using a current scoped MAR grant.
+func stubOrganizationProfile(t *testing.T, p *connectSSM, release string, now time.Time, visit func(string)) {
+	t.Helper()
+	const installation = "c39b4041-1eb8-4811-9654-23ebd3e24a43"
+	for key, value := range map[string]any{
+		"control":                map[string]any{"installation": installation, "release": release},
+		"download-authorization": map[string]any{"token": strings.Repeat("d", 43), "installation_id": installation, "release_id": release, "expires_at": now.Add(time.Hour).Unix()},
+	} {
+		if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = profileRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://multiagentreviewer.com/api/installation-downloads/profile" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("d", 43) {
+			t.Fatal("profile lookup did not use the scoped grant")
+		}
+		var input struct {
+			Login string `json:"organization_login"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		visit(input.Login)
+		raw, _ := json.Marshal(map[string]any{"id": 42, "login": "example-org", "type": "Organization", "installation_id": installation, "release_id": release, "expires_at": now.Add(time.Hour).Unix()})
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+	})
 }

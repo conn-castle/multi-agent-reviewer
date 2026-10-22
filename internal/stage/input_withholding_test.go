@@ -60,7 +60,7 @@ func TestExtractionInputWithholdingCommitsSourceIdentity(t *testing.T) {
 			}
 			calls := 0
 			n := withholdingAgent(func(normalize.Request) error { calls++; return errors.New("unexpected agent call") })
-			piped, err := normalize.RunExtraction(context.Background(), n, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
+			piped, err := normalize.RunExtraction(context.Background(), n, normalize.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
 			assertRejectedSourceIdentity(t, err, "extract", []byte(body))
 			if calls != 0 || piped.Inspected != nil || len(piped.Extraction) != 0 || len(piped.Log) != 0 {
 				t.Fatal("source reached agent/output")

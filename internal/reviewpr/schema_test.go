@@ -53,10 +53,10 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := snapshot.Settings.Reviewers["claude"]
+	v := snapshot.Settings.Instances[providerIndex("claude")].Reviewer
 	v.Model = "sonnet[1m]"
 	v.Reasoning, v.ReviewIntensity = "high", "low"
-	snapshot.Settings.Reviewers["claude"] = v
+	snapshot.Settings.Instances[providerIndex("claude")].Reviewer = v
 	configured.Settings = &snapshot
 	limit := 0
 	configured.Settings.Settings.AutomaticFollowups = &limit
@@ -88,7 +88,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatal(err)
 	}
 	inner := both["settings"].(map[string]any)["settings"].(map[string]any)
-	inner["reviewer_instances"] = []any{map[string]any{"id": "claude", "label": "Claude", "provider": "claude", "enabled": true, "model": "opus", "reasoning": "high"}}
+	inner["reviewers"] = map[string]any{"claude": map[string]any{"enabled": true, "model": "opus", "reasoning": "high"}}
 	bothRaw, err := json.Marshal(both)
 	if err != nil {
 		t.Fatal(err)
@@ -107,11 +107,8 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatal("schema accepted both formats with an empty legacy map")
 	}
 	var decoded prepare.Manifest
-	if err := json.Unmarshal(bothRaw, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	if err := decoded.Settings.Validate(); err == nil {
-		t.Fatal("runtime accepted both formats with an empty legacy map")
+	if err := manifests.DecodeJSON(bothRaw, &decoded); err == nil {
+		t.Fatal("runtime accepted an unknown settings field")
 	}
 
 	for _, badPath := range []string{"..", ".", "../secret", "a/../b", "a/./b", "dir/.."} {
@@ -291,7 +288,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	extractionSuccess := manifests.ExtractionAttempt{
+	extractionSuccess := manifests.ExtractionAttempt{Agent: "codex",
 		SchemaVersion:          manifests.ExtractionAttemptSchema,
 		RunID:                  "abcdefghijklmnop",
 		Provider:               reviewer.Codex,
@@ -316,7 +313,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 			m.Outcome, m.Classification, m.ExtractionOutput = "failed", "invalid_output", nil
 		},
 		"failed before input": func(m *manifests.ExtractionAttempt) {
-			*m = manifests.ExtractionAttempt{SchemaVersion: m.SchemaVersion, RunID: m.RunID, Provider: m.Provider, ProviderAttemptID: m.ProviderAttemptID, NormalizationAttemptID: m.NormalizationAttemptID,
+			*m = manifests.ExtractionAttempt{Agent: "codex", SchemaVersion: m.SchemaVersion, RunID: m.RunID, Provider: m.Provider, ProviderAttemptID: m.ProviderAttemptID, NormalizationAttemptID: m.NormalizationAttemptID,
 				Outcome: "failed", Classification: "artifact_transfer_failed", StartedAt: m.StartedAt, CompletedAt: m.CompletedAt, ElapsedMS: m.ElapsedMS}
 		},
 	}
@@ -362,7 +359,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 
 	extraction := LinkedObject{Path: "extraction/codex/aggregatenorm000/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("6", 64)}
-	normSuccess, err := stage.EncodeNormalization(NormalizationManifest{
+	normSuccess, err := stage.EncodeNormalization(NormalizationManifest{Agent: "codex",
 		SchemaVersion:          normalizationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
 		NormalizationAttemptID: "aggregatenorm000",
@@ -430,7 +427,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 
 	// A failed extraction blocks grouping before any model call: the
 	// committed failure keeps its input linkage but has no call log.
-	blocked, err := stage.EncodeNormalization(NormalizationManifest{
+	blocked, err := stage.EncodeNormalization(NormalizationManifest{Agent: "codex",
 		SchemaVersion:          normalizationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
 		NormalizationAttemptID: "aggregatenorm000",

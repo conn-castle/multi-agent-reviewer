@@ -10,7 +10,7 @@ import (
 
 func TestAttemptSelectionReportsFrozenSelectionForUnresolvedAttempts(t *testing.T) {
 	d := reviewsettings.Empty()
-	d.Defaults.Reviewers["claude"] = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "configured-model", Reasoning: "high", ReviewIntensity: "low"}}
+	d.Defaults.Instances[providerIndex("claude")].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "configured-model", Reasoning: "high", ReviewIntensity: "low"}}
 	snapshot, err := d.Resolve(1)
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +48,7 @@ func TestAttemptSelectionReportsFrozenSelectionForUnresolvedAttempts(t *testing.
 
 func TestAttemptLabelReportsFrozenLabelForUnresolvedAttempts(t *testing.T) {
 	settings := reviewsettings.Defaults()
-	settings.Instances = []reviewsettings.Instance{{ID: "claude-fast", Label: "Fast", Provider: "claude", Reviewer: settings.Reviewers["claude"]}}
+	settings.Instances = []reviewsettings.Instance{{ID: "claude-fast", Label: "Fast", Provider: "claude", Reviewer: settings.Instances[providerIndex("claude")].Reviewer}}
 	snapshot := reviewsettings.Snapshot{RepositoryID: 1, Revision: 1, Settings: settings}
 	configured := Manifest{SelectedReviewers: []string{"claude-fast"}, Settings: &snapshot}
 	unresolved := manifests.ProviderAttempt{

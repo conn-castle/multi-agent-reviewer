@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 type memoryParameters struct{ values map[string]string }
@@ -739,5 +741,51 @@ func TestBrowserSavedAppReportsStoppedOrUnavailableWorkWithoutLosingCredentials(
 				t.Fatal("Transient failure did not render the onboarding page")
 			}
 		})
+	}
+}
+
+func TestGitHubReturnKeepsPrivateInstallationContext(t *testing.T) {
+	h, p, _, state, _ := fixture(t)
+	token := strings.Repeat("s", 43)
+	for key, value := range map[string]any{"identity": BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: management.User{ID: 77, Login: "approved-admin", Type: "User"}}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: h.now().Add(time.Hour).Unix()}} {
+		if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.values[path(state, "complete")] = "mar-test"
+	for _, ready := range []bool{false, true} {
+		if ready {
+			p.values[path(state, "ready")] = "mar-test"
+		}
+		for _, tc := range []struct {
+			name, cookie string
+			authorized   bool
+		}{{"authorized", token, true}, {"anonymous", "", false}, {"wrong", strings.Repeat("x", 43), false}, {"expired", token, false}} {
+			t.Run(fmt.Sprintf("%v/%s", ready, tc.name), func(t *testing.T) {
+				if tc.name == "expired" {
+					raw, _ := json.Marshal(BrowserAttempt{Digest: SetupDigest(token), Expires: h.now().Add(-time.Minute).Unix()})
+					p.values[SetupPrefix+"attempt"] = string(raw)
+					defer func() {
+						raw, _ := json.Marshal(BrowserAttempt{Digest: SetupDigest(token), Expires: h.now().Add(time.Hour).Unix()})
+						p.values[SetupPrefix+"attempt"] = string(raw)
+					}()
+				}
+				request := httptest.NewRequest("GET", "https://management.example/github/setup?state="+state+"&flow=browser", nil)
+				request.Header.Set("X-MAR-Status", "1")
+				if tc.cookie != "" {
+					request.AddCookie(&http.Cookie{Name: setupCookie, Value: tc.cookie})
+				}
+				response := httptest.NewRecorder()
+				h.ServeHTTP(response, request)
+				if response.Code != 200 {
+					t.Fatalf("return page status %d", response.Code)
+				}
+				for _, value := range []string{"123456789012", "us-east-1", "@approved-admin"} {
+					if strings.Contains(response.Body.String(), value) != tc.authorized {
+						t.Fatalf("private return context authorized=%v", tc.authorized)
+					}
+				}
+			})
+		}
 	}
 }
