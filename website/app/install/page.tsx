@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
-import { authenticationConfigured } from "../../lib/auth";
+import { requestAuthenticationReady } from "../../lib/request-authentication";
 import { PublicFrame } from "../../components/SiteFrame";
 import InstallationWorkspace from "../../components/InstallationWorkspace";
 import { accountStore } from "../../lib/account-store";
@@ -21,7 +21,7 @@ export default async function Install({
   }>;
 }) {
   const { purpose, installation, step } = await searchParams;
-  const configured = await authenticationConfigured();
+  const configured = await requestAuthenticationReady();
   const clerk = configured ? await import("@clerk/nextjs/server") : null;
   const owner = clerk ? (await clerk.auth()).userId : null;
   const user = owner ? await clerk!.currentUser() : null;

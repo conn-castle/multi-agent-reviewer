@@ -57,6 +57,11 @@ func TestSuccessfulTrustedCommandDoesNotLeaveBackgroundChild(t *testing.T) {
 	root := t.TempDir()
 	_, err := Run(context.Background(), "sh", []string{"-c", "sleep 60 >/dev/null 2>&1 & echo $! > child.pid"}, RunOpts{Dir: root, ManageProcessGroup: true})
 	if err != nil {
+		// CommandError.Error names only the command; report why it failed.
+		var commandErr *CommandError
+		if errors.As(err, &commandErr) {
+			t.Fatalf("%v: exit=%d cause=%v", err, commandErr.ExitCode, commandErr.Cause)
+		}
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "child.pid"))

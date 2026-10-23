@@ -3,7 +3,10 @@ import {
   type NextRequest,
   type NextFetchEvent,
 } from "next/server";
-import { authenticationConfigured } from "./lib/auth";
+import {
+  authenticationConfigured,
+  authenticationDecisionHeader,
+} from "./lib/auth";
 import { comingSoonHtml } from "./lib/coming-soon";
 
 const previewHeaders = {
@@ -71,6 +74,8 @@ export default async function proxy(
     pathname.startsWith("/account/") ||
     pathname === "/api/account" ||
     pathname.startsWith("/api/account/") ||
+    // Only the installer page reads server auth; /install/help stays public.
+    pathname === "/install" ||
     pathname === "/connect" ||
     pathname === "/api/connect" ||
     pathname.startsWith("/api/connect/") ||
@@ -78,15 +83,25 @@ export default async function proxy(
     pathname.startsWith("/sign-in/") ||
     pathname === "/sign-up" ||
     pathname.startsWith("/sign-up/");
+  // Decide authentication once for this request and forward that decision
+  // to server code. Any client-supplied value is always replaced or removed.
+  const forward = (decision?: "ready" | "unavailable") => {
+    const headers = new Headers(request.headers);
+    headers.delete(authenticationDecisionHeader);
+    if (decision) headers.set(authenticationDecisionHeader, decision);
+    return NextResponse.next({ request: { headers } });
+  };
   const authenticationReady = authRoute && (await authenticationConfigured());
   // Clerk captures its environment at import time. Load the key first.
-  const response =
-    (authRoute && authenticationReady
-      ? await (await import("@clerk/nextjs/server")).clerkMiddleware()(
-          request,
-          event,
-        )
-      : undefined) ?? NextResponse.next();
+  // clerkMiddleware adds its own request headers to the forwarded response.
+  let response: Response = authRoute ? forward("unavailable") : forward();
+  if (authenticationReady) {
+    const { clerkMiddleware } = await import("@clerk/nextjs/server");
+    // Without a Clerk result, server auth() stays unavailable.
+    response =
+      (await clerkMiddleware(() => forward("ready"))(request, event)) ??
+      response;
+  }
   if (comingSoon) {
     for (const [name, value] of Object.entries(previewHeaders))
       response.headers.set(name, value);

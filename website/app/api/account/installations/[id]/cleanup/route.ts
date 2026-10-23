@@ -1,4 +1,4 @@
-import { authenticationConfigured } from "../../../../../../lib/auth";
+import { requestAuthenticationReady } from "../../../../../../lib/request-authentication";
 import { accountStore } from "../../../../../../lib/account-store";
 import { licensing } from "../../../../../../lib/licensing-aws";
 import { json, safely } from "../../../../../../lib/license-http";
@@ -7,7 +7,7 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   return safely("installation_cleanup", async () => {
-    if (!(await authenticationConfigured()))
+    if (!(await requestAuthenticationReady()))
       throw new Error("Website authentication is unavailable.");
     const { auth } = await import("@clerk/nextjs/server");
     const owner = (await auth()).userId;

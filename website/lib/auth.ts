@@ -5,6 +5,10 @@ export function clerkClientConfigured() {
 let loading: Promise<void> | undefined;
 let unavailableUntil = 0;
 
+// The proxy's per-request decision, forwarded as a server-only request
+// header: "ready" only when clerkMiddleware ran for this request.
+export const authenticationDecisionHeader = "x-mar-authentication";
+
 async function loadSecret() {
   let client: import("@aws-sdk/client-ssm").SSMClient | undefined;
   let operation = "configure_client";

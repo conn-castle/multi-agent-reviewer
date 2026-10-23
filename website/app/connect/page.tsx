@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { authenticationConfigured } from "../../lib/auth";
+import { requestAuthenticationReady } from "../../lib/request-authentication";
 import AuthUnavailable from "../../components/AuthUnavailable";
 import ConnectApproval from "../../components/ConnectApproval";
 import "../account/account.css";
@@ -15,7 +15,7 @@ export default async function ConnectPage({
 }: {
   searchParams: Promise<{ code?: string }>;
 }) {
-  if (!(await authenticationConfigured())) return <AuthUnavailable />;
+  if (!(await requestAuthenticationReady())) return <AuthUnavailable />;
   const { auth, currentUser } = await import("@clerk/nextjs/server");
   const session = await auth();
   const { code } = await searchParams;

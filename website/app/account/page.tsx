@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
-import { authenticationConfigured } from "../../lib/auth";
+import { requestAuthenticationReady } from "../../lib/request-authentication";
 import AuthUnavailable from "../../components/AuthUnavailable";
 import AccountWorkspace, {
   type InitialAccountState,
@@ -13,7 +13,7 @@ import "./account.css";
 export const metadata: Metadata = { title: "Your account" };
 export const dynamic = "force-dynamic";
 export default async function AccountPage() {
-  if (!(await authenticationConfigured()))
+  if (!(await requestAuthenticationReady()))
     return (
       <main id="main" className="shell setup">
         <h1>Your account</h1>

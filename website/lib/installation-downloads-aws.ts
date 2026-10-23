@@ -16,7 +16,6 @@ import { statusCredentialChange } from "./installation-status.ts";
 import { renewalVerifierChange } from "./download-renewal.ts";
 import { InstallationExistsError } from "./installation-downloads.ts";
 import { accountStore } from "./account-store.ts";
-import { authenticationConfigured } from "./auth.ts";
 import type {
   DownloadAuthorization,
   DownloadDependencies,
@@ -77,7 +76,10 @@ export function installationDownloads(): DownloadDependencies {
       }
     },
     async owner() {
-      if (!(await authenticationConfigured()))
+      // Loaded on use: this module is also imported outside Next requests.
+      const { requestAuthenticationReady } =
+        await import("./request-authentication.ts");
+      if (!(await requestAuthenticationReady()))
         throw new Error("Website authentication is unavailable.");
       const { auth } = await import("@clerk/nextjs/server");
       return (await auth()).userId;

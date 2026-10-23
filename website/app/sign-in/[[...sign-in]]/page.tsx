@@ -1,16 +1,18 @@
 import type { Metadata } from "next";
-import { authenticationConfigured } from "../../../lib/auth";
+import { authenticationUiReady } from "../../../lib/request-authentication";
 import AuthUnavailable from "../../../components/AuthUnavailable";
 import AuthLayout from "../../../components/AuthLayout";
 
 export const metadata: Metadata = { title: "Sign in" };
 export const dynamic = "force-dynamic";
 export default async function SignInPage() {
-  const authenticationReady = await authenticationConfigured();
-  const { SignIn } = await import("@clerk/nextjs");
+  // Import Clerk only once its secret is loaded; see app/layout.tsx.
+  const SignIn = (await authenticationUiReady())
+    ? (await import("@clerk/nextjs")).SignIn
+    : null;
   return (
     <AuthLayout>
-      {authenticationReady ? (
+      {SignIn ? (
         <SignIn routing="path" path="/sign-in" signUpUrl="/sign-up" />
       ) : (
         <AuthUnavailable />

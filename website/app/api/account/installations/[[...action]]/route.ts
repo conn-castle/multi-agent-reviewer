@@ -1,5 +1,5 @@
 import { accountStore } from "../../../../../lib/account-store";
-import { authenticationConfigured } from "../../../../../lib/auth";
+import { requestAuthenticationReady } from "../../../../../lib/request-authentication";
 import { licensing } from "../../../../../lib/licensing-aws";
 import {
   handleInstallationAccount,
@@ -23,7 +23,7 @@ function handle(request: Request) {
         error: "not_found",
         message: "This installation action does not exist.",
       });
-    if (!(await authenticationConfigured()))
+    if (!(await requestAuthenticationReady()))
       throw new Error("Website authentication is unavailable.");
     const { auth } = await import("@clerk/nextjs/server");
     const owner = (await auth()).userId;

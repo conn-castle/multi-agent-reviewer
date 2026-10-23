@@ -1,4 +1,4 @@
-import { authenticationConfigured } from "../../../../lib/auth";
+import { requestAuthenticationReady } from "../../../../lib/request-authentication";
 import { accountStore } from "../../../../lib/account-store";
 import { downloadRenewals } from "../../../../lib/licensing-aws";
 import { handleDownloadRenewal } from "../../../../lib/download-renewal";
@@ -7,7 +7,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export function GET(request: Request) {
   return safely("download_renewal_approval", async () => {
-    if (!(await authenticationConfigured()))
+    if (!(await requestAuthenticationReady()))
       throw new Error("Website authentication is unavailable.");
     const { auth } = await import("@clerk/nextjs/server");
     const owner = (await auth()).userId;

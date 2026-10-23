@@ -119,10 +119,12 @@ func activeCommandGroup(group int) (bool, error) {
 		}
 		raw, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
 		if err != nil {
-			if os.IsNotExist(err) {
+			// A member that exits between Getpgid and this read is gone: its
+			// stat entry disappears (ENOENT) or the read itself fails (ESRCH).
+			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
 				continue
 			}
-			return false, errors.New("trusted command termination proof unavailable")
+			return false, errors.Join(errors.New("trusted command termination proof unavailable"), err)
 		}
 		split := strings.LastIndex(string(raw), ") ")
 		if split < 0 {
