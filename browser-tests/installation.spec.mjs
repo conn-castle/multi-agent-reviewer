@@ -68,6 +68,20 @@ test.beforeAll(async () => {
   script = readFileSync(join(dir, "browser-setup.js"));
   styles = readFileSync(join(dir, "setup.css"));
   server = createServer((request, response) => {
+    const brandAssets = {
+      "/assets/logo.svg": ["logo.svg", "image/svg+xml"],
+      "/assets/github-app-logo.png": ["github-app-logo.png", "image/png"],
+      "/favicon.svg": ["logo.svg", "image/svg+xml"],
+      "/favicon.ico": ["favicon.ico", "image/x-icon"],
+      "/fonts/inter-variable.ttf": ["inter-variable.ttf", "font/ttf"],
+      "/fonts/STIXTwoText-Regular.otf": ["STIXTwoText-Regular.otf", "font/otf"],
+    };
+    const asset = brandAssets[request.url];
+    if (asset) {
+      response.writeHead(200, { "Content-Type": asset[1] });
+      response.end(readFileSync(join(root, "internal/branding/assets", asset[0])));
+      return;
+    }
     if (request.url === "/assets/journey.css") {response.writeHead(200, {"Content-Type":"text/css"});response.end(readFileSync(join(root,"internal/branding/assets/journey.css")));return;}
 
     if (request.url === "/setup/status.js") {
@@ -647,7 +661,7 @@ test("a submission during a status check cancels the check and is sent once", as
   currentView = "initial";
 });
 
-test("saved App shows useful waiting guidance and continues to GitHub in the same tab", async ({
+test("saved App waits for credentials, offers the optional icon, then continues to GitHub in the same tab", async ({
   page,
 }) => {
   currentView = "github-waiting";
@@ -716,10 +730,136 @@ test("saved App shows useful waiting guidance and continues to GitHub in the sam
   currentView = "github-ready";
   await refresh.click();
   await expect(
+    page.getByRole("heading", { name: "Add MAR’s icon to your reviews." }),
+  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Add MAR’s icon to your reviews." })).toBeFocused();
+  await expect(page.locator("#status-announcement")).not.toHaveText("Add MAR’s icon to your reviews.");
+  await expect(page.locator("main")).toHaveAttribute("data-poll", "false");
+  // Becoming ready stops checks and gives the user time to upload or skip.
+  const checks = [];
+  page.on("request", request => { if (request.resourceType() === "fetch") checks.push(request.url()); });
+  await page.clock.fastForward(60000);
+  expect(checks).toEqual([]);
+  expect(new URL(page.url()).origin).toBe(origin);
+  await page.getByRole("link", { name: "Continue to GitHub →", exact: true }).click();
+  await expect(
     page.getByRole("heading", { name: "Choose repository access on GitHub" }),
   ).toBeVisible();
   expect(page.url()).toBe("https://github.com/apps/mar-test/installations/new");
   expect(page.context().pages()).toHaveLength(1);
+});
+
+test("the icon page keeps focus context without taking it from the page", async ({ page }) => {
+  failReads = dashboardServed = false;
+  await page.clock.install();
+  const heading = page.getByRole("heading", { name: "Add MAR’s icon to your reviews." });
+  const announcement = page.locator("#status-announcement");
+  const refresh = page.locator("#refresh-status");
+  const waitThenReady = async (act) => {
+    currentView = "github-waiting";
+    await page.goto(`${origin}/github/setup?state=${"a".repeat(43)}&flow=browser`);
+    await expect(refresh).toBeVisible();
+    currentView = "github-ready";
+    await act();
+    await expect(heading).toBeVisible();
+  };
+  // An automatic change is announced once and never takes focus.
+  await waitThenReady(() => page.clock.fastForward(5001));
+  await expect(announcement).toHaveText("Add MAR’s icon to your reviews.");
+  await expect(page.locator("body")).toBeFocused();
+  // A keyboard user waiting on Refresh status moves to the new step's heading.
+  await waitThenReady(async () => {
+    await refresh.focus();
+    await page.clock.fastForward(5001);
+  });
+  await expect(heading).toBeFocused();
+  await expect(announcement).toHaveText("");
+  // Safari doesn't focus a clicked link; a requested check still moves to the new step.
+  await waitThenReady(() => refresh.dispatchEvent("click"));
+  await expect(heading).toBeFocused();
+  await expect(announcement).toHaveText("");
+});
+
+test("automatic checks keep focus on the same control or move it to the new step's heading", async ({ page }) => {
+  failReads = dashboardServed = false;
+  await page.clock.install();
+  currentView = "preparing";
+  await page.goto(`${origin}/setup`);
+  const announcement = page.locator("#status-announcement");
+  const help = page.locator("summary", { hasText: "Need help or stepping away?" });
+  // A check that changes only the step's details keeps focus where it was.
+  const originalPreparing = views.preparing;
+  views.preparing = Buffer.from(originalPreparing.toString().replace(
+    "MAR is preparing the App configuration in your AWS account.",
+    "AWS is checking the GitHub App configuration.",
+  ));
+  await help.focus();
+  await page.clock.fastForward(5001);
+  await expect(page.locator(".description")).toContainText("AWS is checking the GitHub App configuration.");
+  await expect(help).toBeFocused();
+  await expect(announcement).toHaveText("");
+  views.preparing = originalPreparing;
+  // A mouse-requested check (Safari leaves focus on the page) focuses the new step's heading.
+  await help.evaluate((element) => element.blur());
+  currentView = "ready";
+  await page.locator("#refresh-status").dispatchEvent("click");
+  const ready = page.getByRole("heading", { name: "Install your GitHub App.", exact: true });
+  await expect(ready).toBeFocused();
+  // A later automatic change moves that focus to the next heading.
+  currentView = "request-mismatch";
+  await page.clock.fastForward(5001);
+  const attention = page.getByRole("heading", { name: "Setup needs attention", exact: true });
+  await expect(attention).toBeFocused();
+  await expect(announcement).toHaveText("");
+  currentView = "initial";
+});
+
+test("optional icon downloads the real image and opens this App’s settings while preserving setup", async ({ page }) => {
+  currentView = "github-ready";
+  failReads = dashboardServed = false;
+  const setupURL = `${origin}/github/setup?state=${"a".repeat(43)}&flow=browser`;
+  await page.goto(setupURL);
+  const downloaded = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download the MAR icon", exact: true }).click();
+  const download = await downloaded;
+  expect(await download.failure()).toBeNull();
+  expect(download.suggestedFilename()).toBe("mar-reviewer-icon.png");
+  expect(readFileSync(await download.path())).toEqual(readFileSync(join(root, "internal/branding/assets/github-app-logo.png")));
+  const settingsURL = "https://github.com/organizations/conn-castle/settings/apps/mar-test";
+  await page.context().route(settingsURL, route => route.fulfill({ contentType: "text/html", body: "<h1>GitHub App settings</h1>" }));
+  const opened = page.waitForEvent("popup");
+  await page.getByRole("link", { name: "Open your GitHub App’s settings ↗", exact: true }).click();
+  const settings = await opened;
+  await expect(settings).toHaveURL(settingsURL);
+  await settings.close();
+  await expect(page).toHaveURL(setupURL);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Add MAR’s icon to your reviews." })).toBeVisible();
+  await expect(page.getByText("Step 2 of 3 · Connect GitHub", { exact: true })).toBeVisible();
+  await expect(page.getByRole("list", { name: "Installation progress" }).getByRole("listitem")).toHaveCount(3);
+});
+
+test("optional icon can be skipped on mobile without JavaScript", async ({ browser }) => {
+  currentView = "github-ready";
+  failReads = dashboardServed = false;
+  const context = await browser.newContext({ javaScriptEnabled: false, viewport: { width: 390, height: 900 } });
+  try {
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(`${origin}/github/setup?state=${"a".repeat(43)}&flow=browser`);
+    await expect(page.getByRole("heading", { name: "Add MAR’s icon to your reviews." })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+    const nextURL = "https://github.com/apps/mar-test/installations/new";
+    await page.route(nextURL, route => route.fulfill({ contentType: "text/html", body: "<h1>Choose repositories on GitHub</h1>" }));
+    await page.getByRole("link", { name: "Skip for now →", exact: true }).click();
+    await expect(page).toHaveURL(nextURL);
+    await expect(page.getByRole("heading", { name: "Choose repositories on GitHub" })).toBeVisible();
+    expect(context.pages()).toHaveLength(1);
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
 });
 
 test("a stopped AWS worker hands credential waiting to the installation status on an automatic check", async ({

@@ -522,8 +522,22 @@ limit. Users can edit it on GitHub; availability is checked there. MAR records
 the returned App ID and slug, independently of the suggestion. Random onboarding
 state stays internal and is not included in the suggested name.
 After GitHub creates the App, its callback returns to AWS to secure and verify
-credentials, then automatically continues to GitHub repository approval once the
-saved App is ready. The intermediate AWS screen shows a loader, current work,
+credentials. Once the saved App is ready, a dedicated optional icon page appears
+within Connect GitHub, keeping it at step 2 of 3. It offers the recommended MAR
+icon download and the exact App settings link; settings open in another tab so
+the installation page stays available. The page explains uploading the logo,
+preserving the full image when cropping, and setting a white badge background.
+Continue and Skip both go directly to GitHub repository approval in the same
+installation tab. MAR does not verify or require an upload. Automatic checks
+stop on the icon page until the user continues. When the saved App is ready,
+`/setup` offers **Continue GitHub setup →**, which opens the same icon page at
+`/setup/icon`. That route uses the browser's setup authorization and the approved
+owner and administrator bindings, so it also resumes a saved App after its
+onboarding request expires. Other states redirect to `/setup`; a failed or
+definitive answer (such as 409, 410 or 503) is shown at `/setup/icon` with its
+status. After a return from GitHub, the direct link back to repository
+selection stays as is.
+While AWS saves credentials, the intermediate screen shows a loader, current work,
 action and next step, approximate waiting guidance, and a stable refresh control.
 It checks every five seconds without reloading the page. A transient AWS or
 gateway failure keeps that view and keeps checking. Any other outcome (stopped

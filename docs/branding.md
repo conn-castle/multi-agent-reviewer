@@ -23,8 +23,15 @@ and is also downloadable from the deployed management service at
 GitHub's [documented avatar flow](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/creating-a-custom-badge-for-your-github-app)
 requires this upload after registration. The
 [App manifest parameters](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest#github-app-manifest-parameters)
-do not include a logo. Onboarding provides the image and a link to the exact
-App settings page after creation. Updating this repository does not itself
+do not include a logo. The browser installer offers a dedicated optional page
+within Connect GitHub, after AWS saves the App credentials and before repository
+selection. It provides the image and the exact App settings link, using GitHub’s
+returned App slug. Settings open in another tab; Continue and Skip both lead
+directly to repository selection in the installation tab. MAR does not claim to
+verify the upload. Resuming from the installation status (`/setup`) reaches the
+same page through its setup-authorized `/setup/icon` route. CLI onboarding shows
+the same instructions, image and settings link.
+Updating this repository does not itself
 change an existing GitHub App avatar; an owner or App manager must upload it.
 
 ## Regenerating raster assets

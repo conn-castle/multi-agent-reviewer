@@ -143,7 +143,7 @@ func TestSetupWaitsForReadyBeforeInstall(t *testing.T) {
 	}
 }
 
-func TestBrowserApprovalContinuesToGitHubOnlyAfterCredentialsAreReady(t *testing.T) {
+func TestBrowserApprovalOffersOptionalIconOnlyAfterCredentialsAreReady(t *testing.T) {
 	h, p, convert, state, _ := fixture(t)
 	get := func(target string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
@@ -162,15 +162,15 @@ func TestBrowserApprovalContinuesToGitHubOnlyAfterCredentialsAreReady(t *testing
 	}
 	p.values[path(state, "ready")] = "mar-test"
 	w = get(continuation)
-	if w.Code != 303 || w.Header().Get("Location") != "https://github.com/apps/mar-test/installations/new" {
-		t.Fatal("Ready browser flow added another MAR confirmation instead of continuing to GitHub")
+	if w.Code != 200 || w.Header().Get("Location") != "" || !strings.Contains(w.Body.String(), "Add MAR’s icon to your reviews.") || !strings.Contains(w.Body.String(), `href="https://github.com/apps/mar-test/installations/new">Skip for now`) {
+		t.Fatal("Ready browser flow did not offer the optional icon page and a direct skip to GitHub")
 	}
 	check := httptest.NewRequest("GET", "https://management.example"+continuation, nil)
 	check.Header.Set("X-MAR-Status", "1")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, check)
-	if w.Code != 200 || w.Header().Get("Location") != "" || !strings.Contains(w.Body.String(), `data-navigate="https://github.com/apps/mar-test/installations/new"`) {
-		t.Fatal("A background check followed a cross-origin redirect instead of returning the verified destination")
+	if w.Code != 200 || w.Header().Get("Location") != "" || !strings.Contains(w.Body.String(), "Add MAR’s icon to your reviews.") || !strings.Contains(w.Body.String(), `data-poll="false"`) {
+		t.Fatal("A background check did not stop on the optional icon page")
 	}
 	w = get("/github/install/callback?state=" + state + "&flow=browser&installation_id=123")
 	if w.Code != 303 || w.Header().Get("Location") != "/setup?github=returned" {

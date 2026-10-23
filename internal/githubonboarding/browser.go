@@ -34,6 +34,12 @@ type BrowserIdentity struct {
 	Admin   management.User `json:"admin"`
 	Release string          `json:"release"`
 }
+
+// installation is the approved identity shown in the page header.
+func (i BrowserIdentity) installation() branding.Installation {
+	return branding.Installation{Account: i.Account, Region: i.Region, Administrator: i.Admin.Login}
+}
+
 type BrowserAttempt struct {
 	Digest  string `json:"digest"`
 	Expires int64  `json:"expires"`
@@ -319,7 +325,7 @@ func (p *browserPage) view() {
 		p.Busy = true
 		p.Heading = "Saving your GitHub App."
 		p.Description = "GitHub has created your App. Your AWS installation is saving and verifying its credentials."
-		p.Action, p.Next = "None.", "Continue to repository selection on GitHub once the App is ready."
+		p.Action, p.Next = "None.", "Once the App is ready, add MAR’s optional icon or skip it, then choose repositories on GitHub."
 	case p.GitHubReturned && p.GitHub.InstallURL != "" && p.Active:
 		p.Busy = true
 		p.Heading = "Verifying repository access."
@@ -327,9 +333,9 @@ func (p *browserPage) view() {
 		p.Action, p.Next = "None.", "This page confirms when GitHub is connected. Then choose Continue to finish setup."
 		p.WaitLabel = "Checking repository access · Updates every 5 seconds"
 	case p.GitHub.InstallURL != "":
-		p.Heading = "Choose repositories on GitHub."
-		p.Description = "Your private GitHub App is ready. Choose the repositories MAR can review."
-		p.Action, p.Next = "Choose repositories on GitHub.", "GitHub brings you back here after approval. MAR verifies the connection automatically."
+		p.Heading = "Your GitHub App is ready."
+		p.Description = "Your private GitHub App is saved in AWS. Next, you can add MAR’s optional icon, then choose the repositories MAR can review."
+		p.Action, p.Next = "Choose Continue GitHub setup.", "Add MAR’s icon or skip it, then choose repositories on GitHub. GitHub brings you back here after approval."
 	case p.Onboarding != "":
 		p.Heading = "Install your GitHub App."
 		p.Description = "MAR is ready to create a private GitHub App for @" + p.Owner.Login + ". You approve App creation and choose its repositories on GitHub."
@@ -386,10 +392,16 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.RequestID = attr.Value.String()
 		}
 	}
+	icon := r.URL.Path == "/setup/icon"
+	// Every setup response, including redirects and the icon page, is logged
+	// with the same fields.
+	logResponse := func(status int, githubAction string) {
+		slog.InfoContext(r.Context(), "browser_setup_response", "method", r.Method, "route", r.URL.Path, "response_status", status, "authorized", p.Authorized, "selected", p.Selected, "phase", p.Progress.Phase, "workflow_status", p.WorkflowStatus, "workflow_active", p.Active, "github_link_ready", p.Onboarding != "", "github_action", githubAction, "workspace_ready", p.WorkspaceReady, "finish_requested", p.FinishRequested)
+	}
 	render := func(status int) {
 		p.Installation = branding.InstallationFrom(r.Context())
 		if p.Authorized {
-			p.Installation = branding.Installation{Account: p.Identity.Account, Region: p.Identity.Region, Administrator: p.Identity.Admin.Login}
+			p.Installation = p.Identity.installation()
 		}
 		p.Now = h.now()
 		p.CheckedAt = p.Now.UTC().Format("15:04:05 UTC")
@@ -412,7 +424,15 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case p.GitHub.Saved:
 			githubAction = "credentials_saved"
 		}
-		slog.InfoContext(r.Context(), "browser_setup_response", "method", r.Method, "route", r.URL.Path, "response_status", status, "authorized", p.Authorized, "selected", p.Selected, "phase", p.Progress.Phase, "workflow_status", p.WorkflowStatus, "workflow_active", p.Active, "github_link_ready", p.Onboarding != "", "github_action", githubAction, "workspace_ready", p.WorkspaceReady, "finish_requested", p.FinishRequested)
+		// The optional icon page is offered only for a verified saved App; every
+		// other state belongs to the installation status. A failure is answered
+		// here, so a later successful read can't hide it.
+		if icon && status < 400 {
+			logResponse(http.StatusSeeOther, githubAction)
+			http.Redirect(w, r, "/setup", http.StatusSeeOther)
+			return
+		}
+		logResponse(status, githubAction)
 		w.WriteHeader(status)
 		if err := browserPageTemplate.Execute(w, p); err != nil {
 			slog.ErrorContext(r.Context(), "browser_setup_render_failed", "reason", "template_failed")
@@ -424,8 +444,13 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.Retry = r.Method == http.MethodGet
 		render(503)
 	}
-	if r.URL.Path != "/setup" && r.URL.Path != "/setup/lookup" && r.URL.Path != "/setup/owner" && r.URL.Path != "/setup/welcome" {
+	if r.URL.Path != "/setup" && r.URL.Path != "/setup/lookup" && r.URL.Path != "/setup/owner" && r.URL.Path != "/setup/welcome" && !icon {
 		http.NotFound(w, r)
+		return
+	}
+	if icon && r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "This address accepts GET requests only.", http.StatusMethodNotAllowed)
 		return
 	}
 	p.ReadOnly = h.Final
@@ -624,7 +649,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failed(err)
 		return
 	}
-	if r.Method == "GET" && r.URL.Path == "/setup" {
+	if r.Method == "GET" && (r.URL.Path == "/setup" || icon) {
 		p.view()
 		if p.Onboarding != "" && p.Selected && !p.WorkspaceReady && !p.Attention && !h.Final {
 			onboarding := Handler{Parameters: h.Parameters, Now: h.Now}
@@ -689,6 +714,14 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				p.Message = p.GitHub.Message
 				render(status)
+				return
+			}
+			if icon && p.GitHub.InstallURL != "" {
+				// Setup authorization resumes the saved App's optional icon
+				// page, with this installation's approved identity.
+				p.GitHub.Browser = true
+				logResponse(http.StatusOK, "offer_icon")
+				onboarding.render(branding.WithInstallation(r.Context(), p.Identity.installation()), w, http.StatusOK, p.GitHub)
 				return
 			}
 		}
@@ -832,5 +865,5 @@ func SetupInstallation(r *http.Request, parameters Parameters, now time.Time) (b
 	if err := ReadSetup(r.Context(), parameters, "identity", &identity); err != nil {
 		return branding.Installation{}, err
 	}
-	return branding.Installation{Account: identity.Account, Region: identity.Region, Administrator: identity.Admin.Login}, nil
+	return identity.installation(), nil
 }

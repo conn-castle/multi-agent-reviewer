@@ -167,24 +167,6 @@
         throw new Error("invalid_response");
       if (onboarding && next.dataset.onboarding !== "true")
         throw new Error("invalid_response");
-      // Only the explicit post-creation bridge can continue automatically.
-      // The normal installation status always waits for the user's action.
-      if (onboarding && response.ok && next.dataset.navigate) {
-        const target = new URL(next.dataset.navigate);
-        if (
-          target.origin !== "https://github.com" ||
-          target.username ||
-          target.password ||
-          target.search ||
-          target.hash ||
-          !/^\/apps\/[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?\/installations\/new$/.test(
-            target.pathname,
-          )
-        )
-          throw new Error("invalid_destination");
-        location.replace(target.href);
-        return;
-      }
       const nextEstimate = next.querySelector("#finish-estimate");
       const heading = () =>
         document.getElementById("setup-status-title")?.textContent.trim();
@@ -217,19 +199,47 @@
           current.querySelector("#finish-estimate")?.dataset.started ||
         (!response.ok && !automatic)
       ) {
-        // Keep keyboard focus on the same control when it still exists.
-        // Only the user's own action moves it; automatic changes are
-        // announced instead.
-        const focused = document.activeElement?.id;
+        // Keep keyboard focus on the same control when it still exists,
+        // found by id or, without one, as the only element with the same
+        // tag, text and link. Focus the new step's heading when the replaced
+        // view held focus, or when a requested check shows a new step
+        // (Safari doesn't focus a clicked link). Otherwise automatic changes
+        // are announced and never take focus.
+        const focused = document.activeElement;
+        const held = current.contains(focused);
+        const nextHeading = next
+          .querySelector("#setup-status-title")
+          ?.textContent.trim();
+        const same = held
+          ? [...next.querySelectorAll(focused.tagName)].filter(
+              (element) =>
+                element.textContent === focused.textContent &&
+                element.getAttribute("href") === focused.getAttribute("href"),
+            )
+          : [];
         current.replaceWith(next);
-        if (form || (!response.ok && !automatic)) {
-          const target =
-            next.querySelector("#setup-status-title") ??
-            next.querySelector("#action-feedback");
-          target?.setAttribute("tabindex", "-1");
-          target?.focus({ preventScroll: true });
-        } else if (focused)
-          document.getElementById(focused)?.focus({ preventScroll: true });
+        const control =
+          (focused?.id && document.getElementById(focused.id)) ||
+          (!focused?.id && same.length === 1 ? same[0] : undefined);
+        // The page made a heading or notice focusable; its server copy isn't.
+        if (
+          control &&
+          focused.hasAttribute("tabindex") &&
+          !control.hasAttribute("tabindex")
+        )
+          control.setAttribute("tabindex", focused.getAttribute("tabindex"));
+        const target =
+          form || (!response.ok && !automatic)
+            ? (next.querySelector("#setup-status-title") ??
+              next.querySelector("#action-feedback"))
+            : !control && (held || (!automatic && nextHeading !== before))
+              ? next.querySelector("#setup-status-title")
+              : undefined;
+        if (target) {
+          target.setAttribute("tabindex", "-1");
+          target.focus({ preventScroll: true });
+        } else if (control && control !== document.activeElement)
+          control.focus({ preventScroll: true });
       }
       // Continue from this response's clock before the next paint.
       if (nextEstimate) sampleClock(nextEstimate);
@@ -240,12 +250,13 @@
       // speaks step changes only, never routine checks.
       const after = heading();
       const announcement = document.getElementById("status-announcement");
-      // Submissions and requested failures already move focus to the heading.
+      // A focused heading is already spoken; announce other step changes.
       if (
         announcement &&
         after &&
         after !== before &&
         !form &&
+        document.activeElement?.id !== "setup-status-title" &&
         (response.ok || automatic)
       )
         announcement.textContent = after;

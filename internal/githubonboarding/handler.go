@@ -4,6 +4,7 @@ package githubonboarding
 import (
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,7 @@ var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
 var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · MAR installation</title>{{template "brand-head"}}{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css">{{if .Waiting}}<script src="/setup/status.js" defer></script><noscript><meta http-equiv="refresh" content="5"></noscript>{{end}}</head><body>
 {{template "journey-header"}}
-<main data-onboarding="true" data-state="{{.Title}}-{{.Waiting}}-{{.Attention}}" data-poll="{{.Waiting}}" data-poll-url="{{.PollURL}}"{{if .Navigate}} data-navigate="{{.Navigate}}"{{end}}>
+<main data-onboarding="true" data-state="{{.Title}}-{{.Waiting}}-{{.Attention}}" data-poll="{{.Waiting}}" data-poll-url="{{.PollURL}}">
 <section aria-labelledby="journey-title">{{template "journey-intro"}}{{template "journey-context" .Installation}}<div class="panel">{{template "journey-steps" .Steps}}
 <section class="current" aria-labelledby="setup-status-title"><p class="step-label">Step 2 of 3 · Connect GitHub</p>
 <h2 id="setup-status-title">{{if .Waiting}}<span class="spinner" aria-hidden="true"></span>{{end}}{{.Title}}</h2><p class="description">{{.Message}}</p>
@@ -41,9 +42,12 @@ var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html
 {{if .Waiting}}<p class="wait">Allow about a minute for this check. This page checks AWS every 5 seconds.</p><p class="quiet-note" id="long-wait" hidden>This is taking longer than expected. You can check your installation status without creating another App.</p><div class="status-footer"><p class="muted" id="last-checked">Checked {{.CheckedAt}} · Updates automatically</p><a class="text-button" id="refresh-status" href="{{.PollURL}}" data-refresh>↻ Refresh status</a></div>{{end}}
 {{if and .Attention .Browser}}<div class="actions"><a class="button" href="/setup">Review installation status →</a></div>{{end}}
 {{if .Action}}<p>GitHub asks you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials go directly to your AWS installation; you won’t download or copy them. You can change the App name on GitHub.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><div class="actions"><button type="submit">Create GitHub App →</button></div></form>{{end}}
-{{if .InstallURL}}<div class="actions"><a class="button" href="{{.InstallURL}}">Install the App and choose repositories →</a></div><p class="quiet-note">{{if .Browser}}GitHub brings you back here after approval. MAR verifies the connection automatically.{{else}}After approving access on GitHub, return to your installer to follow progress.{{end}}</p>{{end}}</section>
-{{if .LogoSettingsURL}}<details><summary>Set the App logo</summary><p><a href="/assets/github-app-logo.png" download="multi-agent-reviewer.png">Download the approved logo</a>, then open <a href="{{.LogoSettingsURL}}" target="_blank" rel="noopener noreferrer">this App’s settings</a>. Under Display information, upload the PNG and choose Set new avatar. Use <code>#ffffff</code> for the badge background.</p><p>GitHub requires this upload after App creation; it is not part of the manifest.</p></details>{{end}}
-<details class="help"><summary>Need help?</summary><p>{{if .Browser}}Open your <a href="/setup">installation status</a> to review progress or resume saved setup. Your GitHub App is retained; don’t create another one.{{else}}Return to the installer command to review progress or resume saved setup.{{end}} Closing this page doesn’t cancel AWS work.</p></details></div></section></main><p id="status-announcement" class="sr-only" role="status" aria-live="polite"></p>{{template "journey-footer"}}</body></html>` + branding.Templates + branding.Journey))
+{{if .InstallURL}}{{if .Browser}}{{template "github-icon" .}}{{else}}<div class="actions"><a class="button" href="{{.InstallURL}}">Install the App and choose repositories →</a></div><p class="quiet-note">After approving access on GitHub, return to your installer to follow progress.</p>{{end}}{{end}}</section>
+{{if and .LogoSettingsURL (not .Browser)}}<details><summary>Set the App logo</summary>{{template "github-icon-steps" .}}<p>GitHub requires this upload after App creation; it is not part of the manifest.</p></details>{{end}}
+<details class="help"><summary>Need help?</summary><p>{{if .Browser}}Open your <a href="/setup">installation status</a> to review progress or resume saved setup. Your GitHub App is retained; don’t create another one.{{else}}Return to the installer command to review progress or resume saved setup.{{end}} Closing this page doesn’t cancel AWS work.</p></details></div></section></main><p id="status-announcement" class="sr-only" role="status" aria-live="polite"></p>{{template "journey-footer"}}</body></html>` + githubIconHTML + branding.Templates + branding.Journey))
+
+//go:embed icon.html
+var githubIconHTML string
 
 type Parameters interface {
 	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
@@ -188,14 +192,6 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.reject(w, r, level, status, route, state, offerErr, view)
 			return
 		}
-		if browser && view.InstallURL != "" {
-			if r.Header.Get("X-MAR-Status") == "1" {
-				view.Navigate = view.InstallURL
-			} else {
-				http.Redirect(w, r, view.InstallURL, http.StatusSeeOther)
-				return
-			}
-		}
 		h.render(r.Context(), w, status, view)
 	case "/github/manifest/callback":
 		h.callback(w, r, req)
@@ -245,7 +241,12 @@ func (h Handler) offer(ctx context.Context, req Request, browser bool) (page, in
 			if req.OwnerType == "Organization" {
 				settings = "https://github.com/organizations/" + url.PathEscape(req.Owner) + "/settings/apps/" + url.PathEscape(slug)
 			}
-			return page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: settings}, 200, nil
+			view := page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: settings}
+			if browser {
+				view.Title = "Add MAR’s icon to your reviews."
+				view.Message = "Your GitHub App is ready. GitHub doesn’t let us set its icon automatically, but you can add MAR’s icon to appear beside its PR reviews."
+			}
+			return view, 200, nil
 		}
 		return page{Title: "Preparing your GitHub connection.", Message: "Your GitHub App has been created. AWS is saving and verifying the connection.", Waiting: true, Browser: browser}, 200, nil
 	}
@@ -469,8 +470,8 @@ type page struct {
 	Waiting                                                                     bool
 	Browser, Attention                                                          bool
 	// Saved reports canonical App credentials without an attempt to finish.
-	Saved                               bool
-	PollURL, Navigate, UserAction, Next string
+	Saved                     bool
+	PollURL, UserAction, Next string
 }
 
 // Steps places every GitHub App page in the Connect GitHub step.
@@ -487,7 +488,7 @@ func (h Handler) render(ctx context.Context, w http.ResponseWriter, status int, 
 		p.UserAction = "None. Keep this page open."
 		p.Next = "Choose repositories on GitHub once AWS finishes checking your App."
 		if p.Browser {
-			p.Next = "This page will take you to GitHub to choose repositories, then bring you back to finish setup."
+			p.Next = "Add MAR’s reviewer icon or skip it, then choose repositories on GitHub."
 		}
 	}
 	w.WriteHeader(status)

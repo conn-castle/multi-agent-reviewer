@@ -200,6 +200,124 @@ func TestBrowserSetupRecoveryStates(t *testing.T) {
 	}
 }
 
+func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
+	now := time.Now()
+	token := strings.Repeat("s", 43)
+	state := strings.Repeat("a", 43)
+	admin := management.User{ID: 77, Login: "admin", Type: "User"}
+	for _, tc := range []struct {
+		name     string
+		owner    Owner
+		settings string
+		expires  time.Time
+	}{
+		{"personal", Owner{ID: 77, Login: "admin", Type: "User"}, "https://github.com/settings/apps/mar-test", now.Add(time.Hour)},
+		{"organization", Owner{ID: 42, Login: "example-org", Type: "Organization"}, "https://github.com/organizations/example-org/settings/apps/mar-test", now.Add(time.Hour)},
+		// Setup authorization resumes the saved App after its request expires.
+		{"expired request", Owner{ID: 42, Login: "example-org", Type: "Organization"}, "https://github.com/organizations/example-org/settings/apps/mar-test", now.Add(-time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &connectSSM{values: map[string]string{}}
+			for key, value := range map[string]any{
+				"identity":   BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: admin, Release: strings.Repeat("a", 64)},
+				"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
+				"selection":  tc.owner,
+				"progress":   BrowserProgress{Phase: "connecting_github", Message: "Preparing GitHub setup"},
+				"onboarding": state,
+			} {
+				if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, _ := json.Marshal(Request{State: state, Owner: tc.owner.Login, OwnerType: tc.owner.Type, OwnerID: tc.owner.ID, Admin: admin.Login, AdminID: admin.ID, AppName: "MAR test", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: tc.expires})
+			p.values[path(state, "request")] = string(raw)
+			p.values[path(state, "complete")] = "mar-test"
+			workflow, final := "RUNNING", false
+			icon := func(method string, cookie bool) *httptest.ResponseRecorder {
+				h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Final: final, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: workflow}, nil }}
+				r := httptest.NewRequest(method, "https://customer.example/setup/icon", nil)
+				if cookie {
+					r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				return w
+			}
+			toStatus := func(w *httptest.ResponseRecorder) bool {
+				return w.Code == http.StatusSeeOther && w.Header().Get("Location") == "/setup"
+			}
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(logctx.NewJSONLogger(&logs))
+			defer slog.SetDefault(old)
+			// Saving credentials isn't finished: the status page reports it.
+			if w := icon("GET", true); !toStatus(w) {
+				t.Fatalf("Icon page offered before AWS verified the saved App: %d", w.Code)
+			}
+			p.values[path(state, "ready")] = "mar-test"
+			w := icon("GET", true)
+			body := w.Body.String()
+			// The redirect and the icon page are logged with the status page's fields.
+			records := logRecords(t, &logs, "browser_setup_response")
+			if len(records) != 2 {
+				t.Fatalf("Icon requests logged %d responses, want 2", len(records))
+			}
+			for i, want := range []struct {
+				status float64
+				action string
+			}{{http.StatusSeeOther, "saving_credentials"}, {http.StatusOK, "offer_icon"}} {
+				record := records[i]
+				if record["route"] != "/setup/icon" || record["response_status"] != want.status || record["github_action"] != want.action {
+					t.Errorf("Icon response %d logged %v", i, record)
+				}
+				for _, field := range []string{"authorized", "selected", "phase", "workflow_status", "workflow_active", "github_link_ready", "workspace_ready", "finish_requested"} {
+					if _, ok := record[field]; !ok {
+						t.Errorf("Icon response %d log is missing %s", i, field)
+					}
+				}
+			}
+			for _, want := range []string{"Add MAR’s icon to your reviews.", "Step 2 of 3 · Connect GitHub", tc.settings, `href="https://github.com/apps/mar-test/installations/new">Continue to GitHub →`, `href="https://github.com/apps/mar-test/installations/new">Skip for now →`, "123456789012", `data-poll="false"`} {
+				if w.Code != http.StatusOK || !strings.Contains(body, want) {
+					t.Errorf("Authorized icon page missing %q (status %d)", want, w.Code)
+				}
+			}
+			if strings.Contains(body, `name="manifest"`) {
+				t.Error("Icon page offered App creation")
+			}
+			// A failed or definitive answer is shown with its status, never
+			// replaced by a redirect to a page that may then look ready.
+			saved := p.values[path(state, "request")]
+			p.failGet = map[string]string{path(state, "request"): "ThrottlingException"}
+			if w := icon("GET", true); w.Code != http.StatusServiceUnavailable || w.Header().Get("Location") != "" || !strings.Contains(w.Body.String(), "Installation state could not be checked.") || strings.Contains(w.Body.String(), "installations/new") {
+				t.Fatalf("Unavailable setup state was not reported on the icon request: %d", w.Code)
+			}
+			p.failGet = nil
+			mismatched, _ := json.Marshal(Request{State: state, Owner: "other-owner", OwnerType: tc.owner.Type, OwnerID: tc.owner.ID, Admin: admin.Login, AdminID: admin.ID, AppName: "MAR test", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: tc.expires})
+			p.values[path(state, "request")] = string(mismatched)
+			if w := icon("GET", true); w.Code != http.StatusConflict || w.Header().Get("Location") != "" || !strings.Contains(w.Body.String(), "doesn’t match this installation") || strings.Contains(w.Body.String(), "installations/new") {
+				t.Fatalf("Mismatched setup request was not reported on the icon request: %d", w.Code)
+			}
+			p.values[path(state, "request")] = saved
+			// Without this browser's setup authorization, after the dashboard
+			// replaced setup, or once work stopped, nothing is offered here.
+			if w := icon("GET", false); !toStatus(w) || strings.Contains(w.Body.String(), "installations/new") {
+				t.Fatalf("Unauthorized icon request was answered: %d", w.Code)
+			}
+			if w := icon("POST", true); w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET" {
+				t.Fatalf("Icon page accepted %d for POST", w.Code)
+			}
+			workflow = "FAILED"
+			if w := icon("GET", true); !toStatus(w) {
+				t.Fatalf("Stopped setup offered the icon page: %d", w.Code)
+			}
+			workflow, final = "RUNNING", true
+			if w := icon("GET", true); !toStatus(w) {
+				t.Fatalf("Read-only setup offered the icon page: %d", w.Code)
+			}
+		})
+	}
+}
+
 func TestBrowserSetupClaimUsesOneExpirationSnapshot(t *testing.T) {
 	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 	token := strings.Repeat("s", 43)
@@ -300,8 +418,8 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	expired.ExpiresAt = now.Add(-time.Minute)
 	expiredRaw, _ := json.Marshal(expired)
 	p.values[path(state, "request")] = string(expiredRaw)
-	if w := request("GET"); w.Code != 200 || !strings.Contains(w.Body.String(), `href="https://github.com/apps/mar-test/installations/new"`) || strings.Contains(w.Body.String(), `name="manifest"`) {
-		t.Fatalf("Expired request with a saved App did not resume repository selection: %d", w.Code)
+	if w := request("GET"); w.Code != 200 || !strings.Contains(w.Body.String(), `href="/setup/icon">Continue GitHub setup →`) || strings.Contains(w.Body.String(), `name="manifest"`) {
+		t.Fatalf("Expired request with a saved App did not resume GitHub setup: %d", w.Code)
 	}
 	delete(p.values, path(state, "complete"))
 	delete(p.values, path(state, "ready"))

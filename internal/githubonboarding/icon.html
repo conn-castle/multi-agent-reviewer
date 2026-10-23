@@ -1,0 +1,21 @@
+{{define "github-icon-steps"}}
+<ol class="app-icon-instructions">
+  <li><a href="/assets/github-app-logo.png" download="mar-reviewer-icon.png">Download the MAR icon</a><p>Save the image to your computer.</p></li>
+  <li><a href="{{.LogoSettingsURL}}" target="_blank" rel="noopener noreferrer">Open your GitHub App’s settings ↗</a><p>Opens in a new tab. Under <strong>Display information</strong>, choose <strong>Upload a logo</strong> and select the downloaded image. Keep the full image when cropping, then choose <strong>Set new avatar</strong>. Set <strong>Badge background color</strong> to <code>#ffffff</code> (white).</p></li>
+</ol>
+{{end}}
+{{define "github-icon"}}
+<div class="app-icon-intro">
+  <figure class="app-icon-preview">
+    <img src="/assets/github-app-logo.png" width="112" height="112" alt="Recommended MAR reviewer icon">
+    <figcaption>Icon preview</figcaption>
+  </figure>
+  <p><strong>Optional</strong><br>You can skip this and use GitHub’s default icon. Reviews work either way.</p>
+</div>
+{{template "github-icon-steps" .}}
+<p class="quiet-note">After uploading, return to this tab and continue to choose which repositories MAR can review.</p>
+<div class="actions app-icon-actions">
+  <a class="button" href="{{.InstallURL}}">Continue to GitHub →</a>
+  <a class="text-button" href="{{.InstallURL}}">Skip for now →</a>
+</div>
+{{end}}
