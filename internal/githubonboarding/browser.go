@@ -8,8 +8,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -137,8 +139,12 @@ type browserPage struct {
 	Region          string
 	// ReadOnly hides setup forms once the full management function serves.
 	ReadOnly bool
-	// Running is the running installer execution's ARN, if any.
+	// Running is the running installer execution's ARN, if any, and Started
+	// AWS's start time for the reported execution.
 	Running string
+	Started time.Time
+	// Now is this response's clock, which the page's estimate continues from.
+	Now time.Time
 	// Retry marks a transient status read failure on a GET, which keeps
 	// automatic refresh going (also without JavaScript).
 	Retry bool
@@ -152,6 +158,12 @@ type browserPage struct {
 	CanChooseOwner                                                   bool
 	Heading, Description, Action, Next, WaitLabel, StepLabel         string
 	Steps                                                            []branding.Step
+	// Estimate shows Finish setup's time-only estimate for the running
+	// execution; EstimateNote is its text without JavaScript.
+	Estimate                     bool
+	EstimateSeconds              int
+	EstimateNote                 string
+	EstimateStarted, EstimateNow int64
 }
 
 // githubConnected identifies phases that no longer need setup-link authority.
@@ -332,6 +344,19 @@ func (p *browserPage) view() {
 		p.Heading = "Resume GitHub setup."
 	}
 	p.Steps, p.StepLabel = branding.Steps(current, done), branding.StepLabel(current, done)
+	// Finish setup's elapsed time is measured from AWS's start of the running
+	// execution, so reloads keep it and a retry starts over. It is a time
+	// estimate only: AWS completion is shown solely by its report.
+	p.Estimate = p.Deploying && p.Active && p.Running != "" && !p.Started.IsZero()
+	if p.Estimate {
+		measured := branding.InstallTimings().Completing
+		budget := time.Duration(measured) * 1500 * time.Millisecond
+		p.EstimateSeconds, p.EstimateStarted, p.EstimateNow = measured, p.Started.UnixMilli(), p.Now.UnixMilli()
+		p.EstimateNote = fmt.Sprintf("Usually about %d–%d minutes", (measured+59)/60, int(math.Ceil(budget.Minutes())))
+		if p.Now.Sub(p.Started) >= budget {
+			p.EstimateNote = "Taking longer than estimated · Still checking AWS"
+		}
+	}
 }
 
 //go:embed browser.html
@@ -366,7 +391,8 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p.Authorized {
 			p.Installation = branding.Installation{Account: p.Identity.Account, Region: p.Identity.Region, Administrator: p.Identity.Admin.Login}
 		}
-		p.CheckedAt = h.now().UTC().Format("15:04:05 UTC")
+		p.Now = h.now()
+		p.CheckedAt = p.Now.UTC().Format("15:04:05 UTC")
 		p.ResponseStatus = status
 		p.FormError = status >= 400 && r.Method == http.MethodPost && p.Authorized && !p.Selected && (p.Progress.Phase == "connect_github" || p.Progress.Phase == "connecting_github")
 		p.recoveryLinks()
@@ -441,7 +467,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			failed(err)
 			return
 		}
-		status, p.Running, p.Execution = build.State, build.Running, build.Execution
+		status, p.Running, p.Execution, p.Started = build.State, build.Running, build.Execution, build.StartedAt
 		p.Active = status == "RUNNING"
 		if status == "FAILED" || status == "TIMED_OUT" || status == "ABORTED" {
 			p.WorkflowStatus = status

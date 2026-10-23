@@ -60,6 +60,9 @@ test.beforeAll(async () => {
     } else if (path === "/styles.css") {
       response.writeHead(200, { "Content-Type": "text/css" });
       response.end(styles);
+    } else if (/^\/fonts\/(inter-variable\.ttf|sora-variable\.ttf|STIXTwoText-Regular\.otf)$/.test(path)) {
+      response.writeHead(200, { "Content-Type": path.endsWith(".otf") ? "font/otf" : "font/ttf" });
+      response.end(readFileSync(join(root, "website/public", path.slice(1))));
     } else if (path === "/account") {
       response.writeHead(200, { "Content-Type": "text/html" });
       response.end(
@@ -299,14 +302,15 @@ for (const width of [1280, 390]) {
         height: avatar.height,
         dx: Math.abs((text.left + text.right - avatar.left - avatar.right) / 2),
         dy: Math.abs((text.top + text.bottom - avatar.top - avatar.bottom) / 2),
-        nameFits: name.scrollWidth <= name.clientWidth,
+        // Long names may truncate; the accessible button keeps the full name.
+        nameSingleLine: name.scrollHeight <= name.clientHeight,
       };
     });
     expect(geometry.width).toBe(32);
     expect(geometry.height).toBe(32);
     expect(geometry.dx).toBeLessThan(1);
     expect(geometry.dy).toBeLessThan(1);
-    expect(geometry.nameFits).toBe(true);
+    expect(geometry.nameSingleLine).toBe(true);
     await openProfile(page);
     await trigger.click();
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
@@ -1031,4 +1035,82 @@ for (const reconnectStatus of ["pending", "connection_incomplete"]) test(`a prev
   const table = page.getByRole("table", { name: "AWS installations" });
   await expect(table).toContainText("Personal AWS");
   await expect(page.getByRole("link", { name: "Clean up setup", exact: true })).toHaveCount(0);
+});
+
+for (const width of [1280, 390]) test("attention preserves completed steps and recovery follows live progress ("+width+"px)", async ({ page }) => {
+  await page.setViewportSize({ width, height: 844 });
+  await page.clock.install();
+  const saved = {
+    ...installation, status: "unlinked", aws_stage: "needs_attention", cleanup_available: true,
+    selection: { administrator: { id: 77, login: "setup-admin" }, awsAccountId: "012345678901", region: "us-east-1" },
+    created_at: "2026-10-23T12:00:00Z",
+  };
+  await savedInstallations(page, [saved]);
+  let progress = {
+    stage: "needs_attention", reason: "review_infrastructure_failed", completed_steps: 2,
+    sequence: 6, observed_at: new Date().toISOString(), received_at: new Date().toISOString(),
+  };
+  await page.route("**/api/account/installations/*/progress", r => r.fulfill({ json: { progress, server_time: new Date().toISOString() } }));
+  await page.goto(origin + "/account#installations");
+  // The row and the details agree on where recovery is.
+  await expect(page.getByRole("link", { name: "View recovery steps →", exact: true })).toHaveAttribute("href", "/install?installation=" + saved.id + "&step=continue");
+  await page.getByRole("button", { name: /^Needs attention\. View details/ }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator(".installation-progress-steps .complete")).toHaveCount(2);
+  await expect(dialog.locator(".installation-progress-steps .blocked")).toContainText("Finish setup");
+  await expect(dialog.getByRole("heading", { name: "Review resources need attention" })).toBeVisible();
+  await expect(dialog.getByText("Your dashboard and GitHub connection are ready.", { exact: false })).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: "Your next step", exact: true })).toBeVisible();
+  // The next step names where recovery actually is, not this dialog.
+  await expect(dialog.locator(".installation-recovery-next")).toContainText("Open ContinueSetup from your AWS setup stack Outputs");
+  await expect(dialog.getByText(/Retry Finish setup once it’s fixed and any rollback ends/)).toBeVisible();
+  await expect(dialog.getByRole("link", { name: "View recovery steps →", exact: true })).toHaveAttribute("href", "/install?installation=" + saved.id + "&step=continue");
+  await expect(dialog.getByRole("link", { name: "View recovery steps →", exact: true })).toBeInViewport();
+  await expect(dialog.locator(".installation-recovery-next")).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: join(root, ".agent-layer/tmp/installation-progress-preview", "attention-"+width+".png"), fullPage: true });
+  // An old report keeps its confirmed steps but gives no stale retry advice.
+  progress = { ...progress, received_at: new Date(Date.now() - 240000).toISOString() };
+  await page.clock.runFor(15001);
+  await expect(dialog.getByRole("heading", { name: "Waiting for a fresh AWS update", exact: true })).toBeVisible();
+  await expect(dialog.locator(".installation-progress-steps .complete")).toHaveCount(2);
+  await expect(dialog.locator(".installation-recovery-next")).toContainText("Open ContinueSetup from your AWS setup stack Outputs to check the current state, and follow its instructions before any retry.");
+  await expect(dialog.locator(".installation-recovery-next")).not.toContainText("Retry Finish setup");
+  await dialog.getByRole("button", { name: "Refresh status", exact: true }).focus();
+  progress = { ...progress, stage: "completing", reason: undefined, sequence: 7, received_at: new Date().toISOString() };
+  await page.clock.runFor(15001);
+  await expect(dialog.locator("#installation-progress-title")).toHaveText("Finishing AWS setup");
+  await expect(dialog.locator(".installation-progress-steps .complete")).toHaveCount(2);
+  await expect(dialog.locator(".installation-progress-steps .blocked")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Refresh status", exact: true })).toBeFocused();
+  await expect(dialog.getByRole("button", { name: "Refresh status", exact: true })).toHaveText("↻ Refresh status");
+  progress = { ...progress, stage: "aws_complete", sequence: 8, completed_steps: 3 };
+  await page.clock.runFor(15001);
+  await expect(dialog.locator("#installation-progress-title")).toHaveText("AWS setup complete");
+  await expect(dialog.locator(".installation-progress-steps .complete")).toHaveCount(3);
+  // The account page has no verified dashboard link; it opens the guide.
+  await expect(dialog.getByRole("link", { name: "Open installation →", exact: true })).toBeInViewport();
+  await page.screenshot({ path: join(root, ".agent-layer/tmp/installation-progress-preview", "complete-"+width+".png"), fullPage: true });
+  // The row agrees: no unfinished-setup cleanup or Continue setup after completion.
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.getByRole("link", { name: "Open installation →", exact: true })).toHaveAttribute("href", "/install?installation=" + saved.id + "&step=continue");
+  await expect(page.getByRole("link", { name: "Continue setup →", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Clean up setup", exact: true })).toHaveCount(0);
+});
+
+test("a disconnected installation shows its current connection, not its earlier AWS completion", async ({ page }) => {
+  const saved = {
+    ...installation, status: "disconnected", aws_stage: "aws_complete",
+    selection: { administrator: { id: 77, login: "setup-admin" }, awsAccountId: "012345678901", region: "us-east-1" },
+  };
+  await savedInstallations(page, [saved]);
+  const now = new Date().toISOString();
+  await page.route("**/api/account/installations/*/progress", r => r.fulfill({ json: { progress: { stage: "aws_complete", completed_steps: 3, sequence: 9, observed_at: now, received_at: now }, server_time: now } }));
+  await page.goto(origin + "/account#installations");
+  await page.getByRole("button", { name: /^Disconnected\. View details/ }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator(".installation-progress-steps .complete")).toHaveCount(3);
+  await expect(dialog.getByText("MAR account: Disconnected", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Linked automatically", { exact: false })).toHaveCount(0);
+  await expect(dialog.getByRole("link", { name: "Manage installation →", exact: true })).toBeVisible();
 });

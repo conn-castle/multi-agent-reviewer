@@ -86,7 +86,7 @@ def verify(state):
             raise RuntimeError("Existing application could not be inspected") from None
     else:
         if application.get("Stacks"):
-            return pause(c, "application_exists", "An application already exists without this setup identity. Use its existing dashboard; automatic adoption is blocked.")
+            return pause(c, "application_exists", "An application already exists without this setup identity. Open its dashboard from the MultiAgentReviewer stack's Outputs → ManagementUrl; automatic adoption is blocked.")
         return pause(c, "application_inspection_invalid", "AWS did not establish application absence. Inspect CloudFormation access before resuming; automatic identity adoption is blocked.")
     token = download_token(c)
     if token is None:

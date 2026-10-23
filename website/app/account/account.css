@@ -1947,7 +1947,7 @@
 
 .account-workspace .installation-progress-steps {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   list-style: none;
   padding: 0;
   margin: 26px 0;
@@ -2018,25 +2018,17 @@
   .installation-step-status {
   color: var(--coral);
 }
-.account-workspace .installation-next-label {
-  display: block;
-  font-size: 12px;
-  font-weight: 500;
-  color: #795119;
-  margin-bottom: 6px;
-}
 .account-workspace .installation-progress-dialog .dialog-actions {
-  position: sticky;
-  bottom: -30px;
+  flex-shrink: 0;
   background: white;
-  padding-bottom: 16px;
-  margin-bottom: -16px;
-  z-index: 1;
+  padding-top: 16px;
+  margin-top: 16px;
 }
 @media (max-width: 600px) {
   .account-workspace .installation-progress-steps {
     grid-template-columns: 1fr;
-    gap: 16px;
+    gap: 12px;
+    margin: 18px 0;
   }
   .account-workspace .installation-progress-steps li {
     flex-direction: row;
@@ -2057,12 +2049,13 @@
   }
   .account-workspace .installation-modal-context {
     grid-template-columns: 1fr 1fr;
+    margin: 12px 0;
+    padding: 12px 0;
   }
   .account-workspace .installation-modal-context > div:last-child {
     grid-column: 1/-1;
   }
   .account-workspace .installation-progress-dialog .dialog-actions {
-    bottom: -22px;
     padding-top: 14px;
     gap: 8px;
   }
@@ -2179,4 +2172,71 @@
 .account-workspace button.journey-text-button:hover {
   background: none;
   color: var(--ink);
+}
+
+.account-workspace .installation-recovery-next {
+  border-top: 1px solid #e6d9c4;
+  margin-top: 18px;
+  padding-top: 16px;
+}
+.account-workspace .installation-recovery-next h3 {
+  font: 600 14px/1.5 var(--sans);
+  margin: 0 0 7px;
+}
+.account-workspace
+  .installation-progress-steps
+  .blocked
+  .installation-step-circle {
+  color: #795119;
+  border-color: #c7a66e;
+  background: #fcf5e9;
+  font-weight: 600;
+}
+.account-workspace
+  .installation-progress-steps
+  .blocked
+  .installation-step-status {
+  color: #795119;
+}
+/* The installation guide marks a stopped step like the account details do. */
+.install-wizard .journey-milestones li.blocked .journey-step-number {
+  color: #795119;
+  border-color: #c7a66e;
+  background: #fcf5e9;
+  font-weight: 600;
+}
+.install-wizard .journey-milestones li.blocked small {
+  color: #795119;
+}
+
+@media (max-width: 600px) {
+  .account-workspace .installation-progress-dialog .dialog-actions {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+  .account-workspace .installation-progress-dialog .dialog-actions button {
+    width: auto;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+  .account-workspace .installation-progress-dialog .dialog-actions .button {
+    width: auto;
+    flex: 1;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+}
+
+.account-workspace .installation-progress-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.account-workspace .installation-progress-dialog .dialog-header {
+  flex-shrink: 0;
+}
+.account-workspace .installation-dialog-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }

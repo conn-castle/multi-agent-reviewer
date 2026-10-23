@@ -1,0 +1,236 @@
+{
+  "dashboard_deployment_failed": {
+    "completed": 0,
+    "title": "Your AWS dashboard needs attention",
+    "summary": "AWS could not finish creating the dashboard and webhook.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the error and logs, then resume Prepare AWS."
+  },
+  "github_connection_failed": {
+    "completed": 1,
+    "title": "GitHub setup needs attention",
+    "summary": "Your AWS dashboard is ready. MAR could not finish verifying the GitHub App connection; your saved account and App are kept.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs to resume Connect GitHub with your saved App."
+  },
+  "review_infrastructure_failed": {
+    "completed": 2,
+    "title": "Review resources need attention",
+    "summary": "Your dashboard and GitHub connection are ready. AWS could not finish the review resources.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs. Retry Finish setup once it’s fixed and any rollback ends."
+  },
+  "account_connection_failed": {
+    "completed": 2,
+    "title": "The MAR account link needs attention",
+    "summary": "Your AWS resources and GitHub connection are ready. The automatic link to your MAR account has not been confirmed.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs and follow Retry the automatic account connection."
+  },
+  "lambda_quota_insufficient": {
+    "completed": 0,
+    "title": "AWS needs more Lambda capacity",
+    "summary": "This region needs at least 10 available unreserved Lambda concurrency slots before installation can continue.",
+    "next": "Raise the region’s Lambda concurrency quota, then resume from ContinueSetup in your AWS setup stack Outputs."
+  },
+  "download_expired": {
+    "completed": 0,
+    "title": "Installation download access expired",
+    "summary": "Your AWS work and saved configuration are kept.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs to renew download access and resume."
+  },
+  "build_capacity_exceeded": {
+    "completed": 0,
+    "title": "AWS could not start the installation build",
+    "summary": "CodeBuild capacity or the account's concurrent-build quota was exceeded.",
+    "next": "Check CodeBuild capacity and quota, then resume from ContinueSetup in your AWS setup stack Outputs."
+  },
+  "build_access_denied": {
+    "completed": 0,
+    "title": "AWS denied installation build access",
+    "summary": "The installation workflow could not start its CodeBuild project.",
+    "next": "Check the workflow role’s CodeBuild access, then resume from ContinueSetup in your AWS setup stack Outputs."
+  },
+  "build_timed_out": {
+    "completed": 0,
+    "title": "The AWS installation build timed out",
+    "summary": "The build reached its time limit, including any time spent queued.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the run and build logs, then resume."
+  },
+  "build_failed": {
+    "completed": 0,
+    "title": "The AWS installation build needs attention",
+    "summary": "AWS could not start or confirm the installation build.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the run and build details, then resume."
+  },
+  "build_project_missing": {
+    "completed": 0,
+    "title": "AWS could not find the installation build",
+    "summary": "The installation’s CodeBuild project is missing.",
+    "next": "Check the setup stack, then open ContinueSetup from its Outputs for the recovery steps."
+  },
+  "build_configuration_invalid": {
+    "completed": 0,
+    "title": "AWS rejected the installation build settings",
+    "summary": "CodeBuild rejected the installation build configuration.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs to check the build project, then resume."
+  },
+  "identity_mismatch": {
+    "completed": 0,
+    "title": "Saved setup details don’t match AWS approval",
+    "summary": "The saved identity differs from the account, administrator or release approved in AWS. The approved administrator and release stay fixed.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs and inspect the setup records before any retry. Don’t replace the administrator or release."
+  },
+  "identity_conflict": {
+    "completed": 0,
+    "title": "Another setup identity exists",
+    "summary": "AWS already holds a different identity for this setup. The original AWS approval stays fixed.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs and inspect the setup records before any retry. Contact MAR support if they don’t match."
+  },
+  "application_exists": {
+    "completed": 0,
+    "title": "MAR already exists in this AWS account",
+    "summary": "An existing MAR application was found without this setup’s identity, so this setup won’t adopt it.",
+    "next": "Open the existing MultiAgentReviewer stack’s Outputs → ManagementUrl in AWS. Don’t resume this setup or create another GitHub App."
+  },
+  "application_inspection_invalid": {
+    "completed": 0,
+    "title": "AWS couldn’t check for an existing installation",
+    "summary": "AWS didn’t confirm whether MAR already exists in this account, so automatic setup is blocked.",
+    "next": "Check CloudFormation access, then open ContinueSetup from your AWS setup stack Outputs and follow its recovery steps."
+  },
+  "profile_invalid": {
+    "completed": 0,
+    "title": "The administrator profile couldn’t be verified",
+    "summary": "MAR returned a profile that doesn’t match the AWS approval, so administrator verification is blocked. This installation keeps its fixed, AWS-approved administrator.",
+    "next": "Contact MAR support before resuming."
+  },
+  "github_response_invalid": {
+    "completed": 0,
+    "title": "The administrator profile couldn’t be verified",
+    "summary": "MAR received an invalid public GitHub profile, so administrator verification is blocked. This installation keeps its fixed, AWS-approved administrator.",
+    "next": "Contact MAR support before resuming."
+  },
+  "connection_proof_conflict": {
+    "completed": 0,
+    "title": "MAR couldn’t confirm the original account link",
+    "summary": "This setup’s link to your MAR account couldn’t be confirmed. Keep your existing AWS resources.",
+    "next": "Contact MAR support. Don’t create another GitHub App or repeatedly resume."
+  },
+  "connection_binding": {
+    "completed": 0,
+    "title": "MAR couldn’t confirm the original account link",
+    "summary": "This setup’s link to your MAR account couldn’t be confirmed. Keep your existing AWS resources.",
+    "next": "Contact MAR support. Don’t create another GitHub App or repeatedly resume."
+  },
+  "connection_aws_identity": {
+    "completed": 0,
+    "title": "AWS couldn’t verify this setup’s account",
+    "summary": "MAR couldn’t verify this setup in the selected AWS account and region.",
+    "next": "Check the account’s regional AWS identity access, then open ContinueSetup from your AWS setup stack Outputs to resume."
+  },
+  "connection_aws_unavailable": {
+    "completed": 0,
+    "title": "AWS identity verification was unavailable",
+    "summary": "MAR couldn’t verify this setup with AWS within the automatic retries. Your AWS work is kept.",
+    "next": "After service recovery, open ContinueSetup from your AWS setup stack Outputs and follow its recovery steps."
+  },
+  "github_configuration": {
+    "completed": 0,
+    "title": "MAR’s GitHub profile service is unavailable",
+    "summary": "Administrator verification can’t run until MAR repairs its configuration. Your AWS work is kept.",
+    "next": "Contact MAR support, then resume once it’s repaired."
+  },
+  "github_not_found": {
+    "completed": 0,
+    "title": "The approved GitHub administrator wasn’t found",
+    "summary": "The AWS-approved administrator’s GitHub account couldn’t be found. This installation keeps its fixed, AWS-approved administrator.",
+    "next": "Check the original account and AWS approval with MAR support."
+  },
+  "github_bot": {
+    "completed": 0,
+    "title": "The approved GitHub identity is a bot",
+    "summary": "Installation needs a personal GitHub administrator. This installation keeps its fixed, AWS-approved administrator.",
+    "next": "Check the original AWS approval with MAR support."
+  },
+  "github_organization": {
+    "completed": 0,
+    "title": "The approved GitHub identity is an organization",
+    "summary": "Installation needs a personal GitHub administrator. This installation keeps its fixed, AWS-approved administrator.",
+    "next": "Check the original AWS approval with MAR support."
+  },
+  "github_retry_unusable": {
+    "completed": 0,
+    "title": "GitHub didn’t give a usable retry time",
+    "summary": "Automatic administrator checks are paused. Your AWS work is kept.",
+    "next": "After GitHub recovers, open ContinueSetup from your AWS setup stack Outputs and follow its recovery steps."
+  },
+  "github_limit": {
+    "completed": 0,
+    "title": "The administrator check ran out of retries",
+    "summary": "The required retry couldn’t fit within temporary authorization or the automatic attempt budget. Your AWS work is kept.",
+    "next": "Later, open ContinueSetup from your AWS setup stack Outputs to renew access if needed and resume."
+  },
+  "vendor_limit": {
+    "completed": 0,
+    "title": "The administrator check ran out of retries",
+    "summary": "The required retry couldn’t fit within temporary authorization or the automatic attempt budget. Your AWS work is kept.",
+    "next": "Later, open ContinueSetup from your AWS setup stack Outputs to renew access if needed and resume."
+  },
+  "github_unavailable": {
+    "completed": 0,
+    "title": "The administrator check couldn’t finish",
+    "summary": "GitHub or MAR service availability, or download access, couldn’t be confirmed. Your AWS work is kept.",
+    "next": "After service recovery, open ContinueSetup from your AWS setup stack Outputs to renew access if needed and resume."
+  },
+  "download_unavailable": {
+    "completed": 0,
+    "title": "The administrator check couldn’t finish",
+    "summary": "GitHub or MAR service availability, or download access, couldn’t be confirmed. Your AWS work is kept.",
+    "next": "After service recovery, open ContinueSetup from your AWS setup stack Outputs to renew access if needed and resume."
+  },
+  "profile_unavailable": {
+    "completed": 0,
+    "title": "The administrator check couldn’t finish",
+    "summary": "GitHub or MAR service availability, or download access, couldn’t be confirmed. Your AWS work is kept.",
+    "next": "After service recovery, open ContinueSetup from your AWS setup stack Outputs to renew access if needed and resume."
+  },
+  "download_binding": {
+    "completed": 0,
+    "title": "Download access doesn’t match this installation",
+    "summary": "Download access must belong to the original installation and release.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs to renew access for this installation. Contact MAR support if it persists."
+  },
+  "preflight_unavailable": {
+    "completed": 0,
+    "title": "AWS couldn’t finish the administrator check",
+    "summary": "The installation workflow couldn’t complete its preflight. Your AWS work is kept.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the workflow logs and recovery steps."
+  },
+  "administrator_verification_failed": {
+    "completed": 0,
+    "title": "MAR couldn’t verify the approved administrator",
+    "summary": "The GitHub administrator approved for this installation couldn’t be verified. This installation keeps its fixed, AWS-approved administrator.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the run and build logs and recovery steps."
+  },
+  "release_download_failed": {
+    "completed": 0,
+    "title": "Installation files couldn’t be downloaded",
+    "summary": "AWS couldn’t download the private installation files.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the run and build logs and recovery steps."
+  },
+  "release_verification_failed": {
+    "completed": 0,
+    "title": "Installation files failed verification",
+    "summary": "MAR stopped before deploying files that didn’t pass verification.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the run and build logs. Contact MAR support if it persists."
+  },
+  "release_cache_failed": {
+    "completed": 0,
+    "title": "Verified files couldn’t be saved in AWS",
+    "summary": "The verified installation files couldn’t be saved in your AWS account.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the run and build logs and recovery steps."
+  },
+  "setup_state_unavailable": {
+    "completed": 0,
+    "title": "Saved setup state couldn’t be accessed",
+    "summary": "AWS couldn’t read or save this installation’s setup state.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the run and build logs and recovery steps."
+  }
+}

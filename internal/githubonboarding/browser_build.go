@@ -130,7 +130,12 @@ func submitBuild(ctx context.Context, client BrowserBuilds, machine string, reco
 // BuildStatus is the installer workflow's state. While an execution runs,
 // Running is that execution's ARN, the identity installer progress records,
 // so a new run can be told apart from the one that reported a stop.
-type BuildStatus struct{ State, Running, Execution string }
+// StartedAt is AWS's start time for the reported (running or newest)
+// execution, so elapsed time survives reloads and resets for each new run.
+type BuildStatus struct {
+	State, Running, Execution string
+	StartedAt                 time.Time
+}
 
 func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters, store management.ConnectionStore, release string) (BuildStatus, error) {
 	machine, err := workflow(ctx, p)
@@ -159,7 +164,7 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 				return BuildStatus{}, fail("setup_workflow_invalid", "AWS returned invalid installation workflow history", nil)
 			}
 			if execution.Status == types.ExecutionStatusRunning {
-				return BuildStatus{State: "RUNNING", Running: aws.ToString(execution.ExecutionArn)}, nil
+				return BuildStatus{State: "RUNNING", Running: aws.ToString(execution.ExecutionArn), StartedAt: *execution.StartDate}, nil
 			}
 			if filter == types.ExecutionStatusRunning {
 				return BuildStatus{}, fail("setup_workflow_invalid", "AWS returned a non-running execution for active installation work", nil)
@@ -216,7 +221,7 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 			return BuildStatus{}, fail("setup_workflow_invalid", "Installation execution has no start time", nil)
 		}
 		if execution.Status == types.ExecutionStatusRunning {
-			return BuildStatus{State: "RUNNING", Running: id}, nil
+			return BuildStatus{State: "RUNNING", Running: id, StartedAt: *execution.StartDate}, nil
 		}
 		if newest == nil || execution.StartDate.After(*newest.StartDate) {
 			newest = execution
@@ -233,7 +238,7 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 	}
 	switch newest.Status {
 	case types.ExecutionStatusSucceeded, types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
-		return BuildStatus{State: string(newest.Status), Execution: aws.ToString(newest.ExecutionArn)}, nil
+		return BuildStatus{State: string(newest.Status), Execution: aws.ToString(newest.ExecutionArn), StartedAt: *newest.StartDate}, nil
 	default:
 		return BuildStatus{}, fail("setup_workflow_invalid", "AWS returned an unknown installation execution state", nil)
 	}

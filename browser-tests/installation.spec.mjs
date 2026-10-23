@@ -13,6 +13,8 @@ let server,
   currentView = "initial",
   failReads = false,
   dashboardServed = false,
+  // MAR's clock in served pages, when a test advances it.
+  serverTime,
   submittedOrigin;
 test.beforeAll(async () => {
   mkdirSync(join(root, ".agent-layer/tmp"), { recursive: true });
@@ -119,7 +121,14 @@ test.beforeAll(async () => {
         "Content-Type": "text/html; charset=utf-8",
       },
     );
-    response.end(views[currentView]);
+    response.end(
+      serverTime === undefined
+        ? views[currentView]
+        : String(views[currentView]).replace(
+            /data-server-time="\d+"/,
+            `data-server-time="${serverTime}"`,
+          ),
+    );
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   origin = `http://127.0.0.1:${server.address().port}`;
@@ -404,6 +413,68 @@ test("final setup keeps following AWS after the full function replaces bootstrap
   ).toHaveAttribute("href", "/");
   await page.waitForTimeout(6000);
   expect(new URL(page.url()).pathname).toBe("/setup");
+  currentView = "initial";
+});
+
+test("Finish setup's estimate counts from AWS's start through checks and reloads without replacing the page", async ({
+  page,
+}) => {
+  currentView = "deploying";
+  failReads = false;
+  dashboardServed = false;
+  const html = String(views.deploying);
+  const rendered = Number(html.match(/data-server-time="(\d+)"/)[1]);
+  const started = Number(html.match(/data-started="(\d+)"/)[1]);
+  await page.clock.install({ time: rendered });
+  await page.goto(`${origin}/setup`);
+  const remaining = page.locator("#finish-estimate [data-estimate-remaining]");
+  const bar = page.getByRole("progressbar", {
+    name: "Creating resources for reviews",
+  });
+  // AWS started Finish setup a minute before this page was served.
+  await expect(remaining).toHaveText("About 13 min remaining");
+  await expect(bar).toHaveAttribute("aria-valuenow", "11");
+  await expect(bar).toHaveAttribute(
+    "aria-valuetext",
+    "Time estimate only; waiting for AWS confirmation",
+  );
+  await page.evaluate(() => {
+    window.firstView = document.querySelector("main");
+  });
+  // Automatic checks report the same step; the countdown continues from
+  // MAR's clock in each response (here a minute ahead of this device's), not
+  // from a replaced view.
+  serverTime = started + 620_000;
+  await page.clock.fastForward(500_000);
+  await expect(remaining).toHaveText("About 4 min remaining");
+  await expect(bar).toHaveAttribute("aria-valuenow", "87");
+  await expect(page.locator("#last-checked")).toContainText(
+    "Updates automatically",
+  );
+  expect(
+    await page.evaluate(() => document.querySelector("main") === window.firstView),
+  ).toBe(true);
+  // Past the budget, it says so and never reaches 100%.
+  serverTime = started + 900_000;
+  await page.clock.fastForward(340_000);
+  await expect(remaining).toHaveText(
+    "Taking longer than estimated · Still checking AWS",
+  );
+  await expect(bar).toHaveAttribute("aria-valuenow", "98");
+  // A reload keeps AWS's start rather than starting over.
+  await page.reload();
+  await expect(remaining).toHaveText(
+    "Taking longer than estimated · Still checking AWS",
+  );
+  await expect(bar).toHaveAttribute("aria-valuenow", "98");
+  // Only AWS's completion report finishes the step; the estimate goes away.
+  currentView = "final-complete";
+  await page.getByRole("link", { name: "↻ Refresh status", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Your AWS resources are ready.", exact: true }),
+  ).toBeVisible();
+  await expect(page.locator("#finish-estimate")).toHaveCount(0);
+  serverTime = undefined;
   currentView = "initial";
 });
 

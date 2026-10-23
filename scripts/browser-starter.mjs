@@ -68,6 +68,10 @@ export function browserStarter() {
   }});
   const code = name => {
     const source = asset('control.py') + '\n' + asset(name);
+    if (name === 'status.py') {
+      const reasons = JSON.parse(fs.readFileSync(new URL('../internal/branding/assets/installation-failures.json', import.meta.url), 'utf8'));
+      return 'PUBLIC_FAILURE_REASONS = set(' + JSON.stringify(Object.keys(reasons)) + ')\n' + source;
+    }
     if (name !== 'progress.py') return source;
     const shared = fs.readFileSync(new URL('../internal/branding/assets/journey.css', import.meta.url), 'utf8');
     const setup = fs.readFileSync(new URL('../internal/githubonboarding/setup.css', import.meta.url), 'utf8');

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -120,7 +121,7 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 		accepted = id
 	}
 	// The running execution's identity is reported with its state.
-	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "RUNNING", Running: accepted}) {
+	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "RUNNING", Running: accepted, StartedAt: *api.executions[accepted].StartDate}) {
 		t.Fatalf("accepted work hidden after lost response: %+v %v", status, err)
 	}
 	if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err != nil {
@@ -132,7 +133,7 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 	for _, execution := range api.executions {
 		execution.Status = types.ExecutionStatusFailed
 	}
-	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "FAILED", Execution: accepted}) {
+	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "FAILED", Execution: accepted, StartedAt: *api.executions[accepted].StartDate}) {
 		t.Fatalf("pre-worker failure hidden: %+v %v", status, err)
 	}
 	if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err != nil {
@@ -288,5 +289,76 @@ func TestUnconfirmedBrowserStartReconcilesSameExecutionThroughHTTP(t *testing.T)
 	h.ServeHTTP(result, post)
 	if result.Code != 303 || len(api.executions) != 1 || len(api.names) != 2 || api.names[0] != api.names[1] {
 		t.Fatalf("reconciliation did not reuse the same immutable execution: HTTP %d, names %v", result.Code, api.names)
+	}
+}
+
+// Finish setup's estimate is measured from AWS's start of the running
+// execution: a reload keeps it, a retry starts over, and it is never shown for
+// a stopped or completed run.
+func TestFinishSetupEstimateFollowsTheRunningExecution(t *testing.T) {
+	now := time.Date(2026, 10, 23, 13, 0, 0, 0, time.UTC)
+	release, token := strings.Repeat("a", 64), strings.Repeat("s", 43)
+	prefix := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":"
+	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	for key, value := range map[string]any{
+		"workflow":  testInstallMachine,
+		"identity":  BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
+		"attempt":   BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(24 * time.Hour).Unix()},
+		"selection": Owner{ID: 42, Login: "example-org", Type: "Organization"},
+		"complete":  release,
+		"progress":  BrowserProgress{Phase: "failed", Execution: prefix + "complete-1", Release: release, Message: "Installation stopped."},
+	} {
+		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{
+		prefix + "complete-1": {ExecutionArn: aws.String(prefix + "complete-1"), StartDate: aws.Time(now.Add(-time.Hour)), Status: types.ExecutionStatusFailed},
+	}}
+	store := &buildStore{records: map[string]management.Record{}}
+	clock := now
+	h := BrowserSetup{Parameters: p, Now: func() time.Time { return clock }, Status: func(ctx context.Context) (BuildStatus, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
+	get := func() string {
+		r := httptest.NewRequest(http.MethodGet, "https://customer.example/setup", nil)
+		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("setup page HTTP %d: %s", w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	if body := get(); !strings.Contains(body, "Setup needs attention") || strings.Contains(body, `id="finish-estimate"`) {
+		t.Fatalf("stopped Finish setup showed an estimate: %s", body)
+	}
+	retryStart := now.Add(-2 * time.Minute)
+	api.executions[prefix+"complete-2"] = &sfn.DescribeExecutionOutput{ExecutionArn: aws.String(prefix + "complete-2"), StartDate: aws.Time(retryStart), Status: types.ExecutionStatusRunning}
+	estimate := func(body string) string {
+		_, after, found := strings.Cut(body, `<div class="journey-wait" id="finish-estimate"`)
+		if !found || !strings.Contains(body, "Finishing setup in AWS.") {
+			t.Fatalf("running Finish setup has no estimate: %s", body)
+		}
+		block, _, _ := strings.Cut(after, "</div></div>")
+		return block
+	}
+	block := estimate(get())
+	for _, want := range []string{fmt.Sprintf(`data-started="%d"`, retryStart.UnixMilli()), fmt.Sprintf(`data-server-time="%d"`, now.UnixMilli()), `data-measured="540"`, "Usually about 9–14 minutes", "Time estimate only"} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("retry estimate lacks %q (not from the retry's AWS start?): %s", want, block)
+		}
+	}
+	// A later reload past the 810-second budget keeps the same start and says
+	// so, without claiming completion.
+	clock = retryStart.Add(811 * time.Second)
+	block = estimate(get())
+	if !strings.Contains(block, fmt.Sprintf(`data-started="%d"`, retryStart.UnixMilli())) || !strings.Contains(block, "Taking longer than estimated · Still checking AWS") || strings.Contains(block, "Usually about") {
+		t.Fatalf("overrun estimate after reload: %s", block)
+	}
+	api.executions[prefix+"complete-2"].Status = types.ExecutionStatusSucceeded
+	if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "complete", Execution: prefix + "complete-2", Release: release}, true); err != nil {
+		t.Fatal(err)
+	}
+	if body := get(); !strings.Contains(body, "Your AWS resources are ready.") || strings.Contains(body, `id="finish-estimate"`) || strings.Contains(body, "spinner") {
+		t.Fatalf("completed setup kept an estimate: %s", body)
 	}
 }

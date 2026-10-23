@@ -189,6 +189,70 @@ test("returning without the original AWS tab gives resume choices without a gues
 });
 
 
+test("recovery guide keeps confirmed steps, names the setup stack, and shows Finish setup's usual range through a retry and reload",async({page})=>{
+ const state=await api(page);state.saved=true;
+ const report=(stage,extra)=>{const now=new Date().toISOString();state.progress={stage,sequence:(state.progress?.sequence??0)+1,observed_at:now,received_at:now,...extra};};
+ report("needs_attention",{reason:"review_infrastructure_failed",completed_steps:2});
+ await page.goto(`${origin}/install?installation=${id}&step=continue`);
+ const steps=page.getByRole("list",{name:"Installation progress"}),refresh=page.getByRole("button",{name:"Refresh status",exact:true});
+ // The same completed and blocked steps and reason as the account details.
+ await expect(page.getByRole("heading",{name:"Review resources need attention",exact:true})).toBeVisible();
+ await expect(steps.getByText("Complete",{exact:true})).toHaveCount(2);
+ await expect(steps.locator("li.blocked")).toContainText("Finish setup");
+ await expect(steps.locator("li.blocked")).toContainText("Needs attention");
+ await expect(page.getByText("Step 3 of 3 · Finish setup",{exact:true})).toBeVisible();
+ await expect(page.getByText("Open ContinueSetup from your AWS setup stack Outputs. Retry Finish setup once it’s fixed and any rollback ends.",{exact:true})).toBeVisible();
+ await expect(page.getByRole("link",{name:"Open the setup stack in AWS ↗",exact:true})).toHaveAttribute("href",/^https:\/\/us-east-1\.console\.aws\.amazon\.com\/cloudformation\//);
+ // An old report keeps the last confirmed steps.
+ state.progress={...state.progress,received_at:new Date(Date.now()-240000).toISOString()};
+ await refresh.click();
+ await expect(page.getByRole("heading",{name:"Waiting for a fresh AWS update",exact:true})).toBeVisible();
+ await expect(steps.getByText("Complete",{exact:true})).toHaveCount(2);
+ // It asks for a current check in AWS, not the old report's retry.
+ await expect(page.getByText("The last report, more than three minutes old, needed attention. Open ContinueSetup from your AWS setup stack Outputs to check the current state, and follow its instructions before any retry.",{exact:true})).toBeVisible();
+ await expect(page.getByRole("link",{name:"Open the setup stack in AWS ↗",exact:true})).toBeVisible();
+ await expect(page.getByText(/Retry Finish setup|does not mean installation failed/)).toHaveCount(0);
+ // The retry keeps them; this page can't see the AWS execution's start, so it
+ // shows only the usual range, also after a reload.
+ report("completing",{completed_steps:2});
+ await refresh.click();
+ for(const reloaded of [false,true]){
+  if(reloaded)await page.reload();
+  await expect(page.getByRole("heading",{name:"Finishing setup in AWS.",exact:true})).toBeVisible();
+  await expect(steps.getByText("Complete",{exact:true})).toHaveCount(2);
+  await expect(steps.locator("li.blocked")).toHaveCount(0);
+  await expect(page.getByText("Usually about 9–14 minutes",{exact:true})).toBeVisible();
+  await expect(page.getByRole("progressbar")).toHaveCount(0);
+ }
+});
+
+for(const [reason,title,action] of [
+ // An unknown or private code reaches MAR without a reason.
+ [undefined,"Prepare AWS needs attention","Open ContinueSetup from your AWS setup stack Outputs and follow its recovery steps before any retry."],
+ ["application_exists","MAR already exists in this AWS account","Open the existing MultiAgentReviewer stack’s Outputs → ManagementUrl in AWS. Don’t resume this setup or create another GitHub App."],
+ ["connection_proof_conflict","MAR couldn’t confirm the original account link","Contact MAR support. Don’t create another GitHub App or repeatedly resume."],
+])test(`${reason ?? "an unreported reason"} sends the guide to its safe recovery, not a resume`,async({page})=>{
+ const state=await api(page);state.saved=true;
+ const now=new Date().toISOString();state.progress={stage:"needs_attention",...(reason&&{reason}),sequence:1,observed_at:now,received_at:now};
+ await page.goto(`${origin}/install?installation=${id}&step=continue`);
+ await expect(page.getByRole("heading",{name:title,exact:true})).toBeVisible();
+ const steps=page.getByRole("list",{name:"Installation progress"});
+ await expect(steps.getByText("Complete",{exact:true})).toHaveCount(0);
+ await expect(steps.locator("li.blocked")).toContainText("Prepare AWS");
+ await expect(steps.getByText("Not complete",{exact:true})).toHaveCount(2);
+ const guidance=page.locator(".journey-guidance");
+ await expect(guidance.getByText(action,{exact:true})).toBeVisible();
+ await expect(guidance).not.toContainText(/resume Prepare AWS|then resume|choose Resume/i);
+ await expect(page.getByRole("button",{name:/resume/i})).toHaveCount(0);
+ const setupStack=page.getByRole("link",{name:"Open the setup stack in AWS ↗",exact:true});
+ if(reason==="application_exists"){
+  // The existing application's own stack, never the paused setup stack.
+  await expect(page.getByRole("link",{name:"Open the MultiAgentReviewer stack in AWS ↗",exact:true})).toHaveAttribute("href","https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks?filteringText=MultiAgentReviewer&filteringStatus=active&viewNested=true");
+  await expect(setupStack).toHaveCount(0);
+  await expect(guidance).toContainText("This setup stays paused and doesn’t change the existing installation.");
+ }else await expect(setupStack).toBeVisible();
+});
+
 test("signed-out retry returns through sign-in to the same saved setup without starting another",async({page})=>{
  const state=await api(page);state.saved=true;let signedIn=false;
  await page.route("**/api/account",r=>signedIn?r.fallback():r.fulfill({status:401,json:{error:"sign_in_required",message:"Sign in to continue."}}));

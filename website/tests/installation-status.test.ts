@@ -302,6 +302,46 @@ finally:fixture.doCleanups()
       resealed,
       "older reports change nothing",
     );
+    // Losing a build must not erase AWS/GitHub milestones. A retry and a
+    // subsequent generic failure also keep the last confirmed steps.
+    assert.equal(
+      (await send({ ...report, stage: "confirm_installation", sequence: 5 }))
+        .status,
+      200,
+    );
+    const stopped = {
+      ...report,
+      stage: "needs_attention",
+      sequence: 6,
+      reason: "review_infrastructure_failed",
+    };
+    assert.equal((await send(stopped)).status, 200);
+    view = await (await get()).json();
+    assert.equal(view.progress.completed_steps, 2);
+    assert.equal(view.progress.reason, "review_infrastructure_failed");
+    assert.equal(
+      (await send({ ...stopped, reason: "account_connection_failed" })).status,
+      409,
+    );
+    assert.equal(
+      (await send({ ...stopped, reason: "private log with arn:aws:..." }))
+        .status,
+      400,
+    );
+    assert.equal(
+      (await send({ ...report, completed_steps: 3, sequence: 7 })).status,
+      400,
+    );
+    assert.equal(
+      (await send({ ...report, stage: "installing", sequence: 7 })).status,
+      200,
+    );
+    assert.equal(
+      (await send({ ...report, stage: "needs_attention", sequence: 8 })).status,
+      200,
+    );
+    assert.equal((await (await get()).json()).progress.completed_steps, 2);
+
     now += 9 * 3600_000;
     const complete = {
       ...report,

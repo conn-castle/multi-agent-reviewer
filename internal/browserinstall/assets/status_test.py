@@ -17,6 +17,7 @@ class Status(unittest.TestCase):
         self.aws = self.fixture.aws
         base = Path(__file__).parent
         self.mod = types.ModuleType("status")
+        self.mod.PUBLIC_FAILURE_REASONS = set(json.loads((base.parent.parent/"branding/assets/installation-failures.json").read_text()))
         exec(compile((base/"control.py").read_text()+"\n"+(base/"status.py").read_text(), "status", "exec"), self.mod.__dict__)
         self.get = self.aws.get_parameter
         self.versions = {}
@@ -68,6 +69,31 @@ class Status(unittest.TestCase):
         self.mod.write("bootstrap-outcome", {"installation": self.c["installation"], "release": "b"*64, "handoff": handoff}, True)
         self.mod.handler({},None)
         self.assertNotIn("handoff", self.vendor.call_args.args[1])
+
+    def test_failure_reports_safe_recovery_reason_without_private_logs(self):
+        self.mod.progress("failed", "PRIVATE stack error and URL", self.c["release"], reason="review_infrastructure_failed")
+        self.mod.handler({}, None)
+        body = self.vendor.call_args.args[1]
+        self.assertEqual(body["stage"], "needs_attention")
+        self.assertEqual(body["reason"], "review_infrastructure_failed")
+        self.assertNotIn("PRIVATE", json.dumps(body))
+        # Preflight's do-not-resume pauses keep their specific recovery.
+        for reason in ["application_exists", "connection_proof_conflict"]:
+            self.mod.progress("paused", "PRIVATE stack name and support detail", self.c["release"], reason=reason)
+            self.mod.handler({}, None)
+            body = self.vendor.call_args.args[1]
+            self.assertEqual((body["stage"], body["reason"]), ("needs_attention", reason))
+            self.assertNotIn("PRIVATE", json.dumps(body))
+        # An automatic administrator-check retry carries its reason while
+        # installing; only a stop reports one.
+        self.mod.progress("waiting_github", "PRIVATE retry detail", self.c["release"], reason="github_unavailable")
+        self.mod.handler({}, None)
+        body = self.vendor.call_args.args[1]
+        self.assertEqual(body["stage"], "installing")
+        self.assertNotIn("reason", body)
+        self.mod.progress("failed", "PRIVATE detail", self.c["release"], reason="PRIVATE error")
+        self.mod.handler({}, None)
+        self.assertNotIn("reason", self.vendor.call_args.args[1])
 
     def test_latest_progress_after_outage_and_terminal_ack_stops_schedule(self):
         self.state("installing",2)

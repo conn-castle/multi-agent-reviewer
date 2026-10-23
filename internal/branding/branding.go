@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,6 +24,33 @@ var assets embed.FS
 
 // brandAssets is the asset source ServeHTTP reads; tests substitute it.
 var brandAssets fs.ReadFileFS = assets
+
+// Timings are measured installation stage durations in seconds, shared with
+// the website's installation estimates (assets/install-timings.json).
+type Timings struct {
+	SetupStarted int `json:"setup_started"`
+	Installing   int `json:"installing"`
+	Completing   int `json:"completing"`
+}
+
+// installTimings is parsed once; an invalid embedded file is a build defect,
+// so the binary refuses to start rather than show a guessed estimate.
+var installTimings = func() Timings {
+	raw, err := assets.ReadFile("assets/install-timings.json")
+	if err != nil {
+		panic("branding: install-timings.json unavailable: " + err.Error())
+	}
+	var t Timings
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&t); err != nil || t.SetupStarted <= 0 || t.Installing <= 0 || t.Completing <= 0 {
+		panic(fmt.Sprintf("branding: install-timings.json is invalid: %v", err))
+	}
+	return t
+}()
+
+// InstallTimings reports the measured installation stage durations.
+func InstallTimings() Timings { return installTimings }
 
 // Templates adds the same favicon declarations to every HTML surface.
 const Templates = `{{define "brand-head"}}<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48"><link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">{{end}}`

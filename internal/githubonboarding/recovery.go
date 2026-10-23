@@ -70,7 +70,7 @@ func SetupFailureMessage(reason string) string {
 	case "download_binding", "identity_mismatch", "identity_conflict":
 		return "Saved installation details do not match the original AWS approval. Check the setup stack and keep the approved administrator and release."
 	case "application_exists":
-		return "MAR already exists in this AWS account. Use its existing dashboard; do not create another GitHub App."
+		return "MAR already exists in this AWS account. Open its dashboard from the MultiAgentReviewer stack’s Outputs → ManagementUrl; do not create another GitHub App."
 	case "application_inspection_invalid":
 		return "AWS could not confirm whether an installation already exists. Check CloudFormation access before resuming."
 	case "profile_invalid", "github_response_invalid":

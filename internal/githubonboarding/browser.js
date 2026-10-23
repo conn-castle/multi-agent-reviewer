@@ -17,6 +17,54 @@
     return url.pathname + url.search;
   };
   const notice = () => document.getElementById("action-feedback");
+  // Finish setup's time-only estimate, from AWS's start of the running
+  // execution. MAR's clock at the latest response advances by the larger of
+  // this page's monotonic and wall-clock elapsed time, as on the website, so a
+  // device clock offset cancels. It never reports AWS completion.
+  let clock;
+  let ticking;
+  const sampleClock = (estimate) => {
+    clock = {
+      server: Number(estimate.dataset.serverTime),
+      at: performance.now(),
+      wall: Date.now(),
+    };
+  };
+  function showEstimate() {
+    const estimate = document.getElementById("finish-estimate");
+    if (!estimate || !clock) {
+      clearInterval(ticking);
+      ticking = undefined;
+      return;
+    }
+    ticking ??= setInterval(showEstimate, 1000);
+    const measured = Number(estimate.dataset.measured);
+    const budget = measured * 1.5;
+    const now =
+      clock.server +
+      Math.max(0, performance.now() - clock.at, Date.now() - clock.wall);
+    const elapsed = Math.max(0, (now - Number(estimate.dataset.started)) / 1000);
+    const ratio = Math.min(
+      0.98,
+      elapsed <= measured * 0.75
+        ? elapsed / measured
+        : 0.75 +
+            0.23 *
+              Math.min(1, (elapsed - measured * 0.75) / (budget - measured * 0.75)),
+    );
+    const remaining = Math.max(0, Math.ceil(budget - elapsed));
+    estimate.querySelector("[data-estimate-remaining]").textContent =
+      remaining <= 0
+        ? "Taking longer than estimated · Still checking AWS"
+        : remaining > 60
+          ? `About ${Math.ceil(remaining / 60)} min remaining`
+          : `About ${Math.max(10, Math.ceil(remaining / 10) * 10)} sec remaining`;
+    const bar = estimate.querySelector(".journey-bar");
+    bar.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    // Sized while hidden, so a new view doesn't animate from empty.
+    bar.firstElementChild.style.width = `${ratio * 100}%`;
+    bar.hidden = false;
+  }
   const schedule = () => {
     clearTimeout(timer);
     if (document.querySelector("main")?.dataset.poll === "true")
@@ -137,6 +185,7 @@
         location.replace(target.href);
         return;
       }
+      const nextEstimate = next.querySelector("#finish-estimate");
       const heading = () =>
         document.getElementById("setup-status-title")?.textContent.trim();
       const before = heading();
@@ -162,6 +211,10 @@
         next.dataset.state !== current.dataset.state ||
         next.querySelector(".status")?.innerHTML !== current.querySelector(".status")?.innerHTML ||
         next.querySelector(".setup-status")?.innerHTML !== current.querySelector(".setup-status")?.innerHTML ||
+        // A new execution restarts the estimate; its countdown alone never
+        // replaces the view.
+        nextEstimate?.dataset.started !==
+          current.querySelector("#finish-estimate")?.dataset.started ||
         (!response.ok && !automatic)
       ) {
         // Keep keyboard focus on the same control when it still exists.
@@ -178,6 +231,9 @@
         } else if (focused)
           document.getElementById(focused)?.focus({ preventScroll: true });
       }
+      // Continue from this response's clock before the next paint.
+      if (nextEstimate) sampleClock(nextEstimate);
+      showEstimate();
       if (form) history.replaceState(null, "", "/setup");
       document.title = doc.title;
       // The announcer sits outside <main>, so it survives replacement; it
@@ -272,5 +328,8 @@
     )
       void update(statusPath(), undefined, true);
   });
+  const estimate = document.getElementById("finish-estimate");
+  if (estimate) sampleClock(estimate);
+  showEstimate();
   schedule();
 })();

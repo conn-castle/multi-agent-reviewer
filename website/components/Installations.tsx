@@ -1,8 +1,13 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { InstallationStage } from "../lib/installation-status";
+import type {
+  InstallationStage,
+  InstallationProgress as ProgressReport,
+} from "../lib/installation-status";
 import { readJSONResponse } from "../lib/client-response";
-import InstallationProgress from "./InstallationProgress";
+import InstallationProgress, {
+  installationAction,
+} from "./InstallationProgress";
 import {
   awsSetupConsoleURL,
   isInstallationSelection,
@@ -120,6 +125,30 @@ export default function Installations({
   const modal = useRef<HTMLDialogElement>(null);
   const progressModal = useRef<HTMLDialogElement>(null);
   const [viewing, setViewing] = useState<Installation | null>(null);
+  const viewingID = viewing?.id;
+  const updateViewedProgress = useCallback(
+    (progress: ProgressReport | null) => {
+      if (!progress || !viewingID) return;
+      setViewing((previous) =>
+        previous?.id === viewingID && previous.aws_stage !== progress.stage
+          ? { ...previous, aws_stage: progress.stage }
+          : previous,
+      );
+      setItems((previous) =>
+        previous.some(
+          (item) => item.id === viewingID && item.aws_stage !== progress.stage,
+        )
+          ? previous.map((item) =>
+              item.id === viewingID
+                ? { ...item, aws_stage: progress.stage }
+                : item,
+            )
+          : previous,
+      );
+    },
+    [viewingID],
+  );
+
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
@@ -144,8 +173,9 @@ export default function Installations({
     else modal.current?.close();
   }, [selected]);
   useEffect(() => {
-    if (viewing) progressModal.current?.showModal();
-    else progressModal.current?.close();
+    if (viewing && !progressModal.current?.open)
+      progressModal.current?.showModal();
+    else if (!viewing) progressModal.current?.close();
   }, [viewing]);
   async function save() {
     if (!selected || busy) return;
@@ -362,17 +392,19 @@ export default function Installations({
                             "pending",
                             "connection_incomplete",
                           ].includes(item.status)
-                            ? "Continue setup →"
+                            ? installationAction(item) + " →"
                             : "Manage →"}
                         </a>
-                        {item.cleanup_available && (
-                          <a
-                            className="installation-remove"
-                            href={`/install?installation=${item.id}&step=cleanup`}
-                          >
-                            Clean up setup
-                          </a>
-                        )}
+                        {/* Unfinished-setup cleanup ends once AWS reports completion. */}
+                        {item.cleanup_available &&
+                          item.aws_stage !== "aws_complete" && (
+                            <a
+                              className="installation-remove"
+                              href={`/install?installation=${item.id}&step=cleanup`}
+                            >
+                              Clean up setup
+                            </a>
+                          )}
                       </div>
                     </td>
                   </tr>
@@ -439,58 +471,57 @@ export default function Installations({
                 ×
               </button>
             </div>
-            {viewing.selection && (
-              <dl className="installation-modal-context">
-                <div>
-                  <dt>AWS account</dt>
-                  <dd>{viewing.selection.awsAccountId}</dd>
+            <div className="installation-dialog-body">
+              {viewing.selection && (
+                <dl className="installation-modal-context">
+                  <div>
+                    <dt>AWS account</dt>
+                    <dd>{viewing.selection.awsAccountId}</dd>
+                  </div>
+                  <div>
+                    <dt>Region</dt>
+                    <dd>{viewing.selection.region}</dd>
+                  </div>
+                  <div>
+                    <dt>GitHub setup admin</dt>
+                    <dd>
+                      {viewing.selection
+                        ? `@${viewing.selection.administrator.login}`
+                        : "Not recorded"}
+                    </dd>
+                  </div>
+                </dl>
+              )}
+              {viewing.selection && (
+                <InstallationProgress
+                  installation={viewing}
+                  onKnown={ignoreKnownProgress}
+                  onProgress={updateViewedProgress}
+                  showSteps
+                />
+              )}
+              {!["unlinked", "pending"].includes(viewing.status) && (
+                <div className="installation-connection-detail">
+                  <h3>MAR account connection</h3>
+                  <p>
+                    {viewing.status === "connected"
+                      ? "This installation is linked to your MAR account. Manage provider connections and review settings in your AWS dashboard."
+                      : viewing.status === "disconnected"
+                        ? "This installation is disconnected from your MAR account. Open your AWS dashboard and choose Connect MAR account to reconnect your existing installation."
+                        : viewing.status === "connection_incomplete"
+                          ? "The MAR account connection has not finished. Open your AWS dashboard to check the connection and complete the remaining steps."
+                          : "We could not determine this installation’s connection status. Open your existing AWS setup to check its current state."}
+                  </p>
                 </div>
-                <div>
-                  <dt>Region</dt>
-                  <dd>{viewing.selection.region}</dd>
-                </div>
-                <div>
-                  <dt>GitHub setup admin</dt>
-                  <dd>
-                    {viewing.selection
-                      ? `@${viewing.selection.administrator.login}`
-                      : "Not recorded"}
-                  </dd>
-                </div>
-              </dl>
-            )}
-            {viewing.selection && (
-              <InstallationProgress
-                installation={viewing}
-                onKnown={ignoreKnownProgress}
-                showSteps
-              />
-            )}
-            {!["unlinked", "pending"].includes(viewing.status) && (
-              <div className="installation-connection-detail">
-                <h3>MAR account connection</h3>
-                <p>
-                  {viewing.status === "connected"
-                    ? "This installation is linked to your MAR account. Manage provider connections and review settings in your AWS dashboard."
-                    : viewing.status === "disconnected"
-                      ? "This installation is disconnected from your MAR account. Open your AWS dashboard and choose Connect MAR account to reconnect your existing installation."
-                      : viewing.status === "connection_incomplete"
-                        ? "The MAR account connection has not finished. Open your AWS dashboard to check the connection and complete the remaining steps."
-                        : "We could not determine this installation’s connection status. Open your existing AWS setup to check its current state."}
-                </p>
-              </div>
-            )}
+              )}
+            </div>
             <div className="dialog-actions">
               <button onClick={() => setViewing(null)}>Close</button>
               <a
                 className="button primary"
                 href={`/install?installation=${viewing.id}&step=continue`}
               >
-                {["unlinked", "pending", "connection_incomplete"].includes(
-                  viewing.status,
-                )
-                  ? "Continue setup →"
-                  : "Manage installation →"}
+                {installationAction(viewing)} →
               </a>
             </div>
           </>

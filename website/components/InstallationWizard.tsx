@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActionIcon,
+  currentStateCheck,
+  installationAttention,
   installationSteps,
   WaitIcon,
   RefreshStatus,
@@ -16,7 +18,11 @@ import type {
   InstallationProgress as Progress,
   InstallationStage,
 } from "../lib/installation-status";
-import { awsSetupConsoleURL } from "../lib/installation-selection";
+import { confirmedInstallationSteps } from "../lib/installation-progress";
+import {
+  awsSetupConsoleURL,
+  awsStackConsoleURL,
+} from "../lib/installation-selection";
 import {
   openSetupHandoff,
   readLaunch,
@@ -52,6 +58,10 @@ type View = {
   next?: React.ReactNode;
   busy?: boolean;
   confirmed?: boolean;
+  // The current step stopped and needs attention.
+  blocked?: boolean;
+  // Recovery is in an existing application's stack, not this setup's.
+  existingApplication?: boolean;
 };
 
 function Journey({
@@ -68,31 +78,40 @@ function Journey({
         {journeySteps.map((label, index) => {
           const done = index < view.done;
           const active = index === view.current;
+          const blocked = active && !done && view.blocked;
           return (
             <li
               key={label}
-              className={[done && "done", active && "active"]
+              className={[
+                done && "done",
+                active && "active",
+                blocked && "blocked",
+              ]
                 .filter(Boolean)
                 .join(" ")}
               aria-current={active && !view.historical ? "step" : undefined}
             >
               <span className="journey-step-number" aria-hidden="true">
-                {done ? "✓" : index + 1}
+                {done ? "✓" : blocked ? "!" : index + 1}
               </span>
               <span>
                 {label}
                 <small>
                   {done
                     ? "Complete"
-                    : view.historical
-                      ? active
-                        ? "Last reported"
-                        : "Not confirmed"
-                      : active
-                        ? "In progress"
-                        : view.current === null && !finished
-                          ? "Not confirmed"
-                          : "Up next"}
+                    : blocked
+                      ? "Needs attention"
+                      : view.blocked && !active
+                        ? "Not complete"
+                        : view.historical
+                          ? active
+                            ? "Last reported"
+                            : "Not confirmed"
+                          : active
+                            ? "In progress"
+                            : view.current === null && !finished
+                              ? "Not confirmed"
+                              : "Up next"}
                 </small>
               </span>
             </li>
@@ -349,8 +368,9 @@ const ticketDestination = (ticket: Ticket) =>
     ? new URL(ticket.url).origin + "/"
     : ticket.url;
 
-// The current step for a fresh report, by reported stage.
-const reported: Record<InstallationStage, View> = {
+// The current step for a fresh report, by reported stage. Needs attention is
+// derived from its reason and retained checkpoint (attentionView).
+const reported: Record<Exclude<InstallationStage, "needs_attention">, View> = {
   setup_started: {
     current: 0,
     done: 0,
@@ -428,22 +448,37 @@ const reported: Record<InstallationStage, View> = {
     ),
     next: "Connect the required review providers in your workspace, then start your first review.",
   },
-  needs_attention: {
-    current: null,
-    done: 0,
-    title: "Installation needs attention",
-    description:
-      "AWS paused your installation. Keep your existing stacks and data.",
-    action: (
-      <>
-        Open the setup stack’s <strong>Outputs</strong> →{" "}
-        <strong>ContinueSetup</strong>, read the recovery action, fix the
-        problem and choose Resume.
-      </>
-    ),
-    next: "Installation stays paused until you resume it.",
-  },
 };
+
+// Keeps the confirmed steps and names the blocked one, as the account details
+// do. The next step names the real destination, the setup stack's
+// ContinueSetup output; this page holds no recovery authority itself.
+function reportedView(progress: Progress): View {
+  if (progress.stage === "needs_attention") {
+    const attention = installationAttention(progress);
+    // An existing application is never adopted; this setup isn't resumed.
+    const existingApplication = progress.reason === "application_exists";
+    return {
+      current: attention.blocked,
+      done: attention.done,
+      blocked: true,
+      existingApplication,
+      title: attention.title,
+      description: attention.summary,
+      action: attention.next,
+      next: existingApplication
+        ? "This setup stays paused and doesn’t change the existing installation."
+        : (attention.done ? "Completed steps are kept. " : "") +
+          "Installation stays paused until the issue is resolved.",
+    };
+  }
+  const view = reported[progress.stage];
+  // A retry keeps the steps AWS already confirmed.
+  return {
+    ...view,
+    done: Math.max(view.done, confirmedInstallationSteps(progress)),
+  };
+}
 
 // Follows the launched installation from live status. The private AWS setup
 // page opens only from the latest fresh report whose envelope verifies with
@@ -609,7 +644,7 @@ function LaunchedJourney({
   }, [installation.id, status.refresh, opening, assign]);
 
   const { progress, error, checked, clock } = status;
-  const last = progress ? reported[progress.stage] : null;
+  const last = progress ? reportedView(progress) : null;
   const setupStack = awsSetupConsoleURL(context.region);
   const stackLink = (
     <a
@@ -629,16 +664,22 @@ function LaunchedJourney({
     title,
     description,
   });
+  // A last report that needed attention is checked again in AWS, not retried.
+  const lastAttention = progress?.stage === "needs_attention";
   let view: View;
   if (error)
     view = historical(
       "Automatic status is unavailable",
-      "We could not refresh installation status. Updates will retry automatically; your AWS installation continues independently. Open ContinueSetup for current progress.",
+      lastAttention
+        ? `We could not refresh installation status, and the last report needed attention. ${currentStateCheck}`
+        : "We could not refresh installation status. Updates will retry automatically; your AWS installation continues independently. Open ContinueSetup for current progress.",
     );
   else if (status.stale)
     view = historical(
       "Waiting for a fresh AWS update",
-      "The last report is more than three minutes old. Open the setup stack in AWS to check its current state. A delayed update does not mean installation failed.",
+      lastAttention
+        ? `The last report, more than three minutes old, needed attention. ${currentStateCheck}`
+        : "The last report is more than three minutes old. Open the setup stack in AWS to check its current state. A delayed update does not mean installation failed.",
     );
   else if (!checked)
     view = {
@@ -751,7 +792,11 @@ function LaunchedJourney({
           progress?.stage === "completing") && (
           <StepEstimate
             stage={progress.stage}
-            started={status.phaseStartedAt}
+            // This page doesn't know when the Finish setup execution
+            // started, so it shows only the usual range.
+            started={
+              progress.stage === "completing" ? null : status.phaseStartedAt
+            }
             clock={clock}
             label={
               progress.stage === "completing"
@@ -767,10 +812,27 @@ function LaunchedJourney({
           </a>
         </div>
       ) : (
-        (stage === "needs_attention" || stage === "aws_complete") && (
-          // Without a dashboard this tab verified, these actions use the
-          // existing setup stack, never the sealed GitHub-setup handoff.
-          <div className="journey-actions">{stackLink}</div>
+        (stage === "needs_attention" ||
+          stage === "aws_complete" ||
+          ((error || status.stale) && lastAttention)) && (
+          // Without a dashboard this tab verified, these actions use a stack
+          // in AWS, never the sealed GitHub-setup handoff: an existing
+          // application's own stack for a fresh report naming one, otherwise
+          // the setup stack, where ContinueSetup shows the current state.
+          <div className="journey-actions">
+            {view.existingApplication ? (
+              <a
+                className="button secondary"
+                href={awsStackConsoleURL(context.region, "MultiAgentReviewer")}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open the MultiAgentReviewer stack in AWS ↗
+              </a>
+            ) : (
+              stackLink
+            )}
+          </div>
         )
       )}
       {handoff && (

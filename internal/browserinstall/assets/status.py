@@ -52,6 +52,8 @@ def deliver():
             download_hash = hashlib.sha256(token.encode()).hexdigest()
             key = base64.urlsafe_b64encode(hashlib.sha256(("mar-installation-status-v1\0" + download_hash).encode()).digest()).decode().rstrip("=")
             report = {"installation_id": c["installation"], "release_id": c["release"], "stage": STAGES[state["phase"]], "sequence": sequence, "observed_at": observed}
+            if state["phase"] in ("paused", "failed") and state.get("reason") in PUBLIC_FAILURE_REASONS:
+                report["reason"] = state["reason"]
             # Forward only the opaque browser-key envelope; MAR cannot read it.
             outcome = read("bootstrap-outcome")
             if outcome and outcome.get("installation") == c["installation"] and outcome.get("release") == c["release"] and isinstance(outcome.get("handoff"), str) and HANDOFF.fullmatch(outcome["handoff"]):

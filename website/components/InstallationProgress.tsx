@@ -6,6 +6,12 @@ import type {
 } from "../lib/installation-status";
 import type { Installation as ContinuingInstallation } from "./Installations";
 import { readJSONResponse } from "../lib/client-response";
+import {
+  confirmedInstallationSteps,
+  installationFailures,
+  isInstallationFailure,
+} from "../lib/installation-progress";
+import measuredTimings from "../../internal/branding/assets/install-timings.json";
 
 // MAR's clock at a progress response, advanced by the larger of this page's
 // monotonic and wall-clock elapsed time since then. Only local differences are
@@ -65,9 +71,53 @@ const stages: Record<
   needs_attention: {
     step: null,
     title: "Installation needs attention",
-    next: "Choose Continue setup below to see the recovery action in AWS. Resume after correcting the problem; keep your existing stacks and data.",
+    next: "Choose View recovery steps below for the recovery instructions in AWS. Keep your existing stacks and data.",
   },
 };
+const unfinished = ["unlinked", "pending", "connection_incomplete"];
+// The account page's primary action. A linked installation's current status
+// wins; an unfinished setup's recovery and completion open MAR's installation
+// guide, never a dashboard link the account page hasn't verified.
+export const installationAction = (item: {
+  status: string;
+  aws_stage: InstallationStage | null;
+}) =>
+  !unfinished.includes(item.status)
+    ? "Manage installation"
+    : item.aws_stage === "needs_attention"
+      ? "View recovery steps"
+      : item.aws_stage === "aws_complete"
+        ? "Open installation"
+        : "Continue setup";
+// An old or unavailable report can't support a specific retry instruction.
+export const currentStateCheck =
+  "Open ContinueSetup from your AWS setup stack Outputs to check the current state, and follow its instructions before any retry.";
+
+// What needs attention, from the retained checkpoint and the allow-listed
+// failure reason, shared by the account details and the installation guide.
+export function installationAttention(progress: Progress) {
+  const done = confirmedInstallationSteps(progress);
+  const blocked = Math.min(done, 2);
+  const failure = progress.reason
+    ? installationFailures[progress.reason]
+    : null;
+  return {
+    done,
+    blocked,
+    title: failure?.title ?? `${installationSteps[blocked]} needs attention`,
+    summary:
+      failure?.summary ??
+      (done >= 2
+        ? "Your AWS dashboard and GitHub connection are ready. The remaining setup has not completed."
+        : done >= 1
+          ? "Your AWS dashboard is ready. The GitHub connection has not been confirmed."
+          : "AWS stopped before confirming that your dashboard is ready."),
+    next:
+      failure?.next ??
+      "Open ContinueSetup from your AWS setup stack Outputs and follow its recovery steps before any retry." +
+        (done ? " Completed steps are kept." : ""),
+  };
+}
 // Marks the user's action; the adjacent text carries the meaning.
 export function ActionIcon() {
   return (
@@ -178,6 +228,12 @@ export function useInstallationProgress(
             (value.progress === null ||
               (value.progress &&
                 Object.hasOwn(stages, value.progress.stage) &&
+                (value.progress.completed_steps === undefined ||
+                  (Number.isSafeInteger(value.progress.completed_steps) &&
+                    value.progress.completed_steps >= 1 &&
+                    value.progress.completed_steps <= 3)) &&
+                (value.progress.reason === undefined ||
+                  isInstallationFailure(value.progress.reason)) &&
                 Number.isSafeInteger(value.progress.sequence) &&
                 value.progress.sequence > 0 &&
                 typeof value.progress.observed_at === "string" &&
@@ -260,30 +316,31 @@ export default function InstallationProgress({
   installation,
   onKnown,
   showSteps = false,
+  onProgress,
 }: {
   installation: ContinuingInstallation;
   onKnown: (known: boolean) => void;
   showSteps?: boolean;
+  onProgress?: (progress: Progress | null) => void;
 }) {
   const { progress, error, checked, clock, refreshing, stale, refresh } =
-    useInstallationProgress(installation, undefined, onKnown);
+    useInstallationProgress(installation, onProgress, onKnown);
   const status = progress ? stages[progress.stage] : null;
   const reportedStep = status?.step ?? null;
   const historical = Boolean(error || stale);
-  const done = reportedStep ?? 0;
-  const currentStep =
-    progress?.stage === "github_setup"
+  const done = progress ? confirmedInstallationSteps(progress) : 0;
+  const attention = progress?.stage === "needs_attention";
+  const recovery = attention ? installationAttention(progress) : null;
+  const currentStep = recovery
+    ? recovery.blocked
+    : progress?.stage === "github_setup"
       ? 0
       : progress?.stage === "confirm_installation"
         ? 1
         : reportedStep === null
           ? -1
           : Math.min(reportedStep, 2);
-  const actionLabel = ["unlinked", "pending", "connection_incomplete"].includes(
-    installation.status,
-  )
-    ? "Continue setup"
-    : "Manage installation";
+  const actionLabel = installationAction(installation);
 
   return (
     <>
@@ -296,30 +353,43 @@ export default function InstallationProgress({
             const complete = index < done;
             const current =
               index === currentStep && !historical && reportedStep !== 3;
-            const state =
-              currentStep < 0
-                ? "Not confirmed"
-                : complete
-                  ? historical
-                    ? "Last reported complete"
-                    : "Complete"
+            const state = complete
+              ? historical
+                ? "Last reported complete"
+                : "Complete"
+              : attention
+                ? index === currentStep
+                  ? "Needs attention"
+                  : "Not complete"
+                : currentStep < 0
+                  ? "Not confirmed"
                   : historical
                     ? index === currentStep
                       ? "Last reported step"
                       : "Up next"
                     : current
                       ? "In progress"
-                      : currentStep < 0
-                        ? "Not confirmed"
-                        : "Up next";
+                      : "Up next";
             return (
               <li
                 key={title}
-                className={complete ? "complete" : current ? "current" : ""}
+                className={
+                  complete
+                    ? "complete"
+                    : attention && index === currentStep
+                      ? "blocked"
+                      : current
+                        ? "current"
+                        : ""
+                }
                 aria-current={current ? "step" : undefined}
               >
                 <span className="installation-step-circle" aria-hidden="true">
-                  {complete ? "✓" : index + 1}
+                  {complete
+                    ? "✓"
+                    : attention && index === currentStep
+                      ? "!"
+                      : index + 1}
                 </span>
                 <div>
                   <h3>{title}</h3>
@@ -333,12 +403,9 @@ export default function InstallationProgress({
         </ol>
       )}
       <section
-        className="notice installation-live-progress"
+        className="installation-live-progress"
         aria-label="Installation status"
       >
-        {showSteps && (
-          <span className="installation-next-label">Your next step</span>
-        )}
         <h2 aria-live="polite" aria-atomic="true">
           {!error &&
             progress &&
@@ -355,19 +422,29 @@ export default function InstallationProgress({
             ? "Automatic status is unavailable"
             : stale
               ? "Waiting for a fresh AWS update"
-              : (status?.title ??
-                (checked
-                  ? "Waiting for AWS to report setup"
-                  : "Checking installation status…"))}
+              : recovery
+                ? recovery.title
+                : (status?.title ??
+                  (checked
+                    ? "Waiting for AWS to report setup"
+                    : "Checking installation status…"))}
         </h2>
         <p>
           {error
             ? `We could not refresh installation status. Updates will retry automatically; your AWS installation continues independently. Choose ${actionLabel} below to check it in AWS.`
             : stale
               ? `The last report is more than three minutes old. Choose ${actionLabel} below to check the current state in AWS. A delayed update does not mean installation failed.`
-              : (status?.next ??
-                "After you approve stack creation in AWS, updates appear here once AWS begins reporting. No report has arrived yet, so this page cannot confirm that AWS setup has started.")}
+              : recovery
+                ? recovery.summary
+                : (status?.next ??
+                  "After you approve stack creation in AWS, updates appear here once AWS begins reporting. No report has arrived yet, so this page cannot confirm that AWS setup has started.")}
         </p>
+        {recovery && (
+          <div className="installation-recovery-next">
+            <h3>Your next step</h3>
+            <p>{historical ? currentStateCheck : recovery.next}</p>
+          </div>
+        )}
         <RefreshStatus
           refreshing={refreshing}
           clock={clock}
@@ -376,14 +453,14 @@ export default function InstallationProgress({
         />
         {progress && (
           <p className="quiet-note">
-            Last reported: {status?.title} ·{" "}
+            Last reported: {recovery ? recovery.title : status?.title} ·{" "}
             <time dateTime={progress.observed_at}>
               {new Date(progress.observed_at).toLocaleString()}
             </time>
           </p>
         )}
       </section>
-      {showSteps && (
+      {showSteps && !attention && (
         <section
           className="installation-follow-up"
           aria-label="After AWS installation"
@@ -396,17 +473,22 @@ export default function InstallationProgress({
           <p>
             MAR account:{" "}
             <strong>
-              {installation.status === "connected"
-                ? "Connected"
-                : installation.status === "disconnected"
-                  ? "Disconnected"
-                  : installation.status === "pending"
-                    ? "Connection in progress"
-                    : installation.status === "connection_incomplete"
-                      ? "Connection incomplete"
-                      : installation.status === "unlinked"
-                        ? "Links automatically during Finish setup"
-                        : "Not connected"}
+              {/* The current connection status wins; AWS completion only
+                  fills in a setup the saved list hasn't synced yet. */}
+              {installation.status === "unlinked" &&
+              progress?.stage === "aws_complete"
+                ? "Linked automatically"
+                : installation.status === "connected"
+                  ? "Connected"
+                  : installation.status === "disconnected"
+                    ? "Disconnected"
+                    : installation.status === "pending"
+                      ? "Connection in progress"
+                      : installation.status === "connection_incomplete"
+                        ? "Connection incomplete"
+                        : installation.status === "unlinked"
+                          ? "Links automatically during Finish setup"
+                          : "Not connected"}
             </strong>
           </p>
         </section>
@@ -449,14 +531,10 @@ export function RefreshStatus({
   );
 }
 
-// Measured from the 2026-10-20 live installation's canonical progress
-// history (onboarding-repair live evidence): starting → verifying the
-// administrator took 5.27 s, and verifying → connect_github 159.52 s, rounded to
-// 6 s and 160 s. Budget = measured time × 1.5. This is estimated elapsed time,
-// never AWS completion or a promise. Before AWS reports, the stack-creation time
-// is unknown (the installation record predates the user's AWS approval), so no
-// estimate is shown; other stages are unmeasured and show only what is being
-// waited for.
+// Measured stage durations (install-timings.json, shared with the AWS page)
+// with a 1.5× budget. This estimates elapsed time only, never AWS completion.
+// Without a known start, a measured stage shows its usual range; unmeasured
+// stages show only what is being waited for.
 export function StepEstimate({
   stage,
   started,
@@ -469,8 +547,9 @@ export function StepEstimate({
   label: string;
 }) {
   const [, tick] = useState(0);
-  const measured =
-    stage === "setup_started" ? 6 : stage === "installing" ? 160 : null;
+  const measured = Object.hasOwn(measuredTimings, stage)
+    ? measuredTimings[stage as keyof typeof measuredTimings]
+    : null;
   const estimated = Boolean(
     measured && clock && started && Number.isFinite(started),
   );
@@ -479,14 +558,24 @@ export function StepEstimate({
     const timer = setInterval(() => tick((value) => value + 1), 1000);
     return () => clearInterval(timer);
   }, [estimated]);
-  if (!estimated)
+  if (!estimated) {
+    const low = measured ? Math.ceil(measured / 60) : 0,
+      high = measured ? Math.ceil((measured * 1.5) / 60) : 0;
     return (
       <div className="journey-wait">
         <div className="journey-wait-label">
           <span>{label}</span>
+          {measured && started === null && (
+            <span>
+              {low === high
+                ? `Usually about ${low} min`
+                : `Usually about ${low}–${high} minutes`}
+            </span>
+          )}
         </div>
       </div>
     );
+  }
   const elapsed = Math.max(0, (serverNow(clock!) - started!) / 1000);
   const budget = measured! * 1.5;
   const ratio =

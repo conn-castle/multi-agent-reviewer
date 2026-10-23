@@ -8,6 +8,12 @@ import type {
 } from "./installation-downloads.ts";
 import type { Installation } from "./licensing.ts";
 
+import {
+  confirmedInstallationSteps,
+  isInstallationFailure,
+  type InstallationFailure,
+} from "./installation-progress.ts";
+
 export const installationStages = [
   "setup_started",
   "installing",
@@ -24,6 +30,8 @@ export type InstallationProgress = {
   sequence: number;
   observed_at: string;
   received_at: string;
+  completed_steps?: number;
+  reason?: InstallationFailure;
   // Opaque setup handoff only the launching browser can decrypt; see
   // setup-handoff.ts. MAR never stores the customer URL itself.
   handoff?: string;
@@ -124,6 +132,7 @@ export async function handleInstallationStatus(
       "sequence",
       "observed_at",
       "handoff",
+      "reason",
     ]);
     if (
       value.installation_id !== credential.data.installation ||
@@ -136,6 +145,9 @@ export async function handleInstallationStatus(
       );
     if (
       !installationStages.includes(value.stage as InstallationStage) ||
+      (value.reason !== undefined &&
+        (!isInstallationFailure(value.reason) ||
+          value.stage !== "needs_attention")) ||
       !Number.isSafeInteger(value.sequence) ||
       (value.sequence as number) < 1 ||
       typeof value.observed_at !== "string" ||
@@ -179,6 +191,7 @@ export async function handleInstallationStatus(
       sequence: value.sequence as number,
       observed_at: value.observed_at,
       received_at: new Date(deps.now()).toISOString(),
+      ...(value.reason ? { reason: value.reason as InstallationFailure } : {}),
       // The verified outcome can follow its phase write at the same version,
       // so an exact repeat may add or refresh this envelope.
       ...(value.handoff ? { handoff: value.handoff as string } : {}),
@@ -187,17 +200,23 @@ export async function handleInstallationStatus(
       const saved = await store.get<InstallationProgress>(pk);
       // Omitting the optional envelope from an exact repeat keeps the stored
       // one; a newer sequence carries only what it reports.
+      const completed = Math.max(
+        confirmedInstallationSteps(report),
+        saved ? confirmedInstallationSteps(saved.data) : 0,
+      );
+      const checkpoint = completed > 0 ? { completed_steps: completed } : {};
       const incoming =
         !report.handoff &&
         saved?.data.handoff &&
         saved.data.sequence === report.sequence
-          ? { ...report, handoff: saved.data.handoff }
-          : report;
+          ? { ...report, ...checkpoint, handoff: saved.data.handoff }
+          : { ...report, ...checkpoint };
       if (saved && saved.data.sequence >= incoming.sequence) {
         if (
           saved.data.sequence === incoming.sequence &&
           (saved.data.stage !== incoming.stage ||
-            saved.data.observed_at !== incoming.observed_at)
+            saved.data.observed_at !== incoming.observed_at ||
+            saved.data.reason !== incoming.reason)
         )
           reject(
             409,

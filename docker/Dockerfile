@@ -37,9 +37,9 @@ RUN apt-get update \
  && install -d -m 0755 /opt/providers /runtime /checkout /input /output /work /opt/mar \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
-ADD --checksum=sha256:7fd643334cdc890b9a3c9384c3c7a8a5c4fef2d45b6853c849c4f7da5bcad044 \
+ADD --checksum=sha256:652ce13d93931c3e05822e32d826ac9e0e55186ca3eb863a93e68f4c1526c177 \
     --chmod=0555 \
-    https://github.com/conn-castle/agent-layer/releases/download/v1.0.0/al-linux-amd64 \
+    https://github.com/conn-castle/agent-layer/releases/download/v1.1.0/al-linux-amd64 \
     /usr/local/bin/al
 RUN install -m 0444 /dev/null /opt/mar/native-container
 WORKDIR /checkout
@@ -66,11 +66,11 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS codex
-ENV MAR_NATIVE_VERSION=codex-0.163.0
+ENV MAR_NATIVE_VERSION=codex-0.164.0
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:30efc97738b975940d78b59a9bea115fa34040b732807d54ec35ae6b7528de94 \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.163.0-linux-x64.tgz \
+ADD --checksum=sha256:62659fefd9a8efa21a496402fde3c11c025bbeee735a582968f8ffd14cb5f79c \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.164.0-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -99,11 +99,11 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.4.5-4952523841339392
+ENV MAR_NATIVE_VERSION=antigravity-1.4.6-4884751325200384
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:90cc1894b6862510869ad4cf1a6f4c043b7ae7c095bad8d5c355788a0ca935c7 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.5-4952523841339392/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:513c74ad3e70323839a65d8dccc6f9977b0903e5facd914cbb06be283c2bb640 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.6-4884751325200384/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \

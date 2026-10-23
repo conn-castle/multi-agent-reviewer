@@ -111,7 +111,8 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		h.Status = func(context.Context) (BuildStatus, error) {
 			if active {
 				// A run other than the one that wrote the progress.
-				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:" + identity.Region + ":" + identity.Account + ":execution:MultiAgentReviewerInstaller:complete-2"}, nil
+				// Finish setup started a minute before this view.
+				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:" + identity.Region + ":" + identity.Account + ":execution:MultiAgentReviewerInstaller:complete-2", StartedAt: now.Add(-time.Minute)}, nil
 			}
 			return BuildStatus{State: "SUCCEEDED"}, nil
 		}
@@ -227,7 +228,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		running := phase == "completing" || phase == "linking_account"
 		final.Status = func(context.Context) (BuildStatus, error) {
 			if running {
-				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:" + identity.Region + ":" + identity.Account + ":execution:MultiAgentReviewerInstaller:complete-2"}, nil
+				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:" + identity.Region + ":" + identity.Account + ":execution:MultiAgentReviewerInstaller:complete-2", StartedAt: now.Add(-time.Minute)}, nil
 			}
 			if phase == "failed" {
 				return BuildStatus{State: "FAILED"}, nil
