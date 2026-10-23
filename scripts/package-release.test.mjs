@@ -231,6 +231,15 @@ test("packages four archives, the release bundle, and matching checksums", { tim
   assert.deepEqual(bundle.images, valid);
   assert.ok(bundle.assets_template.Resources, "assets template");
   assert.doesNotThrow(() => checkImageParameters(bundle.application_template));
+  // The installer role can create every managed policy the synthesized stack declares.
+  const starter = browserStarter();
+  for (const [id, { Type, Properties }] of Object.entries(bundle.application_template.Resources)) {
+    if (Type !== "AWS::IAM::ManagedPolicy") continue;
+    for (const key of ["Path", "ManagedPolicyName"])
+      assert.ok(["undefined", "string"].includes(typeof Properties[key]), `${id} ${key} is not a literal; extend this check`);
+    const arn = `arn:aws:iam::111122223333:policy${Properties.Path ?? "/"}${Properties.ManagedPolicyName ?? `MultiAgentReviewer-${id}-GeneratedSuffix`}`;
+    assert.ok(installerAllows(starter, "iam:CreatePolicy", arn), `installer cannot create ${id}`);
+  }
   const bootstrap = bundle.bootstrap_template;
   assert.ok(bootstrap, "browser bootstrap template");
   assert.equal(bootstrap.Outputs.InstallPhase.Value, "bootstrap");
@@ -290,6 +299,46 @@ test("starter can deploy native tasks and a first failed install does not reserv
  assert.equal(template.Resources.InstallerProject.Properties.ConcurrentBuildLimit,1);
  assert.ok(template.Resources.InstallerProject.Properties.TimeoutInMinutes<60,"worker must finish before the custom-resource callback expires");
  for(const key of ["DownloadToken","SetupToken"])assert.notEqual(template.Parameters[key].NoEcho,true,"AWS ignores NoEcho values in quick-create links");
+});
+
+// Evaluates the starter's installer role policy for one action and resource
+// ARN, using IAM's case-insensitive action and wildcard matching. Statement
+// shapes it cannot evaluate (conditions, Not* elements, other intrinsics) fail.
+function installerAllows(template,action,arn,{account="111122223333",region="us-east-1"}={}){
+ const resolve=value=>{
+  if(typeof value==="string")return value;
+  assert.ok(Object.keys(value).length===1&&typeof value["Fn::Sub"]==="string",`unsupported installer policy Resource ${JSON.stringify(value)}`);
+  return value["Fn::Sub"].replace(/\$\{AWS::Partition\}/g,"aws").replace(/\$\{AWS::AccountId\}/g,account).replace(/\$\{AWS::Region\}/g,region);
+ };
+ const matches=(pattern,value,flags="")=>new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g,"\\$&").replace(/\*/g,".*").replace(/\?/g,".")}$`,flags).test(value);
+ const applies=s=>[s.Action].flat().some(a=>matches(a,action,"i"))&&[s.Resource].flat().map(resolve).some(r=>matches(r,arn));
+ const statements=template.Resources.InstallerRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
+ for(const s of statements){
+  assert.deepEqual(Object.keys(s).filter(k=>!["Sid","Effect","Action","Resource"].includes(k)),[],`unsupported installer policy statement ${JSON.stringify(s)}`);
+  [s.Resource].flat().forEach(resolve);
+ }
+ return statements.some(s=>s.Effect==="Allow"&&applies(s))&&!statements.some(s=>s.Effect==="Deny"&&applies(s));
+}
+
+test("installer manages the stack's generated managed policies but no policies outside the MAR namespace",()=>{
+ const template=browserStarter(),account="111122223333";
+ // CloudFormation names an unnamed AWS::IAM::ManagedPolicy <stack>-<logical ID>-<suffix>.
+ const marPolicy=`arn:aws:iam::${account}:policy/MultiAgentReviewer-ReviewMachineRoleOverflowPolicy184C173AA-0Zae9llBoqPd`;
+ const marRole=`arn:aws:iam::${account}:role/MultiAgentReviewer-ReviewMachineRole645479C0-AbCdEf`;
+ // AWS::IAM::ManagedPolicy create/read/update/delete handler permissions on the policy itself.
+ const policyActions=["iam:CreatePolicy","iam:GetPolicy","iam:GetPolicyVersion","iam:ListEntitiesForPolicy","iam:ListPolicyVersions","iam:CreatePolicyVersion","iam:DeletePolicyVersion","iam:DeletePolicy"];
+ for(const action of policyActions){
+  assert.ok(installerAllows(template,action,marPolicy,{account}),`installer cannot ${action} a MAR managed policy`);
+  for(const other of [`arn:aws:iam::${account}:policy/CustomerPolicy`,`arn:aws:iam::${account}:policy/team/MultiAgentReviewer-Policy`,"arn:aws:iam::222233334444:policy/MultiAgentReviewer-Policy","arn:aws:iam::aws:policy/AdministratorAccess"])
+   assert.equal(installerAllows(template,action,other,{account}),false,`installer can ${action} ${other}`);
+ }
+ // Attachment is authorized on the role; the application never attaches users or groups.
+ for(const action of ["iam:AttachRolePolicy","iam:DetachRolePolicy"]){
+  assert.ok(installerAllows(template,action,marRole,{account}),`installer cannot ${action} a MAR role`);
+  assert.equal(installerAllows(template,action,`arn:aws:iam::${account}:role/CustomerRole`,{account}),false);
+ }
+ for(const action of ["iam:AttachUserPolicy","iam:AttachGroupPolicy"])
+  assert.equal(installerAllows(template,action,`arn:aws:iam::${account}:user/MultiAgentReviewer-User`,{account})||installerAllows(template,action,`arn:aws:iam::${account}:group/MultiAgentReviewer-Group`,{account}),false);
 });
 
 test("AWS installation form explains each field and uses one administrator identity", () => {
