@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -158,22 +158,29 @@ test("the real installer AWS SDK signature crosses the website registration boun
   mkdirSync(scratch, { recursive: true });
   const directory = mkdtempSync(join(scratch, "setup-identity-contract-"));
   const file = join(directory, "identity.json");
+  const binary = join(
+    directory,
+    process.platform === "win32" ? "signer.test.exe" : "signer.test",
+  );
+  // Keep identity.json as evidence, but never accumulate the large binary.
+  t.after(() => rmSync(binary, { force: true }));
   try {
+    // A fresh Go cache must compile the installer and AWS SDK dependencies.
+    // Give compilation its own bound instead of consuming the fixture's limit.
     execFileSync(
       "go",
       [
         "test",
+        "-c",
         "-tags=browserfixture",
+        "-o",
+        binary,
         "./internal/browserinstall",
-        "-run",
-        "^TestWriteAWSSetupIdentityFixture$",
-        "-count=1",
       ],
       {
         cwd: root,
-        env: { ...process.env, MAR_SETUP_IDENTITY_FIXTURE: file },
-        timeout: 90_000,
-        // Show go test's own output; its failure details are on stdout.
+        timeout: 300_000,
+        // Show compiler failures rather than hiding them in a captured buffer.
         stdio: ["ignore", "inherit", "inherit"],
       },
     );
@@ -184,6 +191,19 @@ test("the real installer AWS SDK signature crosses the website registration boun
     );
     return;
   }
+  // This bound covers only execution. A missing binary, failed fixture or
+  // timeout is always a failure; only a missing Go toolchain above may skip.
+  execFileSync(
+    binary,
+    ["-test.run=^TestWriteAWSSetupIdentityFixture$", "-test.timeout=30s"],
+    {
+      // go test runs a test binary from its package directory.
+      cwd: join(root, "internal/browserinstall"),
+      env: { ...process.env, MAR_SETUP_IDENTITY_FIXTURE: file },
+      timeout: 45_000,
+      stdio: ["ignore", "inherit", "inherit"],
+    },
+  );
   const identity = JSON.parse(readFileSync(file, "utf8"));
   return verifySetupAWSIdentity(
     identity,
