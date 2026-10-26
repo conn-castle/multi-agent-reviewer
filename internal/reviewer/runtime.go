@@ -83,7 +83,10 @@ func (c Config) LoginRuntime(provider string) (home, auth string, complete func(
 		return "", "", nil, err
 	}
 	inv := invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable}
-	if provider == Codex || provider == Antigravity || provider == Muse {
+	// A native login writes only its private candidate. Only a successful
+	// login is published, so a failed or cancelled one cannot clear or replace
+	// the saved account. Callers fence publication with CurrentCredentials.
+	if provider == Codex || provider == Antigravity || provider == Muse || provider == Grok {
 		return inv.Home, inv.Auth, func(runErr error) error {
 			if runErr != nil {
 				return runErr

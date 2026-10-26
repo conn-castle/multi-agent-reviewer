@@ -269,6 +269,34 @@ func TestAuthCommandUsesFreshHomeNotDurableMount(t *testing.T) {
 	}
 }
 
+func TestGrokLoginCommandWritesOnlyItsPrivateCandidate(t *testing.T) {
+	// The command never resolves the durable store again, so an unreadable or
+	// changed generation binding cannot redirect the native login writer.
+	mount := t.TempDir()
+	if err := os.WriteFile(filepath.Join(mount, ".mar-current"), []byte("not-a-generation"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := durableAuthMount
+	durableAuthMount = mount
+	t.Cleanup(func() { durableAuthMount = prev })
+	home := filepath.Join(WorkRoot, "home")
+	auth := filepath.Join(RuntimeRoot, "auth")
+	path, args, env, err := authCommand(reviewer.Grok, home, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "/opt/providers/grok/grok" || strings.Join(args, " ") != "login --device-auth" {
+		t.Fatalf("unexpected Grok login command: %s %v", path, args)
+	}
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "GROK_AUTH_PATH="+filepath.Join(auth, "auth.json")) || !strings.Contains(joined, "GROK_HOME="+auth) {
+		t.Fatalf("Grok login is not confined to its private candidate: %s", joined)
+	}
+	if strings.Contains(joined, mount) || strings.Contains(joined, AuthMount) {
+		t.Fatal("Grok login can write the durable credential store directly")
+	}
+}
+
 // Run explicitly inside the trusted image with disposable /work and /tmp.
 func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 	if os.Geteuid() != 0 || os.Getenv("MAR_CONTAINER_AUTH_TEST") != "1" {
@@ -306,7 +334,18 @@ func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: NativeCredential()}
 		return cmd.Run()
 	}
-	request := []byte(`{"provider":"codex","attempt_id":"aaaaaaaaaaaaaaaa","handoff_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/test/checkpoint"}`)
+	for _, provider := range []string{reviewer.Codex, reviewer.Grok} {
+		t.Run(provider, func(t *testing.T) {
+			testCredentialHandoff(t, provider, source)
+		})
+	}
+}
+
+func testCredentialHandoff(t *testing.T, provider, source string) {
+	writeCandidate := runAuthProcess
+	t.Cleanup(func() { runAuthProcess = writeCandidate })
+	request := []byte(`{"provider":"` + provider + `","attempt_id":"aaaaaaaaaaaaaaaa","handoff_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/test/checkpoint"}`)
+	_ = os.Remove(filepath.Join(source, "auth.json"))
 	result, err := Authenticate(context.Background(), request, Host{})
 	if err != nil || result.Status != StatusRecorded {
 		t.Fatalf("authentication failed: outcome=%+v err=%v", result, err)
@@ -315,7 +354,6 @@ func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 	if err != nil || string(body) != "synthetic-login" {
 		t.Fatalf("native credential was not persisted: %v", err)
 	}
-	writeCandidate := runAuthProcess
 	for _, nativeErr := range []error{errors.New("native login failed"), context.Canceled, context.DeadlineExceeded} {
 		t.Run(nativeErr.Error(), func(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(source, "auth.json"), []byte("existing-synthetic"), 0600); err != nil {

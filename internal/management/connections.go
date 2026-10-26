@@ -30,14 +30,18 @@ const connectionWindow = 20 * time.Minute
 var connectionScript []byte
 
 type ConnectionAttempt struct {
-	Submitted       bool   `json:"submitted,omitempty"`
-	Provider        string `json:"provider"`
-	Input           string `json:"input"`
-	ID              string `json:"id"`
-	HandoffID       string `json:"handoff_id"`
-	Machine         string `json:"machine"`
-	Created         int64  `json:"created"`
-	ResultParameter string `json:"result_parameter"`
+	Operation string `json:"operation,omitempty"`
+	// Retired is the attempt a disconnect replaced. Its approval material is
+	// removed before the removal task starts, including on a retried start.
+	Retired         *ConnectionAttempt `json:"retired,omitempty"`
+	Submitted       bool               `json:"submitted,omitempty"`
+	Provider        string             `json:"provider"`
+	Input           string             `json:"input"`
+	ID              string             `json:"id"`
+	HandoffID       string             `json:"handoff_id"`
+	Machine         string             `json:"machine"`
+	Created         int64              `json:"created"`
+	ResultParameter string             `json:"result_parameter"`
 }
 
 type ConnectionStore interface {
@@ -61,6 +65,7 @@ type Connections struct {
 }
 
 type connectionView struct {
+	Disconnect                                       bool
 	Attempt, State, Message, Code, URL               string
 	Refresh, Start, Resume                           bool
 	Provider, Name                                   string
@@ -103,7 +108,7 @@ func (c *Connections) forProvider(provider string) *Connections {
 func (a ConnectionAttempt) request() cloudstage.AuthRequest {
 	p := a.Provider
 	prefix := cloudstage.AuthHandoffPrefix + "/ui-" + p + "/" + a.ID
-	r := cloudstage.AuthRequest{Provider: p, AttemptID: a.ID, HandoffID: a.HandoffID, CheckpointParameter: prefix + "/checkpoint", ResultParameter: a.ResultParameter}
+	r := cloudstage.AuthRequest{Operation: a.Operation, Provider: p, AttemptID: a.ID, HandoffID: a.HandoffID, CheckpointParameter: prefix + "/checkpoint", ResultParameter: a.ResultParameter}
 	if p == "antigravity" || p == "claude" {
 		r.ResponseParameter = prefix + "/response"
 	}
@@ -153,7 +158,7 @@ func (c *Connections) current(ctx context.Context) (Record, error) {
 
 // catalogConnected reads the canonical durable credential receipt.
 func (c *Connections) catalogConnected(ctx context.Context, record Record) (bool, error) {
-	if record.Connection == nil {
+	if record.Connection == nil || record.Connection.Operation == "disconnect" {
 		return false, nil
 	}
 	attempt := *record.Connection
@@ -172,19 +177,73 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 	}
 	a := *r.Connection
 	v.Attempt = a.ID
+	if a.Operation == "disconnect" {
+		handoff, err := c.handoff(a)
+		if err != nil {
+			return v, err
+		}
+		result, _, err := handoff.ConnectionResult(ctx)
+		if err != nil {
+			return v, err
+		}
+		if result == "disconnected" {
+			v.State, v.Message = "Disconnected", "Saved credentials were removed. Reconnect to use this provider. This does not revoke its remote session."
+			return v, nil
+		}
+	}
 	out, err := c.Executions.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(a.arn())})
 	var missing *sfntypes.ExecutionDoesNotExist
 	if errors.As(err, &missing) {
+		if a.Operation == "disconnect" {
+			v.State, v.Message = "Disconnect start not confirmed", "Retry disconnect to confirm the same credential-removal task."
+			v.Start, v.Resume, v.Disconnect = false, true, true
+			return v, nil
+		}
+		// SFN retains terminal executions for a finite window. The durable
+		// sign-in receipt remains authoritative after that window expires.
+		if !now.Before(time.Unix(a.Created, 0).Add(connectionWindow)) {
+			handoff, e := c.handoff(a)
+			if e != nil {
+				return v, e
+			}
+			connected, account, e := handoff.Connection(ctx)
+			if e != nil {
+				return v, e
+			}
+			if connected {
+				v.Connected, v.Start, v.Disconnect = true, true, true
+				v.State, v.Message = "Connected", "Credentials are securely saved. Run a review to confirm current model access and usage."
+				v.Account = account
+				return v, nil
+			}
+		}
 		v.Resume = true
 		v.State, v.Message = "Start not confirmed", "AWS has not confirmed the login task. Retry safely to resume this same attempt."
 		if now.Unix() >= a.Created+int64(connectionWindow/time.Second) {
 			v.Resume = false
 			v.State, v.Message = "Status unavailable", "This attempt is no longer available. Start a new connection check; no successful sign-in has been assumed."
 		}
+		v.Disconnect = removableAfterSignIn(v)
 		return v, nil
 	}
 	if err != nil || out == nil {
 		return v, failAttempt("connection_describe_failed", name+" connection status could not be read; retry shortly", a.ID, err)
+	}
+	if a.Operation == "disconnect" {
+		v.Start = false
+		switch out.Status {
+		case sfntypes.ExecutionStatusRunning:
+			v.State, v.Message, v.Refresh = "Disconnecting", "Removing saved credentials. Active reviews using this account may fail.", true
+		case sfntypes.ExecutionStatusSucceeded:
+			v.State, v.Message, v.Disconnect = "Disconnect not confirmed", "The task ended without a durable credential-removal receipt. Retry disconnect before reconnecting.", true
+		case sfntypes.ExecutionStatusFailed, sfntypes.ExecutionStatusTimedOut, sfntypes.ExecutionStatusAborted:
+			v.State, v.Message = "Disconnect incomplete", "Credential removal could not be confirmed. Retry disconnect before reconnecting."
+			v.Disconnect = out.Status == sfntypes.ExecutionStatusFailed || out.StopDate != nil && !now.Before(out.StopDate.Add(17*time.Minute))
+			v.Refresh = !v.Disconnect
+		default:
+			return v, failAttempt("connection_status_unexpected", "Disconnect has an unexpected execution status", a.ID, nil)
+		}
+		return v, nil
 	}
 	handoff, err := c.handoff(a)
 	if err != nil {
@@ -210,6 +269,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 			v.Start = !now.Before(out.StopDate.Add(17 * time.Minute))
 		}
 		v.State, v.Message = "Connected", "Your account is connected and credentials are securely saved. You can return to the workspace."
+		v.Disconnect = v.Start
 		if out.Status == sfntypes.ExecutionStatusFailed || out.Status == sfntypes.ExecutionStatusTimedOut || out.Status == sfntypes.ExecutionStatusAborted {
 			if out.Status == sfntypes.ExecutionStatusAborted && aws.ToString(out.Error) == release.Interrupted {
 				v.Message += " An application release interrupted the background login task; your saved connection is intact."
@@ -276,7 +336,17 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 	default:
 		return v, failAttempt("connection_status_unexpected", name+" connection has an unexpected execution status", a.ID, nil)
 	}
+	v.Disconnect = removableAfterSignIn(v)
 	return v, nil
+}
+
+// removableAfterSignIn reports whether credentials may be removed after a
+// sign-in attempt that left no connected receipt. A failed login preserves the
+// saved account, and starting it retired the previous receipt, so removal is
+// offered whenever another credential writer would be: once the native task
+// has safely stopped and the attempt is not an unconfirmed start.
+func removableAfterSignIn(v connectionView) bool {
+	return v.Start && !v.Resume
 }
 
 func (c *Connections) Start(ctx context.Context, expected string, now time.Time) error {

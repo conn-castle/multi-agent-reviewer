@@ -114,6 +114,7 @@ type FinalizeRequest struct {
 }
 
 type AuthRequest struct {
+	Operation           string `json:"operation,omitempty"`
 	Provider            string `json:"provider"`
 	AttemptID           string `json:"attempt_id"`
 	HandoffID           string `json:"handoff_id"`
@@ -411,6 +412,9 @@ func validateFinalize(req FinalizeRequest) error {
 }
 
 func validateAuth(req AuthRequest) error {
+	if req.Operation != "" && req.Operation != "disconnect" {
+		return failure.New("authentication operation is invalid")
+	}
 	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
 		return err
 	}

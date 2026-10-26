@@ -104,6 +104,7 @@ jobs:
           npm ci --prefix website
           website/node_modules/.bin/prettier --check amplify.yml
           npm run format:check --prefix website
+          node website/scripts/build-dashboard.mjs --check
           npm run typecheck --prefix website
           npm test --prefix website
           npm run build --prefix website

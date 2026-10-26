@@ -11,12 +11,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-lambda-go/cfn"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
@@ -25,6 +30,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -48,6 +54,18 @@ func main() {
 			os.Exit(1)
 		}
 		lambda.Start(management.CatalogFailure(modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")}))
+		return
+	}
+	if os.Getenv("MAR_HANDLER_MODE") == "history-reader-provision" {
+		cfg, err := config.LoadDefaultConfig(context.Background())
+		if err != nil {
+			logStartupFailure(slog.Default(), err)
+			os.Exit(1)
+		}
+		p := readerProvisioning{Secrets: secretsmanager.NewFromConfig(cfg), ReaderSecret: os.Getenv("MAR_HISTORY_READER_SECRET_ARN"), Provisioner: postgres.ReaderProvisioner{
+			API: rdsdata.NewFromConfig(cfg), Cluster: os.Getenv("MAR_HISTORY_CLUSTER_ARN"), MasterSecret: os.Getenv("MAR_HISTORY_MASTER_SECRET_ARN"), Database: "mar",
+		}}
+		lambda.Start(cfn.LambdaWrap(p.handle))
 		return
 	}
 	if os.Getenv("MAR_HANDLER_MODE") == "authorize-review" {
@@ -84,6 +102,51 @@ func load(ctx context.Context) (management.Handler, error) {
 	return newHandler(cfg, os.Getenv)
 }
 
+// installationComplete treats the durable completed progress record as
+// canonical. Step Functions deletes closed execution history after its
+// retention period, so absent history or a removed installer workflow cannot
+// undo a recorded completion. Newer installer work that is running,
+// unconfirmed or failed still means the installation is not complete.
+func installationComplete(ctx context.Context, readProgress func(context.Context) (githubonboarding.BrowserProgress, error), status func(context.Context) (githubonboarding.BuildStatus, error)) (bool, string, error) {
+	deployed := "The application infrastructure is deployed in your AWS account."
+	progress, err := readProgress(ctx)
+	missing := errors.Is(err, management.ErrMissing)
+	if err != nil && !missing {
+		return false, "Installation status could not be read.", err
+	}
+	current, err := status(ctx)
+	if missing {
+		// CLI installations have no browser setup records at all. A browser
+		// installation records progress first, so without it only installer
+		// work that is still running, unconfirmed or failed means incomplete.
+		switch {
+		case errors.Is(err, management.ErrMissing):
+			return true, deployed, nil
+		case err != nil:
+			return false, "Installation workflow status could not be read.", err
+		case current.State == "" || current.State == "WORKFLOW_MISSING" || current.State == "SUCCEEDED":
+			return true, deployed, nil
+		default:
+			return false, "Installation is not confirmed complete. Open installation progress to check it.", nil
+		}
+	}
+	if err != nil {
+		return false, "Installation workflow status could not be read.", err
+	}
+	switch current.State {
+	case "SUCCEEDED":
+		// The final worker records completion before its execution succeeds.
+		if progress, err = readProgress(ctx); err != nil {
+			return false, "Installation status could not be read.", err
+		}
+	case "", "WORKFLOW_MISSING":
+		// No retained installer execution remains; the durable record decides.
+	default:
+		return false, progress.Message, nil
+	}
+	return progress.Phase == "complete", progress.Message, nil
+}
+
 func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler, error) {
 	table := getenv("MAR_AUTH_TABLE")
 	if table == "" {
@@ -110,7 +173,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		err := githubonboarding.ReadSetup(ctx, p, "identity", &identity)
 		// CLI installations have no browser setup identity.
 		if errors.Is(err, management.ErrMissing) {
-			return branding.Installation{}, nil
+			return branding.Installation{Account: getenv("MAR_AWS_ACCOUNT"), Region: cfg.Region}, nil
 		}
 		return branding.Installation{Account: identity.Account, Region: identity.Region, Administrator: identity.Admin.Login}, err
 	}
@@ -183,7 +246,30 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	// The final AWS update replaces bootstrap before it reports completion;
 	// the installation page keeps reporting that work, read-only.
 	h.Setup = githubonboarding.BrowserSetup{Parameters: p, Status: setupStatus, Final: true}
+	h.InstallationComplete = func(ctx context.Context) (bool, string, error) {
+		return installationComplete(ctx, func(ctx context.Context) (githubonboarding.BrowserProgress, error) {
+			var progress githubonboarding.BrowserProgress
+			err := githubonboarding.ReadSetup(ctx, p, "progress", &progress)
+			return progress, err
+		}, setupStatus)
+	}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
+	if machine := getenv("MAR_REVIEW_MACHINE"); machine != "" {
+		artifactsStore := &artifacts.S3{Client: s3.NewFromConfig(cfg)}
+		executions := sfn.NewFromConfig(cfg)
+		githubHTTP := management.NewGitHub().HTTP
+		pulls := &management.PullClient{AppID: appID, InstallationID: installationID, HTTP: githubHTTP, PrivateKey: func(ctx context.Context) (string, error) {
+			out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER")), WithDecryption: aws.Bool(true)})
+			if err != nil {
+				return "", err
+			}
+			if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
+				return "", errors.New("GitHub App private key is absent")
+			}
+			return *out.Parameter.Value, nil
+		}}
+		h.Reviews = &management.ReviewService{History: &postgres.History{API: rdsdata.NewFromConfig(cfg), Cluster: getenv("MAR_HISTORY_CLUSTER_ARN"), Secret: getenv("MAR_HISTORY_SECRET_ARN")}, Executions: executions, Artifacts: artifactsStore, Pulls: pulls, Bucket: getenv("MAR_REVIEW_BUCKET"), Machine: machine, Outputs: func(ctx context.Context) (hosted.Outputs, error) { return hosted.LoadOutputs(ctx, p) }, Clients: hosted.Clients{Store: artifactsStore, SSM: p, SFN: executions, Dynamo: store.API}}
+	}
 	if machine := getenv("MAR_CATALOG_MACHINE"); machine != "" {
 		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: sfn.NewFromConfig(cfg), Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {
 			snapshot, err := hosted.LoadDeployment(ctx, p, deployment.Parameter)

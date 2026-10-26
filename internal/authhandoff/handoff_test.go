@@ -301,3 +301,31 @@ func TestCleanupRemovesAttemptParameters(t *testing.T) {
 		t.Fatalf("leftover %#v", ssm.values)
 	}
 }
+
+func TestDisconnectedReceiptIsDistinctFromConnectedAndCarriesNoAccount(t *testing.T) {
+	client := &fakeSSM{}
+	h := testHandoff(t, client)
+	h.binding.ResultParameter = "/test/result"
+	ctx := context.Background()
+	if err := h.PublishDisconnected(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if result, account, err := h.ConnectionResult(ctx); result != "disconnected" || account != nil || err != nil {
+		t.Fatalf("disconnected receipt: %q %v %v", result, account, err)
+	}
+	if ok, _, err := h.Connection(ctx); ok || err != nil {
+		t.Fatal("a disconnected receipt was read as connected")
+	}
+	// A disconnected receipt that names an account is not a valid envelope.
+	raw := client.values["/test/result"]
+	var env Envelope
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		t.Fatal(err)
+	}
+	env.Account = &Account{Email: "person@example.com"}
+	forged, _ := json.Marshal(env)
+	client.values["/test/result"] = string(forged)
+	if _, _, err := h.ConnectionResult(ctx); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("disconnected receipt with an account accepted: %v", err)
+	}
+}

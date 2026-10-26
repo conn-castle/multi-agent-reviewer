@@ -44,7 +44,9 @@ func RefreshCatalog(ctx context.Context, raw []byte, _ Host) (Outcome, error) {
 		if err != nil {
 			return modelcatalog.Choices{}, err
 		}
-		return (normalize.DispatchNormalizer{Config: native}).DiscoverOptions(ctx, job.Provider)
+		choices, err := (normalize.DispatchNormalizer{Config: native}).DiscoverOptions(ctx, job.Provider)
+		releaseStageCredentials(ctx, job.Provider, native)
+		return choices, err
 	})
 }
 

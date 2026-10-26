@@ -85,6 +85,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS review_runs_github_review_id_uidx
     ON review_runs (github_review_id)
     WHERE github_review_id IS NOT NULL;
 
+CREATE INDEX IF NOT EXISTS review_runs_prepared_at_idx
+    ON review_runs (prepared_at DESC, run_id DESC);
+
+CREATE INDEX IF NOT EXISTS review_runs_repository_prepared_at_idx
+    ON review_runs (repository_id, prepared_at DESC, run_id DESC);
+
 CREATE TABLE IF NOT EXISTS stage_attempts (
     run_id TEXT NOT NULL REFERENCES review_runs (run_id),
     scope TEXT NOT NULL CHECK (scope <> ''),

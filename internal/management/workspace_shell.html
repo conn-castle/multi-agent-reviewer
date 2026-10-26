@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MAR workspace</title><meta name="mar-csrf" content="{{.CSRF}}">{{with .Bootstrap}}<script type="application/json" id="workspace-bootstrap">{{.}}</script>{{end}}{{template "brand-head"}}<link rel="stylesheet" href="/assets/dashboard.css?v={{.WorkspaceVersion}}"><script src="/assets/dashboard.js?v={{.WorkspaceVersion}}" defer></script></head><body><div id="dashboard-root"><div class="startup-loading"><img src="/assets/logo.svg" alt="MAR" width="40" height="40"><h1>Loading your workspace…</h1><p>Your MAR, running in your AWS account.</p><form method="post" action="/auth/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Sign out</button></form></div></div><noscript>{{template "journey-head"}}<style>{{template "management-style" .}}#dashboard-root{display:none}</style>{{template "legacy-body" .}}</noscript></body></html>
+
+{{define "workspace-sign-in"}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · MAR</title>
+  {{template "brand-head"}}
+  <link rel="stylesheet" href="/assets/dashboard.css?v={{.WorkspaceVersion}}">
+</head>
+<body class="sign-in-page">
+  <div class="sign-in-layout">
+    <header class="sign-in-header">
+      <a class="brand" href="/" aria-label="MAR workspace home">
+        <img src="/assets/logo.svg" alt="" width="37" height="37">
+        <span>multi-agent<br>reviewer<span class="brand-label">WORKSPACE</span></span>
+      </a>
+      <span class="sign-in-hosting">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg>
+        In your AWS account
+      </span>
+    </header>
+    <main class="sign-in-main">
+      <section class="sign-in-card" aria-labelledby="sign-in-title">
+        <p class="heading-eyebrow">YOUR REVIEW WORKSPACE</p>
+        <h1 id="sign-in-title">Sign in to your MAR</h1>
+        <p class="sign-in-description">Your reviews, agents, and repositories.<br>Running in your AWS account.</p>
+        <form method="post" action="/auth/login">
+          <button class="button sign-in-submit" type="submit">
+            <img src="/assets/github.svg" width="19" height="19" alt="">
+            Sign in with GitHub
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+          </button>
+        </form>
+        <div class="sign-in-access">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+          <div><p>Owner and administrators only</p><span>Use the GitHub account with access to this installation.</span></div>
+        </div>
+      </section>
+      <p class="sign-in-note">MAR uses GitHub to verify your access. No separate password.</p>
+    </main>
+    <footer class="sign-in-footer">
+      <span>Review credentials stay in your AWS account.</span>
+      <a href="https://multiagentreviewer.com/account#installations" target="_blank" rel="noopener noreferrer">Your installations <span aria-hidden="true">↗</span></a>
+    </footer>
+  </div>
+</body>
+</html>
+{{end}}

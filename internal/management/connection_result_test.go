@@ -100,3 +100,45 @@ func TestConnectedAccountIdentityAppearsOnlyAfterAuthenticatedSignIn(t *testing.
 		t.Fatal("account email shown without management session")
 	}
 }
+
+func TestDisconnectedReceiptOffersReconnectAndIsRetiredByIt(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	c, ctx := f.h.Connections, context.Background()
+	if err := c.Start(ctx, "", f.now); err != nil {
+		t.Fatal(err)
+	}
+	connected := currentAttempt(t, f)
+	cloud.states[connected.arn()] = types.ExecutionStatusSucceeded
+	publishConnectionResult(t, c, connected)
+	if err := c.Disconnect(ctx, connected.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	removal := currentAttempt(t, f)
+	// The removal task is still running when its receipt is published.
+	cloud.states[removal.arn()] = types.ExecutionStatusRunning
+	h, err := c.handoff(removal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PublishDisconnected(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view, err := c.status(ctx, Record{Connection: &removal}, f.now)
+	if err != nil || view.State != "Disconnected" || view.Connected || !view.Start || view.Disconnect {
+		t.Fatalf("disconnected receipt: %+v %v", view, err)
+	}
+	if ok, err := c.catalogConnected(ctx, Record{Connection: &removal}); ok || err != nil {
+		t.Fatalf("model catalog treated a disconnect as connected: %v %v", ok, err)
+	}
+	// Reconnecting starts a new sign-in and retires the removal receipt.
+	if err := c.Start(ctx, removal.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	next := currentAttempt(t, f)
+	if next.ID == removal.ID || next.Operation != "" {
+		t.Fatalf("reconnect did not start a sign-in: %+v", next)
+	}
+	if _, ok := cloud.values[removal.ResultParameter]; ok {
+		t.Fatal("reconnect left the disconnected receipt")
+	}
+}

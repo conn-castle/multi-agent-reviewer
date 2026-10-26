@@ -22,7 +22,7 @@ type response struct {
 }
 
 func requestBodyLimit(path string) int64 {
-	if path == "/settings" {
+	if path == "/settings" || path == "/api/workspace/settings" {
 		return 2 << 20
 	}
 	return 4096

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 func env(values map[string]string) func(string) string {
@@ -247,5 +249,51 @@ func TestInstallationPageSurvivesFullFunctionReplacement(t *testing.T) {
 	full.ServeHTTP(script, httptest.NewRequest("GET", "https://customer.example/setup/status.js", nil))
 	if script.Code != 200 || !strings.HasPrefix(script.Header().Get("Content-Type"), "text/javascript") || !strings.Contains(script.Body.String(), "X-MAR-Status") {
 		t.Fatalf("full function did not serve the onboarding status script: %d %v", script.Code, script.Header())
+	}
+}
+
+func TestInstallationCompletionOutlivesInstallerHistory(t *testing.T) {
+	ctx := context.Background()
+	complete := githubonboarding.BrowserProgress{Phase: "complete", Message: "Installation complete"}
+	progress := func(value githubonboarding.BrowserProgress, err error) func(context.Context) (githubonboarding.BrowserProgress, error) {
+		return func(context.Context) (githubonboarding.BrowserProgress, error) { return value, err }
+	}
+	status := func(state string, err error) func(context.Context) (githubonboarding.BuildStatus, error) {
+		return func(context.Context) (githubonboarding.BuildStatus, error) {
+			return githubonboarding.BuildStatus{State: state}, err
+		}
+	}
+	unavailable := errors.New("service unavailable")
+	for _, tc := range []struct {
+		name     string
+		progress githubonboarding.BrowserProgress
+		readErr  error
+		state    string
+		stateErr error
+		want     bool
+		failed   bool
+	}{
+		{name: "cli installation has no browser setup records", readErr: management.ErrMissing, stateErr: management.ErrMissing, want: true},
+		{name: "browser records without progress and no live work", readErr: management.ErrMissing, state: "", want: true},
+		{name: "browser installer running without progress", readErr: management.ErrMissing, state: "RUNNING"},
+		{name: "browser installer failed without progress", readErr: management.ErrMissing, state: "FAILED"},
+		{name: "browser start unconfirmed without progress", readErr: management.ErrMissing, state: "START_UNCONFIRMED"},
+		{name: "workflow unreadable without progress", readErr: management.ErrMissing, stateErr: unavailable, failed: true},
+		{name: "succeeded with completed record", progress: complete, state: "SUCCEEDED", want: true},
+		{name: "closed history expired", progress: complete, state: "", want: true},
+		{name: "installer workflow removed", progress: complete, state: "WORKFLOW_MISSING", want: true},
+		{name: "newer installer work running", progress: complete, state: "RUNNING"},
+		{name: "newer start unconfirmed", progress: complete, state: "START_UNCONFIRMED"},
+		{name: "newer installer attempt failed", progress: complete, state: "FAILED"},
+		{name: "expired history before completion", progress: githubonboarding.BrowserProgress{Phase: "github"}, state: ""},
+		{name: "progress unreadable", readErr: unavailable, failed: true},
+		{name: "workflow status unreadable", progress: complete, stateErr: unavailable, failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, message, err := installationComplete(ctx, progress(tc.progress, tc.readErr), status(tc.state, tc.stateErr))
+			if got != tc.want || (err != nil) != tc.failed || message == "" && tc.progress.Message != "" {
+				t.Fatalf("complete=%v message=%q err=%v", got, message, err)
+			}
+		})
 	}
 }

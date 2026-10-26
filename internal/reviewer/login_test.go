@@ -262,3 +262,77 @@ func assertLoginTestFile(t *testing.T, path, want string) {
 		t.Fatalf("unexpected synthetic credential file: %v", err)
 	}
 }
+
+func TestGrokLoginUsesPrivateCandidateAndPublishesOnlySuccess(t *testing.T) {
+	shared := t.TempDir()
+	writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "saved-account")
+	for _, nativeErr := range []error{errors.New("native login failed"), context.Canceled, context.DeadlineExceeded} {
+		t.Run(nativeErr.Error(), func(t *testing.T) {
+			_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(filepath.Join(auth, "auth.json")); !os.IsNotExist(err) {
+				t.Fatal("Grok login received the saved credential")
+			}
+			// A failed or cancelled login may truncate or partly write its file.
+			writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "partial")
+			if err := complete(nativeErr); !errors.Is(err, nativeErr) {
+				t.Fatalf("native login failure lost: %v", err)
+			}
+			assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "saved-account")
+		})
+	}
+	t.Run("success-without-candidate", func(t *testing.T) {
+		_, _, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := complete(nil); Classify(err) != AuthenticationRequired {
+			t.Fatalf("login without a credential was accepted: %v", err)
+		}
+		assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "saved-account")
+	})
+	t.Run("success", func(t *testing.T) {
+		_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "new-account")
+		writeLoginTestFile(t, filepath.Join(auth, "session.log"), "private")
+		if err := complete(nil); err != nil {
+			t.Fatal(err)
+		}
+		assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "new-account")
+		if _, err := os.Stat(filepath.Join(shared, "session.log")); !os.IsNotExist(err) {
+			t.Fatal("login published private native state")
+		}
+	})
+}
+
+func TestGrokLoginCannotPublishAfterDisconnectBetweenPinAndCompletion(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	writeLoginTestFile(t, filepath.Join(root, "auth.json"), "saved-account")
+	pinned, err := ResolveCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, auth, complete, err := (Config{AuthSource: pinned, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "stale-approval")
+	if err := DisconnectCredentials(ctx, Grok, root); err != nil {
+		t.Fatal(err)
+	}
+	current, _ := ResolveCredentials(root)
+	if err := CurrentCredentials(ctx, root, pinned, func() error { return complete(nil) }); Classify(err) != AuthenticationRequired {
+		t.Fatalf("stale login published after disconnect: %v", err)
+	}
+	for _, dir := range []string{pinned, current} {
+		if HasRequiredCredentials(Grok, dir) {
+			t.Fatalf("stale login credential reached %s", dir)
+		}
+	}
+}

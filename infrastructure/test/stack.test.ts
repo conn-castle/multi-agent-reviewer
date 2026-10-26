@@ -531,7 +531,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(12);
+  expect(functions).toHaveLength(13);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -765,7 +765,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 12);
+  template.resourceCountIs("AWS::Lambda::Function", 13);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -858,7 +858,7 @@ test("webhook scales to zero with descriptor-only S3 access and live workflow st
   ]);
 });
 
-test("management is limited to sign-in, repository checks and provider connections", () => {
+test("management uses fixed review read/start boundaries and cannot run arbitrary native tasks", () => {
   const { reviewer } = releaseStacks(shippedApp());
   const template = Template.fromStack(reviewer);
   const raw = template.toJSON();
@@ -883,8 +883,16 @@ test("management is limited to sign-in, repository checks and provider connectio
   expect(urls).toHaveLength(1);
   expect(urls[0][1].Condition).toBeUndefined();
   expect(urls[0][1].Properties.AuthType).toBe("NONE");
+  const managementRole = entries.find(
+    ([id, r]) =>
+      id.startsWith("ManagementServiceRole") && r.Type === "AWS::IAM::Role",
+  )![0];
   const policies = entries.filter(
-    ([id, r]) => id.startsWith("Management") && r.Type === "AWS::IAM::Policy",
+    ([, r]) =>
+      (r.Type === "AWS::IAM::Policy" || r.Type === "AWS::IAM::ManagedPolicy") &&
+      (r.Properties.Roles as Array<{ Ref: string }>).some(
+        (role) => role.Ref === managementRole,
+      ),
   );
   const text = JSON.stringify(policies);
   expect(text).toContain("/multi-agent-reviewer/management/oauth");
@@ -900,6 +908,26 @@ test("management is limited to sign-in, repository checks and provider connectio
     "dynamodb:Scan",
   ])
     expect(text).not.toContain(forbidden);
+  const historyReads = policies
+    .flatMap(
+      ([, r]) =>
+        (
+          r.Properties.PolicyDocument as {
+            Statement: Record<string, unknown>[];
+          }
+        ).Statement,
+    )
+    .filter((s) => actionsOf(s).some((a) => a.startsWith("rds-data:")));
+  expect(historyReads.flatMap(actionsOf)).toEqual([
+    "rds-data:ExecuteStatement",
+  ]);
+  expect(resourcesOf(historyReads[0])).toEqual([
+    expect.stringContaining('"History'),
+  ]);
+  template.hasResourceProperties("AWS::RDS::DBCluster", {
+    EnableHttpEndpoint: true,
+    PubliclyAccessible: Match.absent(),
+  });
   expect(raw.Outputs.ManagementUrl).toBeDefined();
   expect(raw.Outputs.WebhookUrl).toBeDefined();
   const statements = policies.flatMap(
@@ -967,6 +995,7 @@ test("management is limited to sign-in, repository checks and provider connectio
       "GrokConnection",
       "ModelCatalogMachine",
       "MuseConnection",
+      "ReviewMachine",
     ].map((name) => expect.stringContaining(`"${name}`)),
   );
   expect(text).toContain("auth-handoff/ui-codex/*/checkpoint");
@@ -983,7 +1012,8 @@ test("management is limited to sign-in, repository checks and provider connectio
     expect(JSON.stringify(onboardingPuts)).toContain(
       `auth-handoff/ui-${provider}/*/response`,
     );
-  expect(JSON.stringify(start)).not.toContain("ReviewMachine");
+  expect(JSON.stringify(start)).not.toContain("FixtureMachine");
+  expect(JSON.stringify(start)).not.toContain("ResumeCanaryMachine");
   // After the final browser-installation update replaces bootstrap, the
   // installation page still reads installer progress and workflow state. A
   // missing grant would end the wizard before AWS reports completion.
@@ -1078,6 +1108,131 @@ test.each(["Codex", "Claude", "Antigravity", "Grok", "Muse"])(
   },
 );
 
+test("management reads history only as a provisioned read-only role, never with the master secret", () => {
+  const { reviewer } = releaseStacks(shippedApp());
+  const template = Template.fromStack(reviewer);
+  const raw = template.toJSON();
+  const resources = raw.Resources as Record<string, any>;
+  const idOf = (predicate: (r: any) => boolean) => {
+    const ids = Object.keys(resources).filter((id) => predicate(resources[id]));
+    expect(ids).toHaveLength(1);
+    return ids[0];
+  };
+  const secret = (user: string) =>
+    idOf(
+      (r) =>
+        r.Type === "AWS::SecretsManager::Secret" &&
+        r.Properties.GenerateSecretString?.SecretStringTemplate ===
+          JSON.stringify({ username: user }),
+    );
+  const master = secret("mar");
+  const reader = secret("mar_history_reader");
+  const attachment = idOf(
+    (r) => r.Type === "AWS::SecretsManager::SecretTargetAttachment",
+  );
+  const cluster = idOf((r) => r.Type === "AWS::RDS::DBCluster");
+  const writer = idOf((r) => r.Type === "AWS::RDS::DBInstance");
+  const fn = (mode?: string) =>
+    idOf(
+      (r) =>
+        r.Type === "AWS::Lambda::Function" &&
+        (mode
+          ? r.Properties.Environment?.Variables?.MAR_HANDLER_MODE === mode
+          : r.Properties.Environment?.Variables?.MAR_HISTORY_SECRET_ARN !==
+            undefined),
+    );
+  const management = fn();
+  const provisioner = fn("history-reader-provision");
+  // No password is ever a template value: both secrets are generated.
+  for (const id of [master, reader]) {
+    expect(resources[id].Properties.SecretString).toBeUndefined();
+    expect(
+      resources[id].Properties.GenerateSecretString.GenerateStringKey,
+    ).toBe("password");
+    expect(resources[id].DeletionPolicy).toBe("Retain");
+  }
+  // Management holds only the reader secret.
+  const managementEnv = resources[management].Properties.Environment.Variables;
+  expect(managementEnv.MAR_HISTORY_SECRET_ARN).toEqual({ Ref: reader });
+  const roleOf = (id: string) => resources[id].Properties.Role["Fn::GetAtt"][0];
+  const managementPolicy = JSON.stringify(
+    statementsForRole(template, roleOf(management)),
+  );
+  expect(managementPolicy).toContain(`"Ref":"${reader}"`);
+  for (const forbidden of [master, attachment])
+    expect(managementPolicy).not.toContain(`"${forbidden}"`);
+  expect(JSON.stringify(managementEnv)).not.toContain(attachment);
+  // The private provisioner: same management image, no URL, exact grants.
+  expect(resources[provisioner].Properties.Code.ImageUri).toEqual(
+    resources[management].Properties.Code.ImageUri,
+  );
+  expect(resources[provisioner].Properties.Timeout).toBe(600);
+  for (const url of Object.values(resources).filter(
+    (r) => r.Type === "AWS::Lambda::Url",
+  ))
+    expect(JSON.stringify(url)).not.toContain(provisioner);
+  const statements = statementsForRole(template, roleOf(provisioner));
+  expect(
+    statements
+      .filter((s) => actionsOf(s).some((a) => a.startsWith("rds-data:")))
+      .map((s) => [actionsOf(s).sort(), resourcesOf(s)]),
+  ).toEqual([
+    [
+      [
+        "rds-data:BeginTransaction",
+        "rds-data:CommitTransaction",
+        "rds-data:ExecuteStatement",
+        "rds-data:RollbackTransaction",
+      ],
+      [expect.stringContaining(`"${cluster}"`)],
+    ],
+  ]);
+  const secretReads = statements.filter((s) =>
+    actionsOf(s).includes("secretsmanager:GetSecretValue"),
+  );
+  expect(secretReads.flatMap(resourcesOf).sort()).toEqual(
+    [
+      JSON.stringify({ Ref: attachment }),
+      JSON.stringify({ Ref: reader }),
+    ].sort(),
+  );
+  for (const s of statements)
+    for (const action of actionsOf(s))
+      expect(action).toMatch(/^(rds-data|secretsmanager):/);
+  // The custom resource runs before management on install and every update.
+  const provisioning = idOf((r) => r.Type === "Custom::HistoryReader");
+  const custom = resources[provisioning];
+  expect(custom.Properties.ServiceToken).toEqual({
+    "Fn::GetAtt": [provisioner, "Arn"],
+  });
+  expect(custom.Properties.ServiceTimeout).toBe("900");
+  // Re-provisioning is triggered by property changes only: the management
+  // image digest, reader secret ARN and provisioning version.
+  expect(Object.keys(custom.Properties).sort()).toEqual([
+    "Cluster",
+    "ManagementImage",
+    "ReaderSecret",
+    "ServiceTimeout",
+    "ServiceToken",
+    "Version",
+  ]);
+  expect(custom.Properties.ReaderSecret).toEqual({ Ref: reader });
+  expect(JSON.stringify(custom.Properties.ManagementImage)).toEqual(
+    JSON.stringify(
+      resources[management].Properties.Code.ImageUri["Fn::Join"][1].at(-1),
+    ),
+  );
+  expect(custom.DependsOn).toEqual(
+    expect.arrayContaining([cluster, writer, roleOf(provisioner)]),
+  );
+  expect(resources[management].DependsOn).toEqual(
+    expect.arrayContaining([provisioning]),
+  );
+  // CloudFormation sends Delete on stack removal; the handler's Delete is a
+  // no-op (cmd/management reader tests), so the role and data remain.
+  expect(custom.DeletionPolicy).toBe("Delete");
+});
+
 test("Claude login writes its canonical token without reading tokens or mounting EFS", () => {
   const template = synth();
   const tasks = template.findResources("AWS::ECS::TaskDefinition");
@@ -1095,7 +1250,10 @@ test("Claude login writes its canonical token without reading tokens or mounting
     JSON.stringify(s.Resource).includes("claude/setup-token"),
   );
   expect(token).toHaveLength(1);
-  expect(actionsOf(token[0])).toEqual(["ssm:PutParameter"]);
+  expect(actionsOf(token[0])).toEqual([
+    "ssm:DeleteParameter",
+    "ssm:PutParameter",
+  ]);
 });
 
 test("admission skips finish before Fargate and accepted work carries a verified handoff", () => {
@@ -3601,7 +3759,10 @@ test("history, database credentials, and provider auth survive stack removal or 
     "AWS::DynamoDB::Table",
   ]) {
     const resources = Object.values(template.findResources(type));
-    expect(resources).toHaveLength(1);
+    // The master and history-reader secrets are both retained.
+    expect(resources).toHaveLength(
+      type === "AWS::SecretsManager::Secret" ? 2 : 1,
+    );
     for (const resource of resources) {
       expect(resource.DeletionPolicy).toBe("Retain");
       expect(resource.UpdateReplacePolicy).toBe("Retain");
@@ -4105,6 +4266,19 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   // exact prefix (artifacts.ExactObjectExists, ProbeExists, Absent, and
   // PutVerified recovery). Inputs read only by digest are never probed.
   const roles: Record<string, { reads: string[]; probes: string[] }> = {
+    Management: {
+      reads: [
+        "run_manifest",
+        "stored_input",
+        "recovery_input",
+        "provider_manifest",
+        "normalization_manifest",
+        "normalization_output",
+        "normalization_call_log",
+        "deployment",
+      ],
+      probes: ["provider_manifest"],
+    },
     PrepareLambda: {
       reads: [
         ...prepared,
@@ -4490,6 +4664,7 @@ test("log groups keep their documented retention", () => {
     [/^ReviewAuthorizer/, 7, "Retain"],
     [/^Management/, 7, "Retain"],
     [/^ModelCatalogResult/, 7, "Retain"],
+    [/^HistoryReaderProvisioner/, 7, "Retain"],
     [/^ReviewAdmission/, 14, "Retain"],
     [/^(Fixture)?PrepareLambda/, 14, "Retain"],
     [/^LaunchReconciliation/, 14, "Retain"],
@@ -4498,7 +4673,7 @@ test("log groups keep their documented retention", () => {
     [/Task/, 14, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 13);
+  expect(groups).toHaveLength(tasks.length + 14);
   for (const [id, resource] of groups) {
     const rule = retention.find(([pattern]) => pattern.test(id));
     expect({

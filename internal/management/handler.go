@@ -82,25 +82,32 @@ const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
-	SetupContext  func(*http.Request) (branding.Installation, error)
-	Installation  func(context.Context) (branding.Installation, error)
-	Setup         http.Handler
-	Bootstrap     bool
-	CompleteSetup func(context.Context) error
-	SetupReady    func(context.Context) (bool, error)
-	Catalog       *ModelCatalog
-	Settings      reviewsettings.Store
-	Connections   *Connections
-	Licensing     *LicenseConnection
-	Readiness     func(context.Context) (InstallationStatus, error)
-	Store         Store
-	GitHub        GitHub
-	Onboarding    http.Handler
-	Config        func(context.Context) (Config, error)
-	Now           func() time.Time
+	Reviews              *ReviewService
+	InstallationComplete func(context.Context) (bool, string, error)
+	SetupContext         func(*http.Request) (branding.Installation, error)
+	Installation         func(context.Context) (branding.Installation, error)
+	Setup                http.Handler
+	Bootstrap            bool
+	CompleteSetup        func(context.Context) error
+	SetupReady           func(context.Context) (bool, error)
+	Catalog              *ModelCatalog
+	Settings             reviewsettings.Store
+	Connections          *Connections
+	Licensing            *LicenseConnection
+	Readiness            func(context.Context) (InstallationStatus, error)
+	Store                Store
+	GitHub               GitHub
+	Onboarding           http.Handler
+	Config               func(context.Context) (Config, error)
+	Now                  func() time.Time
 }
 
 type page struct {
+	SignIn           bool
+	WorkspaceVersion string
+	// Bootstrap is the workspace API snapshot embedded in the initial shell as
+	// inert JSON, so the application starts without repeating these checks.
+	Bootstrap            *workspaceView
 	AccountLinked        bool
 	InstallationContext  branding.Installation
 	Settings             *settingsView
@@ -148,6 +155,20 @@ func render(ctx context.Context, w http.ResponseWriter, status int, p page) {
 	p.InstallationContext = branding.InstallationFrom(ctx)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
+	if p.SignIn {
+		p.WorkspaceVersion = workspaceVersion
+		if err := workspaceTemplate.ExecuteTemplate(w, "workspace-sign-in", p); err != nil {
+			slog.ErrorContext(ctx, "workspace_sign_in_render_failed", "reason", "template_execution_failed")
+		}
+		return
+	}
+	if p.User.ID != 0 && p.Settings == nil && p.Connection == nil && p.License == nil && p.Message == "" && p.Candidate == nil {
+		p.WorkspaceVersion = workspaceVersion
+		if err := workspaceTemplate.ExecuteTemplate(w, "workspace-shell", p); err != nil {
+			slog.ErrorContext(ctx, "workspace_page_render_failed", "reason", "template_execution_failed")
+		}
+		return
+	}
 	if err := pageTemplate.Execute(w, p); err != nil {
 		slog.ErrorContext(ctx, "management_page_render_failed", "reason", "template_execution_failed", "response_status", status, "error_types", []string{fmt.Sprintf("%T", err)})
 	}
@@ -200,6 +221,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; form-action 'self' "+h.GitHub.OAuthURL+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 	if branding.ServeHTTP(w, r) {
+		return
+	}
+	if serveWorkspaceAsset(w, r) {
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/assets/connection.js" {
@@ -319,11 +343,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				renderBootstrap(ctx, w, c, Record{}, ready)
 				return
 			}
-			render(ctx, w, 200, page{Title: "Your review workspace"})
+			render(ctx, w, 200, page{Title: "Sign in to your MAR", SignIn: true})
 			return
 		}
 		if r.URL.Path == "/settings" && r.Method == "GET" {
-			render(ctx, w, 200, page{Title: "Sign in to configure reviews"})
+			render(ctx, w, 200, page{Title: "Sign in to your MAR", SignIn: true})
 			return
 		}
 		reject(ctx, w, 401, "sign_in_required", "Sign in before accessing this page.")
@@ -345,6 +369,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// including records that dependencies log with this context.
 	ctx = logctx.With(ctx, "actor_id", s.User.ID)
 	r = r.WithContext(ctx)
+	if strings.HasPrefix(r.URL.Path, "/api/workspace") {
+		apiContext, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		r = r.WithContext(apiContext)
+	}
 	if r.Method == "POST" && (len(s.CSRF) != 43 || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(s.CSRF)) != 1) {
 		reject(ctx, w, 403, "csrf_mismatch", "This form has expired. Reload the page and try again.")
 		return
@@ -354,6 +383,20 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == "/api/workspace":
+		h.workspaceSnapshot(w, r, c, s)
+	case r.URL.Path == "/api/workspace/settings":
+		h.workspaceSave(w, r)
+	case r.URL.Path == "/api/workspace/reviews":
+		h.workspaceReviews(w, r)
+	case r.URL.Path == "/api/workspace/reviews/start":
+		h.workspaceStartReview(w, r, s)
+	case strings.HasPrefix(r.URL.Path, "/api/workspace/reviews/"):
+		h.workspaceReview(w, r)
+	case r.URL.Path == "/api/workspace/pulls":
+		h.workspacePulls(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/workspace/connections/"):
+		h.workspaceConnection(w, r)
 	case r.URL.Path == "/setup/complete" && r.Method == "POST":
 		if h.CompleteSetup == nil || s.User.ID != c.Owner.ID {
 			reject(ctx, w, 403, "setup_owner_required", "Only the AWS-approved installation owner may complete setup.")
@@ -644,5 +687,16 @@ func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record
 		h.readiness(r.Context(), &p)
 	}
 	h.dashboardNext(r.Context(), &p)
+	if candidate == nil && h.Connections != nil {
+		// The no-JavaScript fallback and the application share these checks.
+		// Without a snapshot the application loads it from the API, which
+		// reports the failure itself.
+		view, failed := h.workspaceState(r.Context(), c, s, p, grants)
+		if failed == nil {
+			p.Bootstrap = view
+		} else {
+			slog.InfoContext(r.Context(), "workspace_bootstrap_omitted", "reason", failed.reason)
+		}
+	}
 	render(r.Context(), w, 200, p)
 }

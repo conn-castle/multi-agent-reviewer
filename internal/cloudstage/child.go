@@ -1,10 +1,13 @@
 package cloudstage
 
 import (
+	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -206,8 +209,32 @@ func StageReviewerConfig(provider string) (reviewer.Config, error) {
 	if err := requireDurableAuthIsolated(durableAuthMount); err != nil {
 		return reviewer.Config{}, err
 	}
-	cfg.AuthSource = durableAuthMount
+	source, err := reviewer.ResolveCredentials(durableAuthMount)
+	if err != nil {
+		return reviewer.Config{}, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "provider credential generation could not be read")
+	}
+	cfg.AuthSource = source
 	return cfg, nil
+}
+
+// releaseStageCredentials removes late native refreshes from this
+// invocation's generation once a disconnect has retired it. It first confirms
+// that no native process remains to write again. A failure does not change the
+// stage outcome: the next disconnect sweeps retired generations again.
+func releaseStageCredentials(ctx context.Context, provider string, cfg reviewer.Config) {
+	if provider == reviewer.Claude || cfg.AuthSource == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	err := reviewer.TerminateContainerNative()
+	if err == nil {
+		err = reviewer.ReleaseRetiredCredentials(ctx, provider, durableAuthMount, cfg.AuthSource)
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "retired_credentials_release_failed", "provider", provider, "detail", reviewer.FailureMessage(err),
+			"action", "The next provider disconnect removes retired credentials; inspect the provider credential store if this repeats.")
+	}
 }
 
 func requireDurableAuthIsolated(mount string) error {

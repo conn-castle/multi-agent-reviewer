@@ -177,7 +177,14 @@ func stageNormalizer(fixture bool, name string, evidence reviewer.EvidenceConfig
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, "", nil, reviewerClass(evidence.Provider, reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
 	}
-	return &hostedNormalizer{evidence: evidence}, dir, func() {}, nil
+	n := &hostedNormalizer{evidence: evidence}
+	// The stage runs this after grouping or extraction has terminated its
+	// native processes before committing.
+	return n, dir, func() {
+		if n.cfg != nil {
+			releaseStageCredentials(context.Background(), n.evidence.Provider, *n.cfg)
+		}
+	}, nil
 }
 
 // hostedNormalizer runs each model call as the unprivileged native child with

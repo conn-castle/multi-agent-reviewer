@@ -431,3 +431,39 @@ func proveWithSetuid(t *testing.T, schema, hostOnly string) {
 		t.Fatal("native uid read host-only output")
 	}
 }
+
+func TestStageReleaseRemovesOnlyRetiredPinnedCredentials(t *testing.T) {
+	mount := t.TempDir()
+	prev := durableAuthMount
+	durableAuthMount = mount
+	t.Cleanup(func() { durableAuthMount = prev })
+	ctx := context.Background()
+	if err := reviewer.DisconnectCredentials(ctx, reviewer.Codex, mount); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := reviewer.ResolveCredentials(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential := filepath.Join(pinned, "auth.json")
+	if err := os.WriteFile(credential, []byte(`{"tokens":"connected"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := reviewer.Config{AuthSource: pinned}
+	releaseStageCredentials(ctx, reviewer.Codex, cfg)
+	if _, err := os.Stat(credential); err != nil {
+		t.Fatal("stage release removed the current connected account")
+	}
+	// A dashboard disconnect retires the generation while this stage runs;
+	// its native refresh writes there again before the stage completes.
+	if err := reviewer.DisconnectCredentials(ctx, reviewer.Codex, mount); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credential, []byte(`{"tokens":"late-refresh"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	releaseStageCredentials(ctx, reviewer.Codex, cfg)
+	if _, err := os.Stat(credential); !os.IsNotExist(err) {
+		t.Fatalf("retired late refresh survived stage completion: %v", err)
+	}
+}

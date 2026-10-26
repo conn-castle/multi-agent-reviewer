@@ -93,13 +93,21 @@ func (h *Handoff) PublishConnected(ctx context.Context) error {
 }
 
 func (h *Handoff) PublishConnectedAccount(ctx context.Context, account *Account) error {
+	return h.publishResult(ctx, "connected", account)
+}
+
+func (h *Handoff) PublishDisconnected(ctx context.Context) error {
+	return h.publishResult(ctx, "disconnected", nil)
+}
+
+func (h *Handoff) publishResult(ctx context.Context, result string, account *Account) error {
 	if h.binding.ResultParameter == "" {
 		return nil
 	}
 	if account != nil && !validAccount(*account) {
 		return ErrInvalid
 	}
-	body, err := json.Marshal(Envelope{Kind: "result", Provider: h.binding.Provider, AttemptID: h.binding.AttemptID, HandoffID: h.binding.HandoffID, Result: "connected", Account: account})
+	body, err := json.Marshal(Envelope{Kind: "result", Provider: h.binding.Provider, AttemptID: h.binding.AttemptID, HandoffID: h.binding.HandoffID, Result: result, Account: account})
 	if err != nil || len(body) > maxValueBytes {
 		return ErrInvalid
 	}
@@ -107,7 +115,11 @@ func (h *Handoff) PublishConnectedAccount(ctx context.Context, account *Account)
 	if err != nil {
 		return ssmFailure(ctx, "saved connection could not be confirmed", "PutParameter", "result", err)
 	}
-	h.Progress(ctx, "connection_confirmed")
+	if result == "connected" {
+		h.Progress(ctx, "connection_confirmed")
+	} else {
+		h.Progress(ctx, "connection_disconnected")
+	}
 	return nil
 }
 
@@ -117,18 +129,23 @@ func (h *Handoff) Connected(ctx context.Context) (bool, error) {
 }
 
 func (h *Handoff) Connection(ctx context.Context) (bool, *Account, error) {
+	result, account, err := h.ConnectionResult(ctx)
+	return result == "connected", account, err
+}
+
+func (h *Handoff) ConnectionResult(ctx context.Context) (string, *Account, error) {
 	if h.binding.ResultParameter == "" {
-		return false, nil, nil
+		return "", nil, nil
 	}
 	raw, found, err := h.get(ctx, h.binding.ResultParameter)
 	if err != nil || !found {
-		return false, nil, err
+		return "", nil, err
 	}
 	env, err := h.decodeEnvelope(raw, "result")
-	if err != nil || env.Result != "connected" || env.Checkpoint != nil || env.Response != "" || env.Account != nil && !validAccount(*env.Account) {
-		return false, nil, ErrInvalid
+	if err != nil || (env.Result != "connected" && env.Result != "disconnected") || env.Checkpoint != nil || env.Response != "" || env.Account != nil && (env.Result != "connected" || !validAccount(*env.Account)) {
+		return "", nil, ErrInvalid
 	}
-	return true, env.Account, nil
+	return env.Result, env.Account, nil
 }
 
 func validAccount(a Account) bool {

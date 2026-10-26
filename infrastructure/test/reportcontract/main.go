@@ -252,6 +252,8 @@ func keys(out io.Writer) error {
 		"extraction_call_log":        manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionCallLogName),
 		"extraction_launch_evidence": manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionLaunchEvidenceName),
 		"extraction_evidence_index":  manifests.ExtractionPath(reviewerKey, norm, "evidence/"+attempt+"/index.json"),
+		"normalization_output":       manifests.NormalizationOutputPath(norm),
+		"normalization_call_log":     manifests.NormalizationCallLogPath(norm),
 		"normalization_manifest":     manifests.NormalizationAttemptPath(norm),
 		"normalization_warnings":     manifests.NormalizationWarningsPath(norm),
 	}

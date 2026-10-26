@@ -25,6 +25,22 @@ Chromium may also need its platform libraries; CI provisions them with Playwrigh
 [qualification guide](review-qualification.md) lists gate inputs, side effects,
 and known limits. Formatting/build/infra checks are separate from `qualify local`.
 
+## Self-hosted dashboard
+
+The customer application keeps its Go management authentication and HTTP handlers.
+Its React source is in `website/components/dashboard`; it shares the website's
+pinned React/esbuild dependencies while embedding a separate application bundle.
+After editing the components or CSS, run:
+
+```bash
+node website/scripts/build-dashboard.mjs
+```
+
+Commit the generated `internal/management/assets/dashboard.{js,css}` with the
+source changes. CI and local qualification use `--check` to reject stale assets.
+The installation/bootstrap templates remain separate. Basic management forms
+remain available when JavaScript is disabled.
+
 ## Local native diagnostics
 
 Ignored credential-only stores are `.mar-auth/<provider>/`; native credentials there are their canonical local source. Never share native homes,

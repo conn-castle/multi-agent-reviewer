@@ -18,7 +18,7 @@ function candidateHash() {
   if(files.status!==0) fail('candidate_unidentified','Cannot identify candidate files');
   const hash=createHash('sha256');
   for(const file of [...new Set(files.stdout.split('\0').filter(Boolean))].sort()) {
-    if(!/^(browser-tests\/|cmd\/|internal\/|schemas\/|docker\/|infrastructure\/|scripts\/|fixtures\/|compose|go\.|\.github\/)/.test(file)) continue;
+    if(!/^(browser-tests\/|website\/|cmd\/|internal\/|schemas\/|docker\/|infrastructure\/|scripts\/|fixtures\/|compose|go\.|\.github\/)/.test(file)) continue;
     hash.update(file+'\0');
     try { hash.update('present\0').update(readFileSync(join(root,file))); }
     catch(error) {
@@ -106,6 +106,7 @@ try {
       MAR_DATABASE_URL:'postgres://mar:mar@127.0.0.1:15433/mar_qualification?sslmode=disable',
       MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
     },goSkips);
+    run('dashboard-build','node',['website/scripts/build-dashboard.mjs','--check']);
     // Reuse the qualification database; the ordinary website command skips
     // this public integration boundary when no disposable endpoint is set.
     run('website','npm',['test','--prefix','website'],{

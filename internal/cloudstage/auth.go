@@ -59,6 +59,9 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	defer func() { out, resultErr = finishAuthTask(ctx, req, started, out, resultErr) }()
 	ctx, cancel := withStageTimeout(ctx, hostedAuthDeadline)
 	defer cancel()
+	if req.Operation == "disconnect" {
+		return disconnectProvider(ctx, req)
+	}
 	if req.Provider == reviewer.Claude {
 		return authenticateClaude(ctx, req)
 	}
@@ -68,8 +71,12 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	if err := PrepareNativeRuntime(); err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
+	source, err := reviewer.ResolveCredentials(durableAuthMount)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.AuthenticationRequired, "credential-store", "Provider credential storage could not be read", err)
+	}
 	home, auth, completeLogin, err := (reviewer.Config{
-		AuthSource: durableAuthMount, Runtime: RuntimeRoot, Credential: NativeCredential(),
+		AuthSource: source, Runtime: RuntimeRoot, Credential: NativeCredential(),
 	}).LoginRuntime(req.Provider)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
@@ -90,10 +97,10 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
 	runErr := runNativeAuth(ctx, req.Provider, home, auth, handoff)
-	authErr := completeLogin(runErr)
+	authErr := reviewer.CurrentCredentials(ctx, durableAuthMount, source, func() error { return completeLogin(runErr) })
 	if authErr == nil {
 		handoff.Progress(ctx, "credentials_saved")
-		account, identityErr := savedAccount(req.Provider, durableAuthMount)
+		account, identityErr := savedAccount(req.Provider, source)
 		if identityErr != nil {
 			// Identity is display metadata, not a prerequisite for using saved
 			// credentials. Keep the cause out of logs because it may contain
@@ -308,7 +315,9 @@ func authCommand(provider, home, auth string) (string, []string, []string, error
 	case reviewer.Codex:
 		return "/opt/providers/codex/codex", []string{"login", "--device-auth", "-c", `cli_auth_credentials_store="file"`}, append(base, "CODEX_HOME="+auth, "CODEX_DISABLE_AUTO_UPDATE=1"), nil
 	case reviewer.Grok:
-		return "/opt/providers/grok/grok", []string{"login", "--device-auth"}, append(base, "GROK_HOME="+auth, "GROK_AUTH_PATH="+filepath.Join(durableAuthMount, "auth.json"), "GROK_DISABLE_API_KEY_AUTH=true", "GROK_DISABLE_AUTOUPDATER=true"), nil
+		// Login writes a private candidate; Authenticate publishes it to the
+		// pinned generation only after success. Reviews use the shared path.
+		return "/opt/providers/grok/grok", []string{"login", "--device-auth"}, append(base, "GROK_HOME="+auth, "GROK_AUTH_PATH="+filepath.Join(auth, "auth.json"), "GROK_DISABLE_API_KEY_AUTH=true", "GROK_DISABLE_AUTOUPDATER=true"), nil
 	case reviewer.Muse:
 		for _, assignment := range reviewer.MuseEnvironment(home, auth) {
 			base = append(base, assignment.Name+"="+assignment.Value)

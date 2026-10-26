@@ -990,6 +990,23 @@ fieldset {
   width: 100%;
   min-width: 0;
 }
+/* GitHub keeps its provider identity on both account entry screens. */
+.auth-form .cl-socialButtonsBlockButton__github {
+  background: #24292f;
+  border-color: #24292f;
+  color: #fff;
+}
+.auth-form .cl-socialButtonsBlockButton__github:hover {
+  background: #32383f;
+  border-color: #32383f;
+}
+.auth-form .cl-socialButtonsBlockButtonText__github {
+  color: inherit;
+}
+.auth-form .cl-socialButtonsProviderIcon__github {
+  background-color: #fff;
+  color: #fff;
+}
 .handoff ol {
   padding-left: 23px;
   font-size: 18px;

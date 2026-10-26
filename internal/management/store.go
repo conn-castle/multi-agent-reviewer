@@ -24,6 +24,7 @@ type InstallationBuild struct {
 }
 
 type Record struct {
+	ReviewStart       *ReviewStart       `json:"review_start,omitempty"`
 	InstallationBuild *InstallationBuild `json:"installation_build,omitempty"`
 	stored            string
 	User              User               `json:"user"`

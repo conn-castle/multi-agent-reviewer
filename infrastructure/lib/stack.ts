@@ -272,6 +272,7 @@ export class ReviewerStack extends cdk.Stack {
     };
 
     const aurora = new rds.DatabaseCluster(this, "History", {
+      enableDataApi: true,
       engine: rds.DatabaseClusterEngine.auroraPostgres({
         version: rds.AuroraPostgresEngineVersion.VER_16_13,
       }),
@@ -642,7 +643,7 @@ export class ReviewerStack extends cdk.Stack {
     }
     authTasks.claude.definition.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
-        actions: ["ssm:PutParameter"],
+        actions: ["ssm:PutParameter", "ssm:DeleteParameter"],
         resources: [
           this.formatArn({
             service: "ssm",
@@ -1737,6 +1738,90 @@ export class ReviewerStack extends cdk.Stack {
     );
     grantCreateOnly(bucket, reporting.role!, "runs/*/recovery/");
     grantCreateOnly(bucket, reporting.role!, "deployments/");
+    // Management reads history as a login role that can SELECT MAR's tables
+    // but cannot modify review history or create tables or schemas. This
+    // deployment-time custom resource creates or converges that role through
+    // the Data API, using the master secret by ARN, before the management
+    // function is created or updated. CloudFormation runs it on creation and
+    // whenever its properties change: the management image digest, the reader
+    // secret ARN or the provisioning version. An update that changes none of
+    // them does not run it, so it never re-syncs a manually changed reader
+    // password. Secrets Manager generates that password; it never appears in
+    // the template. Delete is a no-op; both secrets are retained.
+    const historyReaderSecret = new secretsmanager.Secret(
+      this,
+      "HistoryReaderSecret",
+      {
+        description:
+          "Read-only Multi-Agent Reviewer history login. Do not change this value manually: the database role is provisioned only when the stack creates it or a release changes its provisioning inputs.",
+        generateSecretString: {
+          secretStringTemplate: JSON.stringify({
+            username: "mar_history_reader",
+          }),
+          generateStringKey: "password",
+          passwordLength: 40,
+        },
+        removalPolicy: cdk.RemovalPolicy.RETAIN,
+      },
+    );
+    const historyReaderProvisioner = new lambda.DockerImageFunction(
+      this,
+      "HistoryReaderProvisioner",
+      {
+        code: lambda.DockerImageCode.fromEcr(repository, {
+          tagOrDigest: props.imageDigests.management,
+        }),
+        architecture: lambda.Architecture.X86_64,
+        memorySize: 128,
+        // Aurora Serverless v2 may resume from zero capacity first.
+        timeout: cdk.Duration.minutes(10),
+        environment: {
+          MAR_HANDLER_MODE: "history-reader-provision",
+          MAR_HISTORY_CLUSTER_ARN: aurora.clusterArn,
+          MAR_HISTORY_MASTER_SECRET_ARN: aurora.secret!.secretArn,
+          MAR_HISTORY_READER_SECRET_ARN: historyReaderSecret.secretArn,
+        },
+        logGroup: new logs.LogGroup(this, "HistoryReaderProvisionerLogs", {
+          retention: logs.RetentionDays.ONE_WEEK,
+        }),
+      },
+    );
+    (
+      historyReaderProvisioner.node.defaultChild as lambda.CfnFunction
+    ).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests.management),
+    );
+    historyReaderProvisioner.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "rds-data:BeginTransaction",
+          "rds-data:CommitTransaction",
+          "rds-data:ExecuteStatement",
+          "rds-data:RollbackTransaction",
+        ],
+        resources: [aurora.clusterArn],
+      }),
+    );
+    // The Data API authenticates as the master secret's user; the
+    // provisioner itself needs only the reader password.
+    aurora.secret!.grantRead(historyReaderProvisioner);
+    historyReaderSecret.grantRead(historyReaderProvisioner);
+    const historyReader = new cdk.CustomResource(this, "HistoryReader", {
+      serviceToken: historyReaderProvisioner.functionArn,
+      resourceType: "Custom::HistoryReader",
+      serviceTimeout: cdk.Duration.minutes(15),
+      properties: {
+        Cluster: aurora.clusterArn,
+        ReaderSecret: historyReaderSecret.secretArn,
+        ManagementImage: props.imageDigests.management,
+        // Increment when the provisioning SQL changes, so every installation
+        // converges even if a release reuses the management image.
+        Version: "2",
+      },
+    });
+    // The writer instance and the provisioner's IAM policy must exist first.
+    historyReader.node.addDependency(aurora, historyReaderProvisioner);
     const management = new lambda.DockerImageFunction(this, "Management", {
       code: lambda.DockerImageCode.fromEcr(repository, {
         tagOrDigest: props.imageDigests.management,
@@ -1746,6 +1831,12 @@ export class ReviewerStack extends cdk.Stack {
       timeout: cdk.Duration.seconds(30),
       environment: {
         MAR_AUTH_TABLE: authTable.tableName,
+        MAR_AWS_ACCOUNT: this.account,
+        MAR_REVIEW_MACHINE: reviewMachine.stateMachineArn,
+        MAR_REVIEW_BUCKET: bucket.bucketName,
+        MAR_HISTORY_CLUSTER_ARN: aurora.clusterArn,
+        MAR_HISTORY_SECRET_ARN: historyReaderSecret.secretArn,
+        MAR_GITHUB_PRIVATE_KEY_PARAMETER: props.githubPrivateKeyParameterName,
         ...Object.fromEntries(
           Object.entries(connectionMachines).map(([provider, machine]) => [
             `MAR_${provider.toUpperCase()}_AUTH_MACHINE`,
@@ -1769,6 +1860,69 @@ export class ReviewerStack extends cdk.Stack {
       "dynamodb:PutItem",
       "dynamodb:DeleteItem",
       "dynamodb:Query",
+    );
+    // The HTTP API issues only fixed, bounded history SELECTs, as a database
+    // role that cannot write. Aurora stays private; the console needs neither
+    // a VPC route nor a public database.
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["rds-data:ExecuteStatement"],
+        resources: [aurora.clusterArn],
+      }),
+    );
+    historyReaderSecret.grantRead(management);
+    // Create or update the management function only after the reader is
+    // provisioned. Only the function depends on it: the Function URL must
+    // stay identical to the bootstrap stack's permanent endpoint.
+    (management.node.defaultChild as lambda.CfnFunction).addDependency(
+      historyReader.node.defaultChild as cdk.CfnResource,
+    );
+    reviewMachine.grantStartExecution(management);
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["states:ListExecutions"],
+        resources: [reviewMachine.stateMachineArn],
+      }),
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["states:DescribeExecution"],
+        resources: [
+          this.formatArn({
+            service: "states",
+            resource: "execution",
+            resourceName: `${reviewMachine.stateMachineName}:*`,
+            arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+          }),
+        ],
+      }),
+    );
+    grantReadOnly(bucket, management.role!, [
+      "runs/*/run-manifest.json",
+      "runs/*/execution-input.json",
+      "runs/*/recovery/*/execution-input.json",
+      "runs/*/providers/*/review/*/manifest.json",
+      "runs/*/normalization/*/manifest.json",
+      "runs/*/normalization/*/normalized-output",
+      "runs/*/normalization/*/call-log",
+      "deployments/*.json",
+    ]);
+    grantExactListing(bucket, management.role!, [
+      "runs/*/providers/*/review/*/manifest.json",
+    ]);
+    grantCreateOnly(bucket, management.role!, "runs/*/execution-input.json");
+    grantCreateOnly(bucket, management.role!, "deployments/");
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter"],
+        resources: [
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: "multi-agent-reviewer/hosted/outputs",
+          }),
+        ],
+      }),
     );
     // The internet-facing console never uses review-progress admission claims.
     management.addToRolePolicy(

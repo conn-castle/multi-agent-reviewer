@@ -111,6 +111,8 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
+	// Runs after commitReview has terminated the native review processes.
+	defer releaseStageCredentials(ctx, req.Provider, cfg)
 	evidence := &reviewer.EvidenceReference{}
 	phase = telemetry.Start(ctx, "configure_evidence")
 	err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Result: evidence, Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence/native", Provider: req.Provider, Model: selection.Model, Reasoning: selection.Reasoning, ReviewIntensity: selection.ReviewIntensity, Operation: "review", RunID: req.RunID, ReviewerID: req.ReviewerKey(), AttemptID: req.ProviderAttemptID})
