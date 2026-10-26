@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	rdsdatatypes "github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -32,6 +33,19 @@ type ReviewHistory interface {
 	// Recorded reports which run IDs have finalized history.
 	Recorded(context.Context, []string) (map[string]bool, error)
 }
+
+// reviewHistoryError reports a resuming database as a retryable loading state;
+// every other history read failure keeps its unavailable message.
+func reviewHistoryError(r *http.Request, w http.ResponseWriter, err error, message string) {
+	var resuming *rdsdatatypes.DatabaseResumingException
+	if errors.As(err, &resuming) {
+		w.Header().Set("Retry-After", "5")
+		workspaceError(r, w, 503, "review_history_loading", "Loading your reviews…", err)
+		return
+	}
+	workspaceError(r, w, 503, "review_history_unavailable", message, err)
+}
+
 type PullRequest struct {
 	Number int    `json:"number"`
 	Title  string `json:"title"`
@@ -492,8 +506,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 			err = nil
 		}
 		if err != nil {
-			operationFailed(r.Context(), 503, "review_history_unavailable", err)
-			workspaceError(r, w, 503, "review_history_unavailable", "Review history could not be read. Aurora may be resuming; retry shortly.")
+			reviewHistoryError(r, w, err, "Review history could not be read. Retry shortly.")
 			return
 		}
 		if len(records) > 25 {
@@ -517,8 +530,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 		}
 		recorded, err := h.Reviews.History.Recorded(r.Context(), runIDs)
 		if err != nil {
-			operationFailed(r.Context(), 503, "review_history_unavailable", err)
-			workspaceError(r, w, 503, "review_history_unavailable", "Review history could not be read. Aurora may be resuming; retry shortly.")
+			reviewHistoryError(r, w, err, "Review history could not be read. Retry shortly.")
 			return
 		}
 		for _, row := range stopped {
@@ -732,7 +744,7 @@ func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 		err = nil
 	}
 	if err != nil {
-		workspaceError(r, w, 503, "review_history_unavailable", "Review history could not be read. Retry shortly.")
+		reviewHistoryError(r, w, err, "Review history could not be read. Retry shortly.")
 		return
 	}
 	if len(records) == 0 {
@@ -907,7 +919,7 @@ func (h Handler) workspaceActiveReview(w http.ResponseWriter, r *http.Request, i
 		}
 		records, e := h.Reviews.History.List(r.Context(), postgres.HistoryQuery{Repositories: ids, RunID: id})
 		if e != nil && !errors.Is(e, postgres.ErrHistoryUninitialized) {
-			workspaceError(r, w, 503, "review_history_unavailable", "The workflow stopped, but completed history could not be read. Retry shortly.")
+			reviewHistoryError(r, w, e, "The workflow stopped, but completed history could not be read. Retry shortly.")
 			return
 		}
 		if len(records) > 0 {

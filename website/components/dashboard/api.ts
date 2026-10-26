@@ -188,6 +188,64 @@ export async function request<T>(
     );
   return data as T;
 }
+// How long the dashboard waits for a resuming history store before offering
+// a retry.
+export const REVIEW_HISTORY_DEADLINE = 60000;
+// The wait for a resuming store reached that deadline.
+export class ReviewHistoryTimeout extends APIError {}
+export const reviewHistoryTimeout = () =>
+  new ReviewHistoryTimeout(
+    503,
+    "review_history_unavailable",
+    "Your reviews are taking longer to load. Please try again.",
+  );
+// A paused history store is an expected loading state. Only that explicit
+// response is retried; permission, query and other failures remain errors.
+// One deadline bounds every attempt and wait, including a stalled request.
+export async function requestReviewHistory<T>(
+  path: string,
+  signal?: AbortSignal,
+  onResuming?: () => void,
+): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  const deadline = setTimeout(
+    () => controller.abort(reviewHistoryTimeout()),
+    REVIEW_HISTORY_DEADLINE,
+  );
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      try {
+        return await request<T>(path, undefined, controller.signal);
+      } catch (error) {
+        if (controller.signal.aborted) throw controller.signal.reason;
+        if (
+          !(error instanceof APIError) ||
+          error.code !== "review_history_loading"
+        )
+          throw error;
+        onResuming?.();
+      }
+      await new Promise<void>((resolve, reject) => {
+        const stop = () => {
+          clearTimeout(timer);
+          reject(controller.signal.reason);
+        };
+        const timer = setTimeout(() => {
+          controller.signal.removeEventListener("abort", stop);
+          resolve();
+        }, 5000);
+        controller.signal.addEventListener("abort", stop, { once: true });
+      });
+    }
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
 export function providerKey(name: string): string {
   const keys: Record<string, string> = {
     Codex: "codex",

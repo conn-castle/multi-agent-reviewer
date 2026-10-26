@@ -16,7 +16,7 @@ import (
 // The checked-in bundle is built from website/components/dashboard. Keeping it
 // embedded makes the customer application independent of the public website.
 //
-//go:embed assets/dashboard.js assets/dashboard.css assets/github.svg assets/providers/*
+//go:embed assets/dashboard.js assets/dashboard.css assets/sign-in.js assets/github.svg assets/providers/*
 var workspaceAssets embed.FS
 
 //go:embed workspace_shell.html
@@ -24,7 +24,7 @@ var workspaceShellHTML string
 
 var workspaceVersion = func() string {
 	h := sha256.New()
-	for _, name := range []string{"assets/dashboard.js", "assets/dashboard.css"} {
+	for _, name := range []string{"assets/dashboard.js", "assets/dashboard.css", "assets/sign-in.js"} {
 		data, err := workspaceAssets.ReadFile(name)
 		if err != nil {
 			panic(err)
@@ -38,7 +38,7 @@ var workspaceTemplate = template.Must(template.Must(pageTemplate.Clone()).New("w
 
 func serveWorkspaceAsset(w http.ResponseWriter, r *http.Request) bool {
 	name := strings.TrimPrefix(r.URL.Path, "/")
-	if name != "assets/dashboard.js" && name != "assets/dashboard.css" && name != "assets/github.svg" && !strings.HasPrefix(name, "assets/providers/") {
+	if name != "assets/dashboard.js" && name != "assets/dashboard.css" && name != "assets/sign-in.js" && name != "assets/github.svg" && !strings.HasPrefix(name, "assets/providers/") {
 		return false
 	}
 	if !fs.ValidPath(name) || r.Method != http.MethodGet && r.Method != http.MethodHead {

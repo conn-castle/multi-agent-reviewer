@@ -9,8 +9,14 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
+import { InfrastructureStartup } from "./InfrastructureStartup";
 import {
+  APIError,
+  REVIEW_HISTORY_DEADLINE,
   request,
+  requestReviewHistory,
+  reviewHistoryTimeout,
+  ReviewHistoryTimeout,
   providerKey,
   relativeTime,
   type Workspace,
@@ -465,9 +471,11 @@ function ReviewsPage({
   onFilters,
   loading,
   failed,
+  infrastructureStarted,
 }: {
   loading: boolean;
   failed: boolean;
+  infrastructureStarted: number | null;
   filters: { tab: string; search: string; repo: string; period: string };
   onFilters: (filters: {
     tab: string;
@@ -630,7 +638,13 @@ function ReviewsPage({
             aria-labelledby={`tab-${tab}`}
             tabIndex={0}
           >
-            <div className="table-scroll">
+            {infrastructureStarted !== null && (
+              <InfrastructureStartup started={infrastructureStarted} />
+            )}
+            <div
+              className="table-scroll"
+              hidden={infrastructureStarted !== null && !visible.length}
+            >
               <table>
                 <thead>
                   <tr>
@@ -692,7 +706,7 @@ function ReviewsPage({
                 </tbody>
               </table>
             </div>
-            {!visible.length && (
+            {!visible.length && infrastructureStarted === null && (
               <div className="empty-state">
                 <Icon name="search" />
                 <h3>
@@ -722,7 +736,10 @@ function ReviewsPage({
                 </button>
               </div>
             )}
-            <div className="table-footer">
+            <div
+              className="table-footer"
+              hidden={infrastructureStarted !== null && !visible.length}
+            >
               <span role="status">
                 {visible.length} {visible.length === 1 ? "review" : "reviews"}
               </span>
@@ -757,29 +774,41 @@ function ReviewDetail({
   const [error, setError] = useState("");
   const [tab, setTab] = useState("overview");
   const [retry, setRetry] = useState(0);
+  const [infrastructureStarted, setInfrastructureStarted] = useState<
+    number | null
+  >(null);
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    setInfrastructureStarted(null);
     // A running review keeps polling through transient failures until a
     // successful read shows that it has finished.
     let running = review.state === "running" || review.state === "queued";
     const load = async () => {
       try {
-        const result = await request<ReviewDetailData>(
+        const result = await requestReviewHistory<ReviewDetailData>(
           "/api/workspace/reviews/" +
             encodeURIComponent(review.id) +
             (review.execution
               ? "?execution=" + encodeURIComponent(review.execution)
               : ""),
-          undefined,
           controller.signal,
+          () => {
+            const started = performance.now();
+            if (controller.signal.aborted) return;
+            // Startup progress is the current state; an earlier error is stale.
+            setError("");
+            setInfrastructureStarted((previous) => previous ?? started);
+          },
         );
         setData(result);
         setError("");
+        setInfrastructureStarted(null);
         running =
           result.review.state === "running" || result.review.state === "queued";
       } catch (error) {
         if (controller.signal.aborted) return;
+        setInfrastructureStarted(null);
         setError(message(error));
       }
       if (running && !controller.signal.aborted)
@@ -827,6 +856,9 @@ function ReviewDetail({
         ))}
       </div>
       <div className="detail-body">
+        {infrastructureStarted !== null && (
+          <InfrastructureStartup started={infrastructureStarted} />
+        )}
         {error && (
           <div className="workspace-error" role="alert">
             <p>
@@ -846,7 +878,8 @@ function ReviewDetail({
           </div>
         )}
         {!data ? (
-          !error && <p role="status">Loading review…</p>
+          !error &&
+          infrastructureStarted === null && <p role="status">Loading review…</p>
         ) : (
           <>
             {data.message && (
@@ -2735,6 +2768,18 @@ function App({ initial }: { initial: Workspace }) {
   const reviewsRef = useRef(reviews);
   const historyRequest = useRef(0);
   const historyBusy = useRef(false);
+  const historyLoad = useRef<AbortController | null>(null);
+  // When the current startup was first seen. Background polls are bounded by
+  // the loading deadline from this moment; each user-started request also has
+  // its own deadline.
+  const startupSince = useRef<number | null>(null);
+  // The loading deadline was reached. Background polls keep that error rather
+  // than restarting startup progress, until a read succeeds without a resume
+  // or the user starts a load.
+  const historyTimedOut = useRef(false);
+  // When a resume was last seen. A startup not seen for a whole loading budget
+  // (for example while the user was away from Reviews) is a new one.
+  const lastResume = useRef<number | null>(null);
   const statusRefreshOffset = useRef(0);
   useEffect(() => {
     reviewsRef.current = reviews;
@@ -2743,6 +2788,9 @@ function App({ initial }: { initial: Workspace }) {
   const [historyMessage, setHistoryMessage] = useState("");
   const [activeIncomplete, setActiveIncomplete] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(true);
+  const [infrastructureStarted, setInfrastructureStarted] = useState<
+    number | null
+  >(null);
   const [loadedMore, setLoadedMore] = useState(false);
   const [nextCursor, setNextCursor] = useState("");
   const [filters, setFilters] = useState({
@@ -2857,15 +2905,73 @@ function App({ initial }: { initial: Workspace }) {
     refresh = false,
   ) => {
     const requestID = ++historyRequest.current;
+    // Each load owns its retries; a newer load or unmount cancels them.
+    historyLoad.current?.abort();
+    const controller = new AbortController();
+    historyLoad.current = controller;
+    const cancel = () => controller.abort(signal?.reason);
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, { once: true });
     historyBusy.current = true;
-    if (!refresh) setHistoryLoading(true);
+    if (!refresh) {
+      historyTimedOut.current = false;
+      setHistoryLoading(true);
+      setHistoryError("");
+    }
+    const noteResume = () => {
+      const now = performance.now();
+      if (
+        lastResume.current === null ||
+        now - lastResume.current > REVIEW_HISTORY_DEADLINE
+      ) {
+        startupSince.current = null;
+        historyTimedOut.current = false;
+      }
+      lastResume.current = now;
+    };
+    const markInfrastructureStarting = () => {
+      if (!controller.signal.aborted && requestID === historyRequest.current) {
+        noteResume();
+        startupSince.current ??= performance.now();
+        // Startup progress is the current state; an earlier error is stale.
+        setHistoryError("");
+        setInfrastructureStarted(startupSince.current);
+      }
+    };
+    let resumingRefresh = false;
+    let sawResume = false;
+    const isResuming = (error: unknown) =>
+      error instanceof APIError && error.code === "review_history_loading";
+    // A background poll that finds the store resuming keeps cached rows under
+    // startup progress, until the same deadline a foreground load has.
+    const resumeInBackground = (error: unknown) => {
+      if (!isResuming(error)) return false;
+      sawResume = true;
+      noteResume();
+      if (
+        startupSince.current !== null &&
+        performance.now() - startupSince.current >= REVIEW_HISTORY_DEADLINE
+      )
+        historyTimedOut.current = true;
+      if (historyTimedOut.current) return false;
+      resumingRefresh = true;
+      markInfrastructureStarting();
+      return true;
+    };
+    const failure = (error: unknown) =>
+      message(isResuming(error) ? reviewHistoryTimeout() : error);
+    // A background refresh makes one attempt; the next poll is its retry.
+    const read = <T,>(path: string) =>
+      refresh
+        ? request<T>(path, undefined, controller.signal)
+        : requestReviewHistory<T>(
+            path,
+            controller.signal,
+            markInfrastructureStarting,
+          );
     try {
       const query = new URLSearchParams({ ...filters, cursor });
-      const data = await request<ReviewList>(
-        "/api/workspace/reviews?" + query,
-        undefined,
-        signal,
-      );
+      const data = await read<ReviewList>("/api/workspace/reviews?" + query);
       const updates = data.reviews.map(presentReview);
       const notices = [data.message];
       if (refresh && loadedMore) {
@@ -2888,19 +2994,19 @@ function App({ initial }: { initial: Workspace }) {
         await Promise.all(
           batch.map(async (review) => {
             try {
-              const detail = await request<ReviewDetailData>(
+              const detail = await read<ReviewDetailData>(
                 "/api/workspace/reviews/" +
                   encodeURIComponent(review.id) +
                   (review.execution
                     ? "?execution=" + encodeURIComponent(review.execution)
                     : ""),
-                undefined,
-                signal,
               );
               updates.push(presentReview(detail.review));
             } catch (error) {
-              if (!signal?.aborted)
-                notices.push(`Review #${review.number}: ${message(error)}`);
+              // Startup progress covers a resuming row; the next poll retries.
+              if (controller.signal.aborted || resumeInBackground(error))
+                return;
+              notices.push(`Review #${review.number}: ${failure(error)}`);
             }
           }),
         );
@@ -2909,7 +3015,8 @@ function App({ initial }: { initial: Workspace }) {
             "Additional review statuses will refresh on the next check.",
           );
       }
-      if (signal?.aborted || requestID !== historyRequest.current) return;
+      if (controller.signal.aborted || requestID !== historyRequest.current)
+        return;
       setReviews((previous) => {
         const rows = cursor || (refresh && loadedMore) ? previous : [];
         return Array.from(
@@ -2935,16 +3042,32 @@ function App({ initial }: { initial: Workspace }) {
       );
       setHistoryError("");
       setHistoryMessage(notices.filter(Boolean).join(" "));
+      if (!sawResume) {
+        historyTimedOut.current = false;
+        lastResume.current = null;
+      }
     } catch (error) {
-      if (!signal?.aborted && requestID === historyRequest.current)
-        setHistoryError(message(error));
+      if (controller.signal.aborted || requestID !== historyRequest.current)
+        return;
+      // A resume skips this refresh; rows from the last successful load stay.
+      if (refresh && resumeInBackground(error)) return;
+      if (error instanceof ReviewHistoryTimeout) historyTimedOut.current = true;
+      setHistoryError(failure(error));
     } finally {
+      signal?.removeEventListener("abort", cancel);
       if (requestID === historyRequest.current) {
+        historyLoad.current = null;
         historyBusy.current = false;
-        setHistoryLoading(false);
+        // A cancelled load is replaced at once, so keep its loading state.
+        if (!controller.signal.aborted) setHistoryLoading(false);
+        if (!controller.signal.aborted && !resumingRefresh) {
+          startupSince.current = null;
+          setInfrastructureStarted(null);
+        }
       }
     }
   };
+  useEffect(() => () => historyLoad.current?.abort(), []);
   useEffect(() => {
     const controller = new AbortController();
     const timer = setTimeout(
@@ -3139,6 +3262,7 @@ function App({ initial }: { initial: Workspace }) {
                 onFilters={setFilters}
                 loading={historyLoading}
                 failed={!!historyError || activeIncomplete}
+                infrastructureStarted={infrastructureStarted}
               />
               {historyMessage && (
                 <p role="status" className="muted">
@@ -3154,9 +3278,10 @@ function App({ initial }: { initial: Workspace }) {
                   Retry loading reviews
                 </button>
               )}
-              {historyLoading && (
+              {historyLoading && infrastructureStarted === null && (
                 <p role="status" className="loading-history">
-                  Loading reviews…
+                  <span className="loading-spinner" aria-hidden="true" />
+                  Loading your reviews…
                 </p>
               )}
               {historyError && (

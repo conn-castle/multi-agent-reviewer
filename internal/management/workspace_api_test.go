@@ -441,6 +441,8 @@ func TestWorkspaceAssetsAreCachedOnlyAtTheirExactVersion(t *testing.T) {
 	}{
 		{"GET", "/assets/dashboard.js?v=" + workspaceVersion, 200, "public, max-age=31536000, immutable"},
 		{"GET", "/assets/dashboard.css?v=" + workspaceVersion, 200, "public, max-age=31536000, immutable"},
+		{"GET", "/assets/sign-in.js?v=" + workspaceVersion, 200, "public, max-age=31536000, immutable"},
+		{"GET", "/assets/sign-in.js?v=stale", 200, "no-store"},
 		{"GET", "/assets/dashboard.js", 200, "no-store"},
 		{"GET", "/assets/dashboard.js?v=stale", 200, "no-store"},
 		{"GET", "/assets/providers/claude-mark.svg", 200, "no-store"},

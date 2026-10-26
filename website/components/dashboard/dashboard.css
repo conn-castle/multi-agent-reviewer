@@ -3557,6 +3557,47 @@ main[tabindex]:focus-visible {
   color: var(--muted);
   padding: 24px 0;
 }
+.infrastructure-startup {
+  max-width: 620px;
+  margin: 0 auto;
+  padding: 38px 28px;
+}
+.infrastructure-startup h3 {
+  margin: 12px 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+.infrastructure-startup p {
+  color: var(--muted);
+  line-height: 1.7;
+}
+.infrastructure-startup-bar {
+  height: 7px;
+  margin-top: 24px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--line);
+}
+.infrastructure-startup-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--coral);
+  transition: width 1s linear;
+}
+.infrastructure-startup .infrastructure-startup-status {
+  margin-top: 12px;
+  font-size: 12px;
+}
+.table-scroll[hidden],
+.table-footer[hidden] {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .infrastructure-startup-bar > span {
+    transition: none;
+  }
+}
 
 .period-select .period-chevron {
   transform: rotate(90deg);
@@ -3682,6 +3723,39 @@ main[tabindex]:focus-visible {
   background: #32383f;
   border-color: #32383f;
 }
+.loading-spinner {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: loading-spin 0.8s linear infinite;
+}
+.loading-spinner[hidden] {
+  display: none;
+}
+.sign-in-spinner {
+  margin-left: auto;
+}
+.sign-in-card form[aria-busy="true"] .icon {
+  display: none;
+}
+.loading-history .loading-spinner {
+  margin-right: 9px;
+  vertical-align: middle;
+}
+@keyframes loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .loading-spinner {
+    animation: none;
+  }
+}
 .sign-in-submit img {
   filter: brightness(0) invert(1);
 }
@@ -3689,6 +3763,11 @@ main[tabindex]:focus-visible {
   margin-left: auto;
   width: 17px;
   height: 17px;
+}
+.sign-in-recovery {
+  margin-top: 14px;
+  color: var(--muted);
+  font-size: 13px;
 }
 .sign-in-access {
   display: flex;

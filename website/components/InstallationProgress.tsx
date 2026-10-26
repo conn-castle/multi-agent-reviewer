@@ -12,6 +12,7 @@ import {
   isInstallationFailure,
 } from "../lib/installation-progress";
 import measuredTimings from "../../internal/branding/assets/install-timings.json";
+import { estimatedProgress } from "../lib/estimated-progress";
 
 // MAR's clock at a progress response, advanced by the larger of this page's
 // monotonic and wall-clock elapsed time since then. Only local differences are
@@ -578,15 +579,7 @@ export function StepEstimate({
   }
   const elapsed = Math.max(0, (serverNow(clock!) - started!) / 1000);
   const budget = measured! * 1.5;
-  const ratio =
-    elapsed <= measured! * 0.75
-      ? elapsed / measured!
-      : 0.75 +
-        0.23 *
-          Math.min(
-            1,
-            (elapsed - measured! * 0.75) / (budget - measured! * 0.75),
-          );
+  const ratio = estimatedProgress(elapsed, measured!);
   const remaining = Math.max(0, Math.ceil(budget - elapsed));
   const remainingLabel =
     remaining > 60

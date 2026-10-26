@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	rdsdatatypes "github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
@@ -163,8 +164,60 @@ func TestWorkspaceReviewPagesUseCurrentRepositoryScopeAndBoundCursorsToFilters(t
 		t.Fatal("cursor reused under another filter")
 	}
 	history.err = errors.New("database unavailable")
-	if response = f.request("GET", "/api/workspace/reviews?period=all", nil, cookie); response.Code != 503 || !strings.Contains(response.Body.String(), "retry shortly") {
+	if response = f.request("GET", "/api/workspace/reviews?period=all", nil, cookie); response.Code != 503 || !strings.Contains(response.Body.String(), "Retry shortly") {
 		t.Fatalf("history outage presented as empty success: %d %s", response.Code, response.Body)
+	}
+}
+
+func TestWorkspaceHistoryDistinguishesResumeFromOtherReadFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		stopped    bool
+	}{
+		{name: "history page", path: "/api/workspace/reviews?period=all"},
+		{name: "review detail", path: "/api/workspace/reviews/0000000000000001"},
+		{name: "stopped workflow", stopped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.path
+			f, history, cloud, _, cookie, _ := reviewsFixture(t)
+			if tc.stopped {
+				// A finished workflow reads its completed history before showing
+				// execution state, so a resume there must also stay loading.
+				settings, err := reviewsettings.Empty().Resolve(42)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input, err := hosted.NewExecutionInput(hosted.StartOptions{Settings: &settings, Repository: "acme/widget", PullNumber: 7, Bucket: "mar-artifacts"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, _ := json.Marshal(input)
+				arn := strings.Replace(f.h.Reviews.Machine, ":stateMachine:", ":execution:", 1) + ":" + input.RunID
+				cloud.executions = map[string]*sfn.DescribeExecutionOutput{arn: {Input: aws.String(string(raw)), ExecutionArn: &arn, Status: types.ExecutionStatusSucceeded, StartDate: &f.now}}
+				path = "/api/workspace/reviews/" + input.RunID + "?execution=" + url.QueryEscape(arn)
+			}
+			logs := captureLogs(t)
+			history.err = fmt.Errorf("history read: %w", &rdsdatatypes.DatabaseResumingException{})
+			response := f.request("GET", path, nil, cookie)
+			if response.Code != 503 || response.Header().Get("Retry-After") != "5" || !strings.Contains(response.Body.String(), `"error":"review_history_loading"`) || strings.Contains(response.Body.String(), "Aurora") {
+				t.Fatalf("resume was not a retryable loading response: %d %s", response.Code, response.Body)
+			}
+			// Each failed read is logged once, with its reason; resumes keep the
+			// existing ERROR policy (ISSUES.md history-resume-log-severity).
+			assertFields(t, logs.find("management_operation_failed", ""), map[string]any{
+				"level": "ERROR", "response_status": 503, "reason": "review_history_loading",
+			})
+			logs.buf.Reset()
+			history.err = errors.New("permission denied")
+			response = f.request("GET", path, nil, cookie)
+			if response.Code != 503 || response.Header().Get("Retry-After") != "" || !strings.Contains(response.Body.String(), `"error":"review_history_unavailable"`) {
+				t.Fatalf("persistent failure was presented as resuming: %d %s", response.Code, response.Body)
+			}
+			assertFields(t, logs.find("management_operation_failed", ""), map[string]any{
+				"level": "ERROR", "response_status": 503, "reason": "review_history_unavailable",
+			})
+		})
 	}
 }
 

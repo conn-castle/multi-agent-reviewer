@@ -92,6 +92,815 @@ async function snapshot(page) {
   });
 }
 
+test("sign-in ignores repeated submissions while showing GitHub progress", async ({
+  page,
+}) => {
+  let posts = 0;
+  let release;
+  const pending = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/auth/login", async (route) => {
+    posts++;
+    await pending;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: "<h1>GitHub handoff</h1>",
+    });
+  });
+  // The page reports its own state once the held sign-in navigation starts:
+  // inspecting that document over the protocol can race the navigation.
+  let progress;
+  await page.exposeFunction("reportSignInProgress", (state) => {
+    progress = state;
+  });
+  await page.goto(origin + "/");
+  await page.evaluate(() => {
+    const form = document.querySelector("[data-sign-in-form]");
+    // Registered after sign-in.js, so it observes the real submit handler.
+    form.addEventListener(
+      "submit",
+      () =>
+        setTimeout(() => {
+          const repeats = [];
+          const record = (event) => repeats.push(event.defaultPrevented);
+          form.addEventListener("submit", record);
+          for (let i = 0; i < 10; i++) form.requestSubmit();
+          form.removeEventListener("submit", record);
+          const button = form.querySelector("button");
+          const spinner = form.querySelector(".sign-in-spinner");
+          const status = [...document.querySelectorAll('[role="status"]')].find(
+            (status) => status.textContent.includes("Connecting to GitHub…"),
+          );
+          window.reportSignInProgress({
+            repeats,
+            disabled: button.disabled,
+            text: button.textContent,
+            spinnerVisible:
+              !spinner.hidden && getComputedStyle(spinner).display !== "none",
+            announcedOutsideForm: !!status && !form.contains(status),
+          });
+        }),
+      { once: true },
+    );
+  });
+  await page
+    .getByRole("button", { name: "Sign in with GitHub", exact: true })
+    .click({ noWaitAfter: true });
+  await expect.poll(() => progress).toBeDefined();
+  expect(progress.repeats).toEqual(Array(10).fill(true));
+  expect(progress.disabled).toBe(true);
+  expect(progress.text).toContain("Connecting to GitHub…");
+  expect(progress.spinnerVisible).toBe(true);
+  // The busy form can defer its own label, so progress is announced outside it.
+  expect(progress.announcedOutsideForm).toBe(true);
+  await expect.poll(() => posts).toBe(1);
+  release();
+  await expect(
+    page.getByRole("heading", { name: "GitHub handoff" }),
+  ).toBeVisible();
+  expect(posts).toBe(1);
+  await page.goBack();
+  await expect(
+    page.getByRole("button", { name: "Sign in with GitHub", exact: true }),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Connecting to GitHub…" }),
+  ).toHaveCount(0);
+});
+
+test("sign-in stays disabled while a slow GitHub handoff is still pending", async ({
+  page,
+}) => {
+  test.setTimeout(90000);
+  let posts = 0;
+  // The real POST stays unanswered for longer than any recovery delay.
+  await page.route("**/auth/login", () => {
+    posts++;
+  });
+  let pending;
+  await page.exposeFunction("reportPendingSignIn", (state) => {
+    pending = state;
+  });
+  await page.goto(origin + "/");
+  // The held document reports its own state; it is not inspected over the
+  // protocol while its navigation is pending.
+  await page.evaluate(() => {
+    const form = document.querySelector("[data-sign-in-form]");
+    form.addEventListener(
+      "submit",
+      () =>
+        setTimeout(() => {
+          const button = form.querySelector("button");
+          window.reportPendingSignIn({
+            disabled: button.disabled,
+            text: button.textContent,
+            recoveryVisible:
+              document.querySelector("[data-sign-in-recovery]")?.hidden ===
+              false,
+          });
+        }, 36000),
+      { once: true },
+    );
+  });
+  await page
+    .getByRole("button", { name: "Sign in with GitHub", exact: true })
+    .click({ noWaitAfter: true });
+  await expect.poll(() => pending, { timeout: 60000 }).toBeDefined();
+  expect(pending.disabled).toBe(true);
+  expect(pending.text).toContain("Connecting to GitHub…");
+  expect(pending.recoveryVisible).toBe(true);
+  expect(posts).toBe(1);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("a stopped sign-in handoff recovers through an explicit page reload", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let posts = 0;
+  await page.route("**/auth/login", (route) => {
+    posts++;
+    // An aborted navigation, like pressing Stop, leaves the sign-in page open.
+    return route.abort("aborted");
+  });
+  await page.goto(origin + "/");
+  const button = page.locator("[data-sign-in-form] button");
+  const recovery = page.getByRole("link", { name: "Reload this page" });
+  await expect(recovery).toBeHidden();
+  await button.click();
+  await expect.poll(() => posts).toBe(1);
+  // The page never re-enables the request on its own.
+  await page.clock.runFor(60000);
+  await expect(button).toBeDisabled();
+  await expect(button).toContainText("Connecting to GitHub…");
+  await expect(recovery).toBeVisible();
+  // Screen readers hear that recovery is available, outside the busy form.
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "Still connecting? Reload this page to try again." }),
+  ).toHaveCount(1);
+  await expect(page.locator("[data-sign-in-form] [role=status]")).toHaveCount(
+    0,
+  );
+  const reload = page.waitForRequest(
+    (request) => request.url() === origin + "/" && request.method() === "GET",
+  );
+  await recovery.click();
+  await reload;
+  await expect(button).toBeEnabled();
+  await expect(button).toContainText("Sign in with GitHub");
+  await expect(recovery).toBeHidden();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Connecting to GitHub…" }),
+  ).toHaveCount(0);
+  await button.click();
+  await expect.poll(() => posts).toBe(2);
+});
+
+test("cold review history stays loading and recovers automatically", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    return route.fulfill(
+      reads <= 3
+        ? {
+            status: 503,
+            json: {
+              error: "review_history_loading",
+              message: "Loading your reviews…",
+            },
+          }
+        : {
+            json: {
+              reviews: [
+                reviewRow(
+                  "0000000000000019",
+                  "Recovered review history",
+                  "complete",
+                  1,
+                ),
+              ],
+              nextCursor: "",
+              message: "",
+            },
+          },
+    );
+  });
+  await open(page);
+  await expect.poll(() => reads).toBe(1);
+  await expect(
+    page.getByRole("progressbar", {
+      name: "Estimated infrastructure startup progress",
+    }),
+  ).toBeVisible();
+  for (let read = 2; read <= 4; read++) {
+    await page.clock.runFor(5000);
+    await expect.poll(() => reads).toBe(read);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  }
+  await expect(
+    page.getByText("Recovered review history", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Loading your reviews…", { exact: true }),
+  ).toHaveCount(0);
+});
+
+test("infrastructure startup explains costs and slows its estimate until ready", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let ready = false;
+  let reads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    return route.fulfill(
+      ready
+        ? {
+            json: {
+              reviews: [
+                reviewRow(
+                  "000000000000001c",
+                  "Infrastructure is ready",
+                  "complete",
+                  1,
+                ),
+              ],
+              nextCursor: "",
+              message: "",
+            },
+          }
+        : {
+            status: 503,
+            json: {
+              error: "review_history_loading",
+              message: "Loading your reviews…",
+            },
+          },
+    );
+  });
+  await open(page);
+  const bar = page.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  await expect(bar).toBeVisible();
+  await expect(
+    page.getByText(/minimize ongoing costs by pausing idle infrastructure/),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Usually about 15 seconds" }),
+  ).toBeVisible();
+  const values = [];
+  for (let read = 2; read <= 7; read++) {
+    await page.clock.runFor(5000);
+    await expect.poll(() => reads).toBe(read);
+    values.push(Number(await bar.getAttribute("aria-valuenow")));
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  }
+  expect(values[0]).toBeGreaterThan(0);
+  expect(values[2] - values[1]).toBeLessThan(values[1] - values[0]);
+  expect(values[3] - values[2]).toBeLessThan(values[2] - values[1]);
+  expect(values.every((value) => value < 100)).toBe(true);
+  await expect(
+    page.getByRole("status").filter({ hasText: "Taking a little longer" }),
+  ).toBeVisible();
+  ready = true;
+  await page.clock.runFor(5000);
+  await expect(
+    page.getByText("Infrastructure is ready", { exact: true }),
+  ).toBeVisible();
+  await expect(bar).toHaveCount(0);
+});
+
+test("startup progress clears as soon as infrastructure is ready", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    return route.fulfill(
+      reads === 1
+        ? {
+            status: 503,
+            json: {
+              error: "review_history_loading",
+              message: "Loading your reviews…",
+            },
+          }
+        : {
+            json: {
+              reviews: [
+                reviewRow("000000000000001d", "Quick startup", "complete", 1),
+              ],
+              nextCursor: "",
+              message: "",
+            },
+          },
+    );
+  });
+  await open(page);
+  const bar = page.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  await expect(bar).toBeVisible();
+  await page.clock.runFor(5000);
+  await expect(page.getByText("Quick startup", { exact: true })).toBeVisible();
+  await expect(bar).toHaveCount(0);
+});
+
+test("changing a history filter cancels its pending resume retries", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let oldReads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    if (!query.get("search")) {
+      oldReads++;
+      return route.fulfill({
+        status: 503,
+        json: {
+          error: "review_history_loading",
+          message: "Loading your reviews…",
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        reviews: [
+          reviewRow("000000000000001a", "New filter result", "complete", 1),
+        ],
+        nextCursor: "",
+        message: "",
+      },
+    });
+  });
+  await open(page);
+  await expect.poll(() => oldReads).toBe(1);
+  await page.getByRole("textbox", { name: "Search reviews" }).fill("new");
+  // The cancelled load stays in its loading state until the search starts.
+  await expect(
+    page.getByRole("progressbar", {
+      name: "Estimated infrastructure startup progress",
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("No matching reviews", { exact: true }),
+  ).toHaveCount(0);
+  await page.clock.runFor(250);
+  await expect(
+    page.getByText("New filter result", { exact: true }),
+  ).toBeVisible();
+  await page.clock.runFor(10000);
+  expect(oldReads).toBe(1);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a manual history retry stops when a new filter supersedes it", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let oldReads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    if (!query.get("search")) {
+      oldReads++;
+      return route.fulfill({
+        status: 503,
+        json:
+          oldReads === 1
+            ? {
+                error: "review_history_unavailable",
+                message: "Review history could not be read. Retry shortly.",
+              }
+            : {
+                error: "review_history_loading",
+                message: "Loading your reviews…",
+              },
+      });
+    }
+    return route.fulfill({
+      json: {
+        reviews: [
+          reviewRow("000000000000001b", "New filter result", "complete", 1),
+        ],
+        nextCursor: "",
+        message: "",
+      },
+    });
+  });
+  await open(page);
+  // A failure other than a resume is shown at once and is not retried.
+  await expect(page.getByRole("alert")).toContainText(
+    "Review history could not be read. Retry shortly.",
+  );
+  await page.clock.runFor(10000);
+  expect(oldReads).toBe(1);
+  await page
+    .getByRole("alert")
+    .getByRole("button", { name: "Retry loading reviews", exact: true })
+    .click();
+  await expect.poll(() => oldReads).toBe(2);
+  await page.getByRole("textbox", { name: "Search reviews" }).fill("new");
+  await page.clock.runFor(250);
+  await expect(
+    page.getByText("New filter result", { exact: true }),
+  ).toBeVisible();
+  await page.clock.runFor(10000);
+  expect(oldReads).toBe(2);
+  // The cancelled retry's deadline must not surface over the new results.
+  await page.clock.runFor(60000);
+  expect(oldReads).toBe(2);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(
+    page.getByText("New filter result", { exact: true }),
+  ).toBeVisible();
+});
+
+test("a stalled history retry stops at the loading deadline", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    // Later reads never answer, like a request stuck behind a cold database.
+    if (reads > 1) return;
+    return route.fulfill({
+      status: 503,
+      json: {
+        error: "review_history_loading",
+        message: "Loading your reviews…",
+      },
+    });
+  });
+  await open(page);
+  await expect.poll(() => reads).toBe(1);
+  await page.clock.runFor(5000);
+  await expect.poll(() => reads).toBe(2);
+  await page.clock.runFor(54000);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.clock.runFor(1000);
+  await expect(page.getByRole("alert")).toContainText(
+    "Your reviews are taking longer to load. Please try again.",
+  );
+  await expect(
+    page.getByText("Loading your reviews…", { exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("progressbar", {
+      name: "Estimated infrastructure startup progress",
+    }),
+  ).toHaveCount(0);
+  expect(reads).toBe(2);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("a history retry wait never runs past the loading deadline", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  let release;
+  const slow = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/workspace/reviews?**", async (route) => {
+    reads++;
+    if (reads === 1) await slow;
+    return route.fulfill({
+      status: 503,
+      json: {
+        error: "review_history_loading",
+        message: "Loading your reviews…",
+      },
+    });
+  });
+  await open(page);
+  await expect.poll(() => reads).toBe(1);
+  // The first answer arrives three seconds before the deadline, so a full
+  // five-second wait would retry after the loading limit.
+  await page.clock.runFor(57000);
+  const answered = page.waitForResponse("**/api/workspace/reviews?**");
+  release();
+  await answered;
+  await page.clock.runFor(3000);
+  await expect(page.getByRole("alert")).toContainText(
+    "Your reviews are taking longer to load. Please try again.",
+  );
+  await expect(
+    page.getByRole("progressbar", {
+      name: "Estimated infrastructure startup progress",
+    }),
+  ).toHaveCount(0);
+  await page.clock.runFor(5000);
+  expect(reads).toBe(1);
+});
+
+test("background startup progress gives way to a retry at the loading deadline", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  let ready = false;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    return route.fulfill(
+      reads === 1 || ready
+        ? {
+            json: {
+              reviews: [
+                reviewRow(
+                  "0000000000000023",
+                  ready ? "Ready review" : "Cached review",
+                  "complete",
+                  1,
+                ),
+              ],
+              nextCursor: "",
+              message: "",
+            },
+          }
+        : {
+            status: 503,
+            json: {
+              error: "review_history_loading",
+              message: "Loading your reviews…",
+            },
+          },
+    );
+  });
+  await open(page);
+  await expect(page.getByText("Cached review", { exact: true })).toBeVisible();
+  const bar = page.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  // Background polls at 15, 30, 45 and 60 s keep finding a resume.
+  await page.clock.runFor(15000);
+  await expect.poll(() => reads).toBe(2);
+  await expect(bar).toBeVisible();
+  for (let read = 3; read <= 5; read++) {
+    await page.clock.runFor(15000);
+    await expect.poll(() => reads).toBe(read);
+    await expect(bar).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  }
+  // The first poll at least sixty seconds after the progress began offers a
+  // retry instead (75 s, or 90 s if the 15 s poll was answered a moment late).
+  await page.clock.runFor(30000);
+  await expect.poll(() => reads).toBeGreaterThanOrEqual(6);
+  await expect(page.getByRole("alert")).toContainText(
+    "Your reviews are taking longer to load. Please try again.",
+  );
+  const retry = page.getByRole("button", {
+    name: "Retry loading reviews",
+    exact: true,
+  });
+  await expect(retry).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByText("Cached review", { exact: true })).toBeVisible();
+  // Later polls that still find a resume keep the error; progress does not
+  // restart on its own.
+  for (let poll = 1; poll <= 3; poll++) {
+    const before = reads;
+    await page.clock.runFor(15000);
+    await expect.poll(() => reads).toBeGreaterThan(before);
+    await expect(page.getByRole("alert")).toContainText(
+      "Your reviews are taking longer to load. Please try again.",
+    );
+    await expect(bar).toHaveCount(0);
+    await expect(
+      page.getByText("Cached review", { exact: true }),
+    ).toBeVisible();
+  }
+  // An explicit retry starts a new bounded wait with progress.
+  await retry.click();
+  await expect(bar).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  ready = true;
+  await page.clock.runFor(5000);
+  await expect(page.getByText("Ready review", { exact: true })).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a startup seen before leaving Reviews does not time out a later resume", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  let resuming = true;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    return route.fulfill(
+      reads === 1 || !resuming
+        ? {
+            json: {
+              reviews: [
+                reviewRow("0000000000000027", "Cached review", "complete", 1),
+              ],
+              nextCursor: "",
+              message: "",
+            },
+          }
+        : {
+            status: 503,
+            json: {
+              error: "review_history_loading",
+              message: "Loading your reviews…",
+            },
+          },
+    );
+  });
+  await open(page);
+  await expect(page.getByText("Cached review", { exact: true })).toBeVisible();
+  const bar = page.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  await page.clock.runFor(15000);
+  await expect.poll(() => reads).toBe(2);
+  await expect(bar).toBeVisible();
+  // The user works elsewhere for ten minutes; Reviews stops polling.
+  await page
+    .getByRole("link", { name: "Review settings", exact: true })
+    .click();
+  await page.clock.runFor(600000);
+  expect(reads).toBe(2);
+  await page
+    .getByRole("link", { name: /^Reviews/ })
+    .first()
+    .click();
+  await expect(page.getByRole("heading", { name: "Reviews" })).toBeVisible();
+  // The next poll finds a new resume: that is fresh progress, not a timeout.
+  await page.clock.runFor(16000);
+  await expect.poll(() => reads).toBe(3);
+  await expect(bar).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  resuming = false;
+  await page.clock.runFor(15000);
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a background refresh during a resume keeps shown reviews without an error", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    return route.fulfill(
+      reads === 2
+        ? {
+            status: 503,
+            json: {
+              error: "review_history_loading",
+              message: "Loading your reviews…",
+            },
+          }
+        : {
+            json: {
+              reviews: [
+                reviewRow(
+                  "000000000000001c",
+                  reads === 1 ? "Shown review" : "Refreshed review",
+                  "complete",
+                  1,
+                ),
+              ],
+              nextCursor: "",
+              message: "",
+            },
+          },
+    );
+  });
+  await open(page);
+  await expect(page.getByText("Shown review", { exact: true })).toBeVisible();
+  await page.clock.runFor(15000);
+  await expect.poll(() => reads).toBe(2);
+  const bar = page.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  await expect(bar).toBeVisible();
+  // The next poll is the retry: no extra five-second reads and no alert.
+  await page.clock.runFor(10000);
+  expect(reads).toBe(2);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByText("Shown review", { exact: true })).toBeVisible();
+  await page.clock.runFor(5000);
+  await expect(
+    page.getByText("Refreshed review", { exact: true }),
+  ).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  expect(reads).toBe(3);
+});
+
+test("startup progress replaces an earlier history error until reviews load", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    if (reads === 1)
+      return route.fulfill({
+        status: 503,
+        json: {
+          error: "review_history_unavailable",
+          message: "Review history could not be read. Retry shortly.",
+        },
+      });
+    if (reads === 2)
+      return route.fulfill({
+        status: 503,
+        json: {
+          error: "review_history_loading",
+          message: "Loading your reviews…",
+        },
+      });
+    return route.fulfill({
+      json: {
+        reviews: [
+          reviewRow("000000000000001e", "Loaded after startup", "complete", 1),
+        ],
+        nextCursor: "",
+        message: "",
+      },
+    });
+  });
+  await open(page);
+  await expect(page.getByRole("alert")).toContainText(
+    "Review history could not be read",
+  );
+  // The background poll finds the paused infrastructure starting.
+  await page.clock.runFor(15000);
+  await expect.poll(() => reads).toBe(2);
+  const bar = page.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  await expect(bar).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.clock.runFor(15000);
+  await expect(
+    page.getByText("Loaded after startup", { exact: true }),
+  ).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("history loading eventually offers a retry instead of spinning forever", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let reads = 0;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    reads++;
+    return route.fulfill({
+      status: 503,
+      json: {
+        error: "review_history_loading",
+        message: "Loading your reviews…",
+      },
+    });
+  });
+  await open(page);
+  await expect.poll(() => reads).toBe(1);
+  for (let read = 2; read <= 12; read++) {
+    await page.clock.runFor(5000);
+    await expect.poll(() => reads).toBe(read);
+  }
+  // The one-minute deadline ends the wait instead of starting another read.
+  await page.clock.runFor(5000);
+  await expect(page.getByRole("alert")).toContainText(
+    "Your reviews are taking longer to load. Please try again.",
+  );
+  expect(reads).toBe(12);
+  await expect(
+    page.getByRole("button", { name: "Retry loading reviews", exact: true }),
+  ).toBeVisible();
+  // Background polls that still find a resume keep this error.
+  for (let poll = 1; poll <= 2; poll++) {
+    const before = reads;
+    await page.clock.runFor(15000);
+    await expect.poll(() => reads).toBeGreaterThan(before);
+    await expect(page.getByRole("alert")).toContainText(
+      "Your reviews are taking longer to load. Please try again.",
+    );
+    await expect(
+      page.getByRole("progressbar", {
+        name: "Estimated infrastructure startup progress",
+      }),
+    ).toHaveCount(0);
+  }
+});
+
 for (const width of [1280, 390])
   test(`application arrival and AWS identity remain clear at ${width}px`, async ({
     page,
@@ -871,6 +1680,174 @@ test("retained status refresh is bounded and recovers after a partial failure", 
   ).toHaveCount(0);
 });
 
+test("a retained status refresh during a resume shows startup progress over cached rows", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const newest = reviewRow("0000000000000020", "Newest review", "complete", 1);
+  const older = reviewRow("0000000000000021", "Older review", "complete", 2);
+  const running = reviewRow(
+    "0000000000000022",
+    "Retained running",
+    "running",
+    3,
+  );
+  let finished = false;
+  let detailReads = 0;
+  await page.route("**/api/workspace/reviews**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith(running.id)) {
+      // The first status check finds the infrastructure still starting.
+      if (++detailReads === 1)
+        return route.fulfill({
+          status: 503,
+          json: {
+            error: "review_history_loading",
+            message: "Loading your reviews…",
+          },
+        });
+      return route.fulfill({
+        json: {
+          review: { ...running, state: "complete", findings: 0 },
+          agents: [],
+          findings: [],
+          message: "",
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        reviews: url.searchParams.get("cursor")
+          ? [older]
+          : finished
+            ? [newest]
+            : [newest, running],
+        nextCursor: url.searchParams.get("cursor") ? "" : "older",
+        message: "",
+      },
+    });
+  });
+  await open(page);
+  const table = page.getByRole("table");
+  await expect(table.locator(".review-title")).toHaveCount(2);
+  await page
+    .getByRole("button", { name: "Load more reviews", exact: true })
+    .click();
+  await expect(table.locator(".review-title")).toHaveCount(3);
+  finished = true;
+  await page.clock.fastForward(15001);
+  await expect.poll(() => detailReads).toBe(1);
+  const bar = page.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  await expect(bar).toBeVisible();
+  await expect(page.getByText(/Review #\d+:/)).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(table.locator(".review-title")).toHaveCount(3);
+  await expect(table.locator(".status-running")).toHaveCount(1);
+  await page.clock.fastForward(15001);
+  await expect(table.locator(".status-running")).toHaveCount(0);
+  await expect(bar).toHaveCount(0);
+  expect(detailReads).toBe(2);
+  await expect(table.locator(".review-title")).toHaveCount(3);
+});
+
+test("a retained status that stays resuming reports the loading limit without restarting progress", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const newest = reviewRow("0000000000000024", "Newest review", "complete", 1);
+  const older = reviewRow("0000000000000025", "Older review", "complete", 2);
+  const running = reviewRow(
+    "0000000000000026",
+    "Retained running",
+    "running",
+    3,
+  );
+  let finished = false;
+  let ready = false;
+  let detailReads = 0;
+  await page.route("**/api/workspace/reviews**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith(running.id)) {
+      detailReads++;
+      if (!ready)
+        return route.fulfill({
+          status: 503,
+          json: {
+            error: "review_history_loading",
+            message: "Loading your reviews…",
+          },
+        });
+      return route.fulfill({
+        json: {
+          review: { ...running, state: "complete", findings: 0 },
+          agents: [],
+          findings: [],
+          message: "",
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        reviews: url.searchParams.get("cursor")
+          ? [older]
+          : finished
+            ? [newest]
+            : [newest, running],
+        nextCursor: url.searchParams.get("cursor") ? "" : "older",
+        message: "",
+      },
+    });
+  });
+  await open(page);
+  const table = page.getByRole("table");
+  await page
+    .getByRole("button", { name: "Load more reviews", exact: true })
+    .click();
+  await expect(table.locator(".review-title")).toHaveCount(3);
+  finished = true;
+  const bar = page.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  const limit = page.getByText(
+    `Review #${running.number}: Your reviews are taking longer to load. Please try again.`,
+  );
+  await page.clock.fastForward(15001);
+  await expect.poll(() => detailReads).toBe(1);
+  await expect(bar).toBeVisible();
+  // Polls at 30, 45 and 60 s keep the progress; the first poll at least 60 s
+  // after it began reports the limit for that row instead.
+  for (let poll = 2; poll <= 4; poll++) {
+    await page.clock.fastForward(15001);
+    await expect.poll(() => detailReads).toBe(poll);
+    await expect(bar).toBeVisible();
+  }
+  await page.clock.fastForward(15001);
+  await expect.poll(() => detailReads).toBe(5);
+  if ((await limit.count()) === 0) {
+    await page.clock.fastForward(15001);
+    await expect.poll(() => detailReads).toBe(6);
+  }
+  await expect(limit).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  // Further resuming polls keep that notice; progress does not restart.
+  for (let poll = 1; poll <= 2; poll++) {
+    const before = detailReads;
+    await page.clock.fastForward(15001);
+    await expect.poll(() => detailReads).toBeGreaterThan(before);
+    await expect(limit).toBeVisible();
+    await expect(bar).toHaveCount(0);
+  }
+  await expect(table.locator(".status-running")).toHaveCount(1);
+  ready = true;
+  await page.clock.fastForward(15001);
+  await expect(table.locator(".status-running")).toHaveCount(0);
+  await expect(limit).toHaveCount(0);
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
 test("an empty reviews view discovers newly started work and tabs avoid false counts", async ({
   page,
 }) => {
@@ -908,6 +1885,78 @@ test("an empty reviews view discovers newly started work and tabs avoid false co
   await expect(
     page.getByRole("tab", { name: "Needs attention", exact: true }),
   ).toBeVisible();
+});
+
+test("review details show startup progress instead of a stale error until ready", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const running = reviewRow(
+    "0000000000000013",
+    "Starting review",
+    "running",
+    1,
+  );
+  let detailReads = 0;
+  const loading = {
+    status: 503,
+    json: { error: "review_history_loading", message: "Loading your reviews…" },
+  };
+  await page.route("**/api/workspace/reviews**", (route) => {
+    const url = new URL(route.request().url());
+    if (!url.pathname.endsWith(running.id))
+      return route.fulfill({
+        json: { reviews: [running], nextCursor: "", message: "" },
+      });
+    const read = ++detailReads;
+    if (read === 1) return route.fulfill(loading);
+    if (read === 3)
+      return route.fulfill({
+        status: 503,
+        json: {
+          error: "review_history_unavailable",
+          message: "Review history could not be read. Retry shortly.",
+        },
+      });
+    if (read === 4) return route.fulfill(loading);
+    return route.fulfill({
+      json: {
+        review:
+          read === 2 ? running : { ...running, state: "complete", findings: 0 },
+        agents: [],
+        findings: [],
+        message: "",
+      },
+    });
+  });
+  await open(page);
+  await page
+    .getByRole("table")
+    .getByRole("button", { name: running.title, exact: true })
+    .click();
+  const detail = page.getByRole("dialog");
+  const bar = detail.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+  // Opened while the infrastructure starts: progress, not a generic loader.
+  await expect(bar).toBeVisible();
+  await expect(detail.getByText("Loading review…")).toHaveCount(0);
+  await page.clock.runFor(5000);
+  await expect(detail.locator(".detail-meta")).toContainText("In progress");
+  await expect(bar).toHaveCount(0);
+  // A failed poll is an error; the next poll finding a resume replaces it.
+  await page.clock.runFor(15000);
+  await expect(detail.getByRole("alert")).toContainText(
+    "Review history could not be read",
+  );
+  await page.clock.runFor(15000);
+  await expect(bar).toBeVisible();
+  await expect(detail.getByRole("alert")).toHaveCount(0);
+  await page.clock.runFor(5000);
+  await expect(detail.locator(".detail-meta")).toContainText("Completed");
+  await expect(bar).toHaveCount(0);
+  await expect(detail.getByRole("alert")).toHaveCount(0);
+  expect(detailReads).toBe(5);
 });
 
 test("a running review detail keeps polling through a failed check and can be retried", async ({

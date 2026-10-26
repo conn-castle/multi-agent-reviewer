@@ -10,6 +10,7 @@
   <title>{{.Title}} · MAR</title>
   {{template "brand-head"}}
   <link rel="stylesheet" href="/assets/dashboard.css?v={{.WorkspaceVersion}}">
+  <script src="/assets/sign-in.js?v={{.WorkspaceVersion}}" defer></script>
 </head>
 <body class="sign-in-page">
   <div class="sign-in-layout">
@@ -28,13 +29,16 @@
         <p class="heading-eyebrow">YOUR REVIEW WORKSPACE</p>
         <h1 id="sign-in-title">Sign in to your MAR</h1>
         <p class="sign-in-description">Your reviews, agents, and repositories.<br>Running in your AWS account.</p>
-        <form method="post" action="/auth/login">
+        <form method="post" action="/auth/login" autocomplete="off" data-sign-in-form>
           <button class="button sign-in-submit" type="submit">
             <img src="/assets/github.svg" width="19" height="19" alt="">
-            Sign in with GitHub
+            <span data-sign-in-label>Sign in with GitHub</span>
+            <span class="loading-spinner sign-in-spinner" aria-hidden="true" hidden></span>
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
           </button>
         </form>
+        <p class="sr-only" role="status" data-sign-in-status></p>
+        <p class="sign-in-recovery" data-sign-in-recovery hidden>Still connecting? <a href="">Reload this page</a> to try again.</p>
         <div class="sign-in-access">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
           <div><p>Owner and administrators only</p><span>Use the GitHub account with access to this installation.</span></div>
