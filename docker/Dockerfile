@@ -55,13 +55,13 @@ ADD --checksum=sha256:fe45bbebf92ad3e27a583bbb2ddd1553c521ed4d49af5514dc0a40372e
     --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
     /etc/ssl/certs/rds-ca-bundle.pem
-ADD --checksum=sha256:62ccf747115ddc61237efffdde66a3c8f70ba249433dc64f70801089b59c59c8 \
-    https://github.com/cli/cli/releases/download/v2.103.2/gh_2.103.2_linux_amd64.tar.gz \
+ADD --checksum=sha256:4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d \
+    https://github.com/cli/cli/releases/download/v2.103.3/gh_2.103.3_linux_amd64.tar.gz \
     /tmp/gh.tgz
 RUN set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
-    install -m 0555 /tmp/gh_2.103.2_linux_amd64/bin/gh /usr/local/bin/gh; \
-    rm -rf /tmp/gh.tgz /tmp/gh_2.103.2_linux_amd64
+    install -m 0555 /tmp/gh_2.103.3_linux_amd64/bin/gh /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tgz /tmp/gh_2.103.3_linux_amd64
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
