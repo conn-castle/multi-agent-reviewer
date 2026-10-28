@@ -287,3 +287,21 @@ test("returning after GitHub completion continues directly to the AWS dashboard"
  await page.getByRole("button",{name:"Continue →",exact:true}).click();
  await expect(page).toHaveURL(new URL(sealed.url).origin+"/");expect(context.pages()).toHaveLength(1);
 });
+
+
+for (const direct of [false, true]) {
+  test(direct ? "old installation continuation links redirect to the reported dashboard" : "unreported dashboard recovery opens the application Outputs tab", async ({ page }) => {
+    await api(page);
+    const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
+    await page.route("**/api/account/installations", route => route.fulfill({ json: { installations: [{ id, label: "AWS installation", status: "connected", use: "noncommercial", revision: 1, created_at: "2026-10-21T12:00:00Z", aws_stage: "aws_complete", selection, cleanup_available: false, ...(direct ? { details: { github_account: { id: 42, login: "installed-org", type: "Organization" }, dashboard_url: dashboard } } : {}) }] } }));
+    await page.route(dashboard, route => route.fulfill({ contentType: "text/html", body: "<h1>Installed workspace</h1>" }));
+    await page.goto(origin + `/install?installation=${id}&step=continue`);
+    if (direct) {
+      await expect(page).toHaveURL(dashboard);
+      await expect(page.getByRole("heading", { name: "Installed workspace" })).toBeVisible();
+    } else {
+      await expect(page.getByRole("link", { name: "Open dashboard link in AWS Outputs ↗" })).toHaveAttribute("href", "https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/outputs?stackId=MultiAgentReviewer");
+      await expect(page.getByText(/has not reported its dashboard address yet/)).toBeVisible();
+    }
+  });
+}

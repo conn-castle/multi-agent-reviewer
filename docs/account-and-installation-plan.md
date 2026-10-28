@@ -88,7 +88,7 @@ database, another web framework or customer-to-vendor review telemetry.
 | Data or authority | Canonical owner |
 | --- | --- |
 | Website login identity | Clerk |
-| Per-installation use, selected GitHub IDs/public profiles, installation association, original trial dates; planned limited installed-account display metadata | MAR account records |
+| Per-installation use, selected GitHub IDs/public profiles, installation association, original trial dates; limited installed-account display metadata and dashboard origin | MAR account records |
 | Invoice/payment status, subscription quantity, billing date, cancellation and scheduled reductions | Stripe |
 | Installation key creation/verification/revocation | Clerk, with MAR's registered installation/key association |
 | AWS permissions, GitHub/provider setup, review artifacts, PR-author identity, admission and Resume history | Customer AWS |
@@ -212,15 +212,13 @@ activity. Optional GitHub website sign-in remains a Clerk login choice, with no
 organization-read requirement. AI providers still receive the material their
 agents process; customer-hosting is not a claim that code never leaves AWS.
 
-After App installation, customer AWS may report only the installed GitHub
-account's numeric ID, login and type for installation display. This is an
-approved, not-yet-implemented addition to the
-[licensing API boundary](licensing-api.md#what-crosses-the-boundary). Bind it to
-the authenticated MAR installation association; define its bounded request,
-update/retry and reconnect behavior before implementation. Neither an anonymous
-pairing request nor its free-text label proves installed-account identity.
-Keep the App owner distinct from the account on which it is installed; this
-display metadata is not a commercial-use trigger or GitHub access grant.
+After App installation, customer AWS reports the installed GitHub account's
+numeric ID, login and type, plus its public dashboard origin for direct access.
+The [licensing API boundary](licensing-api.md#installation-display-metadata)
+defines the scoped authenticated request, updates, retries and reconnect behavior.
+The App owner and setup administrator remain distinct from the installed account;
+these display details confer no GitHub access and do not trigger commercial use.
+Anonymous pairing requests and free-text labels do not establish installed identity.
 
 After building the flow, add a brief **Data ownership and privacy** section to
 the single-page marketing website. Enumerate actual vendor-held account/billing

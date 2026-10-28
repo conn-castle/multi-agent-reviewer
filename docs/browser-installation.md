@@ -93,6 +93,13 @@ destination preservation still require qualification with real AWS sign-in.
 The PR page and its **Try a review** destination remain deferred. The installer
 does not add a placeholder review action, billing or licensing admission.
 
+The installation list identifies the installed GitHub personal account or
+organization separately from the setup administrator. After AWS reports its
+[display details](licensing-api.md#installation-display-metadata), **Manage** opens
+the dashboard directly. Older installations need the updated AWS application
+and a MAR account reconnection to report these details. Until then, the recovery
+link opens the application stack's Outputs tab to locate `ManagementUrl`.
+
 The MAR account’s installation list shows **Continue setup** for a saved
 installation, opening a reloadable guidance page with its selected accounts,
 region and original start date. AWS sign-in/approval opens in a separate tab;

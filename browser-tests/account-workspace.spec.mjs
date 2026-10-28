@@ -1114,3 +1114,43 @@ test("a disconnected installation shows its current connection, not its earlier 
   await expect(dialog.getByText("Linked automatically", { exact: false })).toHaveCount(0);
   await expect(dialog.getByRole("link", { name: "Manage installation →", exact: true })).toBeVisible();
 });
+
+
+test("installation list distinguishes installed accounts from the shared installer and opens each dashboard directly", async ({ page }) => {
+  const personal = {
+    ...installation,
+    selection: { administrator: { id: 77, login: "nicholasjconn" }, awsAccountId: "012345678901", region: "us-east-1" },
+    details: { github_account: { id: 101, login: "nicholasjconn", type: "User" }, dashboard_url: "https://personal123.lambda-url.us-east-1.on.aws/" },
+  };
+  const organization = {
+    ...personal, id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
+    selection: { ...personal.selection, awsAccountId: "012345678902" },
+    details: { github_account: { id: 102, login: "conn-castle", type: "Organization" }, dashboard_url: "https://org123.lambda-url.us-east-1.on.aws/" },
+  };
+  await savedInstallations(page, [personal, organization]);
+  await page.goto(origin + "/account#installations");
+  const table = page.getByRole("table", { name: "AWS installations" });
+  for (const item of [personal, organization]) {
+    const row = table.getByRole("row").filter({ hasText: item.selection.awsAccountId });
+    await expect(row.getByText("@" + item.details.github_account.login, { exact: true })).toBeVisible();
+    await expect(row.getByText("Setup admin: @nicholasjconn", { exact: true })).toBeVisible();
+    const manage = row.getByRole("link", { name: "Manage →", exact: true });
+    await expect(manage).toHaveAttribute("href", item.details.dashboard_url);
+  }
+  await page.route(organization.details.dashboard_url, route => route.fulfill({ contentType: "text/html", body: "<h1>Organization workspace</h1>" }));
+  await table.getByRole("row").filter({ hasText: "012345678902" }).getByRole("link", { name: "Manage →", exact: true }).click();
+  await expect(page).toHaveURL(organization.details.dashboard_url);
+  await expect(page.getByRole("heading", { name: "Organization workspace" })).toBeVisible();
+});
+
+for (const status of ["pending", "disconnected", "connection_incomplete"]) {
+  test(`preserved dashboard details open the deployed workspace while ${status}`, async ({ page }) => {
+    const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
+    await savedInstallations(page, [{ ...installation, status, cleanup_available: false, details: { github_account: { id: 101, login: "installed-org", type: "Organization" }, dashboard_url: dashboard } }]);
+    await page.goto(origin + "/account#installations");
+    const row = page.getByRole("table", { name: "AWS installations" }).getByRole("row").filter({ hasText: "@installed-org" });
+    await expect(row.locator(".installation-continue")).toHaveAttribute("href", dashboard);
+    await row.getByRole("button", { name: /View details/ }).click();
+    await expect(page.getByRole("dialog").getByRole("link", { name: /installation|setup/ })).toHaveAttribute("href", dashboard);
+  });
+}

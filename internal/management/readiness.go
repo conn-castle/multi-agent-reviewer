@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -29,6 +30,7 @@ const MaxListedRepositories = 1000
 // (reloading can finish it) or, when Truncated is also set, the installation
 // has more than MaxListedRepositories (reloading cannot).
 type InstallationStatus struct {
+	Account      licensing.InstalledAccount
 	Repositories []Repository
 	Total        int
 	SettingsURL  string

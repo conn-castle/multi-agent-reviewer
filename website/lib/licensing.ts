@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import type { InstallationDetails } from "./installation-details.ts";
 import {
   AccountError,
   type AccountRecord,
@@ -16,7 +17,8 @@ import {
   type Saved,
 } from "./license-store.ts";
 
-export const scopes = ["license:read", "license:trial-start"];
+const licenseScopes = ["license:read", "license:trial-start"];
+export const scopes = [...licenseScopes, "installation:write"];
 export const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 export type Link = {
@@ -50,6 +52,7 @@ export type Installation = {
   release?: InstallationRelease;
   createdAt: string;
   selection?: import("./installation-selection.ts").InstallationSelection;
+  details?: InstallationDetails;
   pending?: string;
   keyId?: string;
   keyHash?: string;
@@ -549,12 +552,13 @@ export class Licensing {
       key.claims.mar_account_id === registration.account &&
       key.claims.mar_installation_id === registration.installation &&
       key.claims.mar_link_id === registration.link &&
-      key.scopes.length === scopes.length &&
-      scopes.every((scope) => key.scopes.includes(scope))
+      licenseScopes.every((scope) => key.scopes.includes(scope)) &&
+      key.scopes.every((scope) => scopes.includes(scope))
     );
   }
   async authenticate(
     secret: string,
+    requiredScope = "license:read",
   ): Promise<Registration & { license: License }> {
     const registration = await this.store.get<Registration>(
       `license-key/${hash(secret)}`,
@@ -574,6 +578,12 @@ export class Licensing {
       throw failure;
     }
     if (!this.matches(key!, record) || key!.revoked || key!.expired) invalid();
+    if (!key!.scopes.includes(requiredScope))
+      error(
+        403,
+        "installation_scope_required",
+        "Reconnect this installation to your MAR account from its AWS dashboard to enable account display and direct dashboard links.",
+      );
     // Dependency failure while computing licensing must not retire the
     // working key. The customer has already saved the candidate key.
     const license = await this.license(record);
@@ -647,6 +657,52 @@ export class Licensing {
       await this.store.save(changes, lease);
     });
     return { ...record, license };
+  }
+  async reportInstallation(secret: string, details: InstallationDetails) {
+    const registration = await this.authenticate(secret, "installation:write");
+    await this.store.limit(
+      `installation-details/${registration.installation}`,
+      this.deps.now(),
+      120,
+    );
+    const verify = (saved: Saved<Installation> | null) => {
+      if (
+        !saved ||
+        saved.data.status !== "connected" ||
+        saved.data.keyId !== registration.keyId
+      )
+        invalid();
+      if (
+        saved!.data.selection &&
+        !new URL(details.dashboard_url).hostname.endsWith(
+          `.lambda-url.${saved!.data.selection.region}.on.aws`,
+        )
+      )
+        error(
+          400,
+          "installation_region_mismatch",
+          "The dashboard address does not match this installation's AWS region.",
+        );
+      return JSON.stringify(saved!.data.details) === JSON.stringify(details);
+    };
+    // A lost-response retry needs no lease when this authenticated key's
+    // exact payload is already saved. Reconnect remains free to acquire it.
+    if (verify(await this.installation(registration.installation)))
+      return { accepted: true };
+    await this.store.lock(
+      registration.installation,
+      this.deps.now,
+      async (lease) => {
+        const saved = await this.installation(registration.installation);
+        // Recheck after acquiring the lease: reconnect/disconnect can win in between.
+        if (verify(saved)) return;
+        await this.store.save(
+          [change(saved!.pk, { ...saved!.data, details }, saved)],
+          lease,
+        );
+      },
+    );
+    return { accepted: true };
   }
   async accountTrial(account: string): Promise<AccountTrial> {
     const trial = await this.store.get<Trial>(`trial/${account}`);
@@ -776,6 +832,7 @@ export class Licensing {
           revision: saved.version,
           created_at: saved.data.createdAt,
           selection: saved.data.selection ?? null,
+          details: saved.data.details ?? null,
           aws_stage: progress?.data.stage ?? null,
           status,
           cleanup_available: cleanupAvailable(saved.data),

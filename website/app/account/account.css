@@ -1676,9 +1676,6 @@
   color: var(--muted);
   font-weight: 400;
 }
-.account-workspace .installation-admin {
-  color: var(--ink);
-}
 .account-workspace .installation-table time {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;

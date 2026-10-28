@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 type privateLicenseParameters struct {
@@ -23,6 +24,9 @@ type privateLicenseParameters struct {
 }
 
 func (s *privateLicenseParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if aws.ToString(in.Name) == OutputsParameter {
+		return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(`{"url":"https://workspace123.lambda-url.us-east-1.on.aws/"}`)}}, nil
+	}
 	if !aws.ToBool(in.WithDecryption) {
 		return nil, errors.New("private read requires decryption")
 	}
@@ -66,6 +70,10 @@ type licenseFixture struct {
 	htmlFailure            bool
 	claimRateOnce          bool
 	starts, claims, reads  int
+	details                []licensing.InstallationDetails
+	detailsFailure         bool
+	detailsScope           bool
+	detailsWait            <-chan struct{}
 	installation           string
 }
 
@@ -121,6 +129,33 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 			} else {
 				w.WriteHeader(202)
 				json.NewEncoder(w).Encode(licensing.Claim{Status: "pending"})
+			}
+		case "/api/license/installation":
+			if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+qaKey {
+				t.Error("metadata used incorrect authorization")
+			}
+			var details licensing.InstallationDetails
+			if json.NewDecoder(r.Body).Decode(&details) != nil {
+				t.Error("invalid metadata")
+			}
+			f.details = append(f.details, details)
+			if f.detailsScope {
+				w.WriteHeader(403)
+				json.NewEncoder(w).Encode(map[string]string{"error": "installation_scope_required", "message": "Reconnect to enable metadata"})
+				return
+			}
+			if f.detailsWait != nil {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-f.detailsWait:
+				}
+			}
+			if f.detailsFailure {
+				w.WriteHeader(503)
+				json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "Retry metadata"})
+			} else {
+				json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
 			}
 		case "/api/license":
 			f.reads++
@@ -582,5 +617,98 @@ func TestWorkspaceAccountConnectionUsesExistingApprovalAndProtection(t *testing.
 	}
 	if f.starts != starts || f.claims != claims || f.reads != reads {
 		t.Fatal("unauthorized account request reached licensing service")
+	}
+}
+
+func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *testing.T) {
+	f := newLicenseFixture(t)
+	owner := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, owner))
+	f.approved = true
+	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, owner)
+	if response := f.request("GET", "/license", nil, owner); response.Code != 200 {
+		t.Fatal(response.Body.String())
+	}
+	f.h.Connections = &Connections{}
+	f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
+	account := licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{Account: account}, nil }
+	read := func(cookies ...*http.Cookie) workspaceView {
+		if len(cookies) == 0 {
+			cookies = []*http.Cookie{owner}
+		}
+		response := f.request("GET", "/api/workspace", nil, cookies...)
+		var view workspaceView
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &view) != nil {
+			t.Fatalf("workspace unavailable: %d %s", response.Code, response.Body.String())
+		}
+		noLicenseSecrets(t, f, response)
+		return view
+	}
+	f.detailsFailure = true
+	if view := read(); !view.AccountLinked || !strings.Contains(view.AccountMessage, "could not be updated") {
+		t.Fatal("report failure was hidden or broke licensing", view.AccountMessage)
+	}
+	f.detailsFailure = false
+	if view := read(); !view.AccountLinked || strings.Contains(view.AccountMessage, "could not be updated") {
+		t.Fatal("report did not recover", view.AccountMessage)
+	}
+	if len(f.details) != 2 || f.details[1].Account != account || f.details[1].DashboardURL != "https://workspace123.lambda-url.us-east-1.on.aws/" {
+		t.Fatalf("incorrect display details: %+v", f.details)
+	}
+	read()
+	if len(f.details) != 2 {
+		t.Fatal("unchanged acknowledged details were sent again")
+	}
+	account.Login = "renamed-org"
+	f.detailsFailure = true
+	read()
+	f.detailsFailure = false
+	read()
+	read()
+	if len(f.details) != 4 || f.details[3].Account != account {
+		t.Fatal("changed details were not retried until acknowledged", f.details)
+	}
+	// A new connection must authenticate and report even with unchanged metadata.
+	before, err := f.store.Get(context.Background(), "licensing", "state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := *before.License
+	state.KeyAttempt = uuid()
+	f.parameters.values[licensePrefix+"key/"+state.KeyAttempt] = qaKey
+	after := before
+	after.License = &state
+	if err := f.store.Replace(context.Background(), "licensing", "state", before, after); err != nil {
+		t.Fatal(err)
+	}
+	read()
+	if len(f.details) != 5 || f.starts != 1 {
+		t.Fatal("a changed connection reused the previous connection's delivery receipt")
+	}
+	account.Login = "another-org"
+	f.detailsScope = true
+	if view := read(); !strings.Contains(view.AccountMessage, "Open Manage MAR account connection and reconnect") {
+		t.Fatal("owner did not receive reconnection guidance", view.AccountMessage)
+	}
+	f.user = User{ID: 20, Login: "alice", Type: "User"}
+	if err := f.store.Create(context.Background(), grantsKey(f.config), userKey(20), Record{User: f.user, Grant: secret()}); err != nil {
+		t.Fatal(err)
+	}
+	admin := f.login(t)
+	if view := read(admin); !strings.Contains(view.AccountMessage, "Ask @"+f.config.Owner.Login+" to reconnect") || strings.Contains(view.AccountMessage, "Open Manage") {
+		t.Fatal("administrator received owner-only instructions", view.AccountMessage)
+	}
+	// A stalled vendor request is bounded without cancelling the display request.
+	f.detailsScope = false
+	release := make(chan struct{})
+	defer close(release)
+	f.detailsWait = release
+	started := time.Now()
+	if view := read(); !view.AccountLinked || !strings.Contains(view.AccountMessage, "could not be updated") {
+		t.Fatal("slow reporting prevented workspace display", view.AccountMessage)
+	}
+	if time.Since(started) > 5*time.Second {
+		t.Fatal("display reporting exceeded its short deadline")
 	}
 }

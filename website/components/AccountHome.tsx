@@ -1,7 +1,11 @@
 "use client";
 
 import { useState } from "react";
-import { installationIdentity, type Installation } from "./Installations";
+import {
+  installationIdentity,
+  installationURL,
+  type Installation,
+} from "./Installations";
 
 export default function AccountHome({
   installations,
@@ -148,20 +152,13 @@ export default function AccountHome({
             </p>
           </div>
           {needsAWS ? (
-            <a
-              className="primary"
-              href={`/install?installation=${installation.id}&step=continue`}
-            >
+            <a className="primary" href={installationURL(installation)}>
               Continue in AWS
             </a>
           ) : (
             <a
               className="button primary"
-              href={
-                installation
-                  ? `/install?installation=${encodeURIComponent(installation.id)}&step=continue`
-                  : "/install"
-              }
+              href={installation ? installationURL(installation) : "/install"}
             >
               {installation ? "Continue installation" : "Install in AWS"}
               <span aria-hidden="true"> →</span>

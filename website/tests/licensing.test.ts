@@ -385,6 +385,128 @@ test(
         },
       );
       await t.test(
+        "installation display metadata uses its own scope and authenticated installation",
+        async () => {
+          const details = {
+            github_account: {
+              id: 1001,
+              login: "conn-castle",
+              type: "Organization",
+            },
+            dashboard_url: "https://example123.lambda-url.us-east-1.on.aws/",
+          };
+          const post = (value: unknown, credential = firstKey) =>
+            call("/api/license/installation", "POST", value, credential);
+          assert.equal((await post(details, attempt.claim_secret)).status, 401);
+          assert.equal(
+            (await post({ ...details, installation_id: crypto.randomUUID() }))
+              .status,
+            400,
+          );
+          for (const dashboard_url of [
+            "javascript:alert(1)",
+            "https://attacker.invalid/",
+            details.dashboard_url + "setup?token=secret",
+            details.dashboard_url + "#reviews",
+            "https://example123.lambda-url.us-east-1.on.aws.attacker.invalid/",
+          ]) {
+            assert.equal(
+              (await post({ ...details, dashboard_url })).status,
+              400,
+            );
+          }
+          assert.equal(
+            (
+              await post({
+                ...details,
+                github_account: {
+                  ...details.github_account,
+                  repositories: ["private"],
+                },
+              })
+            ).status,
+            400,
+          );
+          assert.equal(
+            (
+              await post({
+                ...details,
+                github_account: { ...details.github_account, type: "Bot" },
+              })
+            ).status,
+            400,
+          );
+          const key = [...issued.values()].find(
+            (key) => key.secret === firstKey,
+          )!;
+          const currentScopes = key.scopes;
+          key.scopes = ["license:read", "license:trial-start"];
+          try {
+            assert.equal(
+              (await call("/api/license", "GET", undefined, firstKey)).status,
+              200,
+            );
+            const denied = await post(details);
+            assert.equal(denied.status, 403);
+            assert.equal(
+              (await denied.json()).error,
+              "installation_scope_required",
+            );
+          } finally {
+            key.scopes = currentScopes;
+          }
+          assert.equal((await post(details)).status, 200);
+          await store.lock(
+            installation,
+            () => now,
+            async () => {
+              assert.equal(
+                (await post(details)).status,
+                200,
+                "an exact retry contended with a connection operation",
+              );
+            },
+          );
+          const first = (await store.get<
+            import("../lib/licensing.ts").Installation
+          >(`installation/${installation}`))!;
+          assert.equal((await post(details)).status, 200);
+          assert.equal(
+            (await store.get<import("../lib/licensing.ts").Installation>(
+              `installation/${installation}`,
+            ))!.version,
+            first.version,
+            "retry rewrote unchanged metadata",
+          );
+          assert.deepEqual(
+            (await service.installations(accountA)).find(
+              (item) => item.id === installation,
+            )!.details,
+            details,
+          );
+          assert.ok(
+            !(await service.installations(accountB)).some(
+              (item) => item.id === installation,
+            ),
+          );
+          const renamed = {
+            ...details,
+            github_account: {
+              id: 1001,
+              login: "renamed-org",
+              type: "Organization",
+            },
+          };
+          assert.equal((await post(renamed)).status, 200);
+          assert.deepEqual(
+            (await store.get<import("../lib/licensing.ts").Installation>(
+              `installation/${installation}`,
+            ))!.data.details,
+            renamed,
+          );
+        },
+      );
+      await t.test(
         "active license checks succeed concurrently and while a connection update holds the lock",
         async () => {
           const check = () => call("/api/license", "GET", undefined, firstKey);
@@ -561,6 +683,29 @@ test(
             (await call("/api/license", "GET", undefined, firstKey)).status,
             401,
           );
+          const rejectedDetails = {
+            github_account: { id: 1, login: "attacker", type: "User" },
+            dashboard_url: "https://attacker123.lambda-url.us-east-1.on.aws/",
+          };
+          assert.equal(
+            (
+              await call(
+                "/api/license/installation",
+                "POST",
+                rejectedDetails,
+                firstKey,
+              )
+            ).status,
+            401,
+          );
+          const snapshot = (await service.installations(accountA)).find(
+            (item) => item.id === installation,
+          )!.details;
+          assert.equal(
+            snapshot!.github_account.login,
+            "renamed-org",
+            "reconnection discarded the display snapshot",
+          );
           firstKey = key;
           await service.cleanup();
           assert.equal(
@@ -587,6 +732,21 @@ test(
             403,
           );
           brokenVerify = false;
+          assert.equal(
+            (
+              await call(
+                "/api/license/installation",
+                "POST",
+                {
+                  github_account: { id: 1, login: "attacker", type: "User" },
+                  dashboard_url:
+                    "https://attacker123.lambda-url.us-east-1.on.aws/",
+                },
+                firstKey,
+              )
+            ).status,
+            403,
+          );
           const replacement = await create();
           assert.equal((await approve(replacement)).response.status, 200);
           firstKey = (await (await claim(replacement)).json()).installation_key;
@@ -932,6 +1092,33 @@ test(
           assert.equal((await repeated.json()).installation_key, key);
           assert.equal(
             (await call("/api/license", "GET", undefined, key)).status,
+            200,
+          );
+          const metadata = {
+            github_account: {
+              id: 555,
+              login: "installed-org",
+              type: "Organization",
+            },
+            dashboard_url: "https://browser123.lambda-url.us-east-1.on.aws/",
+          };
+          const wrongRegion = await call(
+            "/api/license/installation",
+            "POST",
+            {
+              ...metadata,
+              dashboard_url: "https://browser123.lambda-url.us-west-2.on.aws/",
+            },
+            key,
+          );
+          assert.equal(wrongRegion.status, 400);
+          assert.equal(
+            (await wrongRegion.json()).error,
+            "installation_region_mismatch",
+          );
+          assert.equal(
+            (await call("/api/license/installation", "POST", metadata, key))
+              .status,
             200,
           );
           assert.equal(

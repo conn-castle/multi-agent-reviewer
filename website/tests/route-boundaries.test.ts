@@ -146,6 +146,7 @@ test("Clerk configuration failure preserves public rendering, unavailable accoun
       "/install/help",
       "/api/license",
       "/api/license/trial-start",
+      "/api/license/installation",
       "/api/installation-links",
     ]) {
       const response = await proxy.default(

@@ -26,7 +26,8 @@ export default async function proxy(
     /^\/api\/installation-links\/[^/]+\/claim$/.test(pathname) ||
     pathname.startsWith("/api/installation-downloads/") ||
     pathname === "/api/license" ||
-    pathname === "/api/license/trial-start";
+    pathname === "/api/license/trial-start" ||
+    pathname === "/api/license/installation";
 
   if (comingSoon) {
     const flag = request.nextUrl.searchParams.get("preview");

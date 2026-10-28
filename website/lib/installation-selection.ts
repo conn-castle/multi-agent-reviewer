@@ -56,3 +56,11 @@ export function isInstallationSelection(
     !selection.administrator.login.includes("--"),
   );
 }
+
+// DescribeStacks accepts an active stack's name as its identifier. Open the
+// Outputs tab so older installations can recover their ManagementUrl.
+export function awsStackOutputsURL(region: string, stackName: string) {
+  const url = new URL(awsStackConsoleURL(region, stackName));
+  url.hash = `/stacks/outputs?${new URLSearchParams({ stackId: stackName })}`;
+  return url.href;
+}

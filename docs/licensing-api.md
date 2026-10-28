@@ -13,7 +13,7 @@ gate. The account-management UI and commercial policies are approved in
 
 ## What crosses the boundary
 
-The installation makes four kinds of outbound HTTPS request to
+The installation makes five kinds of outbound HTTPS request to
 `https://multiagentreviewer.com`. Our website gets no AWS role and makes no
 inbound connection to customer AWS.
 
@@ -23,6 +23,7 @@ inbound connection to customer AWS.
 | `POST /api/installation-links/{link_id}/claim` | The private claim secret in the Authorization header; no body | Pending, denied, expired, or the approved installation key |
 | `GET /api/license` | Installation key in the Authorization header; no body | Account ID, this installation’s commercial/non-commercial declaration, access state, relevant deadlines, and licensed numeric GitHub account IDs when assignments apply |
 | `POST /api/license/trial-start` | Installation key, random idempotency key and first commercial review's start time | The same license response, with the account's original trial dates |
+| `POST /api/license/installation` | Installation key with `installation:write`; installed GitHub account ID/login/type and public dashboard origin | `{accepted: true}` |
 
 No `/v1` prefix, custom OAuth service, pairing-completion endpoint, or per-PR
 licensing request is needed. Clerk authenticates website users and manages
@@ -42,18 +43,62 @@ customer AWS may transiently request exactly one public organization login via
 the scoped download-bearer profile endpoint. This creates no membership access
 or stored organization association; GitHub enforces App-creation permission.
 
-One metadata extension is approved but not implemented in the four operations
-above: after GitHub App installation, customer AWS may report the installed
-personal or organization account's numeric ID, login and type (`User` or
-`Organization`) for installation display. This is not an organization roster,
-PR-author report, commercial-use test or vendor GitHub access grant. App
-ownership and installation-account identity are distinct. Bind reporting to
-the existing authenticated MAR installation association, define its bounded
-request/update/retry and reconnect behavior when implementing it, and review
-the exact request contract against this permitted field set. Anonymous linking
-input and the free-text display label do not establish installed-account identity.
-Current installation keys have only `license:read` and `license:trial-start`;
-do not silently reinterpret those scopes as a metadata-write permission.
+## Installation display metadata
+
+`POST /api/license/installation` accepts at most 1,024 bytes of JSON containing
+exactly `{github_account: {id, login, type}, dashboard_url}`. Account IDs must be
+positive safe integers, logins valid GitHub account names, and type `User` or
+`Organization`. The dashboard address must be a canonical HTTPS Lambda Function
+URL origin with a trailing slash, no credentials, port, query, fragment or setup
+path. For browser installations its region must match the saved selection.
+The address enables **Manage** to open the customer's dashboard directly.
+The installed GitHub account comes from GitHub's App installation response,
+separately from the App owner and the setup administrator. No repository list,
+organization roster or GitHub credential is reported.
+
+New connection keys include the explicit `installation:write` scope in addition
+to the two licensing scopes. Older keys remain valid for licensing; their owners
+must reconnect in the updated AWS dashboard to obtain metadata-write permission.
+Anonymous pairing requests, claim secrets and free-text labels cannot report
+these details. Authentication selects the installation; a request cannot choose
+another installation or account. The server rechecks the active key under the
+installation lease before changing its canonical record, so disconnected or
+retired keys cannot overwrite details. Reporting is limited to 120 requests per
+minute per installation. Identical retries leave the record revision unchanged;
+new verified details replace the prior display snapshot, including renames.
+Reconnection preserves the snapshot until the new connection reports it again.
+
+Installation completion depends on AWS resources, GitHub connection and MAR
+account linking, not display reporting. A linked workspace reports from its
+HTML/API display handlers after the existing GitHub readiness check verifies
+the installed account. Invalid display metadata leaves verified repository
+readiness intact and produces an explicit warning; it is not reported. The
+review-start path never reports display metadata.
+
+AWS retains a delivery-receipt digest bound to the exact account/origin payload
+and current connection attempt. Unchanged acknowledged details are not sent
+again. Changed reports and their receipts use the existing local connection
+lease, so concurrent reporting/reconnection cannot leave a receipt for a payload
+different from the last accepted write. A new connection reports again even if
+the account and origin are unchanged. On the website an exact authenticated
+retry returns without acquiring the installation lease; changed writes recheck
+the active connection under that lease.
+
+Workspace reporting has a two-second child deadline. Failure remains visible in
+the account-connection message and logs and retries on the next display load,
+without changing licensing or provider readiness. Non-owner administrators are
+told to ask the owner to reconnect when an old key lacks the write scope.
+Deploy the website endpoint before shipping an AWS application that uses it.
+Once keys with `installation:write` have been issued, website rollbacks must
+retain the compatible scope matching: the older strict two-scope implementation
+rejects those keys and breaks their licensing. Do not roll back to that matcher;
+preserve the compatibility patch in any rollback candidate.
+
+The account list shows the last reported installed account separately from the
+setup admin. Completed installations with a reported address open the dashboard
+directly, including through old installation-continuation URLs. Installations
+without details retain a recovery page whose AWS link selects the
+`MultiAgentReviewer` stack's Outputs tab to locate `ManagementUrl`.
 
 Network infrastructure necessarily observes request IP addresses and timing.
 Admission and Resume cause license requests, so their timing can reveal when an
@@ -190,8 +235,8 @@ within the attempt's deadline, not treated as denial. The customer dashboard
 preserves that retry delay and waits for it before polling again.
 
 The approved key is associated with the billing administrator's Clerk identity,
-with server-issued account/installation claims and only `license:read` and
-`license:trial-start` scopes. Verification also checks the server's registered
+with server-issued account/installation claims and `license:read`,
+`license:trial-start` and `installation:write` scopes. Verification also checks the server's registered
 key ID and installation record. An unregistered user-created Clerk key or
 website session is rejected. Each accepted key resolves only its registered
 installation and MAR account; request text cannot change that association.
@@ -408,9 +453,10 @@ keys. The guide says secrets cannot be recovered, while the
 and installed SDK expose that operation. This contract deliberately does not
 depend on secret retrieval. Live key creation/verification/revocation, private
 delivery and lost-response recovery were qualified for the deployed linking
-slice on 2026-10-10, as recorded in the implementation plan. Billing, review
-admission and the approved installed-account metadata extension remain separate
-implementation/qualification work.
+slice on 2026-10-10, as recorded in the implementation plan. Billing and review
+admission remain separate implementation and qualification work. Installed-account
+display metadata has local API and browser regression coverage; its new scope
+and reporting path still require deployment qualification.
 
 Recheck installed SDK behavior and the configured Clerk application when
 changing or deploying a new credential flow. Clerk API keys have usage pricing and plan limits;

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -34,6 +35,7 @@ type licenseState struct {
 	Pending                            *licensePending `json:",omitempty"`
 	KeyAttempt                         string          `json:",omitempty"`
 	AccountID, Use, Status, Connection string
+	DetailsHash                        string   `json:"details_hash,omitempty"`
 	Cleanup                            []string `json:",omitempty"`
 }
 type LicenseConnection struct {
@@ -598,4 +600,56 @@ func (p *LicenseConnection) setupConnected(ctx context.Context, installation str
 		return false, fail("license_identity_conflict", "The saved MAR account connection belongs to another installation.", nil)
 	}
 	return r.License.Connection == "connected" && r.License.AccountID != "" && r.License.KeyAttempt != "", nil
+}
+
+// ReportDetails retains a delivery receipt bound to the connection and exact
+// display payload. Only changed or unacknowledged details leave customer AWS.
+func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing.InstalledAccount) error {
+	r, err := p.Store.Get(ctx, "licensing", "state")
+	if err != nil {
+		return err
+	}
+	if r.License == nil || r.License.Connection != "connected" || r.License.KeyAttempt == "" {
+		return fail("installation_details_unlinked", "Connect this installation to your MAR account before reporting its details.", nil)
+	}
+	origin, err := LoadOrigin(ctx, p.Parameters)
+	if err != nil {
+		return err
+	}
+	details := licensing.InstallationDetails{Account: account, DashboardURL: origin + "/"}
+	raw, err := json.Marshal(details)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(append([]byte(r.License.KeyAttempt+"\x00"), raw...))
+	receipt := hex.EncodeToString(sum[:])
+	if r.License.DetailsHash == receipt {
+		return nil
+	}
+	// Serialize changed reports and their receipts with reconnect/disconnect.
+	// Concurrent reports cannot leave a receipt for a newer payload while the
+	// website's last accepted payload is older.
+	return p.locked(ctx, func(ctx context.Context) error {
+		current, err := p.Store.Get(ctx, "licensing", "state")
+		if err != nil {
+			return err
+		}
+		if current.License == nil || current.License.Connection != "connected" || current.License.KeyAttempt != r.License.KeyAttempt {
+			return fail("installation_details_connection_changed", "The MAR account connection changed. Reload this workspace to report its details.", nil)
+		}
+		if current.License.DetailsHash == receipt {
+			return nil
+		}
+		key, err := p.read(ctx, licensePrefix+"key/"+current.License.KeyAttempt)
+		if err != nil {
+			return err
+		}
+		if err := p.Client.ReportInstallation(ctx, key, details); err != nil {
+			return err
+		}
+		state := *current.License
+		state.DetailsHash = receipt
+		_, err = p.update(ctx, current, state)
+		return err
+	})
 }

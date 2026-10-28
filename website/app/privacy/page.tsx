@@ -20,6 +20,11 @@ export default function Privacy() {
           your own AWS installation and its connected AI providers.
         </p>
         <p>
+          Connected installations also report their installed GitHub account’s
+          public ID, username and account type, and their public dashboard
+          address, so your account can identify and open each installation.
+        </p>
+        <p>
           <a href="/contact">Ask a privacy question</a>
         </p>
       </div>

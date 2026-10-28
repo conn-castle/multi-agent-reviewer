@@ -1,4 +1,9 @@
 "use client";
+import {
+  isDashboardURL,
+  isInstalledGitHubAccount,
+  type InstallationDetails,
+} from "../lib/installation-details";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   InstallationStage,
@@ -22,6 +27,7 @@ export type Installation = {
   created_at: string;
   aws_stage: InstallationStage | null;
   selection?: InstallationSelection | null;
+  details?: InstallationDetails | null;
   // Derived by the server, which still authorizes cleanup itself.
   cleanup_available: boolean;
 };
@@ -39,7 +45,10 @@ export const validInstallations = (value: { installations?: unknown }) =>
       typeof item.created_at === "string" &&
       Number.isFinite(Date.parse(item.created_at)) &&
       (item.status !== "unlinked" || item.selection) &&
-      (item.selection == null || isInstallationSelection(item.selection)),
+      (item.selection == null || isInstallationSelection(item.selection)) &&
+      (item.details == null ||
+        (isInstalledGitHubAccount(item.details.github_account) &&
+          isDashboardURL(item.details.dashboard_url))),
   );
 async function readInstallations(): Promise<Installation[]> {
   const response = await fetch("/api/account/installations", {
@@ -85,7 +94,15 @@ export function installationIdentity(item: Installation) {
   const name = item.selection?.awsAccountId
     ? `AWS account ${item.selection.awsAccountId}`
     : item.label;
-  return item.selection ? `${name}, ${item.selection.region}` : name;
+  const aws = item.selection ? `${name}, ${item.selection.region}` : name;
+  return item.details ? `@${item.details.github_account.login} · ${aws}` : aws;
+}
+
+export function installationURL(item: Installation) {
+  return item.status !== "unlinked" &&
+    isDashboardURL(item.details?.dashboard_url)
+    ? item.details!.dashboard_url
+    : `/install?installation=${encodeURIComponent(item.id)}&step=continue`;
 }
 
 function StatusIcon({ status }: { status: string }) {
@@ -274,7 +291,7 @@ export default function Installations({
               <thead>
                 <tr>
                   <th scope="col">AWS account / region</th>
-                  <th scope="col">GitHub setup admin</th>
+                  <th scope="col">GitHub account</th>
                   <th
                     scope="col"
                     title="When setup began; this is not an installation completion date."
@@ -313,16 +330,28 @@ export default function Installations({
                           </span>
                         )}
                     </td>
-                    <td data-label="GitHub setup admin">
-                      {item.selection ? (
+                    <td data-label="GitHub account">
+                      {item.details ? (
+                        <div className="installation-identity">
+                          <strong>@{item.details.github_account.login}</strong>
+                          <span className="installation-detail">
+                            {item.details.github_account.type === "Organization"
+                              ? "Organization"
+                              : "Personal account"}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="installation-detail">
+                          Not reported yet
+                        </span>
+                      )}
+                      {item.selection && (
                         <span
-                          className="installation-admin"
+                          className="installation-detail"
                           title="The administrator selected during setup. Manage current administrators in your AWS dashboard."
                         >
-                          @{item.selection.administrator.login}
+                          Setup admin: @{item.selection.administrator.login}
                         </span>
-                      ) : (
-                        <span className="installation-detail">—</span>
                       )}
                     </td>
                     <td data-label="Date started">
@@ -385,7 +414,7 @@ export default function Installations({
                       <div className="installation-actions">
                         <a
                           className="installation-continue"
-                          href={`/install?installation=${item.id}&step=continue`}
+                          href={installationURL(item)}
                         >
                           {[
                             "unlinked",
@@ -472,6 +501,15 @@ export default function Installations({
               </button>
             </div>
             <div className="installation-dialog-body">
+              {viewing.details && (
+                <p>
+                  Installed for{" "}
+                  <strong>@{viewing.details.github_account.login}</strong> ·{" "}
+                  {viewing.details.github_account.type === "Organization"
+                    ? "Organization"
+                    : "Personal account"}
+                </p>
+              )}
               {viewing.selection && (
                 <dl className="installation-modal-context">
                   <div>
@@ -517,10 +555,7 @@ export default function Installations({
             </div>
             <div className="dialog-actions">
               <button onClick={() => setViewing(null)}>Close</button>
-              <a
-                className="button primary"
-                href={`/install?installation=${viewing.id}&step=continue`}
-              >
+              <a className="button primary" href={installationURL(viewing)}>
                 {installationAction(viewing)} →
               </a>
             </div>

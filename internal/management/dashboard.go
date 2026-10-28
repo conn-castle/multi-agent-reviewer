@@ -3,7 +3,11 @@ package management
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 )
 
 // The workspace summarizes saved connection metadata without creating a link,
@@ -22,6 +26,7 @@ func (h Handler) dashboardNext(ctx context.Context, p *page) {
 			linked = true
 			p.AccountConnection = "Connected to your MAR account."
 			p.AccountLinked = true
+
 		case saved.License.Pending != nil:
 			p.AccountConnection = "MAR account approval is pending. Open the connection page to continue."
 		case saved.License.Connection == "disconnected":
@@ -42,6 +47,28 @@ func (h Handler) dashboardNext(ctx context.Context, p *page) {
 			}
 		} else {
 			p.NextTitle, p.NextAction, p.NextURL = "Ready for your first review.", "Your required provider sign-ins and MAR account link are saved. Open or update a pull request in an authorized repository to run your selected agents.", "#first-review"
+		}
+	}
+}
+
+// Display reporting is separate from dashboardNext, which also runs during
+// review admission. It never starts a review or changes account readiness.
+func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
+	if !p.AccountLinked || p.Installation.Account.ID <= 0 || h.Licensing == nil || h.Licensing.Client == nil {
+		return
+	}
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := h.Licensing.ReportDetails(bounded, p.Installation.Account); err != nil {
+		slog.ErrorContext(ctx, "installation_details_report_failed", "error", err)
+		p.AccountConnection = "Connected to your MAR account. Installation account details and dashboard link could not be updated. Reload this workspace to retry."
+		var denied *licensing.Error
+		if errors.As(err, &denied) && denied.Code == "installation_scope_required" {
+			if p.User.ID == p.Owner.ID {
+				p.AccountConnection = "Connected to your MAR account. Open Manage MAR account connection and reconnect to enable account display and direct dashboard links."
+			} else {
+				p.AccountConnection = fmt.Sprintf("Connected to your MAR account. Ask @%s to reconnect MAR to enable account display and direct dashboard links.", p.Owner.Login)
+			}
 		}
 	}
 }

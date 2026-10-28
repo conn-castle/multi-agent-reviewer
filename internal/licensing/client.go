@@ -22,6 +22,8 @@ const Origin = "https://multiagentreviewer.com"
 
 var uuidPattern = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
 var credentialPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{20,512}$`)
+var dashboardURLPattern = regexp.MustCompile(`^https://[a-z0-9]+\.lambda-url\.[a-z]+-[a-z]+-[0-9]+\.on\.aws/$`)
+var githubLoginPattern = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$`)
 var codePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type Error struct {
@@ -110,6 +112,37 @@ type Claim struct {
 	Status string `json:"status"`
 	Key    string `json:"installation_key,omitempty"`
 }
+
+// InstallationDetails contains display metadata only, never GitHub credentials or repositories.
+type InstalledAccount struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+type InstallationDetails struct {
+	Account      InstalledAccount `json:"github_account"`
+	DashboardURL string           `json:"dashboard_url"`
+}
+
+func (c *Client) ReportInstallation(ctx context.Context, key string, details InstallationDetails) error {
+	if len(details.DashboardURL) > 256 || !dashboardURLPattern.MatchString(details.DashboardURL) ||
+		details.Account.ID <= 0 || details.Account.ID > 9007199254740991 || !githubLoginPattern.MatchString(details.Account.Login) || strings.Contains(details.Account.Login, "--") ||
+		(details.Account.Type != "User" && details.Account.Type != "Organization") {
+		return clientFailure("installation_details", "invalid_request", 0, "Verified installed-account details and a public dashboard origin are required. Reload the workspace to retry.", nil)
+	}
+	var result struct {
+		Accepted bool `json:"accepted"`
+	}
+	status, err := c.call(ctx, "POST", "/api/license/installation", key, "", details, &result)
+	if err != nil {
+		return err
+	}
+	if status != 200 || !result.Accepted {
+		return clientFailure("installation_details", "response_schema", status, "MAR did not accept the installation details. Reload the workspace to retry.", nil)
+	}
+	return nil
+}
+
 type Client struct {
 	http   *http.Client
 	origin string
@@ -127,6 +160,8 @@ func (c *Client) call(ctx context.Context, method, path, credential, operation s
 		action = "create_link"
 	case strings.HasSuffix(path, "/claim"):
 		action = "claim"
+	case path == "/api/license/installation":
+		action = "installation_details"
 	case path == "/api/license/trial-start":
 		action = "trial_start"
 	}

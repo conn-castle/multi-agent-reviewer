@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { isDashboardURL } from "../lib/installation-details";
 import type { Installation } from "./Installations";
-import { awsRegions, awsStackConsoleURL } from "../lib/installation-selection";
+import { awsRegions, awsStackOutputsURL } from "../lib/installation-selection";
 
 export default function InstallationAccess({
   installation,
@@ -10,16 +11,29 @@ export default function InstallationAccess({
   installation: Installation;
 }) {
   const [region, setRegion] = useState(installation.selection?.region ?? "");
+  const dashboard = isDashboardURL(installation.details?.dashboard_url)
+    ? installation.details!.dashboard_url
+    : null;
+  useEffect(() => {
+    if (dashboard) window.location.replace(dashboard);
+  }, [dashboard]);
+  if (dashboard)
+    return (
+      <p role="status">
+        Opening your AWS dashboard… <a href={dashboard}>Open dashboard</a>
+      </p>
+    );
   return (
     <section className="setup installation-setup">
       <a className="back" href="/account#installations">
         ← Your installations
       </a>
       <span className="mini-label">Your installation</span>
-      <h1>Make yourself at home.</h1>
+      <h1>Recover your dashboard link.</h1>
       <p className="lead">
-        Open your private MAR dashboard to manage reviewers, GitHub access and
-        review settings.
+        This installation has not reported its dashboard address yet. Open its
+        AWS Outputs to recover the link. After updating MAR, reconnect your MAR
+        account in the dashboard to enable direct access here.
       </p>
       <div className="installation-access">
         <h2>
@@ -73,11 +87,11 @@ export default function InstallationAccess({
         {region && (
           <a
             className="button"
-            href={awsStackConsoleURL(region, "MultiAgentReviewer")}
+            href={awsStackOutputsURL(region, "MultiAgentReviewer")}
             target="_blank"
             rel="noopener noreferrer"
           >
-            Find dashboard in AWS ↗
+            Open dashboard link in AWS Outputs ↗
           </a>
         )}
       </div>

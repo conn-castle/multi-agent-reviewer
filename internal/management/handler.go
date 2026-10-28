@@ -687,6 +687,7 @@ func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record
 		h.readiness(r.Context(), &p)
 	}
 	h.dashboardNext(r.Context(), &p)
+	h.reportInstallationDetails(r.Context(), &p)
 	if candidate == nil && h.Connections != nil {
 		// The no-JavaScript fallback and the application share these checks.
 		// Without a snapshot the application loads it from the API, which

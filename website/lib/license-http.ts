@@ -1,3 +1,7 @@
+import {
+  isDashboardURL,
+  isInstalledGitHubAccount,
+} from "./installation-details.ts";
 import { requestOrigin } from "./request-origin.ts";
 import {
   AccountError,
@@ -201,6 +205,7 @@ export async function handleLicense(
         "/api/installation-links",
         "/api/license",
         "/api/license/trial-start",
+        "/api/license/installation",
       ].includes(path)
     )
       reject(404, "not_found", "This licensing operation does not exist.");
@@ -242,6 +247,34 @@ export async function handleLicense(
       if ((await bytes(request)).length !== 0) bad();
       const result = await service.claim(uuid(claim[1]), bearer(request));
       return json(result.status === "pending" ? 202 : 200, result);
+    }
+    if (path === "/api/license/installation") {
+      const value = await data(
+        request,
+        ["github_account", "dashboard_url"],
+        1024,
+      );
+      if (
+        !isInstalledGitHubAccount(value.github_account) ||
+        !isDashboardURL(value.dashboard_url) ||
+        Object.keys(value.github_account).some(
+          (key) => !["id", "login", "type"].includes(key),
+        )
+      )
+        bad();
+      const account =
+        value.github_account as import("./installation-details.ts").InstalledGitHubAccount;
+      return json(
+        200,
+        await service.reportInstallation(bearer(request), {
+          github_account: {
+            id: account.id,
+            login: account.login,
+            type: account.type,
+          },
+          dashboard_url: value.dashboard_url as string,
+        }),
+      );
     }
     if (!["/api/license", "/api/license/trial-start"].includes(path))
       reject(404, "not_found", "This licensing operation does not exist.");

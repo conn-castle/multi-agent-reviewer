@@ -78,7 +78,7 @@ const stages: Record<
 const unfinished = ["unlinked", "pending", "connection_incomplete"];
 // The account page's primary action. A linked installation's current status
 // wins; an unfinished setup's recovery and completion open MAR's installation
-// guide, never a dashboard link the account page hasn't verified.
+// guide. Reported dashboard links are handled by installationURL.
 export const installationAction = (item: {
   status: string;
   aws_stage: InstallationStage | null;

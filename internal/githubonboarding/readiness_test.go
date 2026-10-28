@@ -29,8 +29,9 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 		name                                       string
 		suspended, badPermissions, empty, rejected bool
 		paginated                                  bool
+		invalidAccount                             bool
 	}{
-		{name: "ready"}, {name: "suspended", suspended: true}, {name: "permissions", badPermissions: true}, {name: "no repositories", empty: true}, {name: "GitHub unavailable", rejected: true}, {name: "second page repository", paginated: true},
+		{name: "ready"}, {name: "invalid display account", invalidAccount: true}, {name: "suspended", suspended: true}, {name: "permissions", badPermissions: true}, {name: "no repositories", empty: true}, {name: "GitHub unavailable", rejected: true}, {name: "second page repository", paginated: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			minted := false
@@ -49,7 +50,11 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 					if test.suspended {
 						suspended = "2026-09-08T00:00:00Z"
 					}
-					json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": p, "suspended_at": suspended})
+					accountID := 42
+					if test.invalidAccount {
+						accountID = 0
+					}
+					json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"id": accountID, "login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": p, "suspended_at": suspended})
 				case "/app/installations/2/access_tokens":
 					var in map[string]any
 					if json.NewDecoder(r.Body).Decode(&in) != nil {
@@ -102,6 +107,12 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if test.invalidAccount {
+				if out.Account.ID != 0 || out.Total != 1 || len(out.Repositories) != 1 {
+					t.Fatal("display metadata changed verified repository readiness", out)
+				}
+				return
+			}
 			if test.empty {
 				if out.Total != 0 {
 					t.Fatal("empty installation accepted as populated")
@@ -114,7 +125,7 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 				}
 				return
 			}
-			if out.Total != 1 || out.Repositories[0].ID != 42 || out.Repositories[0].Name != "acme/widget" || out.SettingsURL != "https://github.com/organizations/acme/settings/installations/2" {
+			if out.Account.ID != 42 || out.Account.Login != "acme" || out.Account.Type != "Organization" || out.Total != 1 || out.Repositories[0].ID != 42 || out.Repositories[0].Name != "acme/widget" || out.SettingsURL != "https://github.com/organizations/acme/settings/installations/2" {
 				t.Fatal("repository guidance incorrect")
 			}
 		})
@@ -130,7 +141,7 @@ func TestCheckInstallationBoundsIncompleteRepositoryLists(t *testing.T) {
 	serveApp := func(w http.ResponseWriter, r *http.Request, repos http.HandlerFunc) {
 		switch r.URL.Path {
 		case "/app/installations/2":
-			json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions(), "suspended_at": nil})
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"id": 42, "login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions(), "suspended_at": nil})
 		case "/app/installations/2/access_tokens":
 			w.WriteHeader(201)
 			json.NewEncoder(w).Encode(map[string]string{"token": "synthetic-installation-token"})
@@ -263,7 +274,7 @@ func TestInstallationCheckLogsGitHubCallFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/app/installations/2":
-			json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions()})
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"id": 42, "login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions()})
 		default:
 			w.Header().Set("X-GitHub-Request-Id", "BEEF:7")
 			w.WriteHeader(http.StatusForbidden)
@@ -356,7 +367,7 @@ func TestInstallationCheckLogsOwnerChoicesAsWarnings(t *testing.T) {
 		{"other organization owns app", "installation_permissions_extra", "https://github.com/organizations/publisher/settings/apps/mar-dev/permissions", map[string]any{"app_slug": "mar-dev", "permissions": map[string]string{"checks": "write", "contents": "read", "pull_requests": "write", "issues": "write", "statuses": "read"}}, Owner{Login: "publisher", Type: "Organization"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			body := map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions()}
+			body := map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"id": 42, "login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions()}
 			for k, v := range test.installation {
 				body[k] = v
 			}

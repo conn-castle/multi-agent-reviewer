@@ -88,7 +88,9 @@ func originFromValue(raw string) (string, error) {
 	return strings.TrimSuffix(deployment.URL, "/"), nil
 }
 
-func LoadOrigin(ctx context.Context, p Parameters) (string, error) {
+func LoadOrigin(ctx context.Context, p interface {
+	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
+}) (string, error) {
 	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(OutputsParameter)})
 	if err != nil && !parameterNotFound(err) {
 		// Throttled or denied: the outputs may well exist, so reinstalling

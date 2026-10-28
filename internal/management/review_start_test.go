@@ -18,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -353,5 +354,37 @@ func TestWorkspaceNewStartRejectsInstallationFailuresBeforeFreezing(t *testing.T
 				t.Fatalf("%s recorded a start: %v", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestReviewStartNeverContactsInstallationDisplayReporter(t *testing.T) {
+	f, cloud, _, _, form, post := liveStartFixture(t)
+	vendor := newLicenseFixture(t)
+	vendor.detailsFailure = true
+	vendor.parameters.values[licensePrefix+"key/"+qaAttempt] = qaKey
+	vendor.h.Licensing.Store = f.store
+	f.h.Licensing = vendor.h.Licensing
+	before, err := f.store.Get(context.Background(), "licensing", "state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := *before.License
+	state.KeyAttempt = qaAttempt
+	after := before
+	after.License = &state
+	if err := f.store.Replace(context.Background(), "licensing", "state", before, after); err != nil {
+		t.Fatal(err)
+	}
+	ready := f.h.Readiness
+	f.h.Readiness = func(ctx context.Context) (InstallationStatus, error) {
+		result, err := ready(ctx)
+		result.Account = licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}
+		return result, err
+	}
+	if code, _, body := post(form("42345678-1234-4234-8234-123456789abc")); code != 200 {
+		t.Fatalf("review did not start independently of display reporting: %d %s", code, body)
+	}
+	if len(vendor.details) != 0 || len(cloud.starts) != 1 {
+		t.Fatal("review admission contacted the display reporter")
 	}
 }

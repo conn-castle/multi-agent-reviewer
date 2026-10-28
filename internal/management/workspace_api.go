@@ -160,6 +160,7 @@ func (h Handler) workspaceSnapshot(w http.ResponseWriter, r *http.Request, c Con
 	p := page{Owner: c.Owner, User: session.User}
 	h.readiness(r.Context(), &p)
 	h.dashboardNext(r.Context(), &p)
+	h.reportInstallationDetails(r.Context(), &p)
 	view, failed := h.workspaceState(r.Context(), c, session, p, grants)
 	if failed != nil {
 		workspaceError(r, w, failed.status, failed.reason, failed.message, failed.err)

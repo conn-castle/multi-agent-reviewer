@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -257,6 +258,12 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 			status.Incomplete, status.Truncated = true, true
 			break
 		}
+	}
+	if current.Account.ID <= 0 || !validOwner(current.Account.Login) || (current.Account.Type != "User" && current.Account.Type != "Organization") {
+		// Display metadata must not undo verified repository access.
+		slog.WarnContext(ctx, "installation_account_metadata_unavailable", "reason", "invalid_account_metadata", "app_id", appID, "installation_id", installationID)
+	} else {
+		status.Account = licensing.InstalledAccount{ID: current.Account.ID, Login: current.Account.Login, Type: current.Account.Type}
 	}
 	status.SettingsURL = settingsURL
 	return status, nil

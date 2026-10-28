@@ -170,3 +170,36 @@ func TestValidLabelMatchesUTF16AndRejectsInvalidText(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallationDetailsBoundaryExcludesSetupSecretsAndRepositories(t *testing.T) {
+	calls := 0
+	details := InstallationDetails{Account: InstalledAccount{ID: 42, Login: "installed-org", Type: "Organization"}, DashboardURL: "https://workspace123.lambda-url.us-east-1.on.aws/"}
+	client := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]json.RawMessage
+		if r.Method != "POST" || r.URL.Path != "/api/license/installation" || r.Header.Get("Authorization") != "Bearer synthetic-installation-key-for-test" || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 {
+			t.Error("incorrect metadata boundary")
+		}
+		var received InstallationDetails
+		raw, _ := json.Marshal(body)
+		if json.Unmarshal(raw, &received) != nil || received != details {
+			t.Error("incorrect account or dashboard", string(raw))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write([]byte(`{"accepted":true}`))
+	})
+	for _, target := range []string{details.DashboardURL + "setup?token=secret", details.DashboardURL + "?credential=secret", "https://user:secret@workspace123.lambda-url.us-east-1.on.aws/", "https://untrusted.example/"} {
+		invalid := details
+		invalid.DashboardURL = target
+		if err := client.ReportInstallation(context.Background(), "synthetic-installation-key-for-test", invalid); err == nil {
+			t.Error("private or invalid link accepted", target)
+		}
+	}
+	if calls != 0 {
+		t.Fatal("invalid metadata crossed the network boundary")
+	}
+	if err := client.ReportInstallation(context.Background(), "synthetic-installation-key-for-test", details); err != nil || calls != 1 {
+		t.Fatal("valid metadata was not reported", err)
+	}
+}
