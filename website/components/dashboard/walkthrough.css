@@ -1,0 +1,1388 @@
+.walkthrough {
+  background: #f7f8f3;
+}
+.walkthrough {
+  max-width: 1200px;
+  margin: auto;
+  padding: 0 38px;
+}
+.walkthrough .wizard-header {
+  display: flex;
+  align-items: center;
+  gap: 30px;
+  padding: 29px 0 34px;
+}
+.walkthrough .wizard-header .brand {
+  margin: 0;
+}
+.walkthrough .wizard-header .brand > img {
+  width: 35px;
+  height: 35px;
+}
+.walkthrough .wizard-header .brand > span {
+  font-size: 16px;
+}
+.walkthrough .wizard-header .brand-label {
+  font-size: 14px;
+}
+.walkthrough .wizard-identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 14px;
+}
+.walkthrough .wizard-identity i {
+  font-style: normal;
+  color: #b4b8aa;
+  margin: 0 8px;
+}
+.walkthrough .wizard-header > .text-button {
+  font-size: 14px;
+}
+.walkthrough .wizard-layout {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: 38px;
+  align-items: start;
+  padding-top: 10px;
+}
+.walkthrough .step-rail {
+  padding: 27px 0;
+  position: sticky;
+  top: 15px;
+}
+.walkthrough .rail-caption {
+  font-size: 14px;
+  letter-spacing: 0.13em;
+  font-weight: 600;
+  color: #7a806f;
+  margin-bottom: 26px;
+}
+.walkthrough .step-rail ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.walkthrough .step-rail li {
+  position: relative;
+  padding-bottom: 28px;
+}
+.walkthrough .step-rail li:not(:last-child):before {
+  content: "";
+  position: absolute;
+  left: 15px;
+  top: 32px;
+  bottom: 0;
+  width: 1px;
+  background: #dcdfd3;
+}
+.walkthrough .step-rail li.complete:before {
+  background: #b6c3ad;
+}
+.walkthrough .step-rail button {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 0;
+  text-align: left;
+  width: 100%;
+}
+.walkthrough .step-number {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid #d8dccf;
+  border-radius: 50%;
+  background: #f7f8f3;
+  color: #919888;
+  flex: none;
+  font-size: 14px;
+}
+.walkthrough .step-rail strong {
+  display: block;
+  color: #8c9482;
+  font-size: 14px;
+  line-height: 1.4;
+  margin-top: 1px;
+  font-weight: 500;
+}
+.walkthrough .step-rail small {
+  display: block;
+  color: #9ca392;
+  font-size: 14px;
+  margin-top: 4px;
+}
+.walkthrough .step-rail .current .step-number {
+  background: var(--coral);
+  color: white;
+  border-color: var(--coral);
+  box-shadow: 0 0 0 4px #923f300b;
+}
+.walkthrough .step-rail .current strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+.walkthrough .step-rail .current small {
+  color: var(--muted);
+}
+.walkthrough .step-rail .complete .step-number {
+  background: #eaf0e4;
+  border-color: #c7d4bd;
+  color: var(--green);
+}
+.walkthrough .step-rail .complete strong {
+  color: #5a6c4f;
+}
+.walkthrough .step-rail .complete .icon {
+  width: 15px;
+}
+.walkthrough .rail-installed {
+  margin-top: 24px;
+  padding-top: 24px;
+  border-top: 1px solid #dfe3d6;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.walkthrough .rail-installed .check-disc {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.walkthrough .rail-installed .icon {
+  width: 13px;
+  height: 13px;
+}
+.walkthrough .rail-installed strong {
+  font-size: 14px;
+  font-weight: 550;
+  color: #53664b;
+  margin: 0;
+}
+.walkthrough .rail-installed p {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.7;
+  margin-top: 5px;
+  max-width: 170px;
+}
+.walkthrough .wizard-panel {
+  background: white;
+  border: 1px solid #e0e3d8;
+  border-radius: 10px;
+  box-shadow: 0 5px 26px #303b2505;
+  overflow: visible;
+  min-width: 0;
+}
+.walkthrough .panel-content {
+  padding: 34px 38px 32px;
+  min-height: 535px;
+}
+.walkthrough .step-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0.12em;
+  color: var(--coral);
+  text-transform: uppercase;
+  margin-bottom: 23px;
+}
+.walkthrough .step-eyebrow span {
+  color: #8a927f;
+  border-left: 1px solid var(--line);
+  padding-left: 12px;
+  font-weight: 500;
+}
+.walkthrough .wizard-panel h1 {
+  font:
+    500 28px/1.35 Sora,
+    var(--sans);
+  letter-spacing: -0.9px;
+  margin: 0;
+  max-width: 570px;
+  outline: none;
+}
+.walkthrough .step-intro {
+  font-size: 14px;
+  line-height: 1.8;
+  color: var(--muted);
+  margin-top: 13px;
+  max-width: 540px;
+}
+.walkthrough .welcome-cloud {
+  width: 44px;
+  height: 44px;
+  border: 1px solid #e9dbcd;
+  border-radius: 10px;
+  background: #fcf5ee;
+  display: grid;
+  place-items: center;
+  color: var(--coral);
+  margin-bottom: 21px;
+}
+.walkthrough .welcome-cloud .icon {
+  width: 23px;
+  height: 23px;
+}
+.walkthrough .arrival-facts {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr 1fr;
+  gap: 18px;
+  padding: 22px 0;
+  margin: 24px 0 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.walkthrough .arrival-facts span {
+  display: block;
+  font-size: 14px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.walkthrough .arrival-facts strong {
+  font-size: 14px;
+  font-weight: 550;
+}
+.walkthrough .arrival-status {
+  margin-top: 6px;
+}
+.walkthrough .arrival-status > div {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  padding: 12px 0;
+}
+.walkthrough .arrival-status > div + div {
+  border-top: 1px solid #f0f1eb;
+}
+.walkthrough .arrival-status strong {
+  font-size: 14px;
+  font-weight: 550;
+}
+.walkthrough .arrival-status p {
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.walkthrough .arrival-status .status,
+.walkthrough .setup-label {
+  margin-left: auto;
+}
+.walkthrough .check-disc,
+.walkthrough .setup-disc {
+  width: 29px;
+  height: 29px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  flex: none;
+}
+.walkthrough .check-disc .icon,
+.walkthrough .setup-disc .icon {
+  width: 15px;
+  height: 15px;
+}
+.walkthrough .setup-disc {
+  background: #f8f1e8;
+  color: #9a603d;
+}
+.walkthrough .setup-label {
+  font-size: 14px;
+  color: #99633e;
+  white-space: nowrap;
+}
+.walkthrough .wizard-actions {
+  border-top: 1px solid var(--line);
+  padding: 20px 26px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  background: #fdfefb;
+  border-radius: 0 0 10px 10px;
+}
+.walkthrough .wizard-actions > div {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+.walkthrough .wizard-actions > div > span {
+  color: #88907d;
+  font-size: 14px;
+  max-width: none;
+}
+.walkthrough .wizard-actions .back .icon {
+  transform: rotate(180deg);
+}
+.walkthrough .wizard-actions .button {
+  white-space: nowrap;
+}
+.walkthrough .button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.walkthrough .wizard-footer {
+  display: flex;
+  justify-content: space-between;
+  font-size: 14px;
+  color: #89917e;
+  padding: 25px 0 28px 268px;
+}
+.walkthrough .provider-list {
+  margin-top: 25px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+}
+.walkthrough .provider-row {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 15px 17px;
+  min-height: 77px;
+}
+.walkthrough .provider-row + .provider-row {
+  border-top: 1px solid var(--line);
+}
+.walkthrough .provider-row.is-connected {
+  background: #fcfdf9;
+}
+.walkthrough .provider-row > .provider-mark {
+  width: 35px;
+  height: 35px;
+}
+.walkthrough .provider-copy {
+  flex: 1;
+  min-width: 0;
+}
+.walkthrough .provider-copy strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+.walkthrough .provider-copy span {
+  display: block;
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.walkthrough .provider-row .button {
+  min-height: 31px;
+  font-size: 14px;
+  padding: 6px 10px;
+}
+.walkthrough .provider-row .status {
+  font-size: 14px;
+}
+.walkthrough .field-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.8;
+  color: var(--muted);
+  margin-top: 18px;
+}
+.walkthrough .field-note .icon {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+}
+.walkthrough .reviewer-cards {
+  display: grid;
+  gap: 12px;
+  margin-top: 23px;
+}
+.walkthrough .reviewer-card {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 15px 17px;
+}
+.walkthrough .reviewer-card-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.walkthrough .reviewer-card-heading > strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.walkthrough .reviewer-card .provider-mark {
+  width: 28px;
+  height: 28px;
+}
+.walkthrough .enable-control {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.walkthrough input[type="checkbox"],
+.walkthrough input[type="radio"] {
+  accent-color: var(--coral);
+}
+.walkthrough .reviewer-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 13px;
+  margin-top: 13px;
+}
+.walkthrough .reviewer-fields > label {
+  display: grid;
+  gap: 5px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.walkthrough .choice-trigger {
+  min-width: 0;
+  width: 100%;
+}
+.walkthrough .reviewer-off .reviewer-fields {
+  opacity: 0.55;
+}
+.walkthrough .inline-help {
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 14px;
+}
+.walkthrough .inline-help .text-button {
+  font-size: 14px;
+  color: var(--coral);
+}
+.walkthrough .behavior-section {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  border-top: 1px solid var(--line);
+  margin-top: 24px;
+  padding-top: 22px;
+}
+.walkthrough .behavior-section h2 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.walkthrough .behavior-section p {
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--muted);
+  margin-top: 6px;
+}
+.walkthrough .behavior-section > div {
+  flex: 1;
+}
+.walkthrough .behavior-section > .choice-trigger {
+  width: 172px;
+  flex: none;
+}
+.walkthrough .synthesis-settings {
+  border-top: 1px solid var(--line);
+  margin-top: 21px;
+  padding-top: 17px;
+}
+.walkthrough .synthesis-settings[open] summary {
+  color: var(--ink);
+}
+.walkthrough .synthesis-settings > p {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.7;
+  margin-top: 13px;
+}
+.walkthrough .github-connected {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  background: #f8fbf4;
+  border: 1px solid #e0e8d7;
+  border-radius: 7px;
+  margin-top: 25px;
+  padding: 16px;
+}
+.walkthrough .github-connected strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.walkthrough .github-connected p {
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 3px;
+}
+.walkthrough .github-connected .status {
+  margin-left: auto;
+  font-size: 14px;
+}
+.walkthrough .repo-list {
+  margin-top: 21px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.walkthrough .repo-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 19px 17px;
+}
+.walkthrough .repo-row + .repo-row {
+  border-top: 1px solid var(--line);
+}
+.walkthrough .repo-row > div {
+  flex: 1;
+  min-width: 0;
+}
+.walkthrough .repo-row strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 550;
+}
+.walkthrough .repo-row span {
+  display: block;
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.walkthrough .repo-row > .icon {
+  color: #859476;
+}
+.walkthrough .repo-row > .text-button {
+  font-size: 14px;
+}
+.walkthrough .manage-repos {
+  font-size: 14px;
+  margin-top: 15px;
+  color: var(--coral);
+}
+.walkthrough .context-note {
+  display: flex;
+  gap: 10px;
+  margin-top: 27px;
+  background: #f8f9f5;
+  border-radius: 6px;
+  padding: 15px;
+  font-size: 14px;
+  line-height: 1.8;
+  color: var(--muted);
+}
+.walkthrough .context-note > .icon {
+  margin-top: 2px;
+  flex: none;
+  width: 16px;
+}
+.walkthrough .finish-icon {
+  display: grid;
+  place-items: center;
+  background: #edf3e6;
+  border: 1px solid #c9d7bd;
+  color: #557446;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  margin-bottom: 19px;
+}
+.walkthrough .finish-icon > .icon {
+  width: 22px;
+  height: 22px;
+}
+.walkthrough .first-review-note {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.8;
+  margin: 20px 0 11px;
+}
+.walkthrough .wizard-panel .text-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.walkthrough .connection-demo {
+  text-align: center;
+}
+.walkthrough .connection-demo > .provider-mark {
+  width: 45px;
+  height: 45px;
+  margin: 0 auto 18px;
+}
+.walkthrough .connection-demo h2 {
+  font:
+    500 23px Sora,
+    var(--sans);
+}
+.walkthrough .connection-demo p {
+  line-height: 1.8;
+  font-size: 14px;
+  margin: 15px auto;
+  max-width: 390px;
+}
+.walkthrough .connection-demo .button {
+  margin: 9px 0;
+}
+@media (min-width: 1300px) {
+  .walkthrough .wizard-layout {
+    padding-top: 35px;
+  }
+}
+@media (max-width: 960px) {
+  .walkthrough {
+    padding: 0 24px;
+  }
+  .walkthrough .wizard-layout {
+    grid-template-columns: 180px minmax(0, 1fr);
+    gap: 22px;
+  }
+  .walkthrough .panel-content {
+    padding: 28px 24px;
+  }
+  .walkthrough .step-rail small {
+    display: none;
+  }
+  .walkthrough .wizard-footer {
+    padding-left: 202px;
+  }
+  .walkthrough .wizard-panel h1 {
+    font-size: 25px;
+  }
+  .walkthrough .wizard-actions > div > span {
+    display: none;
+  }
+  .walkthrough .wizard-header {
+    gap: 18px;
+  }
+  .walkthrough .wizard-identity {
+    font-size: 14px;
+  }
+  .walkthrough .arrival-status .status {
+    display: none;
+  }
+}
+@media (max-width: 700px) {
+  .walkthrough {
+    padding: 0 16px;
+  }
+  .walkthrough .wizard-header {
+    padding: 21px 2px;
+    gap: 10px;
+  }
+  .walkthrough .wizard-identity {
+    display: none;
+  }
+  .walkthrough .wizard-header > .text-button {
+    margin-left: auto;
+    font-size: 14px;
+  }
+  .walkthrough .wizard-header .brand > span {
+    font-size: 14px;
+  }
+  .walkthrough .wizard-header .brand > img {
+    width: 30px;
+    height: 30px;
+  }
+  .walkthrough .wizard-layout {
+    display: block;
+    padding: 0;
+  }
+  .walkthrough .step-rail {
+    position: static;
+    padding: 8px 8px 23px;
+  }
+  .walkthrough .rail-caption,
+  .walkthrough .rail-installed,
+  .walkthrough .step-rail small {
+    display: none;
+  }
+  .walkthrough .step-rail ol {
+    display: flex;
+    justify-content: space-between;
+  }
+  .walkthrough .step-rail li {
+    padding: 0;
+    flex: 1;
+  }
+  .walkthrough .step-rail li:last-child {
+    flex: 0;
+  }
+  .walkthrough .step-rail li:not(:last-child):before {
+    left: 32px;
+    right: 0;
+    top: 16px;
+    bottom: auto;
+    width: auto;
+    height: 1px;
+  }
+  .walkthrough .step-rail button {
+    width: auto;
+  }
+  .walkthrough .step-rail button > span:last-child {
+    display: none;
+  }
+  .walkthrough .step-number {
+    background: #f7f8f3;
+  }
+  .walkthrough .wizard-panel {
+    border-radius: 8px;
+  }
+  .walkthrough .panel-content {
+    padding: 24px 20px;
+    min-height: 0;
+  }
+  .walkthrough .step-eyebrow {
+    font-size: 14px;
+    gap: 9px;
+    margin-bottom: 22px;
+  }
+  .walkthrough .step-eyebrow span {
+    padding-left: 9px;
+  }
+  .walkthrough .wizard-panel h1 {
+    font-size: 24px;
+    letter-spacing: -0.7px;
+  }
+  .walkthrough .step-intro {
+    font-size: 14px;
+    line-height: 1.8;
+  }
+  .walkthrough .welcome-cloud {
+    width: 39px;
+    height: 39px;
+    margin-bottom: 18px;
+  }
+  .walkthrough .arrival-facts {
+    grid-template-columns: 1.4fr 1fr;
+    gap: 19px 12px;
+    padding: 19px 0;
+    margin-top: 23px;
+  }
+  .walkthrough .arrival-facts > div:last-child {
+    grid-column: 1/-1;
+  }
+  .walkthrough .arrival-status > div {
+    align-items: flex-start;
+  }
+  .walkthrough .arrival-status p {
+    font-size: 14px;
+  }
+  .walkthrough .arrival-status strong {
+    font-size: 14px;
+  }
+  .walkthrough .setup-label {
+    display: none;
+  }
+  .walkthrough .wizard-actions {
+    padding: 16px 18px;
+    gap: 10px;
+  }
+  .walkthrough .wizard-actions .button {
+    font-size: 14px;
+    padding: 9px 11px;
+  }
+  .walkthrough .wizard-actions > div {
+    gap: 0;
+  }
+  .walkthrough .wizard-actions > div > span {
+    display: none;
+  }
+  .walkthrough .wizard-footer {
+    padding: 21px 0;
+    gap: 10px;
+    font-size: 14px;
+  }
+  .walkthrough .provider-row {
+    padding: 14px 12px;
+    gap: 9px;
+    min-height: 77px;
+  }
+  .walkthrough .provider-row > .provider-mark {
+    width: 28px;
+    height: 28px;
+  }
+  .walkthrough .provider-copy strong {
+    font-size: 14px;
+  }
+  .walkthrough .provider-copy span {
+    font-size: 14px;
+    max-width: 150px;
+    overflow-wrap: anywhere;
+  }
+  .walkthrough .provider-row .button {
+    font-size: 14px;
+    padding: 6px 8px;
+  }
+  .walkthrough .provider-row .button .icon {
+    display: none;
+  }
+  .walkthrough .provider-row .status {
+    font-size: 14px;
+    gap: 4px;
+  }
+  .walkthrough .reviewer-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .walkthrough .reviewer-card {
+    padding: 14px;
+  }
+  .walkthrough .reviewer-card .choice-trigger {
+    font-size: 14px;
+  }
+  .walkthrough .behavior-section {
+    display: block;
+  }
+  .walkthrough .behavior-section > .choice-trigger {
+    margin-top: 12px;
+    width: 100%;
+  }
+  .walkthrough .github-connected {
+    padding: 12px;
+    gap: 8px;
+  }
+  .walkthrough .github-connected .status {
+    display: none;
+  }
+  .walkthrough .repo-row {
+    padding: 17px 12px;
+    gap: 9px;
+  }
+  .walkthrough .repo-row strong {
+    font-size: 14px;
+  }
+  .walkthrough .repo-row .text-button {
+    font-size: 14px;
+  }
+  .walkthrough .context-note {
+    padding: 12px;
+    font-size: 14px;
+  }
+  .walkthrough .connection-demo .button {
+    width: 100%;
+  }
+}
+/* Keep the focused walkthrough independent of the dashboard's main/brand layout rules. */
+.walkthrough .wizard-header .brand {
+  display: flex;
+}
+.walkthrough .wizard-panel {
+  padding: 0;
+}
+
+/* Apply the approved onboarding text scale; retain it on narrow screens. */
+.walkthrough {
+  font-size: 16px;
+}
+.walkthrough .step-intro {
+  font-size: 16px;
+  line-height: 1.7;
+  max-width: 620px;
+}
+.walkthrough .step-rail strong,
+.walkthrough .arrival-facts strong,
+.walkthrough .arrival-status strong,
+.walkthrough .provider-copy strong,
+.walkthrough .reviewer-card-heading > strong,
+.walkthrough .behavior-section h2,
+.walkthrough .github-connected strong,
+.walkthrough .repo-row strong {
+  font-size: 16px;
+}
+.walkthrough .wizard-header > .text-button,
+.walkthrough .wizard-panel .text-button {
+  font-size: 14px;
+}
+.walkthrough .wizard-actions .button,
+.walkthrough .provider-row .button,
+.walkthrough .connection-demo .button {
+  font-size: 16px;
+  min-height: 44px;
+}
+.walkthrough .reviewer-fields > label,
+.walkthrough .enable-control {
+  font-size: 14px;
+}
+.walkthrough .step-eyebrow {
+  font-size: 14px;
+  letter-spacing: 0.06em;
+}
+.walkthrough .rail-caption {
+  font-size: 14px;
+  letter-spacing: 0.06em;
+}
+.walkthrough .wizard-header .brand-label {
+  font-size: 10px;
+}
+.walkthrough .wizard-header .brand > span {
+  font-size: 16px;
+}
+.walkthrough .provider-row {
+  min-height: 90px;
+}
+.walkthrough .provider-copy span {
+  line-height: 1.6;
+}
+.walkthrough .step-rail small {
+  line-height: 1.5;
+}
+.walkthrough .wizard-identity {
+  font-size: 14px;
+}
+.walkthrough .reviewer-fields .choice-trigger,
+.walkthrough .behavior-section > .choice-trigger {
+  font-size: 16px;
+  min-height: 44px;
+}
+.walkthrough .wizard-actions > div > span {
+  line-height: 1.5;
+}
+.walkthrough .first-review-note,
+.walkthrough .field-note,
+.walkthrough .context-note,
+.walkthrough .behavior-section p,
+.walkthrough .synthesis-settings > p {
+  font-size: 14px;
+  line-height: 1.7;
+}
+.walkthrough .choice-option,
+.walkthrough .choice-trigger {
+  font-size: 16px;
+}
+.walkthrough .choice-copy strong {
+  font-size: 16px;
+}
+.walkthrough .choice-copy small {
+  font-size: 14px;
+}
+@media (max-width: 960px) {
+  .walkthrough .wizard-panel h1 {
+    font-size: 28px;
+  }
+  .walkthrough .wizard-identity {
+    font-size: 14px;
+  }
+  .walkthrough .wizard-header {
+    gap: 15px;
+  }
+  .walkthrough .wizard-layout {
+    grid-template-columns: 205px minmax(0, 1fr);
+    gap: 22px;
+  }
+  .walkthrough .wizard-actions > div > span {
+    display: none;
+  }
+}
+@media (max-width: 700px) {
+  .walkthrough .wizard-header > .text-button {
+    font-size: 14px;
+  }
+  .walkthrough .wizard-header .brand > span {
+    font-size: 16px;
+  }
+  .walkthrough .wizard-header .brand-label {
+    font-size: 10px;
+  }
+  .walkthrough .wizard-panel h1 {
+    font-size: 27px;
+    line-height: 1.35;
+  }
+  .walkthrough .step-intro {
+    font-size: 16px;
+  }
+  .walkthrough .step-eyebrow {
+    font-size: 14px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .walkthrough .step-eyebrow span {
+    padding-left: 8px;
+  }
+  .walkthrough .step-number {
+    font-size: 14px;
+  }
+  .walkthrough .arrival-facts strong,
+  .walkthrough .arrival-status strong,
+  .walkthrough .provider-copy strong,
+  .walkthrough .reviewer-card-heading > strong,
+  .walkthrough .repo-row strong {
+    font-size: 16px;
+  }
+  .walkthrough .arrival-facts span,
+  .walkthrough .arrival-status p,
+  .walkthrough .provider-copy span,
+  .walkthrough .repo-row span {
+    font-size: 14px;
+  }
+  .walkthrough .arrival-facts {
+    grid-template-columns: 1.4fr 1fr;
+  }
+  .walkthrough .arrival-status p {
+    line-height: 1.6;
+  }
+  .walkthrough .provider-row {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 16px 12px;
+  }
+  .walkthrough .provider-copy {
+    flex-basis: calc(100% - 45px);
+  }
+  .walkthrough .provider-copy span {
+    max-width: none;
+  }
+  .walkthrough .provider-row > .button,
+  .walkthrough .provider-row > .status {
+    margin-left: 38px;
+    font-size: 14px;
+  }
+  .walkthrough .provider-row > .button {
+    min-height: 44px;
+  }
+  .walkthrough .provider-row > .provider-mark {
+    align-self: flex-start;
+    margin-top: 3px;
+  }
+  .walkthrough .reviewer-fields .choice-trigger {
+    font-size: 16px;
+  }
+  .walkthrough .behavior-section > .choice-trigger {
+    font-size: 16px;
+  }
+  .walkthrough .github-connected strong {
+    font-size: 16px;
+  }
+  .walkthrough .github-connected p {
+    font-size: 14px;
+  }
+  .walkthrough .repo-row > .text-button {
+    font-size: 14px;
+  }
+  .walkthrough .repo-row {
+    flex-wrap: wrap;
+  }
+  .walkthrough .repo-row > div {
+    flex-basis: calc(100% - 38px);
+  }
+  .walkthrough .repo-row > .text-button {
+    margin-left: 27px;
+  }
+  .walkthrough .wizard-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .walkthrough .wizard-actions > .button {
+    font-size: 16px;
+    width: 100%;
+    min-height: 46px;
+  }
+  .walkthrough .wizard-actions > div {
+    justify-content: flex-start;
+  }
+  .walkthrough .wizard-actions > div:not(:has(button)) {
+    display: none;
+  }
+  .walkthrough .wizard-actions .back {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .walkthrough .wizard-footer {
+    font-size: 14px;
+    flex-direction: column;
+    align-items: center;
+    gap: 7px;
+  }
+  .walkthrough .manage-repos {
+    font-size: 14px;
+  }
+  .walkthrough .context-note {
+    font-size: 14px;
+  }
+  .walkthrough .wizard-panel .text-button {
+    font-size: 14px;
+  }
+}
+.walkthrough .configuration-editor input:not([type="checkbox"]),
+.walkthrough .configuration-editor select,
+.walkthrough .configuration-editor .choice-trigger {
+  font-size: 16px;
+}
+.walkthrough .configuration-editor h3 {
+  font-size: 16px;
+}
+
+/* First-launch review: show both synthesis agents; center repository settings. */
+.walkthrough .synthesis-settings {
+  margin-top: 25px;
+  padding-top: 24px;
+}
+.walkthrough .synthesis-settings > h2 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.25px;
+}
+.walkthrough .synthesis-settings > p {
+  margin-top: 9px;
+}
+.walkthrough .synthesis-cards {
+  display: grid;
+  gap: 16px;
+  margin-top: 19px;
+}
+.walkthrough .synthesis-card {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 18px;
+}
+.walkthrough .synthesis-card-heading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.walkthrough .synthesis-number {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #f3f5ee;
+  color: #6b785f;
+  font-size: 14px;
+  flex: none;
+}
+.walkthrough .synthesis-card h3 {
+  font-size: 16px;
+  font-weight: 600;
+}
+.walkthrough .synthesis-card > p {
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--muted);
+  margin-top: 10px;
+}
+.walkthrough .synthesis-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 16px;
+}
+.walkthrough .synthesis-fields > label {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--muted);
+  min-width: 0;
+}
+.walkthrough .synthesis-fields .choice-trigger {
+  font-size: 16px;
+  min-height: 44px;
+}
+.walkthrough .stage-recommendation {
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
+  align-items: flex-start;
+  background: #f8faf4;
+  border: 1px solid #e4e9dc;
+  border-radius: 5px;
+  margin-top: 16px;
+  padding: 12px;
+}
+.walkthrough .stage-recommendation strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: #526347;
+}
+.walkthrough .stage-recommendation p {
+  font-size: 14px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.walkthrough .stage-recommendation span {
+  display: block;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--muted);
+  margin-top: 5px;
+}
+.walkthrough .stage-recommendation .text-button {
+  white-space: nowrap;
+  flex: none;
+  color: var(--coral);
+  min-height: 32px;
+}
+.walkthrough .stage-recommendation .text-button:disabled {
+  color: #647b52;
+  cursor: default;
+}
+
+.walkthrough .step-rail small {
+  line-height: 1.5;
+}
+.walkthrough .reviewer-intensity {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 12px;
+  max-width: 230px;
+}
+.walkthrough .reviewer-intensity .choice-trigger {
+  font-size: 16px;
+  min-height: 44px;
+}
+.walkthrough .setup-reviewer-actions {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  margin: 18px 0;
+}
+.walkthrough .setup-reviewer-actions .choice-trigger {
+  width: 180px;
+}
+.walkthrough .setup-reviewer-actions .text-button {
+  color: var(--coral);
+}
+.walkthrough .wizard-panel .catalog-controls {
+  margin-top: 20px;
+}
+.setup-resume {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fcfdf8;
+  padding: 20px;
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 24px;
+}
+.setup-resume strong {
+  font-size: 16px;
+}
+.setup-resume p {
+  color: var(--muted);
+  font-size: 14px;
+  margin-top: 6px;
+}
+.setup-resume .button {
+  flex: none;
+}
+@media (max-width: 700px) {
+  .setup-resume {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .walkthrough .setup-reviewer-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .walkthrough .setup-reviewer-actions .choice-trigger {
+    width: 100%;
+  }
+}
+
+body:has(.walkthrough) {
+  background: #f7f8f3;
+}
+.walkthrough .status,
+.walkthrough .catalog-controls,
+.walkthrough .catalog-controls p,
+.walkthrough .catalog-controls strong,
+.walkthrough .catalog-controls summary {
+  font-size: 14px;
+}
+.walkthrough .catalog-controls .button {
+  font-size: 14px;
+  min-height: 44px;
+}
+.walkthrough .setup-reviewer-actions .choice-trigger {
+  font-size: 16px;
+  min-height: 44px;
+}
+.walkthrough .catalog-controls > div {
+  min-width: 200px;
+}
+.walkthrough .reviewer-off .reviewer-fields {
+  opacity: 1;
+}
+.walkthrough .wizard-header .brand:focus-visible {
+  outline-offset: 5px;
+}
+
+@media (max-width: 960px) {
+  .walkthrough .synthesis-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .walkthrough .stage-recommendation {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .walkthrough .synthesis-card {
+    padding: 16px;
+  }
+}
+
+/* Portaled choices retain the same text scale as their walkthrough controls. */
+body:has(.walkthrough) .choice-popover .choice-option,
+body:has(.walkthrough) .choice-popover .choice-copy strong {
+  font-size: 16px;
+}
+body:has(.walkthrough) .choice-popover .choice-copy small,
+body:has(.walkthrough) .choice-popover .choice-footer {
+  font-size: 14px;
+}
+
+body:has(.walkthrough) .modal .button,
+body:has(.walkthrough) .modal input:not([type="checkbox"]):not([type="radio"]) {
+  font-size: 16px;
+  min-height: 44px;
+}
+
+/* Keep arrival status compact and repository access actions together. */
+.walkthrough #step-1 .panel-content {
+  min-height: 0;
+  padding-bottom: 20px;
+}
+.walkthrough .arrival-status > div:last-child {
+  padding-bottom: 0;
+}
+.walkthrough .wizard-actions > div {
+  flex: 1;
+  min-width: 0;
+}
+.walkthrough .wizard-actions > .button {
+  flex: none;
+}
+.walkthrough .repository-access-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin-top: 18px;
+}
+.walkthrough .repository-access-actions .manage-repos {
+  margin: 0;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.walkthrough .repo-row .inheritance-badge {
+  display: inline-flex;
+  width: fit-content;
+  padding: 5px 10px;
+  border: 1px solid #dce5d2;
+  border-radius: 999px;
+  background: #eef3e7;
+  color: #536743;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.walkthrough .repo-row .inheritance-badge.custom {
+  border-color: #ebd5cb;
+  background: #fbede5;
+  color: #91432f;
+}

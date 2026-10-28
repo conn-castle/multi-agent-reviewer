@@ -738,11 +738,15 @@ test("a startup seen before leaving Reviews does not time out a later resume", a
     .first()
     .click();
   await expect(page.getByRole("heading", { name: "Reviews" })).toBeVisible();
-  // The next poll finds a new resume: that is fresh progress, not a timeout.
-  await page.clock.runFor(16000);
-  await expect.poll(() => reads).toBe(3);
-  await expect(bar).toBeVisible();
-  await expect(page.getByRole("alert")).toHaveCount(0);
+  // The heading can paint before React installs the new polling effect.
+  // Advance in bounded steps while waiting for the actual resumed poll,
+  // then verify that it gets fresh progress rather than the old deadline.
+  await expect(async () => {
+    await page.clock.runFor(15000);
+    expect(reads).toBeGreaterThanOrEqual(3);
+    await expect(bar).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  }).toPass({ timeout: 5000, intervals: [50] });
   resuming = false;
   await page.clock.runFor(15000);
   await expect(bar).toHaveCount(0);
@@ -1065,6 +1069,94 @@ test("repository blocks inherit independently and reset through the real setting
   await expect(page.getByRole("status")).toHaveText("Settings saved");
   state = await snapshot(page);
   expect(state.repositories[0].overrides).toEqual({});
+});
+
+test("agent sign-in shows staged progress and copies approval details without restarting login", async ({
+  page,
+}) => {
+  await open(page, "connections");
+  await page.evaluate(() => {
+    window.copiedApproval = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          window.copiedApproval.push(text);
+        },
+      },
+    });
+  });
+  let starts = 0;
+  let flow = {
+    Provider: "codex",
+    Name: "Codex",
+    Attempt: "synthetic-sign-in",
+    State: "Starting Codex",
+    Message: "Starting a private login task.",
+    Refresh: true,
+    Connected: false,
+    Response: false,
+    Code: "",
+    URL: "",
+  };
+  await page.route("**/api/workspace/connections/codex", (route) => {
+    if (route.request().method() === "POST") starts++;
+    return route.fulfill({ json: flow });
+  });
+  await page
+    .getByRole("button", { name: "Reconnect Codex", exact: true })
+    .click();
+  const progress = page.getByRole("progressbar", {
+    name: "Agent sign-in progress",
+  });
+  await expect(progress).toBeVisible();
+  await expect(
+    page.getByText(
+      "Estimated wait: about a minute. This updates automatically.",
+    ),
+  ).toBeVisible();
+  await expect
+    .poll(async () => Number(await progress.getAttribute("aria-valuenow")))
+    .toBeGreaterThan(0);
+  flow = {
+    ...flow,
+    State: "Approve in your browser",
+    Code: "TEST-CODE",
+    URL: "https://example.com/approve?code=TEST-CODE",
+  };
+  await expect(
+    page.getByRole("button", { name: "Copy code", exact: true }),
+  ).toBeVisible();
+  await expect(progress).toHaveAttribute(
+    "aria-valuetext",
+    /Waiting for your approval/,
+  );
+  await page.getByRole("button", { name: "Copy code", exact: true }).click();
+  await page.getByRole("button", { name: "Copy link", exact: true }).click();
+  expect(await page.evaluate(() => window.copiedApproval)).toEqual([
+    "TEST-CODE",
+    "https://example.com/approve?code=TEST-CODE",
+  ]);
+  await expect(page.getByText("Code copied", { exact: true })).toBeVisible();
+  await expect(page.getByText("Link copied", { exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => {
+      throw new Error("Clipboard denied");
+    };
+  });
+  await page.getByRole("button", { name: "Copy link", exact: true }).click();
+  await expect(
+    page.getByText("Couldn’t copy. Select the text and copy it manually."),
+  ).toBeVisible();
+  await expect(page.getByText(flow.URL, { exact: true })).toBeVisible();
+  flow = { ...flow, State: "Completing sign-in", Code: "", URL: "" };
+  await expect(progress).toHaveAttribute("aria-valuetext", /Estimated wait/);
+  expect(Number(await progress.getAttribute("aria-valuenow"))).toBeLessThan(
+    100,
+  );
+  flow = { ...flow, State: "Connected", Refresh: false, Connected: true };
+  await expect(progress).toHaveAttribute("aria-valuenow", "100");
+  expect(starts).toBe(1);
 });
 
 test("disconnect warns about active work and reports completion before reconnect is offered", async ({

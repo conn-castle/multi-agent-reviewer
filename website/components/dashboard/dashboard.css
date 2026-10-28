@@ -3553,6 +3553,35 @@ main[tabindex]:focus-visible {
   letter-spacing: 0.12em;
   user-select: all;
 }
+.approval-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 20px 0 12px;
+}
+.approval-copy {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.approval-copy [role="status"] {
+  font-size: 14px;
+  color: var(--muted);
+}
+.approval-url {
+  display: block;
+  color: var(--muted);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.connection-progress p {
+  font-size: 14px;
+  color: var(--muted);
+}
 .loading-history {
   color: var(--muted);
   padding: 24px 0;
@@ -3634,10 +3663,6 @@ main[tabindex]:focus-visible {
 }
 .catalog-controls strong {
   color: var(--ink);
-}
-.catalog-controls details[open] {
-  flex-basis: 100%;
-  order: 3;
 }
 .catalog-controls .workspace-error {
   flex-basis: 100%;
@@ -3836,4 +3861,546 @@ main[tabindex]:focus-visible {
     gap: 8px;
     text-align: center;
   }
+}
+
+/* Repository settings can scroll independently in their centered modal. */
+.configuration-editor > .editor-scroll {
+  display: contents;
+}
+.modal.repository-modal {
+  inset: 0;
+  margin: auto;
+  width: min(980px, calc(100% - 48px));
+  max-width: none;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  max-height: calc(100dvh - 48px);
+}
+.repository-modal::backdrop {
+  background: #26302259;
+}
+/* Repository modal: one body scroll area; header and save actions never scroll. */
+body:has(.repository-modal[open]) {
+  overflow: hidden;
+}
+.modal.repository-modal {
+  height: min(940px, calc(100dvh - 48px));
+  overflow: hidden;
+}
+.modal.repository-modal .modal-shell {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.modal.repository-modal .modal-bar {
+  position: static;
+  flex: none;
+  padding: 16px 24px;
+}
+.modal.repository-modal .repository-modal-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 22px 24px;
+}
+.repository-modal-content > h2 {
+  flex: none;
+  font-size: 22px;
+  margin: 0;
+}
+.repository-modal-content > .muted {
+  flex: none;
+  font-size: 14px;
+  line-height: 1.6;
+  margin-top: 7px;
+}
+.repository-modal-content > .configuration-editor {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: 0;
+  margin-top: 20px;
+  overflow: hidden;
+}
+.repository-modal .configuration-editor > .editor-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 0 8px 20px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.repository-modal-content .editor-block {
+  flex: none;
+  padding: 20px;
+}
+.repository-modal-content .editor-section-heading {
+  align-items: flex-start;
+  gap: 16px;
+}
+.repository-modal-content .editor-section-heading h3 {
+  font-size: 16px;
+}
+.repository-modal-content .editor-section-heading p {
+  font-size: 14px;
+  line-height: 1.6;
+  max-width: 540px;
+}
+.repository-modal-content .inheritance-toggle {
+  font-size: 14px;
+  margin: 0 0 16px;
+  line-height: 1.6;
+  align-items: flex-start;
+}
+.repository-modal-content .inheritance-toggle input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 3px;
+}
+.repository-modal-content .editor-fields:disabled {
+  opacity: 1;
+}
+.repository-modal-content .choice-trigger:disabled,
+.repository-modal-content input:disabled {
+  opacity: 0.75;
+}
+.repository-modal-content .stage-table-wrap,
+.repository-modal-content .reviewer-table-wrap {
+  border: 0;
+  overflow: visible;
+}
+.repository-modal-content .stage-table,
+.repository-modal-content .reviewer-table {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  table-layout: auto;
+}
+.repository-modal-content table thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.repository-modal-content table tbody {
+  display: grid;
+  gap: 12px;
+}
+.repository-modal-content table tr {
+  display: grid;
+  gap: 12px 16px;
+}
+.repository-modal-content table td,
+.repository-modal-content table td:first-child,
+.repository-modal-content table td:last-child {
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  display: block;
+}
+.repository-modal-content table td::before {
+  display: block;
+  font-size: 14px;
+  color: var(--muted);
+  font-weight: 400;
+  margin-bottom: 6px;
+}
+.repository-modal-content table .choice-trigger {
+  font-size: 16px;
+  min-height: 44px;
+  width: 100%;
+}
+.repository-modal-content .stage-table tr {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr);
+}
+.repository-modal-content .stage-table td:nth-child(1)::before {
+  content: "Agent";
+}
+.repository-modal-content .stage-table td:nth-child(2)::before {
+  content: "Model";
+}
+.repository-modal-content .stage-table td:nth-child(3)::before {
+  content: "Reasoning";
+}
+.repository-modal-content .connection-pill {
+  font-size: 14px;
+  padding: 5px 9px;
+  max-width: 100%;
+}
+.repository-modal-content .reviewer-table tbody {
+  gap: 14px;
+}
+.repository-modal-content .reviewer-table tr {
+  position: relative;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 16px;
+  background: #fcfdf9;
+}
+.repository-modal-content .reviewer-table td:first-child {
+  grid-column: 3;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+}
+.repository-modal-content .reviewer-table td:first-child::after {
+  content: "Enabled";
+  font-size: 14px;
+  color: var(--muted);
+}
+.repository-modal-content .reviewer-table td:first-child input {
+  width: 16px;
+  height: 16px;
+}
+.repository-modal-content .reviewer-table td:nth-child(2) {
+  grid-column: 1/3;
+  grid-row: 1;
+}
+.repository-modal-content .reviewer-table td:nth-child(2)::before {
+  content: "Reviewer name";
+}
+.repository-modal-content .reviewer-table td:nth-child(3) {
+  grid-column: 1;
+  grid-row: 2;
+}
+.repository-modal-content .reviewer-table td:nth-child(3)::before {
+  content: "Model";
+}
+.repository-modal-content .reviewer-table td:nth-child(4) {
+  grid-column: 2;
+  grid-row: 2;
+}
+.repository-modal-content .reviewer-table td:nth-child(4)::before {
+  content: "Reasoning";
+}
+.repository-modal-content .reviewer-table td:nth-child(5) {
+  grid-column: 3;
+  grid-row: 2;
+}
+.repository-modal-content .reviewer-table td:nth-child(5)::before {
+  content: "Review intensity";
+}
+.repository-modal-content .reviewer-table td:nth-child(5):has(.not-applicable) {
+  display: none;
+}
+.repository-modal-content .reviewer-table td:nth-child(6) {
+  grid-column: 1/3;
+  grid-row: 3;
+  align-self: center;
+}
+.repository-modal-content .reviewer-table td:nth-child(7) {
+  grid-column: 3;
+  grid-row: 3;
+  justify-self: end;
+}
+.repository-modal-content .reviewer-name-cell > div {
+  flex: 1;
+  min-width: 0;
+}
+.repository-modal-content .reviewer-name-cell input {
+  min-height: 44px;
+  font-size: 16px;
+}
+.repository-modal-content .add-reviewer {
+  margin-top: 14px;
+}
+.repository-modal-content .add-reviewer .field-help {
+  display: none;
+}
+.repository-modal-content .editor-save-bar {
+  position: static;
+  flex: none;
+  padding: 16px 0 0;
+  margin: 0;
+  border-top: 1px solid var(--line);
+  gap: 16px;
+  align-items: center;
+}
+.repository-modal-content .editor-save-bar strong {
+  font-size: 14px;
+}
+.repository-modal-content .editor-save-bar span {
+  font-size: 14px;
+  line-height: 1.5;
+  max-width: 310px;
+}
+.repository-modal-content .editor-save-bar > .button,
+.repository-modal-content .editor-save-bar .button {
+  font-size: 16px;
+  min-height: 44px;
+}
+@media (max-width: 700px) {
+  .modal.repository-modal {
+    height: calc(100dvh - 24px);
+    max-height: calc(100dvh - 24px);
+  }
+  .modal.repository-modal .modal-bar {
+    padding: 13px 16px;
+    font-size: 14px;
+  }
+  .modal.repository-modal .repository-modal-content {
+    padding: 18px 16px 16px;
+  }
+  .repository-modal-content > h2 {
+    font-size: 20px;
+  }
+  .repository-modal-content > .configuration-editor {
+    margin-top: 16px;
+  }
+  .repository-modal-content .editor-block {
+    padding: 16px;
+  }
+  .repository-modal .configuration-editor > .editor-scroll {
+    padding-right: 4px;
+    gap: 14px;
+  }
+  .repository-modal-content .editor-section-heading {
+    display: block;
+  }
+  .repository-modal-content .inheritance-badge {
+    display: inline-block;
+    margin-top: 10px;
+  }
+  .repository-modal-content .stage-table tr {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .repository-modal-content .stage-table td:nth-child(n) {
+    grid-column: 1;
+    grid-row: auto;
+  }
+  .repository-modal-content .reviewer-table tr {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+    gap: 14px;
+  }
+  .repository-modal-content .reviewer-table td:nth-child(n) {
+    grid-column: 1;
+    grid-row: auto;
+  }
+  .repository-modal-content .reviewer-table td:first-child {
+    justify-content: flex-start;
+  }
+  .repository-modal-content .reviewer-table td:nth-child(2) {
+    grid-row: 1;
+  }
+  .repository-modal-content .reviewer-table td:nth-child(7) {
+    justify-self: end;
+  }
+  .repository-modal-content .reviewer-table td:nth-child(6) {
+    margin-top: 2px;
+  }
+  .repository-modal-content .editor-save-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding-top: 14px;
+  }
+  .repository-modal-content .editor-save-bar > div:last-child {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr);
+    gap: 8px;
+  }
+  .repository-modal-content .editor-save-bar .button {
+    width: 100%;
+    padding: 10px 8px;
+    font-size: 16px;
+    line-height: 1.4;
+  }
+  .repository-modal-content .editor-save-bar span {
+    max-width: none;
+  }
+  .repository-modal-content
+    .editor-block[data-block="followups"]
+    .editor-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.repository-modal-content > .configuration-editor {
+  align-items: stretch;
+}
+
+.repository-modal-content input:not([type="checkbox"]),
+.repository-modal-content select,
+.repository-modal-content .choice-trigger {
+  font-size: 16px;
+}
+.repository-modal-content .field-help,
+.repository-modal-content .behavior-explanation,
+.repository-modal-content .inheritance-badge,
+.repository-modal .modal-bar {
+  font-size: 14px;
+}
+.repository-modal-content .editor-scroll .catalog-controls {
+  margin: 0;
+}
+.repository-modal-content .editor-scroll .catalog-controls p,
+.repository-modal-content .editor-scroll .catalog-controls strong,
+.repository-modal-content .editor-scroll .catalog-controls summary {
+  font-size: 14px;
+}
+
+.repository-modal-content .reviewer-name-cell span {
+  font-size: 14px;
+}
+
+.repository-modal .choice-popover .choice-option,
+.repository-modal .choice-popover .choice-copy strong {
+  font-size: 16px;
+}
+.repository-modal .choice-popover .choice-copy small,
+.repository-modal .choice-popover .choice-footer {
+  font-size: 14px;
+}
+
+.repository-modal-content .followup-field,
+.repository-modal-content .editor-block[data-block="followups"] .field-help,
+.repository-modal-content .behavior-explanation p,
+.repository-modal-content .inline-notice,
+.repository-modal-content .catalog-controls .button {
+  font-size: 14px;
+}
+.repository-modal-content .catalog-controls .button {
+  min-height: 44px;
+}
+
+/* Shared by installation settings, the walkthrough, and repository modals. */
+.catalog-controls > .catalog-description {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.catalog-controls > .catalog-actions {
+  min-width: 0;
+  flex: 0 1 auto;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.catalog-actions .button,
+.catalog-actions .text-button {
+  white-space: nowrap;
+  min-height: 44px;
+}
+.model-status-content {
+  font-size: 16px;
+}
+.model-status-content > p {
+  color: var(--muted);
+}
+.model-status-list {
+  display: grid;
+  gap: 16px;
+  margin-top: 24px;
+}
+.model-status-list > div {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.model-status-list p {
+  margin-top: 6px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.editor-statuses {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.account-connection-card {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  justify-content: space-between;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8faf4;
+  padding: 20px;
+  margin: 24px 0;
+  font-size: 16px;
+}
+.account-connection-card > div {
+  min-width: 0;
+  flex: 1;
+}
+.account-connection-card p {
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.6;
+}
+.account-connection-card > .button,
+.account-connection-card > .status {
+  flex: none;
+}
+.account-connection-content {
+  display: grid;
+  gap: 18px;
+  font-size: 16px;
+}
+.account-connection-content h2 {
+  font-size: 22px;
+}
+.account-connection-content p {
+  line-height: 1.6;
+}
+.account-connection-content label {
+  display: grid;
+  gap: 8px;
+}
+.account-connection-content input {
+  min-width: 0;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px;
+  font: inherit;
+}
+@media (max-width: 700px) {
+  .catalog-controls > .catalog-actions {
+    flex-basis: 100%;
+    justify-content: space-between;
+  }
+  .account-connection-card {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 16px;
+  }
+  .editor-statuses {
+    justify-content: flex-start;
+  }
+}
+
+.catalog-controls .text-button {
+  font-size: 14px;
+}
+
+.account-connection-card .button,
+.account-connection-content .button {
+  font-size: 16px;
+  min-height: 44px;
 }

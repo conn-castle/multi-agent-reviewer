@@ -10,6 +10,7 @@ import {
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import { InfrastructureStartup } from "./InfrastructureStartup";
+import { estimatedProgress } from "../../lib/estimated-progress";
 import {
   APIError,
   REVIEW_HISTORY_DEADLINE,
@@ -230,18 +231,21 @@ const navItems = [
   { id: "repositories", label: "Repositories", icon: "repositories" },
   { id: "installation", label: "Installation", icon: "settings" },
 ] as const;
-type View = (typeof navItems)[number]["id"];
+type DashboardView = (typeof navItems)[number]["id"];
+type View = DashboardView | "setup";
 
 function Modal({
   title,
   children,
   onClose,
   wide = false,
+  repository = false,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   wide?: boolean;
+  repository?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -252,9 +256,12 @@ function Modal({
   return (
     <dialog
       ref={ref}
-      className={`modal ${wide ? "drawer" : ""}`}
+      className={`modal ${wide ? "drawer" : ""} ${repository ? "repository-modal" : ""}`}
       aria-label={title}
-      onCancel={onClose}
+      onCancel={(event) => {
+        event.stopPropagation();
+        onClose();
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -263,6 +270,7 @@ function Modal({
         <header className="modal-bar">
           <span>{title}</span>
           <button
+            type="button"
             className="icon-button"
             onClick={onClose}
             aria-label="Close dialog"
@@ -286,8 +294,8 @@ function Shell({
 }: {
   repository: string | null;
   pendingCount?: number;
-  view: View;
-  onNavigate: (v: View) => void;
+  view: DashboardView;
+  onNavigate: (v: DashboardView) => void;
   onInstallation: () => void;
   children: ReactNode;
 }) {
@@ -997,9 +1005,11 @@ function ReviewDetail({
 function PullRequestPicker({
   onClose,
   onStarted,
+  onSkip,
 }: {
   onClose: () => void;
   onStarted: (review: ReviewSummary) => void;
+  onSkip?: () => void;
 }) {
   const workspace = useWorkspace();
   const [repository, setRepository] = useState(
@@ -1040,6 +1050,12 @@ function PullRequestPicker({
           Starting uses this repository’s saved reviewers and settings. Showing
           up to 100 recently updated open pull requests.
         </p>
+        {onSkip && (
+          <p className="muted">
+            Your setup is saved. This first review is optional; you can start
+            one from the dashboard whenever you’re ready.
+          </p>
+        )}
         <ChoiceMenu
           label="Repository"
           values={[repository]}
@@ -1079,8 +1095,12 @@ function PullRequestPicker({
           </fieldset>
         )}
         <div className="modal-actions">
-          <button className="button button-secondary" onClick={onClose}>
-            Cancel
+          <button
+            className="button button-secondary"
+            disabled={starting}
+            onClick={onSkip || onClose}
+          >
+            {onSkip ? "Skip for now" : "Cancel"}
           </button>
           <button
             className="button button-primary"
@@ -1116,6 +1136,77 @@ function PullRequestPicker({
     </Modal>
   );
 }
+function CopyApproval({ value, label }: { value: string; label: string }) {
+  const [status, setStatus] = useState("");
+  return (
+    <span className="approval-copy">
+      <button
+        type="button"
+        className="button button-secondary"
+        aria-label={`Copy ${label}`}
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(value);
+            setStatus(`${label === "code" ? "Code" : "Link"} copied`);
+          } catch {
+            setStatus("Couldn’t copy. Select the text and copy it manually.");
+          }
+        }}
+      >
+        {status.endsWith("copied") ? "Copied" : `Copy ${label}`}
+      </button>
+      <span role="status">{status}</span>
+    </span>
+  );
+}
+
+function ConnectionProgress({
+  phase,
+}: {
+  phase: "starting" | "approval" | "complete" | "connected";
+}) {
+  const [started] = useState(() => performance.now());
+  const [now, setNow] = useState(started);
+  useEffect(() => {
+    if (phase === "approval" || phase === "connected") return;
+    const timer = setInterval(() => setNow(performance.now()), 1000);
+    return () => clearInterval(timer);
+  }, [phase]);
+  const elapsed = (now - started) / 1000;
+  const progress =
+    phase === "connected"
+      ? 1
+      : phase === "approval"
+        ? 0.5
+        : phase === "complete"
+          ? 0.5 + estimatedProgress(elapsed, 60) * 0.5
+          : estimatedProgress(elapsed, 60) * 0.5;
+  const status =
+    phase === "approval"
+      ? "Waiting for your approval. Take your time; return here when you’re done."
+      : phase === "connected"
+        ? "Connection confirmed."
+        : elapsed < 60
+          ? "Estimated wait: about a minute. This updates automatically."
+          : "Taking a little longer. We’re still checking automatically.";
+  return (
+    <div className="connection-progress">
+      <div
+        className="infrastructure-startup-bar"
+        role="progressbar"
+        aria-label="Agent sign-in progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(progress * 100)}
+        aria-valuetext={status}
+      >
+        <span style={{ width: `${progress * 100}%` }} />
+      </div>
+      <p role="status">{status}</p>
+    </div>
+  );
+}
+
 function ConnectionPanel({
   flow,
   onRespond,
@@ -1125,21 +1216,44 @@ function ConnectionPanel({
 }) {
   const [response, setResponse] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const phase = flow.Connected
+    ? "connected"
+    : flow.URL || flow.Code || flow.Response
+      ? "approval"
+      : flow.State === "Completing sign-in"
+        ? "complete"
+        : flow.State.startsWith("Starting ") && flow.Refresh
+          ? "starting"
+          : null;
   return (
     <section className="connection-panel" aria-live="polite">
       <h2>{flow.State}</h2>
       <p>{flow.Message}</p>
-      {flow.Code && <p className="approval-code">{flow.Code}</p>}
+      {phase && (
+        <ConnectionProgress key={`${flow.Attempt}/${phase}`} phase={phase} />
+      )}
+      {flow.Code && (
+        <div className="approval-row">
+          <code className="approval-code">{flow.Code}</code>
+          <CopyApproval key={flow.Code} value={flow.Code} label="code" />
+        </div>
+      )}
       {flow.URL && (
-        <a
-          href={flow.URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="button button-primary"
-        >
-          Open {flow.Name} approval page
-          <Icon name="external" />
-        </a>
+        <div className="approval-link">
+          <div className="approval-row">
+            <a
+              href={flow.URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="button button-primary"
+            >
+              Open {flow.Name} approval page
+              <Icon name="external" />
+            </a>
+            <CopyApproval key={flow.URL} value={flow.URL} label="link" />
+          </div>
+          <span className="approval-url">{flow.URL}</span>
+        </div>
       )}
       {flow.Response && (
         <form
@@ -1176,10 +1290,178 @@ function ConnectionPanel({
           </button>
         </form>
       )}
-      {flow.Refresh && !flow.Response && (
+      {flow.Refresh && !flow.Response && !phase && (
         <p role="status">Checking connection progress automatically…</p>
       )}
     </section>
+  );
+}
+
+type AccountConnectionFlow = {
+  State: string;
+  Message: string;
+  URL: string;
+  Poll: boolean;
+  Use: string;
+  Status: string;
+  RetryAfter: number;
+};
+function AccountConnectionCard({
+  onRefresh,
+}: {
+  onRefresh: () => Promise<Workspace>;
+}) {
+  const workspace = useWorkspace();
+  const owner = workspace.user.id === workspace.owner.id;
+  const [open, setOpen] = useState(false);
+  const [flow, setFlow] = useState<AccountConnectionFlow | null>(null);
+  const [label, setLabel] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const acting = useRef(false);
+  const load = async (start = false) => {
+    if (acting.current) return;
+    acting.current = true;
+    setPending(true);
+    setError("");
+    try {
+      const next = await request<AccountConnectionFlow>(
+        "/api/workspace/account",
+        start ? { csrf: workspace.csrf, action: "connect", label } : undefined,
+      );
+      setFlow(next);
+      if (next.State === "Connected") await onRefresh();
+    } catch (e) {
+      setError(message(e));
+      setFlow((current) => (current ? { ...current, Poll: false } : current));
+    } finally {
+      acting.current = false;
+      setPending(false);
+    }
+  };
+  useEffect(() => {
+    if (!open || !flow?.Poll || pending) return;
+    const timer = setTimeout(
+      () => void load(),
+      Math.max(2, flow.RetryAfter || 0) * 1000,
+    );
+    return () => clearTimeout(timer);
+  }, [open, flow, pending]);
+  return (
+    <>
+      {!workspace.accountLinked && (
+        <section
+          className="account-connection-card"
+          aria-label="MAR account connection"
+        >
+          <div>
+            <strong>MAR account</strong>
+            <p>
+              {workspace.accountLinked
+                ? "This installation is connected to your MAR account."
+                : "Link this installation to your MAR account before starting reviews. Connecting starts no review, purchase, or trial."}
+            </p>
+            {!owner && !workspace.accountLinked && (
+              <p>
+                Ask @{workspace.owner.login}, the installation owner, to connect
+                this account.
+              </p>
+            )}
+          </div>
+          {workspace.accountLinked ? (
+            <Status state="healthy">Connected</Status>
+          ) : (
+            owner && (
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={() => {
+                  setOpen(true);
+                  void load();
+                }}
+              >
+                Connect MAR account <Icon name="arrow" />
+              </button>
+            )
+          )}
+        </section>
+      )}
+      {open && (
+        <Modal title="Connect your MAR account" onClose={() => setOpen(false)}>
+          <div className="standard-modal-content account-connection-content">
+            <h2>{flow?.State || "Checking your account connection…"}</h2>
+            {flow && <p>{flow.Message}</p>}
+            {error && (
+              <p className="workspace-error" role="alert">
+                {error}
+              </p>
+            )}
+            {flow?.URL && (
+              <a
+                className="button button-primary"
+                href={flow.URL}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open MAR approval page <Icon name="external" />
+              </a>
+            )}
+            {flow?.URL && (
+              <p>
+                Approve in the new tab, then return here. This window checks the
+                connection automatically.
+              </p>
+            )}
+            {!pending &&
+              flow &&
+              !flow.Poll &&
+              flow.State !== "Connected" &&
+              !flow.URL && (
+                <>
+                  <label>
+                    Installation label (optional)
+                    <input
+                      value={label}
+                      maxLength={80}
+                      autoComplete="off"
+                      onChange={(event) => setLabel(event.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => void load(true)}
+                  >
+                    Connect MAR account
+                  </button>
+                </>
+              )}
+            {pending && <p role="status">Checking connection…</p>}
+            {flow?.Poll && !pending && (
+              <p role="status">Waiting for your approval…</p>
+            )}
+            {flow?.State === "Connected" ? (
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => setOpen(false)}
+              >
+                Done
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="text-button"
+                disabled={pending}
+                onClick={() => void load()}
+              >
+                Refresh account status
+              </button>
+            )}
+          </div>
+        </Modal>
+      )}
+    </>
   );
 }
 
@@ -1627,7 +1909,7 @@ function ChoiceMenu({
             </div>
           )}
         </div>,
-        document.body,
+        trigger.current?.closest("dialog") || document.body,
       )}
     </>
   );
@@ -1829,58 +2111,77 @@ function ModelCatalogControls() {
   const actions = useContext(WorkspaceActionsContext);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [statusOpen, setStatusOpen] = useState(false);
   if (!workspace.catalog || !actions) return null;
   const refreshing = workspace.catalog.some((provider) => provider.refreshing);
   return (
-    <div className="catalog-controls">
-      <div>
-        <strong>Native model choices</strong>
-        <p>
-          {refreshing
-            ? "Refreshing model choices…"
-            : "Choices refresh automatically each day. Custom model IDs are also supported."}
-        </p>
-      </div>
-      <button
-        type="button"
-        className="button button-secondary"
-        disabled={pending}
-        onClick={async () => {
-          setPending(true);
-          setError("");
-          try {
-            await (refreshing
-              ? actions.checkModels()
-              : actions.refreshModels());
-          } catch {
-            setError(
-              "Model refresh could not be confirmed. Existing choices are retained. Check model status below, then retry the same refresh.",
-            );
-          } finally {
-            setPending(false);
-          }
-        }}
-      >
-        {pending
-          ? "Loading…"
-          : refreshing
-            ? "Check refresh status"
-            : "Refresh models"}
-      </button>
-      <details>
-        <summary>Model status</summary>
-        {workspace.catalog.map((provider) => (
-          <p key={provider.provider}>
-            <strong>{provider.provider}</strong> · {provider.message}
+    <>
+      <div className="catalog-controls">
+        <div className="catalog-description">
+          <strong>Native model choices</strong>
+          <p>
+            {refreshing
+              ? "Refreshing model choices…"
+              : "Choices refresh automatically each day. Custom model IDs are also supported."}
           </p>
-        ))}
-      </details>
-      {error && (
-        <p className="workspace-error" role="alert">
-          {error}
-        </p>
+        </div>
+        <div className="catalog-actions">
+          <button
+            type="button"
+            className="text-button catalog-status-button"
+            onClick={() => setStatusOpen(true)}
+          >
+            Model status
+          </button>
+          <button
+            type="button"
+            className="button button-secondary"
+            disabled={pending}
+            onClick={async () => {
+              setPending(true);
+              setError("");
+              try {
+                await (refreshing
+                  ? actions.checkModels()
+                  : actions.refreshModels());
+              } catch {
+                setError(
+                  "Model refresh could not be confirmed. Existing choices are retained. Open Model status, then retry the same refresh.",
+                );
+              } finally {
+                setPending(false);
+              }
+            }}
+          >
+            {pending
+              ? "Loading…"
+              : refreshing
+                ? "Check refresh status"
+                : "Refresh models"}
+          </button>
+        </div>
+        {error && (
+          <p className="workspace-error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+      {statusOpen && (
+        <Modal title="Model status" onClose={() => setStatusOpen(false)}>
+          <div className="standard-modal-content model-status-content">
+            <p>Current model choices from your connected providers.</p>
+            <div className="model-status-list">
+              {workspace.catalog.map((provider) => (
+                <div key={provider.provider}>
+                  <strong>{provider.provider}</strong>
+                  <p>{provider.message}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </Modal>
       )}
-    </div>
+    </>
   );
 }
 function ConfigurationEditor({
@@ -1976,394 +2277,401 @@ function ConfigurationEditor({
         }
       }}
     >
-      <ModelCatalogControls />
-      {saveError && (
-        <div className="workspace-error" role="alert">
-          {saveError}
-          <button
-            type="button"
-            className="text-button"
-            onClick={() => location.reload()}
-          >
-            Reload saved settings
-          </button>
-        </div>
-      )}
-      {blocks.map((block) => {
-        const inherited = !!repository && !(block in draft);
-        return (
-          <section className="editor-block" data-block={block} key={block}>
-            <div className="editor-section-heading">
-              <div>
-                <h3>{configBlockTitles[block]}</h3>
-                {block === "reviewers" && (
-                  <p>
-                    Run enabled reviewers independently. Manage account access
-                    in <a href="#connections">Connections</a>.
-                  </p>
-                )}
-                {block === "normalize" && (
-                  <p>
-                    Turn native reviews into structured findings, retaining
-                    their original sources.
-                  </p>
-                )}
-                {block === "combine" && (
-                  <p>Group overlapping findings into one review for GitHub.</p>
-                )}
-                {block === "followups" && (
-                  <p>Limit automatic reviews after the first full review.</p>
-                )}
+      <div className="editor-scroll">
+        <ModelCatalogControls />
+        {saveError && (
+          <div className="workspace-error" role="alert">
+            {saveError}
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => location.reload()}
+            >
+              Reload saved settings
+            </button>
+          </div>
+        )}
+        {blocks.map((block) => {
+          const inherited = !!repository && !(block in draft);
+          return (
+            <section className="editor-block" data-block={block} key={block}>
+              <div className="editor-section-heading">
+                <div>
+                  <h3>{configBlockTitles[block]}</h3>
+                  {block === "reviewers" && (
+                    <p>
+                      Run enabled reviewers independently. Manage account access
+                      in <a href="#connections">Connections</a>.
+                    </p>
+                  )}
+                  {block === "normalize" && (
+                    <p>
+                      Turn native reviews into structured findings, retaining
+                      their original sources.
+                    </p>
+                  )}
+                  {block === "combine" && (
+                    <p>
+                      Group overlapping findings into one review for GitHub.
+                    </p>
+                  )}
+                  {block === "followups" && (
+                    <p>Limit automatic reviews after the first full review.</p>
+                  )}
+                </div>
+                <div className="editor-statuses">
+                  {(block === "normalize" || block === "combine") && (
+                    <ConnectionPill
+                      provider={effective[block].provider}
+                      connected={connections[effective[block].provider]}
+                    />
+                  )}
+                  {repository && (
+                    <span
+                      className={`inheritance-badge ${inherited ? "" : "custom"}`}
+                    >
+                      {inherited
+                        ? "Installation defaults"
+                        : "Repository override"}
+                    </span>
+                  )}
+                </div>
               </div>
               {repository && (
-                <span
-                  className={`inheritance-badge ${inherited ? "" : "custom"}`}
-                >
-                  {inherited ? "Installation defaults" : "Repository override"}
-                </span>
+                <label className="inheritance-toggle">
+                  <input
+                    type="checkbox"
+                    checked={inherited}
+                    onChange={(e) => inherit(block, e.target.checked)}
+                  />
+                  Use installation defaults for{" "}
+                  {block === "reviewers"
+                    ? "reviewers"
+                    : block === "normalize"
+                      ? "normalization"
+                      : block === "combine"
+                        ? "combination"
+                        : "follow-ups"}
+                </label>
               )}
-            </div>
-            {repository && (
-              <label className="inheritance-toggle">
-                <input
-                  type="checkbox"
-                  checked={inherited}
-                  onChange={(e) => inherit(block, e.target.checked)}
-                />
-                Use installation defaults for{" "}
-                {block === "reviewers"
-                  ? "reviewers"
-                  : block === "normalize"
-                    ? "normalization"
-                    : block === "combine"
-                      ? "combination"
-                      : "follow-ups"}
-              </label>
-            )}
-            <fieldset disabled={inherited} className="editor-fields">
-              <legend className="sr-only">{configBlockTitles[block]}</legend>
-              {block === "reviewers" ? (
-                <div className="reviewer-edit-list">
-                  <div className="reviewer-table-wrap">
-                    <table className="reviewer-table">
+              <fieldset disabled={inherited} className="editor-fields">
+                <legend className="sr-only">{configBlockTitles[block]}</legend>
+                {block === "reviewers" ? (
+                  <div className="reviewer-edit-list">
+                    <div className="reviewer-table-wrap">
+                      <table className="reviewer-table">
+                        <thead>
+                          <tr>
+                            <th>
+                              <span className="sr-only">Enabled</span>
+                            </th>
+                            <th>Reviewer name</th>
+                            <th>Model</th>
+                            <th>Reasoning</th>
+                            <th>Review intensity</th>
+                            <th>Account</th>
+                            <th>
+                              <span className="sr-only">Remove</span>
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {effective.reviewers.map((r) => (
+                            <tr
+                              key={r.id}
+                              className={r.enabled ? "" : "reviewer-disabled"}
+                            >
+                              <td>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Enable ${r.label}`}
+                                  checked={r.enabled}
+                                  onChange={(e) =>
+                                    updateReviewer(r.id, {
+                                      enabled: e.target.checked,
+                                    })
+                                  }
+                                />
+                              </td>
+                              <td>
+                                <div className="reviewer-name-cell">
+                                  <ProviderMark name={r.provider} />
+                                  <div>
+                                    <input
+                                      value={r.label}
+                                      required
+                                      maxLength={100}
+                                      aria-label={`${r.label} reviewer name`}
+                                      onChange={(e) =>
+                                        updateReviewer(r.id, {
+                                          label: e.target.value,
+                                        })
+                                      }
+                                    />
+                                    {r.label !== r.provider && (
+                                      <span>{r.provider}</span>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                              <td>
+                                <ModelChoice
+                                  label={`${r.label} model`}
+                                  selection={r}
+                                  disabled={inherited}
+                                  onChange={(selection) =>
+                                    updateReviewer(r.id, selection)
+                                  }
+                                />
+                              </td>
+                              <td>
+                                <ReasoningChoice
+                                  label={`${r.label} reasoning`}
+                                  selection={r}
+                                  disabled={inherited}
+                                  onChange={(selection) =>
+                                    updateReviewer(r.id, selection)
+                                  }
+                                />
+                              </td>
+                              <td>
+                                {r.provider === "Claude" ? (
+                                  <ChoiceMenu
+                                    label={`${r.label} review intensity`}
+                                    values={[r.intensity || "medium"]}
+                                    disabled={inherited}
+                                    options={["low", "medium", "high"].map(
+                                      (value) => ({
+                                        value,
+                                        label: effortLabel(value),
+                                      }),
+                                    )}
+                                    onChange={([intensity]) =>
+                                      updateReviewer(r.id, { intensity })
+                                    }
+                                  />
+                                ) : (
+                                  <span
+                                    className="not-applicable"
+                                    aria-label="Not applicable"
+                                  >
+                                    —
+                                  </span>
+                                )}
+                              </td>
+                              <td>
+                                <ConnectionPill
+                                  provider={r.provider}
+                                  connected={connections[r.provider]}
+                                />
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="icon-button remove-reviewer"
+                                  title="Remove reviewer; Save applies the change"
+                                  aria-label={`Remove ${r.label} reviewer`}
+                                  onClick={() =>
+                                    change({
+                                      reviewers: effective.reviewers.filter(
+                                        (item) => item.id !== r.id,
+                                      ),
+                                    })
+                                  }
+                                >
+                                  <Icon name="close" />
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div className="add-reviewer">
+                      <ChoiceMenu
+                        label="Add reviewers"
+                        triggerLabel="Add reviewers"
+                        multiple
+                        values={addProviders}
+                        disabled={inherited}
+                        options={providerNames.map((name) => ({
+                          value: name,
+                          label: name,
+                          provider: name,
+                          disabled: !connections[name],
+                          description: connections[name]
+                            ? "Connected account"
+                            : "Connect this account first",
+                        }))}
+                        onChange={setAddProviders}
+                        actionLabel={`Add ${addProviders.length || ""} ${addProviders.length === 1 ? "reviewer" : "reviewers"}`}
+                        onAction={
+                          effective.reviewers.filter((r) => r.enabled).length +
+                            addProviders.length >
+                          10
+                            ? undefined
+                            : () => {
+                                const labels = new Set(
+                                  effective.reviewers.map((r) => r.label),
+                                );
+                                const added = addProviders.map((provider) => {
+                                  let label = provider;
+                                  let suffix = 1;
+                                  while (labels.has(label))
+                                    label = `${provider} ${++suffix}`;
+                                  labels.add(label);
+                                  return {
+                                    id:
+                                      "reviewer_" +
+                                      crypto.randomUUID().replaceAll("-", ""),
+                                    label,
+                                    provider,
+                                    model: providerConfigs[provider].model,
+                                    reasoning:
+                                      providerConfigs[
+                                        provider
+                                      ].reasoning.toLowerCase(),
+                                    enabled: true,
+                                    ...(provider === "Claude"
+                                      ? { intensity: "medium" }
+                                      : {}),
+                                  };
+                                });
+                                change({
+                                  reviewers: [...effective.reviewers, ...added],
+                                });
+                                setAddProviders([]);
+                              }
+                        }
+                      />
+                      <span className="field-help">
+                        {effective.reviewers.filter((r) => r.enabled).length +
+                          addProviders.length >
+                        10
+                          ? "At most 10 reviewers can be enabled."
+                          : "Each added reviewer has its own name and settings."}
+                      </span>
+                    </div>
+                  </div>
+                ) : block === "followups" ? (
+                  <>
+                    <label className="followup-field">
+                      Maximum automatic follow-ups per pull request
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        required
+                        value={
+                          Number.isFinite(effective.followups)
+                            ? effective.followups
+                            : ""
+                        }
+                        onChange={(e) =>
+                          change({
+                            followups:
+                              e.target.value === ""
+                                ? NaN
+                                : Number(e.target.value),
+                          })
+                        }
+                      />
+                    </label>
+                    <p className="field-help">
+                      {Number.isFinite(effective.followups)
+                        ? effective.followups === 0
+                          ? "The initial review runs automatically. Later reviews require an explicit request."
+                          : `${effective.followups + 1} automatic reviews in total: the initial review and up to ${effective.followups} follow-ups.`
+                        : "Enter a whole number of zero or more."}
+                    </p>
+                    <details className="behavior-explanation">
+                      <summary>How follow-ups work</summary>
+                      <p>
+                        Later reviews cover changes since the shared review
+                        checkpoint when that history is applicable. An admitted
+                        attempt uses an allowance even if it fails. Explicit
+                        review requests bypass this allowance without consuming
+                        or resetting it. Running reviews keep their existing
+                        settings.
+                      </p>
+                    </details>
+                  </>
+                ) : (
+                  <div className="stage-table-wrap">
+                    <table className="stage-table">
                       <thead>
                         <tr>
-                          <th>
-                            <span className="sr-only">Enabled</span>
-                          </th>
-                          <th>Reviewer name</th>
+                          <th>Agent</th>
                           <th>Model</th>
                           <th>Reasoning</th>
-                          <th>Review intensity</th>
-                          <th>Account</th>
-                          <th>
-                            <span className="sr-only">Remove</span>
-                          </th>
                         </tr>
                       </thead>
                       <tbody>
-                        {effective.reviewers.map((r) => (
-                          <tr
-                            key={r.id}
-                            className={r.enabled ? "" : "reviewer-disabled"}
-                          >
-                            <td>
-                              <input
-                                type="checkbox"
-                                aria-label={`Enable ${r.label}`}
-                                checked={r.enabled}
-                                onChange={(e) =>
-                                  updateReviewer(r.id, {
-                                    enabled: e.target.checked,
-                                  })
-                                }
-                              />
-                            </td>
-                            <td>
-                              <div className="reviewer-name-cell">
-                                <ProviderMark name={r.provider} />
-                                <div>
-                                  <input
-                                    value={r.label}
-                                    required
-                                    maxLength={100}
-                                    aria-label={`${r.label} reviewer name`}
-                                    onChange={(e) =>
-                                      updateReviewer(r.id, {
-                                        label: e.target.value,
-                                      })
-                                    }
-                                  />
-                                  {r.label !== r.provider && (
-                                    <span>{r.provider}</span>
-                                  )}
-                                </div>
-                              </div>
-                            </td>
-                            <td>
-                              <ModelChoice
-                                label={`${r.label} model`}
-                                selection={r}
-                                disabled={inherited}
-                                onChange={(selection) =>
-                                  updateReviewer(r.id, selection)
-                                }
-                              />
-                            </td>
-                            <td>
-                              <ReasoningChoice
-                                label={`${r.label} reasoning`}
-                                selection={r}
-                                disabled={inherited}
-                                onChange={(selection) =>
-                                  updateReviewer(r.id, selection)
-                                }
-                              />
-                            </td>
-                            <td>
-                              {r.provider === "Claude" ? (
-                                <ChoiceMenu
-                                  label={`${r.label} review intensity`}
-                                  values={[r.intensity || "medium"]}
-                                  disabled={inherited}
-                                  options={["low", "medium", "high"].map(
-                                    (value) => ({
-                                      value,
-                                      label: effortLabel(value),
-                                    }),
-                                  )}
-                                  onChange={([intensity]) =>
-                                    updateReviewer(r.id, { intensity })
-                                  }
-                                />
-                              ) : (
-                                <span
-                                  className="not-applicable"
-                                  aria-label="Not applicable"
-                                >
-                                  —
-                                </span>
-                              )}
-                            </td>
-                            <td>
-                              <ConnectionPill
-                                provider={r.provider}
-                                connected={connections[r.provider]}
-                              />
-                            </td>
-                            <td>
-                              <button
-                                type="button"
-                                className="icon-button remove-reviewer"
-                                title="Remove reviewer; Save applies the change"
-                                aria-label={`Remove ${r.label} reviewer`}
-                                onClick={() =>
-                                  change({
-                                    reviewers: effective.reviewers.filter(
-                                      (item) => item.id !== r.id,
-                                    ),
-                                  })
-                                }
-                              >
-                                <Icon name="close" />
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        <tr>
+                          <td>
+                            <ChoiceMenu
+                              label={`${configBlockTitles[block]} agent`}
+                              values={[effective[block].provider]}
+                              disabled={inherited}
+                              options={providerNames.map((name) => ({
+                                value: name,
+                                label: name,
+                                provider: name,
+                                disabled: !connections[name],
+                              }))}
+                              onChange={([provider]) =>
+                                change({
+                                  [block]: {
+                                    provider,
+                                    model: providerConfigs[provider].model,
+                                    reasoning:
+                                      providerConfigs[
+                                        provider
+                                      ].reasoning.toLowerCase(),
+                                  },
+                                })
+                              }
+                            />
+                          </td>
+                          <td>
+                            <ModelChoice
+                              label={`${configBlockTitles[block]} model`}
+                              selection={effective[block]}
+                              stage
+                              disabled={inherited}
+                              onChange={(selection) =>
+                                change({ [block]: selection })
+                              }
+                            />
+                          </td>
+                          <td>
+                            <ReasoningChoice
+                              label={`${configBlockTitles[block]} reasoning`}
+                              selection={effective[block]}
+                              stage
+                              disabled={inherited}
+                              onChange={(selection) =>
+                                change({ [block]: selection })
+                              }
+                            />
+                          </td>
+                        </tr>
                       </tbody>
                     </table>
                   </div>
-                  <div className="add-reviewer">
-                    <ChoiceMenu
-                      label="Add reviewers"
-                      triggerLabel="Add reviewers"
-                      multiple
-                      values={addProviders}
-                      disabled={inherited}
-                      options={providerNames.map((name) => ({
-                        value: name,
-                        label: name,
-                        provider: name,
-                        disabled: !connections[name],
-                        description: connections[name]
-                          ? "Connected account"
-                          : "Connect this account first",
-                      }))}
-                      onChange={setAddProviders}
-                      actionLabel={`Add ${addProviders.length || ""} ${addProviders.length === 1 ? "reviewer" : "reviewers"}`}
-                      onAction={
-                        effective.reviewers.filter((r) => r.enabled).length +
-                          addProviders.length >
-                        10
-                          ? undefined
-                          : () => {
-                              const labels = new Set(
-                                effective.reviewers.map((r) => r.label),
-                              );
-                              const added = addProviders.map((provider) => {
-                                let label = provider;
-                                let suffix = 1;
-                                while (labels.has(label))
-                                  label = `${provider} ${++suffix}`;
-                                labels.add(label);
-                                return {
-                                  id:
-                                    "reviewer_" +
-                                    crypto.randomUUID().replaceAll("-", ""),
-                                  label,
-                                  provider,
-                                  model: providerConfigs[provider].model,
-                                  reasoning:
-                                    providerConfigs[
-                                      provider
-                                    ].reasoning.toLowerCase(),
-                                  enabled: true,
-                                  ...(provider === "Claude"
-                                    ? { intensity: "medium" }
-                                    : {}),
-                                };
-                              });
-                              change({
-                                reviewers: [...effective.reviewers, ...added],
-                              });
-                              setAddProviders([]);
-                            }
-                      }
-                    />
-                    <span className="field-help">
-                      {effective.reviewers.filter((r) => r.enabled).length +
-                        addProviders.length >
-                      10
-                        ? "At most 10 reviewers can be enabled."
-                        : "Each added reviewer has its own name and settings."}
-                    </span>
+                )}
+              </fieldset>
+              {block === "reviewers" &&
+                effective.reviewers.every((r) => !r.enabled) && (
+                  <div className="inline-notice">
+                    No reviewers are enabled. New reviews are paused for
+                    repositories using this reviewer list.
                   </div>
-                </div>
-              ) : block === "followups" ? (
-                <>
-                  <label className="followup-field">
-                    Maximum automatic follow-ups per pull request
-                    <input
-                      type="number"
-                      min="0"
-                      step="1"
-                      required
-                      value={
-                        Number.isFinite(effective.followups)
-                          ? effective.followups
-                          : ""
-                      }
-                      onChange={(e) =>
-                        change({
-                          followups:
-                            e.target.value === ""
-                              ? NaN
-                              : Number(e.target.value),
-                        })
-                      }
-                    />
-                  </label>
-                  <p className="field-help">
-                    {Number.isFinite(effective.followups)
-                      ? effective.followups === 0
-                        ? "The initial review runs automatically. Later reviews require an explicit request."
-                        : `${effective.followups + 1} automatic reviews in total: the initial review and up to ${effective.followups} follow-ups.`
-                      : "Enter a whole number of zero or more."}
-                  </p>
-                  <details className="behavior-explanation">
-                    <summary>How follow-ups work</summary>
-                    <p>
-                      Later reviews cover changes since the shared review
-                      checkpoint when that history is applicable. An admitted
-                      attempt uses an allowance even if it fails. Explicit
-                      review requests bypass this allowance without consuming or
-                      resetting it. Running reviews keep their existing
-                      settings.
-                    </p>
-                  </details>
-                </>
-              ) : (
-                <div className="stage-table-wrap">
-                  <table className="stage-table">
-                    <thead>
-                      <tr>
-                        <th>Agent</th>
-                        <th>Model</th>
-                        <th>Reasoning</th>
-                        <th>Account</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td>
-                          <ChoiceMenu
-                            label={`${configBlockTitles[block]} agent`}
-                            values={[effective[block].provider]}
-                            disabled={inherited}
-                            options={providerNames.map((name) => ({
-                              value: name,
-                              label: name,
-                              provider: name,
-                              disabled: !connections[name],
-                            }))}
-                            onChange={([provider]) =>
-                              change({
-                                [block]: {
-                                  provider,
-                                  model: providerConfigs[provider].model,
-                                  reasoning:
-                                    providerConfigs[
-                                      provider
-                                    ].reasoning.toLowerCase(),
-                                },
-                              })
-                            }
-                          />
-                        </td>
-                        <td>
-                          <ModelChoice
-                            label={`${configBlockTitles[block]} model`}
-                            selection={effective[block]}
-                            stage
-                            disabled={inherited}
-                            onChange={(selection) =>
-                              change({ [block]: selection })
-                            }
-                          />
-                        </td>
-                        <td>
-                          <ReasoningChoice
-                            label={`${configBlockTitles[block]} reasoning`}
-                            selection={effective[block]}
-                            stage
-                            disabled={inherited}
-                            onChange={(selection) =>
-                              change({ [block]: selection })
-                            }
-                          />
-                        </td>
-                        <td>
-                          <ConnectionPill
-                            provider={effective[block].provider}
-                            connected={connections[effective[block].provider]}
-                          />
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </fieldset>
-            {block === "reviewers" &&
-              effective.reviewers.every((r) => !r.enabled) && (
-                <div className="inline-notice">
-                  No reviewers are enabled. New reviews are paused for
-                  repositories using this reviewer list.
-                </div>
-              )}
-          </section>
-        );
-      })}
+                )}
+            </section>
+          );
+        })}
+      </div>
       <div className="editor-save-bar">
         <div>
           <strong role="status">
@@ -2419,27 +2727,15 @@ function RepositoryDetails({
   onSave: (config: ConfigOverrides, revision: number) => Promise<number>;
 }) {
   return (
-    <>
-      <a href="#repositories" className="repository-back">
-        <Icon name="arrow" />
-        Back to repositories
-      </a>
-      <div className="page-heading repository-page-heading">
+    <div className="standard-modal-content repository-modal-content">
+      <div className="repository-page-heading">
         <div>
-          <div className="heading-eyebrow">REPOSITORY REVIEW SETTINGS</div>
-          <h1>{repository}</h1>
+          <h2>{repository}</h2>
           <p>
             Configure this repository. Each section inherits installation
             defaults until customized.
           </p>
         </div>
-        <span
-          className={`inheritance-badge ${Object.keys(saved).length ? "custom" : ""}`}
-        >
-          {Object.keys(saved).length
-            ? "Repository overrides"
-            : "Installation defaults"}
-        </span>
       </div>
       <ConfigurationEditor
         key={repository}
@@ -2451,7 +2747,7 @@ function RepositoryDetails({
         revision={revision}
         onSave={onSave}
       />
-    </>
+    </div>
   );
 }
 
@@ -2483,10 +2779,10 @@ function SecondaryPage({
     config: ConfigOverrides,
     revision: number,
   ) => Promise<number>;
-  view: Exclude<View, "reviews">;
+  view: Exclude<DashboardView, "reviews">;
   onConnectionAction: (
     name: string,
-    action: "connect" | "reconnect" | "disconnect" | "check",
+    action: "connect" | "reconnect" | "disconnect" | "check" | "status",
   ) => void;
   connectionCheckedAt: Record<string, string>;
 }) {
@@ -2745,12 +3041,957 @@ function SecondaryPage({
   );
 }
 
+const setupSteps = [
+  ["workspace", "Your workspace", "Make yourself at home"],
+  ["connections", "Connect providers", "Sign in to your review accounts"],
+  ["settings", "Review settings", "Choose how MAR reviews"],
+  ["repositories", "Repositories", "Confirm repository access"],
+  ["ready", "Ready for reviews", "Start your first review"],
+];
+function stageForProvider(provider: string, workspace: Workspace): StageConfig {
+  const selection = workspace.providerDefaults.reviewers.find(
+    (r) => r.provider === provider,
+  )!;
+  return selectModel(
+    { provider, model: selection.model, reasoning: selection.reasoning },
+    selection.model,
+    true,
+  );
+}
+function recommendedStage(
+  key: "normalize" | "combine",
+  workspace: Workspace,
+  connected: string[],
+) {
+  if (workspace.revision > 0) return workspace.defaults[key];
+  const canonical = workspace.providerDefaults[key];
+  if (connected.includes(canonical.provider)) return canonical;
+  return connected.length ? stageForProvider(connected[0], workspace) : null;
+}
+function workspaceReadiness(workspace: Workspace) {
+  return {
+    ready: workspace.ready,
+    message: !workspace.installed
+      ? workspace.installationMessage
+      : workspace.providerMessage ||
+        (!workspace.accountLinked
+          ? workspace.accountMessage
+          : workspace.githubMessage),
+  };
+}
+function setupDraft(
+  workspace: Workspace,
+  enteringSettings: boolean,
+): ReviewConfig {
+  const config = structuredClone(workspace.defaults);
+  if (!enteringSettings || workspace.revision > 0) return config;
+  const connected = workspace.connections
+    .filter((c) => c.connected)
+    .map((c) => c.provider);
+  if (!connected.length) return config;
+  return {
+    ...config,
+    reviewers: config.reviewers.map((r) => ({
+      ...r,
+      enabled: connected.includes(r.provider),
+    })),
+    normalize: recommendedStage("normalize", workspace, connected)!,
+    combine: recommendedStage("combine", workspace, connected)!,
+  };
+}
+function SetupWalkthrough({
+  onSave,
+  onRefresh,
+  onConnectionAction,
+  onRepository,
+  onFinish,
+  onReview,
+  readiness,
+  busy,
+}: {
+  onSave: (config: ConfigOverrides, revision: number) => Promise<number>;
+  onRefresh: () => Promise<Workspace>;
+  onConnectionAction: (
+    name: string,
+    action: "connect" | "check" | "status",
+  ) => void;
+  onRepository: (name: string) => void;
+  onFinish: () => void;
+  onReview: () => void;
+  readiness: { ready: boolean; message: string };
+  busy: string | null;
+}) {
+  const workspace = useWorkspace(),
+    steps = setupSteps;
+  const connected = workspace.connections
+    .filter((c) => c.connected)
+    .map((c) => c.provider);
+  const [step, setStep] = useState(() =>
+    Math.max(
+      0,
+      steps.findIndex(([key]) => key === location.hash.split("/")[1]),
+    ),
+  );
+  const [config, setConfig] = useState(() => setupDraft(workspace, step === 2));
+  const [baseline, setBaseline] = useState(() =>
+    structuredClone(workspace.defaults),
+  );
+  const baseRevision = useRef(workspace.revision);
+  const [pending, setPending] = useState(false),
+    [error, setError] = useState("");
+  const saving = useRef(false);
+  useEffect(() => {
+    if (JSON.stringify(config) === JSON.stringify(baseline)) {
+      // Derive unsaved first-launch recommendations on every entry, including
+      // direct URLs and reloads. Edited drafts and saved settings stay intact.
+      setConfig(setupDraft(workspace, step === 2));
+      setBaseline(structuredClone(workspace.defaults));
+      baseRevision.current = workspace.revision;
+    }
+  }, [workspace.defaults, workspace.revision, workspace.connections, step]);
+  const connection = (name: string) =>
+    workspace.connections.find((c) => c.provider === name);
+  const selected = config.reviewers.filter((r) => r.enabled);
+  const settingsReady =
+    selected.length > 0 &&
+    selected.length <= 10 &&
+    requiredConnections(config).every((p) => connected.includes(p));
+  const ready = workspace.ready;
+  const repositories = workspace.repositories.map((r) => r.name);
+  const overrides = Object.fromEntries(
+    workspace.repositories.map((r) => [r.name, r.overrides]),
+  );
+  const go = (next: number) => {
+    setError("");
+    setStep(next);
+    history.replaceState(null, "", "#setup/" + steps[next][0]);
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() => document.getElementById("step-title")?.focus());
+  };
+  useEffect(() => {
+    document.title = "Set up your reviews · MAR workspace";
+    const syncStep = () => {
+      setStep(
+        Math.max(
+          0,
+          steps.findIndex(([key]) => key === location.hash.split("/")[1]),
+        ),
+      );
+      setError("");
+      window.scrollTo(0, 0);
+    };
+    window.addEventListener("hashchange", syncStep);
+    return () => window.removeEventListener("hashchange", syncStep);
+  }, []);
+  const update = (id: string, patch: Partial<ReviewerConfig>) =>
+    setConfig((c) => ({
+      ...c,
+      reviewers: c.reviewers.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+    }));
+  const addReviewer = (provider: string) =>
+    setConfig((c) => ({
+      ...c,
+      reviewers: [
+        ...c.reviewers,
+        {
+          ...workspace.providerDefaults.reviewers.find(
+            (r) => r.provider === provider,
+          )!,
+          id: "reviewer_" + crypto.randomUUID().replaceAll("-", ""),
+          label: uniqueLabel(provider, c.reviewers),
+          enabled: true,
+        },
+      ],
+    }));
+  const useConnectedReviewers = () =>
+    setConfig((c) => ({
+      ...c,
+      reviewers: c.reviewers.map((r) => ({
+        ...r,
+        enabled: connected.includes(r.provider),
+      })),
+    }));
+  const persist = async () => {
+    if (JSON.stringify(config) !== JSON.stringify(baseline)) {
+      baseRevision.current = await onSave(config, baseRevision.current);
+      setBaseline(structuredClone(config));
+    } else await onRefresh();
+  };
+  const act = async (action: () => Promise<void>) => {
+    if (saving.current) return;
+    saving.current = true;
+    setPending(true);
+    setError("");
+    try {
+      await action();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      saving.current = false;
+      setPending(false);
+    }
+  };
+  const refreshStatus = () =>
+    act(async () => {
+      await onRefresh();
+    });
+  const finishLater = () =>
+    act(async () => {
+      await persist();
+      onFinish();
+    });
+  const continueSetup = () =>
+    act(async () => {
+      if (step === 2) await persist();
+      if (step === 3) await onRefresh();
+      if (step === 4) {
+        const fresh = await onRefresh();
+        if (!fresh.ready)
+          throw new Error(
+            workspaceReadiness(fresh).message ||
+              "Review setup needs attention. Check your current connections and repository settings.",
+          );
+        onReview();
+      } else go(step + 1);
+    });
+  const canContinue =
+    step === 1
+      ? connected.length > 0 && workspace.accountLinked
+      : step === 2
+        ? settingsReady
+        : true;
+  if (!workspace.installed)
+    return (
+      <div className="walkthrough">
+        <InstallationPage readiness={readiness} />
+      </div>
+    );
+  return (
+    <div className="walkthrough">
+      <header className="wizard-header">
+        <a
+          className="brand"
+          href="#setup/workspace"
+          onClick={(e) => {
+            e.preventDefault();
+            go(0);
+          }}
+        >
+          <img src="/assets/logo.svg" alt="" />
+          <span>
+            multi-agent
+            <br />
+            reviewer<span className="brand-label">WORKSPACE</span>
+          </span>
+        </a>
+        <div className="wizard-identity">
+          <Icon name="cloud" />
+          <span>
+            {workspace.identity.Account} <i>·</i> {workspace.identity.Region}
+          </span>
+        </div>
+        <button
+          className="text-button"
+          disabled={pending}
+          onClick={() => void finishLater()}
+        >
+          Finish later <Icon name="chevron" />
+        </button>
+      </header>
+      <div className="wizard-layout">
+        <nav className="step-rail" aria-label="Review setup steps">
+          <div className="rail-caption">SET UP YOUR REVIEWS</div>
+          <ol>
+            {steps.map(([key, title, desc], i) => (
+              <li
+                key={key}
+                className={i === step ? "current" : i < step ? "complete" : ""}
+              >
+                <button
+                  disabled={pending || i > step}
+                  aria-current={i === step ? "step" : undefined}
+                  onClick={() => go(i)}
+                >
+                  <span className="step-number">
+                    {i < step ? <Icon name="check" /> : i + 1}
+                  </span>
+                  <span>
+                    <strong>{title}</strong>
+                    <small>{desc}</small>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ol>
+          <div className="rail-installed">
+            <span className="check-disc">
+              <Icon name="check" />
+            </span>
+            <div>
+              <strong>Installation complete</strong>
+              <p>MAR is running in your AWS account.</p>
+            </div>
+          </div>
+        </nav>
+        <main className="wizard-panel" id={"step-" + (step + 1)}>
+          <div className="panel-content" inert={pending}>
+            {error && (
+              <div className="workspace-error" role="alert">
+                {error}{" "}
+                <button
+                  className="text-button"
+                  onClick={() => location.reload()}
+                >
+                  Reload saved settings
+                </button>
+              </div>
+            )}
+            <div className="step-eyebrow">
+              STEP {step + 1} OF 5 <span>{steps[step][1]}</span>
+            </div>
+            {step === 0 && (
+              <>
+                <div className="welcome-cloud">
+                  <Icon name="cloud" />
+                </div>
+                <h1 id="step-title" tabIndex={-1}>
+                  Your MAR.
+                  <br />
+                  Running in your AWS account.
+                </h1>
+                <p className="step-intro">
+                  Your installation is complete. Let's connect your providers
+                  and configure your first review.
+                </p>
+                <div className="arrival-facts">
+                  <div>
+                    <span>AWS account</span>
+                    <strong>
+                      {workspace.identity.Account || "Unavailable"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Region</span>
+                    <strong>
+                      {workspace.identity.Region || "Unavailable"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Administrator</span>
+                    <strong>
+                      @
+                      {workspace.identity.Administrator ||
+                        workspace.owner.login}
+                    </strong>
+                  </div>
+                </div>
+                <div className="arrival-status">
+                  <div>
+                    <span className="check-disc">
+                      <Icon name="check" />
+                    </span>
+                    <div>
+                      <strong>Installation complete</strong>
+                      <p>Your infrastructure is deployed and running.</p>
+                    </div>
+                    <Status state="healthy">Running</Status>
+                  </div>
+                  <div>
+                    <span className="setup-disc">
+                      <Icon name="agents" />
+                    </span>
+                    <div>
+                      <strong>Review setup</strong>
+                      <p>
+                        Connect accounts, choose reviewers, and confirm
+                        repositories.
+                      </p>
+                    </div>
+                    <span className="setup-label">Up next</span>
+                  </div>
+                </div>
+              </>
+            )}
+            {step === 1 && (
+              <>
+                <h1 id="step-title" tabIndex={-1}>
+                  Connect your review providers
+                </h1>
+                <p className="step-intro">
+                  Sign in with the accounts you want MAR to use. Start with one
+                  or connect several. You'll choose your reviewers next.
+                </p>
+                <AccountConnectionCard onRefresh={onRefresh} />
+                <div className="provider-list">
+                  {providerNames.map((name) => (
+                    <div
+                      className={
+                        "provider-row " +
+                        (connected.includes(name) ? "is-connected" : "")
+                      }
+                      key={name}
+                    >
+                      <ProviderMark name={name} />
+                      <div className="provider-copy">
+                        <strong>{name}</strong>
+                        <span>
+                          {connected.includes(name)
+                            ? "Account connected"
+                            : {
+                                Codex: "Use your ChatGPT account",
+                                Claude: "Use your Claude account",
+                                Antigravity: "Use your Google account",
+                                Grok: "Use your Grok account",
+                                Muse: "Use your Muse account",
+                              }[name]}
+                        </span>
+                      </div>
+                      {connected.includes(name) ? (
+                        <>
+                          <Status state="healthy">Connected</Status>
+                          <button
+                            className="text-button"
+                            disabled={pending || busy !== null}
+                            onClick={() => onConnectionAction(name, "check")}
+                          >
+                            Check status
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          className="button button-secondary"
+                          disabled={
+                            pending ||
+                            busy !== null ||
+                            (!connection(name)?.start &&
+                              !connection(name)?.attempt)
+                          }
+                          onClick={() =>
+                            onConnectionAction(
+                              name,
+                              connection(name)?.attempt &&
+                                !connection(name)?.start
+                                ? "status"
+                                : "connect",
+                            )
+                          }
+                        >
+                          {busy === name
+                            ? "Loading…"
+                            : connection(name)?.attempt &&
+                                !connection(name)?.start
+                              ? "View connection"
+                              : "Connect"}{" "}
+                          <Icon name="external" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <p className="field-note">
+                  <Icon name="shield" /> Credentials are stored in your AWS
+                  account. You can add more providers later in Connections.
+                </p>
+              </>
+            )}
+            {step === 2 && (
+              <>
+                <h1 id="step-title" tabIndex={-1}>
+                  Choose your reviewers
+                </h1>
+                <p className="step-intro">
+                  Each enabled reviewer independently examines a pull request.
+                  These defaults apply to your repositories unless you customize
+                  them.
+                </p>
+                <div className="reviewer-cards">
+                  {config.reviewers
+                    .filter((r) => connected.includes(r.provider) || r.enabled)
+                    .map((r) => {
+                      const name = r.provider;
+                      return (
+                        <section
+                          className={
+                            "reviewer-card " +
+                            (!r.enabled ? "reviewer-off" : "")
+                          }
+                          key={r.id}
+                        >
+                          <div className="reviewer-card-heading">
+                            <ProviderMark name={name} />
+                            <strong>{r.label}</strong>
+                            <label className="enable-control">
+                              <input
+                                type="checkbox"
+                                aria-label={"Enable " + r.label}
+                                checked={r.enabled}
+                                disabled={
+                                  pending ||
+                                  (!connected.includes(name) && !r.enabled)
+                                }
+                                onChange={(e) =>
+                                  update(r.id, { enabled: e.target.checked })
+                                }
+                              />{" "}
+                              Enabled
+                            </label>
+                          </div>
+                          <div className="reviewer-fields">
+                            <label>
+                              Model
+                              <ModelChoice
+                                label={r.label + " model"}
+                                selection={r}
+                                disabled={
+                                  pending ||
+                                  !r.enabled ||
+                                  !connected.includes(name)
+                                }
+                                onChange={(v) => update(r.id, v)}
+                              />
+                            </label>
+                            <label>
+                              Reasoning
+                              <ReasoningChoice
+                                label={r.label + " reasoning"}
+                                selection={r}
+                                disabled={
+                                  pending ||
+                                  !r.enabled ||
+                                  !connected.includes(name)
+                                }
+                                onChange={(v) => update(r.id, v)}
+                              />
+                            </label>
+                          </div>
+                          {!connected.includes(name) && (
+                            <p className="field-note">
+                              Connect {name} to use this reviewer, or disable
+                              it.
+                            </p>
+                          )}
+                          {name === "Claude" && (
+                            <label className="reviewer-intensity">
+                              Review intensity
+                              <ChoiceMenu
+                                label={r.label + " review intensity"}
+                                values={[r.intensity || "medium"]}
+                                options={["low", "medium", "high"].map(
+                                  (value) => ({
+                                    value,
+                                    label: effortLabel(value),
+                                  }),
+                                )}
+                                disabled={
+                                  pending ||
+                                  !r.enabled ||
+                                  !connected.includes(name)
+                                }
+                                onChange={([intensity]) =>
+                                  update(r.id, { intensity })
+                                }
+                              />
+                            </label>
+                          )}
+                        </section>
+                      );
+                    })}
+                </div>
+                <div className="setup-reviewer-actions">
+                  <ChoiceMenu
+                    label="Add connected reviewer"
+                    values={[]}
+                    triggerLabel="Add reviewer"
+                    disabled={pending || selected.length >= 10}
+                    options={connected.map((name) => ({
+                      value: name,
+                      label: name,
+                      provider: name,
+                    }))}
+                    onChange={([name]) => addReviewer(name)}
+                  />
+                  <button
+                    className="text-button"
+                    disabled={pending || !connected.length}
+                    onClick={useConnectedReviewers}
+                  >
+                    Use connected reviewers
+                  </button>
+                </div>
+                <ModelCatalogControls />
+                <p className="inline-help">
+                  Need another provider?{" "}
+                  <button className="text-button" onClick={() => go(1)}>
+                    Go back to connections
+                  </button>
+                </p>
+                <section
+                  className="synthesis-settings"
+                  aria-labelledby="synthesis-title"
+                >
+                  <h2 id="synthesis-title">
+                    Turn reviews into one clear result
+                  </h2>
+                  <p>
+                    After your reviewers finish, two agents prepare their
+                    findings for GitHub. Choose from the providers you connected
+                    in the previous step.
+                  </p>
+                  <div className="synthesis-cards">
+                    {(["normalize", "combine"] as const).map((key) => {
+                      const title =
+                          key === "normalize"
+                            ? "Normalize findings"
+                            : "Combine findings",
+                        suggestion = recommendedStage(
+                          key,
+                          workspace,
+                          connected,
+                        ),
+                        isRecommended =
+                          suggestion &&
+                          (["provider", "model", "reasoning"] as const).every(
+                            (field) => config[key][field] === suggestion[field],
+                          );
+                      return (
+                        <section
+                          className="synthesis-card"
+                          key={key}
+                          aria-label={title}
+                        >
+                          <div className="synthesis-card-heading">
+                            <span className="synthesis-number">
+                              {key === "normalize" ? "1" : "2"}
+                            </span>
+                            <h3>{title}</h3>
+                          </div>
+                          <p>
+                            {key === "normalize"
+                              ? "The normalizer turns each reviewer's output into structured findings, keeping the original source attached."
+                              : "The combiner groups overlapping findings from all reviewers into one review for GitHub, keeping distinct issues separate."}
+                          </p>
+                          <div className="synthesis-fields">
+                            <label>
+                              Agent
+                              <ChoiceMenu
+                                label={title + " agent"}
+                                disabled={pending}
+                                values={[config[key].provider]}
+                                options={connected.map((n) => ({
+                                  value: n,
+                                  label: n,
+                                  provider: n,
+                                }))}
+                                onChange={([provider]) =>
+                                  setConfig((c) => ({
+                                    ...c,
+                                    [key]: stageForProvider(
+                                      provider,
+                                      workspace,
+                                    ),
+                                  }))
+                                }
+                              />
+                            </label>
+                            <label>
+                              Model
+                              <ModelChoice
+                                label={title + " model"}
+                                selection={config[key]}
+                                stage
+                                disabled={pending}
+                                onChange={(v) =>
+                                  setConfig((c) => ({ ...c, [key]: v }))
+                                }
+                              />
+                            </label>
+                            <label>
+                              Reasoning
+                              <ReasoningChoice
+                                label={title + " reasoning"}
+                                selection={config[key]}
+                                stage
+                                disabled={pending}
+                                onChange={(v) =>
+                                  setConfig((c) => ({ ...c, [key]: v }))
+                                }
+                              />
+                            </label>
+                          </div>
+                          {suggestion && (
+                            <div className="stage-recommendation">
+                              <div>
+                                <strong>Recommended starting point</strong>
+                                <p>
+                                  {suggestion.provider} · {suggestion.model} ·{" "}
+                                  {effortLabel(suggestion.reasoning)} reasoning
+                                </p>
+                                <span>
+                                  {workspace.revision > 0
+                                    ? "Your saved installation setting."
+                                    : suggestion.provider ===
+                                        workspace.providerDefaults[key].provider
+                                      ? "MAR's default for this stage."
+                                      : "Uses an account you have already connected."}{" "}
+                                  You can choose a different agent above.
+                                </span>
+                              </div>
+                              <button
+                                className="text-button"
+                                disabled={
+                                  pending ||
+                                  !!isRecommended ||
+                                  !connected.includes(suggestion.provider)
+                                }
+                                onClick={() =>
+                                  setConfig((c) => ({
+                                    ...c,
+                                    [key]: { ...suggestion },
+                                  }))
+                                }
+                              >
+                                {isRecommended ? (
+                                  <>
+                                    <Icon name="check" /> Selected
+                                  </>
+                                ) : (
+                                  "Use recommended"
+                                )}
+                              </button>
+                            </div>
+                          )}
+                        </section>
+                      );
+                    })}
+                  </div>
+                </section>
+                <section className="behavior-section">
+                  <div>
+                    <h2>Automatic follow-up reviews</h2>
+                    <p>
+                      After the first full review, run up to this many
+                      additional reviews when new commits are pushed.
+                    </p>
+                  </div>
+                  <ChoiceMenu
+                    disabled={pending}
+                    label="Automatic follow-up limit"
+                    values={[String(config.followups)]}
+                    options={Array.from(
+                      new Set([0, 1, 2, 3, 4, 5, config.followups]),
+                    )
+                      .sort((a, b) => a - b)
+                      .map((n) => ({
+                        value: String(n),
+                        label:
+                          n === 0
+                            ? "No automatic follow-ups"
+                            : n + " follow-up" + (n === 1 ? "" : "s"),
+                      }))}
+                    onChange={([n]) =>
+                      setConfig((c) => ({ ...c, followups: Number(n) }))
+                    }
+                  />
+                </section>
+              </>
+            )}
+            {step === 3 && (
+              <>
+                <h1 id="step-title" tabIndex={-1}>
+                  Confirm your repositories
+                </h1>
+                <p className="step-intro">
+                  Your GitHub App already has access to these repositories.
+                  They'll use the review defaults you just chose.
+                </p>
+                <div className="github-connected">
+                  <span className="check-disc">
+                    <Icon name="check" />
+                  </span>
+                  <div>
+                    <strong>
+                      {workspace.repositoriesError
+                        ? "GitHub access needs attention"
+                        : "GitHub App connected"}
+                    </strong>
+                    <p>{workspace.githubMessage}</p>
+                  </div>
+                  <Status
+                    state={
+                      workspace.repositoriesError ? "interrupted" : "healthy"
+                    }
+                  >
+                    {workspace.repositoriesError
+                      ? "Needs attention"
+                      : "Connected"}
+                  </Status>
+                </div>
+                {(workspace.repositoriesError ||
+                  workspace.repositoriesIncomplete ||
+                  !repositories.length) && (
+                  <p className="workspace-error" role="alert">
+                    {workspace.githubMessage}{" "}
+                    <button
+                      className="text-button"
+                      onClick={() => void refreshStatus()}
+                    >
+                      Refresh repositories
+                    </button>
+                  </p>
+                )}
+                <div className="repo-list">
+                  {repositories.map((name) => (
+                    <div className="repo-row" key={name}>
+                      <Icon name="repositories" />
+                      <div>
+                        <strong>{name}</strong>
+                        <span
+                          className={`inheritance-badge ${Object.keys(overrides[name] || {}).length ? "custom" : ""}`}
+                        >
+                          {Object.keys(overrides[name] || {}).length
+                            ? "Repository overrides"
+                            : "Installation defaults"}
+                        </span>
+                      </div>
+                      <button
+                        className="text-button"
+                        onClick={() => onRepository(name)}
+                      >
+                        Customize <Icon name="chevron" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="repository-access-actions">
+                  {workspace.githubSettingsURL && (
+                    <a
+                      className="text-button manage-repos"
+                      href={workspace.githubSettingsURL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Manage repository access in GitHub{" "}
+                      <Icon name="external" />
+                    </a>
+                  )}
+                  <button
+                    className="text-button manage-repos"
+                    disabled={pending}
+                    onClick={() => void refreshStatus()}
+                  >
+                    Refresh repositories
+                  </button>
+                </div>
+                <div className="context-note">
+                  <Icon name="branch" />
+                  <p>
+                    New pull requests in these repositories will use your
+                    enabled reviewers. You can change defaults and repository
+                    overrides later.
+                  </p>
+                </div>
+              </>
+            )}
+            {step === 4 && (
+              <>
+                <div className="finish-icon">
+                  <Icon name={ready ? "check" : "alert"} />
+                </div>
+                <h1 id="step-title" tabIndex={-1}>
+                  {ready
+                    ? "You're ready for reviews"
+                    : "A little more setup is needed"}
+                </h1>
+                <p className="step-intro">
+                  {ready
+                    ? "Your infrastructure is running and your review configuration is in place. You can review an open pull request now, or skip this and start one later from the dashboard."
+                    : !workspace.accountLinked
+                      ? "Connect your MAR account to finish setup. Your review choices are saved."
+                      : readiness.message ||
+                        "Check your provider connections and repository settings before starting a review."}
+                </p>
+                {!workspace.accountLinked && (
+                  <AccountConnectionCard onRefresh={onRefresh} />
+                )}
+                <p className="first-review-note">
+                  Your first review will confirm the selected agents can run and
+                  publish results. Starting it uses your connected provider
+                  accounts.
+                </p>
+                <button
+                  className="text-button"
+                  disabled={pending}
+                  onClick={() => void finishLater()}
+                >
+                  Skip for now <Icon name="chevron" />
+                </button>
+              </>
+            )}
+          </div>
+          <footer className="wizard-actions">
+            <div>
+              {step > 0 && (
+                <button
+                  className="button button-secondary back"
+                  disabled={pending}
+                  onClick={() => go(step - 1)}
+                >
+                  <Icon name="arrow" /> Back
+                </button>
+              )}
+              <span>
+                {step === 1 && !workspace.accountLinked
+                  ? "Connect your MAR account to continue."
+                  : step === 1 && !canContinue
+                    ? "Connect at least one provider to continue."
+                    : step === 2 && !canContinue
+                      ? "Enable at least one connected reviewer to continue."
+                      : step === 0
+                        ? "Your installation is already complete."
+                        : "You can change these settings later."}
+              </span>
+            </div>
+            <button
+              className="button button-primary"
+              disabled={pending || (step === 4 ? !ready : !canContinue)}
+              onClick={() => void continueSetup()}
+            >
+              {pending
+                ? "Saving…"
+                : [
+                    "Set up reviews",
+                    "Configure reviewers",
+                    "Confirm repositories",
+                    "Finish setup",
+                    "Choose a pull request",
+                  ][step]}
+              <Icon name="arrow" />
+            </button>
+          </footer>
+        </main>
+      </div>
+      <footer className="wizard-footer">
+        <span>Multi-Agent Reviewer</span>
+        <span>Your code. Your infrastructure.</span>
+      </footer>
+    </div>
+  );
+}
+function uniqueLabel(provider: string, reviewers: ReviewerConfig[]) {
+  const labels = new Set(reviewers.map((r) => r.label));
+  let label = provider,
+    suffix = 1;
+  while (labels.has(label)) label = provider + " " + ++suffix;
+  return label;
+}
+
 function readRoute(): { view: View; repository: string | null } {
   const [section, ...rest] = location.hash.slice(1).split("/");
   return {
-    view: navItems.some((n) => n.id === section)
-      ? (section as View)
-      : "reviews",
+    view:
+      section === "setup" || navItems.some((n) => n.id === section)
+        ? (section as View)
+        : "reviews",
     repository:
       section === "repositories" && rest.length ? rest.join("/") : null,
   };
@@ -2762,12 +4003,21 @@ function message(error: unknown) {
 }
 function App({ initial }: { initial: Workspace }) {
   const [snapshot, setSnapshot] = useState(initial);
-  const [route, setRoute] = useState(readRoute);
+  const [route, setRoute] = useState(() =>
+    !location.hash &&
+    initial.installed &&
+    !initial.ready &&
+    initial.revision === 0
+      ? { view: "setup" as View, repository: null }
+      : readRoute(),
+  );
+  const [setupRepository, setSetupRepository] = useState<string | null>(null);
   const { view, repository } = route;
   const [reviews, setReviews] = useState<Review[]>([]);
   const reviewsRef = useRef(reviews);
   const historyRequest = useRef(0);
   const historyBusy = useRef(false);
+  const historyVisited = useRef(false);
   const historyLoad = useRef<AbortController | null>(null);
   // When the current startup was first seen. Background polls are bounded by
   // the loading deadline from this moment; each user-started request also has
@@ -2897,6 +4147,14 @@ function App({ initial }: { initial: Workspace }) {
           }
         : current,
     );
+    try {
+      await refresh();
+    } catch (error) {
+      setActionError(
+        "Settings were saved, but current readiness could not be loaded. " +
+          message(error),
+      );
+    }
     return result.revision;
   };
   const loadReviews = async (
@@ -3069,6 +4327,8 @@ function App({ initial }: { initial: Workspace }) {
   };
   useEffect(() => () => historyLoad.current?.abort(), []);
   useEffect(() => {
+    if (view !== "reviews") return;
+    historyVisited.current = true;
     const controller = new AbortController();
     const timer = setTimeout(
       () => void loadReviews("", controller.signal),
@@ -3079,6 +4339,13 @@ function App({ initial }: { initial: Workspace }) {
       controller.abort();
     };
   }, [filters.tab, filters.search, filters.repo, filters.period]);
+  useEffect(() => {
+    if (view !== "reviews" || historyVisited.current) return;
+    historyVisited.current = true;
+    const controller = new AbortController();
+    void loadReviews("", controller.signal);
+    return () => controller.abort();
+  }, [view]);
   useEffect(() => {
     if (view !== "reviews") return;
     const controller = new AbortController();
@@ -3099,6 +4366,7 @@ function App({ initial }: { initial: Workspace }) {
   ]);
   useEffect(() => {
     const update = () => {
+      setSetupRepository(null);
       setRoute(readRoute());
       setSelected(null);
       setPicker(false);
@@ -3109,7 +4377,7 @@ function App({ initial }: { initial: Workspace }) {
     return () => window.removeEventListener("hashchange", update);
   }, []);
   useEffect(() => {
-    if (view === "reviews") return;
+    if (view === "reviews" || view === "setup") return;
     const controller = new AbortController();
     request<Workspace>("/api/workspace", undefined, controller.signal)
       .then(setSnapshot)
@@ -3119,7 +4387,7 @@ function App({ initial }: { initial: Workspace }) {
     return () => controller.abort();
   }, [view]);
   useEffect(() => {
-    document.title = `${repository || navItems.find((n) => n.id === view)!.label} · MAR workspace`;
+    document.title = `${view === "setup" ? "Set up your reviews" : repository || navItems.find((n) => n.id === view)!.label} · MAR workspace`;
     document.getElementById("main")?.focus();
     window.scrollTo(0, 0);
   }, [view, repository]);
@@ -3152,7 +4420,7 @@ function App({ initial }: { initial: Workspace }) {
   }, [flow]);
   const connectionAction = async (
     name: string,
-    action: "connect" | "reconnect" | "disconnect" | "check",
+    action: "connect" | "reconnect" | "disconnect" | "check" | "status",
   ) => {
     if (busy) return;
     if (
@@ -3168,12 +4436,16 @@ function App({ initial }: { initial: Workspace }) {
       const current = snapshot.connections.find((c) => c.provider === name);
       const result = await request<ConnectionFlow>(
         "/api/workspace/connections/" + providerKey(name),
-        {
-          csrf: snapshot.csrf,
-          action:
-            action === "connect" || action === "reconnect" ? "start" : action,
-          attempt: current?.attempt || "",
-        },
+        action === "status"
+          ? undefined
+          : {
+              csrf: snapshot.csrf,
+              action:
+                action === "connect" || action === "reconnect"
+                  ? "start"
+                  : action,
+              attempt: current?.attempt || "",
+            },
       );
       setFlow(result);
       await refresh();
@@ -3183,181 +4455,264 @@ function App({ initial }: { initial: Workspace }) {
       setBusy(null);
     }
   };
-  const readiness = {
-    ready: snapshot.ready,
-    message: !snapshot.installed
-      ? snapshot.installationMessage
-      : snapshot.providerMessage ||
-        (!snapshot.accountLinked
-          ? snapshot.accountMessage
-          : snapshot.githubMessage),
+  const respondToConnection = async (response: string) => {
+    if (!flow) return;
+    try {
+      const result = await request<ConnectionFlow>(
+        "/api/workspace/connections/" + flow.Provider,
+        {
+          csrf: snapshot.csrf,
+          action: "respond",
+          attempt: flow.Attempt,
+          response,
+        },
+      );
+      setFlow(result);
+      await refresh();
+    } catch (error) {
+      setActionError(message(error));
+      throw error;
+    }
   };
+  const readiness = workspaceReadiness(snapshot);
   return (
     <WorkspaceContext.Provider value={snapshot}>
       <WorkspaceActionsContext.Provider value={{ refreshModels, checkModels }}>
-        <Shell
-          pendingCount={
-            filters.tab === "all" &&
-            !filters.search &&
-            filters.repo === "all" &&
-            !historyLoading &&
-            !historyError &&
-            !activeIncomplete
-              ? reviews.filter(
-                  (r) => r.state === "running" || r.state === "queued",
-                ).length
-              : undefined
-          }
-          view={view}
-          repository={repository}
-          onNavigate={(value) => {
-            location.hash = value;
-          }}
-          onInstallation={() => {
-            location.hash = "installation";
-          }}
-        >
-          {actionError && (
-            <div className="workspace-error" role="alert">
-              {actionError}
-              <button
-                className="text-button"
-                onClick={() => setActionError("")}
+        {view === "setup" ? (
+          <>
+            {actionError && (
+              <div className="workspace-error" role="alert">
+                {actionError}
+              </div>
+            )}
+            <SetupWalkthrough
+              onSave={save}
+              onRefresh={refresh}
+              onConnectionAction={connectionAction}
+              onRepository={setSetupRepository}
+              onFinish={() => {
+                location.hash = "reviews";
+              }}
+              onReview={() => setPicker(true)}
+              readiness={readiness}
+              busy={busy}
+            />
+            {flow && (
+              <Modal
+                title={flow.Name + " connection"}
+                onClose={() => setFlow(null)}
               >
-                Dismiss
-              </button>
-            </div>
-          )}
-          {view === "repositories" && repository ? (
-            repositories[repository] ? (
-              <RepositoryDetails
-                key={repository}
-                repository={repository}
-                defaults={snapshot.defaults}
-                saved={repositories[repository]}
-                connections={connections}
-                revision={snapshot.revision}
-                onSave={(config, revision) =>
-                  save(config, revision, repository)
-                }
-              />
-            ) : (
-              <>
-                <a href="#repositories">Back to repositories</a>
-                <h1>Repository not found</h1>
-                <p>Reload the repository list or check GitHub App access.</p>
-              </>
-            )
-          ) : view === "reviews" ? (
-            <>
-              <ReviewsPage
-                reviews={reviews}
-                readiness={readiness}
-                onOpen={setSelected}
-                onNew={() => setPicker(true)}
-                onInstallation={() => {
-                  location.hash = "installation";
-                }}
-                filters={filters}
-                onFilters={setFilters}
-                loading={historyLoading}
-                failed={!!historyError || activeIncomplete}
-                infrastructureStarted={infrastructureStarted}
-              />
-              {historyMessage && (
-                <p role="status" className="muted">
-                  {historyMessage}
-                </p>
-              )}
-              {activeIncomplete && !historyError && (
+                <div className="standard-modal-content">
+                  <ConnectionPanel
+                    flow={flow}
+                    onRespond={respondToConnection}
+                  />
+                  {flow.Connected && (
+                    <button
+                      className="button button-primary"
+                      onClick={() => setFlow(null)}
+                    >
+                      Done
+                    </button>
+                  )}
+                  {actionError && (
+                    <p className="workspace-error" role="alert">
+                      {actionError}
+                    </p>
+                  )}
+                </div>
+              </Modal>
+            )}
+          </>
+        ) : (
+          <Shell
+            pendingCount={
+              filters.tab === "all" &&
+              !filters.search &&
+              filters.repo === "all" &&
+              !historyLoading &&
+              !historyError &&
+              !activeIncomplete
+                ? reviews.filter(
+                    (r) => r.state === "running" || r.state === "queued",
+                  ).length
+                : undefined
+            }
+            view={view}
+            repository={repository}
+            onNavigate={(value) => {
+              location.hash = value;
+            }}
+            onInstallation={() => {
+              location.hash = "installation";
+            }}
+          >
+            {actionError && (
+              <div className="workspace-error" role="alert">
+                {actionError}
                 <button
-                  className="button button-secondary"
-                  disabled={historyLoading}
-                  onClick={() => void loadReviews()}
+                  className="text-button"
+                  onClick={() => setActionError("")}
                 >
-                  Retry loading reviews
+                  Dismiss
                 </button>
-              )}
-              {historyLoading && infrastructureStarted === null && (
-                <p role="status" className="loading-history">
-                  <span className="loading-spinner" aria-hidden="true" />
-                  Loading your reviews…
-                </p>
-              )}
-              {historyError && (
-                <div className="workspace-error" role="alert">
-                  {historyError}
+              </div>
+            )}
+            {view === "reviews" ? (
+              <>
+                {snapshot.installed && !snapshot.ready && (
+                  <div className="setup-resume">
+                    <div>
+                      <strong>Finish setting up your reviews</strong>
+                      <p>
+                        Your installation is running. Continue connecting
+                        providers and choosing your reviewers.
+                      </p>
+                    </div>
+                    <a
+                      className="button button-primary"
+                      href="#setup/connections"
+                    >
+                      Continue setup <Icon name="arrow" />
+                    </a>
+                  </div>
+                )}
+                <ReviewsPage
+                  reviews={reviews}
+                  readiness={readiness}
+                  onOpen={setSelected}
+                  onNew={() => setPicker(true)}
+                  onInstallation={() => {
+                    location.hash = "installation";
+                  }}
+                  filters={filters}
+                  onFilters={setFilters}
+                  loading={historyLoading}
+                  failed={!!historyError || activeIncomplete}
+                  infrastructureStarted={infrastructureStarted}
+                />
+                {historyMessage && (
+                  <p role="status" className="muted">
+                    {historyMessage}
+                  </p>
+                )}
+                {activeIncomplete && !historyError && (
                   <button
                     className="button button-secondary"
+                    disabled={historyLoading}
                     onClick={() => void loadReviews()}
                   >
                     Retry loading reviews
                   </button>
-                </div>
-              )}
-              {nextCursor && (
-                <button
-                  className="button button-secondary"
-                  disabled={historyLoading}
-                  onClick={() => void loadReviews(nextCursor)}
-                >
-                  Load more reviews
-                </button>
-              )}
-            </>
-          ) : (
-            <SecondaryPage
-              view={view}
-              readiness={readiness}
-              defaults={snapshot.defaults}
-              repositories={repositories}
-              connections={connections}
-              revision={snapshot.revision}
-              onDefaultsSave={save}
-              onRepository={(name) => {
-                location.hash = `repositories/${name}`;
-              }}
-              onConnectionAction={connectionAction}
-              connectionCheckedAt={Object.fromEntries(
-                snapshot.connections.map((c) => [
-                  c.provider,
-                  relativeTime(c.checkedAt),
-                ]),
-              )}
-              flow={flow}
-              onRespond={async (response) => {
-                if (!flow) return;
-                try {
-                  const result = await request<ConnectionFlow>(
-                    "/api/workspace/connections/" + flow.Provider,
-                    {
-                      csrf: snapshot.csrf,
-                      action: "respond",
-                      attempt: flow.Attempt,
-                      response,
-                    },
-                  );
-                  setFlow(result);
-                  await refresh();
-                } catch (error) {
-                  setActionError(message(error));
-                  throw error;
-                }
-              }}
-              busy={busy}
-            />
-          )}
-        </Shell>
+                )}
+                {historyLoading && infrastructureStarted === null && (
+                  <p role="status" className="loading-history">
+                    <span className="loading-spinner" aria-hidden="true" />
+                    Loading your reviews…
+                  </p>
+                )}
+                {historyError && (
+                  <div className="workspace-error" role="alert">
+                    {historyError}
+                    <button
+                      className="button button-secondary"
+                      onClick={() => void loadReviews()}
+                    >
+                      Retry loading reviews
+                    </button>
+                  </div>
+                )}
+                {nextCursor && (
+                  <button
+                    className="button button-secondary"
+                    disabled={historyLoading}
+                    onClick={() => void loadReviews(nextCursor)}
+                  >
+                    Load more reviews
+                  </button>
+                )}
+              </>
+            ) : (
+              <SecondaryPage
+                view={view}
+                readiness={readiness}
+                defaults={snapshot.defaults}
+                repositories={repositories}
+                connections={connections}
+                revision={snapshot.revision}
+                onDefaultsSave={save}
+                onRepository={(name) => {
+                  location.hash = `repositories/${name}`;
+                }}
+                onConnectionAction={connectionAction}
+                connectionCheckedAt={Object.fromEntries(
+                  snapshot.connections.map((c) => [
+                    c.provider,
+                    relativeTime(c.checkedAt),
+                  ]),
+                )}
+                flow={flow}
+                onRespond={respondToConnection}
+                busy={busy}
+              />
+            )}
+          </Shell>
+        )}
+        {(setupRepository || (view === "repositories" && repository)) &&
+          (() => {
+            const name = setupRepository || repository!;
+            const row = snapshot.repositories.find((r) => r.name === name);
+            const close = () => {
+              if (setupRepository) setSetupRepository(null);
+              else location.hash = "repositories";
+            };
+            return (
+              <Modal
+                repository
+                title={name + " review settings"}
+                onClose={close}
+              >
+                {row ? (
+                  <RepositoryDetails
+                    repository={name}
+                    defaults={snapshot.defaults}
+                    saved={row.overrides}
+                    connections={connections}
+                    revision={snapshot.revision}
+                    onSave={(config, revision) => save(config, revision, name)}
+                  />
+                ) : (
+                  <div className="standard-modal-content">
+                    <h2>Repository not found</h2>
+                    <p>
+                      Reload the repository list or check GitHub App access.
+                    </p>
+                  </div>
+                )}
+              </Modal>
+            );
+          })()}
         {selected && (
           <ReviewDetail review={selected} onClose={() => setSelected(null)} />
         )}
         {picker && (
           <PullRequestPicker
             onClose={() => setPicker(false)}
+            onSkip={
+              view === "setup"
+                ? () => {
+                    setPicker(false);
+                    location.hash = "reviews";
+                  }
+                : undefined
+            }
             onStarted={(review) => {
               setPicker(false);
+              if (view === "setup") {
+                history.replaceState(null, "", "#reviews");
+                setRoute(readRoute());
+              } else void loadReviews();
               setSelected(presentReview(review));
-              void loadReviews();
             }}
           />
         )}

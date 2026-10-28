@@ -9,8 +9,10 @@ existing development installation were verified. Website login, Home and
 installation-form design is now approved following annotation review. The
 approved onboarding and account-loading refinements were deployed through
 Amplify on 2026-10-16. Fresh AWS installation remains
-unqualified. Stripe billing, customer-side licensing admission and the dashboard
-PR page remain future work.
+unqualified. The self-hosted review dashboard is implemented and deployed to
+development. Its first-launch walkthrough is approved and implemented locally;
+full fresh installation-to-review qualification remains pending. Stripe billing
+and customer-side licensing admission remain future work.
 
 ## Agreed direction
 
@@ -32,7 +34,12 @@ PR page remain future work.
   use after purchase without requiring reinstallation.
 - Installation is a browser journey. Remove the guided local installer only
   when its replacement is ready.
-- Installation ends after AWS resources, GitHub and the original MAR account link are confirmed, with **Continue to your workspace**. The application dashboard, first-launch wizard, provider setup and first-review experience are separate future design work (scope agreed 2026-10-22). The installer does not contain a PR picker.
+- Installation ends after AWS resources, GitHub and the original MAR account link are confirmed, with **Continue to your workspace**. The application dashboard, first-launch wizard, provider setup and first-review experience are separate from installation (boundary agreed 2026-10-22; walkthrough approved 2026-10-26). The installer does not contain a PR picker.
+- Provider sign-in shows estimated progress while starting and confirming the
+  connection, pauses for the user's approval, and completes only on confirmation.
+  Approval codes and links each have a copy button. The first pull request review
+  is optional: **Skip for now** opens the dashboard with saved settings, including
+  when there are no open pull requests.
 - Purchasing, installation, and updates must be self-service and exceptionally
   easy. Revenue must not depend on ongoing human support.
 - The commercial offer prioritizes adoption and simple recurring licensing;
@@ -86,7 +93,7 @@ integration remain incomplete.
 
 ## First installation journey
 
-The creation form is outside the numbered installation milestones and uses the existing account frame. The installation wizard shows three steps: Prepare AWS, Connect GitHub and Finish setup. Completion ends this journey; required review-provider setup belongs to the application’s future first-launch design. The public website explains the product before setup starts.
+The creation form is outside the numbered installation milestones and uses the existing account frame. The installation wizard shows three steps: Prepare AWS, Connect GitHub and Finish setup. Completion ends this installer journey. Review-provider setup continues in the installed application’s [self-hosted dashboard first launch](#self-hosted-dashboard-first-launch), not in the installer. The public website explains the product before setup starts.
 
 The selected approach is a guided flow with one focused screen at a time and
 the workspace prototype’s persistent step navigation (approved 2026-10-09).
@@ -130,16 +137,16 @@ mockups are not evidence of the actual console experience.
 | Browser installation | This installation’s use declaration, what will be installed, required AWS permissions, GitHub administrator, provider accounts, and separate AWS/MAR/provider costs                      | Continue to AWS                               | AWS browser installation                                     |
 | AWS installation          | Account, region, resources, permissions approval, deployment progress, and actionable failures                                                                                               | Approve installation, then Open MAR           | Setup in the customer's installation                         |
 | Connect GitHub            | Choose the GitHub App's personal or organization owner, approve App creation, and select authorized repositories                                                                             | Connect GitHub                                | Dashboard sign-in using the newly created customer-owned App |
-| Connect reviewers         | Select reviewers and connect their accounts; sensible defaults avoid requiring model configuration during setup                                                                              | Continue                                      | Setup summary                                                |
-| Setup summary             | What is connected, what remains incomplete, and free non-commercial, commercial trial, or paid license status                                                                                | Try a review, when required setup is complete | Dashboard PR page; its behavior is deferred                  |
+| Dashboard first launch    | The installed application's five-step walkthrough after installer completion. Its final step is a brief readiness message, not a setup summary.                                              | Choose a pull request, when server readiness passes | Existing pull-request picker. Only its explicit Start review action launches work. |
 
 Commercial purchasing follows a two-week free trial rather than being required
 before installation or before trying MAR. The free trial covers MAR licensing;
 AWS resources and provider usage remain the customer's responsibility.
 
 For commercial use, the 14-day trial starts when the first real review starts.
-Before that, setup shows that the trial has not started. The Try a review button
-only opens the PR page; it does not start the trial by itself. The dashboard
+Before that, setup shows that the trial has not started. `Choose a pull request`
+only opens the existing picker; it does not start the trial or a review. Only
+the picker's explicit `Start review` action launches work. The dashboard
 should show the remaining commercial trial time and a purchase action once the
 trial starts. Non-commercial installations show Free non-commercial instead
 of a trial countdown.
@@ -249,6 +256,64 @@ of the earlier outline. Hosted qualification of the implemented account and
 linking slice is recorded in the implementation plan; the remaining billing
 and customer-side admission behavior still requires qualification.
 
+## Self-hosted dashboard first launch
+
+Approved on 2026-10-26. Preserve the installed application's distinct workspace
+identity, MAR branding and the approved installation boundary. Use a traditional
+five-step walkthrough: Your workspace, Connect providers, Review settings,
+Repositories and Ready for reviews. Show the AWS account, Region and
+administrator on arrival. Installation completion does not imply review
+readiness or a successful live review.
+
+The first arrival into an installed, unconfigured workspace opens setup.
+Existing configured workspaces keep the normal dashboard. `Finish later` saves
+changed settings before returning to Reviews; an incomplete workspace offers
+`Continue setup`. Setup URLs retain the current step across reloads. Saved
+configuration and actual connection/readiness responses determine progress;
+there is no separate persistent setup-completed flag.
+
+Connections and reviewer configuration remain separate. Connecting an account
+does not silently change saved reviewer or stage selections. For the first
+unsaved configuration, entering Review settings preselects connected runtime
+reviewers and recommended stages as a local draft. These choices take effect
+only when the user saves or continues. Show only connected
+providers when adding reviewers or selecting a stage agent; retain enabled
+saved reviewers whose connection needs repair. Reviewers keep their individual
+model/reasoning choices and Claude review intensity. Normalization and
+combination each have a visible explanation, agent/model/reasoning controls and
+a recommended starting point. Existing installations use their saved stage
+selections; a new configuration uses runtime defaults and available connections.
+Model status opens a centered popup without expanding the settings layout;
+Refresh models stays at the right of the shared control group. Model discovery
+does not prove entitlement or remaining allowance.
+
+The browser installer automatically links and confirms the original MAR account
+before handing the user into the workspace. Normal first launch requires no
+second account approval and shows no account-linking control. The walkthrough
+focuses on review providers, reviewer settings and repositories.
+
+An older CLI installation or a disconnected account may need recovery. Only
+when its account link is missing does the provider/final step show the centered
+owner-only connection control. It reuses pending attempts and preserves saved
+configuration; it is not another normal installation step. Reads never start an
+approval. Linking starts no review, trial or purchase, and does not bypass
+account admission.
+
+Repository overrides use the same settings editor as the dashboard, in a
+centered modal with a fixed header and fixed save controls. Connection status
+for each synthesis stage appears in its heading beside the inheritance badge.
+Repository lists use labeled, distinct pills for inherited and customized settings. Only the settings body scrolls. Stack labeled fields on narrow screens
+instead of requiring horizontal scrolling or shrinking text. Preserve independent
+inheritance, saved revisions and conflict handling. Walkthrough and repository
+controls use 16px text; supporting text is at least 14px.
+
+The final step is a brief readiness message and explicit next action, with no
+summary table. `Choose a pull request` opens the dashboard's existing PR picker;
+only its explicit `Start review` action launches work. Current server readiness,
+including repository overrides and the MAR account connection, gates this path.
+A saved configuration or successful sign-in must never be described as a
+completed pipeline test. The first actual review verifies execution/publication.
+
 ## Website account management and onboarding
 
 The account-management prototype was approved on 2026-10-09. Subsequent login
@@ -269,13 +334,15 @@ compact, and row actions have visible button borders and usable touch targets.
 On narrow screens, stack table fields without shrinking the text.
 
 - **Home:** Default signed-in destination, including unknown fragments. Explain
-  Install in AWS → Connect accounts → Try a review, with one prominent next action
-  and a secondary path for an existing AWS installation. Use saved installation
-  connection state; a reserved installation ID does not prove deployment and a
-  licensing link does not prove GitHub/provider readiness. Continue those checks
-  in the customer AWS dashboard. Let owners choose which installation to continue
-  when they have several. The PR page remains deferred; do not present a working
-  review launcher before it exists. Server-load installation metadata with the
+  Install in AWS → Connect accounts → the installed application's first review,
+  with one prominent next action and a secondary path for an existing AWS
+  installation. Use saved installation connection state; a reserved installation
+  ID does not prove deployment and a licensing link does not prove
+  GitHub/provider readiness. Continue those checks in the customer AWS dashboard.
+  Let owners choose which installation to continue when they have several. This
+  vendor account home does not launch reviews. The customer dashboard's Ready
+  for reviews step is specified above; only its explicit Start review action
+  launches work. Server-load installation metadata with the
   initial account so first render does not depend on browser API refreshes.
 - **Licensed accounts:** Show separate Name, GitHub account, Public email and
   Status columns, a confirmed Remove action, and an Add GitHub account action.
@@ -451,9 +518,11 @@ implementation exists yet.
   Failed AWS installation must not look like successful setup, and retrying
   must not accidentally create another installation.
 - Connection success is not proof of remaining provider allowance or a
-  successful live review. The setup summary must describe what was checked.
-- Try a review navigates to the PR page; clicking it does not itself launch a
-  review or claim that the pipeline or webhook has been validated.
+  successful live review. The Ready for reviews step is a brief readiness
+  message, not a setup summary of checked items, and it is not a completed
+  pipeline test.
+- `Choose a pull request` opens the existing pull-request picker. Only its
+  explicit `Start review` action launches a review.
 
 ## Agreed implementation sequence
 
@@ -461,8 +530,10 @@ The [account and installation plan](account-and-installation-plan.md#delivery-or
 is the canonical delivery order. The public website and account/linking slices
 are implemented. Next implement and qualify the approved AWS installation and
 customer GitHub/provider setup together where their ordering requires it.
-Then design the deferred PR page, implement it, and implement billing/admission
-and operational recovery under the already approved commercial rules.
+The installed application's first launch already opens the existing pull-request
+picker from Choose a pull request; only its explicit Start review action launches
+work. Billing/admission and operational recovery remain later work under the
+already approved commercial rules.
 Website sign-in alone never grants repository, dashboard or customer AWS access.
 
 ## What we define next
@@ -473,8 +544,8 @@ implementation still needs real AWS approval/Outputs captures, secure setup
 recovery and qualification as specified in the plan. Do not reopen those
 decisions because an earlier prototype or backlog entry predates them.
 
-The PR page's scope/navigation/actions still need design approval before its
-implementation. Final commercial-use terms and live Stripe/tax setup remain
+The dashboard and first-launch design are approved. Complete fresh end-to-end
+qualification after deployment. Final commercial-use terms and live Stripe/tax setup remain
 paid-launch prerequisites. A material change to the approved installation
 experience or privacy boundary requires discussion; routine implementation
 details do not create another approval gate.

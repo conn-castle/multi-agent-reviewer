@@ -377,29 +377,42 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 	})
 	return view, e
 }
+
+// licenseConnection is the owner-only MAR account connection. The workspace
+// API returns JSON: POST starts or reuses an approval and responds 202 without
+// claiming, and a later GET reads status. The HTML page keeps its
+// redirect-then-render flow. Neither path starts a review, trial, or purchase.
 func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Config, s Record) {
+	api := r.URL.Path == "/api/workspace/account"
+	rejectConnection := func(status int, reason, message string) {
+		if api {
+			workspaceError(r, w, status, reason, message)
+		} else {
+			reject(r.Context(), w, status, reason, message)
+		}
+	}
 	if h.Licensing == nil {
-		reject(r.Context(), w, 503, "license_connection_unavailable", "MAR account linking is not configured for this deployment.")
+		rejectConnection(503, "license_connection_unavailable", "MAR account linking is not configured for this deployment.")
 		return
 	}
 	if s.User.ID != c.Owner.ID {
-		reject(r.Context(), w, 403, "license_owner_required", "Only this installation's owner can change or inspect its MAR account connection.")
+		rejectConnection(403, "license_owner_required", "Only this installation's owner can change or inspect its MAR account connection.")
 		return
 	}
 	start := r.Method == "POST" && r.PostForm.Get("action") == "connect"
 	if r.Method == "POST" && !start {
-		reject(r.Context(), w, 400, "license_action_invalid", "Choose Connect or Reconnect from the connection page.")
+		rejectConnection(400, "license_action_invalid", "Choose Connect or Reconnect from the connection page.")
 		return
 	}
 	if start {
 		for key := range r.PostForm {
 			if (key != "action" && key != "csrf" && key != "label") || len(r.PostForm[key]) != 1 {
-				reject(r.Context(), w, 400, "license_field_invalid", "The connection request contains an unsupported field.")
+				rejectConnection(400, "license_field_invalid", "The connection request contains an unsupported field.")
 				return
 			}
 		}
 		if !licensing.ValidLabel(r.PostForm.Get("label")) {
-			reject(r.Context(), w, 400, "license_label_invalid", "Use a label of at most 80 characters without control characters.")
+			rejectConnection(400, "license_label_invalid", "Use a label of at most 80 characters without control characters.")
 			return
 		}
 	}
@@ -420,7 +433,21 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 		if view.State == "" {
 			view = licenseView{State: "Unable to confirm connection", Message: "Refresh shortly. Previously saved credentials, setup and your original trial are retained."}
 		}
+		if api {
+			workspaceJSON(w, 503, map[string]string{"error": "license_connection_failed", "message": view.Message})
+			return
+		}
 		render(r.Context(), w, 503, page{Title: "MAR account connection", User: s.User, Owner: c.Owner, CSRF: s.CSRF, License: &view})
+		return
+	}
+	if api {
+		if start {
+			// As with the HTML redirect, a separate GET performs the first
+			// claim/status read; POST never consumes the hosted poll gate.
+			workspaceJSON(w, http.StatusAccepted, licenseView{State: "Connecting your MAR account", Message: "Loading your approval page…", Poll: true})
+		} else {
+			workspaceJSON(w, http.StatusOK, view)
+		}
 		return
 	}
 	if start {

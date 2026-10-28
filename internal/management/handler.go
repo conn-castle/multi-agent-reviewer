@@ -408,7 +408,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// The installation page follows the final AWS work to completion.
 		http.Redirect(w, r, "/setup", 303)
-	case r.URL.Path == "/license":
+	case r.URL.Path == "/license" || r.URL.Path == "/api/workspace/account":
 		h.licenseConnection(w, r, c, s)
 	case r.URL.Path == "/settings/models" || r.URL.Path == "/settings/models/refresh":
 		h.modelChoices(w, r)

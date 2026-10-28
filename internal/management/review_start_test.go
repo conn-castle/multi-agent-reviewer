@@ -12,11 +12,13 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // memoryArtifacts is an in-memory immutable store with the S3 store's
@@ -126,6 +128,7 @@ func liveStartFixture(t *testing.T) (*fixture, *reviewCloud, *pullsFixture, *mem
 	f.h.Reviews.Outputs = func(context.Context) (hosted.Outputs, error) {
 		return hosted.Outputs{StateMachineArn: f.h.Reviews.Machine, Bucket: f.h.Reviews.Bucket, DeploymentParameter: deployment.Parameter}, nil
 	}
+	connectWorkspaceProviders(t, f)
 	form := func(request string) url.Values {
 		return url.Values{"csrf": {token}, "request": {request}, "repository": {"acme/widget"}, "pull": {"7"}}
 	}
@@ -219,5 +222,136 @@ func TestWorkspaceNewStartReportsUnverifiedPullWithoutFreezing(t *testing.T) {
 	}
 	if len(cloud.starts) != 0 || len(store.objects) != 0 {
 		t.Fatal("unverified pull request froze or started a review")
+	}
+}
+
+func connectWorkspaceProviders(t *testing.T, f *fixture) {
+	t.Helper()
+	cloud := &connectionCloud{states: map[string]sfntypes.ExecutionStatus{}, values: map[string]string{}}
+	f.h.Connections = &Connections{
+		Store: f.store, Executions: cloud, Parameters: cloud,
+		Machine:  "arn:aws:states:us-east-1:123456789012:stateMachine:CodexConnection",
+		Machines: map[string]string{},
+	}
+	for _, provider := range reviewsettings.Providers {
+		f.h.Connections.Machines[provider] = "arn:aws:states:us-east-1:123456789012:stateMachine:" + provider
+	}
+	for _, provider := range reviewsettings.Providers {
+		connection := f.h.Connections.forProvider(provider)
+		if err := connection.Start(context.Background(), "", f.now); err != nil {
+			t.Fatal(err)
+		}
+		record, err := connection.current(context.Background())
+		if err != nil || record.Connection == nil {
+			t.Fatal(err)
+		}
+		cloud.states[record.Connection.arn()] = sfntypes.ExecutionStatusSucceeded
+		publishConnectionResult(t, connection, *record.Connection)
+	}
+	f.h.Licensing = &LicenseConnection{Store: f.store}
+	if err := f.store.Create(context.Background(), "licensing", "state", Record{License: &licenseState{Connection: "connected"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setAccountConnection(t *testing.T, f *fixture, connection string) {
+	t.Helper()
+	before, err := f.store.Get(context.Background(), "licensing", "state")
+	if err != nil || before.License == nil {
+		t.Fatal(err)
+	}
+	state := *before.License
+	state.Connection = connection
+	after := before
+	after.License = &state
+	if err := f.store.Replace(context.Background(), "licensing", "state", before, after); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkspaceNewStartUsesSnapshotReadinessAndFrozenReplayDoesNot(t *testing.T) {
+	f, cloud, _, store, form, post := liveStartFixture(t)
+	request := "52345678-1234-4234-8234-123456789abc"
+	setAccountConnection(t, f, "unlinked")
+	code, _, body := post(form(request))
+	if code != 409 || !strings.Contains(body, "review_not_ready") || !strings.Contains(body, "Not connected to a MAR account") || strings.Contains(strings.ToLower(body), "billing") || strings.Contains(strings.ToLower(body), "purchase") {
+		t.Fatalf("unlinked account started a review: %d %s", code, body)
+	}
+	if len(cloud.starts) != 0 || len(store.objects) != 0 {
+		t.Fatal("unready request froze or started a review")
+	}
+	if _, err := f.store.Get(context.Background(), "review-start:"+userKey(f.config.Owner.ID), request); !errors.Is(err, ErrMissing) {
+		t.Fatalf("unready request recorded a start: %v", err)
+	}
+	setAccountConnection(t, f, "connected")
+	code, _, body = post(form(request))
+	if code != 200 || len(cloud.starts) != 1 {
+		t.Fatalf("ready start: %d %s", code, body)
+	}
+	frozen := *cloud.starts[0].Input
+	setAccountConnection(t, f, "unlinked")
+	code, _, body = post(form(request))
+	if code != 200 || len(cloud.starts) != 2 || *cloud.starts[1].Input != frozen || *cloud.starts[1].Name != *cloud.starts[0].Name {
+		t.Fatalf("frozen replay after unlink: %d %s", code, body)
+	}
+	setAccountConnection(t, f, "connected")
+	if _, err := f.store.Take(context.Background(), "connection:codex", "current"); err != nil {
+		t.Fatal(err)
+	}
+	other := "62345678-1234-4234-8234-123456789abc"
+	code, _, body = post(form(other))
+	if code != 409 || !strings.Contains(body, "review_not_ready") || !strings.Contains(body, "Codex is required") || len(cloud.starts) != 2 {
+		t.Fatalf("disconnected provider started a review: %d %s", code, body)
+	}
+	if _, err := f.store.Get(context.Background(), "review-start:"+userKey(f.config.Owner.ID), other); !errors.Is(err, ErrMissing) {
+		t.Fatalf("unready provider request recorded a start: %v", err)
+	}
+	code, _, body = post(form(request))
+	if code != 200 || len(cloud.starts) != 3 || *cloud.starts[2].Input != frozen {
+		t.Fatalf("frozen replay after provider disconnect: %d %s", code, body)
+	}
+}
+
+func TestWorkspaceNewStartRejectsInstallationFailuresBeforeFreezing(t *testing.T) {
+	cases := []struct {
+		name    string
+		request string
+		install func(context.Context) (bool, string, error)
+		message string
+		absent  string
+	}{
+		{
+			name:    "incomplete",
+			request: "72345678-1234-4234-8234-123456789abc",
+			install: func(context.Context) (bool, string, error) {
+				return false, "Installation is not confirmed complete. Open installation progress to check it.", nil
+			},
+			message: "Installation is not confirmed complete. Open installation progress to check it.",
+		},
+		{
+			name:    "status retrieval failed",
+			request: "82345678-1234-4234-8234-123456789abc",
+			install: func(context.Context) (bool, string, error) {
+				return true, "The application infrastructure is deployed in your AWS account.", errors.New("ssm throttled")
+			},
+			message: "Installation status could not be confirmed. Open installation progress to retry.",
+			absent:  "ssm throttled",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, cloud, _, store, form, post := liveStartFixture(t)
+			f.h.InstallationComplete = tc.install
+			code, _, body := post(form(tc.request))
+			if code != 409 || !strings.Contains(body, "review_not_ready") || !strings.Contains(body, tc.message) || (tc.absent != "" && strings.Contains(body, tc.absent)) {
+				t.Fatalf("%s: %d %s", tc.name, code, body)
+			}
+			if len(cloud.starts) != 0 || len(store.objects) != 0 {
+				t.Fatalf("%s froze or started a review", tc.name)
+			}
+			if _, err := f.store.Get(context.Background(), "review-start:"+userKey(f.config.Owner.ID), tc.request); !errors.Is(err, ErrMissing) {
+				t.Fatalf("%s recorded a start: %v", tc.name, err)
+			}
+		})
 	}
 }

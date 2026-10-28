@@ -532,3 +532,55 @@ func TestAutomaticSetupConnectionRecoversSavedKeyAndDoesNotReconnect(t *testing.
 	}
 	noLicenseSecrets(t, f, httptest.NewRecorder())
 }
+
+func TestWorkspaceAccountConnectionUsesExistingApprovalAndProtection(t *testing.T) {
+	f := newLicenseFixture(t)
+	owner := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, owner))
+	initial := f.request("GET", "/api/workspace/account", nil, owner)
+	var view licenseView
+	if initial.Code != 200 || json.Unmarshal(initial.Body.Bytes(), &view) != nil || view.State != "Connect your MAR account" {
+		t.Fatalf("account connection state unavailable: %d %s", initial.Code, initial.Body.String())
+	}
+	if f.starts != 0 || f.claims != 0 {
+		t.Fatal("opening account connection started approval")
+	}
+	form := url.Values{"csrf": {token}, "action": {"connect"}, "label": {"Development"}}
+	for i := 0; i < 2; i++ {
+		start := f.request("POST", "/api/workspace/account", form, owner)
+		if start.Code != 202 || json.Unmarshal(start.Body.Bytes(), &view) != nil || !view.Poll {
+			t.Fatalf("account approval start unavailable: %d %s", start.Code, start.Body.String())
+		}
+		noLicenseSecrets(t, f, start)
+	}
+	if f.starts != 1 || f.claims != 0 {
+		t.Fatal("repeated start duplicated approval or claimed before a separate GET")
+	}
+	pending := f.request("GET", "/api/workspace/account", nil, owner)
+	if pending.Code != 200 || json.Unmarshal(pending.Body.Bytes(), &view) != nil || !view.Poll || view.URL == "" {
+		t.Fatal("pending approval URL was not returned")
+	}
+	noLicenseSecrets(t, f, pending)
+	f.approved = true
+	connected := f.request("GET", "/api/workspace/account", nil, owner)
+	if connected.Code != 200 || json.Unmarshal(connected.Body.Bytes(), &view) != nil || view.State != "Connected" || view.Poll {
+		t.Fatalf("approved account did not connect: %d %s", connected.Code, connected.Body.String())
+	}
+	noLicenseSecrets(t, f, connected)
+	starts, claims, reads := f.starts, f.claims, f.reads
+	if w := f.request("GET", "/api/workspace/account", nil); w.Code != 401 {
+		t.Fatal("anonymous account connection access accepted")
+	}
+	if w := f.request("POST", "/api/workspace/account", url.Values{"action": {"connect"}}, owner); w.Code != 403 {
+		t.Fatal("account connection accepted missing CSRF")
+	}
+	f.user = User{ID: 20, Login: "alice", Type: "User"}
+	f.store.Create(context.Background(), grantsKey(f.config), userKey(20), Record{User: f.user, Grant: secret()})
+	admin := f.login(t)
+	if w := f.request("GET", "/api/workspace/account", nil, admin); w.Code != 403 || !strings.Contains(w.Body.String(), "license_owner_required") {
+		t.Fatal("non-owner could inspect account connection")
+	}
+	if f.starts != starts || f.claims != claims || f.reads != reads {
+		t.Fatal("unauthorized account request reached licensing service")
+	}
+}

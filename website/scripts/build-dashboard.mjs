@@ -13,7 +13,11 @@ const result = await build({
   define: { "process.env.NODE_ENV": '"production"' },
 });
 const js = result.outputFiles[0].contents;
-const css = await readFile(root + "website/components/dashboard/dashboard.css");
+const css = Buffer.concat([
+  await readFile(root + "website/components/dashboard/dashboard.css"),
+  Buffer.from("\n"),
+  await readFile(root + "website/components/dashboard/walkthrough.css"),
+]);
 if (process.argv.includes("--check")) {
   for (const [name, expected] of [
     ["dashboard.js", js],

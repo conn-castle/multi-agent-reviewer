@@ -39,17 +39,19 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 	f.h.Licensing = &LicenseConnection{Store: f.store}
 	f.store.records["licensing/state"] = Record{License: &licenseState{Installation: "c39b4041-1eb8-4811-9654-23ebd3e24a43", AccountID: qaAccount, Connection: "connected", Use: "commercial", Status: "trial_not_started"}}
 	catalog := addCatalog(f, cloud)
-	for _, provider := range reviewsettings.Providers {
-		c := f.h.Connections.forProvider(provider)
-		if err := c.Start(context.Background(), "", f.now); err != nil {
-			t.Fatal(err)
+	if os.Getenv("MAR_WORKSPACE_BROWSER_FRESH") != "1" {
+		for _, provider := range reviewsettings.Providers {
+			c := f.h.Connections.forProvider(provider)
+			if err := c.Start(context.Background(), "", f.now); err != nil {
+				t.Fatal(err)
+			}
+			record, err := c.current(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cloud.states[record.Connection.arn()] = types.ExecutionStatusSucceeded
+			publishConnectionResult(t, c, *record.Connection)
 		}
-		record, err := c.current(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		cloud.states[record.Connection.arn()] = types.ExecutionStatusSucceeded
-		publishConnectionResult(t, c, *record.Connection)
 	}
 	f.h.Reviews = &ReviewService{History: &historyFixture{}, Executions: &reviewCloud{}, Pulls: &pullsFixture{}, Machine: "arn:aws:states:us-east-1:123456789012:stateMachine:Reviews", Bucket: "mar-artifacts"}
 	session := f.login(t)
@@ -60,6 +62,16 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Lock()
 		defer requests.Unlock()
+		if r.URL.Path == "/__fixture__/account/unlink" || r.URL.Path == "/__fixture__/account/approve" {
+			record := f.store.records["licensing/state"]
+			record.License.Connection = "unlinked"
+			if strings.HasSuffix(r.URL.Path, "/approve") {
+				record.License.Connection = "connected"
+			}
+			f.store.records["licensing/state"] = record
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.URL.Path == "/__fixture__/catalog/complete" {
 			for provider, row := range catalog.rows {
 				if row.Pending != nil {

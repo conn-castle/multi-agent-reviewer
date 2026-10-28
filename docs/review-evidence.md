@@ -176,8 +176,8 @@ requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 the native review's prose or outcome. The offline reader verifies evidence
 before exposing counters and per-model sums. Older indexes remain unavailable.
 
-**Pinned upstream limitation:** Muse 1.4.13-R6996.1, like 1.4.12-R6909.1, 1.4.11-R6667.1 and 1.4.10-R6427.1,
-links its skill-reminder child without retaining that child's session log. A loopback transport fixture
+**Pinned upstream limitation:** Muse 1.4.14-R7309.1, like the preceding 1.4.13-R6996.1 and earlier builds,
+links its skill-reminder child without retaining that child's session log. The earlier 1.4.13-R6996.1 loopback transport fixture
 observed 13 model calls but only nine usage records; a completed workflow
 fixture retained seven of ten calls. MAR therefore reports
 `child_session_usage_missing` and partial observed counters, withholding a full
