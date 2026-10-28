@@ -96,7 +96,7 @@ Usage:
   mar access configure --owner <GitHub username> --client-id <App client ID> --account <account> --region <region> [--profile <profile>] [--replace]
 
 Install uses a packaged release, not a source checkout or local Docker/CDK.
-Private images require MAR_RELEASE_USERNAME and MAR_RELEASE_TOKEN in the environment.
+Public release pulls use your AWS credentials and ECR Public authorization in us-east-1.
 Verify runs a credential-free hosted fixture; AWS usage charges apply.
 GitHub connect creates and configures the App; the user only approves GitHub's creation and installation screens.
 Access configure sets or recovers management sign-in only (owner and OAuth client secret, read from stdin); it does not connect an App for reviews.
@@ -186,8 +186,6 @@ Destructive migrations and uninstallation are not supported.`)
 		return err
 	}
 	inv.releaseID = b.ID()
-	opts.ReleaseUsername = os.Getenv("MAR_RELEASE_USERNAME")
-	opts.ReleaseToken = os.Getenv("MAR_RELEASE_TOKEN")
 	if err = install.Install(ctx, b, opts, in, out); err != nil {
 		return err
 	}

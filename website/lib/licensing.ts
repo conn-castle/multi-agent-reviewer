@@ -136,7 +136,7 @@ const busy = (): never =>
     "Private key delivery could not be confirmed. Start a new connection in your AWS dashboard.",
   );
 
-function assertCurrentInstallation(value: Installation) {
+function assertInstallationRecord(value: Installation) {
   if (
     typeof value.createdAt !== "string" ||
     !Number.isFinite(Date.parse(value.createdAt)) ||
@@ -146,18 +146,36 @@ function assertCurrentInstallation(value: Installation) {
     ) ||
     (value.status === "unlinked" && value.selection === undefined) ||
     (value.selection !== undefined
-      ? !isInstallationSelection(value.selection) ||
-        value.release?.installer_interface !== 4
+      ? !isInstallationSelection(value.selection)
       : typeof value.label !== "string" || !value.label.trim())
   ) {
     throw Object.assign(
-      new Error("Installation record does not match the current format."),
+      new Error(
+        "Unsupported installation record. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; saved releases cannot be repinned.",
+      ),
       {
         name: "InvalidInstallationRecordError",
         installationID: value.id,
       },
     );
   }
+}
+
+function supportsSetupActions(value: Installation) {
+  return (
+    (!value.release && !value.selection) ||
+    value.release?.installer_interface === 5
+  );
+}
+
+function assertCurrentInstallation(value: Installation) {
+  assertInstallationRecord(value);
+  if (!supportsSetupActions(value))
+    throw new AccountError(
+      409,
+      "unsupported_installer_interface",
+      "This saved setup uses an unsupported installer. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; do not repin its release.",
+    );
 }
 
 // Only an unfinished setup can be cleaned up here. A previously connected
@@ -798,7 +816,7 @@ export class Licensing {
         const saved = await this.installation(entry.data.installation);
         if (!saved || saved.data.account !== account.id)
           throw new Error("Invalid installation membership.");
-        assertCurrentInstallation(saved.data);
+        assertInstallationRecord(saved.data);
         return saved;
       }),
     );
@@ -835,7 +853,8 @@ export class Licensing {
           details: saved.data.details ?? null,
           aws_stage: progress?.data.stage ?? null,
           status,
-          cleanup_available: cleanupAvailable(saved.data),
+          cleanup_available:
+            cleanupAvailable(saved.data) && supportsSetupActions(saved.data),
         };
       }),
     ).then((items) =>
@@ -897,6 +916,7 @@ export class Licensing {
         );
       const installation = saved!.data;
       const removing = removalRevision !== undefined;
+      if (removing) assertCurrentInstallation(installation);
       if (installation.status === "removed") {
         if (removing) return;
         error(

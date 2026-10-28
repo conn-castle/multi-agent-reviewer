@@ -1,0 +1,160 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "MAR ECR Public publisher, account 555566667777, us-east-1. Review only; preserve all existing repositories. Requires existing GitHub OIDC provider.",
+  "Rules": {
+    "PublisherDestination": {
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Equals": [{ "Ref": "AWS::AccountId" }, "555566667777"]
+          },
+          "AssertDescription": "Use vendor account 555566667777 only"
+        },
+        {
+          "Assert": { "Fn::Equals": [{ "Ref": "AWS::Region" }, "us-east-1"] },
+          "AssertDescription": "ECR Public requires us-east-1"
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "Repository0": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/trusted" }
+    },
+    "Repository1": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/codex" }
+    },
+    "Repository2": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/claude" }
+    },
+    "Repository3": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/antigravity" }
+    },
+    "Repository4": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/grok" }
+    },
+    "Repository5": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/muse" }
+    },
+    "Repository6": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/webhook" }
+    },
+    "Repository7": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/review-status" }
+    },
+    "Repository8": {
+      "Type": "AWS::ECR::PublicRepository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": { "RepositoryName": "mar/management" }
+    },
+    "PublisherRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "MarECRPublicPublisher",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Federated": "arn:aws:iam::555566667777:oidc-provider/token.actions.githubusercontent.com"
+              },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+                },
+                "StringLike": {
+                  "token.actions.githubusercontent.com:sub": "repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*"
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "PublishExactRepositories",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecr-public:GetAuthorizationToken",
+                    "ecr-public:DescribeRegistries"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "sts:GetServiceBearerToken",
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "sts:AWSServiceName": "ecr-public.amazonaws.com"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecr-public:DescribeRepositories",
+                    "ecr-public:DescribeImages",
+                    "ecr-public:BatchCheckLayerAvailability",
+                    "ecr-public:InitiateLayerUpload",
+                    "ecr-public:UploadLayerPart",
+                    "ecr-public:CompleteLayerUpload",
+                    "ecr-public:PutImage"
+                  ],
+                  "Resource": [
+                    "arn:aws:ecr-public::555566667777:repository/mar/trusted",
+                    "arn:aws:ecr-public::555566667777:repository/mar/codex",
+                    "arn:aws:ecr-public::555566667777:repository/mar/claude",
+                    "arn:aws:ecr-public::555566667777:repository/mar/antigravity",
+                    "arn:aws:ecr-public::555566667777:repository/mar/grok",
+                    "arn:aws:ecr-public::555566667777:repository/mar/muse",
+                    "arn:aws:ecr-public::555566667777:repository/mar/webhook",
+                    "arn:aws:ecr-public::555566667777:repository/mar/review-status",
+                    "arn:aws:ecr-public::555566667777:repository/mar/management"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "PublisherRoleArn": { "Value": { "Fn::GetAtt": ["PublisherRole", "Arn"] } },
+    "AliasVerification": {
+      "Value": "Read DescribeRegistries in account 555566667777; configure its actual ACTIVE alias as MAR_ECR_PUBLIC_ALIAS. No alias is asserted by this template."
+    }
+  }
+}

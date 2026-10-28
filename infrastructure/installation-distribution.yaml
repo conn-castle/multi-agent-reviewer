@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Private MAR runtime distribution; only the non-secret CloudFormation starter is public.
+Description: MAR interface5 worker and release metadata distribution; images come directly from ECR Public. Only the non-secret starter is public in this bucket.
 Parameters:
   WebsiteComputeRoleName:
     Type: String

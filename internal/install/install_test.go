@@ -47,15 +47,24 @@ func applicationTemplate(parameters []string) json.RawMessage {
 func testBundle() Bundle {
 	b := Bundle{Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(releaseParameters)}
 	for _, target := range Targets {
-		b.Images[target] = "ghcr.io/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
+		b.Images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
 	}
 	return b
 }
 
 func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 	cases := map[string]func(*Bundle){
-		"missing image":              func(b *Bundle) { delete(b.Images, "grok") },
-		"extra image":                func(b *Bundle) { b.Images["other"] = b.Images["grok"] },
+		"missing image": func(b *Bundle) { delete(b.Images, "grok") },
+		"extra image":   func(b *Bundle) { b.Images["other"] = b.Images["grok"] },
+		"tag and digest": func(b *Bundle) {
+			b.Images["grok"] = "public.ecr.aws/example/mar/grok:v1@sha256:" + strings.Repeat("a", 64)
+		},
+		"mixed alias":      func(b *Bundle) { b.Images["grok"] = "public.ecr.aws/other/mar/grok@sha256:" + strings.Repeat("a", 64) },
+		"wrong repository": func(b *Bundle) { b.Images["grok"] = b.Images["codex"] },
+		"uppercase alias": func(b *Bundle) {
+			b.Images["grok"] = "public.ecr.aws/Example/mar/grok@sha256:" + strings.Repeat("a", 64)
+		},
+		"old registry":               func(b *Bundle) { b.Images["grok"] = "ghcr.io/example/mar/grok@sha256:" + strings.Repeat("a", 64) },
 		"mutable tag":                func(b *Bundle) { b.Images["grok"] = "ghcr.io/example/grok:latest" },
 		"other registry":             func(b *Bundle) { b.Images["grok"] = "evil.example/grok@sha256:" + strings.Repeat("a", 64) },
 		"empty template":             func(b *Bundle) { b.ApplicationTemplate = json.RawMessage(`{}`) },
@@ -218,16 +227,7 @@ func TestImageCopyPreservesDigestAndRefusesOverwrite(t *testing.T) {
 	}
 }
 
-func TestPrivateCredentialsArePairedAndErrorsDoNotLeak(t *testing.T) {
-	if _, err := releaseAuth("user", ""); err == nil {
-		t.Fatal("accepted incomplete credentials")
-	}
-	if _, err := releaseAuth("", "token"); err == nil {
-		t.Fatal("accepted incomplete credentials")
-	}
-	if _, err := releaseAuth("", ""); err != nil {
-		t.Fatal("anonymous public distribution must remain possible")
-	}
+func TestRegistryErrorsDoNotLeak(t *testing.T) {
 	err := registryError("image_copy_failed", "destination", "copy_image", "copy", errors.New("https://registry/blob?token=super-secret"))
 	if strings.Contains(err.Error(), "super-secret") {
 		t.Fatal("leaked signed URL")
@@ -252,7 +252,7 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 		{name: "unknown", quota: `{"AccountLimit":{"ConcurrentExecutions":1000}}`, want: "Lambda needs at least 10"},
 		{name: "missing", quota: `{}`, want: "Lambda needs at least 10"},
 		{name: "denied", quota: `denied`, want: "Lambda concurrency could not be checked"},
-		{name: "ten_passes", quota: `{"AccountLimit":{"ConcurrentExecutions":10,"UnreservedConcurrentExecutions":10}}`, want: "set both MAR_RELEASE_USERNAME and MAR_RELEASE_TOKEN"},
+		{name: "ten_passes", quota: `{"AccountLimit":{"ConcurrentExecutions":10,"UnreservedConcurrentExecutions":10}}`, want: "authorize ECR Public"},
 	} {
 		wrongAccount := tc.wrongAccount
 		t.Run(tc.name, func(t *testing.T) {
@@ -267,6 +267,10 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 					} else {
 						fmt.Fprint(w, tc.quota)
 					}
+					return
+				}
+				if r.Header.Get("X-Amz-Target") == "SpencerFrontendService.GetAuthorizationToken" {
+					w.WriteHeader(403)
 					return
 				}
 				_ = r.ParseForm()
@@ -287,7 +291,7 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 			for key, value := range map[string]string{
 				"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_SESSION_TOKEN": "",
 				"AWS_PROFILE": "", "AWS_CONFIG_FILE": t.TempDir() + "/missing", "AWS_SHARED_CREDENTIALS_FILE": t.TempDir() + "/missing",
-				"AWS_ENDPOINT_URL_STS": server.URL, "AWS_ENDPOINT_URL_CLOUDFORMATION": server.URL, "AWS_ENDPOINT_URL_LAMBDA": server.URL,
+				"AWS_ENDPOINT_URL_ECR_PUBLIC": server.URL, "AWS_ENDPOINT_URL_STS": server.URL, "AWS_ENDPOINT_URL_CLOUDFORMATION": server.URL, "AWS_ENDPOINT_URL_LAMBDA": server.URL,
 			} {
 				t.Setenv(key, value)
 			}
@@ -295,7 +299,7 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 			if wrongAccount {
 				account = "999999999999"
 			}
-			err := Install(context.Background(), testBundle(), Options{Account: account, Region: "us-east-1", Yes: true, ReleaseUsername: "user"}, strings.NewReader(""), io.Discard)
+			err := Install(context.Background(), testBundle(), Options{Account: account, Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
 			want := tc.want
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("expected %q: %v", want, err)
@@ -384,6 +388,12 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target := r.Header.Get("X-Amz-Target"); target != "" {
+		if target == "SpencerFrontendService.GetAuthorizationToken" {
+			f.calls["PublicAuthorization"]++
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			fmt.Fprintf(w, `{"authorizationData":{"authorizationToken":%q}}`, base64.StdEncoding.EncodeToString([]byte("AWS:public-test")))
+			return
+		}
 		f.calls[target[strings.LastIndex(target, ".")+1:]]++
 		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 		fmt.Fprintf(w, `{"authorizationData":[{"authorizationToken":%q,"proxyEndpoint":"https://registry.invalid"}]}`, f.ecrToken)
@@ -458,7 +468,7 @@ func useAWS(t *testing.T, cloud http.Handler) {
 		"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_SESSION_TOKEN": "",
 		"AWS_PROFILE": "", "AWS_CONFIG_FILE": t.TempDir() + "/missing", "AWS_SHARED_CREDENTIALS_FILE": t.TempDir() + "/missing",
 		"AWS_ENDPOINT_URL_STS": server.URL, "AWS_ENDPOINT_URL_CLOUDFORMATION": server.URL, "AWS_ENDPOINT_URL_LAMBDA": server.URL,
-		"AWS_ENDPOINT_URL_ECR": server.URL, "AWS_ENDPOINT_URL_S3": server.URL,
+		"AWS_ENDPOINT_URL_ECR_PUBLIC": server.URL, "AWS_ENDPOINT_URL_ECR": server.URL, "AWS_ENDPOINT_URL_S3": server.URL,
 	} {
 		t.Setenv(key, value)
 	}
@@ -715,5 +725,29 @@ func TestUnsupportedExistingInstallationRefusesBeforeAssetOrImageWrites(t *testi
 	}
 	if inventoryReads != 1 || unexpectedCalls != 0 {
 		t.Fatalf("unexpected work before refusal: inventory=%d other=%d", inventoryReads, unexpectedCalls)
+	}
+}
+
+func TestBundleIdentityRemainsStableForHistoricalFields(t *testing.T) {
+	b := Bundle{Version: "v1.2.3", Images: map[string]string{"trusted": "ghcr.io/owner/mar/trusted@sha256:" + strings.Repeat("a", 64)}, AssetsTemplate: json.RawMessage(`{"Resources":{}}`), ApplicationTemplate: json.RawMessage(`{"Resources":{}}`)}
+	if b.ID() != "c1593b24757396840811494f47f3f35b1dcde6a65236bfe68a1793669d5e5e05" {
+		t.Fatal("historical Bundle.ID changed; fields and JSON order must be preserved")
+	}
+}
+
+func TestBundleRegistryAliasGrammar(t *testing.T) {
+	for _, alias := range []string{"ab", "conn-castle", "conn.castle", "conn_castle", "ab-1.c_d", strings.Repeat("a", 50), "a", strings.Repeat("a", 51), "1alias", "Alias", "ab-", "ab..cd", "a-b", "ab:tag", "ab@sha256:x"} {
+		t.Run(alias, func(t *testing.T) {
+			valid := alias == "ab" || alias == "conn-castle" || alias == "conn.castle" || alias == "conn_castle" || alias == "ab-1.c_d" || alias == strings.Repeat("a", 50)
+			b := testBundle()
+			for _, target := range Targets {
+				b.Images[target] = "public.ecr.aws/" + alias + "/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
+			}
+			raw, _ := json.Marshal(b)
+			_, err := DecodeBundle(raw)
+			if (err == nil) != valid {
+				t.Fatalf("alias %q valid=%v: %v", alias, valid, err)
+			}
+		})
 	}
 }

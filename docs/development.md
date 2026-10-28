@@ -172,47 +172,35 @@ not publish a release, and local installer-candidate testing does not require a
 published release. If publication authorization is missing, ask about the action,
 not the version number.
 
-The release workflow runs when an authorized version tag is pushed. It first runs
+Push release tags one at a time and wait for the previous release workflow to
+finish before pushing the next tag. The fixed `release-public` concurrency group
+serializes publication, but GitHub retains only one pending run: another tag can
+cancel an older pending tag even with `cancel-in-progress: false`.
+
+The release workflow runs when an authorized version tag is pushed. Its validation
+job has no OIDC permission and first runs
 the [CLI freshness gate](cli-upgrades.md) and the same
 `node scripts/qualify.mjs local` qualification as the required PR job, and retains
 the qualification reports and logs as the `release-qualification` workflow
-artifact. It then builds and
-publishes the nine private GHCR images, pins their digests, synthesizes both templates
-from TypeScript CDK, and cross-compiles four Go binaries. It creates a **draft** GitHub
-release containing archives, `checksums.txt`, and the embedded `release.json` for inspection.
-Publishing the draft is a separate human action. Do not change package visibility
-to public until public distribution, including third-party redistribution rights,
-has been reviewed. Never include native authentication in the image build context.
-
-Images use `ghcr.io/conn-castle/mar/<target>`. The first release workflow creates
-these packages using its own `GITHUB_TOKEN`, so GitHub connects them to this
-repository and grants workflow access automatically. No manual package setup or
-additional publishing token is required. Let the workflow create these packages;
-publish any separate development demos outside this namespace.
-
-Before pushing, the workflow requires each destination to be absent or private.
-Each authenticated push verifies workflow write access, and the workflow checks
-package privacy afterward. GitHub omits repository metadata from package API
-responses to `GITHUB_TOKEN`, so that field is not used as a release gate.
-Releases require an organization-owned repository namespace. The checks run
-`scripts/package-release-privacy.mjs` (tests: `scripts/package-release.test.mjs`).
-Each check logs one `release_package_privacy` JSON line on stderr with `level`,
-the workflow `run_id`, `run_attempt`, `ref`, and `sha`, `stage` (`before_push`
-or `after_push`), and `reason`: INFO `private` (with `checked`, the number of
-packages) when every package passed, or ERROR `package_public`,
-`package_lookup_failed`, `owner_not_organization`, or `usage`, with the failing
-`target` and a MAR-authored `detail`. A lookup failure adds `http_status` and
-`gh_exit`, or `gh_error` when `gh` could not be run. A 404 means the package is
-absent only before the push; after the push it is a lookup failure. `gh` output
-is never echoed. A tag that is not `vMAJOR.MINOR.PATCH` (optionally with a
-prerelease suffix) stops the release with ERROR `release_tag_invalid`, reason
-`tag_not_semver`, and the same workflow identifiers.
-The old public `multi-agent-reviewer/*`
-packages and private `multi-agent-reviewer-release/*` demo packages are separate;
-existing installations continue using their embedded image references.
+artifact. A separate publishing job depends on validation and alone receives
+`id-token: write`; it runs no npm installs, Playwright or qualification commands.
+Its dependency-free publisher builds and publishes the nine digest-pinned ECR
+Public images using vendor AWS OIDC. A third job without OIDC permission consumes
+the publishing job's small JSON pins/provenance artifact by its immutable ID from
+the same workflow run. It synthesizes both templates from TypeScript CDK,
+cross-compiles four Go binaries, and prepares the small interface5 browser worker
+and original release metadata. Image payloads remain in the registry;
+packaging never rebuilds or transfers them. The GitHub release remains a **draft**
+for human inspection.
+Publication is blocked until exact binary redistribution audits/notices and the
+actual vendor account/alias/repository setup are verified. See
+[ecr-public-distribution.md](ecr-public-distribution.md) for the reviewable
+publisher template, fail-closed gate, operational blockers and cutover inventory.
+No historical private package is republished or deleted by this change.
+Never include native authentication in the image build context.
 
 For packaging an already-published set of images, `scripts/package-release.mjs`
-takes a version, an `images.json` mapping of the nine targets to GHCR digest
+takes a version, an `images.json` mapping of the nine targets to canonical ECR Public digest
 references, and a new output directory. It names every missing, extra, or invalid
 `images.json` target, refuses an existing output directory, and fails if the
 synthesized application template's `*Digest` parameters differ from the nine

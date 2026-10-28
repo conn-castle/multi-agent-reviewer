@@ -61,7 +61,7 @@ async function request(path: string, value?: unknown) {
           ) &&
           typeof value.token === "string" &&
           /^[A-Za-z0-9_-]{43}$/.test(value.token) &&
-          value.installer_interface === 4 &&
+          value.installer_interface === 5 &&
           Number.isSafeInteger(value.revision) &&
           value.revision >= 0 &&
           typeof value.created_at === "string" &&
@@ -70,7 +70,7 @@ async function request(path: string, value?: unknown) {
           typeof value.template_url === "string" &&
           /^[a-f0-9]{64}$/.test(value.release_id) &&
           /^[a-f0-9]{64}$/.test(value.worker_sha256) &&
-          /^[a-f0-9]{64}$/.test(value.bundle_sha256)
+          /^[a-f0-9]{64}$/.test(value.release_sha256)
         );
       if (path === "/api/account/installations")
         return Array.isArray(value.installations);
@@ -313,7 +313,7 @@ export default function InstallationIntro({
         param_InstallationID: release.installation_id,
         param_ReleaseID: release.release_id,
         param_WorkerSHA256: release.worker_sha256,
-        param_BundleSHA256: release.bundle_sha256,
+        param_ReleaseSHA256: release.release_sha256,
         param_AdminID: String(profile.id),
         param_SetupToken: setupToken,
         param_ExpectedAWSAccount: awsAccountId.trim(),

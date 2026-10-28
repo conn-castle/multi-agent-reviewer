@@ -1,6 +1,6 @@
 # Browser installation implementation
 
-The browser installer uses interface 4 with customer-owned AWS controls, protected setup progress and automatic account linking. Local UI and handler qualification does not establish a deployed or authenticated AWS/GitHub end-to-end result; deployment and live qualification are separate gates.
+The browser installer uses interface5 with customer-owned AWS controls, protected setup progress and automatic account linking. Local UI and handler qualification does not establish a deployed or authenticated AWS/GitHub end-to-end result; deployment and live qualification are separate gates.
 
 ## User journey
 
@@ -45,7 +45,7 @@ steps after workspace entry. The screenshot gallery groups them accordingly.
 
 The setup form uses friendly parameter labels, grouped prefilled details and
 explanations for each verification or temporary authorization value. Download
-authorization expires eight hours after issuance. For interface 4, open
+authorization expires eight hours after issuance. For interface5, open
 **ContinueSetup → Renew download access** if it expires, approve the existing
 installation and pinned release with normal MAR sign-in, and return to progress.
 The customer backend privately claims and persists the fresh eight-hour grant;
@@ -56,7 +56,11 @@ AWS resources and completed configuration.
 
 Only the current installer interface is supported. Every saved setup records its
 approved release, administrator, destination and start date when it is created.
-Retries retain those bindings; no historical installation formats are migrated.
+Retries retain those bindings. Unsupported saved interfaces and old archive-cache
+records fail explicitly; preserve their original pins/artifacts and request an
+operator-reviewed restart/migration. No historical formats are reinterpreted.
+See [ECR Public distribution](ecr-public-distribution.md) for publication blockers,
+transfer evidence, protected inventory and the required pre-cutover procedure.
 
 For AWS sign-in, the installation form supports the standard AWS console or
 IAM Identity Center (SSO). SSO asks for the AWS-hosted access portal URL and the
@@ -130,12 +134,12 @@ no separate identity service or lasting vendor download credential in customer A
 | Operation                                  | Request                                                                                                                                  | Response and authority                                                                                                                              |
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST /api/account/install/administrator`  | Signed-in same-origin request, `{login}`                                                                                                 | Public numeric GitHub user ID and login; not stored or logged as an account association                                                             |
-| `POST /api/account/install`                | Signed-in same-origin request, `{use, confirmed: true, admin_id, aws_account_id, region}`                                             | Installation ID, qualified release identity, public non-secret starter-template URL, worker/bundle checksums and eight-hour limited download bearer |
+| `POST /api/account/install`                | Signed-in same-origin request, `{use, confirmed: true, admin_id, aws_account_id, region}`                                             | Installation ID, qualified release identity, public non-secret starter-template URL, worker/release-metadata checksums and eight-hour limited download bearer |
 | `GET /api/installation-downloads/worker`   | Temporary bearer in Authorization header                                                                                                 | Five-minute private S3 object-version download URL, checksum and size                                                                               |
-| `GET /api/installation-downloads/bundle`   | Same limited bearer                                                                                                                      | Pinned private bundle object-version download URL, checksum and size                                                                                |
+| `GET /api/installation-downloads/release`   | Same limited bearer                                                                                                                      | Pinned original release.json object-version download URL, checksum and size                                                                                |
 | `POST /api/installation-downloads/profile` | Unexpired download bearer; original admin ID or public organization login. Initial preflight also supplies `connection_hash` and signed `aws_identity` headers. | Verified public profile and grant binding/expiry; optional private proof registration as described below. |
 | `POST /api/installation-downloads/connect` | Private AWS-generated setup secret and bound signed AWS identity; installation/release/private attempt IDs. | Initial-only approval for the canonical original MAR account; no credential returned. |
-| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (interface 4); later private claim secret | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry                           |
+| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (interface5); later private claim secret | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry                           |
 | `GET/POST /api/account/download-renewal`   | Normal MAR session; same-origin explicit owner approval with request/installation revisions                                              | Safe preview/status only; atomically saves one encrypted grant delivery and download ledger entry                                                   |
 
 The durable download ledger contains **MAR account, release, request time**.
@@ -250,10 +254,13 @@ workflow's native execution history (including manual renewals and queued
 bootstrap builds) and saved execution/request identities for progress, so stopped
 or timed-out work cannot look indefinitely active based on a stale progress row.
 
-The verified worker, archive and manifest are cached in a private retained control
+The verified worker and original manifest are cached in a private retained control
 bucket before endpoint deployment. Cache resume works before application Outputs
 exist. Cache does not bypass first administrator verification. Later phases use
-customer caches and do not require vendor downloads. Application/data resources,
+customer caches and customer ECR and do not require vendor downloads or public
+ECR authorization. Bootstrap alone authenticates with customer AWS credentials
+against ECR Public in us-east-1 and directly copies all nine images into regional
+customer ECR. There is no archive or OCI staging transport. Application/data resources,
 App conversion checkpoints and settings remain separate and retained.
 
 The endpoint-only application template is derived from the canonical full
@@ -276,7 +283,7 @@ returns no arbitrary environment or callback forwarding. Missing progress or a
 CREATE_COMPLETE stack never proves installed status. Only verified endpoint
 readiness permits a validated link to the existing AWS `/setup` surface.
 
-For a retained interface-4 stack, use **ContinueSetup** to inspect safe progress and
+For a retained interface5 stack, use **ContinueSetup** to inspect safe progress and
 **Resume installation** after correcting a failure. If download access expired,
 choose **Renew download access**, open the fixed MAR approval URL, confirm once
 using the existing MAR sign-in (Google remains supported), then return to progress.
@@ -337,8 +344,8 @@ Do not publish or call a fresh installation qualified from local tests alone.
   now includes the derived bootstrap template in `release.json`.
 - Prepare private material with `go run ./cmd/package-browser-release --release
 <packaged-release.json> --out <new-directory-under-.agent-layer/tmp>`.
-  The command uses the operator's registry keychain but packages no credentials.
-  It produces the worker, OCI-image bundle and checksums; it uploads nothing.
+  It produces only the worker, original release.json (at most 2 MiB), and
+  interface5 manifest/checksums; it performs no registry access or image export.
 - Generate the non-secret starter with `node scripts/browser-starter.mjs
 <new-starter.json-under-.agent-layer/tmp>`.
 - Deploy `infrastructure/installation-distribution.yaml` in the website account
@@ -346,17 +353,23 @@ Do not publish or call a fresh installation qualified from local tests alone.
   Only `bootstrap/*/starter.json` is publicly readable. Runtime object versions
   under `releases/<version>/` remain private.
 - After authorized upload and object-access/checksum validation, supply a release
-  manifest with version/release_id/template_url, `installer_interface: 4`, distribution-qualified flag and
-  worker/bundle key, immutable S3 version, SHA-256 and byte count. Set Amplify's
+  manifest with version/release_id/template_url, `installer_interface: 5`, distribution-qualified flag and
+  worker/release-metadata key, immutable S3 version, SHA-256 and byte count. Set Amplify's
   non-secret `MAR_INSTALLATION_BUCKET` and `MAR_INSTALLATION_RELEASE_PARAMETER`.
   A missing/unqualified manifest leaves the real handoff unavailable.
   Copy the interface marker from the packaged `manifest.json`; read back the
   deployed SSM release and verify that a new installation response reports
-  `installer_interface: 4` before calling the new handoff deployed. Existing
-  saved releases must keep their original interface marker or lack of one.
-- Deploy the local candidate to the existing development installation before
-  ship-pr, preserving endpoint/storage/workflow identities and all credentials.
-- In a disposable AWS account/region, capture actual AWS approval and Outputs,
+  `installer_interface: 5` before calling the new handoff deployed. Existing
+  saved releases must retain their exact original records physically. Current
+  installer actions support only interface5 and reject unsupported saved setup
+  records. Ordinary account, licensing and connection management remain available
+  for completed installations regardless of installer provenance; complete
+  the operator inventory and individual migration/restart decisions before live
+  cutover. Never silently repin them.
+- Perform live qualification only after separate authorization in an explicitly
+  inspected destination. Accounts 111122223333 and 333344445555 contain protected
+  installations/history and must remain untouched by this implementation.
+- In a separately authorized destination, capture actual AWS approval and Outputs,
   new App creation and owner sign-in, URL preservation, insufficient quota,
   denied permissions, retries, interrupted/lost browser sessions and setup
   completion. Verify existing installation behavior separately.
@@ -374,9 +387,9 @@ The AWS handoff follows the [documented quick-create URL and parameter rules](ht
 
 ### Guarded recreation after rollback
 
-A new interface-3 CloudFormation Create may replace only unused starter controls
+A new interface5 CloudFormation Create may replace only unused starter controls
 for the same installation/release/numeric administrator and unchanged stored
-worker/bundle pins. It must prove the exact prior execution absent, no identity,
+worker/release-metadata pins. It must prove the exact prior execution absent, no identity,
 cache, build/selection/checkpoint evidence, and no `MultiAgentReviewer` or
 `MarAssets` stack. Access/service/Describe errors are not absence. This refreshes
 only starter `control`, `attempt`, `progress`, `workflow`, and the initial temporary
@@ -393,10 +406,10 @@ Preserve App credentials/configuration, cache and data. Resume existing controls
 where available; support determines a recovery from that inventory. Automatic
 replacement never adopts an existing application or erases prior work.
 
-## Automatic status and one installation per AWS account (interface 4)
+## Automatic status and one installation per AWS account (interface5)
 
 Approved 2026-10-18; implemented locally, not deployed or live-qualified. New
-interface-4 releases add a required `ExpectedAWSAccount` parameter to the seven
+interface5 releases add a required `ExpectedAWSAccount` parameter to the seven
 existing prefilled values. The website requires the selected 12-digit account
 for either console or SSO sign-in. A CloudFormation Rule compares it with the
 actual account before resource creation; the worker independently uses this
@@ -419,7 +432,7 @@ regions before writing controls, with bounded parallel read-only requests. An
 MAR installation in another region blocks new setup with its stack/region and
 Continue/repair guidance; failed or incomplete inspection fails explicitly.
 
-Each interface-4 download authorization atomically provisions a separate hashed
+Each interface5 download authorization atomically provisions a separate hashed
 status-only credential, derived with a domain-separated SHA-256 calculation.
 The derived value cannot download artifacts, look up profiles, renew downloads,
 link accounts, check licensing or start a trial. Download expiry does not expire

@@ -10,6 +10,10 @@ import urllib.error
 from botocore.exceptions import ClientError
 
 
+class UnsupportedInstallerError(RuntimeError):
+    pass
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_args, **_kwargs):
         return None
@@ -17,9 +21,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def get_worker():
     cache = None
+    cache_present = False
     try:
         result = boto3.client("ssm").get_parameter(Name="/multi-agent-reviewer/setup/cache", WithDecryption=True)
-        cache = json.loads(result["Parameter"]["Value"])
+        cache_present = True
+        try:
+            cache = json.loads(result["Parameter"]["Value"])
+        except (ValueError, TypeError, KeyError):
+            raise UnsupportedInstallerError("Malformed saved installer cache; preserve AWS state and request an operator-reviewed restart/migration to interface5") from None
     except ClientError as error:
         if error.response["Error"]["Code"] != "ParameterNotFound":
             raise
@@ -39,9 +48,9 @@ def get_worker():
             if override.get("expires_at", 0) > time.time():
                 os.environ["MAR_DOWNLOAD_TOKEN"] = override["token"]
     expected = os.environ["MAR_WORKER_SHA256"]
-    if cache:
-        if cache["Release"] != os.environ["MAR_RELEASE_ID"] or cache["WorkerSHA"] != expected:
-            raise RuntimeError("cached worker does not match AWS approval")
+    if cache_present:
+        if not isinstance(cache, dict) or cache.get("InstallerInterface") != 5 or cache.get("Bucket") != os.environ["MAR_INSTALL_CACHE_BUCKET"] or cache.get("Release") != os.environ["MAR_RELEASE_ID"] or cache.get("WorkerSHA") != expected or not isinstance(cache.get("WorkerKey"), str) or not cache["WorkerKey"].strip():
+            raise UnsupportedInstallerError("Unsupported or mismatched cached worker; preserve AWS state and request an operator-reviewed restart/migration to interface5")
         response = boto3.client("s3").get_object(Bucket=cache["Bucket"], Key=cache["WorkerKey"],
                                                 ExpectedBucketOwner=os.environ["MAR_EXPECTED_ACCOUNT"])["Body"]
     else:
@@ -79,6 +88,8 @@ try:
     get_worker()
 except Exception as error:
     failure = {"event": "browser_worker_download_failed", "error_type": type(error).__name__}
+    if isinstance(error, UnsupportedInstallerError):
+        failure["message"] = "Unsupported or mismatched saved installer cache. Preserve all AWS state and request an operator-reviewed restart/migration to interface5; do not repin the release."
     if isinstance(error, urllib.error.HTTPError):
         failure["http_status"] = error.code
         # Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.

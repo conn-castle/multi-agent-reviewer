@@ -6,16 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/empty"
-	"github.com/google/go-containerregistry/pkg/v1/layout"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 )
 
 func TestBootstrapCompletionRequiresExactOwnedInventory(t *testing.T) {
@@ -42,40 +37,6 @@ func TestBootstrapCompletionRequiresExactOwnedInventory(t *testing.T) {
 		t.Fatal("verified bootstrap not recognized")
 	}
 }
-func TestBrowserImageCacheRequiresPinnedPlatformAndDigest(t *testing.T) {
-	root := t.TempDir()
-	image, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{Architecture: "amd64", OS: "linux"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path, err := layout.Write(filepath.Join(root, "management"), empty.Index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = path.AppendImage(image); err != nil {
-		t.Fatal(err)
-	}
-	hash, _ := image.Digest()
-	source := "ghcr.io/owner/mar/management@" + hash.String()
-	if _, err = readCachedImage(root, "management", source); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = readCachedImage(root, "management", "ghcr.io/owner/mar/management@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
-		t.Fatal("wrong digest accepted")
-	}
-	other, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{Architecture: "arm64", OS: "linux"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = path.AppendImage(other); err != nil {
-		t.Fatal(err)
-	}
-	hash, _ = other.Digest()
-	if _, err = readCachedImage(root, "management", "ghcr.io/owner/mar/management@"+hash.String()); err == nil {
-		t.Fatal("wrong runtime platform accepted")
-	}
-}
-
 func TestBrowserBootstrapJoinsItsInProgressApplicationWithoutCreatingResources(t *testing.T) {
 	b := testBundle()
 	b.BootstrapTemplate = []byte(`{"Resources":{"Management":{"Type":"AWS::Lambda::Function"}}}`)

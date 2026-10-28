@@ -46,7 +46,7 @@ export function renewalProof(downloadHash: string) {
     .update("mar-download-renewal-v1\0" + downloadHash)
     .digest("base64url");
 }
-// Durable verifier written only with an interface-4 launch grant, never with a
+// Durable verifier written only with an interface5 launch grant, never with a
 // renewed one, so each AWS Create keeps its original proof. It authorizes
 // nothing except asking the owner to approve a renewal.
 export function renewalVerifierChange(
@@ -193,10 +193,19 @@ export class DownloadRenewals {
         "This download request is not associated with your MAR account.",
       );
     if (
+      installation?.data.release &&
+      installation.data.release.installer_interface !== 5
+    )
+      reject(
+        409,
+        "unsupported_installer_interface",
+        "This saved setup uses an unsupported installer. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; do not repin this release.",
+      );
+    if (
       installation.data.status !== "unlinked" ||
       !installation.data.release ||
       installation.data.release.release_id !== saved.data.release ||
-      installation.data.release.installer_interface !== 4
+      installation.data.release.installer_interface !== 5
     )
       reject(
         409,

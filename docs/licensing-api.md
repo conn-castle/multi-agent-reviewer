@@ -107,7 +107,7 @@ telemetry or usage-upload endpoint is proposed.
 
 ## Approved installation status reporting
 
-Approved 2026-10-18: interface-4 browser installations may additionally send a
+Approved 2026-10-18: interface5 browser installations may additionally send a
 bounded installation stage, observation timestamp and monotonic progress version,
 bound to their saved installation and release. This adds no customer login,
 vendor AWS role or licensing-key scope. A distinct status-only capability is
@@ -136,7 +136,7 @@ own.
 The customer reports once a minute during installation, retries outages without
 blocking deployment, and stops after acknowledged AWS completion. Terminal AWS
 completion does not imply provider readiness or licensing connection. See
-[browser installation](browser-installation.md#automatic-status-and-one-installation-per-aws-account-interface-4)
+[browser installation](browser-installation.md#automatic-status-and-one-installation-per-aws-account-interface5)
 for uniqueness, ordering, stale display and cleanup constraints.
 This is an explicitly approved exception to the earlier outbound boundary;
 periodic review telemetry remains outside it.
@@ -481,7 +481,7 @@ authorization and secret exposure; a mockup cannot establish those guarantees.
 ## Temporary download renewal
 
 This is separate from installation linking: it creates no Clerk key, license
-association, trial or use change. Only interface-4 installations can renew. A
+association, trial or use change. Only interface5 installations can renew. A
 customer backend registers `POST /api/installation-downloads/renewal` with exactly
 `{request_id, installation_id, release_id, claim_digest, renewal_proof}`. The request UUID is random version 4 and public (private SSM reservation keys
 remain deterministic);
@@ -519,7 +519,7 @@ caller dependency.
 The fixed approval URL is `/account/download-renewal?id=<request UUID>`, without
 bearer, customer URL or return_to. Existing MAR sign-in is sufficient, including
 Google. GET `/api/account/download-renewal?id=...` returns a safe preview only to
-the saved owner/account of the unlinked, pinned interface-4 installation. POST
+the saved owner/account of the unlinked, pinned interface5 installation. POST
 requires same origin and `{request_id, revision, installation_revision,
 confirmed:true}` (optional `deny:true`). Approval verifies current ownership,
 unlinked status, exact saved release and current distribution readiness.

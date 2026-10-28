@@ -172,10 +172,19 @@ export async function handleInstallationStatus(
         `installation/${credential.data.installation}`,
       );
       if (
+        installation?.data.release &&
+        installation.data.release.installer_interface !== 5
+      )
+        reject(
+          409,
+          "unsupported_installer_interface",
+          "This saved setup uses an unsupported installer. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; do not repin this release.",
+        );
+      if (
         !installation ||
         installation.data.status === "removed" ||
         installation.data.release?.release_id !== credential.data.release ||
-        installation.data.release.installer_interface !== 4
+        installation.data.release.installer_interface !== 5
       )
         reject(
           403,

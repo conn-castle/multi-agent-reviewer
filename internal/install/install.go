@@ -98,11 +98,9 @@ func prefixed(target string, err error) error {
 var accountPattern = regexp.MustCompile(`^[0-9]{12}$`)
 
 type Options struct {
-	Profile, Region, Account      string
-	ReleaseUsername, ReleaseToken string
-	Yes                           bool
-	ImageDirectory                string
-	bootstrap, browser            bool
+	Profile, Region, Account string
+	Yes                      bool
+	bootstrap, browser       bool
 }
 
 func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
@@ -228,10 +226,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if existing == nil {
 		fmt.Fprintln(out, "MAR shares Lambda capacity with other account functions. Background status work can queue; an optional concurrency quota increase improves throughput.")
 	}
-	sourceAuth, err := releaseAuth(opts.ReleaseUsername, opts.ReleaseToken)
-	if err != nil {
-		return err
-	}
+	var sourceAuth authn.Authenticator
 	sourceRepository := ""
 	if opts.browser && !opts.bootstrap {
 		if assetsStack == nil {
@@ -255,18 +250,20 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 			return err
 		}
 	}
+	if sourceRepository == "" {
+		sourceAuth, err = publicECRAuthenticator(ctx, cfg)
+		if err != nil {
+			return err
+		}
+	}
 	images := map[string]v1.Image{}
 	for _, target := range Targets {
 		fmt.Fprintln(out, "Checking release image", target)
-		if opts.ImageDirectory != "" {
-			images[target], err = readCachedImage(opts.ImageDirectory, target, b.Images[target])
-		} else {
-			source := b.Images[target]
-			if sourceRepository != "" {
-				source = sourceRepository + "@" + strings.Split(source, "@")[1]
-			}
-			images[target], err = readImage(ctx, source, sourceAuth)
+		source := b.Images[target]
+		if sourceRepository != "" {
+			source = sourceRepository + "@" + strings.Split(source, "@")[1]
 		}
+		images[target], err = readImage(ctx, source, sourceAuth)
 		if err != nil {
 			return prefixed(target, err)
 		}

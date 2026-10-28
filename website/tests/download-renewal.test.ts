@@ -72,7 +72,7 @@ test(
       await new DynamoAccountStore(client, table).workspace("google-owner")
     ).account;
     const release: InstallationRelease = {
-      installer_interface: 4,
+      installer_interface: 5,
       version: "v1.2.3",
       qualified: true,
       release_id: "a".repeat(64),
@@ -84,7 +84,7 @@ test(
           sha256: "b".repeat(64),
           bytes: 100,
         },
-        bundle: {
+        release: {
           key: "releases/v1.2.3/bundle",
           version: "bundle",
           sha256: "c".repeat(64),
@@ -315,6 +315,33 @@ finally:
       (await machine({ request_id: id, claim_secret: secret })).status,
       202,
     );
+    const originalSetup = (await store.get<Installation>(
+      `installation/${launch.installation_id}`,
+    ))!;
+    await store.save([
+      change(
+        originalSetup.pk,
+        {
+          ...originalSetup.data,
+          release: {
+            ...originalSetup.data.release!,
+            installer_interface: 4,
+          } as unknown as InstallationRelease,
+        },
+        originalSetup,
+      ),
+    ]);
+    const retiredSetup = (await store.get<Installation>(originalSetup.pk))!;
+    const retiredRenewal = await previewOf(id);
+    assert.equal(retiredRenewal.status, 409);
+    assert.equal(
+      (await retiredRenewal.json()).error,
+      "unsupported_installer_interface",
+    );
+    assert.deepEqual(await store.get(originalSetup.pk), retiredSetup);
+    await store.save([
+      change(originalSetup.pk, originalSetup.data, retiredSetup),
+    ]);
     const preview = await (await previewOf(id)).json();
     const approval = {
       request_id: id,

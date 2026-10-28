@@ -16,12 +16,12 @@ export type ReleaseArtifact = {
   bytes: number;
 };
 export type InstallationRelease = {
-  installer_interface: 4;
+  installer_interface: 5;
   version: string;
   release_id: string;
   template_url: string;
   qualified: boolean;
-  artifacts: { worker: ReleaseArtifact; bundle: ReleaseArtifact };
+  artifacts: { worker: ReleaseArtifact; release: ReleaseArtifact };
 };
 export type DownloadAuthorization = {
   account: string;
@@ -75,12 +75,17 @@ const digest = (token: string) =>
 export function validRelease(release: InstallationRelease): boolean {
   if (
     !release.qualified ||
-    release.installer_interface !== 4 ||
+    release.installer_interface !== 5 ||
     !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(release.version) ||
     !/^[a-f\d]{64}$/.test(release.release_id)
   )
     return false;
-  const url = new URL(release.template_url);
+  let url: URL;
+  try {
+    url = new URL(release.template_url);
+  } catch {
+    return false;
+  }
   if (
     url.protocol !== "https:" ||
     url.username ||
@@ -91,7 +96,12 @@ export function validRelease(release: InstallationRelease): boolean {
     !url.hostname.endsWith(".amazonaws.com")
   )
     return false;
-  return [release.artifacts.worker, release.artifacts.bundle].every(
+  if (
+    !release.artifacts ||
+    Object.keys(release.artifacts).sort().join(",") !== "release,worker"
+  )
+    return false;
+  return [release.artifacts.worker, release.artifacts.release].every(
     (a) =>
       a &&
       typeof a.key === "string" &&
@@ -102,7 +112,7 @@ export function validRelease(release: InstallationRelease): boolean {
       /^[a-f\d]{64}$/.test(a.sha256) &&
       Number.isSafeInteger(a.bytes) &&
       a.bytes > 0 &&
-      a.bytes <= 40 * 1024 ** 3,
+      a.bytes <= (a === release.artifacts.release ? 2 : 128) * 1024 ** 2,
   );
 }
 export async function handleInstallationDownload(
@@ -181,6 +191,12 @@ export async function handleInstallationDownload(
             404,
             "installation_not_found",
             "This installation is not associated with your MAR account.",
+          );
+        if (saved.data.release?.installer_interface !== 5)
+          throw new AccountError(
+            409,
+            "unsupported_installer_interface",
+            "This saved setup uses an unsupported installer. Preserve its AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; its release cannot be repinned.",
           );
         if (saved.data.status === "removed")
           throw new AccountError(
@@ -307,7 +323,7 @@ export async function handleInstallationDownload(
         template_url: release.template_url,
         installer_interface: release.installer_interface,
         worker_sha256: release.artifacts.worker.sha256,
-        bundle_sha256: release.artifacts.bundle.sha256,
+        release_sha256: release.artifacts.release.sha256,
         revision: existing?.version ?? 0,
         created_at: existing ? existing.data.createdAt : requestedAt,
         selection: selection ?? null,
@@ -316,8 +332,8 @@ export async function handleInstallationDownload(
     const kind =
       path === "/api/installation-downloads/worker"
         ? "worker"
-        : path === "/api/installation-downloads/bundle"
-          ? "bundle"
+        : path === "/api/installation-downloads/release"
+          ? "release"
           : null;
     const profile = path === "/api/installation-downloads/profile";
     if (
@@ -340,6 +356,12 @@ export async function handleInstallationDownload(
         message:
           "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup) is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration. If retained controls report work or cannot prove the prior execution absent, preserve them and ask MAR support to inspect /multi-agent-reviewer/setup/control.execution plus identity/cache/build/selection and MultiAgentReviewer/MarAssets; do not delete setup/*.",
       });
+    if (saved.release?.installer_interface !== 5)
+      throw new AccountError(
+        409,
+        "unsupported_installer_interface",
+        "This saved authorization uses an unsupported installer. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; its release cannot be repinned.",
+      );
     if (!validRelease(saved.release))
       throw new Error("Saved installation release is invalid.");
     if (profile) {

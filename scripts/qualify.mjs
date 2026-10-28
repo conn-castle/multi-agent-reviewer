@@ -18,7 +18,7 @@ function candidateHash() {
   if(files.status!==0) fail('candidate_unidentified','Cannot identify candidate files');
   const hash=createHash('sha256');
   for(const file of [...new Set(files.stdout.split('\0').filter(Boolean))].sort()) {
-    if(!/^(browser-tests\/|website\/|cmd\/|internal\/|schemas\/|docker\/|infrastructure\/|scripts\/|fixtures\/|compose|go\.|\.github\/)/.test(file)) continue;
+    if(!/^(config\/|docs\/redistribution\/|browser-tests\/|website\/|cmd\/|internal\/|schemas\/|docker\/|infrastructure\/|scripts\/|fixtures\/|compose|go\.|\.github\/)/.test(file)) continue;
     hash.update(file+'\0');
     try { hash.update('present\0').update(readFileSync(join(root,file))); }
     catch(error) {
@@ -115,7 +115,7 @@ try {
     run('vet','go',['vet','./...']);
     // The opt-in live lifecycle test is excluded from default builds.
     run('vet-live','go',['vet','-tags','live','./internal/install']);
-    run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs']);
+    run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs','scripts/public-release.test.mjs']);
     run('management-browser','npm',['test','--prefix','browser-tests']);
   } else if(mode==='native-corpus') {
     requireEnv('MAR_QUALIFICATION_MODEL','MAR_QUALIFICATION_REASONING','MAR_QUALIFICATION_AUTH');

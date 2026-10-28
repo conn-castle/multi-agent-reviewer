@@ -50,9 +50,12 @@ def read(key):
     value = result["Parameter"]["Value"]
     if len(value) > 4096:
         raise RuntimeError("Installer state is invalid")
-    decoded = json.loads(value)
+    try:
+        decoded = json.loads(value)
+    except (ValueError, TypeError):
+        raise RuntimeError("Invalid saved installer state; preserve all AWS state and request an operator-reviewed restart/migration; do not repin the release") from None
     if decoded is None:
-        raise RuntimeError("Installer state is invalid")
+        raise RuntimeError("Invalid saved installer state; preserve all AWS state and request an operator-reviewed restart/migration; do not repin the release")
     return decoded
 
 
@@ -81,9 +84,19 @@ def progress(phase, message, release, **extra):
     print(json.dumps({"event": "installer_progress_updated", "phase": phase, "updated": updated}), file=sys.stderr)
 
 
+def validate_control(value):
+    # Present state is never absence, even for falsy JSON values. Validate the
+    # fields consumed by the packaged handlers before they can write or start.
+    fields = ["installation", "release", "execution", "setup_digest", "progress_url", "worker_sha256", "release_sha256"]
+    if not isinstance(value, dict) or value.get("installer_interface") != 5 or any(not isinstance(value.get(key), str) or not value[key] for key in fields) or type(value.get("admin")) is not int:
+        raise RuntimeError("Unsupported installer approval or saved controls; preserve all AWS state and request an operator-reviewed restart/migration to interface5; do not repin the release")
+
+
 def control():
     value = read("control")
-    if not value or value["installation"] != os.environ["MAR_INSTALLATION_ID"] or value["release"] != os.environ["MAR_RELEASE_ID"] or value["admin"] != int(os.environ["MAR_INITIAL_ADMIN_ID"]):
+    if value is not None:
+        validate_control(value)
+    if value is None or value["installation"] != os.environ["MAR_INSTALLATION_ID"] or value["release"] != os.environ["MAR_RELEASE_ID"] or value["admin"] != int(os.environ["MAR_INITIAL_ADMIN_ID"]):
         raise RuntimeError("Frozen installation approval does not match these controls")
     return value
 

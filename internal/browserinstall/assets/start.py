@@ -18,9 +18,9 @@ WORK_EVIDENCE = ["identity", "cache", "execution", "build", "selection", "bootst
 
 
 def replacement_allowed(previous, proposed):
-    if not isinstance(previous, dict) or any(previous.get(key) != proposed.get(key) for key in ["installation", "release", "admin"]):
+    if not isinstance(previous, dict) or previous.get("installer_interface") != 5 or any(previous.get(key) != proposed.get(key) for key in ["installation", "release", "admin"]):
         return False
-    if any(key in previous and previous[key] != proposed.get(key) for key in ["worker_sha256", "bundle_sha256"]):
+    if any(previous.get(key) != proposed.get(key) for key in ["worker_sha256", "release_sha256"]):
         return False
     prior = previous.get("execution", "")
     prefix = os.environ["MAR_INSTALL_WORKFLOW"].replace(":stateMachine:", ":execution:") + ":"
@@ -133,9 +133,19 @@ def handler(event, _context):
         respond(event, "SUCCESS")
         return
     properties = event["ResourceProperties"]
+    try:
+        previous = read("control")
+        if previous is not None:
+            validate_control(previous)
+    except RuntimeError:
+        respond(event, "FAILED", "Unsupported installer approval or saved controls could not be read or validated. Preserve all AWS state; inspect saved controls and SSM permissions, and request an operator-reviewed restart/migration to interface5; do not delete controls or repin the release.")
+        return
+    if any(not re.fullmatch(r"[a-f0-9]{64}", properties.get(key, "")) for key in ["WorkerSHA256", "ReleaseSHA256"]):
+        respond(event, "FAILED", "Unsupported installer approval or saved controls. Preserve all AWS state and request an operator-reviewed restart/migration to interface5; do not repin the release.")
+        return
     if event["RequestType"] == "Update":
         old = event.get("OldResourceProperties", {})
-        if any(properties.get(key) != old.get(key) for key in ["Release", "Administrator", "InstallationID", "DownloadToken", "SetupToken", "WorkerSHA256", "BundleSHA256"]):
+        if any(properties.get(key) != old.get(key) for key in ["Release", "Administrator", "InstallationID", "DownloadToken", "SetupToken", "WorkerSHA256", "ReleaseSHA256"]):
             respond(event, "FAILED", "Installation approval is immutable. Resume through ContinueSetup; a stack update cannot replace its administrator, release or authorizations.")
             return
         c = control()
@@ -153,11 +163,11 @@ def handler(event, _context):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request):
             respond(event, "FAILED", "Invalid installation request identity")
             return
-        proposed = {"installation": properties["InstallationID"], "release": properties["Release"],
+        proposed = {"installer_interface": 5, "installation": properties["InstallationID"], "release": properties["Release"],
             "admin": int(properties["Administrator"]), "execution": execution_arn("bootstrap-" + request),
             "setup_digest": digest(properties["SetupToken"]), "progress_url": os.environ["MAR_PROGRESS_URL"],
             "renewal_proof": renewal_proof(properties["DownloadToken"]),
-            **{key: properties[field] for key, field in [("worker_sha256", "WorkerSHA256"), ("bundle_sha256", "BundleSHA256")] if field in properties}}
+            **{key: properties[field] for key, field in [("worker_sha256", "WorkerSHA256"), ("release_sha256", "ReleaseSHA256")]}}
         if read("control") is None and (any(read(key) is not None for key in ["attempt", "progress", "workflow", "download-authorization"]) or not no_work(proposed)):
             respond(event, "FAILED", retained_guidance())
             return

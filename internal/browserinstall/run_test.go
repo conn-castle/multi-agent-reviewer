@@ -1,7 +1,6 @@
 package browserinstall
 
 import (
-	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -12,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -190,7 +190,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
 	token := strings.Repeat("s", 43)
 	identity := `{"account":"123456789012","region":"us-east-1","admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + release + `"}`
-	cache := `{"Bucket":"customer-cache","Release":"` + release + `","WorkerSHA":"` + strings.Repeat("b", 64) + `","WorkerKey":"worker","ManifestKey":"release.json","BundleKey":"bundle.tar","BundleSHA":"` + strings.Repeat("c", 64) + `"}`
+	cache := `{"InstallerInterface":5,"Bucket":"control-cache","Release":"` + release + `","WorkerSHA":"` + strings.Repeat("b", 64) + `","WorkerKey":"worker","ManifestKey":"release.json","ReleaseSHA":"` + strings.Repeat("c", 64) + `"}`
 	values := map[string]string{
 		"/multi-agent-reviewer/setup/identity":         identity,
 		"/multi-agent-reviewer/setup/control":          `{"installation":"` + installation + `","release":"` + release + `"}`,
@@ -263,7 +263,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	t.Setenv("MAR_INSTALL_EXECUTION", "")
 	t.Setenv("AWS_MAX_ATTEMPTS", "1")
 	start := time.Now()
-	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}})
+	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	}
 	for _, phase := range []string{"connecting_github", "confirm_installation", "completing", "complete"} {
 		values["/multi-agent-reviewer/setup/progress"] = `{"phase":"` + phase + `","message":"Retained progress","release":"` + release + `"}`
-		if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
+		if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
 			t.Fatal(err)
 		}
 		if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
@@ -288,7 +288,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	}
 	values["/multi-agent-reviewer/setup/progress"] = `{"phase":"failed","message":"Installation stopped","release":"` + release + `"}`
 	values["/multi-agent-reviewer/setup/github-connected"] = `"` + release + `"`
-	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
+	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
@@ -324,7 +324,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	// workflow records paused; a successful cached Resume must repair that
 	// status while retaining completed GitHub setup and the original approval.
 	values["/multi-agent-reviewer/setup/progress"] = `{"phase":"paused","message":"Build stopped; resume setup","release":"` + release + `"}`
-	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "resume-frozen"}}); err != nil {
+	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "resume-frozen"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
@@ -337,7 +337,22 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 		t.Fatal("public cache resume renewed expired 24-hour setup authority")
 	}
 	values["/multi-agent-reviewer/setup/attempt"] = originalAttempt
-	approved := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}
+	approved := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}
+	for _, old := range []string{
+		strings.Replace(cache, `"InstallerInterface":5,`, "", 1),
+		strings.Replace(cache, `"InstallerInterface":5`, `"InstallerInterface":4`, 1),
+		strings.TrimSuffix(cache, "}") + `,"BundleKey":"historical/bundle.tar"}`,
+	} {
+		values["/multi-agent-reviewer/setup/cache"] = old
+		err := Run(context.Background(), approved)
+		if err == nil || !strings.Contains(err.Error(), "unsupported saved installation cache") || !strings.Contains(err.Error(), "restart/migration") {
+			t.Fatalf("old cache silently adopted: %v", err)
+		}
+		if values["/multi-agent-reviewer/setup/cache"] != old || values["/multi-agent-reviewer/setup/identity"] != identity {
+			t.Fatal("unsupported saved state was rewritten")
+		}
+	}
+	values["/multi-agent-reviewer/setup/cache"] = cache
 	retained := map[string]string{}
 	for key, value := range values {
 		if !strings.HasSuffix(key, "/progress") && !strings.HasSuffix(key, "/attempt") && !strings.Contains(key, "/bootstrap-result/") && !strings.HasSuffix(key, "/bootstrap-outcome") {
@@ -430,18 +445,16 @@ type releaseTransport func(*http.Request) (*http.Response, error)
 
 func (f releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *testing.T) {
+func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T) {
 	directory := t.TempDir()
 	t.Setenv("TMPDIR", directory)
-	var archive bytes.Buffer
-	writer := tar.NewWriter(&archive)
 	parameters := map[string]any{}
 	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
 		parameters[key] = map[string]string{"Type": "String"}
 	}
 	images := map[string]string{}
 	for _, target := range install.Targets {
-		images[target] = "ghcr.io/example/" + target + "@sha256:" + strings.Repeat("b", 64)
+		images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("b", 64)
 		parts := strings.Split(target, "-")
 		for i, p := range parts {
 			parts[i] = strings.ToUpper(p[:1]) + p[1:]
@@ -451,10 +464,7 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters})
 	bundle := install.Bundle{Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template}
 	body, _ := json.Marshal(bundle)
-	writer.WriteHeader(&tar.Header{Name: "release.json", Mode: 0600, Size: int64(len(body)), Typeflag: tar.TypeReg})
-	writer.Write(body)
-	writer.Close()
-	sum := sha256.Sum256(archive.Bytes())
+	sum := sha256.Sum256(body)
 	checksum := hex.EncodeToString(sum[:])
 	release := bundle.ID()
 	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
@@ -483,9 +493,11 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 			}
 			if input.Name == "/multi-agent-reviewer/setup/attempt" && !allowAttempt {
 				attempted = true
-				archives, _ := filepath.Glob(filepath.Join(directory, "mar-browser-*", "bundle.tar"))
-				if len(archives) != 0 {
-					t.Errorf("large archive still occupies disk after extraction: %v", archives)
+				manifests, _ := filepath.Glob(filepath.Join(directory, "mar-browser-*", "release.json"))
+				if len(manifests) != 1 {
+					t.Errorf("expected verified metadata before saving setup checkpoint, got %v", manifests)
+				} else if raw, err := os.ReadFile(manifests[0]); err != nil || !bytes.Equal(raw, body) {
+					t.Error("setup checkpoint preceded verified release metadata")
 				}
 				w.WriteHeader(400)
 				fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
@@ -508,7 +520,7 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 		}
 		if r.Method == "GET" {
 			cachedGets++
-			w.Write(archive.Bytes())
+			w.Write(body)
 			return
 		}
 		r.ParseForm()
@@ -532,40 +544,43 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 	http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == "multiagentreviewer.com" {
 			downloads++
-			raw, _ := json.Marshal(downloadGrant{URL: "https://release.s3.amazonaws.com/bundle.tar", SHA256: checksum, Bytes: int64(archive.Len())})
+			raw, _ := json.Marshal(downloadGrant{URL: "https://release.s3.amazonaws.com/release.json", SHA256: checksum, Bytes: int64(len(body))})
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(raw)), Header: make(http.Header)}, nil
 		}
 		if r.URL.Host == "release.s3.amazonaws.com" {
-			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(archive.Bytes())), Header: make(http.Header)}, nil
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}, nil
 		}
 		return original.RoundTrip(r)
 	})
-	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), BundleSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
-	if uploads != 3 {
-		t.Fatalf("worker, manifest and verified archive not cached before endpoint deployment: uploads=%d", uploads)
+	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	if uploads != 2 {
+		t.Fatalf("worker and manifest not cached before endpoint deployment: uploads=%d", uploads)
 	}
 	var early Cache
-	if json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/cache"]), &early) != nil || early.BundleSHA != checksum || early.BundleKey == "" {
+	if json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/cache"]), &early) != nil || early.ReleaseSHA != checksum || early.ManifestKey == "" || early.InstallerInterface != 5 {
 		t.Fatal("early verified cache missing")
 	}
+	if err == nil || !attempted {
+		t.Fatalf("first bootstrap did not reach the expected checkpoint failure: %v", err)
+	}
 	attempted = false
-	err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), BundleSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
-	if cachedGets != 1 || downloads != 1 || uploads != 3 {
+	err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	if cachedGets != 1 || downloads != 1 || uploads != 2 {
 		t.Fatalf("pre-app cache resume redownloaded or replaced material: cachegets=%d downloads=%d uploads=%d", cachedGets, downloads, uploads)
 	}
 	if err == nil || !attempted {
-		t.Fatalf("did not reach expected post-extraction failure: %v", err)
+		t.Fatalf("did not reach expected post-metadata checkpoint failure: %v", err)
 	}
 	files, _ := filepath.Glob(filepath.Join(directory, "mar-browser-*"))
 	if len(files) != 0 {
-		t.Fatalf("failed bootstrap retained private archive/extraction: %v", files)
+		t.Fatalf("failed bootstrap retained temporary release metadata: %v", files)
 	}
 	if values["/multi-agent-reviewer/license/installation"] != installation {
 		t.Fatal("failure changed frozen identity")
 	}
 	allowAttempt = true
 	t.Setenv("MAR_INSTALL_EXECUTION", "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:bootstrap-request-id")
-	err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), BundleSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
 	if err == nil || !strings.Contains(err.Error(), "10 available") {
 		t.Fatalf("fixture did not reach quota rejection: %v", err)
 	}
@@ -611,12 +626,12 @@ func TestDownloadAuthorizationFailuresClassifyHTTPStatus(t *testing.T) {
 			calls := 0
 			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
-				if r.URL.String() != vendorOrigin+"/api/installation-downloads/bundle" || r.Header.Get("Authorization") != "Bearer "+token {
+				if r.URL.String() != vendorOrigin+"/api/installation-downloads/release" || r.Header.Get("Authorization") != "Bearer "+token {
 					t.Fatal("unexpected authorization request")
 				}
 				return &http.Response{StatusCode: status, Header: http.Header{"Location": {"https://attacker.invalid/"}}, Body: io.NopCloser(strings.NewReader("secret-bearing upstream exception " + token))}, nil
 			})
-			err := downloadBundle(context.Background(), token, strings.Repeat("a", 64), filepath.Join(t.TempDir(), "bundle.tar"))
+			err := downloadRelease(context.Background(), token, strings.Repeat("a", 64), filepath.Join(t.TempDir(), "release.json"))
 			if err == nil {
 				t.Fatal("failed authorization accepted")
 			}

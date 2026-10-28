@@ -86,11 +86,60 @@ class Controls(unittest.TestCase):
         self.http = patch.object(self.starter.urllib.request,"urlopen").start()
         self.addCleanup(patch.stopall)
         self.http.return_value.__enter__.return_value.status = 200
-        self.event = {"RequestType":"Create","RequestId":"request-id","ResponseURL":"https://callback.invalid/","StackId":"stack","LogicalResourceId":"Installation", "ResourceProperties":{"Release":"a"*64,"Administrator":"77","InstallationID":self.env["MAR_INSTALLATION_ID"],"SetupToken":"s"*43,"DownloadToken":"d"*43}}
+        self.event = {"RequestType":"Create","RequestId":"request-id","ResponseURL":"https://callback.invalid/","StackId":"stack","LogicalResourceId":"Installation", "ResourceProperties":{"WorkerSHA256":"b"*64,"ReleaseSHA256":"c"*64,"Release":"a"*64,"Administrator":"77","InstallationID":self.env["MAR_INSTALLATION_ID"],"SetupToken":"s"*43,"DownloadToken":"d"*43}}
 
     def create(self):
         self.starter.handler(self.event,None)
         return self.starter.control()
+
+    def test_old_saved_control_is_rejected_and_preserved_without_start_or_repin(self):
+        self.create()
+        key = self.starter.PREFIX + "control"
+        old = json.loads(self.aws.parameters[key])
+        old.pop("installer_interface")
+        old["bundle_sha256"] = old.pop("release_sha256")
+        self.aws.parameters[key] = json.dumps(old)
+        before = copy.deepcopy(self.aws.parameters)
+        self.starter.handler(self.event, None)
+        response = json.loads(self.http.call_args[0][0].data)
+        self.assertEqual(response["Status"], "FAILED")
+        self.assertIn("Unsupported installer", response["Reason"])
+        self.assertIn("restart/migration", response["Reason"])
+        self.assertEqual(self.aws.parameters, before)
+
+    def test_malformed_saved_controls_fail_public_handlers_without_writes_or_start(self):
+        self.create()
+        original = copy.deepcopy(self.aws.parameters)
+        key = self.starter.PREFIX + "control"
+        valid = json.loads(original[key])
+        malformed = ["[]", "[1]", '""', '"retained"', "0", "1", "false", "true", "null", "{", "{}", '{"installer_interface":5}']
+        for field in ["installation", "release", "admin", "execution", "setup_digest", "progress_url", "worker_sha256", "release_sha256"]:
+            missing = dict(valid)
+            missing.pop(field)
+            malformed.append(json.dumps(missing))
+            wrong_type = dict(valid)
+            wrong_type[field] = None
+            malformed.append(json.dumps(wrong_type))
+        for raw in malformed:
+            for operation in ["Create", "Update", "prepare"]:
+                with self.subTest(raw=raw, operation=operation):
+                    self.aws.parameters = copy.deepcopy(original)
+                    self.aws.parameters[key] = raw
+                    before = copy.deepcopy(self.aws.parameters)
+                    starts = list(self.aws.starts)
+                    with patch.object(self.aws, "put_parameter", side_effect=AssertionError("malformed controls must not write")), patch.object(self.aws, "start_execution", side_effect=AssertionError("malformed controls must not start")):
+                        if operation == "prepare":
+                            with self.assertRaisesRegex(RuntimeError, "preserve.*AWS state.*restart/migration"):
+                                self.modules["preflight"].handler({"operation":"prepare", "input":{}, "execution":valid["execution"]}, None)
+                        else:
+                            event = {**self.event, "RequestType":operation, "OldResourceProperties":dict(self.event["ResourceProperties"])}
+                            self.starter.handler(event, None)
+                            response = json.loads(self.http.call_args.args[0].data)
+                            self.assertEqual(response["Status"], "FAILED")
+                            self.assertIn("preserve", response["Reason"].lower())
+                            self.assertIn("restart/migration", response["Reason"])
+                    self.assertEqual(before, self.aws.parameters)
+                    self.assertEqual(starts, self.aws.starts)
 
     def test_account_wide_legacy_installation_blocks_new_controls_and_permission_failure_is_explicit(self):
         self.aws.describe_regions = lambda **kwargs: {"Regions": [{"RegionName":"us-east-1"},{"RegionName":"us-east-2"}]}
@@ -446,7 +495,7 @@ class Controls(unittest.TestCase):
         for evidence in ["running","failed_execution","uncertain","identity","cache","selection","build","application","ssm_error","cfn_error","pins","admin","release","installation"]:
             with self.subTest(evidence=evidence):
                 self.aws.parameters={};self.aws.executions={};self.aws.application=False;self.aws.starts=[]
-                self.event["RequestId"]="original";self.event["ResourceProperties"].update(WorkerSHA256="b"*64,BundleSHA256="c"*64,Administrator="77",Release="a"*64,InstallationID=self.env["MAR_INSTALLATION_ID"])
+                self.event["RequestId"]="original";self.event["ResourceProperties"].update(WorkerSHA256="b"*64,ReleaseSHA256="c"*64,Administrator="77",Release="a"*64,InstallationID=self.env["MAR_INSTALLATION_ID"])
                 c=self.create()
                 if evidence not in ["running","failed_execution","uncertain"]: self.aws.executions={}
                 if evidence=="failed_execution": self.aws.executions[c["execution"]]["status"]="FAILED"

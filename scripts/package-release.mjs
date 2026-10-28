@@ -12,10 +12,11 @@ import { parseArgs } from "node:util";
 import { bootstrapTemplate } from "./browser-bootstrap.mjs";
 
 // The single list of release image targets; release.yml and the package
-// privacy gate read it from here. checkImageParameters ties it to the stack.
+// publisher read it from here. checkImageParameters ties it to the stack.
 export const targets = ["trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"];
 const usage = "Usage: node scripts/package-release.mjs --version vX.Y.Z --images images.json --out <new-directory>";
-const imageReference = /^ghcr\.io\/[a-z0-9/_.-]+@sha256:[a-f0-9]{64}$/;
+export const validPublicAlias = alias => typeof alias === "string" && alias.length >= 2 && alias.length <= 50 && alias === alias.trim() && /^[a-z][a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(alias);
+const imageReference = /^public\.ecr\.aws\/([^/]+)\/mar\/([a-z-]+)@sha256:[a-f0-9]{64}$/;
 
 function failure(reason, detail, fields = {}) {
   return Object.assign(new Error(detail), { reason, fields });
@@ -52,7 +53,7 @@ function parseOptions(args) {
 }
 
 // Names every missing, extra and malformed target instead of one generic error.
-function parseImages(text) {
+export function parseImages(text) {
   let images;
   try { images = JSON.parse(text); } catch { throw failure("invalid_images", "images.json is not valid JSON"); }
   if (images === null || typeof images !== "object" || Array.isArray(images)) {
@@ -61,9 +62,10 @@ function parseImages(text) {
   const missing = targets.filter(target => !Object.hasOwn(images, target));
   const extra = Object.keys(images).filter(key => !targets.includes(key));
   const invalid = targets.filter(target => Object.hasOwn(images, target) &&
-    !(typeof images[target] === "string" && imageReference.test(images[target])));
-  if (missing.length || extra.length || invalid.length) {
-    throw failure("invalid_images", `images.json invalid: missing=[${missing}] extra=[${extra}] invalid=[${invalid}]; each of the ${targets.length} targets needs a digest-pinned GHCR reference`);
+    !(typeof images[target] === "string" && images[target] === images[target].trim() && imageReference.test(images[target]) && validPublicAlias(images[target].match(imageReference)[1]) && images[target].match(imageReference)[2] === target));
+  const aliases = new Set(Object.values(images).map(ref => typeof ref === "string" ? ref.match(imageReference)?.[1] : undefined));
+  if (missing.length || extra.length || invalid.length || aliases.size !== 1) {
+    throw failure("invalid_images", `images.json invalid: missing=[${missing}] extra=[${extra}] invalid=[${invalid}]; each of the ${targets.length} targets needs a canonical digest-pinned public.ecr.aws/<alias>/mar/<target> reference with one shared alias`);
   }
   return images;
 }

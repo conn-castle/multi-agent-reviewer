@@ -2,13 +2,13 @@
 
 The current installer is the packaged `mar` CLI. It installs into your AWS
 account and opens browser-based GitHub setup and the hosted management dashboard.
-It needs no repository checkout, Go, Node.js, CDK, or Docker. Fully browser-based
-installation is [proposed design](user-experience.md), not current behavior.
+It needs no repository checkout, Go, Node.js, CDK, or Docker. The browser path is documented in [browser-installation.md](browser-installation.md);
+its interface5 cutover and live qualification prerequisites are tracked separately.
 
 ## Prerequisites
 
-- Access to a published release and its images. Distribution is private during
-  development; GitHub assets and GHCR packages require appropriate access.
+- Access to a published release and its digest-pinned ECR Public images.
+  Public image access is separate from commercial-use licensing.
 - AWS credentials for a dedicated non-production account in a commercial AWS
   region supporting the release's Aurora PostgreSQL/Serverless v2 capabilities.
   Use a short-lived administrator deployment identity, such as IAM Identity
@@ -63,11 +63,12 @@ aws sso login --profile your-profile --use-device-code --no-browser
 ```
 
 Follow AWS's printed approval link/code. `mar` uses the normal AWS credential
-chain. For private release images, securely set `MAR_RELEASE_USERNAME` and
-`MAR_RELEASE_TOKEN` in the environment, with `read:packages`, package access,
-and organization SSO authorization where needed. Never pass a token as a flag
-or store it in tracked files. These are release-download credentials, not review
-or provider credentials, and are not persisted or passed to tasks.
+chain. Image pulls authenticate with those customer AWS credentials using
+`ecr-public:GetAuthorizationToken` and `sts:GetServiceBearerToken` in us-east-1,
+regardless of the selected deployment region. No vendor GitHub or registry token
+is needed; public authorization failure stops installation. Images are copied
+to ordinary customer ECR in the selected region before Lambda/ECS deployment.
+See [distribution prerequisites and costs](ecr-public-distribution.md).
 
 For a GitHub organization:
 

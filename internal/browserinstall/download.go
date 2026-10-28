@@ -4,7 +4,6 @@
 package browserinstall
 
 import (
-	"archive/tar"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,7 +22,7 @@ import (
 )
 
 const vendorOrigin = licensing.Origin
-const maxBundleBytes int64 = 40 << 30
+const maxReleaseBytes int64 = 2 << 20
 
 type downloadGrant struct {
 	URL    string `json:"url"`
@@ -32,8 +30,8 @@ type downloadGrant struct {
 	Bytes  int64  `json:"bytes"`
 }
 
-func downloadBundle(ctx context.Context, token, want, path string) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", vendorOrigin+"/api/installation-downloads/bundle", nil)
+func downloadRelease(ctx context.Context, token, want, path string) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", vendorOrigin+"/api/installation-downloads/release", nil)
 	if err != nil {
 		return err
 	}
@@ -52,7 +50,7 @@ func downloadBundle(ctx context.Context, token, want, path string) error {
 		return fmt.Errorf("private download authorization failed (HTTP %d); inspect the workflow and build logs, then open ContinueSetup and Resume after service recovery; for expired access choose Renew download access; ROLLBACK_COMPLETE setup stacks use the saved MAR Retry installation recovery; keep the separate application and storage stacks", response.StatusCode)
 	}
 	var grant downloadGrant
-	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&grant) != nil || grant.SHA256 != want || grant.Bytes <= 0 || grant.Bytes > maxBundleBytes {
+	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&grant) != nil || grant.SHA256 != want || grant.Bytes <= 0 || grant.Bytes > maxReleaseBytes {
 		return fmt.Errorf("private release download response is invalid")
 	}
 	u, err := url.Parse(grant.URL)
@@ -63,7 +61,7 @@ func downloadBundle(ctx context.Context, token, want, path string) error {
 	if err != nil {
 		return err
 	}
-	client.Timeout = 2 * time.Hour
+	client.Timeout = 30 * time.Second
 	response, err = client.Do(req)
 	if err != nil {
 		return fmt.Errorf("release transfer failed (%T)", err)
@@ -85,58 +83,10 @@ func downloadBundle(ctx context.Context, token, want, path string) error {
 	return nil
 }
 
-func extractBundle(path, dest string) error {
-	file, err := os.Open(path)
+func cachedRelease(ctx context.Context, storage *s3.Client, cache Cache, account, path string) error {
+	response, err := storage.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(cache.Bucket), Key: aws.String(cache.ManifestKey), ExpectedBucketOwner: aws.String(account)})
 	if err != nil {
-		return err
-	}
-	defer file.Close()
-	reader := tar.NewReader(file)
-	var total int64
-	count := 0
-	for {
-		header, err := reader.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("release archive could not be read")
-		}
-		count++
-		total += header.Size
-		clean := filepath.Clean(header.Name)
-		if count > 50000 || header.Size < 0 || total > maxBundleBytes || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-			return fmt.Errorf("release archive path or size is invalid")
-		}
-		target := filepath.Join(dest, clean)
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err = os.MkdirAll(target, 0700); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-				return err
-			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-			if err != nil {
-				return fmt.Errorf("release contains duplicate or unsafe files")
-			}
-			_, err = io.Copy(out, reader)
-			closeErr := out.Close()
-			if err != nil || closeErr != nil {
-				return fmt.Errorf("release archive extraction failed")
-			}
-		default:
-			return fmt.Errorf("release archive contains unsupported entries")
-		}
-	}
-}
-
-func cachedBundle(ctx context.Context, storage *s3.Client, cache Cache, account, path string) error {
-	response, err := storage.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(cache.Bucket), Key: aws.String(cache.BundleKey), ExpectedBucketOwner: aws.String(account)})
-	if err != nil {
-		return fmt.Errorf("cached bundle unavailable (%T)", err)
+		return fmt.Errorf("cached release unavailable (%T)", err)
 	}
 	defer response.Body.Close()
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -144,10 +94,10 @@ func cachedBundle(ctx context.Context, storage *s3.Client, cache Cache, account,
 		return err
 	}
 	hash := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, maxBundleBytes+1))
+	n, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, maxReleaseBytes+1))
 	closeErr := file.Close()
-	if copyErr != nil || closeErr != nil || n > maxBundleBytes || hex.EncodeToString(hash.Sum(nil)) != cache.BundleSHA {
-		return fmt.Errorf("cached bundle failed checksum verification")
+	if copyErr != nil || closeErr != nil || n > maxReleaseBytes || hex.EncodeToString(hash.Sum(nil)) != cache.ReleaseSHA {
+		return fmt.Errorf("cached release failed checksum verification")
 	}
 	return nil
 }

@@ -1,17 +1,19 @@
-name: Private release
+name: Release
 on:
   push:
     tags: ["v*"]
 permissions:
-  contents: write
-  packages: write
+  contents: read
   pull-requests: read
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-public
   cancel-in-progress: false
 jobs:
-  release:
+  validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -45,6 +47,7 @@ jobs:
           cache-dependency-path: |
             infrastructure/package-lock.json
             browser-tests/package-lock.json
+            website/package-lock.json
       - name: Require current bundled CLIs or merged PR human exception
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,6 +75,7 @@ jobs:
           # infrastructure dependencies.
           npm ci --prefix infrastructure
           npm ci --prefix browser-tests
+          npm ci --prefix website
           browser-tests/node_modules/.bin/playwright install --with-deps chromium
           # Same local qualification as the required PR job, so a direct tag
           # cannot publish without service-integration, race and vet evidence.
@@ -103,47 +107,83 @@ jobs:
           path: |
             .agent-layer/tmp/qualification-*/report.json
             .agent-layer/tmp/qualification-*/*.log
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      publication-artifact-id: ${{ steps.publication.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Publish images and package binaries
+      - name: Require exact redistribution clearance before public access
+        run: timeout -k 30s 60s node scripts/release-redistribution.mjs
+      - name: Authenticate vendor ECR Public publisher with OIDC
+        uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
+        with:
+          role-to-assume: ${{ vars.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
+          aws-region: us-east-1
+          allowed-account-ids: '555566667777'
+          role-session-name: mar-release-${{ github.run_id }}
+          unset-current-credentials: true
+      - name: Publish verified image candidates
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
-          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          MAR_ECR_PUBLIC_ALIAS: ${{ vars.MAR_ECR_PUBLIC_ALIAS }}
+        # The publisher has no npm dependencies. Production image builds run
+        # inside BuildKit without forwarding the runner's OIDC environment.
+        run: node scripts/publish-public-release.mjs
+      - name: Retain publication manifests and candidate provenance
+        id: publication
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-publication-${{ github.run_attempt }}
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: .agent-layer/tmp/release-images/**/*.json
+  package:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Require this publication's immutable artifact ID
+        env:
+          PUBLICATION_ARTIFACT_ID: ${{ needs.publish.outputs.publication-artifact-id }}
+        run: '[[ "$PUBLICATION_ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "Missing publication artifact ID" >&2; exit 1; }'
+      - name: Download verified image pins and provenance
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.publish.outputs.publication-artifact-id }}
+          path: .agent-layer/tmp/release-images
+          merge-multiple: true
+      - name: Package binaries and interface5 browser metadata
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          # Let GITHUB_TOKEN create and connect release packages automatically.
-          # Keep this namespace separate from manually published demo packages.
-          export IMAGE_NAMESPACE="${GITHUB_REPOSITORY_OWNER,,}/mar"
-          # Every privacy result is one correlated JSON line naming the
-          # package and a stable reason; gh output is never echoed.
-          node scripts/package-release-privacy.mjs before_push
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          mkdir -p .agent-layer/tmp/release-images
-          # scripts/package-release.mjs holds the only release target list.
-          targets="$(node --input-type=module -e "import {targets} from './scripts/package-release.mjs'; console.log(targets.join(' '))")"
-          for target in $targets; do
-            image="ghcr.io/$IMAGE_NAMESPACE/$target:$TAG"
-            docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
-              --target "$target" --file docker/Dockerfile --tag "$image" \
-              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-              --metadata-file ".agent-layer/tmp/release-images/$target.json" \
-              --output type=registry,oci-mediatypes=false .
-            digest="$(jq -r '."containerimage.digest"' ".agent-layer/tmp/release-images/$target.json")"
-            docker buildx imagetools inspect --raw "$image@$digest" \
-              | jq -e '.mediaType == "application/vnd.docker.distribution.manifest.v2+json"' > /dev/null
-            # GITHUB_TOKEN omits repository metadata from this API response.
-            # The authenticated push above verifies workflow write access.
-            node scripts/package-release-privacy.mjs after_push --target "$target"
-          done
-          node --input-type=module <<'JS'
-          import fs from 'node:fs';
-          import { targets } from './scripts/package-release.mjs';
-          const images = Object.fromEntries(targets.map(target => {
-            const metadata = JSON.parse(fs.readFileSync(`.agent-layer/tmp/release-images/${target}.json`));
-            return [target, `ghcr.io/${process.env.IMAGE_NAMESPACE}/${target}@${metadata['containerimage.digest']}`];
-          }));
-          fs.writeFileSync('.agent-layer/tmp/release-images/images.json', JSON.stringify(images));
-          JS
+          npm ci --prefix infrastructure
           node scripts/package-release.mjs --version "$TAG" --images .agent-layer/tmp/release-images/images.json --out .agent-layer/tmp/release
+          timeout -k 30s 240s go run ./cmd/package-browser-release --release .agent-layer/tmp/release/release.json --out .agent-layer/tmp/browser-release
       - name: Create draft release for human approval
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -151,4 +191,5 @@ jobs:
         run: |
           gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes \
             .agent-layer/tmp/release/mar_*.tar.gz \
-            .agent-layer/tmp/release/checksums.txt .agent-layer/tmp/release/release.json
+            .agent-layer/tmp/release/checksums.txt .agent-layer/tmp/release/release.json \
+            .agent-layer/tmp/browser-release/worker .agent-layer/tmp/browser-release/manifest.json

@@ -52,7 +52,7 @@ test.afterAll(async () => {
 const id="c39b4041-1eb8-4811-9654-23ebd3e24a43";
 const selection={administrator:{id:123,login:"fixture"},awsAccountId:"012345678901",region:"us-east-1"};
 async function api(page){
- const state={saved:false,removed:false,starts:[],reads:0,progress:null,removeStatus:200};
+ const state={saved:false,removed:false,starts:[],reads:0,progress:null,removeStatus:200,installerInterface:5};
  const installation=()=>({id,label:"",status:state.removed?"removed":"unlinked",use:"noncommercial",revision:0,created_at:"2026-10-21T12:00:00Z",aws_stage:state.progress?.stage??null,aws_reported:Boolean(state.progress),selection,cleanup_available:!state.removed});
  await page.route("**/api/account",r=>r.fulfill({json:{account:{id:"account",revision:0}}}));
  await page.route("**/api/account/install/administrator",r=>r.fulfill({json:{id:123,login:"fixture"}}));
@@ -63,7 +63,7 @@ async function api(page){
   if(state.removeStatus!==200)return r.fulfill({status:state.removeStatus,json:{message:"Removal could not be confirmed. Your saved setup is retained."}});
   expect(r.request().postDataJSON()).toEqual({installation_id:id,revision:0,confirmed:true});state.removed=true;return r.fulfill({json:{installations:[]}});
  });
- await page.route("**/api/account/install",r=>{state.starts.push(r.request().postDataJSON());state.saved=true;return r.fulfill({json:{installation_id:id,token:"d".repeat(43),installer_interface:4,revision:0,release_id:"a".repeat(64),worker_sha256:"b".repeat(64),bundle_sha256:"c".repeat(64),template_url:"https://assets.s3.us-east-1.amazonaws.com/starter.json",created_at:installation().created_at,selection}})});
+ await page.route("**/api/account/install",r=>{state.starts.push(r.request().postDataJSON());state.saved=true;return r.fulfill({json:{installation_id:id,token:"d".repeat(43),installer_interface:state.installerInterface,revision:0,release_id:"a".repeat(64),worker_sha256:"b".repeat(64),release_sha256:"c".repeat(64),template_url:"https://assets.s3.us-east-1.amazonaws.com/starter.json",created_at:installation().created_at,selection}})});
  state.report=stage=>state.progress={stage,sequence:(state.progress?.sequence??0)+1,observed_at:new Date().toISOString(),received_at:new Date().toISOString()};
  return state;
 }
@@ -95,7 +95,7 @@ test("AWS approval saves one identifiable setup, resumes after reload, and compl
  const popup=context.waitForEvent("page");
  await page.getByRole("button",{name:"Open AWS ↗",exact:true}).click();
  const aws=await popup;await expect(aws).toHaveURL(/console\.aws\.amazon\.com/);
- expect(decodeURIComponent(aws.url())).toContain("param_ExpectedAWSAccount=012345678901");const params=new URLSearchParams(new URL(aws.url()).hash.split("?")[1]);const sealed=handoff(params.get("param_SetupToken"));await aws.close();
+ expect(decodeURIComponent(aws.url())).toContain("param_ExpectedAWSAccount=012345678901");const params=new URLSearchParams(new URL(aws.url()).hash.split("?")[1]);expect(params.get("param_ReleaseSHA256")).toBe("c".repeat(64));expect(params.has("param_BundleSHA256")).toBe(false);const sealed=handoff(params.get("param_SetupToken"));await aws.close();
  await expect(page.getByRole("heading",{name:"Approve setup in the AWS tab.",exact:true})).toBeVisible();
  expect(state.starts).toEqual([{use:"noncommercial",confirmed:true,admin_id:123,region:"us-east-1",aws_account_id:"012345678901"}]);
  await page.reload();await expect(page.getByRole("heading",{name:"Approve setup in the AWS tab.",exact:true})).toBeVisible();expect(state.starts).toHaveLength(1);
@@ -289,6 +289,17 @@ test("returning after GitHub completion continues directly to the AWS dashboard"
 });
 
 
+test("unsupported installer response keeps AWS unopened and refuses old archive pins",async({page,context})=>{
+ const state=await api(page);state.installerInterface=4;
+ let awsRequests=0;
+ await context.route("https://*.console.aws.amazon.com/**",r=>{awsRequests++;return r.fulfill({body:"unexpected AWS request"})});
+ await page.goto(origin+"/install");await details(page);
+ await page.getByRole("button",{name:"Continue",exact:true}).click();
+ await page.getByRole("button",{name:"Open AWS ↗",exact:true}).click();
+ await expect(page.getByRole("alert")).toBeVisible();
+ expect(awsRequests).toBe(0);
+ await expect(page.getByRole("heading",{name:"Approve MAR in your AWS account.",exact:true})).toBeVisible();
+});
 for (const direct of [false, true]) {
   test(direct ? "old installation continuation links redirect to the reported dashboard" : "unreported dashboard recovery opens the application Outputs tab", async ({ page }) => {
     await api(page);

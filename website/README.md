@@ -407,7 +407,7 @@ The website receives no customer AWS role or provider/repository credentials.
 Download authorization does not begin a trial. Stripe checkout, licensing
 admission and the PR dashboard remain deferred.
 
-## Server-authenticated public GitHub profiles (interface 3)
+## Server-authenticated public GitHub profiles (interface5)
 
 The server uses HTTP Basic with the existing MAR OAuth application client
 `Ov23li0TX4SVLsZcnvo7` (app 1000000) for public profile selection and the scoped
@@ -421,13 +421,14 @@ to `/mar/website/production/github-oauth-client-secret`. Hosting compute may rea
 only that parameter in addition to the existing Clerk parameter. The runtime
 configuration bundle contains the parameter name and client ID, never the secret.
 Runtime resolution checks SecureString type and 40-character hex secret format,
-with a short memory cache keyed by client ID, exact parameter path and region. New interface-3 issuance checks this configuration
+with a short memory cache keyed by client ID, exact parameter path and region. New interface5 issuance checks this configuration
 before reserving an installation; it does not probe GitHub on every launch.
 
 Provisioning is a vendor operator prerequisite BEFORE deploying this website.
 All username/account and administrator lookups now use this transport, including
-handoffs to immutable interface-1/2 releases; deploying before the credential and
-live authenticated probe are ready would fail those lookups closed. Customers
+interface5 handoffs. Unsupported saved interfaces fail explicitly and must not
+be repinned. Complete the [cutover inventory](../docs/ecr-public-distribution.md)
+before deployment; missing credentials or live authenticated probes fail closed. Customers
 perform no provisioning or additional GitHub sign-in/permission step.
 
 The sign-in secret is managed inside Clerk. Prefer an additional secret on the
@@ -511,7 +512,7 @@ Dynamo counters. Rate responses distinguish local caps, upstream rate limits and
 credential configuration. Authenticated profile errors include the grant expiry
 so customer workflow waits cannot extend beyond it. Missing or unusable timing
 pauses rather than retrying early. Application authentication does not eliminate
-GitHub outages. Interface-3 organization selection uses the same authenticated,
+GitHub outages. Interface5 organization selection uses the same authenticated,
 rate-bounded service for a single exact public login. It requires no roster,
 membership permission, user token or lasting organization association. Customer
 SSM retains only the temporary installation grant and its effective expiry;

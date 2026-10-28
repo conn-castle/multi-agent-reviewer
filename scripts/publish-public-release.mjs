@@ -1,0 +1,114 @@
+// Official ECR Public publisher. No repository creation, policy changes or deletes.
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { targets, validPublicAlias } from './package-release.mjs';
+import { checkRedistribution } from './release-redistribution.mjs';
+
+const account = '555566667777';
+const source = 'https://github.com/conn-castle/multi-agent-reviewer';
+const dockerManifest = 'application/vnd.docker.distribution.manifest.v2+json';
+const sha256 = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+const isDigest = digest => typeof digest === 'string' && digest.length === 71 && /^sha256:[a-f0-9]{64}$/.test(digest);
+function run(command, args, { seconds = 120, ...options } = {}) {
+  try {
+    return execFileSync('timeout', ['-k', '30s', `${seconds}s`, command, ...args], { encoding: 'utf8', timeout: (seconds + 35) * 1000, maxBuffer: 8 << 20, ...options });
+  } catch (error) {
+    if (error.status === 124 || error.status === 137 || error.code === 'ETIMEDOUT') throw new Error(`${command} ${args.slice(0, 2).join(' ')} exceeded its ${seconds}s bound; preserve candidate records and retry the same release/revision`, { cause: error });
+    throw error;
+  }
+}
+function aws(args) { return JSON.parse(run('aws', [...args, '--region', 'us-east-1', '--output', 'json'])); }
+export function validatePublisher(identity, registries, repositories, alias) {
+  if (!validPublicAlias(alias) || identity.Account !== account) throw new Error(`Publisher requires verified AWS account ${account} and actual configured public alias`);
+  if (!registries.registries?.some(r => r.registryId === account && r.aliases?.some(a => a.name === alias && a.status === 'ACTIVE'))) throw new Error('Configured ECR Public alias is not ACTIVE in the exact publisher account; do not guess an alias');
+  for (const target of targets) {
+    const repo = repositories.repositories?.find(r => r.repositoryName === `mar/${target}`);
+    if (repo?.registryId !== account || repo.repositoryUri !== `public.ecr.aws/${alias}/mar/${target}` || repo.repositoryArn !== `arn:aws:ecr-public::${account}:repository/mar/${target}`) throw new Error(`Preexisting public repository identity mismatch: mar/${target}`);
+  }
+}
+export function validatePublished(raw, digest) {
+  if (!Buffer.isBuffer(raw) || !isDigest(digest) || sha256(raw) !== digest) throw new Error('Published raw manifest SHA256 differs from pinned digest');
+  const manifest = JSON.parse(raw.toString('utf8'));
+  const descriptor = (value, mediaType) => value && value.mediaType === mediaType && isDigest(value.digest) && Number.isSafeInteger(value.size) && value.size > 0;
+  if (manifest?.schemaVersion !== 2 || manifest.mediaType !== dockerManifest || !descriptor(manifest.config, 'application/vnd.docker.container.image.v1+json') || !Array.isArray(manifest.layers) || !manifest.layers.every(layer => descriptor(layer, 'application/vnd.docker.image.rootfs.diff.tar.gzip'))) throw new Error('Published image must be a Docker v2 schema2 single-platform manifest with valid Docker config/layer descriptors');
+}
+function tagDigest(target, tag) {
+  // DescribeImages is paginated by AWS CLI; errors never mean absence.
+  const result = aws(['ecr-public', 'describe-images', '--registry-id', account, '--repository-name', `mar/${target}`]);
+  if (!Array.isArray(result.imageDetails)) throw new Error(`${target}: registry image inventory is invalid; refusing to infer tag absence`);
+  const matching = result.imageDetails.filter(image => image.imageTags?.includes(tag));
+  if (matching.length > 1 || (matching.length === 1 && !isDigest(matching[0].imageDigest))) throw new Error(`${target}: registry tag identity is invalid`);
+  return matching[0]?.imageDigest ?? null;
+}
+export function refuseTagConflict(existing, wanted, target) {
+  if (existing && existing !== wanted) throw new Error(`${target}: public release tag already names a different digest; refusing overwrite`);
+}
+export function candidateTag(tag, revision) {
+  return 'candidate-' + createHash('sha256').update(JSON.stringify([tag, revision])).digest('hex');
+}
+function labelsFor(target, tag, revision) {
+  return { 'org.opencontainers.image.source': source, 'org.opencontainers.image.revision': revision, 'org.opencontainers.image.version': tag, 'com.multiagentreviewer.target': target };
+}
+function verifyImage(alias, target, digest, labels) {
+  const ref = `public.ecr.aws/${alias}/mar/${target}@${digest}`;
+  // buildx prints original raw bytes without adding a newline. Never trim them.
+  const raw = run('docker', ['buildx', 'imagetools', 'inspect', '--raw', ref], { encoding: null });
+  validatePublished(raw, digest);
+  const config = JSON.parse(run('docker', ['buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}', ref]));
+  if (config.os !== 'linux' || config.architecture !== 'amd64') throw new Error(`${target}: published platform must be linux/amd64`);
+  for (const [key, value] of Object.entries(labels)) if (config.config?.Labels?.[key] !== value) throw new Error(`${target}: candidate source label mismatch: ${key}; preserve the candidate and investigate`);
+  return raw;
+}
+export function main(env = process.env) {
+  const clearance = () => checkRedistribution(fs.readFileSync('docker/Dockerfile', 'utf8'), JSON.parse(fs.readFileSync('config/release-redistribution.json', 'utf8')));
+  clearance();
+  const alias = env.MAR_ECR_PUBLIC_ALIAS, tag = env.TAG, revision = env.GITHUB_SHA;
+  if (typeof tag !== 'string' || tag !== tag.trim() || !/^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(tag ?? '')) throw new Error('TAG must be a release version');
+  if (typeof revision !== 'string' || revision.length !== 40 || !/^[a-f0-9]{40}$/.test(revision)) throw new Error('GITHUB_SHA must identify the exact 40-character source revision');
+  validatePublisher(aws(['sts', 'get-caller-identity']), aws(['ecr-public', 'describe-registries']), aws(['ecr-public', 'describe-repositories', '--registry-id', account, '--repository-names', ...targets.map(t => `mar/${t}`)]), alias);
+  const password = run('aws', ['ecr-public', 'get-login-password', '--region', 'us-east-1'], { stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  if (!password) throw new Error('ECR Public returned no login password');
+  run('docker', ['login', 'public.ecr.aws', '--username', 'AWS', '--password-stdin'], { input: password, stdio: ['pipe', 'ignore', 'pipe'] });
+  const candidate = candidateTag(tag, revision);
+  const out = `.agent-layer/tmp/release-images/${candidate}`;
+  fs.mkdirSync(out, { recursive: true });
+  const digests = {};
+  for (const target of targets) {
+    const labels = labelsFor(target, tag, revision);
+    const recordFile = `${out}/${target}.json`;
+    const recordExists = fs.existsSync(recordFile);
+    const saved = recordExists ? JSON.parse(fs.readFileSync(recordFile)) : null;
+    if (recordExists && (!saved || !isDigest(saved.digest) || !isDeepStrictEqual(saved, { target, candidate, digest: saved.digest, release: tag, revision, source, labels }))) throw new Error(`${target}: saved candidate provenance differs; preserve records and investigate`);
+    let digest = tagDigest(target, candidate);
+    if (saved && digest !== saved.digest) throw new Error(`${target}: saved candidate pin is missing or changed in the registry; refusing rebuild or repin`);
+    if (!digest) {
+      clearance(); // No candidate push can bypass the complete release gate.
+      run('docker', ['buildx', 'build', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false', '--target', target, '--file', 'docker/Dockerfile', '--tag', `public.ecr.aws/${alias}/mar/${target}:${candidate}`, ...Object.entries(labels).flatMap(([key, value]) => ['--label', `${key}=${value}`]), '--metadata-file', `${out}/${target}.build.json`, '--output=type=image,push=true,oci-mediatypes=false', '.'], { seconds: 1800, stdio: 'inherit' });
+      const built = JSON.parse(fs.readFileSync(`${out}/${target}.build.json`))['containerimage.digest'];
+      digest = tagDigest(target, candidate);
+      if (!isDigest(built) || built !== digest) throw new Error(`${target}: candidate push digest differs from build metadata; preserve state and investigate`);
+    }
+    const raw = verifyImage(alias, target, digest, labels);
+    fs.writeFileSync(`${out}/${target}.manifest.json`, raw);
+    fs.writeFileSync(recordFile, JSON.stringify({ target, candidate, digest, release: tag, revision, source, labels }));
+    digests[target] = digest;
+  }
+  // ALL candidates are verified, then ALL version tags checked before promotion.
+  for (const target of targets) refuseTagConflict(tagDigest(target, tag), digests[target], target);
+  for (const target of targets) {
+    const current = tagDigest(target, tag);
+    refuseTagConflict(current, digests[target], target);
+    if (!current) {
+      aws(['ecr-public', 'put-image', '--registry-id', account, '--repository-name', `mar/${target}`, '--image-manifest', `file://${out}/${target}.manifest.json`, '--image-digest', digests[target], '--image-tag', tag]);
+    }
+    if (tagDigest(target, tag) !== digests[target]) throw new Error(`${target}: promoted release tag differs from verified candidate`);
+    verifyImage(alias, target, digests[target], labelsFor(target, tag, revision));
+  }
+  fs.writeFileSync('.agent-layer/tmp/release-images/images.json', JSON.stringify(Object.fromEntries(targets.map(target => [target, `public.ecr.aws/${alias}/mar/${target}@${digests[target]}`]))));
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { main(); } catch (e) { console.error(e.message); process.exitCode = 1; }
+}

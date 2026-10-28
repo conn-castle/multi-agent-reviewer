@@ -21,6 +21,7 @@ var assets embed.FS
 
 var Targets = slices.Concat([]string{"trusted"}, reviewsettings.Providers, []string{"webhook", "review-status", "management"})
 var versionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$`)
+var publicAliasPattern = regexp.MustCompile(`^[a-z][a-z0-9]+([._-][a-z0-9]+)*$`)
 var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 type Bundle struct {
@@ -39,6 +40,8 @@ func Embedded() (Bundle, error) {
 	return DecodeBundle(raw)
 }
 
+// DecodeBundle validates release image pins and stack parameter contracts before
+// installation can copy images or change CloudFormation stacks.
 func DecodeBundle(raw []byte) (Bundle, error) {
 	var b Bundle
 	if err := json.Unmarshal(raw, &b); err != nil {
@@ -47,11 +50,14 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 	if !versionPattern.MatchString(b.Version) || len(b.Images) != len(Targets) {
 		return b, fail("release_invalid", fmt.Sprintf("release must have a version and exactly %d images", len(Targets)), nil)
 	}
+	alias := ""
 	for _, target := range Targets {
-		ref, err := name.NewDigest(b.Images[target], name.StrictValidation)
-		if err != nil || ref.RegistryStr() != "ghcr.io" || !digestPattern.MatchString(ref.DigestStr()) {
-			return b, fail("release_invalid", fmt.Sprintf("release image %s must be a digest-pinned GHCR image", target), nil)
+		source := b.Images[target]
+		publicAlias, ok := publicImageAlias(source, target)
+		if !ok || (alias != "" && alias != publicAlias) {
+			return b, fail("release_invalid", fmt.Sprintf("release image %s must be canonical public.ecr.aws/<alias>/mar/%s@sha256:<digest> with one shared alias; old releases require an operator-reviewed restart/migration", target, target), nil)
 		}
+		alias = publicAlias
 	}
 	templates := map[string]json.RawMessage{"assets": b.AssetsTemplate, "application": b.ApplicationTemplate}
 	if len(b.BootstrapTemplate) > 0 {
@@ -78,6 +84,24 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 		}
 	}
 	return b, nil
+}
+
+// publicImageAlias accepts only the exact public.ecr.aws/<alias>/mar/<target>
+// repository and canonical SHA-256 digest form; DecodeBundle enforces one alias
+// across all targets.
+func publicImageAlias(source, target string) (string, bool) {
+	ref, err := name.NewDigest(source, name.StrictValidation)
+	if err != nil || source != ref.Name() || !digestPattern.MatchString(ref.DigestStr()) {
+		return "", false
+	}
+	parts := strings.Split(source, "/")
+	if len(parts) != 4 || parts[0] != "public.ecr.aws" || parts[2] != "mar" || parts[3] != target+"@"+ref.DigestStr() {
+		return "", false
+	}
+	if len(parts[1]) < 2 || len(parts[1]) > 50 || !publicAliasPattern.MatchString(parts[1]) {
+		return "", false
+	}
+	return parts[1], true
 }
 
 // digestParameter is the application-template parameter carrying target's

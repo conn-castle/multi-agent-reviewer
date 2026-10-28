@@ -4,14 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"path/filepath"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
-	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/layout"
 )
 
 // BrowserPhase uses the same release and guarded installer. The bootstrap
@@ -30,35 +26,6 @@ func phaseOutputs(outputs map[string]string, bootstrap bool) error {
 		return fail("bootstrap_outputs_missing", "bootstrap did not establish both permanent endpoints", nil)
 	}
 	return nil
-}
-
-func readCachedImage(directory, target, source string) (v1.Image, error) {
-	ref, err := name.NewDigest(source, name.StrictValidation)
-	if err != nil {
-		return nil, fail("image_reference_invalid", "cached release image reference is invalid", err)
-	}
-	p, err := layout.FromPath(filepath.Join(directory, target))
-	if err != nil {
-		return nil, fail("image_cache_invalid", "cached release image is unavailable", err)
-	}
-	hash, err := v1.NewHash(ref.DigestStr())
-	if err != nil {
-		return nil, err
-	}
-	img, err := p.Image(hash)
-	if err != nil {
-		return nil, fail("image_cache_invalid", "cached release image digest is unavailable", err)
-	}
-	actual, err := img.Digest()
-	if err != nil || actual != hash {
-		return nil, fail("image_cache_invalid", "cached image digest does not match release", err)
-	}
-	config, err := img.ConfigFile()
-	if err != nil || config.OS != "linux" || config.Architecture != "amd64" {
-		return nil, fail("image_platform", "cached release image must be linux/amd64", err)
-	}
-	// Layout's lazy layers validate their digests while copying to ECR.
-	return img, nil
 }
 
 type bootstrapCloud struct {

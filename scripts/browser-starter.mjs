@@ -17,7 +17,7 @@ export function browserStarter() {
     SetupToken: ['Temporary setup authorization', 'Valid for 24 hours from control creation. ContinueSetup is available before installation completes. If access expires, confirm no installation execution is running, renew setup access through the Workflow output, then reopen ContinueSetup. Download renewal is separate and does not extend setup access. Leave unchanged and keep private; GitHub sign-in is still required.'],
     ReleaseID: ['Software release identifier', 'Identifies the exact software release selected by MAR. Leave unchanged.'],
     WorkerSHA256: ['Installer verification checksum', 'Verifies the downloaded installation program before AWS runs it. Leave unchanged.'],
-    BundleSHA256: ['Release verification checksum', 'Verifies the downloaded software release before installation. Leave unchanged.'],
+    ReleaseSHA256: ['Release verification checksum', 'Verifies the downloaded software release before installation. Leave unchanged.'],
   };
   const parameters = Object.fromEntries(Object.entries(fields).map(([name, [, description]]) => [name, {
     Type: 'String',
@@ -27,7 +27,7 @@ export function browserStarter() {
   const environment = {
     MAR_INSTALLATION_ID: ref('InstallationID'), MAR_EXPECTED_ACCOUNT: ref('ExpectedAWSAccount'), MAR_INITIAL_ADMIN_ID: ref('AdminID'),
     MAR_RELEASE_ID: ref('ReleaseID'), MAR_DOWNLOAD_TOKEN: ref('DownloadToken'), MAR_SETUP_TOKEN: ref('SetupToken'),
-    MAR_INSTALL_CACHE_BUCKET: ref('InstallerCache'), MAR_WORKER_SHA256: ref('WorkerSHA256'), MAR_BUNDLE_SHA256: ref('BundleSHA256'), MAR_BROWSER_PHASE: 'bootstrap',
+    MAR_INSTALL_CACHE_BUCKET: ref('InstallerCache'), MAR_WORKER_SHA256: ref('WorkerSHA256'), MAR_RELEASE_SHA256: ref('ReleaseSHA256'), MAR_BROWSER_PHASE: 'bootstrap',
   };
   const buildspec = JSON.stringify({ version: '0.2', phases: { build: { commands: [
     'set +x', "python3 - <<'MAR_WORKER'\n"+asset('download-worker.py')+'\nMAR_WORKER',
@@ -90,7 +90,7 @@ export function browserStarter() {
       'AWS::CloudFormation::Interface': {
         ParameterGroups: [
           { Label: { default: 'Installation administrator' }, Parameters: ['AdminID'] },
-          { Label: { default: 'Prefilled installation details (leave unchanged)' }, Parameters: ['ExpectedAWSAccount', 'InstallationID', 'DownloadToken', 'SetupToken', 'ReleaseID', 'WorkerSHA256', 'BundleSHA256'] },
+          { Label: { default: 'Prefilled installation details (leave unchanged)' }, Parameters: ['ExpectedAWSAccount', 'InstallationID', 'DownloadToken', 'SetupToken', 'ReleaseID', 'WorkerSHA256', 'ReleaseSHA256'] },
         ],
         ParameterLabels: Object.fromEntries(Object.entries(fields).map(([name, [label]]) => [name, { default: label }])),
       },
@@ -108,7 +108,8 @@ export function browserStarter() {
         Description: 'Account-wide MAR installation role. One installation per AWS account across all regions. Continue or repair the existing setup instead of creating another.',
         AssumeRolePolicyDocument: { Version:'2012-10-17', Statement:[{ Effect:'Allow', Principal:{ Service:'codebuild.amazonaws.com' }, Action:'sts:AssumeRole' }] },
         Policies:[{ PolicyName:'CustomerInstallation',PolicyDocument:{ Version:'2012-10-17',Statement:[
-          { Effect:'Allow',Action:['sts:GetCallerIdentity','lambda:GetAccountSettings','ecr:GetAuthorizationToken'],Resource:'*' },
+          { Effect:'Allow',Action:['sts:GetCallerIdentity','lambda:GetAccountSettings','ecr:GetAuthorizationToken','ecr-public:GetAuthorizationToken'],Resource:'*' },
+          { Effect:'Allow',Action:'sts:GetServiceBearerToken',Resource:'*',Condition:{StringEquals:{'sts:AWSServiceName':'ecr-public.amazonaws.com'}} },
           { Effect:'Allow',Action:['cloudformation:DescribeStacks','cloudformation:DescribeStackEvents','cloudformation:ListStackResources','cloudformation:GetTemplate','cloudformation:CreateStack','cloudformation:CreateChangeSet','cloudformation:DescribeChangeSet','cloudformation:ExecuteChangeSet','cloudformation:DeleteChangeSet','cloudformation:UpdateStack','cloudformation:TagResource'],Resource:['MarAssets','MultiAgentReviewer'].map(name=>sub(`arn:\${AWS::Partition}:cloudformation:\${AWS::Region}:\${AWS::AccountId}:stack/${name}/*`)) },
           { Effect:'Allow',Action:['iam:CreateRole','iam:DeleteRole','iam:GetRole','iam:TagRole','iam:UntagRole','iam:UpdateAssumeRolePolicy','iam:AttachRolePolicy','iam:DetachRolePolicy','iam:PutRolePolicy','iam:DeleteRolePolicy','iam:GetRolePolicy','iam:ListRolePolicies','iam:ListAttachedRolePolicies','iam:PassRole'],Resource:sub('arn:${AWS::Partition}:iam::${AWS::AccountId}:role/MultiAgentReviewer-*') },
           // CloudFormation names the stack's managed policies (CDK overflow
@@ -178,7 +179,7 @@ export function browserStarter() {
       // Account-wide regional inspection can retry several slow AWS endpoints.
       // Leave time to send CloudFormation a failure before its service deadline.
       Starter: { Type: 'AWS::Lambda::Function', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { Runtime: 'python3.13', Handler: 'index.handler', Role: get('StarterRole','Arn'), Timeout: 300, Environment: { Variables: { ...controlEnvironment, MAR_PROGRESS_URL: get('ProgressURL','FunctionUrl') } }, Code: { ZipFile: code('start.py') } } },
-      Installation: { Type: 'Custom::BrowserInstallation', DependsOn: ['InstallerCache', 'InstallerProject', 'ControlTask', 'ProgressURL', 'ProgressURLPermission', 'ProgressInvokePermission', 'InstallWorkflow'], Properties: { ServiceToken: get('Starter','Arn'), ServiceTimeout: 600, Release: ref('ReleaseID'), Administrator: ref('AdminID'), InstallationID: ref('InstallationID'), DownloadToken: ref('DownloadToken'), SetupToken: ref('SetupToken'), WorkerSHA256: ref('WorkerSHA256'), BundleSHA256: ref('BundleSHA256') } },
+      Installation: { Type: 'Custom::BrowserInstallation', DependsOn: ['InstallerCache', 'InstallerProject', 'ControlTask', 'ProgressURL', 'ProgressURLPermission', 'ProgressInvokePermission', 'InstallWorkflow'], Properties: { ServiceToken: get('Starter','Arn'), ServiceTimeout: 600, Release: ref('ReleaseID'), Administrator: ref('AdminID'), InstallationID: ref('InstallationID'), DownloadToken: ref('DownloadToken'), SetupToken: ref('SetupToken'), WorkerSHA256: ref('WorkerSHA256'), ReleaseSHA256: ref('ReleaseSHA256') } },
     },
     Outputs:{Workflow:{Description:'View installation progress or recover setup in the MultiAgentReviewerInstaller workflow.',Value:sub('https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}')},ContinueSetup:{Description:'Open protected installation progress, wait or resume safely, and continue to GitHub when dashboard endpoints are verified. Controls ready does not mean MAR is installed. Setup access lasts 24 hours.',Value:get('Installation','SetupURL')},Builds:{Description:'View installation logs. Resume setup from your dashboard after correcting a failure.',Value:sub(`https://\${AWS::Region}.console.aws.amazon.com/codesuite/codebuild/projects/${installerName}/history?region=\${AWS::Region}`)}},
   };

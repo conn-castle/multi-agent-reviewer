@@ -72,7 +72,7 @@ test(
     ).account;
     const store = new LicenseStore(client, table, () => now);
     const release: InstallationRelease = {
-      installer_interface: 4,
+      installer_interface: 5,
       version: "v1.2.3",
       release_id: "a".repeat(64),
       template_url: "https://release.s3.amazonaws.com/starter.json",
@@ -84,7 +84,7 @@ test(
           sha256: "b".repeat(64),
           bytes: 100,
         },
-        bundle: {
+        release: {
           key: "releases/v1.2.3/bundle",
           version: "bundle",
           sha256: "c".repeat(64),
@@ -253,6 +253,36 @@ finally:fixture.doCleanups()
       (await send({ ...report, stage: "installed_and_billed" })).status,
       400,
     );
+    // Status is a current installer action, even while ordinary account listing
+    // remains available for completed records with opaque retired provenance.
+    const originalSetup = (await store.get<any>(
+      `installation/${winner.installation_id}`,
+    ))!;
+    await store.save([
+      change(
+        originalSetup.pk,
+        {
+          ...originalSetup.data,
+          release: { ...originalSetup.data.release, installer_interface: 4 },
+        },
+        originalSetup,
+      ),
+    ]);
+    const retiredSetup = (await store.get<any>(originalSetup.pk))!;
+    const retiredStatus = await send();
+    assert.equal(retiredStatus.status, 409);
+    assert.equal(
+      (await retiredStatus.json()).error,
+      "unsupported_installer_interface",
+    );
+    assert.deepEqual(await store.get(originalSetup.pk), retiredSetup);
+    assert.equal(
+      await store.get(`installation-progress/${winner.installation_id}`),
+      null,
+    );
+    await store.save([
+      change(originalSetup.pk, originalSetup.data, retiredSetup),
+    ]);
     assert.equal((await send()).status, 200);
     now += 60000;
     assert.equal((await send()).status, 200);
@@ -394,7 +424,10 @@ finally:fixture.doCleanups()
       },
       "127.0.0.1",
     );
-    await renewals.approve(renewalId, 0, persisted!.version, account);
+    const renewalSetup = (await store.get(
+      `installation/${winner.installation_id}`,
+    ))!;
+    await renewals.approve(renewalId, 0, renewalSetup.version, account);
     const delivery = await renewals.claim(renewalId, claim);
     assert.equal(
       (

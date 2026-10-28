@@ -42,6 +42,21 @@ test('candidate inspection reports the same identity as qualification without ru
   assert.equal(report.candidate,result.stdout.trim());
 });
 
+test('candidate identity includes redistribution clearances and shipped notices',()=>{
+  const repo=candidate({});
+  const identity=()=>{
+    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+    assert.equal(result.status,0,result.stderr);return result.stdout.trim();
+  };
+  const before=identity();
+  mkdirSync(join(repo.repo,'config'),{recursive:true});
+  writeFileSync(join(repo.repo,'config/release-redistribution.json'),'{"status":"blocked"}');
+  const clearance=identity();assert.notEqual(clearance,before);
+  mkdirSync(join(repo.repo,'docs/redistribution'),{recursive:true});
+  writeFileSync(join(repo.repo,'docs/redistribution/NOTICE.txt'),'Synthetic notice for identity test');
+  assert.notEqual(identity(),clearance);
+});
+
 test('candidate inspection outside a Git repository fails by reason without a stack trace',()=>{
   const repo=candidate({});
   const outside=join(repo.repo,'..','outside');
@@ -162,6 +177,8 @@ function buildInputsFixture({omitModule=false}={}) {
   mkdirSync(parent,{recursive:true});
   const repo=mkdtempSync(join(parent,'inputs-test-'));
   for(const name of ['cmd','internal','schemas','scripts','docker']) mkdirSync(join(repo,name));
+  mkdirSync(join(repo,'docs/redistribution'),{recursive:true});
+  writeFileSync(join(repo,'docs/redistribution/NOTICE-test.txt'),'Synthetic notice fixture');
   for(const name of ['.dockerignore','docker/Dockerfile','scripts/ci-build-evidence.mjs']) copyFileSync(join(root,name),join(repo,name));
   if(!omitModule) writeFileSync(join(repo,'go.mod'),'module fixture\n');
   writeFileSync(join(repo,'go.sum'),'');
@@ -182,6 +199,19 @@ test('build input evidence is sorted, deterministic and invariant under excluded
   assert.deepEqual(before.records.map(record=>record.path),before.records.map(record=>record.path).sort());
   assert.ok(before.records.some(record=>record.path==='internal/nested' && record.type==='directory'));
   assert.ok(!before.records.some(record=>record.path.includes('testdata') || record.path.endsWith('_test.go')));
+});
+
+test('build input evidence includes shipped notices and refuses filters hiding them',()=>{
+  const repo=buildInputsFixture();
+  const before=captureBuildInputs(repo);
+  assert.ok(before.records.some(record=>record.path==='docs/redistribution/NOTICE-test.txt'));
+  writeFileSync(join(repo,'docs/redistribution/NOTICE-test.txt'),'Changed synthetic notice');
+  assert.notEqual(captureBuildInputs(repo).inputs_sha256,before.inputs_sha256);
+  const ignore=readFileSync(join(repo,'.dockerignore'),'utf8');
+  for(const filter of ['docs','docs/redistribution','docs/redistribution/NOTICE-test.txt']) {
+    writeFileSync(join(repo,'.dockerignore'),ignore+'\n'+filter+'\n');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerignore'});
+  }
 });
 
 test('build input evidence ignores Python cache and bytecode but hashes Python source',()=>{

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { AccountError } from "../lib/account.ts";
 import {
   handleInstallationDownload,
+  validRelease,
   type DownloadAuthorization,
   type DownloadDependencies,
   type InstallationRelease,
@@ -18,7 +19,7 @@ function fixture() {
   const grants = new Map<string, DownloadAuthorization>(),
     signed: string[] = [];
   const release: InstallationRelease = {
-    installer_interface: 4,
+    installer_interface: 5,
     version: "v1.2.3",
     release_id: "a".repeat(64),
     template_url:
@@ -31,9 +32,9 @@ function fixture() {
         sha256: "b".repeat(64),
         bytes: 100,
       },
-      bundle: {
-        key: "releases/v1.2.3/bundle.tar",
-        version: "immutable-bundle",
+      release: {
+        key: "releases/v1.2.3/release.json",
+        version: "immutable-release",
         sha256: "c".repeat(64),
         bytes: 1000,
       },
@@ -81,7 +82,7 @@ function fixture() {
       }),
       deps,
     );
-  const download = (token: string, kind = "bundle") =>
+  const download = (token: string, kind = "release") =>
     handleInstallationDownload(
       new Request(
         `https://multiagentreviewer.com/api/installation-downloads/${kind}`,
@@ -138,7 +139,7 @@ test("download authorization is narrow, release-pinned and independent of later 
   );
   f.signOut();
   assert.equal((await f.download(value.token)).status, 200);
-  assert.deepEqual(f.signed, ["immutable-bundle"]);
+  assert.deepEqual(f.signed, ["immutable-release"]);
   assert.equal((await f.download(value.token, "worker")).status, 200);
   assert.equal(
     (await f.download(value.token, "../../other-release")).status,
@@ -289,7 +290,7 @@ test("profile authentication fails closed before reserving an installation and p
   assert.equal(f.grants.size, 0);
   f.deps.profileReady = async () => {};
   const launch = await (await f.start()).json();
-  assert.equal(launch.installer_interface, 4);
+  assert.equal(launch.installer_interface, 5);
   let calls = 0;
   f.deps.profileLimit = async () => {};
   f.deps.profile = async (id) => {
@@ -371,7 +372,7 @@ test("profile authentication fails closed before reserving an installation and p
 
 test("machine public organization profiles use the same grant and rate boundary without retaining an organization association", async () => {
   const f = fixture();
-  f.release.installer_interface = 4;
+  f.release.installer_interface = 5;
   f.deps.profileReady = async () => {};
   const launch = await (await f.start()).json();
   let calls = 0,
@@ -605,4 +606,57 @@ test("retry preserves the original destination, administrator and date instead o
   assert.deepEqual(result.selection, selection);
   assert.equal(result.created_at, "2026-10-01T12:00:00.000Z");
   assert.equal(result.installation_id, id);
+});
+
+test("interface5 metadata is bounded and old saved grants fail actionably without repinning or signing", async () => {
+  const f = fixture();
+  assert.equal(validRelease(f.release), true);
+  const original = JSON.stringify(f.release);
+  for (const bytes of [2 * 1024 ** 2 + 1, 40 * 1024 ** 3]) {
+    f.release.artifacts.release.bytes = bytes;
+    assert.equal(validRelease(f.release), false);
+  }
+  Object.assign(f.release, JSON.parse(original));
+  const launch = await (await f.start()).json();
+  assert.equal((await f.download(launch.token, "bundle")).status, 404);
+  const grant = [...f.grants.values()][0];
+  (grant.release as { installer_interface: number }).installer_interface = 4;
+  const saved = JSON.stringify(grant);
+  const rejected = await f.download(launch.token);
+  assert.equal(rejected.status, 409);
+  const error = await rejected.json();
+  assert.equal(error.error, "unsupported_installer_interface");
+  assert.match(error.message, /preserve|Preserve/);
+  assert.match(error.message, /restart or migration/);
+  assert.equal(JSON.stringify(grant), saved);
+  assert.equal(f.signed.length, 0);
+  const id = launch.installation_id;
+  f.deps.installation = async () => ({
+    pk: `installation/${id}`,
+    sk: "value",
+    version: 0,
+    data: {
+      id,
+      label: "",
+      account: "mar-account",
+      owner: "clerk-owner",
+      status: "unlinked",
+      use: "commercial",
+      release: grant.release,
+      createdAt: grant.requestedAt,
+    },
+  });
+  f.deps.release = async () => JSON.parse(original);
+  const retry = await f.start({
+    use: "commercial",
+    confirmed: true,
+    installation_id: id,
+    admin_id: 77,
+    aws_account_id: "123456789012",
+    region: "us-east-1",
+  });
+  assert.equal(retry.status, 409);
+  assert.equal((await retry.json()).error, "unsupported_installer_interface");
+  assert.equal(f.grants.size, 1);
+  assert.equal(JSON.stringify(grant), saved);
 });

@@ -142,31 +142,31 @@ bootstrap authorization exists. Build account pages incrementally: an
 unimplemented action must be unavailable with an honest explanation, never a
 button that simulates successful billing or connection.
 
-Distribution decision approved on 2026-10-16: use private installation binaries
-and images, with temporary downloads authorized by the existing Clerk website
-account. The download ledger records MAR account, release and request time.
-The installation record additionally saves the user-selected public GitHub
-administrator, AWS account ID (when provided), region and original start time
-for display and continuation, as requested on 2026-10-18. The portal stays
-browser-only. These selections are not proof of actual deployment destination,
-successful installation or review usage. Cache
-verified release material in customer AWS before interactive setup so download
-expiry does not interrupt it. Do not introduce another login, permanent vendor
-credential in customer AWS, or repository/review telemetry. A non-secret starter
-CloudFormation template describes the approved AWS resources; it grants no
-binary download access by itself.
+The distribution direction is ECR Public for official digest-pinned release
+images, superseding the private-image direction approved on 2026-10-16.
+Interface5 delivers a checksum-pinned worker and small original `release.json`
+through the existing Clerk-authorized download ledger. Image layers travel
+directly from ECR Public to ordinary customer-owned regional ECR. The ledger
+records MAR account, release and request time. The installation record saves
+the selected public GitHub administrator, AWS account ID, region and original
+start time for display and continuation. Those selections do not prove the
+actual deployment destination, installation success or review usage.
 
-Release distribution is a browser-installation prerequisite: current private
-GitHub/GHCR release access requires operator credentials. The new installer
-cannot borrow or embed those credentials. Qualify a versioned, checksum/digest
-verified distribution path suitable for customers before enabling the public
-AWS handoff; publishing those artifacts requires explicit authorization.
-Current release automation deliberately keeps packages private and bundle
-validation accepts digest-pinned GHCR references. Customer-accessible bootstrap
-artifacts and all nine image targets therefore need qualification; changing
-distribution cannot be implemented by silently exposing existing packages,
-embedding an operator token or dropping digest verification. Local development
-can proceed before publication, but public installation remains gated on this.
+Cache verified worker and release metadata in customer AWS before interactive
+setup so download expiry does not interrupt it. Do not introduce another login,
+permanent vendor credential in customer AWS, or repository/review telemetry.
+The non-secret starter describes the approved AWS resources without granting
+worker/metadata download access. Public image access does not grant a commercial
+license or replace account, administrator and setup authorization controls.
+
+Current source accepts only interface5, with no archive or old-interface fallback.
+Publication remains blocked until vendor identity/alias/permissions and exact
+third-party redistribution clearance are verified. Live handoff and cutover
+also require qualification and an inventory of saved pins and in-flight setups;
+unsupported records must not be silently repinned or deleted. See
+[ecr-public-distribution.md](ecr-public-distribution.md) for the current protocol,
+blockers, protected accounts and cutover requirements. Historical private
+packages and recovery artifacts remain preserved.
 
 Commercial pricing copy changes to the approved account-based definition when
 the real account interface is implemented. Licensing does not introduce a new

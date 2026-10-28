@@ -18,16 +18,6 @@ import (
 // transport that routes it to a local registry.
 var registryTransport http.RoundTripper = remote.DefaultTransport
 
-func releaseAuth(username, token string) (authn.Authenticator, error) {
-	if (username == "") != (token == "") {
-		return nil, fail("release_credentials_incomplete", "set both MAR_RELEASE_USERNAME and MAR_RELEASE_TOKEN for private images", nil)
-	}
-	if token == "" {
-		return authn.Anonymous, nil
-	}
-	return authn.FromConfig(authn.AuthConfig{Username: username, Password: token}), nil
-}
-
 func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1.Image, error) {
 	ref, err := name.NewDigest(source, name.StrictValidation)
 	if err != nil {

@@ -16,18 +16,22 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/trusted-stage ./cmd/trusted-stage
 
 FROM public.ecr.aws/lambda/provided:al2023 AS management
+COPY docs/redistribution /usr/share/doc/mar/third-party
 COPY --from=build --chmod=0555 /out/management /var/runtime/bootstrap
 CMD ["bootstrap"]
 
 FROM public.ecr.aws/lambda/provided:al2023 AS webhook
+COPY docs/redistribution /usr/share/doc/mar/third-party
 COPY --from=build --chmod=0555 /out/bootstrap /var/runtime/bootstrap
 CMD ["bootstrap"]
 
 FROM public.ecr.aws/lambda/provided:al2023 AS review-status
+COPY docs/redistribution /usr/share/doc/mar/third-party
 COPY --from=build --chmod=0555 /out/review-status /var/runtime/bootstrap
 CMD ["bootstrap"]
 
 FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps
+COPY docs/redistribution /usr/share/doc/mar/third-party
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git python3 \

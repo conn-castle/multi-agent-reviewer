@@ -37,12 +37,15 @@ var safeServiceCode = regexp.MustCompile(`^[a-z0-9_]{1,80}$`)
 var safeServiceRequestID = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
 
 type Options struct {
-	Installation, Account, Region, ReleaseID, Token, SetupToken, BundleSHA, WorkerSHA, Phase, CacheBucket string
-	AdminID                                                                                               int64
-	Callback                                                                                              Callback
+	Installation, Account, Region, ReleaseID, Token, SetupToken, ReleaseSHA, WorkerSHA, Phase, CacheBucket string
+	AdminID                                                                                                int64
+	Callback                                                                                               Callback
 }
 type Callback struct{ RequestID string }
-type Cache struct{ Bucket, Release, WorkerKey, ManifestKey, WorkerSHA, BundleKey, BundleSHA string }
+type Cache struct {
+	InstallerInterface                                             int
+	Bucket, Release, WorkerKey, ManifestKey, WorkerSHA, ReleaseSHA string
+}
 
 func Run(ctx context.Context, opts Options) (result error) {
 	owned := false
@@ -197,14 +200,13 @@ func Run(ctx context.Context, opts Options) (result error) {
 	var bundle install.Bundle
 	var directory string
 	if opts.Phase == "bootstrap" {
-		if len(opts.SetupToken) != 43 || len(opts.Token) != 43 || len(opts.BundleSHA) != 64 {
+		if len(opts.SetupToken) != 43 || len(opts.Token) != 43 || len(opts.ReleaseSHA) != 64 {
 			return fmt.Errorf("limited installation authorization is invalid")
 		}
-		var cache Cache
-		cacheErr := githubonboarding.ReadSetup(ctx, p, "cache", &cache)
+		cache, cacheErr := readCache(ctx, p)
 		if cacheErr == nil {
-			if cache.Release != opts.ReleaseID || cache.WorkerSHA != opts.WorkerSHA || cache.BundleKey == "" || cache.BundleSHA != opts.BundleSHA {
-				return fmt.Errorf("cached installation does not match AWS approval")
+			if cache.InstallerInterface != 5 || cache.Bucket != opts.CacheBucket || cache.Release != opts.ReleaseID || cache.WorkerSHA != opts.WorkerSHA || cache.ManifestKey == "" || cache.ReleaseSHA != opts.ReleaseSHA {
+				return fmt.Errorf("unsupported or mismatched cached installation; preserve saved state and request an operator-reviewed restart/migration to interface5")
 			}
 			application, err := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
 			if err != nil && !missingStack(err) {
@@ -246,7 +248,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		} else if !errors.Is(cacheErr, management.ErrMissing) {
 			return cacheErr
 		}
-		if err = progress("downloading", "Verifying and caching your private release in AWS."); err != nil {
+		if err = progress("downloading", "Verifying and caching release metadata in AWS."); err != nil {
 			return err
 		}
 		directory, err = os.MkdirTemp("", "mar-browser-")
@@ -259,27 +261,17 @@ func Run(ctx context.Context, opts Options) (result error) {
 			}
 		}()
 		failureReason = "release_download_failed"
-		archive := filepath.Join(directory, "bundle.tar")
-		if cacheErr == nil && cache.BundleKey != "" {
-			if cache.BundleSHA != opts.BundleSHA {
-				return fmt.Errorf("cached bundle checksum does not match AWS approval")
-			}
-			err = cachedBundle(ctx, storage, cache, opts.Account, archive)
+		manifest := filepath.Join(directory, "release.json")
+		if cacheErr == nil {
+			err = cachedRelease(ctx, storage, cache, opts.Account, manifest)
 		} else {
-			err = downloadBundle(ctx, opts.Token, opts.BundleSHA, archive)
+			err = downloadRelease(ctx, opts.Token, opts.ReleaseSHA, manifest)
 		}
 		if err != nil {
 			return err
 		}
 		failureReason = "release_verification_failed"
-		content := filepath.Join(directory, "content")
-		if err = os.Mkdir(content, 0700); err != nil {
-			return err
-		}
-		if err = extractBundle(archive, content); err != nil {
-			return err
-		}
-		raw, err := os.ReadFile(filepath.Join(content, "release.json"))
+		raw, err := os.ReadFile(manifest)
 		if err != nil {
 			return err
 		}
@@ -293,21 +285,17 @@ func Run(ctx context.Context, opts Options) (result error) {
 		failureReason = "release_cache_failed"
 		if cacheErr != nil {
 			prefix := "browser-releases/" + opts.ReleaseID + "/"
-			cache = Cache{Bucket: opts.CacheBucket, Release: opts.ReleaseID, WorkerKey: prefix + "worker", ManifestKey: prefix + "release.json", WorkerSHA: opts.WorkerSHA, BundleKey: prefix + "bundle.tar", BundleSHA: opts.BundleSHA}
+			cache = Cache{InstallerInterface: 5, Bucket: opts.CacheBucket, Release: opts.ReleaseID, WorkerKey: prefix + "worker", ManifestKey: prefix + "release.json", WorkerSHA: opts.WorkerSHA, ReleaseSHA: opts.ReleaseSHA}
 			worker, e := os.Executable()
 			if e != nil {
 				return e
 			}
-			for key, fileName := range map[string]string{cache.WorkerKey: worker, cache.ManifestKey: filepath.Join(content, "release.json"), cache.BundleKey: archive} {
+			for key, fileName := range map[string]string{cache.WorkerKey: worker, cache.ManifestKey: manifest} {
 				file, e := os.Open(fileName)
 				if e != nil {
 					return e
 				}
-				if key == cache.BundleKey {
-					e = cacheArchive(ctx, storage, cache.Bucket, key, opts.Account, file)
-				} else {
-					_, e = storage.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(cache.Bucket), ExpectedBucketOwner: aws.String(opts.Account), Key: aws.String(key), Body: file})
-				}
+				_, e = storage.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(cache.Bucket), ExpectedBucketOwner: aws.String(opts.Account), Key: aws.String(key), Body: file})
 				file.Close()
 				if e != nil {
 					return fmt.Errorf("verified release cache could not be saved (%T)", e)
@@ -319,9 +307,6 @@ func Run(ctx context.Context, opts Options) (result error) {
 		}
 		// The cache is saved; a later approval or SSM failure is not a cache failure.
 		failureReason = "setup_state_unavailable"
-		if err = os.Remove(archive); err != nil {
-			return fmt.Errorf("private release archive could not be removed: %w", err)
-		}
 
 		// Only an AWS-authorized bootstrap build can renew this limited
 		// attempt. The frozen administrator and App credentials never change.
@@ -334,7 +319,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			return err
 		}
 		failureReason = "dashboard_deployment_failed"
-		installOpts := install.Options{Account: opts.Account, Region: opts.Region, ImageDirectory: filepath.Join(content, "images")}
+		installOpts := install.Options{Account: opts.Account, Region: opts.Region}
 		if err = install.BrowserPhase(ctx, bundle, installOpts, true, io.Discard); err != nil {
 			return err
 		}
@@ -348,21 +333,21 @@ func Run(ctx context.Context, opts Options) (result error) {
 		}
 		return saveBootstrapResult(ctx, p, opts.Callback.RequestID, output(application, "ManagementUrl"), opts.SetupToken)
 	}
-	var cache Cache
-	if err = githubonboarding.ReadSetup(ctx, p, "cache", &cache); err != nil {
+	cache, err := readCache(ctx, p)
+	if err != nil {
 		return err
 	}
-	if cache.Release != opts.ReleaseID {
-		return fmt.Errorf("cached release does not match installation")
+	if cache.InstallerInterface != 5 || cache.Bucket != opts.CacheBucket || cache.Release != opts.ReleaseID || len(cache.ReleaseSHA) != 64 || cache.ManifestKey == "" {
+		return fmt.Errorf("unsupported cached release; preserve saved state and request an operator-reviewed restart/migration to interface5")
 	}
 	object, err := storage.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(cache.Bucket), Key: aws.String(cache.ManifestKey), ExpectedBucketOwner: aws.String(opts.Account)})
 	if err != nil {
 		return fmt.Errorf("cached release manifest could not be read (%T)", err)
 	}
-	raw, err := io.ReadAll(io.LimitReader(object.Body, 2<<20))
+	raw, err := io.ReadAll(io.LimitReader(object.Body, maxReleaseBytes+1))
 	object.Body.Close()
-	if err != nil {
-		return err
+	if err != nil || len(raw) > int(maxReleaseBytes) || fmt.Sprintf("%x", sha256.Sum256(raw)) != cache.ReleaseSHA {
+		return fmt.Errorf("cached release checksum or size verification failed")
 	}
 	bundle, err = install.DecodeBundle(raw)
 	if err != nil || bundle.ID() != opts.ReleaseID {

@@ -7,7 +7,7 @@ import {existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSyn
 import {basename, join, relative, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-const roots=['cmd','go.mod','go.sum','internal','schemas'];
+const roots=['cmd','docs/redistribution','go.mod','go.sum','internal','schemas'];
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const fail=(reason,path)=>{throw Object.assign(new Error(reason),{reason,path});};
 
@@ -23,7 +23,7 @@ export function captureBuildInputs(root) {
     const pattern=line.trim();
     if(!pattern || pattern.startsWith('#')) continue;
     if(['**/*_test.go','**/testdata','**/__pycache__','**/*.py[cod]'].includes(pattern)) exclusions.push(pattern);
-    else if(!/^[\w.-]+(?:\/[\w.-]+)*$/.test(pattern) || pattern.split('/').some(part=>['.','..'].includes(part)) || roots.includes(pattern.split('/')[0])) fail('unsupported_dockerignore');
+    else if(!/^[\w.-]+(?:\/[\w.-]+)*$/.test(pattern) || pattern.split('/').some(part=>['.','..'].includes(part)) || roots.some(root=>pattern===root || root.startsWith(pattern+'/') || pattern.startsWith(root+'/'))) fail('unsupported_dockerignore');
   }
   // Default Dockerfile escaping only: comments and empty continuation lines
   // disappear before folding, and continuation fragments concatenate verbatim.
@@ -76,10 +76,10 @@ export function captureBuildInputs(root) {
       }
     }
   }
-  // Runnable provider targets can each copy the same schemas after native
+  // Runnable provider targets can each copy the same schemas and redistribution notices after native
   // installation. Capture that source once; the Dockerfile hash retains every
   // copy and its position. All destinations and other inputs remain bounded.
-  if(JSON.stringify(copies.slice(0,3))!==JSON.stringify(['COPY go.mod go.sum ./','COPY cmd ./cmd','COPY internal ./internal']) || copies.length<4 || copies.slice(3).some(line=>line!=='COPY schemas /opt/mar/schemas')) fail('unsupported_copy_roots');
+  if(JSON.stringify(copies.slice(0,3))!==JSON.stringify(['COPY go.mod go.sum ./','COPY cmd ./cmd','COPY internal ./internal']) || copies.length<4 || copies.slice(3).some(line=>!['COPY schemas /opt/mar/schemas','COPY docs/redistribution /usr/share/doc/mar/third-party'].includes(line))) fail('unsupported_copy_roots');
   const records=[];
   let bytes=0;
   function visit(path) {

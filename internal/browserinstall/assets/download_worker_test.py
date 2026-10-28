@@ -38,7 +38,7 @@ class DownloadWorker(unittest.TestCase):
         self.execute = Mock()
         self.logs = io.StringIO()
         self.grant = {"url": URL, "sha256": SHA, "bytes": len(WORKER)}
-        self.environment = {"MAR_WORKER_SHA256": SHA, "MAR_RELEASE_ID": "a" * 64,
+        self.environment = {"MAR_INSTALL_CACHE_BUCKET": "customer-cache", "MAR_WORKER_SHA256": SHA, "MAR_RELEASE_ID": "a" * 64,
                             "MAR_DOWNLOAD_TOKEN": "s" * 43, "MAR_EXPECTED_ACCOUNT": "123456789012"}
 
     def run_worker(self, grant=None, body=None, error=None):
@@ -111,10 +111,45 @@ class DownloadWorker(unittest.TestCase):
                 self.execute.assert_not_called()
                 self.assertFalse(Path("worker").exists())
 
+    def test_old_cache_fails_actionably_without_download_execution_or_repin(self):
+        cache = {"Release": "a" * 64, "WorkerSHA": SHA, "Bucket": "customer-cache", "WorkerKey": "worker", "BundleKey": "historical/bundle.tar"}
+        self.aws.get_parameter.side_effect = lambda Name, **_: {"Parameter": {"Value": json.dumps(cache)}} if Name.endswith("/cache") else (_ for _ in ()).throw(ClientError("ParameterNotFound"))
+        with self.assertRaises(SystemExit):
+            self.run_worker()
+        event = json.loads(self.logs.getvalue().strip())
+        self.assertIn("Unsupported", event["message"])
+        self.assertIn("restart/migration", event["message"])
+        self.opener.open.assert_not_called()
+        self.aws.get_object.assert_not_called()
+        self.aws.put_parameter.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_malformed_saved_cache_is_actionable_and_never_downloads_or_repins(self):
+        valid = {"InstallerInterface": 5, "Release": "a" * 64, "WorkerSHA": SHA, "Bucket": "customer-cache", "WorkerKey": "worker"}
+        cases = [None, [], [valid], "saved-cache", 42, False, {},
+                 *[{k: v for k, v in valid.items() if k != field} for field in valid],
+                 *[{**valid, "WorkerKey": key} for key in (None, "", " ", 123)],
+                 {**valid, "InstallerInterface": 4}, {**valid, "Release": "b" * 64}]
+        for cache in cases:
+            with self.subTest(cache=cache):
+                self.logs.seek(0)
+                self.logs.truncate(0)
+                self.aws.get_parameter.side_effect = lambda Name, **_: {"Parameter": {"Value": json.dumps(cache)}} if Name.endswith("/cache") else (_ for _ in ()).throw(ClientError("ParameterNotFound"))
+                with self.assertRaises(SystemExit):
+                    self.run_worker()
+                event = json.loads(self.logs.getvalue())
+                self.assertEqual(event["error_type"], "UnsupportedInstallerError")
+                self.assertIn("Preserve all AWS state", event["message"])
+                self.assertIn("do not repin", event["message"])
+                self.opener.open.assert_not_called()
+                self.aws.get_object.assert_not_called()
+                self.aws.put_parameter.assert_not_called()
+                self.execute.assert_not_called()
+
     def test_customer_cache_verifies_worker_without_vendor_download(self):
         self.aws.get_parameter.side_effect = None
         self.aws.get_parameter.side_effect = lambda Name, **_: {"Parameter": {"Value": json.dumps({
-            "Release": "a" * 64, "WorkerSHA": SHA, "Bucket": "customer-cache", "WorkerKey": "worker"})}} if Name.endswith("/cache") else (_ for _ in ()).throw(ClientError("ParameterNotFound"))
+            "InstallerInterface": 5, "Release": "a" * 64, "WorkerSHA": SHA, "Bucket": "customer-cache", "WorkerKey": "worker"})}} if Name.endswith("/cache") else (_ for _ in ()).throw(ClientError("ParameterNotFound"))
         self.aws.get_object.return_value = {"Body": io.BytesIO(WORKER)}
         self.run_worker()
         self.opener.open.assert_not_called()

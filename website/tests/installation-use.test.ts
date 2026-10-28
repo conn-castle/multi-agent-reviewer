@@ -163,7 +163,7 @@ test(
         ),
       );
     const release: InstallationRelease = {
-      installer_interface: 4,
+      installer_interface: 5,
       version: "v1.2.3",
       release_id: "a".repeat(64),
       template_url:
@@ -176,7 +176,7 @@ test(
           sha256: "b".repeat(64),
           bytes: 100,
         },
-        bundle: {
+        release: {
           key: "releases/v1.2.3/bundle",
           version: "bundle",
           sha256: "c".repeat(64),
@@ -562,6 +562,199 @@ test(
         },
       );
       assert.equal(seat.status, 200);
+      // Retired installer provenance is opaque to ordinary account/license work.
+      // Keep it on a completed record beside current and removed installations.
+      const connected = (await dependencies.store.get<Installation>(
+        `installation/${free.installation_id}`,
+      ))!;
+      const retiredRelease = {
+        ...connected.data.release!,
+        installer_interface: 4,
+      } as unknown as InstallationRelease;
+      await dependencies.store.save([
+        change(
+          connected.pk,
+          { ...connected.data, release: retiredRelease },
+          connected,
+        ),
+      ]);
+      const removedID = crypto.randomUUID();
+      const retiredSetupID = crypto.randomUUID();
+      const retiredSetup: Installation = {
+        ...connected.data,
+        id: retiredSetupID,
+        status: "unlinked",
+        release: retiredRelease,
+        selection: {
+          ...connected.data.selection!,
+          awsAccountId: "512345678901",
+        },
+      };
+      delete retiredSetup.keyId;
+      delete retiredSetup.keyHash;
+      await dependencies.store.save([
+        change(`installation/${removedID}`, {
+          ...connected.data,
+          id: removedID,
+          status: "removed",
+          release: retiredRelease,
+        }),
+        change(
+          `account/${account.id}`,
+          { installation: removedID },
+          undefined,
+          `installation/${removedID}`,
+        ),
+        change(`installation/${retiredSetupID}`, retiredSetup),
+        change(
+          `account/${account.id}`,
+          { installation: retiredSetupID },
+          undefined,
+          `installation/${retiredSetupID}`,
+        ),
+      ]);
+      // Account display is ordinary connection management even when setup
+      // provenance is retired. Reporting must never rewrite that provenance.
+      const details = {
+        github_account: {
+          id: 42,
+          login: "installed-org",
+          type: "Organization",
+        },
+        dashboard_url: "https://workspace123.lambda-url.us-east-1.on.aws/",
+      };
+      const beforeReport = (await dependencies.store.get<Installation>(
+        connected.pk,
+      ))!;
+      const report = () =>
+        machine(request("/api/license/installation", details, personal.key));
+      assert.equal((await report()).status, 200);
+      const afterReport = (await dependencies.store.get<Installation>(
+        connected.pk,
+      ))!;
+      assert.deepEqual(afterReport.data, { ...beforeReport.data, details });
+      assert.equal((await report()).status, 200);
+      assert.deepEqual(
+        await dependencies.store.get(connected.pk),
+        afterReport,
+        "an acknowledged account-details retry must not repin or write",
+      );
+      assert.deepEqual(
+        (await (await manage()).json()).installations.find(
+          (item: any) => item.id === free.installation_id,
+        ).details,
+        details,
+      );
+      const beforeActions = (await dependencies.store.get<Installation>(
+        connected.pk,
+      ))!;
+      const beforeCurrent = await dependencies.store.get<Installation>(
+        `installation/${commercial.installation_id}`,
+      );
+      const mixedList = await manage();
+      assert.equal(mixedList.status, 200);
+      const mixedRows = (await mixedList.json()).installations;
+      assert.equal(
+        mixedRows.find((i: any) => i.id === free.installation_id).status,
+        "connected",
+      );
+      assert.equal(
+        mixedRows.find((i: any) => i.id === commercial.installation_id).status,
+        "connected",
+      );
+      assert.equal(
+        mixedRows.find((i: any) => i.id === removedID).status,
+        "removed",
+      );
+      assert.equal(
+        mixedRows.find((i: any) => i.id === retiredSetupID).cleanup_available,
+        false,
+        "retired setups must not offer a cleanup that the server rejects",
+      );
+      assert.equal((await read(personal.key)).status, "noncommercial");
+      assert.equal((await read(work.key)).use, "commercial");
+      assert.equal(
+        (await service.accountTrial(account.id)).trial_started_at,
+        trial.trial_started_at,
+      );
+      const unsupported = (failure: any) =>
+        failure.status === 409 &&
+        failure.code === "unsupported_installer_interface" &&
+        /Preserve AWS state/.test(failure.message);
+      await assert.rejects(
+        () => service.setupForCleanup(account, free.installation_id),
+        unsupported,
+      );
+      await assert.rejects(
+        () => service.setupForCleanup(account, removedID),
+        unsupported,
+      );
+      await assert.rejects(
+        () => service.setupForCleanup(account, retiredSetupID),
+        unsupported,
+      );
+      const setupRetry = await handleInstallationDownload(
+        request("/api/account/install", {
+          use: "noncommercial",
+          confirmed: true,
+          installation_id: free.installation_id,
+        }),
+        downloadDeps,
+      );
+      assert.equal(setupRetry.status, 409);
+      assert.equal(
+        (await setupRetry.json()).error,
+        "unsupported_installer_interface",
+      );
+      const removeRetired = await safely("remove_retired", () =>
+        handleInstallationAccount(
+          request("/api/account/installations/remove", {
+            installation_id: free.installation_id,
+            revision: beforeActions.version,
+            confirmed: true,
+          }),
+          service,
+          account,
+        ),
+      );
+      assert.equal(removeRetired.status, 409);
+      assert.equal(
+        (await removeRetired.json()).error,
+        "unsupported_installer_interface",
+      );
+      assert.deepEqual(
+        await dependencies.store.get(connected.pk),
+        beforeActions,
+        "setup rejection never repins or mutates the saved record",
+      );
+      assert.deepEqual(
+        await dependencies.store.get(
+          `installation/${commercial.installation_id}`,
+        ),
+        beforeCurrent,
+      );
+      const changeRetiredUse = await manage({
+        installation_id: free.installation_id,
+        revision: beforeActions.version,
+        use: "commercial",
+        confirmed: true,
+      });
+      assert.equal(changeRetiredUse.status, 200);
+      const changedUse = (await dependencies.store.get<Installation>(
+        connected.pk,
+      ))!;
+      assert.deepEqual(changedUse.data.release, retiredRelease);
+      assert.equal(
+        (
+          await manage({
+            installation_id: free.installation_id,
+            revision: changedUse.version,
+            use: "noncommercial",
+            confirmed: true,
+          })
+        ).status,
+        200,
+      );
       await service.disconnect(
         (await accounts.workspace(account.owner)).account,
         free.installation_id,
@@ -569,6 +762,12 @@ test(
       const reconnected = await connect(free.installation_id);
       assert.equal(reconnected.license.status, "noncommercial");
       assert.equal(reconnected.shown.use, "noncommercial");
+      assert.deepEqual(
+        (await dependencies.store.get<Installation>(connected.pk))!.data
+          .release,
+        retiredRelease,
+        "disconnect/reconnect preserves opaque installer provenance",
+      );
       assert.equal((await accounts.workspace(account.owner)).github.length, 1);
       assert.equal(
         (await service.accountTrial(account.id)).trial_started_at,

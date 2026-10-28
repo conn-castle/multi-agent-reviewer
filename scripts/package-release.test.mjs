@@ -9,12 +9,11 @@ import { createHash } from "node:crypto";
 import jsonata from "../infrastructure/node_modules/jsonata/jsonata.js";
 import { browserStarter } from "./browser-starter.mjs";
 import { checkImageParameters, targets } from "./package-release.mjs";
-import { checkPackages, main as privacyMain } from "./package-release-privacy.mjs";
 
 const script = fileURLToPath(new URL("./package-release.mjs", import.meta.url));
 const digest = "a".repeat(64);
 const valid = Object.fromEntries(["trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"]
-  .map(target => [target, `ghcr.io/owner/mar/${target}@sha256:${digest}`]));
+  .map(target => [target, `public.ecr.aws/example/mar/${target}@sha256:${digest}`]));
 const ciEnv = { GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "2", GITHUB_REF: "refs/tags/v1.2.3", GITHUB_SHA: "c".repeat(40) };
 
 // Runs the packaging command as the release workflow does. The failing cases
@@ -57,15 +56,15 @@ test("names missing, extra and invalid image targets", t => {
     [missing, "missing=[management] extra=[] invalid=[]"],
     [{ ...valid, reviewer: valid.trusted }, "missing=[] extra=[reviewer] invalid=[]"],
     [{ ...valid, codex: `docker.io/owner/mar/codex@sha256:${digest}` }, "missing=[] extra=[] invalid=[codex]"],
-    [{ ...valid, grok: "ghcr.io/owner/mar/grok:v1.2.3" }, "missing=[] extra=[] invalid=[grok]"],
-    [{ ...valid, "review-status": `ghcr.io/owner/mar/review-status@sha256:${"A".repeat(64)}` }, "missing=[] extra=[] invalid=[review-status]"],
+    [{ ...valid, grok: "public.ecr.aws/example/mar/grok:v1.2.3" }, "missing=[] extra=[] invalid=[grok]"],
+    [{ ...valid, "review-status": `public.ecr.aws/example/mar/review-status@sha256:${"A".repeat(64)}` }, "missing=[] extra=[] invalid=[review-status]"],
     [{ ...valid, webhook: 7 }, "missing=[] extra=[] invalid=[webhook]"],
   ];
   for (const [images, detail] of cases) {
     const result = packageRelease(t, { images });
     assert.equal(result.status, 1, detail);
     assert.deepEqual(failureRecord(result), { ...failureRecord(result), reason: "invalid_images",
-      detail: `images.json invalid: ${detail}; each of the 9 targets needs a digest-pinned GHCR reference` });
+      detail: `images.json invalid: ${detail}; each of the 9 targets needs a canonical digest-pinned public.ecr.aws/<alias>/mar/<target> reference with one shared alias` });
     assert.equal(fs.existsSync(result.outDir), false);
   }
 });
@@ -129,98 +128,10 @@ test("release targets are the stack's image targets", () => {
   assert.deepEqual(targets, [...declared[1].matchAll(/"([^"]+)"/g)].map(match => match[1]));
 });
 
-// Fake gh: maps each package path to a gh result; records every lookup.
-function fakeGh(results) {
-  const calls = [];
-  const gh = args => {
-    calls.push(args);
-    const target = decodeURIComponent(args[1].split("/").at(-1)).split("/").at(-1);
-    return results[target] ?? { status: 0, stdout: JSON.stringify({ visibility: "private" }) };
-  };
-  return { gh, calls };
-}
-
-function privacy({ args, env = {}, results = {} }) {
-  const { gh, calls } = fakeGh(results);
-  const lines = [];
-  const status = privacyMain({ args, gh, write: line => lines.push(line),
-    env: { ...ciEnv, IMAGE_NAMESPACE: "conn-castle/mar", OWNER_TYPE: "Organization", ...env } });
-  const records = lines.map(line => JSON.parse(line));
-  for (const record of records) {
-    assert.deepEqual([record.msg, record.run_id, record.run_attempt, record.ref, record.sha],
-      ["release_package_privacy", "42", "2", ciEnv.GITHUB_REF, ciEnv.GITHUB_SHA]);
-  }
-  return { status, records, calls };
-}
-
-test("package privacy passes every private package and absent packages before the first push", () => {
-  const before = privacy({ args: ["before_push"], results: { codex: { status: 1, stdout: JSON.stringify({ message: "Not Found", status: "404" }) } } });
-  assert.equal(before.status, 0);
-  assert.equal(before.calls.length, targets.length);
-  assert.deepEqual(before.calls[0], ["api", "/orgs/conn-castle/packages/container/mar%2Ftrusted"]);
-  assert.deepEqual(before.records, [{ ...before.records[0], level: "INFO", stage: "before_push", reason: "private", checked: 9 }]);
-  const after = privacy({ args: ["after_push", "--target", "review-status"] });
-  assert.equal(after.status, 0);
-  assert.deepEqual(after.calls, [["api", "/orgs/conn-castle/packages/container/mar%2Freview-status"]]);
-  assert.equal(after.records[0].checked, 1);
-});
-
-test("package privacy names public packages and differentiates lookup failures", () => {
-  const cases = [
-    [["before_push"], { grok: { status: 0, stdout: JSON.stringify({ visibility: "public" }) } },
-      { stage: "before_push", target: "grok", reason: "package_public", visibility: "public" }],
-    [["after_push", "--target", "grok"], { grok: { status: 0, stdout: "not json" } },
-      { stage: "after_push", target: "grok", reason: "package_public", visibility: "unknown" }],
-    // After a push the package must exist: 404 is a failure, not absence.
-    [["after_push", "--target", "grok"], { grok: { status: 1, stdout: JSON.stringify({ status: "404" }) } },
-      { stage: "after_push", target: "grok", reason: "package_lookup_failed", gh_exit: 1, http_status: 404 }],
-    [["before_push"], { claude: { status: 1, stdout: JSON.stringify({ message: "Forbidden", status: "403" }) } },
-      { stage: "before_push", target: "claude", reason: "package_lookup_failed", gh_exit: 1, http_status: 403 }],
-    [["before_push"], { trusted: { status: 1, stdout: "" } },
-      { stage: "before_push", target: "trusted", reason: "package_lookup_failed", gh_exit: 1 }],
-    [["before_push"], { trusted: { status: null, error: Object.assign(new Error("spawn gh ENOENT"), { code: "ENOENT" }) } },
-      { stage: "before_push", target: "trusted", reason: "package_lookup_failed", gh_error: "ENOENT" }],
-  ];
-  for (const [args, results, expected] of cases) {
-    const result = privacy({ args, results });
-    assert.equal(result.status, 1, JSON.stringify(expected));
-    assert.equal(result.records.length, 1);
-    const { level, detail, ...fields } = result.records[0];
-    assert.equal(level, "ERROR");
-    assert.equal(typeof detail, "string");
-    assert.deepEqual(fields, { msg: "release_package_privacy", ...Object.fromEntries(Object.entries(ciEnv)
-      .map(([key, value]) => [key.replace("GITHUB_", "").toLowerCase(), value])), ...expected });
-    assert.doesNotMatch(JSON.stringify(result.records), /Forbidden|ENOENT spawn|not json/);
-  }
-});
-
-test("package privacy refuses a user namespace and invalid invocations", () => {
-  const user = privacy({ args: ["before_push"], env: { OWNER_TYPE: "User" } });
-  assert.equal(user.status, 1);
-  assert.equal(user.calls.length, 0);
-  assert.equal(user.records[0].reason, "owner_not_organization");
-  for (const args of [[], ["during_push"], ["after_push", "--target", "scanner"], ["after_push", "--bogus"]]) {
-    const result = privacy({ args });
-    assert.equal(result.status, 1, args.join(" "));
-    assert.equal(result.records[0].reason, "usage", args.join(" "));
-    assert.equal(result.calls.length, 0);
-  }
-  assert.equal(privacy({ args: ["before_push"], env: { IMAGE_NAMESPACE: "conn-castle" } }).records[0].reason, "usage");
-});
-
-test("checkPackages stops at the first failing target", () => {
-  const { gh, calls } = fakeGh({ codex: { status: 0, stdout: JSON.stringify({ visibility: "internal" }) } });
-  const logged = [];
-  assert.equal(checkPackages({ stage: "before_push", owner: "o", repo: "mar", ownerType: "Organization", gh,
-    log: (level, fields) => logged.push({ level, ...fields }) }), false);
-  assert.equal(calls.length, 2);
-  assert.deepEqual(logged.map(record => [record.level, record.target, record.visibility]), [["ERROR", "codex", "internal"]]);
-});
-
 // The real packaging path: CDK synthesis, four cross-builds, archives and
 // checksums. It needs the infrastructure dependencies (npm ci --prefix
 // infrastructure) and takes minutes.
-test("packages four archives, the release bundle, and matching checksums", { timeout: 20 * 60_000 }, t => {
+test("packages four archives, original release metadata, and matching checksums", { timeout: 20 * 60_000 }, t => {
   const cdk = fileURLToPath(new URL("../infrastructure/node_modules/aws-cdk/bin/cdk", import.meta.url));
   assert.ok(fs.existsSync(cdk), "infrastructure dependencies are missing; run npm ci --prefix infrastructure first");
   const result = packageRelease(t);
@@ -279,6 +190,23 @@ test("packages four archives, the release bundle, and matching checksums", { tim
   assert.ok(Object.entries(bootstrap.Resources).every(([id,r]) => bundle.application_template.Resources[id]?.Type === r.Type), "bootstrap introduces removable resources");
   assert.equal(Object.values(bootstrap.Resources).some(r=>r.Type.startsWith("AWS::ECS::")||r.Type.startsWith("AWS::RDS::")||r.Type==="AWS::StepFunctions::StateMachine"),false);
 
+  // Execute the actual browser producer with the same original release bytes.
+  const browserOut = path.join(result.outDir, "browser");
+  const browser = spawnSync("timeout", ["-k", "30s", "180s", "go", "run", "./cmd/package-browser-release", "--release", path.join(result.outDir, "release.json"), "--out", browserOut], { encoding: "utf8", timeout: 220_000 });
+  assert.equal(browser.status, 0, browser.stderr);
+  assert.deepEqual(fs.readdirSync(browserOut).sort(), ["manifest.json", "release.json", "worker"]);
+  assert.deepEqual(fs.readFileSync(path.join(browserOut, "release.json")), fs.readFileSync(path.join(result.outDir, "release.json")));
+  const distribution = JSON.parse(fs.readFileSync(path.join(browserOut,"manifest.json"),"utf8"));
+  assert.equal(distribution.installer_interface,5);
+  assert.match(distribution.release_id,/^[a-f0-9]{64}$/);
+  assert.deepEqual(Object.keys(distribution.artifacts).sort(),["release","worker"]);
+  for (const [kind, artifact] of Object.entries(distribution.artifacts)) {
+    const bytes=fs.readFileSync(path.join(browserOut,artifact.file));
+    assert.equal(artifact.bytes,bytes.length);
+    assert.equal(artifact.sha256,createHash("sha256").update(bytes).digest("hex"));
+    if(kind==="release")assert.ok(bytes.length<2*1024**2);
+  }
+
   const archives = ["linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64"].map(platform => `mar_v1.2.3_${platform}.tar.gz`);
   const sha256 = file => createHash("sha256").update(fs.readFileSync(path.join(result.outDir, file))).digest("hex");
   assert.equal(fs.readFileSync(path.join(result.outDir, "checksums.txt"), "utf8"),
@@ -303,22 +231,37 @@ test("starter can deploy native tasks and a first failed install does not reserv
 
 // Evaluates the starter's installer role policy for one action and resource
 // ARN, using IAM's case-insensitive action and wildcard matching. Statement
-// shapes it cannot evaluate (conditions, Not* elements, other intrinsics) fail.
-function installerAllows(template,action,arn,{account="111122223333",region="us-east-1"}={}){
+// shapes it cannot evaluate (conditions beyond StringEquals, Not* elements,
+// other intrinsics) fail.
+function installerAllows(template,action,arn,{account="111122223333",region="us-east-1",context={}}={}){
  const resolve=value=>{
   if(typeof value==="string")return value;
   assert.ok(Object.keys(value).length===1&&typeof value["Fn::Sub"]==="string",`unsupported installer policy Resource ${JSON.stringify(value)}`);
   return value["Fn::Sub"].replace(/\$\{AWS::Partition\}/g,"aws").replace(/\$\{AWS::AccountId\}/g,account).replace(/\$\{AWS::Region\}/g,region);
  };
  const matches=(pattern,value,flags="")=>new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g,"\\$&").replace(/\*/g,".*").replace(/\?/g,".")}$`,flags).test(value);
- const applies=s=>[s.Action].flat().some(a=>matches(a,action,"i"))&&[s.Resource].flat().map(resolve).some(r=>matches(r,arn));
+ const applies=s=>[s.Action].flat().some(a=>matches(a,action,"i"))&&[s.Resource].flat().map(resolve).some(r=>matches(r,arn))&&Object.entries(s.Condition?.StringEquals??{}).every(([key,value])=>[value].flat().includes(context[key]));
  const statements=template.Resources.InstallerRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
  for(const s of statements){
-  assert.deepEqual(Object.keys(s).filter(k=>!["Sid","Effect","Action","Resource"].includes(k)),[],`unsupported installer policy statement ${JSON.stringify(s)}`);
+  assert.deepEqual(Object.keys(s).filter(k=>!["Sid","Effect","Action","Resource","Condition"].includes(k)),[],`unsupported installer policy statement ${JSON.stringify(s)}`);
+  if(s.Condition){
+   assert.deepEqual(Object.keys(s.Condition),["StringEquals"],"unsupported condition operator");
+   for(const value of Object.values(s.Condition.StringEquals))assert.ok([value].flat().every(v=>typeof v==="string"),"unsupported condition value");
+  }
   [s.Resource].flat().forEach(resolve);
  }
  return statements.some(s=>s.Effect==="Allow"&&applies(s))&&!statements.some(s=>s.Effect==="Deny"&&applies(s));
 }
+
+test("customer bearer tokens are restricted to ECR Public without conditioning unrelated actions",()=>{
+ const template=browserStarter();
+ for(const service of [undefined,"codeartifact.amazonaws.com","ecr-public.amazonaws.com"]){
+  const context=service?{"sts:AWSServiceName":service}:{};
+  assert.equal(installerAllows(template,"sts:GetServiceBearerToken","*",{context}),service==="ecr-public.amazonaws.com");
+  for(const action of ["sts:GetCallerIdentity","lambda:GetAccountSettings","ecr:GetAuthorizationToken","ecr-public:GetAuthorizationToken"])
+   assert.ok(installerAllows(template,action,"*",{context}),`${action} must not inherit the bearer-token condition`);
+ }
+});
 
 test("installer manages the stack's generated managed policies but no policies outside the MAR namespace",()=>{
  const template=browserStarter(),account="111122223333";
@@ -348,7 +291,7 @@ test("AWS installation form explains each field and uses one administrator ident
   assert.match(template.Parameters.AdminID.Description, /Changing this value selects a different administrator/);
   assert.equal("AdminLogin" in template.Parameters, false);
   assert.equal(template.Resources.InstallerProject.Properties.Environment.EnvironmentVariables.some(v=>v.Name==="MAR_INITIAL_ADMIN_LOGIN"), false);
-  for (const name of ["AdminID", "InstallationID", "DownloadToken", "SetupToken", "ReleaseID", "WorkerSHA256", "BundleSHA256"]) {
+  for (const name of ["AdminID", "InstallationID", "DownloadToken", "SetupToken", "ReleaseID", "WorkerSHA256", "ReleaseSHA256"]) {
     assert.ok(ui.ParameterLabels[name]?.default.length > 10, `Missing user-facing label for ${name}`);
     assert.ok(template.Parameters[name]?.Description.length > 40, `Missing explanation for ${name}`);
     assert.ok(template.Parameters[name]?.ConstraintDescription, `Missing actionable validation for ${name}`);
@@ -378,9 +321,9 @@ test("installer worker deadline includes AWS queue and provisioning time", async
   assert.equal(definition.StartAt,"Prepare");
 });
 
-test("interface 4 controls are ready before acknowledgement, with private starter and constrained progress authority", () => {
+test("interface5 controls are ready before acknowledgement, with private starter and constrained progress authority", () => {
   const template = browserStarter(), resources = template.Resources;
-  assert.deepEqual(Object.keys(template.Parameters).sort(), ["AdminID","ExpectedAWSAccount","InstallationID","DownloadToken","SetupToken","ReleaseID","WorkerSHA256","BundleSHA256"].sort());
+  assert.deepEqual(Object.keys(template.Parameters).sort(), ["AdminID","ExpectedAWSAccount","InstallationID","DownloadToken","SetupToken","ReleaseID","WorkerSHA256","ReleaseSHA256"].sort());
   assert.equal(resources.ProgressURL.Properties.TargetFunctionArn["Fn::GetAtt"][0],"Progress");
   assert.equal(resources.ProgressURL.Properties.AuthType,"NONE");
   assert.equal(resources.ProgressInvokePermission.Properties.InvokedViaFunctionUrl,true);

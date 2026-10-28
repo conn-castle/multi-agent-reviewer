@@ -922,7 +922,7 @@ test(
           const id = crypto.randomUUID(),
             proof = "p".repeat(43);
           const release = {
-            installer_interface: 4 as const,
+            installer_interface: 5 as const,
             release_id: "a".repeat(64),
           };
           const declaration = {
