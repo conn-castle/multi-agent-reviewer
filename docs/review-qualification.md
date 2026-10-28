@@ -111,6 +111,7 @@ From the repository root. Before the local gate:
 ```bash
 npm ci --prefix infrastructure
 npm ci --prefix browser-tests
+npm ci --prefix website
 browser-tests/node_modules/.bin/playwright install chromium
 ```
 
@@ -122,8 +123,7 @@ For a changed normalization runtime, build its candidate image and exercise
 Python plus the actual CLI-help byte-slicing example without native credentials:
 
 ```bash
-docker build --target codex -t mar-normalization-qualification:local -f docker/Dockerfile .
-MAR_NORMALIZATION_IMAGE=mar-normalization-qualification:local go test ./internal/cloudstage -run '^TestNormalizationRuntimeHelpers$' -count=1 -v
+node scripts/qualify-images.mjs --targets codex -- go test ./internal/cloudstage -run '^TestNormalizationRuntimeHelpers$' -count=1 -v
 ```
 
 The check runs as UID 65532 with a read-only root filesystem and networking
@@ -142,8 +142,7 @@ that the native CLI loads or invokes the fixture.
 For the Grok native review helper prerequisite:
 
 ```bash
-docker build --target grok -t mar-grok-qualification:local -f docker/Dockerfile .
-MAR_GROK_IMAGE=mar-grok-qualification:local go test ./internal/cloudstage -run '^TestGrokRuntime(Helpers|RepositoryDiscovery)$' -count=1 -v
+node scripts/qualify-images.mjs --targets grok -- go test ./internal/cloudstage -run '^TestGrokRuntime(Helpers|RepositoryDiscovery)$' -count=1 -v
 ```
 
 This executes the exact captured, version-bound vendor `host.py` setup and
@@ -165,7 +164,7 @@ jobs build the Grok image and set `MAR_GROK_IMAGE`; without that variable the lo
 Go suite records explicit optional skips.
 
 ```bash
-node scripts/qualify.mjs local
+node scripts/qualify-images.mjs
 ```
 
 This starts test-only PostgreSQL and LocalStack containers on loopback ports
@@ -180,7 +179,9 @@ fails with that instruction when the dependencies are missing.
 The ordinary PR/push Tests workflow installs the checksum-pinned Agent Layer CLI
 and the infrastructure dependencies, lints the workflows with checksum-pinned
 actionlint v1.7.12 (a step in the `local-integration` job, not a separate
-job), and runs this command, independently of releases. Local runs require that CLI on
+job). That workflow and release validation build their own four images and run
+`node scripts/qualify.mjs local`; neither invokes `qualify-images.mjs` or uses it
+to retire those externally owned tags. Local runs require that CLI on
 PATH, along with the GitHub CLI. A real `gh` subprocess test uses a local HTTPS
 server and synthetic credentials to verify recovery from a transient GitHub
 read failure; it does not contact GitHub. Normalization tests run the real dispatch CLI with offline native-provider
@@ -436,10 +437,18 @@ never calls a live account.
 
 ### Muse native contract
 
-Build `docker build --target muse -t mar-muse-qualification:local -f docker/Dockerfile .`.
-Set `MAR_MUSE_BINARY` to the pinned raw Muse executable when running
-`node scripts/qualify.mjs local`, or run
-`MAR_MUSE_BINARY=/absolute/path/to/muse go test ./internal/reviewer -run '^TestMuseNative' -count=1 -v`.
+Build the candidate, extract its pinned Muse executable and run the native tests
+within one owned image lifetime:
+
+```bash
+node scripts/qualify-images.mjs --targets muse -- go test ./internal/reviewer -run '^TestMuseNative' -count=1 -v
+```
+
+The wrapper sets `MAR_MUSE_BINARY` for the consumer, then retires its temporary
+reference and unchanged, unused executable input. Lightweight input provenance
+and test reports remain; the extracted executable is disposable.
+For an externally supplied executable, set `MAR_MUSE_BINARY=/absolute/path/to/muse`
+when running `node scripts/qualify.mjs local` or the focused Go test above.
 CI extracts the executable from the built image and runs the native tests.
 The tests exercise browser device login, key minting, credential publication,
 shared file writes, and a complete headless review using only loopback endpoints

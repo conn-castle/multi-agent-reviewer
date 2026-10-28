@@ -13,8 +13,9 @@ Install infrastructure and browser-test dependencies before the local gate:
 ```bash
 npm ci --prefix infrastructure
 npm ci --prefix browser-tests
+npm ci --prefix website
 browser-tests/node_modules/.bin/playwright install chromium
-node scripts/qualify.mjs local
+node scripts/qualify-images.mjs
 npm run build --prefix infrastructure
 npm run lint --prefix infrastructure
 npm test --prefix infrastructure
@@ -24,6 +25,93 @@ Chromium may also need its platform libraries; CI provisions them with Playwrigh
 `--with-deps` option. Do not interpret a skipped native gate as a pass. The
 [qualification guide](review-qualification.md) lists gate inputs, side effects,
 and known limits. Formatting/build/infra checks are separate from `qualify local`.
+
+`qualify-images.mjs` owns the local image lifetime: it builds Codex, Grok,
+Antigravity and Muse with unique run references, extracts the pinned Codex/Muse
+binaries, runs `qualify.mjs local`, and retires its verified temporary references
+and disposable executable inputs after the foreground consumer finishes. Build,
+consumer and cleanup logs, image IDs and `report.json` remain under
+`.agent-layer/tmp/qualification-images-*`. It sets `TMPDIR` inside that run's
+directory and keeps normal compiler/download cache settings. It reuses the
+selected Docker builder and its cache. It does not publish images or prune cache,
+parents, or volumes.
+`qualify.mjs` still accepts externally built images and never claims their cleanup.
+
+Extracted executable paths exist only for the wrapped command's lifetime. The
+wrapper streams each input into a new exclusively created file; it retains the
+source image ID, target/path, size, SHA256 and file identity in the report rather
+than another executable copy. Safely identified partial extractions are disposable
+too. After consumers terminate, unchanged private inputs are removed individually;
+reports, logs, other generated artifacts and run directories are never recursively
+removed. Changed/replaced files, symlinks, additional hard links, changed parent
+directories, and inputs whose ownership or termination is unconfirmed are
+preserved with a cleanup error. Externally supplied binaries and historical inputs
+are never registered for retirement.
+
+This local command requires Bash, tar and Linux `fuser` (from `psmisc`). The
+read-only `fuser -I` check must report no remaining visible users before an executable
+input is unlinked; a detected user or inspection error preserves the file and fails
+cleanup. This is an additional native-process check, limited to processes whose
+`/proc` entries the invoking user can read (normally the same user); it cannot
+prove other users or arbitrary container bind mounts unused. Custom consumers must
+finish all input use in the foreground. It never kills an external consumer. Input cleanup errors follow
+the same exit-status rules as image cleanup below. Compiler/download caches remain
+independent of these disposable input copies.
+
+For a smaller experiment or several dependent tests, select targets and supply
+one foreground command that waits for **all** consumers:
+
+```bash
+node scripts/qualify-images.mjs --targets codex,grok -- sh -c 'go test ./internal/cloudstage -count=1 && go test ./internal/reviewer -count=1'
+```
+
+Consumers receive immutable image IDs in `MAR_NORMALIZATION_IMAGE` (Codex),
+`MAR_GROK_IMAGE`, `MAR_ANTIGRAVITY_IMAGE`, and `MAR_MUSE_IMAGE`, plus
+`MAR_CODEX_REVIEW_NATIVE_BINARY`/`MAR_MUSE_BINARY` when those targets are built.
+Other selectable Dockerfile targets are `trusted`, `claude`, `management`,
+`webhook`, and `review-status`; their IDs use `MAR_TRUSTED_IMAGE`,
+`MAR_CLAUDE_IMAGE`, `MAR_MANAGEMENT_IMAGE`, `MAR_WEBHOOK_IMAGE`, and
+`MAR_REVIEW_STATUS_IMAGE`. `MAR_QUALIFICATION_IMAGES_REPORT` locates the ownership
+report. Consumers must use these inputs rather than rebuild under fixed names.
+The live `demo-native`/`review-pr` commands still build their own images; this
+wrapper does not own those builds.
+
+Cleanup runs on success, failure, SIGINT, SIGTERM, and SIGHUP. It forwards signals
+to the command's process group and awaits termination before cleanup; commands
+have bounded waits (30 minutes per build, 10 minutes per executable extraction,
+60 minutes for consumers, 60 seconds per
+Docker metadata/cleanup command, with a 10-second termination grace). A test
+failure keeps its exit code even if cleanup also fails. A cleanup failure after
+successful tests exits nonzero. Reassigned references and remaining containers
+(including stopped ones) are preserved and reported for investigation. Unrelated
+aliases are preserved. Cleanup uses only non-forced `docker image rm --no-prune`
+on this run's verified references; it never removes consumer containers.
+
+SIGKILL, machine crashes, detached work and arbitrary raw Docker builds bypass
+this lifecycle. If the wrapper is killed or crashes, its already-started builds
+and consumers may keep running in their separate sessions without cleanup.
+Use the retained report and logs to identify this run's processes; stop them and
+confirm no consumers remain before manually retiring only references whose
+ownership label and image ID still match the report, with non-forced
+`docker image rm --no-prune`. New executable inputs may also survive a crash;
+preserve them unless their report identity/content and absence of users can be
+confirmed. Do not bulk-clean historical run directories. The final native checks
+and removal are not atomic: do not race raw alias reassignment or input-file
+mutation against cleanup. Concurrent
+wrapper runs use independent image references and ownership labels, but the default
+`qualify.mjs local` consumer shares the `mar-qualification` Compose project,
+loopback ports 15433/14566 and database. Serialize full local qualification runs
+across worktrees; targeted experiments may overlap when their consumers also use
+independent resources. Retiring a reference
+does not promise immediate layer reclamation: shared BuildKit cache may still
+retain those layers. This workflow does not enforce a global disk budget.
+
+To run the small real-Docker lifecycle regression (no provider builds, services,
+credentials or fixed ports):
+
+```bash
+MAR_DOCKER_LIFECYCLE_TEST=1 node --test scripts/qualify-images.test.mjs
+```
 
 ## Self-hosted dashboard
 
