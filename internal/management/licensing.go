@@ -604,7 +604,7 @@ func (p *LicenseConnection) setupConnected(ctx context.Context, installation str
 
 // ReportDetails retains a delivery receipt bound to the connection and exact
 // display payload. Only changed or unacknowledged details leave customer AWS.
-func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing.InstalledAccount) error {
+func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing.InstalledAccount, updates ...licensing.UpdateDetails) error {
 	r, err := p.Store.Get(ctx, "licensing", "state")
 	if err != nil {
 		return err
@@ -617,7 +617,16 @@ func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing
 		return err
 	}
 	details := licensing.InstallationDetails{Account: account, DashboardURL: origin + "/"}
+	if len(updates) == 1 {
+		details.UpdateDetails = updates[0]
+	}
 	raw, err := json.Marshal(details)
+	if err != nil {
+		return err
+	}
+	detailsForReceipt := details
+	detailsForReceipt.VersionChecked = "" // Report time changes alone do not publish another payload.
+	raw, err = json.Marshal(detailsForReceipt)
 	if err != nil {
 		return err
 	}

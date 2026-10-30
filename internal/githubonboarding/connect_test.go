@@ -1,7 +1,6 @@
 package githubonboarding
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -23,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -160,7 +160,7 @@ func (f *fakeCloudFormation) UpdateStack(_ context.Context, in *cloudformation.U
 
 func TestConnectionUpdatePreservesEveryOtherParameter(t *testing.T) {
 	f := &fakeCloudFormation{stack: types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusUpdateComplete, Parameters: []types.Parameter{{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}}
-	if err := updateConnection(context.Background(), f, &f.stack, 123, 456, &bytes.Buffer{}); err != nil {
+	if err := updateConnection(context.Background(), f, &f.stack, 123, 456); err != nil {
 		t.Fatal(err)
 	}
 	if !aws.ToBool(f.update.UsePreviousTemplate) {
@@ -213,7 +213,7 @@ func TestAppAndWebhookConfigurationAreVerified(t *testing.T) {
 		t.Fatal(err)
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
-	request := Request{Owner: "conn-castle", OwnerType: "Organization", WebhookURL: "https://webhook.example/"}
+	request := Request{AdminID: 77, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", WebhookURL: "https://webhook.example/"}
 	hookURL := request.WebhookURL
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -247,7 +247,7 @@ func TestVerifyAppAcceptsSecureInsecureSSLEncodings(t *testing.T) {
 		t.Fatal(err)
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
-	request := Request{Owner: "conn-castle", OwnerType: "Organization", WebhookURL: "https://webhook.example/"}
+	request := Request{AdminID: 77, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", WebhookURL: "https://webhook.example/"}
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	secure := []string{
 		`{"url":"https://webhook.example/","insecure_ssl":"0"}`,
@@ -305,7 +305,7 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	// The owner chose a different App name on GitHub. Connection must use
 	// the returned identity rather than requiring the suggested name.
-	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
@@ -338,8 +338,7 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	defer server.Close()
 	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("release")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String(req.ManagementURL)}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String(req.WebhookURL)}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
 	cfn := &fakeCloudFormation{stack: stack}
-	var out bytes.Buffer
-	err = Connect(context.Background(), ConnectOptions{Owner: req.Owner, OwnerType: req.OwnerType, Admin: req.Admin, BundleID: "release", Out: &out, Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: cfn, HTTP: server.Client(), GitHubAPI: server.URL, ManagementGitHub: management.GitHub{HTTP: server.Client(), APIURL: server.URL, OAuthURL: server.URL}})
+	err = Connect(context.Background(), ConnectOptions{Owner: req.Owner, OwnerID: req.OwnerID, OwnerType: req.OwnerType, Admin: req.Admin, AdminID: req.AdminID, BundleID: "release", Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: cfn, HTTP: server.Client(), GitHubAPI: server.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,8 +352,8 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 			t.Fatalf("temporary %s retained", name)
 		}
 	}
-	if cfn.update == nil || !strings.Contains(out.String(), "GitHub connected as mar-test") {
-		t.Fatalf("incomplete connection: %s", out.String())
+	if cfn.update == nil {
+		t.Fatal("connection completed without updating its saved App/installation parameters")
 	}
 }
 
@@ -366,7 +365,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 		t.Fatal(err)
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
-	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle test", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle test", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
@@ -384,7 +383,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 	}))
 	defer server.Close()
 	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("release")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String(req.ManagementURL)}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String(req.WebhookURL)}}, Parameters: []types.Parameter{{ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
-	err = Connect(context.Background(), ConnectOptions{Owner: req.Owner, OwnerType: req.OwnerType, Admin: req.Admin, BundleID: "release", Out: &bytes.Buffer{}, Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}, HTTP: server.Client(), GitHubAPI: server.URL, ManagementGitHub: management.GitHub{HTTP: server.Client(), APIURL: server.URL, OAuthURL: server.URL}})
+	err = Connect(context.Background(), ConnectOptions{Owner: req.Owner, OwnerID: req.OwnerID, OwnerType: req.OwnerType, Admin: req.Admin, AdminID: req.AdminID, BundleID: "release", Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}, HTTP: server.Client(), GitHubAPI: server.URL})
 	if err == nil {
 		t.Fatal("verification failure accepted")
 	}
@@ -398,12 +397,10 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 func TestConnectValidatesAdminBeforeCreatingAttempt(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	params := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
-	server := httptest.NewServer(http.NotFoundHandler())
-	defer server.Close()
 	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("release")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://management.example")}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String("https://webhook.example/")}}, Parameters: []types.Parameter{{ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
-	err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerType: "Organization", Admin: "misspelled", BundleID: "release", Out: &bytes.Buffer{}, Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}, ManagementGitHub: management.GitHub{HTTP: server.Client(), APIURL: server.URL, OAuthURL: server.URL}})
-	if err == nil {
-		t.Fatal("missing admin accepted")
+	err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "misspelled", BundleID: "release", Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}})
+	if typed := wantReason(t, err, "admin_invalid"); !strings.Contains(typed.Message, "approved numeric GitHub administrator") {
+		t.Fatal("missing approved administrator identity accepted")
 	}
 	for name := range params.values {
 		if strings.HasPrefix(name, Prefix) {
@@ -423,7 +420,7 @@ func TestConnectSuggestsReadableAppNamesWithinGitHubLimit(t *testing.T) {
 			var offered *Request
 			err := Connect(context.Background(), ConnectOptions{
 				Owner: test.owner, OwnerType: "Organization", OwnerID: 1,
-				Admin: "admin-user", AdminID: 77, BundleID: "release", Out: &bytes.Buffer{},
+				Admin: "admin-user", AdminID: 77, BundleID: "release",
 				OnRequest: func(req Request) error { offered = &req; return stop },
 			}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack("0", "0")}})
 			if !errors.Is(err, stop) || offered == nil {
@@ -466,7 +463,7 @@ func TestUpdateConnectionFailureStatesAreNotSuccess(t *testing.T) {
 		script                []types.StackStatus
 		updateErr, describe   error
 	}{
-		{name: "rolled back", reason: "connection_update_rolled_back", message: "rerun this command to resume", script: []types.StackStatus{types.StackStatusUpdateInProgress, types.StackStatusUpdateRollbackInProgress, types.StackStatusUpdateRollbackComplete}},
+		{name: "rolled back", reason: "connection_update_rolled_back", message: "resume the saved browser setup", script: []types.StackStatus{types.StackStatusUpdateInProgress, types.StackStatusUpdateRollbackInProgress, types.StackStatusUpdateRollbackComplete}},
 		{name: "failed state", reason: "connection_update_failed_state", message: "ended in UPDATE_FAILED", script: []types.StackStatus{types.StackStatusUpdateInProgress, types.StackStatusUpdateFailed}},
 		{name: "describe denied", reason: "connection_update_uninspectable", message: "(AccessDenied)", describe: &smithy.GenericAPIError{Code: "AccessDenied", Message: "raw service text"}},
 		{name: "update rejected", reason: "connection_update_failed", message: "(ValidationError)", updateErr: &smithy.GenericAPIError{Code: "ValidationError", Message: "raw service text"}},
@@ -474,7 +471,7 @@ func TestUpdateConnectionFailureStatesAreNotSuccess(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			logs := captureLogs(t)
 			f := &fakeCloudFormation{stack: connectionStack("0", "0"), script: test.script, updateErr: test.updateErr, describeErr: test.describe}
-			err := updateConnection(context.Background(), f, &f.stack, 123, 456, &bytes.Buffer{})
+			err := updateConnection(context.Background(), f, &f.stack, 123, 456)
 			if typed := wantReason(t, err, test.reason); !strings.Contains(typed.Message, test.message) {
 				t.Fatalf("message %q lacks %q", typed.Message, test.message)
 			}
@@ -491,14 +488,13 @@ func TestUpdateConnectionFailureStatesAreNotSuccess(t *testing.T) {
 func TestUpdateConnectionWithholdsUnrecognizedStackStatus(t *testing.T) {
 	useFastStackPoll(t)
 	logs := captureLogs(t)
-	var out bytes.Buffer
 	f := &fakeCloudFormation{stack: connectionStack("0", "0"), script: []types.StackStatus{"UPDATE_FAILED: raw service text"}}
-	err := updateConnection(context.Background(), f, &f.stack, 123, 456, &out)
+	err := updateConnection(context.Background(), f, &f.stack, 123, 456)
 	if typed := wantReason(t, err, "connection_update_failed_state"); typed.Message != "GitHub connection stack update ended in UNRECOGNIZED" {
 		t.Fatalf("message %q", typed.Message)
 	}
-	if strings.Contains(out.String(), "raw service text") || strings.Contains(logs.String(), "raw service text") {
-		t.Fatalf("unrecognized status echoed: %s %s", out.String(), logs.String())
+	if strings.Contains(logs.String(), "raw service text") {
+		t.Fatalf("unrecognized status logged: %s", logs.String())
 	}
 }
 
@@ -523,9 +519,9 @@ func TestConnectCredentialReadFailuresAreRetryableNotRecovery(t *testing.T) {
 				installationID = "456"
 			}
 			params := &connectSSM{values: map[string]string{}, failGet: map[string]string{PrivateKeyParameter: test.code}}
-			err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", BundleID: "release", Out: &bytes.Buffer{}}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, installationID)}})
+			err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: "release"}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, installationID)}})
 			typed := wantReason(t, err, test.reason)
-			if !strings.Contains(typed.Message, test.code) || !strings.Contains(typed.Message, "rerun") || strings.Contains(typed.Message, "recovery") || strings.Contains(typed.Message, "inconsistent") {
+			if !strings.Contains(typed.Message, test.code) || !strings.Contains(typed.Message, "resume the saved browser setup") || strings.Contains(typed.Message, "recovery") || strings.Contains(typed.Message, "inconsistent") {
 				t.Fatalf("read failure misreported: %q", typed.Message)
 			}
 			if len(params.puts) != 0 {
@@ -580,7 +576,7 @@ func newConnectEnv(t *testing.T, state string, expiresIn time.Duration) *connect
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	e := &connectEnv{now: time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC), state: state}
-	e.req = Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle " + state[:6], ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: e.now.Add(expiresIn)}
+	e.req = Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle " + state[:6], ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: e.now.Add(expiresIn)}
 	e.result = Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(e.req)
 	e.params = &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
@@ -634,10 +630,8 @@ func (e *connectEnv) storeResult(t *testing.T) {
 	e.params.values[path(e.state, "complete")] = e.result.Slug
 }
 
-func (e *connectEnv) connect(ctx context.Context, now time.Time, admin string) (string, error) {
-	var out bytes.Buffer
-	err := Connect(ctx, ConnectOptions{Owner: e.req.Owner, OwnerType: e.req.OwnerType, Admin: admin, BundleID: "release", Out: &out, Now: func() time.Time { return now }}, ConnectClients{SSM: e.params, CFN: e.cfn, HTTP: e.server.Client(), GitHubAPI: e.server.URL, ManagementGitHub: management.GitHub{HTTP: e.server.Client(), APIURL: e.server.URL, OAuthURL: e.server.URL}})
-	return out.String(), err
+func (e *connectEnv) connect(ctx context.Context, now time.Time, admin string) error {
+	return Connect(ctx, ConnectOptions{Owner: e.req.Owner, OwnerID: e.req.OwnerID, OwnerType: e.req.OwnerType, Admin: admin, AdminID: e.req.AdminID, BundleID: "release", Now: func() time.Time { return now }}, ConnectClients{SSM: e.params, CFN: e.cfn, HTTP: e.server.Client(), GitHubAPI: e.server.URL})
 }
 
 func (e *connectEnv) requestPuts() []string {
@@ -675,19 +669,16 @@ func TestConnectResumesExpiredAttemptAfterCredentialsSecured(t *testing.T) {
 	defer cancel()
 	// The first run secures the credentials, then its local wait for the
 	// GitHub installation ends before the operator installs the App.
-	_, err := e.connect(ctx, e.now, "admin-user")
+	err := e.connect(ctx, e.now, "admin-user")
 	wantReason(t, err, "local_wait_interrupted")
 	if e.params.values[PrivateKeyParameter] == "" || e.params.values[path(e.state, "ready")] != "mar-test" {
 		t.Fatal("first run did not secure credentials")
 	}
 	e.installed = true
 	logs := captureLogs(t)
-	out, err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	err = e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	if err != nil {
 		t.Fatalf("expired attempt with secured credentials was not resumed: %v", err)
-	}
-	if strings.Contains(out, "Open this secure setup link") || !strings.Contains(out, "Resuming the earlier GitHub onboarding attempt") || !strings.Contains(out, "GitHub connected as mar-test") {
-		t.Fatalf("resume output: %s", out)
 	}
 	if puts := e.requestPuts(); len(puts) != 0 {
 		t.Fatalf("created another onboarding request: %v", puts)
@@ -705,12 +696,9 @@ func TestConnectResumesExpiredAttemptWithUnconsumedResult(t *testing.T) {
 	raw, _ := json.Marshal(e.result)
 	e.params.values[path(e.state, "result")] = string(raw)
 	e.installed = true
-	out, err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	if err != nil {
 		t.Fatalf("stored but unconsumed result was not resumed: %v", err)
-	}
-	if strings.Contains(out, "Open this secure setup link") {
-		t.Fatalf("offered an expired setup link: %s", out)
 	}
 	if puts := e.requestPuts(); len(puts) != 0 {
 		t.Fatalf("created another onboarding request: %v", puts)
@@ -721,7 +709,7 @@ func TestConnectResumesExpiredAttemptWithUnconsumedResult(t *testing.T) {
 func TestConnectRefusesNewRequestWhileAnotherAttemptHoldsCredentials(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("f", 43), time.Hour)
 	e.storeResult(t)
-	_, err := e.connect(context.Background(), e.now.Add(25*time.Hour), "other-admin")
+	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "other-admin")
 	typed := wantReason(t, err, "attempt_settings_mismatch")
 	if !strings.Contains(typed.Message, "GitHub App mar-test") || !strings.Contains(typed.Message, "administrator admin-user") || strings.Contains(typed.Message, e.state) {
 		t.Fatalf("refusal does not name the attempt safely: %q", typed.Message)
@@ -735,7 +723,7 @@ func TestConnectRefusesNewRequestWhileAnUnreadableAttemptHoldsCredentials(t *tes
 	e := newConnectEnv(t, strings.Repeat("g", 43), time.Hour)
 	e.storeResult(t)
 	e.params.values[path(e.state, "request")] = "{"
-	_, err := e.connect(context.Background(), e.now, "admin-user")
+	err := e.connect(context.Background(), e.now, "admin-user")
 	typed := wantReason(t, err, "attempt_unreadable")
 	if !strings.Contains(typed.Message, "GitHub App mar-test") || len(e.params.puts) != 0 {
 		t.Fatalf("unreadable attempt: %q puts=%v", typed.Message, e.params.puts)
@@ -748,11 +736,11 @@ func TestConnectReplacesAndRemovesExpiredAttemptWithoutCredentials(t *testing.T)
 	logs := captureLogs(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	out, err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
+	err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
 	wantReason(t, err, "local_wait_interrupted")
 	puts := e.requestPuts()
-	if len(puts) != 1 || puts[0] == path(e.state, "request") || !strings.Contains(out, "Open this secure setup link") {
-		t.Fatalf("expired attempt without credentials should be replaced: puts=%v out=%s", puts, out)
+	if len(puts) != 1 || puts[0] == path(e.state, "request") {
+		t.Fatalf("expired attempt without credentials should be replaced: puts=%v", puts)
 	}
 	for _, name := range []string{"request", "complete"} {
 		if _, ok := e.params.values[path(e.state, name)]; ok {
@@ -776,7 +764,7 @@ func TestConnectExpiredAttemptRemovalFailureDoesNotBlockNewRequest(t *testing.T)
 	logs := captureLogs(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	_, err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
+	err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
 	wantReason(t, err, "local_wait_interrupted")
 	if puts := e.requestPuts(); len(puts) != 1 {
 		t.Fatalf("new request not created after a failed removal: %v", puts)
@@ -794,7 +782,7 @@ func TestConnectKeepsUnexpiredUnusableAttempt(t *testing.T) {
 	logs := captureLogs(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	_, err := e.connect(ctx, e.now, "admin-user")
+	err := e.connect(ctx, e.now, "admin-user")
 	wantReason(t, err, "local_wait_interrupted")
 	if _, ok := e.params.values[path(e.state, "request")]; !ok {
 		t.Fatal("unexpired attempt was removed")
@@ -820,7 +808,7 @@ func TestConnectExpiredRemovalKeepsResultStoredAfterListing(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	_, err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
+	err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
 	wantReason(t, err, "local_wait_interrupted")
 	if e.params.values[path(e.state, "result")] != string(raw) {
 		t.Fatal("result stored after the listing was deleted")
@@ -830,7 +818,7 @@ func TestConnectExpiredRemovalKeepsResultStoredAfterListing(t *testing.T) {
 			t.Fatalf("expired removal deleted %s, which the listing did not find", name)
 		}
 	}
-	_, err = e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	err = e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	typed := wantReason(t, err, "attempt_unreadable")
 	if !strings.Contains(typed.Message, "attempt "+e.state[:6]) || !strings.Contains(typed.Message, "GitHub App mar-test") {
 		t.Fatalf("refusal does not name the attempt holding credentials: %q", typed.Message)
@@ -857,7 +845,7 @@ func TestConnectKeepsExpiredAttemptsThatMayStillMatter(t *testing.T) {
 			logs := captureLogs(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 			defer cancel()
-			_, err := e.connect(ctx, e.now.Add(test.elapsed), "admin-user")
+			err := e.connect(ctx, e.now.Add(test.elapsed), "admin-user")
 			wantReason(t, err, "local_wait_interrupted")
 			for _, name := range e.params.deletes {
 				if strings.HasPrefix(name, Prefix+e.state) {
@@ -887,9 +875,9 @@ func TestConnectReadsEveryAttemptListingPage(t *testing.T) {
 	e.installed = true
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
-	if err != nil || !strings.Contains(out, "Resuming the earlier GitHub onboarding attempt") {
-		t.Fatalf("attempt split across pages was not resumed: %v %s", err, out)
+	err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
+	if err != nil {
+		t.Fatalf("attempt split across pages was not resumed: %v", err)
 	}
 	if puts := e.requestPuts(); len(puts) != 0 {
 		t.Fatalf("created another onboarding request: %v", puts)
@@ -901,13 +889,13 @@ func TestConnectReadsEveryAttemptListingPage(t *testing.T) {
 // the failure joins the attempt's other records.
 func TestConnectFailureAfterAttemptCarriesStateDigest(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("q", 43), time.Hour)
-	e.result.Owner.Login = "someone-else"
+	e.result.Owner.ID = e.req.OwnerID + 1
 	e.storeResult(t)
-	_, err := e.connect(context.Background(), e.now, "admin-user")
+	err := e.connect(context.Background(), e.now, "admin-user")
 	if typed := wantReason(t, err, "app_settings_mismatch"); typed.StateDigest != stateDigest(e.state) {
 		t.Fatalf("state digest %q", typed.StateDigest)
 	}
-	_, err = e.connect(context.Background(), e.now, "admin-user")
+	err = e.connect(context.Background(), e.now, "admin-user")
 	if typed := wantReason(t, err, "attempt_failed"); typed.StateDigest != stateDigest(e.state) {
 		t.Fatalf("refusal state digest %q", typed.StateDigest)
 	}
@@ -915,11 +903,11 @@ func TestConnectFailureAfterAttemptCarriesStateDigest(t *testing.T) {
 
 func TestConnectRecordsUnwritableFailedMarker(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("j", 43), time.Hour)
-	e.result.Owner.Login = "someone-else"
+	e.result.Owner.ID = e.req.OwnerID + 1
 	e.storeResult(t)
 	e.params.failPut = map[string]string{path(e.state, "failed"): "ThrottlingException"}
 	logs := captureLogs(t)
-	_, err := e.connect(context.Background(), e.now, "admin-user")
+	err := e.connect(context.Background(), e.now, "admin-user")
 	wantReason(t, err, "app_settings_mismatch")
 	if e.params.values[PrivateKeyParameter] != "" {
 		t.Fatal("stored credentials for a mismatched App")
@@ -936,17 +924,17 @@ func TestConnectRecordsUnwritableFailedMarker(t *testing.T) {
 func TestConnectDoesNotWaitOnExpiredAttemptWithoutResult(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("k", 43), time.Hour)
 	e.params.values[path(e.state, "ready")] = "mar-test"
-	out, err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	wantReason(t, err, "attempt_result_missing")
-	if strings.Contains(out, "Open this secure setup link") || len(e.params.puts) != 0 {
-		t.Fatalf("expired attempt offered a link or wrote: %s %v", out, e.params.puts)
+	if len(e.params.puts) != 0 {
+		t.Fatalf("expired attempt wrote: %v", e.params.puts)
 	}
 }
 
 func TestConnectExpiredConversionWithoutResultRequiresInspectionBeforeAbandoning(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("v", 43), time.Hour)
 	e.params.values[path(e.state, "conversion")] = strings.Repeat("a", 64)
-	_, err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	message := wantReason(t, err, "attempt_result_missing").Message
 	for _, instruction := range []string{"inspect the existing GitHub App", "before abandoning", "conversion", "request last"} {
 		if !strings.Contains(message, instruction) {
@@ -963,7 +951,7 @@ func TestConnectExpiredConversionWithoutResultRequiresInspectionBeforeAbandoning
 // setup link.
 func wantFailedAttemptRecovery(t *testing.T, message, state, slug string) {
 	t.Helper()
-	for _, want := range []string{Prefix + state[:6] + "…", "result, complete, ready, failed, conversion, then request last", "rerun this command"} {
+	for _, want := range []string{Prefix + state[:6] + "…", "result, complete, ready, failed, conversion, then request last", "resume the saved browser setup"} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("recovery %q lacks %q", message, want)
 		}
@@ -978,9 +966,9 @@ func wantFailedAttemptRecovery(t *testing.T, message, state, slug string) {
 
 func TestConnectRerunAfterAppSettingsMismatchRefusesWithRecovery(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("m", 43), time.Hour)
-	e.result.Owner.Login = "someone-else"
+	e.result.Owner.ID = e.req.OwnerID + 1
 	e.storeResult(t)
-	_, err := e.connect(context.Background(), e.now, "admin-user")
+	err := e.connect(context.Background(), e.now, "admin-user")
 	typed := wantReason(t, err, "app_settings_mismatch")
 	wantFailedAttemptRecovery(t, typed.Message, e.state, "mar-test")
 	if e.params.values[path(e.state, "failed")] != "app-settings-mismatch" {
@@ -997,14 +985,14 @@ func TestConnectRerunAfterAppSettingsMismatchRefusesWithRecovery(t *testing.T) {
 		{"expired", e.now.Add(25 * time.Hour), "admin-user"},
 		{"other administrator", e.now.Add(25 * time.Hour), "other-admin"},
 	} {
-		out, err := e.connect(context.Background(), rerun.now, rerun.admin)
+		err := e.connect(context.Background(), rerun.now, rerun.admin)
 		typed := wantReason(t, err, "attempt_failed")
 		wantFailedAttemptRecovery(t, typed.Message, e.state, "mar-test")
 		if !strings.Contains(typed.Message, "attempt "+e.state[:6]) || !strings.Contains(typed.Message, "owner conn-castle, administrator admin-user") {
 			t.Fatalf("%s: refusal does not name the attempt: %q", rerun.name, typed.Message)
 		}
-		if strings.Contains(out, "Open this secure setup link") || len(e.params.puts) != putsAfterFailure {
-			t.Fatalf("%s: failed attempt was resumed or replaced: out=%s puts=%v", rerun.name, out, e.params.puts)
+		if len(e.params.puts) != putsAfterFailure {
+			t.Fatalf("%s: failed attempt was resumed or replaced: puts=%v", rerun.name, e.params.puts)
 		}
 	}
 	if e.params.values[PrivateKeyParameter] != "" || e.cfn.update != nil {
@@ -1018,13 +1006,13 @@ func TestConnectRerunAfterAppSettingsMismatchRefusesWithRecovery(t *testing.T) {
 func TestConnectMarksUndecodableResultFailedAndRefusesRerun(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("n", 43), time.Hour)
 	e.params.values[path(e.state, "result")] = "{"
-	_, err := e.connect(context.Background(), e.now, "admin-user")
+	err := e.connect(context.Background(), e.now, "admin-user")
 	typed := wantReason(t, err, "result_invalid")
 	wantFailedAttemptRecovery(t, typed.Message, e.state, "")
 	if e.params.values[path(e.state, "failed")] != "result-invalid" {
 		t.Fatal("failed marker was not recorded")
 	}
-	_, err = e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	err = e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	typed = wantReason(t, err, "attempt_failed")
 	wantFailedAttemptRecovery(t, typed.Message, e.state, "")
 }
@@ -1033,7 +1021,7 @@ func TestConnectPrintedRecoveryRemovesConversionAndAllowsNewAttempt(t *testing.T
 	e := newConnectEnv(t, strings.Repeat("r", 43), time.Hour)
 	e.params.values[path(e.state, "result")] = "{"
 	e.params.values[path(e.state, "conversion")] = strings.Repeat("a", 64)
-	_, err := e.connect(context.Background(), e.now, "admin-user")
+	err := e.connect(context.Background(), e.now, "admin-user")
 	recovery := wantReason(t, err, "result_invalid").Message
 	_, order, ok := strings.Cut(recovery, "in this order: ")
 	if !ok {
@@ -1053,7 +1041,7 @@ func TestConnectPrintedRecoveryRemovesConversionAndAllowsNewAttempt(t *testing.T
 	}
 	// Stop at a fresh request write, rather than waiting for another GitHub App.
 	e.params.failPutSuffix = map[string]string{"/request": "AccessDeniedException"}
-	_, err = e.connect(context.Background(), e.now, "admin-user")
+	err = e.connect(context.Background(), e.now, "admin-user")
 	wantReason(t, err, "request_store_failed")
 }
 
@@ -1072,21 +1060,21 @@ func TestConnectConnectionStateRefusalsNameTheExactRecovery(t *testing.T) {
 		want                                []string
 	}{
 		{name: "one stack identifier", appID: "123", installationID: "0", reason: "connection_partial", values: map[string]string{},
-			want: []string{"sets only GitHubAppId", "set both to 0", AppParameterPrefix, management.ConfigParameter, "GitHub connection recovery"}},
+			want: []string{"sets only GitHubAppId", "Preserve the connected App", AppParameterPrefix, management.ConfigParameter, "GitHub connection recovery"}},
 		{name: "connected without webhook secret", appID: "123", installationID: "456", reason: "connection_inconsistent", values: map[string]string{PrivateKeyParameter: "stored-key", management.ConfigParameter: "{}"},
 			want: []string{"missing " + WebhookSecretParameter + ";", "set a new webhook secret in the App's GitHub settings", "GitHub connection recovery"}},
 		{name: "connected without management sign-in", appID: "123", installationID: "456", reason: "connection_inconsistent", values: map[string]string{PrivateKeyParameter: "stored-key", WebhookSecretParameter: "stored-secret"},
-			want: []string{"missing " + management.ConfigParameter + ";", "run mar access configure"}},
+			want: []string{"missing " + management.ConfigParameter + ";", "have the AWS operator repair"}},
 		{name: "connected with an unusable private key", appID: "123", installationID: "456", reason: "connection_inconsistent", values: canonicalValues(map[string]string{}, "not a private key"),
 			want: []string{PrivateKeyParameter + " is unusable", "generate a private key in the App's GitHub settings and store it as SecureString " + PrivateKeyParameter, "GitHub connection recovery"}},
 		{name: "unconnected with only management sign-in", appID: "0", installationID: "0", reason: "credentials_without_attempt", values: map[string]string{management.ConfigParameter: "{}"},
-			want: []string{"written by mar access configure", "aws ssm delete-parameter --name " + management.ConfigParameter}},
+			want: []string{"management OAuth alone", "Preserve it and inspect browser setup diagnostics"}},
 		{name: "unconnected with App credentials", appID: "0", installationID: "0", reason: "credentials_without_attempt", values: map[string]string{PrivateKeyParameter: "stored-key"},
-			want: []string{"GitHub credentials (" + PrivateKeyParameter + ")", "set the stack's GitHubAppId and GitHubInstallationId", "GitHub connection recovery"}},
+			want: []string{"GitHub credentials (" + PrivateKeyParameter + ")", "Preserve the App, stored credentials and stack", "GitHub connection recovery"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			params := &connectSSM{values: test.values}
-			err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", BundleID: "release", Out: &bytes.Buffer{}}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, test.installationID)}})
+			err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: "release"}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, test.installationID)}})
 			typed := wantReason(t, err, test.reason)
 			for _, want := range test.want {
 				if !strings.Contains(typed.Message, want) {
@@ -1108,9 +1096,9 @@ func TestConnectAlreadyConnectedRemovesOnlyLeftoverAttempt(t *testing.T) {
 		}
 		canonicalValues(e.params.values, e.result.PEM)
 		e.cfn.stack = connectionStack("123", "456")
-		out, err := e.connect(context.Background(), e.now, "admin-user")
-		if err != nil || !strings.Contains(out, "GitHub is already connected") {
-			t.Fatalf("leftover=%v: %v %s", leftover, err, out)
+		err := e.connect(context.Background(), e.now, "admin-user")
+		if err != nil {
+			t.Fatalf("leftover=%v: %v", leftover, err)
 		}
 		if _, ok := e.params.values[path(e.state, "request")]; ok {
 			t.Fatalf("leftover attempt retained")
@@ -1127,7 +1115,7 @@ func TestConnectRefusesMultipleActiveAttempts(t *testing.T) {
 	second.State = strings.Repeat("u", 43)
 	raw, _ := json.Marshal(second)
 	e.params.values[path(second.State, "request")] = string(raw)
-	_, err := e.connect(context.Background(), e.now, "admin-user")
+	err := e.connect(context.Background(), e.now, "admin-user")
 	typed := wantReason(t, err, "attempts_multiple")
 	if !strings.Contains(typed.Message, "attempt "+e.state[:6]) || !strings.Contains(typed.Message, "attempt "+second.State[:6]) || strings.Contains(typed.Message, e.state) || len(e.params.puts) != 0 {
 		t.Fatalf("refusal %q puts=%v", typed.Message, e.params.puts)
@@ -1138,7 +1126,7 @@ func TestConnectRequestStoreFailureIsReported(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("v", 43), time.Hour)
 	delete(e.params.values, path(e.state, "request"))
 	e.params.failPutSuffix = map[string]string{"/request": "AccessDeniedException"}
-	_, err := e.connect(context.Background(), e.now, "admin-user")
+	err := e.connect(context.Background(), e.now, "admin-user")
 	if typed := wantReason(t, err, "request_store_failed"); !strings.Contains(typed.Message, "AccessDeniedException") {
 		t.Fatalf("message %q", typed.Message)
 	}
@@ -1198,7 +1186,7 @@ func TestConnectVerificationAndStorageFailures(t *testing.T) {
 			e.storeResult(t)
 			e.installed = true
 			test.change(e)
-			_, err := e.connect(context.Background(), e.now, "admin-user")
+			err := e.connect(context.Background(), e.now, "admin-user")
 			typed := wantReason(t, err, test.reason)
 			if !strings.Contains(typed.Message, test.message) || typed.StateDigest != stateDigest(e.state) {
 				t.Fatalf("message %q digest %q", typed.Message, typed.StateDigest)
@@ -1210,8 +1198,8 @@ func TestConnectVerificationAndStorageFailures(t *testing.T) {
 				t.Fatalf("stack updated = %v, want %v", connected, test.connected)
 			}
 			if test.cause != "" {
-				if cause, ok := management.Reason(err); !ok || cause != test.cause {
-					t.Fatalf("cause reason %q", cause)
+				if cause, ok := artifacts.ServiceDetails(err); !ok || cause.Service != "SSM" || cause.Operation != "PutParameter" || cause.Code != "AccessDeniedException" {
+					t.Fatalf("management cause metadata lost: %+v %v", cause, ok)
 				}
 			}
 		})
@@ -1234,11 +1222,71 @@ func TestConnectUsesAttemptAdministratorIDWithoutResolvingHandleAgain(t *testing
 		}
 		original.ServeHTTP(w, r)
 	})
-	if _, err := e.connect(context.Background(), e.now, e.req.Admin); err != nil {
+	if err := e.connect(context.Background(), e.now, e.req.Admin); err != nil {
 		t.Fatal(err)
 	}
 	config, err := management.LoadConfig(context.Background(), e.params)
 	if err != nil || config.Owner.ID != 77 {
 		t.Fatalf("wrong owner: %+v %v", config.Owner, err)
+	}
+}
+
+func TestConnectRequiresNumericOwnerBeforeCreatingAttempt(t *testing.T) {
+	params := &connectSSM{values: map[string]string{}}
+	err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: "release"}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack("0", "0")}})
+	wantReason(t, err, "owner_invalid")
+	for name := range params.values {
+		if strings.HasPrefix(name, Prefix) {
+			t.Fatal("attempt created without numeric owner")
+		}
+	}
+}
+
+func TestConnectRequiresApprovedIdentitiesWhenResuming(t *testing.T) {
+	for _, missing := range []string{"owner", "admin"} {
+		t.Run(missing, func(t *testing.T) {
+			e := newConnectEnv(t, strings.Repeat("i", 43), time.Hour)
+			e.storeResult(t)
+			e.installed = true
+			opts := ConnectOptions{Owner: e.req.Owner, OwnerID: e.req.OwnerID, OwnerType: e.req.OwnerType, Admin: e.req.Admin, AdminID: e.req.AdminID, BundleID: "release"}
+			if missing == "owner" {
+				opts.OwnerID = 0
+			} else {
+				opts.AdminID = 0
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := Connect(ctx, opts, ConnectClients{SSM: e.params, CFN: e.cfn, HTTP: e.server.Client(), GitHubAPI: e.server.URL})
+			wantReason(t, err, missing+"_invalid")
+			if len(e.params.puts) != 0 || len(e.params.deletes) != 0 || e.cfn.update != nil {
+				t.Fatal("missing approved identity mutated saved onboarding or the installation")
+			}
+		})
+	}
+}
+
+func TestConnectInstallationUsesImmutableOwnerID(t *testing.T) {
+	for _, matchingID := range []bool{false, true} {
+		t.Run(strconv.FormatBool(matchingID), func(t *testing.T) {
+			e := newConnectEnv(t, strings.Repeat("q", 43), time.Hour)
+			e.storeResult(t)
+			account := Owner{Login: e.req.Owner, ID: e.req.OwnerID + 1, Type: e.req.OwnerType}
+			if matchingID {
+				account.ID, account.Login = e.req.OwnerID, "renamed-owner"
+			}
+			e.installs = []installation{{ID: 456, Account: account, Permissions: permissions(), RepositorySelection: "selected"}}
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			err := e.connect(ctx, e.now, "admin-user")
+			if matchingID {
+				if err != nil || e.cfn.update == nil {
+					t.Fatalf("same-ID recovery rejected: %v", err)
+				}
+			} else {
+				if !errors.Is(err, context.DeadlineExceeded) || e.cfn.update != nil {
+					t.Fatalf("matching handle authorized wrong numeric installation: %v", err)
+				}
+			}
+		})
 	}
 }

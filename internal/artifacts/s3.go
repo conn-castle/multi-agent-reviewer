@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -50,7 +52,7 @@ func LoadDefault(ctx context.Context) (*S3, string, error) {
 	if strings.TrimSpace(cfg.Region) == "" {
 		return nil, "", failure.New("AWS Region is not configured")
 	}
-	return &S3{Client: s3.NewFromConfig(cfg)}, cfg.Region, nil
+	return &S3{Client: s3.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE")))}, cfg.Region, nil
 }
 
 func (s *S3) HeadBucket(ctx context.Context, bucket string) error {

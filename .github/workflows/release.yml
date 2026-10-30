@@ -177,7 +177,7 @@ jobs:
           artifact-ids: ${{ needs.publish.outputs.publication-artifact-id }}
           path: .agent-layer/tmp/release-images
           merge-multiple: true
-      - name: Package binaries and interface5 browser metadata
+      - name: Package internal browser worker and release metadata
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -190,6 +190,5 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes \
-            .agent-layer/tmp/release/mar_*.tar.gz \
             .agent-layer/tmp/release/checksums.txt .agent-layer/tmp/release/release.json \
-            .agent-layer/tmp/browser-release/worker .agent-layer/tmp/browser-release/manifest.json
+            .agent-layer/tmp/browser-release/worker .agent-layer/tmp/browser-release/manifest.json .agent-layer/tmp/browser-release/compatibility.json

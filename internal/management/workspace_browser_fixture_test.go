@@ -15,6 +15,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -35,6 +36,9 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 	}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
 		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/42"}, nil
+	}
+	f.h.UpdateSummary = func(context.Context) (lifecycle.Summary, error) {
+		return lifecycle.Summary{Installed: "v1.0.0", Available: "v1.2.3", URL: "https://syntheticupdate.lambda-url.us-east-1.on.aws/", Action: "Review update", Ready: true}, nil
 	}
 	f.h.Licensing = &LicenseConnection{Store: f.store}
 	f.store.records["licensing/state"] = Record{License: &licenseState{Installation: "c39b4041-1eb8-4811-9654-23ebd3e24a43", AccountID: qaAccount, Connection: "connected", Use: "commercial", Status: "trial_not_started"}}

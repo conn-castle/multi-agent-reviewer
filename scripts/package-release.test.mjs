@@ -128,15 +128,15 @@ test("release targets are the stack's image targets", () => {
   assert.deepEqual(targets, [...declared[1].matchAll(/"([^"]+)"/g)].map(match => match[1]));
 });
 
-// The real packaging path: CDK synthesis, four cross-builds, archives and
+// The real packaging path: CDK synthesis and browser release
 // checksums. It needs the infrastructure dependencies (npm ci --prefix
 // infrastructure) and takes minutes.
-test("packages four archives, original release metadata, and matching checksums", { timeout: 20 * 60_000 }, t => {
+test("packages browser metadata and matching checksums without public CLI archives", { timeout: 20 * 60_000 }, t => {
   const cdk = fileURLToPath(new URL("../infrastructure/node_modules/aws-cdk/bin/cdk", import.meta.url));
   assert.ok(fs.existsSync(cdk), "infrastructure dependencies are missing; run npm ci --prefix infrastructure first");
   const result = packageRelease(t);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Release archives and checksums: /);
+  assert.match(result.stdout, /Release metadata and checksums: /);
   const bundle = JSON.parse(fs.readFileSync(path.join(result.outDir, "release.json"), "utf8"));
   assert.equal(bundle.version, "v1.2.3");
   assert.deepEqual(bundle.images, valid);
@@ -194,7 +194,7 @@ test("packages four archives, original release metadata, and matching checksums"
   const browserOut = path.join(result.outDir, "browser");
   const browser = spawnSync("timeout", ["-k", "30s", "180s", "go", "run", "./cmd/package-browser-release", "--release", path.join(result.outDir, "release.json"), "--out", browserOut], { encoding: "utf8", timeout: 220_000 });
   assert.equal(browser.status, 0, browser.stderr);
-  assert.deepEqual(fs.readdirSync(browserOut).sort(), ["manifest.json", "release.json", "worker"]);
+  assert.deepEqual(fs.readdirSync(browserOut).sort(), ["compatibility.json", "manifest.json", "release.json", "worker"]);
   assert.deepEqual(fs.readFileSync(path.join(browserOut, "release.json")), fs.readFileSync(path.join(result.outDir, "release.json")));
   const distribution = JSON.parse(fs.readFileSync(path.join(browserOut,"manifest.json"),"utf8"));
   assert.equal(distribution.installer_interface,5);
@@ -207,14 +207,11 @@ test("packages four archives, original release metadata, and matching checksums"
     if(kind==="release")assert.ok(bytes.length<2*1024**2);
   }
 
-  const archives = ["linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64"].map(platform => `mar_v1.2.3_${platform}.tar.gz`);
-  const sha256 = file => createHash("sha256").update(fs.readFileSync(path.join(result.outDir, file))).digest("hex");
+  const metadata = fs.readFileSync(path.join(result.outDir, "release.json"));
   assert.equal(fs.readFileSync(path.join(result.outDir, "checksums.txt"), "utf8"),
-    [...archives, "release.json"].map(file => `${sha256(file)}  ${file}`).join("\n") + "\n");
-  for (const archive of archives) {
-    const listing = spawnSync("tar", ["-tzf", path.join(result.outDir, archive)], { encoding: "utf8" });
-    assert.equal(listing.stdout, "mar\n", archive);
-  }
+    `${createHash("sha256").update(metadata).digest("hex")}  release.json\n`);
+  assert.equal(fs.readdirSync(result.outDir).some(file => file.endsWith(".tar.gz") || file.startsWith("build-")), false);
+
 });
 
 

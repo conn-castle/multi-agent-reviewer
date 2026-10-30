@@ -26,6 +26,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
 type ReviewHistory interface {
@@ -62,6 +63,9 @@ type PullRequests interface {
 	Current(context.Context, string, int) (PullRequest, error)
 }
 type ReviewService struct {
+	// Claims is bound to the application table independently of lifecycle
+	// control, so admitted reviews remain confirmable during metadata outages.
+	Claims          *reviewprogress.DynamoStore
 	History         ReviewHistory
 	Executions      hosted.SFNAPI
 	Artifacts       artifacts.Store

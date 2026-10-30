@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"time"
 )
@@ -15,13 +16,24 @@ func Invocation(h Handler) func(context.Context, json.RawMessage) (any, error) {
 	http := FunctionURL(h)
 	return func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var envelope struct {
-			Operation      string          `json:"operation"`
-			RequestContext json.RawMessage `json:"requestContext"`
+			Operation      string           `json:"operation"`
+			Intent         lifecycle.Intent `json:"intent"`
+			Epoch          int64            `json:"epoch"`
+			RequestContext json.RawMessage  `json:"requestContext"`
 		}
 		if err := json.Unmarshal(raw, &envelope); err != nil {
 			return nil, errors.New("management invocation is invalid")
 		}
 		if envelope.Operation != "" {
+			if len(envelope.RequestContext) != 0 {
+				return nil, errors.New("private operation cannot use an HTTP envelope")
+			}
+			if envelope.Operation == "lifecycle_metadata" {
+				return nil, h.ReportLifecycle(ctx)
+			}
+			if envelope.Operation == "lifecycle_replay" {
+				return h.ReplayIntent(ctx, envelope.Intent, envelope.Epoch)
+			}
 			if envelope.Operation != "catalog_refresh" || len(envelope.RequestContext) != 0 || h.Catalog == nil {
 				return nil, errors.New("management operation is unavailable")
 			}

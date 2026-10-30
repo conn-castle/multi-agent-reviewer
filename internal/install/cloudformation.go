@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -20,7 +19,6 @@ var stackPollInterval = 10 * time.Second
 type cloudFormationAPI interface {
 	DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error)
 	CreateStack(context.Context, *cloudformation.CreateStackInput, ...func(*cloudformation.Options)) (*cloudformation.CreateStackOutput, error)
-	DescribeStackEvents(context.Context, *cloudformation.DescribeStackEventsInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStackEventsOutput, error)
 }
 
 func findStack(ctx context.Context, api cloudFormationAPI, name string) (*types.Stack, error) {
@@ -54,11 +52,11 @@ func checkStack(stack *types.Stack, bundleID string) error {
 	case types.StackStatusCreateComplete, types.StackStatusUpdateComplete, types.StackStatusCreateInProgress, types.StackStatusUpdateInProgress, types.StackStatusUpdateCompleteCleanupInProgress, types.StackStatusUpdateRollbackInProgress, types.StackStatusUpdateRollbackCompleteCleanupInProgress, types.StackStatusUpdateRollbackComplete:
 		return nil
 	default:
-		return &Error{Reason: "stack_failed_state", Message: fmt.Sprintf("stack %s is %s; inspect its CloudFormation events and resolve the failed deployment before rerunning (mar will not delete it)", name, statusLabel(stack.StackStatus)), StackID: aws.ToString(stack.StackId)}
+		return &Error{Reason: "stack_failed_state", Message: fmt.Sprintf("stack %s is %s; inspect its CloudFormation events and resolve the failed deployment before rerunning (browser setup will not delete it)", name, statusLabel(stack.StackStatus)), StackID: aws.ToString(stack.StackId)}
 	}
 }
 
-func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformation.CreateStackInput, bundleID string, out io.Writer) (map[string]string, error) {
+func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformation.CreateStackInput, bundleID string) (map[string]string, error) {
 	stack, err := findStack(ctx, api, aws.ToString(input.StackName))
 	if err != nil {
 		return nil, err
@@ -71,7 +69,6 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 	startedUpdate := false
 	if stack == nil {
 		input.Tags = []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(bundleID)}}
-		fmt.Fprintln(out, "Creating", aws.ToString(input.StackName))
 		created, createErr := api.CreateStack(ctx, input)
 		if createErr != nil {
 			return nil, awsFailure(ctx, "stack_create_failed", "create stack "+stackLabel(aws.ToString(input.StackName)), "CloudFormation", "CreateStack", stackLabel(aws.ToString(input.StackName)), createErr)
@@ -84,7 +81,7 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 	} else if err = checkPendingUpdate(ctx, api, stack, bundleID); err != nil {
 		return nil, withStack(err, identity, aws.ToString(stack.ChangeSetId))
 	} else if !updating(stack) && releaseID(stack) != bundleID {
-		if err = updateStack(ctx, api, stack, input, bundleID, out); err != nil {
+		if err = updateStack(ctx, api, stack, input, bundleID); err != nil {
 			return nil, withStack(err, identity, "")
 		}
 		startedUpdate = true
@@ -104,7 +101,6 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 		}
 		name := stackLabel(aws.ToString(input.StackName))
 		if stack.StackStatus != previous {
-			fmt.Fprintln(out, aws.ToString(input.StackName), stack.StackStatus)
 			slog.InfoContext(ctx, "stack_status", "stack", name, "stack_id", aws.ToString(stack.StackId), "status", statusLabel(stack.StackStatus), "release_id", releaseID(stack), "change_set", aws.ToString(stack.ChangeSetId))
 			previous = stack.StackStatus
 		}
@@ -125,31 +121,10 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 			err = fail("stack_update_other_release", fmt.Sprintf("stack %s now belongs to a different release; refusing to claim update success", name), nil)
 		}
 		if err != nil {
-			// CloudFormation's failure reasons are shown to the operator, whose
-			// account produced them; they are not copied into logs or errors.
-			events, eventErr := api.DescribeStackEvents(ctx, &cloudformation.DescribeStackEventsInput{StackName: stack.StackId})
-			if eventErr != nil {
-				eventErr = awsFailure(ctx, "stack_events_unavailable", "stack failure events could not be retrieved", "CloudFormation", "DescribeStackEvents", name, eventErr)
-				fmt.Fprintln(out, "Could not retrieve failure events:", eventErr)
-			} else {
-				for _, event := range events.StackEvents {
-					if strings.HasSuffix(string(event.ResourceStatus), "FAILED") {
-						fmt.Fprintf(out, "%s: %s\n", aws.ToString(event.LogicalResourceId), aws.ToString(event.ResourceStatusReason))
-					}
-				}
-			}
+			// Raw AWS failure reasons remain in private CloudFormation events.
 			return nil, withStack(err, aws.ToString(stack.StackId), aws.ToString(stack.ChangeSetId))
 		}
 		if (stack.StackStatus == types.StackStatusCreateComplete || stack.StackStatus == types.StackStatusUpdateComplete || stack.StackStatus == types.StackStatusUpdateRollbackComplete) && releaseID(stack) == bundleID {
-			if initial != nil && aws.ToString(stack.StackName) == "MultiAgentReviewer" {
-				lifecycle, ok := api.(releaseLifecycle)
-				if !ok {
-					return nil, withStack(fail("release_reporting_unavailable", "application release requires interruption reporting support", nil), identity, "")
-				}
-				if err := lifecycle.reportInterruptions(ctx, stack, out); err != nil {
-					return nil, withStack(err, identity, aws.ToString(stack.ChangeSetId))
-				}
-			}
 			result := map[string]string{}
 			for _, v := range stack.Outputs {
 				result[aws.ToString(v.OutputKey)] = aws.ToString(v.OutputValue)

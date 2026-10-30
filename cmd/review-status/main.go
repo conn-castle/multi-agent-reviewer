@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/aws/aws-lambda-go/events"
 	"io"
 	"log/slog"
 	"os"
@@ -38,6 +39,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recovery"
@@ -101,6 +103,8 @@ func main() {
 		logStartupFailure(mode, &startupError{Reason: "aws_config_load_failed", Cause: err})
 		os.Exit(1)
 	}
+	rawConfig := cfg
+	cfg = maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))
 	handler, err := newHandler(mode, os.Getenv, awsClients{
 		S3: s3.NewFromConfig(cfg), ECR: ecr.NewFromConfig(cfg), DynamoDB: dynamodb.NewFromConfig(cfg),
 		SFN: sfn.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Lambda: awslambda.NewFromConfig(cfg),
@@ -109,7 +113,11 @@ func main() {
 		logStartupFailure(mode, err)
 		os.Exit(1)
 	}
-	lambda.Start(handler)
+	if mode == "ecs-completion" || mode == "ecs-stopped" {
+		lambda.Start(maintenance.Wrap(handler, rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
+	} else {
+		lambda.Start(maintenance.WrapWriter(handler, rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
+	}
 }
 
 // logStartupFailure records the classified reason and the cause's type, never
@@ -149,7 +157,14 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			}
 			return "ReportFailed.unclassified"
 		}}
-	return worker.Handle, nil
+	return func(ctx context.Context, raw json.RawMessage) error {
+		var batch events.SQSEvent
+		if env("MAR_STATUS_DLQ_ARN") != "" && json.Unmarshal(raw, &batch) == nil && len(batch.Records) == 1 && batch.Records[0].EventSource == "aws:sqs" && batch.Records[0].EventSourceARN == env("MAR_STATUS_DLQ_ARN") {
+			batch.Records[0].EventSourceARN = env("MAR_STATUS_QUEUE_ARN")
+			raw, _ = json.Marshal(batch)
+		}
+		return worker.Handle(ctx, raw)
+	}, nil
 }
 
 // configureHandler constructs the existing operation independently of delivery.
@@ -261,7 +276,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		return *key.Parameter.Value, nil
 	}
 	bucket := env("MAR_BUCKET")
-	progress := reviewprogress.DynamoStore{API: c.DynamoDB, Table: env("MAR_REVIEW_PROGRESS_TABLE")}
+	progress := reviewprogress.DynamoStore{API: c.DynamoDB, Table: env("MAR_REVIEW_PROGRESS_TABLE"), LifecycleTable: env("MAR_LIFECYCLE_TABLE")}
 	if mode == "admission" {
 		host := cloudstage.Host{
 			Store:    &artifacts.S3{Client: c.S3},

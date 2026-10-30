@@ -3,6 +3,8 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"os"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -21,7 +23,7 @@ func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
 		var cfg aws.Config
 		cfg, err = config.LoadDefaultConfig(ctx)
 		if err == nil {
-			_, err = ssm.NewFromConfig(cfg).DeleteParameter(ctx, &ssm.DeleteParameterInput{Name: aws.String(claudeSetupParameter)})
+			_, err = ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))).DeleteParameter(ctx, &ssm.DeleteParameterInput{Name: aws.String(claudeSetupParameter)})
 			var missing *types.ParameterNotFound
 			if errors.As(err, &missing) {
 				err = nil
@@ -39,7 +41,7 @@ func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
-	handoff, err := authhandoff.New(ssm.NewFromConfig(cfg), authhandoff.Binding{Provider: req.Provider, AttemptID: req.AttemptID, HandoffID: req.HandoffID, CheckpointParameter: req.CheckpointParameter, ResultParameter: req.ResultParameter})
+	handoff, err := authhandoff.New(ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), authhandoff.Binding{Provider: req.Provider, AttemptID: req.AttemptID, HandoffID: req.HandoffID, CheckpointParameter: req.CheckpointParameter, ResultParameter: req.ResultParameter})
 	if err == nil {
 		err = handoff.PublishDisconnected(ctx)
 	}

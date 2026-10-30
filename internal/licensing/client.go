@@ -119,13 +119,20 @@ type InstalledAccount struct {
 	Login string `json:"login"`
 	Type  string `json:"type"`
 }
+type UpdateDetails struct {
+	LifecycleURL     string `json:"lifecycle_url,omitempty"`
+	InstalledVersion string `json:"installed_version,omitempty"`
+	AvailableVersion string `json:"available_version,omitempty"`
+	VersionChecked   string `json:"version_checked,omitempty"`
+}
 type InstallationDetails struct {
+	UpdateDetails
 	Account      InstalledAccount `json:"github_account"`
 	DashboardURL string           `json:"dashboard_url"`
 }
 
 func (c *Client) ReportInstallation(ctx context.Context, key string, details InstallationDetails) error {
-	if len(details.DashboardURL) > 256 || !dashboardURLPattern.MatchString(details.DashboardURL) ||
+	if (details.LifecycleURL != "" && !dashboardURLPattern.MatchString(details.LifecycleURL)) || len(details.InstalledVersion) > 128 || len(details.AvailableVersion) > 128 || len(details.VersionChecked) > 40 || len(details.DashboardURL) > 256 || !dashboardURLPattern.MatchString(details.DashboardURL) ||
 		details.Account.ID <= 0 || details.Account.ID > 9007199254740991 || !githubLoginPattern.MatchString(details.Account.Login) || strings.Contains(details.Account.Login, "--") ||
 		(details.Account.Type != "User" && details.Account.Type != "Organization") {
 		return clientFailure("installation_details", "invalid_request", 0, "Verified installed-account details and a public dashboard origin are required. Reload the workspace to retry.", nil)

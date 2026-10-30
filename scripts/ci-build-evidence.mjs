@@ -1,4 +1,5 @@
-// Diagnostic identity of actual COPY inputs, not a BuildKit cache checksum.
+// Diagnostic identity of COPY inputs and declared pinned stage bind inputs,
+// not a BuildKit cache checksum.
 // Resolved bases/frontend/builder and cache scopes remain in the existing
 // build-push-action logs and .dockerbuild records. Selected import DAG is unknown.
 import {createHash} from 'node:crypto';
@@ -8,6 +9,7 @@ import {basename, join, relative, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const roots=['cmd','docs/redistribution','go.mod','go.sum','internal','schemas'];
+const pinnedAdd=/^ADD --checksum=sha256:([a-f0-9]{64})(?: --chmod=0[0-7]{3})? https:\/\/\S+ (\S+)$/;
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const fail=(reason,path)=>{throw Object.assign(new Error(reason),{reason,path});};
 
@@ -52,27 +54,43 @@ export function captureBuildInputs(root) {
   if(instructions.some(line=>/^ONBUILD\b/.test(line))) fail('unsupported_onbuild_inputs');
   // Today's ADD instructions only fetch checksum-pinned HTTPS artifacts.
   // Refuse local, mixed-source or unsupported forms instead of omitting inputs.
-  if(instructions.some(line=>/^ADD\b/.test(line) && !/^ADD --checksum=sha256:[a-f0-9]{64}(?: --chmod=0[0-7]{3})? https:\/\/\S+ \S+$/.test(line))) fail('unsupported_add_inputs');
-  const copies=[], earlierStages=new Set();
-  let stage;
+  if(instructions.some(line=>/^ADD\b/.test(line) && !pinnedAdd.test(line))) fail('unsupported_add_inputs');
+  const copies=[], earlierStages=new Set(), archives=new Map(), stage_bind_inputs=[];
+  const absoluteFile=path=>/^\/[\w/.-]+$/.test(path) && path.split('/').slice(1).every(part=>part && part!=='.' && part!=='..');
+  let stage, stageTouched=false, emptyBase=false;
   for(const line of instructions) {
     if(!/^(?:ADD|ARG|CMD|COPY|ENTRYPOINT|ENV|EXPOSE|FROM|HEALTHCHECK|LABEL|MAINTAINER|ONBUILD|RUN|SHELL|STOPSIGNAL|USER|VOLUME|WORKDIR)(?: |$)/.test(line)) fail('unsupported_dockerfile_instruction');
+    if(!/^FROM\b/.test(line)) {
+      // An empty base rules out an inherited directory at the ADD destination.
+      // Any other instruction invalidates this bounded file provenance proof.
+      const add=line.match(pinnedAdd);
+      if(stage && emptyBase && !stageTouched && add && absoluteFile(add[2])) archives.set(stage,{source:add[2],sha256:add[1]});
+      else if(stage) archives.delete(stage);
+      stageTouched=true;
+    }
     if(/^FROM\b/.test(line)) {
       if(stage) earlierStages.add(stage);
-      const from=line.match(/^FROM (?:--platform=\S+ )?\S+(?: AS ([\w.-]+))?$/i);
+      const from=line.match(/^FROM (?:--platform=\S+ )?(\S+)(?: AS ([\w.-]+))?$/i);
       if(!from) fail('unsupported_stage_inputs');
-      stage=from[1]?.toLowerCase();
+      stage=from[2]?.toLowerCase();
+      if(stage && earlierStages.has(stage)) fail('unsupported_stage_inputs');
+      stageTouched=false;
+      emptyBase=from[1]==='scratch';
     } else if(/^COPY\b/.test(line)) {
       if(line.startsWith('COPY --from=')) {
         const from=line.match(/^COPY --from=([\w.-]+)(?: --chmod=0[0-7]{3})? \/\S+ \/\S+$/);
         if(!from || !earlierStages.has(from[1].toLowerCase())) fail('unsupported_copy_source');
       } else copies.push(line);
     } else if(/^RUN\b/.test(line)) {
-      // Bind is the default mount type. Only simple cache mounts without a
-      // source context are supported; quoted/escaped options fail explicitly.
+      // Keep cache mounts context-free. Bind mounts must explicitly name an
+      // earlier immutable archive stage; default/context/writable binds fail.
       for(const flag of line.slice(4).split(' ')) {
         if(!flag.startsWith('--')) break;
-        if(!/^--mount=type=cache(?:,(?:id|target|dst|destination|sharing|mode|uid|gid|source)=[\w/.-]+|,(?:ro|readonly))*$/.test(flag)) fail('unsupported_run_inputs');
+        if(/^--mount=type=cache(?:,(?:id|target|dst|destination|sharing|mode|uid|gid|source)=[\w/.-]+|,(?:ro|readonly))*$/.test(flag)) continue;
+        const bind=flag.match(/^--mount=type=bind,from=([\w.-]+),source=([^,]+),target=([^,]+)(?:,(?:ro|readonly))?$/);
+        const from=bind?.[1].toLowerCase(), archive=archives.get(from);
+        if(!stage || !bind || !earlierStages.has(from) || !archive || bind[2]!==archive.source || !absoluteFile(bind[3])) fail('unsupported_run_inputs');
+        stage_bind_inputs.push({stage,from,source:archive.source,target:bind[3],sha256:archive.sha256,readonly:true});
       }
     }
   }
@@ -118,14 +136,14 @@ export function captureBuildInputs(root) {
   }
   records.sort((a,b)=>a.path<b.path ? -1 : a.path>b.path ? 1 : 0);
   const controls={dockerignore_sha256:hash(ignore),dockerfile_sha256:hash(dockerfile)};
-  return {controls,roots,exclusions,records,inputs_sha256:hash(JSON.stringify({controls,records}))};
+  return {controls,roots,exclusions,records,stage_bind_inputs,inputs_sha256:hash(JSON.stringify({controls,records,stage_bind_inputs}))};
 }
 
 export function main(root=resolve(import.meta.dirname,'..')) {
   const started=performance.now();
   const output=join(root,'.agent-layer/tmp/ci-build-evidence/build-inputs.json');
   mkdirSync(join(root,'.agent-layer/tmp/ci-build-evidence'),{recursive:true});
-  const report={version:1,status:'collecting',semantics:'COPY-root filesystem metadata/content hashes; symlinks are not traversed; not an exact BuildKit checksum or atomic filesystem snapshot.',
+  const report={version:1,status:'collecting',semantics:'COPY-root filesystem metadata/content hashes and declared checksum-pinned read-only archive stage mounts; symlinks are not traversed; not an exact BuildKit checksum or atomic filesystem snapshot.',
     build_records:'Existing build-push-action logs/.dockerbuild artifacts retain resolved dependencies, builder/frontend versions and import scopes. Selected imported cache-index key/ref/DAG is not captured.'};
   writeFileSync(output,JSON.stringify(report,null,2)+'\n');
   let reason='input_read_failed';

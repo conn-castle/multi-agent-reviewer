@@ -633,7 +633,7 @@ finally:fixture.doCleanups()
       "removal does not alter the trial",
     );
 
-    // Current CLI connections can also be abandoned before credential delivery.
+    // Older installations without browser setup records can also be abandoned before credential delivery.
     const nativeID = randomUUID();
     const native = await service.create(
       nativeID,

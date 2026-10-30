@@ -258,7 +258,11 @@ func openConfig(ctx context.Context, cfg *pgxpool.Config) (*DB, bool, error) {
 		pool.Close()
 		return nil, isRetryableDatabaseError(err), connectionError(err)
 	}
-	if err := db.initializeSchema(ctx); err != nil {
+	initialize := db.initializeSchema
+	if os.Getenv("MAR_LIFECYCLE_TABLE") != "" {
+		initialize = db.checkLifecycleSchema
+	}
+	if err := initialize(ctx); err != nil {
 		pool.Close()
 		return nil, false, err
 	}

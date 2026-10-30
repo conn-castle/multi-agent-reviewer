@@ -135,19 +135,15 @@ func (f *fakeCFN) DescribeStackEvents(context.Context, *cloudformation.DescribeS
 
 func TestStackCreationAndRepeat(t *testing.T) {
 	f := &fakeCFN{}
-	var log bytes.Buffer
 	in := &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String("template")}
 	for range 2 {
-		outputs, err := ensureStack(context.Background(), f, in, "bundle-id", &log)
+		outputs, err := ensureStack(context.Background(), f, in, "bundle-id")
 		if err != nil || outputs["Bucket"] != "created-bucket" {
 			t.Fatalf("install: %v %+v", err, outputs)
 		}
 	}
 	if f.creates != 1 {
 		t.Fatalf("repeat created %d stacks", f.creates)
-	}
-	if !strings.Contains(log.String(), "CREATE_COMPLETE") {
-		t.Fatal("missing progress")
 	}
 }
 
@@ -163,7 +159,7 @@ func TestStackRefusesAdoptionAndFailedDeployment(t *testing.T) {
 			case "describe denied":
 				f.describeError = &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
 			}
-			if _, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle", io.Discard); err == nil {
+			if _, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle"); err == nil {
 				t.Fatal("unsafe stack accepted")
 			}
 			if f.creates != 0 {
@@ -176,7 +172,7 @@ func TestStackRefusesAdoptionAndFailedDeployment(t *testing.T) {
 func TestStackCreateFailureIsReturned(t *testing.T) {
 	denied := errors.New("IAM permission missing")
 	f := &fakeCFN{createError: denied}
-	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle", io.Discard)
+	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle")
 	if !errors.Is(err, denied) {
 		t.Fatalf("lost create failure: %v", err)
 	}
@@ -299,7 +295,9 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 			if wrongAccount {
 				account = "999999999999"
 			}
-			err := Install(context.Background(), testBundle(), Options{Account: account, Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
+			b := testBundle()
+			b.BootstrapTemplate = b.ApplicationTemplate
+			err := BrowserPhase(context.Background(), b, Options{Account: account, Region: "us-east-1"}, true)
 			want := tc.want
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("expected %q: %v", want, err)
@@ -449,7 +447,7 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case f.createdRelease != "" && (name == "MarAssets" || strings.Contains(name, "stack/MarAssets/")):
 			describe("MarAssets", f.createdRelease, f.assetOutputs)
 		case f.applicationRelease != "" && (name == "MultiAgentReviewer" || strings.Contains(name, "stack/MultiAgentReviewer/")):
-			describe("MultiAgentReviewer", f.applicationRelease, map[string]string{"FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:Fixture", "ManagementUrl": "https://workspace.example"})
+			describe("MultiAgentReviewer", f.applicationRelease, map[string]string{"FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:Fixture", "ManagementUrl": "https://workspace.example", "WebhookUrl": "https://webhook.example", "InstallPhase": "bootstrap"})
 		default:
 			notFound()
 		}
@@ -474,7 +472,7 @@ func useAWS(t *testing.T, cloud http.Handler) {
 	}
 }
 
-// ecrHost is the fixed destination registry host Install derives for the
+// ecrHost is the fixed destination registry host BrowserPhase derives for the
 // test account and region.
 const ecrHost = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 
@@ -526,6 +524,7 @@ func localRelease(t *testing.T) Bundle {
 	}
 	digest, _ := image.Digest()
 	b := testBundle()
+	b.BootstrapTemplate = b.ApplicationTemplate
 	for _, target := range Targets {
 		b.Images[target] = tag.Context().Digest(digest.String()).Name()
 	}
@@ -562,23 +561,21 @@ func logRecords(t *testing.T, logs *bytes.Buffer, msg string) []map[string]any {
 func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 	uri := "123456789012.dkr.ecr.us-east-1.amazonaws.com/images"
 	for _, test := range []struct {
-		name, reason, input, token string
-		outputs                    map[string]string
-		yes                        bool
-		creates, ecrCalls          int
+		name, reason, token string
+		outputs             map[string]string
+		creates, ecrCalls   int
 	}{
-		{name: "wrong typed account", reason: "installation_not_confirmed", input: "999999999999\n"},
-		{name: "asset output missing", reason: "asset_outputs_missing", yes: true, creates: 1, outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images"}},
-		{name: "repository in another account", reason: "ecr_destination_mismatch", yes: true, creates: 1, outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": "999999999999.dkr.ecr.us-east-1.amazonaws.com/images"}},
-		{name: "ECR token not base64", reason: "ecr_authorization_invalid", yes: true, creates: 1, ecrCalls: 1, token: "%%%", outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
-		{name: "ECR token for another user", reason: "ecr_authorization_invalid", yes: true, creates: 1, ecrCalls: 1, token: base64.StdEncoding.EncodeToString([]byte("admin:password")), outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
+		{name: "asset output missing", reason: "asset_outputs_missing", creates: 1, outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images"}},
+		{name: "repository in another account", reason: "ecr_destination_mismatch", creates: 1, outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": "999999999999.dkr.ecr.us-east-1.amazonaws.com/images"}},
+		{name: "ECR token not base64", reason: "ecr_authorization_invalid", creates: 1, ecrCalls: 1, token: "%%%", outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
+		{name: "ECR token for another user", reason: "ecr_authorization_invalid", creates: 1, ecrCalls: 1, token: base64.StdEncoding.EncodeToString([]byte("admin:password")), outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			b := localRelease(t)
 			logs := captureLogs(t)
 			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: test.outputs, ecrToken: test.token}
 			useAWS(t, cloud)
-			err := Install(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", Yes: test.yes}, strings.NewReader(test.input), io.Discard)
+			err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
 			var typed *Error
 			if !errors.As(err, &typed) || typed.Reason != test.reason {
 				t.Fatalf("want reason %s, got %v", test.reason, err)
@@ -602,13 +599,13 @@ func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 
 func TestStackFailuresCarryReasonAndAllowlistedServiceMetadata(t *testing.T) {
 	f := &fakeCFN{describeError: &smithy.GenericAPIError{Code: "AccessDenied", Message: "User arn:aws:iam::1:user/secret-name is not authorized"}}
-	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle", io.Discard)
+	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle")
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "stack_inspect_failed" || !strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "secret-name") {
 		t.Fatalf("describe failure: %v", err)
 	}
 	f = &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), StackId: aws.String("stack-id"), StackStatus: types.StackStatusRollbackComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("bundle")}}}}
-	_, err = ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle", io.Discard)
+	_, err = ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle")
 	if !errors.As(err, &typed) || typed.Reason != "stack_failed_state" || typed.StackID != "stack-id" {
 		t.Fatalf("failed stack: %+v", err)
 	}
@@ -622,15 +619,14 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 	useAWS(t, cloud)
-	var out bytes.Buffer
-	if err := Install(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", Yes: true}, strings.NewReader(""), &out); err != nil {
-		t.Fatalf("install: %v\n%s", err, out.String())
+	if err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true); err != nil {
+		t.Fatalf("install: %v", err)
 	}
-	key := "releases/" + b.ID() + "/application.json"
+	key := "releases/" + b.ID() + "-bootstrap/application.json"
 	if cloud.calls["PutObject"] != 1 || cloud.putPath != "/bucket/"+key || cloud.putOwner != "123456789012" {
 		t.Fatalf("template upload: calls=%v path=%s owner=%s", cloud.calls, cloud.putPath, cloud.putOwner)
 	}
-	if cloud.applicationTemplateURL != "https://bucket.s3.us-east-1.amazonaws.com/"+key || cloud.applicationRelease != b.ID() {
+	if cloud.applicationTemplateURL != "https://bucket.s3.us-east-1.amazonaws.com/"+key || cloud.applicationRelease != b.ID()+"-bootstrap" {
 		t.Fatalf("application stack: template %s release %s", cloud.applicationTemplateURL, cloud.applicationRelease)
 	}
 	var want []string
@@ -649,9 +645,6 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 	if cloud.applicationParameters["TrustedDigest"] != ref.DigestStr() {
 		t.Fatalf("image digest parameter: %v", cloud.applicationParameters)
 	}
-	if !strings.Contains(out.String(), "Infrastructure installed") {
-		t.Fatalf("install output: %s", out.String())
-	}
 }
 
 func TestInstallTemplateUploadFailureStopsBeforeApplicationStack(t *testing.T) {
@@ -659,7 +652,7 @@ func TestInstallTemplateUploadFailureStopsBeforeApplicationStack(t *testing.T) {
 	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password")), putStatus: http.StatusForbidden}
 	useAWS(t, cloud)
-	err := Install(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
+	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "template_upload_failed" || !strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "raw s3 service text") {
 		t.Fatalf("upload failure: %v", err)
@@ -681,7 +674,7 @@ func TestInstallDestinationRegistryDenialNamesTargetAndRegistryCall(t *testing.T
 	}))
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 	useAWS(t, cloud)
-	err := Install(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
+	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "image_copy_failed" {
 		t.Fatalf("destination denial: %v", err)
@@ -694,37 +687,47 @@ func TestInstallDestinationRegistryDenialNamesTargetAndRegistryCall(t *testing.T
 	}
 }
 
-func TestUnsupportedExistingInstallationRefusesBeforeAssetOrImageWrites(t *testing.T) {
-	var inventoryReads, unexpectedCalls int
-	useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		w.Header().Set("Content-Type", "text/xml")
-		switch r.Form.Get("Action") {
-		case "GetCallerIdentity":
-			fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
-		case "DescribeStacks":
-			name := r.Form.Get("StackName")
-			if name != "MarAssets" && name != "MultiAgentReviewer" {
-				t.Errorf("unexpected stack: %s", name)
-				w.WriteHeader(400)
-				return
+func TestBrowserSetupRefusesDifferentInstallationBeforeAssetOrImageWrites(t *testing.T) {
+	for _, bootstrap := range []bool{true, false} {
+		t.Run(fmt.Sprintf("bootstrap=%t", bootstrap), func(t *testing.T) {
+			reason := "browser_release_mismatch"
+			if bootstrap {
+				reason = "bootstrap_existing_installation"
 			}
-			fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>old-release</Value></member></Tags><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>owned-artifacts</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Parameters><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>owned-artifacts</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, name, name)
-		case "ListStackResources":
-			inventoryReads++
-			fmt.Fprint(w, `<ListStackResourcesResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><ListStackResourcesResult><StackResourceSummaries/></ListStackResourcesResult></ListStackResourcesResponse>`)
-		default:
-			unexpectedCalls++
-			w.WriteHeader(400)
-		}
-	}))
-	err := Install(context.Background(), testBundle(), Options{Account: "123456789012", Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
-	var typed *Error
-	if !errors.As(err, &typed) || typed.Reason != "release_inventory_invalid" {
-		t.Fatalf("unsupported inventory was not refused first: %v", err)
-	}
-	if inventoryReads != 1 || unexpectedCalls != 0 {
-		t.Fatalf("unexpected work before refusal: inventory=%d other=%d", inventoryReads, unexpectedCalls)
+			var inventoryReads, unexpectedCalls int
+			useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				w.Header().Set("Content-Type", "text/xml")
+				switch r.Form.Get("Action") {
+				case "GetCallerIdentity":
+					fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
+				case "DescribeStacks":
+					name := r.Form.Get("StackName")
+					if name != "MarAssets" && name != "MultiAgentReviewer" {
+						t.Errorf("unexpected stack: %s", name)
+						w.WriteHeader(400)
+						return
+					}
+					fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>old-release</Value></member></Tags><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>owned-artifacts</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Parameters><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>owned-artifacts</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, name, name)
+				case "ListStackResources":
+					inventoryReads++
+					fmt.Fprint(w, `<ListStackResourcesResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><ListStackResourcesResult><StackResourceSummaries/></ListStackResourcesResult></ListStackResourcesResponse>`)
+				default:
+					unexpectedCalls++
+					w.WriteHeader(400)
+				}
+			}))
+			b := testBundle()
+			b.BootstrapTemplate = b.ApplicationTemplate
+			err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, bootstrap)
+			var typed *Error
+			if !errors.As(err, &typed) || typed.Reason != reason {
+				t.Fatalf("unsupported inventory was not refused first: %v", err)
+			}
+			if inventoryReads != 0 || unexpectedCalls != 0 {
+				t.Fatalf("unexpected work before refusal: inventory=%d other=%d", inventoryReads, unexpectedCalls)
+			}
+		})
 	}
 }
 

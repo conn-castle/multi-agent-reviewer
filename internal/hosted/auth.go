@@ -3,6 +3,8 @@ package hosted
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -125,7 +128,10 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 		return failure.Wrap("auth request could not be encoded", err)
 	}
 	reason = "task_start_failed"
-	run, err := clients.ECS.RunTask(ctx, &ecs.RunTaskInput{
+	token := sha256.Sum256([]byte("hosted-auth/" + attemptID))
+	request := &ecs.RunTaskInput{
+		ClientToken:    aws.String(hex.EncodeToString(token[:])),
+		StartedBy:      aws.String(hex.EncodeToString(token[:])[:36]),
 		Cluster:        aws.String(outputs.ClusterName),
 		TaskDefinition: aws.String(task.TaskDefinition),
 		LaunchType:     ecstypes.LaunchTypeFargate,
@@ -145,7 +151,13 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 				}},
 			}},
 		},
-	})
+	}
+	var run *ecs.RunTaskOutput
+	if outputs.LifecycleTable != "" {
+		run, err = (maintenance.Store{API: clients.Barrier, Table: outputs.LifecycleTable}).RunTask(ctx, clients.ECS, request)
+	} else {
+		run, err = clients.ECS.RunTask(ctx, request)
+	}
 	if err != nil {
 		return serviceFailure(ctx, "hosted auth task could not be started", "ECS", "RunTask", task.TaskDefinition, err)
 	}

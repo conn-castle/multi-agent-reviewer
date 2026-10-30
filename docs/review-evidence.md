@@ -270,14 +270,15 @@ successful recovery; exhausted/permanent failures stay explicit.
 Extraction branch reporting is in **ExtractionStatusLogs**; serialized Check
 publication and other reporting are in **ReviewStatusLogs**. Pre-handler invocation
 throttles appear in Step Functions history because the handler could not log.
-Installer records go to stderr; normal progress goes to stdout. A command's
-reported identity/phase matters more than its last printed progress line.
+Browser setup and update workers emit structured records with authored failure
+categories, stack/change-set identities and safe service metadata. Raw
+CloudFormation reasons remain in the owning account's private stack events.
 
 Status reporting runs separately from the review. Failed reporting can leave a
 stale/missing Check while the underlying work succeeds. Inspect reporting logs
-and committed review/publication state before repeating model work. Deployment
-interruption reporting can fail after a release installed; retry that exact
-release as described in [updates](installation.md#updates).
+and committed review/publication state before repeating model work. Update verification can fail after resources were applied; use the independent
+[browser update controls](browser-upgrades.md) to retry verification or resume
+the same target as appropriate.
 
 For publication, retain safe request/status/rate-limit metadata, artifact
 identity, and response digest. Never treat an unreadable review or storage object

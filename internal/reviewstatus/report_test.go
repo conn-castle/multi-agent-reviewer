@@ -1019,3 +1019,28 @@ func TestLateNonECSFailuresDoNotExhaustOriginalHour(t *testing.T) {
 		})
 	}
 }
+
+func TestDelayedStatusRefreshUsesCurrentCanonicalTerminalState(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	oldDelivery := Event{ExecutionARN: executionARN}
+	if err := h.r.Report(context.Background(), oldDelivery); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.checks) != 1 || h.checks[0].Status != "in_progress" {
+		t.Fatalf("initial Check=%+v", h.checks)
+	}
+	// The same old delivery can arrive from a DLQ after a newer report. Its
+	// payload cannot restore the old state: the reporter reloads canonical data.
+	h.execution.description.Status = types.ExecutionStatusFailed
+	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskFailed)}
+	for range 2 {
+		h.checks = nil
+		if err := h.r.Report(context.Background(), oldDelivery); err != nil {
+			t.Fatal(err)
+		}
+		if len(h.checks) != 1 || h.checks[0].Status != "completed" || h.checks[0].Conclusion != "failure" {
+			t.Fatalf("delayed delivery rolled back Check: %+v", h.checks)
+		}
+	}
+}

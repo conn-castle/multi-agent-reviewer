@@ -86,7 +86,7 @@ func (r *PrepareRequest) hydrate(ctx context.Context, store artifacts.Store) err
 	if err != nil {
 		return err
 	}
-	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.NormalizationAttemptID != input.NormalizationAttemptID || r.Automatic != input.Automatic {
+	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.NormalizationAttemptID != input.NormalizationAttemptID || r.Automatic != input.Automatic || r.LifecycleEpoch != input.LifecycleEpoch {
 		return failure.New("stored preparation identity differs from request")
 	}
 	if r.StageAgents != nil && *r.StageAgents != *StageAgentsFor(input.Settings) {

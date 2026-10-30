@@ -40,11 +40,10 @@ var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html
 <h2 id="setup-status-title">{{if .Waiting}}<span class="spinner" aria-hidden="true"></span>{{end}}{{.Title}}</h2><p class="description">{{.Message}}</p>
 {{if .UserAction}}<dl class="guidance"><div><dt>Your action</dt><dd>{{template "action-icon"}}<span>{{.UserAction}}</span></dd></div><div><dt>What happens next</dt><dd>{{template "wait-icon"}}<span>{{.Next}}</span></dd></div></dl>{{end}}
 {{if .Waiting}}<p class="wait">Allow about a minute for this check. This page checks AWS every 5 seconds.</p><p class="quiet-note" id="long-wait" hidden>This is taking longer than expected. You can check your installation status without creating another App.</p><div class="status-footer"><p class="muted" id="last-checked">Checked {{.CheckedAt}} · Updates automatically</p><a class="text-button" id="refresh-status" href="{{.PollURL}}" data-refresh>↻ Refresh status</a></div>{{end}}
-{{if and .Attention .Browser}}<div class="actions"><a class="button" href="/setup">Review installation status →</a></div>{{end}}
+{{if .Attention}}<div class="actions"><a class="button" href="/setup">Review installation status →</a></div>{{end}}
 {{if .Action}}<p>GitHub asks you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials go directly to your AWS installation; you won’t download or copy them. You can change the App name on GitHub.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><div class="actions"><button type="submit">Create GitHub App →</button></div></form>{{end}}
-{{if .InstallURL}}{{if .Browser}}{{template "github-icon" .}}{{else}}<div class="actions"><a class="button" href="{{.InstallURL}}">Install the App and choose repositories →</a></div><p class="quiet-note">After approving access on GitHub, return to your installer to follow progress.</p>{{end}}{{end}}</section>
-{{if and .LogoSettingsURL (not .Browser)}}<details><summary>Set the App logo</summary>{{template "github-icon-steps" .}}<p>GitHub requires this upload after App creation; it is not part of the manifest.</p></details>{{end}}
-<details class="help"><summary>Need help?</summary><p>{{if .Browser}}Open your <a href="/setup">installation status</a> to review progress or resume saved setup. Your GitHub App is retained; don’t create another one.{{else}}Return to the installer command to review progress or resume saved setup.{{end}} Closing this page doesn’t cancel AWS work.</p></details></div></section></main><p id="status-announcement" class="sr-only" role="status" aria-live="polite"></p>{{template "journey-footer"}}</body></html>` + githubIconHTML + branding.Templates + branding.Journey))
+{{if .InstallURL}}{{template "github-icon" .}}{{end}}</section>
+<details class="help"><summary>Need help?</summary><p>Open your <a href="/setup">installation status</a> to review progress or resume saved setup. Your GitHub App is retained; don’t create another one. Closing this page doesn’t cancel AWS work.</p></details></div></section></main><p id="status-announcement" class="sr-only" role="status" aria-live="polite"></p>{{template "journey-footer"}}</body></html>` + githubIconHTML + branding.Templates + branding.Journey))
 
 //go:embed icon.html
 var githubIconHTML string
@@ -63,6 +62,8 @@ type Request struct {
 	AdminID       int64     `json:"admin_id,omitempty"`
 	AppName       string    `json:"app_name"`
 	ManagementURL string    `json:"management_url"`
+	LifecycleURL  string    `json:"lifecycle_url,omitempty"`
+	RecoveryURL   string    `json:"recovery_url,omitempty"`
 	WebhookURL    string    `json:"webhook_url"`
 	ExpiresAt     time.Time `json:"expires_at"`
 }
@@ -115,15 +116,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, r, slog.LevelWarn, http.StatusMethodNotAllowed, route, "", fail("method_not_allowed", "onboarding route received a non-GET request", nil), page{Title: "Unable to continue", Message: "This address accepts GET requests only."})
 		return
 	}
-	browser := r.URL.Query().Get("flow") == "browser"
-	if route == "/github/install/callback" && browser {
+	if route == "/github/install/callback" {
 		// GitHub's return is only a hint: it grants nothing, and the
 		// authorized installation status reads canonical AWS state. A late,
 		// replayed or expired return therefore needs no onboarding request.
 		http.Redirect(w, r, "/setup?github=returned", http.StatusSeeOther)
 		return
 	}
-	if browser && route == "/github/setup" {
+	if route == "/github/setup" {
 		identity, err := SetupInstallation(r, h.Parameters, h.now())
 		if err != nil {
 			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, "", err, unavailable)
@@ -149,28 +149,23 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, err, unavailable)
 			return
 		}
-		if route == "/github/setup" && browser {
+		if route == "/github/setup" {
 			// The installation status resumes a cleaned-up, expired or
 			// replaced request from canonical setup state.
 			slog.WarnContext(r.Context(), "github_onboarding_redirected", append([]any{"route", route}, append(requestAttrs(state), errorAttrs(err)...)...)...)
 			http.Redirect(w, r, "/setup", http.StatusSeeOther)
 			return
 		}
-		gone := page{Title: "Unable to continue", Message: "This setup link is invalid or expired. Rerun the installer command to resume."}
-		if browser {
-			// GitHub's one-time credentials cannot be saved without the
-			// request. Say so rather than redirecting away from a possibly
-			// created App.
-			gone = page{Title: "GitHub App not saved", Message: "This GitHub setup request is no longer active, so MAR can’t save credentials from this page. Open your installation status: if it shows your GitHub App as saved or connected, nothing else is needed. If GitHub just created an App that isn’t saved, don’t create another one yet; delete that unused App in your GitHub settings, then resume GitHub setup."}
-		}
+		// GitHub's one-time credentials cannot be saved without the request.
+		gone := page{Title: "GitHub App not saved", Message: "This GitHub setup request is no longer active, so MAR can’t save credentials from this page. Open your installation status: if it shows your GitHub App as saved or connected, nothing else is needed. If GitHub just created an App that isn’t saved, don’t create another one yet; delete that unused App in your GitHub settings, then resume GitHub setup."}
 		h.reject(w, r, slog.LevelWarn, http.StatusGone, route, state, err, gone)
 		return
 	}
 	switch route {
 	case "/github/setup":
-		view, status, offerErr := h.offer(r.Context(), req, browser)
-		view.State, view.Browser = state, browser
-		if browser && status < 500 && view.InstallURL == "" && !view.Waiting {
+		view, status, offerErr := h.offer(r.Context(), req)
+		view.State = state
+		if status < 500 && view.InstallURL == "" && !view.Waiting {
 			// This page only bridges saved credentials to GitHub's
 			// installation. App creation and every stopped, failed or
 			// finished outcome belong to the authorized installation status,
@@ -195,17 +190,15 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.render(r.Context(), w, status, view)
 	case "/github/manifest/callback":
 		h.callback(w, r, req)
-	case "/github/install/callback":
-		h.render(r.Context(), w, http.StatusOK, page{Title: "Repository access approved", Message: "MAR is verifying the App and saving your GitHub connection. Return to your MAR installation tab to follow progress; you can close this one."})
 	default:
 		h.reject(w, r, slog.LevelWarn, http.StatusNotFound, route, state, fail("not_found", "unknown onboarding route", nil), page{Title: "Not found", Message: "This page does not exist."})
 	}
 }
 
-// offer is shared by the installation page and CLI onboarding links. It never
+// offer is shared by the installation page and saved onboarding links. It never
 // offers App creation again after conversion starts or credentials are saved,
 // and only for a request inside its validity window.
-func (h Handler) offer(ctx context.Context, req Request, browser bool) (page, int, error) {
+func (h Handler) offer(ctx context.Context, req Request) (page, int, error) {
 	unavailable := page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."}
 	complete, err := h.converted(ctx, req.State)
 	if err != nil {
@@ -217,10 +210,7 @@ func (h Handler) offer(ctx context.Context, req Request, browser bool) (page, in
 			return unavailable, 503, err
 		}
 		if failed != "" {
-			message := "The installer could not use the App GitHub created for this installation. Rerun the installer command; it names the exact recovery step."
-			if browser {
-				message = "AWS could not verify the GitHub App created for this installation. Keep the existing App and inspect the setup logs in AWS for recovery instructions before resuming setup. Don’t create another App."
-			}
+			message := "AWS could not verify the GitHub App created for this installation. Keep the existing App and inspect the setup logs in AWS for recovery instructions before resuming setup. Don’t create another App."
 			return page{Title: "GitHub App needs attention", Message: message}, 409, fail("attempt_failed", "the installer recorded that the stored App result cannot complete this onboarding request", nil)
 		}
 		slug, err := h.marker(ctx, req.State, "ready")
@@ -241,14 +231,10 @@ func (h Handler) offer(ctx context.Context, req Request, browser bool) (page, in
 			if req.OwnerType == "Organization" {
 				settings = "https://github.com/organizations/" + url.PathEscape(req.Owner) + "/settings/apps/" + url.PathEscape(slug)
 			}
-			view := page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: settings}
-			if browser {
-				view.Title = "Add MAR’s icon to your reviews."
-				view.Message = "Your GitHub App is ready. GitHub doesn’t let us set its icon automatically, but you can add MAR’s icon to appear beside its PR reviews."
-			}
+			view := page{Title: "Add MAR’s icon to your reviews.", Message: "Your GitHub App is ready. GitHub doesn’t let us set its icon automatically, but you can add MAR’s icon to appear beside its PR reviews.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: settings}
 			return view, 200, nil
 		}
-		return page{Title: "Preparing your GitHub connection.", Message: "Your GitHub App has been created. AWS is saving and verifying the connection.", Waiting: true, Browser: browser}, 200, nil
+		return page{Title: "Preparing your GitHub connection.", Message: "Your GitHub App has been created. AWS is saving and verifying the connection.", Waiting: true}, 200, nil
 	}
 	claim, err := h.marker(ctx, req.State, "conversion")
 	if err != nil {
@@ -263,7 +249,7 @@ func (h Handler) offer(ctx context.Context, req Request, browser bool) (page, in
 		return unavailable, 503, err
 	}
 	if saved {
-		return page{Title: "GitHub App saved", Message: "This installation already has saved GitHub App credentials, so MAR won’t create another App. Return to your installer to follow progress.", Saved: true}, 200, nil
+		return page{Title: "GitHub App saved", Message: "This installation already has saved GitHub App credentials, so MAR won’t create another App. Open your installation status to follow progress.", Saved: true}, 200, nil
 	}
 	// Only the authorized installation status reaches this with an expired
 	// request; the unauthenticated routes reject one first. A callback that
@@ -282,17 +268,10 @@ func (h Handler) offer(ctx context.Context, req Request, browser bool) (page, in
 		return page{Title: "GitHub setup request expired", Message: message}, 410, fail("request_expired", "onboarding request expired before its App was saved", nil)
 	}
 	if claim != "" {
-		message := "App creation was already started. Reload the original GitHub callback tab to retry saving its credentials. Do not create another App; if that tab is unavailable, inspect the existing App and setup state in AWS before recovery."
-		if browser {
-			message = "App creation was already started. If GitHub’s return page showed an error, go back to it and reload it to retry saving the same App’s credentials. Do not create another App; if that page is unavailable, inspect the existing App and setup state in AWS before recovery."
-		}
+		message := "App creation was already started. If GitHub’s return page showed an error, go back to it and reload it to retry saving the same App’s credentials. Do not create another App; if that page is unavailable, inspect the existing App and setup state in AWS before recovery."
 		return page{Title: "Continue the existing GitHub App", Message: message}, 409, nil
 	}
 	manifest := req.manifest()
-	if browser {
-		manifest["redirect_url"] = strings.TrimRight(req.ManagementURL, "/") + "/github/manifest/callback?flow=browser"
-		manifest["setup_url"] = strings.TrimRight(req.ManagementURL, "/") + "/github/install/callback?state=" + url.QueryEscape(req.State) + "&flow=browser"
-	}
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		return page{Title: "Unable to continue", Message: "The App configuration could not be prepared."}, 503, fail("manifest_failed", "App manifest could not be encoded", err)
@@ -315,24 +294,20 @@ func (h Handler) credentialsSaved(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-func setupURL(state string, browser bool) string {
-	address := "/github/setup?state=" + url.QueryEscape(state)
-	if browser {
-		address += "&flow=browser"
-	}
-	return address
+func setupURL(state string) string {
+	return "/github/setup?state=" + url.QueryEscape(state)
 }
 
 func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 	const route = "/github/manifest/callback"
-	recovery := page{Title: "App created but setup needs recovery", Message: "The one-time credentials could not be retained. Do not create another App; return to the installer for recovery instructions."}
+	recovery := page{Title: "App created but setup needs recovery", Message: "The one-time credentials could not be retained. Do not create another App; open your installation status for recovery instructions."}
 	converted, err := h.converted(r.Context(), req.State)
 	if err != nil {
 		h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, err, page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."})
 		return
 	}
 	if converted {
-		http.Redirect(w, r, setupURL(req.State, r.URL.Query().Get("flow") == "browser"), http.StatusSeeOther)
+		http.Redirect(w, r, setupURL(req.State), http.StatusSeeOther)
 		return
 	}
 	code := r.URL.Query().Get("code")
@@ -365,7 +340,7 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 	if err != nil {
 		converted, markerErr := h.converted(r.Context(), req.State)
 		if markerErr == nil && converted {
-			h.render(r.Context(), w, http.StatusOK, page{Title: "GitHub App created", Message: "Return to the installer to resume setup."})
+			h.render(r.Context(), w, http.StatusOK, page{Title: "GitHub App created", Message: "Open your installation status to resume setup."})
 			return
 		}
 		message := "GitHub App creation could not be completed. Reload this callback tab to retry the same App. Do not create another App."
@@ -373,18 +348,18 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 		if errors.As(err, &rejected) && rejected.Reason == "github_rejected" && (rejected.HTTPStatus == 404 || rejected.HTTPStatus == 422) {
 			// A used code can reject after an earlier or concurrent callback
 			// obtained credentials. Rejection cannot safely release its claim.
-			message = "GitHub no longer accepts this creation code. Inspect the existing GitHub App and saved setup in AWS before recovery; an earlier callback may have obtained credentials. Resume the original installer for recovery instructions. Do not create another App or delete saved credentials to bypass an unknown outcome."
+			message = "GitHub no longer accepts this creation code. Inspect the existing GitHub App and saved setup in AWS before recovery; an earlier callback may have obtained credentials. Open your installation status for recovery instructions. Do not create another App or delete saved credentials to bypass an unknown outcome."
 		}
 		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, withReason("conversion_failed", "GitHub App conversion failed", err), page{Title: "Unable to continue", Message: message})
 		return
 	}
 	if err = validateConvertibleResult(result); err != nil {
-		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, fail("result_invalid", "GitHub returned an invalid credential response", err), page{Title: "Unable to continue", Message: "GitHub returned an invalid credential response. Return to the installer for recovery instructions."})
+		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, fail("result_invalid", "GitHub returned an invalid credential response", err), page{Title: "Unable to continue", Message: "GitHub returned an invalid credential response. Open your installation status for recovery instructions."})
 		return
 	}
 	raw, err := json.Marshal(result)
 	if err != nil || len(raw) > 4096 {
-		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, fail("result_too_large", "GitHub credentials exceed secure parameter storage", err), page{Title: "Unable to continue", Message: "GitHub returned credentials too large for secure storage. Return to the installer for recovery instructions."})
+		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, fail("result_too_large", "GitHub credentials exceed secure parameter storage", err), page{Title: "Unable to continue", Message: "GitHub returned credentials too large for secure storage. Open your installation status for recovery instructions."})
 		return
 	}
 	var exists *types.ParameterAlreadyExists
@@ -412,7 +387,7 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 			return
 		}
 		if !sameConversion(stored, result) {
-			h.reject(w, r, slog.LevelError, http.StatusConflict, route, req.State, fail("result_conflict", "credentials from an earlier App creation are already stored for this onboarding request", nil), page{Title: "App created but setup needs recovery", Message: "Credentials from an earlier App creation are already stored. Do not create another App; return to the installer for recovery instructions."})
+			h.reject(w, r, slog.LevelError, http.StatusConflict, route, req.State, fail("result_conflict", "credentials from an earlier App creation are already stored for this onboarding request", nil), page{Title: "App created but setup needs recovery", Message: "Credentials from an earlier App creation are already stored. Do not create another App; open your installation status for recovery instructions."})
 			return
 		}
 		result = stored
@@ -421,16 +396,16 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 		return
 	}
 	if markerErr := h.markComplete(r.Context(), req.State, result.Slug); markerErr != nil {
-		h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, markerErr, page{Title: "App created; installer confirmation delayed", Message: "The credentials are safe. Return to the installer; it can resume setup."})
+		h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, markerErr, page{Title: "App created; setup confirmation delayed", Message: "The credentials are safe. Open your installation status to resume setup."})
 		return
 	}
-	http.Redirect(w, r, setupURL(req.State, r.URL.Query().Get("flow") == "browser"), http.StatusSeeOther)
+	http.Redirect(w, r, setupURL(req.State), http.StatusSeeOther)
 }
 
 // reject records one structured failure before rendering a non-2xx page. The
 // record carries a digest of the state, never the state, code or credentials.
 func (h Handler) reject(w http.ResponseWriter, r *http.Request, level slog.Level, status int, route, state string, err error, p page) {
-	p.State, p.Browser = state, r.URL.Query().Get("flow") == "browser"
+	p.State = state
 	attrs := append([]any{"route", route, "response_status", status}, requestAttrs(state)...)
 	attrs = append(attrs, errorAttrs(err)...)
 	slog.Log(r.Context(), level, "github_onboarding_failed", attrs...)
@@ -468,7 +443,7 @@ type page struct {
 	CheckedAt                                                                   string
 	Title, Message, Owner, State, Manifest, Action, InstallURL, LogoSettingsURL string
 	Waiting                                                                     bool
-	Browser, Attention                                                          bool
+	Attention                                                                   bool
 	// Saved reports canonical App credentials without an attempt to finish.
 	Saved                     bool
 	PollURL, UserAction, Next string
@@ -482,14 +457,11 @@ func (h Handler) render(ctx context.Context, w http.ResponseWriter, status int, 
 	p.CheckedAt = h.now().UTC().Format("15:04:05 UTC")
 	p.Attention = status >= 400
 	if statePattern.MatchString(p.State) {
-		p.PollURL = setupURL(p.State, p.Browser)
+		p.PollURL = setupURL(p.State)
 	}
 	if p.Waiting {
 		p.UserAction = "None. Keep this page open."
-		p.Next = "Choose repositories on GitHub once AWS finishes checking your App."
-		if p.Browser {
-			p.Next = "Add MAR’s reviewer icon or skip it, then choose repositories on GitHub."
-		}
+		p.Next = "Add MAR’s reviewer icon or skip it, then choose repositories on GitHub."
 	}
 	w.WriteHeader(status)
 	if err := setupPage.Execute(w, p); err != nil {
@@ -609,7 +581,7 @@ func (r Request) valid(now time.Time) bool {
 }
 
 func (r Request) wellFormed() bool {
-	if r.OwnerID < 0 || r.AdminID < 0 || !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
+	if r.OwnerID <= 0 || r.AdminID <= 0 || !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
 		return false
 	}
 	for _, raw := range []string{r.ManagementURL, r.WebhookURL} {
@@ -638,16 +610,23 @@ func permissions() map[string]string {
 }
 
 func (r Request) manifest() map[string]any {
+	callbacks := []string{strings.TrimRight(r.ManagementURL, "/") + "/auth/callback"}
+	if r.LifecycleURL != "" {
+		callbacks = append(callbacks, strings.TrimRight(r.LifecycleURL, "/")+"/auth/callback")
+	}
+	if r.RecoveryURL != "" {
+		callbacks = append(callbacks, strings.TrimRight(r.RecoveryURL, "/")+"/auth/callback")
+	}
 	return map[string]any{
 		"name": r.AppName, "url": r.ManagementURL, "hook_attributes": map[string]any{"url": r.WebhookURL, "active": true},
-		"redirect_url": strings.TrimRight(r.ManagementURL, "/") + "/github/manifest/callback", "callback_urls": []string{strings.TrimRight(r.ManagementURL, "/") + "/auth/callback"},
+		"redirect_url": strings.TrimRight(r.ManagementURL, "/") + "/github/manifest/callback", "callback_urls": callbacks,
 		"setup_url": strings.TrimRight(r.ManagementURL, "/") + "/github/install/callback?state=" + url.QueryEscape(r.State), "setup_on_update": false,
 		"request_oauth_on_install": false, "public": false, "default_permissions": permissions(), "default_events": []string{"pull_request", "check_run"},
 	}
 }
 
 func validateResult(req Request, result Result) error {
-	if validateConvertibleResult(result) != nil || result.Owner.Type != req.OwnerType || (req.OwnerID > 0 && result.Owner.ID != req.OwnerID) || (req.OwnerID == 0 && !strings.EqualFold(result.Owner.Login, req.Owner)) {
+	if validateConvertibleResult(result) != nil || result.Owner.Type != req.OwnerType || req.OwnerID <= 0 || req.AdminID <= 0 || result.Owner.ID != req.OwnerID {
 		return errors.New("invalid conversion response")
 	}
 	if !acceptedEvents(result.Events) || (len(result.Permissions) != len(permissions()) && len(result.Permissions) != len(permissions())+1) {

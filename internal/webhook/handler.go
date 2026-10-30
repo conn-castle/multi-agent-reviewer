@@ -2,6 +2,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -21,10 +22,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -36,6 +40,8 @@ type Starter interface {
 }
 
 type Handler struct {
+	Lifecycle       *lifecycle.AWS
+	KickReplay      func(context.Context) error
 	Resume          func(context.Context, reviewstatus.CheckActionRequest) error
 	Deployment      func(context.Context) (deployment.Snapshot, error)
 	Logger          *slog.Logger
@@ -48,6 +54,9 @@ type Handler struct {
 }
 
 func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
+	if req.RequestContext.HTTP.Method == "GET" && req.RawPath == "/health" {
+		return events.LambdaFunctionURLResponse{StatusCode: 200, Body: "MAR webhook ready", Headers: map[string]string{"Cache-Control": "no-store"}}, nil
+	}
 	d := newDelivery(ctx, h.Logger, req)
 	body, headers, resp, ok := h.authenticate(d, req)
 	if !ok {
@@ -256,14 +265,56 @@ func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) eve
 	if a.InstallationID != h.InstallationID || h.InstallationID <= 0 {
 		return d.reply(403, "installation not configured")
 	}
+	if h.Lifecycle != nil {
+		open, e := h.Lifecycle.Store.Barrier().Open(d.ctx, "admission_open")
+		if e != nil {
+			return d.fail("read_resume_admission", e, 503, "review request acceptance could not be confirmed")
+		}
+		if !open {
+			return h.savePausedCheck(d, *a)
+		}
+	}
 	if h.Resume == nil {
 		return d.reply(503, "review recovery is unavailable")
 	}
 	if err = h.Resume(d.ctx, *a); err != nil {
+		if h.Lifecycle != nil && errors.Is(err, maintenance.ErrPaused) {
+			return h.savePausedCheck(d, *a)
+		}
 		d.cause = err
 		return d.reply(503, "resume request could not be queued; redeliver from GitHub")
 	}
 	return d.reply(202, "resume request queued for administrator authorization")
+}
+
+// A resume arriving while paused joins the same latest-eligible-PR catch-up
+// contract as other requests. Read its canonical saved input to identify the PR;
+// never trust a webhook-supplied PR or acknowledge before the retained write.
+func (h Handler) savePausedCheck(d *delivery, action reviewstatus.CheckActionRequest) events.LambdaFunctionURLResponse {
+	st, e := h.Lifecycle.Store.Read(d.ctx)
+	if e != nil {
+		return d.fail("read_resume_binding", e, 503, "review request storage is unavailable")
+	}
+	if action.AppID != st.Binding.AppID {
+		return d.reply(403, "Check belongs to another GitHub App")
+	}
+	key, e := artifacts.RunKey(action.RunID, "execution-input.json")
+	if e != nil {
+		return d.reply(400, "Check run identity is invalid")
+	}
+	var raw bytes.Buffer
+	if _, _, e = h.Store.GetExact(d.ctx, h.Bucket, key, &raw, artifacts.MaxManifestBytes); e != nil {
+		return d.fail("read_resume_pull", e, 503, "canonical review request could not be read")
+	}
+	input, e := cloudstage.DecodeExecutionInput(raw.Bytes())
+	if e != nil || input.Repository != action.Repository || input.PullNumber < 1 {
+		return d.reply(409, "Check differs from its canonical review request")
+	}
+	intent := lifecycle.Intent{RepositoryID: action.RepositoryID, Repository: action.Repository, Pull: input.PullNumber, SenderID: action.SenderID, InstallationID: action.InstallationID, Delivery: action.Delivery, Kind: "manual"}
+	if e = h.Lifecycle.Store.Accept(d.ctx, intent); e != nil {
+		return d.fail("save_paused_resume", e, 503, "review request was not confirmed saved; retry this delivery")
+	}
+	return d.reply(202, "latest eligible PR revision durably saved for automatic processing after the update")
 }
 
 type pullRequestEvent struct {
@@ -354,6 +405,18 @@ func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) 
 		d.cause = failure.New("artifact bucket name is invalid")
 		d.fields = append(d.fields, "operation", "validate_configuration")
 		return d.reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
+	}
+	if h.Lifecycle != nil {
+		intent := lifecycle.Intent{RepositoryID: event.Repository.ID, Repository: event.Repository.FullName, Pull: event.Number, InstallationID: event.Installation.ID, Delivery: deliveryID, Kind: "automatic"}
+		if err := h.Lifecycle.Store.Accept(d.ctx, intent); err != nil {
+			return d.fail("save_waiting_request", err, 503, "review request was not confirmed saved; retry the same delivery")
+		}
+		if h.KickReplay != nil {
+			if err := h.KickReplay(d.ctx); err != nil {
+				d.logger.ErrorContext(d.ctx, "waiting_request_kick_failed", "error_type", fmt.Sprintf("%T", err))
+			}
+		}
+		return d.reply(202, "review request durably saved; latest eligible revision will be processed automatically")
 	}
 	// Delivery identity pins the run prefix and Step Functions name so a
 	// redelivery reuses the first stored input instead of leaking another.

@@ -313,7 +313,20 @@ test("release parameters match the installer's required parameter set", () => {
   const template = Template.fromStack(
     releaseStacks(shippedApp()).reviewer,
   ).toJSON();
-  expect(Object.keys(template.Parameters).sort()).toEqual(installerParameters);
+  expect(
+    Object.entries(template.Parameters)
+      .filter(([, p]: any) => !p.Type.startsWith("AWS::SSM::Parameter::Value"))
+      .map(([k]) => k)
+      .sort(),
+  ).toEqual(installerParameters);
+  const bindings = Object.values(template.Parameters).filter((p: any) =>
+    p.Type.startsWith("AWS::SSM::Parameter::Value"),
+  ) as any[];
+  expect(bindings.map((p) => p.Default).sort()).toEqual(
+    ["cache", "configuration-role", "key", "replay", "url"].map(
+      (k) => "/multi-agent-reviewer/lifecycle/" + k,
+    ),
+  );
 });
 
 test("release templates need no development account or local Docker assets", () => {
@@ -844,7 +857,11 @@ test("webhook scales to zero with descriptor-only S3 access and live workflow st
     .filter((statement: any) =>
       actionsOf(statement).some((action) => action.startsWith("dynamodb:")),
     );
-  expect(dynamo).toEqual([
+  expect(
+    dynamo.filter((statement: any) =>
+      JSON.stringify(statement.Resource).includes(`"${table}"`),
+    ),
+  ).toEqual([
     {
       Effect: "Allow",
       Action: "dynamodb:GetItem",
@@ -1056,7 +1073,12 @@ test("management uses fixed review read/start boundaries and cannot run arbitrar
   expect(tableStatements.filter((s) => s.Effect === "Deny")).toEqual([
     {
       Effect: "Deny",
-      Action: "dynamodb:*",
+      Action: [
+        "dynamodb:DeleteItem",
+        "dynamodb:PutItem",
+        "dynamodb:TransactWriteItems",
+        "dynamodb:UpdateItem",
+      ],
       Resource: { "Fn::GetAtt": [table, "Arn"] },
       Condition: {
         "ForAnyValue:StringEquals": {
@@ -1142,7 +1164,7 @@ test("management reads history only as a provisioned read-only role, never with 
             undefined),
     );
   const management = fn();
-  const provisioner = fn("history-reader-provision");
+  const provisioner = fn("lifecycle-schema-provision");
   // No password is ever a template value: both secrets are generated.
   for (const id of [master, reader]) {
     expect(resources[id].Properties.SecretString).toBeUndefined();
@@ -1174,31 +1196,26 @@ test("management reads history only as a provisioned read-only role, never with 
   const statements = statementsForRole(template, roleOf(provisioner));
   expect(
     statements
-      .filter((s) => actionsOf(s).some((a) => a.startsWith("rds-data:")))
-      .map((s) => [actionsOf(s).sort(), resourcesOf(s)]),
-  ).toEqual([
-    [
-      [
-        "rds-data:BeginTransaction",
-        "rds-data:CommitTransaction",
-        "rds-data:ExecuteStatement",
-        "rds-data:RollbackTransaction",
-      ],
-      [expect.stringContaining(`"${cluster}"`)],
-    ],
+      .flatMap(actionsOf)
+      .filter(
+        (a) =>
+          a.startsWith("rds-data:") || a === "secretsmanager:GetSecretValue",
+      ),
+  ).toEqual([]);
+  const runs = statements.filter((s) => actionsOf(s).includes("ecs:RunTask"));
+  expect(runs).toHaveLength(1);
+  expect(JSON.stringify(runs[0])).toContain("LifecycleSQL");
+  expect(JSON.stringify(runs[0].Condition)).toContain("ecs:cluster");
+  const sql = Object.entries(resources).find(
+    ([id, r]) =>
+      id.startsWith("LifecycleSQL") && r.Type === "AWS::ECS::TaskDefinition",
+  )!;
+  const secrets = sql[1].Properties.ContainerDefinitions[0].Secrets;
+  expect(secrets.map((v: any) => v.Name).sort()).toEqual([
+    "MAR_DATABASE_SECRET",
+    "MAR_HISTORY_READER_SECRET",
   ]);
-  const secretReads = statements.filter((s) =>
-    actionsOf(s).includes("secretsmanager:GetSecretValue"),
-  );
-  expect(secretReads.flatMap(resourcesOf).sort()).toEqual(
-    [
-      JSON.stringify({ Ref: attachment }),
-      JSON.stringify({ Ref: reader }),
-    ].sort(),
-  );
-  for (const s of statements)
-    for (const action of actionsOf(s))
-      expect(action).toMatch(/^(rds-data|secretsmanager):/);
+  expect(JSON.stringify(sql[1])).not.toContain("EFSVolumeConfiguration");
   // The custom resource runs before management on install and every update.
   const provisioning = idOf((r) => r.Type === "Custom::HistoryReader");
   const custom = resources[provisioning];
@@ -1212,6 +1229,7 @@ test("management reads history only as a provisioned read-only role, never with 
     "Cluster",
     "ManagementImage",
     "ReaderSecret",
+    "SQLTask",
     "ServiceTimeout",
     "ServiceToken",
     "Version",
@@ -1644,6 +1662,7 @@ test("extraction reports use independent capacity without Check authority", () =
   ).toBeUndefined();
   expect(functions[extractionId].Properties.Environment.Variables).toEqual({
     MAR_HANDLER_MODE: "extraction",
+    MAR_LIFECYCLE_TABLE: "MultiAgentReviewerLifecycle",
     MAR_EXECUTION_PREFIX: expect.any(Object),
     MAR_BUCKET: "mar-v3-development-artifacts-333344445555",
   });
@@ -1659,7 +1678,6 @@ test("extraction reports use independent capacity without Check authority", () =
   expect(actions).not.toContain("states:GetExecutionHistory");
   for (const forbidden of [
     "ssm:",
-    "dynamodb:",
     "lambda:",
     "ecs:",
     "ecr:",
@@ -1667,6 +1685,10 @@ test("extraction reports use independent capacity without Check authority", () =
   ]) {
     expect(actions.join(" ")).not.toContain(forbidden);
   }
+  for (const s of policies.filter((s) =>
+    actionsOf(s).some((a) => a.startsWith("dynamodb:")),
+  ))
+    expect(JSON.stringify(s.Resource)).toContain("MultiAgentReviewerLifecycle");
   expect(objectPatterns(policies, "s3:PutObject")).toEqual([
     "runs/*/extraction/*/*/launch-evidence",
     "runs/*/extraction/*/*/manifest.json",
@@ -3393,8 +3415,19 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
     expect(container(prefix).Secrets).toBeUndefined();
     expect(container(prefix).Environment).toEqual(
       prefix === "ExtractTask"
-        ? [{ Name: "MAR_STAGE_AGENT", Value: "codex" }]
-        : undefined,
+        ? [
+            { Name: "MAR_STAGE_AGENT", Value: "codex" },
+            {
+              Name: "MAR_LIFECYCLE_TABLE",
+              Value: "MultiAgentReviewerLifecycle",
+            },
+          ]
+        : [
+            {
+              Name: "MAR_LIFECYCLE_TABLE",
+              Value: "MultiAgentReviewerLifecycle",
+            },
+          ],
     );
   }
   expect(JSON.stringify(volumes("FixtureExtractTask"))).not.toContain(
@@ -4100,6 +4133,18 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       }
     ).ContainerDefinitions[0];
     const secretNames = (container.Secrets ?? []).map((secret) => secret.Name);
+    if (id.startsWith("LifecycleSQL")) {
+      expect(secretNames.sort()).toEqual([
+        "MAR_DATABASE_SECRET",
+        "MAR_HISTORY_READER_SECRET",
+      ]);
+      expect(JSON.stringify(resource)).not.toContain("EFSVolumeConfiguration");
+      continue;
+    }
+    if (id.startsWith("LifecycleEFS")) {
+      expect(secretNames).toEqual([]);
+      continue;
+    }
     const isPrepare = id.startsWith("PrepareTask");
     const isFinalize = id.startsWith("FinalizeTask");
     const isFixtureFinalize = id.startsWith("FixtureFinalizeTask");
@@ -4670,7 +4715,7 @@ test("log groups keep their documented retention", () => {
     [/^LaunchReconciliation/, 14, "Retain"],
     [/^AuthTiming/, 14, "Retain"],
     [/^ECSCompletion|^ECSStoppedEvidence/, 14, "Retain"],
-    [/Task/, 14, "Delete"],
+    [/Task|^LifecycleSQL|^LifecycleEFS/, 14, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
   expect(groups).toHaveLength(tasks.length + 14);
@@ -4761,6 +4806,29 @@ test("EFS has isolated provider access points and refuses anonymous NFS clients"
     );
     if (volumes.length === 0) {
       expect({ id, grants }).toEqual({ id, grants: [] });
+      continue;
+    }
+    if (id.startsWith("LifecycleEFS")) {
+      expect(volumes).toHaveLength(4);
+      expect(grants).toHaveLength(4);
+      for (const v of volumes) {
+        expect(v.EFSVolumeConfiguration.TransitEncryption).toBe("ENABLED");
+        expect(v.EFSVolumeConfiguration.AuthorizationConfig.IAM).toBe(
+          "ENABLED",
+        );
+      }
+      for (const grant of grants) {
+        expect(actionsOf(grant)).toEqual(["elasticfilesystem:ClientMount"]);
+        expect(JSON.stringify(grant.Condition)).toContain(
+          "elasticfilesystem:AccessPointArn",
+        );
+      }
+      const mounts = task.Properties.ContainerDefinitions[0].MountPoints.filter(
+        (m: any) =>
+          m.ContainerPath.startsWith("/var/lib/mar/lifecycle-credentials/"),
+      );
+      expect(mounts).toHaveLength(4);
+      expect(mounts.every((m: any) => m.ReadOnly === true)).toBe(true);
       continue;
     }
     expect({ id, volumes: volumes.length }).toEqual({ id, volumes: 1 });
@@ -5021,6 +5089,11 @@ function deployedValue(
   const ref = (id: string): string => {
     if (pseudo[id]) return pseudo[id];
     if (template.Parameters?.[id]) {
+      if (
+        parameters[id] === undefined &&
+        template.Parameters[id].Type.startsWith("AWS::SSM::Parameter::Value")
+      )
+        return template.Parameters[id].Default;
       if (parameters[id] === undefined) throw new Error(`no value for ${id}`);
       return parameters[id];
     }
@@ -5051,6 +5124,16 @@ function deployedValue(
     if (obj?.Ref) return ref(obj.Ref);
     const getAtt = obj?.["Fn::GetAtt"];
     if (getAtt?.[1] === "GroupId") return `sg-${getAtt[0].toLowerCase()}`;
+    if (
+      getAtt?.[1] === "Arn" &&
+      template.Resources[getAtt[0]]?.Type === "AWS::ECS::Cluster"
+    )
+      return `arn:aws:ecs:us-east-1:333344445555:cluster/${getAtt[0]}`;
+    if (
+      getAtt?.[1] === "Arn" &&
+      template.Resources[getAtt[0]]?.Type === "AWS::Lambda::Function"
+    )
+      return `arn:aws:lambda:us-east-1:333344445555:function:${getAtt[0]}`;
     throw new Error(`unresolved intrinsic ${JSON.stringify(node)}`);
   };
   return visit(value);
@@ -5179,6 +5262,12 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "fixtureStateMachineArn",
     "githubAppId",
     "githubInstallationId",
+    "lifecycleEFS",
+    "lifecycleFixtureDefinitions",
+    "lifecycleReplayFunction",
+    "lifecycleSQL",
+    "lifecycleStatusFunction",
+    "lifecycleTable",
     "settingsTable",
     "stateMachineArn",
   ]);
@@ -6405,14 +6494,18 @@ test("completion namespaces match CloudFormation unnamed state machines across a
   }
 });
 
-test("native roles can invoke only the broker and cannot write retained stop proof", () => {
+test("paid native roles can invoke only the broker and cannot write retained stop proof", () => {
   const template = synthCanary();
   const resources = template.toJSON().Resources as Record<string, any>;
   const policies = Object.values(template.findResources("AWS::IAM::Policy"));
   const nativeRoleIds = Object.entries(
     template.findResources("AWS::ECS::TaskDefinition"),
   )
-    .filter(([id]) => /ReviewTask|ExtractTask|NormalizeTask/.test(id))
+    .filter(
+      ([id]) =>
+        /ReviewTask|ExtractTask|NormalizeTask/.test(id) &&
+        !id.startsWith("Fixture"),
+    )
     .map(([, r]) => r.Properties.TaskRoleArn["Fn::GetAtt"][0]);
   for (const role of nativeRoleIds) {
     const statements = policies
@@ -6703,8 +6796,12 @@ test("model catalogs discover metadata with isolated provider authority and fixe
     const statements = statementsForRole(template, taskRoleId(task));
     expect(objectPatterns(statements, "s3:GetObject")).toEqual([]);
     expect(objectPatterns(statements, "s3:PutObject")).toEqual([]);
-    const writes = statements.filter((statement) =>
-      actionsOf(statement).includes("dynamodb:PutItem"),
+    const writes = statements.filter(
+      (statement) =>
+        actionsOf(statement).includes("dynamodb:PutItem") &&
+        !JSON.stringify(statement.Resource).includes(
+          "MultiAgentReviewerLifecycle",
+        ),
     );
     expect(writes).toHaveLength(1);
     expect(writes[0].Condition).toEqual({
@@ -6712,8 +6809,12 @@ test("model catalogs discover metadata with isolated provider authority and fixe
         "dynamodb:LeadingKeys": [`model-catalog:${provider}`],
       },
     });
-    const checks = statements.filter((statement) =>
-      actionsOf(statement).includes("dynamodb:ConditionCheckItem"),
+    const checks = statements.filter(
+      (statement) =>
+        actionsOf(statement).includes("dynamodb:ConditionCheckItem") &&
+        !JSON.stringify(statement.Resource).includes(
+          "MultiAgentReviewerLifecycle",
+        ),
     );
     expect(checks).toHaveLength(1);
     expect(checks[0].Condition).toEqual({
@@ -6918,4 +7019,99 @@ test("short Lambda retries consume their original stage and hour budgets", async
       checked++;
     }
   expect(checked).toBeGreaterThan(10);
+});
+
+test("application lifecycle writes cannot change control or backup holds and configuration reads use actual secrets", () => {
+  const template = synth();
+  const resources = template.toJSON().Resources;
+  for (const resource of Object.values(resources) as any[]) {
+    if (
+      !["AWS::Lambda::Function", "AWS::ECS::TaskDefinition"].includes(
+        resource.Type,
+      )
+    )
+      continue;
+    const role =
+      resource.Type === "AWS::Lambda::Function"
+        ? resource.Properties.Role?.["Fn::GetAtt"]?.[0]
+        : resource.Properties.TaskRoleArn?.["Fn::GetAtt"]?.[0];
+    if (!role) continue;
+    const writes = statementsForRole(template, role).filter(
+      (s: any) =>
+        JSON.stringify(s.Resource).includes("MultiAgentReviewerLifecycle") &&
+        actionsOf(s).some((a) =>
+          [
+            "dynamodb:PutItem",
+            "dynamodb:UpdateItem",
+            "dynamodb:DeleteItem",
+          ].includes(a),
+        ),
+    );
+    for (const statement of writes) {
+      const keys = (statement as any).Condition?.[
+        "ForAllValues:StringEquals"
+      ]?.["dynamodb:LeadingKeys"];
+      expect(Array.isArray(keys)).toBe(true);
+      expect(keys).not.toContain("lifecycle");
+      expect(
+        keys.every((key: string) =>
+          [
+            "lifecycle-writer",
+            "lifecycle-intent",
+            "lifecycle-delivery",
+            "lifecycle-availability",
+            "lifecycle-status",
+            "lifecycle-provision",
+          ].includes(key),
+        ),
+      ).toBe(true);
+    }
+  }
+  const secretPolicies = Object.values(resources).filter(
+    (r: any) => r.Type === "AWS::SecretsManager::ResourcePolicy",
+  ) as any[];
+  expect(secretPolicies).toHaveLength(2);
+  for (const policy of secretPolicies) {
+    const statements = policy.Properties.ResourcePolicy.Statement.filter(
+      (s: any) => actionsOf(s).includes("secretsmanager:GetSecretValue"),
+    );
+    expect(statements).toHaveLength(1);
+    expect(JSON.stringify(statements[0].Principal)).toContain(
+      "SsmParameterValuemultiagentreviewerlifecycleconfigurationrole",
+    );
+    expect(statements[0].Resource).toEqual(policy.Properties.SecretId);
+  }
+  const provisioner = Object.values(resources).find(
+    (r: any) =>
+      r.Type === "AWS::Lambda::Function" &&
+      r.Properties.Environment?.Variables?.MAR_HANDLER_MODE ===
+        "lifecycle-schema-provision",
+  ) as any;
+  const statements = statementsForRole(
+    template,
+    provisioner.Properties.Role["Fn::GetAtt"][0],
+  );
+  const lists = statements.filter((s: any) =>
+    actionsOf(s).includes("ecs:ListTasks"),
+  );
+  expect(lists.length).toBeGreaterThan(0);
+  const cluster = Object.keys(resources).find(
+    (id) => resources[id].Type === "AWS::ECS::Cluster",
+  )!;
+  expect(
+    lists.some(
+      (s: any) =>
+        s.Resource === "*" &&
+        JSON.stringify(s.Condition?.ArnEquals?.["ecs:cluster"]) ===
+          JSON.stringify({ "Fn::GetAtt": [cluster, "Arn"] }),
+    ),
+  ).toBe(true);
+  const mappings = Object.values(resources).filter(
+    (r: any) => r.Type === "AWS::Lambda::EventSourceMapping",
+  ) as any[];
+  expect(
+    mappings.some((r: any) =>
+      JSON.stringify(r.Properties.EventSourceArn).includes("ReviewStatusDLQ"),
+    ),
+  ).toBe(true);
 });

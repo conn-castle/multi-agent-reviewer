@@ -203,8 +203,9 @@ import. Native task auth has a 15-minute deadline. Live input must not contain f
 Preparation Lambda observes its owning execution and generation during work and
 checks again before immutable writes. On cancellation it joins the Git command
 groups and its status poller before returning. AWS execution status is eventually
-consistent; installer ECS inventory checks do not prove immediate Lambda
-quiescence. Local/container preparation keeps its existing entrypoint and paths.
+consistent; an ECS inventory alone does not prove immediate Lambda
+quiescence. Browser updates pause admission and drain active work without
+force-stopping it. Local/container preparation keeps its existing entrypoint and paths.
 
 
 Hosted finalization runs `cloud-stage finalize` in the existing trusted ECS task.

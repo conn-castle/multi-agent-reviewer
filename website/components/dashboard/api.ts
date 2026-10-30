@@ -27,6 +27,17 @@ export type Connection = {
   checkedAt: string;
 };
 export type Workspace = {
+  update?: {
+    installed: string;
+    available: string;
+    url: string;
+    phase: string;
+    pending: number;
+    action: string;
+    blocker: string;
+    checked: string;
+    ready: boolean;
+  };
   csrf: string;
   revision: number;
   user: User;

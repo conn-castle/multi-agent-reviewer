@@ -683,6 +683,23 @@ export class Licensing {
       this.deps.now(),
       120,
     );
+    // Account/dashboard reports may omit lifecycle fields while maintenance
+    // or an observation failure prevents a verified version report.
+    const mergedDetails = (
+      saved: Saved<Installation> | null,
+    ): InstallationDetails => {
+      const merged = { ...saved?.data.details, ...details };
+      // A complete verified snapshot replaces the lifecycle group. Go omits
+      // an empty available_version, so its absence here clears an old offer.
+      if (
+        details.lifecycle_url &&
+        details.installed_version &&
+        details.version_checked &&
+        !details.available_version
+      )
+        delete merged.available_version;
+      return merged;
+    };
     const verify = (saved: Saved<Installation> | null) => {
       if (
         !saved ||
@@ -692,8 +709,13 @@ export class Licensing {
         invalid();
       if (
         saved!.data.selection &&
-        !new URL(details.dashboard_url).hostname.endsWith(
-          `.lambda-url.${saved!.data.selection.region}.on.aws`,
+        ![
+          details.dashboard_url,
+          ...(details.lifecycle_url ? [details.lifecycle_url] : []),
+        ].every((address) =>
+          new URL(address).hostname.endsWith(
+            `.lambda-url.${saved!.data.selection!.region}.on.aws`,
+          ),
         )
       )
         error(
@@ -701,7 +723,10 @@ export class Licensing {
           "installation_region_mismatch",
           "The dashboard address does not match this installation's AWS region.",
         );
-      return JSON.stringify(saved!.data.details) === JSON.stringify(details);
+      return (
+        JSON.stringify(saved!.data.details) ===
+        JSON.stringify(mergedDetails(saved))
+      );
     };
     // A lost-response retry needs no lease when this authenticated key's
     // exact payload is already saved. Reconnect remains free to acquire it.
@@ -715,7 +740,13 @@ export class Licensing {
         // Recheck after acquiring the lease: reconnect/disconnect can win in between.
         if (verify(saved)) return;
         await this.store.save(
-          [change(saved!.pk, { ...saved!.data, details }, saved)],
+          [
+            change(
+              saved!.pk,
+              { ...saved!.data, details: mergedDetails(saved) },
+              saved,
+            ),
+          ],
           lease,
         );
       },

@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/conn-castle/multi-agent-reviewer/internal/browserinstall"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"log/slog"
 	"os"
@@ -12,6 +15,19 @@ import (
 
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	if os.Getenv("MAR_BROWSER_PHASE") == "lifecycle" {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		defer cancel()
+		cfg, e := config.LoadDefaultConfig(ctx)
+		if e == nil {
+			e = lifecycle.RunBuild(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
+		}
+		if e != nil {
+			slog.Error("lifecycle_helper_failed", "error_type", fmt.Sprintf("%T", e), "reason", lifecycle.SafeDiagnostic(e))
+			os.Exit(1)
+		}
+		return
+	}
 	id, err := strconv.ParseInt(os.Getenv("MAR_INITIAL_ADMIN_ID"), 10, 64)
 	if err != nil || id <= 0 {
 		slog.Error("browser_install_failed", "reason", "administrator_id_invalid")

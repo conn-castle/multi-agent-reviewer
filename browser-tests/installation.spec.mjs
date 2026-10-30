@@ -333,14 +333,11 @@ for (const width of [1280, 390])
       ).toBeVisible();
       expect(new URL(page.url()).hostname).toBe("github.com");
       expect(submittedManifest.redirect_url).toBe(
-        "https://customer.example/github/manifest/callback?flow=browser",
+        "https://customer.example/github/manifest/callback",
       );
       expect(new URL(submittedManifest.setup_url).pathname).toBe(
         "/github/install/callback",
       );
-      expect(
-        new URL(submittedManifest.setup_url).searchParams.get("flow"),
-      ).toBe("browser");
       expect(page.context().pages()).toHaveLength(1);
       await page.goto(`${origin}/setup`);
       expect(new URL(page.url()).pathname).toBe("/setup");
@@ -688,7 +685,6 @@ test("saved App waits for credentials, offers the optional icon, then continues 
   await page.clock.fastForward(61000);
   const request = await check;
   expect(new URL(request.url()).pathname).toBe("/github/setup");
-  expect(new URL(request.url()).searchParams.get("flow")).toBe("browser");
   expect(request.headers()["x-mar-status"]).toBe("1");
   await expect(page.locator("#last-checked")).not.toContainText("just now");
   await expect(page.locator("#long-wait")).toBeVisible();

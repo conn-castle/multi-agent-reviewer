@@ -319,8 +319,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 			return err
 		}
 		failureReason = "dashboard_deployment_failed"
-		installOpts := install.Options{Account: opts.Account, Region: opts.Region}
-		if err = install.BrowserPhase(ctx, bundle, installOpts, true, io.Discard); err != nil {
+		installOpts := install.Options{Account: opts.Account, Region: opts.Region, LifecycleTemplateBucket: opts.CacheBucket}
+		if err = install.BrowserPhase(ctx, bundle, installOpts, true); err != nil {
 			return err
 		}
 
@@ -368,11 +368,26 @@ func Run(ctx context.Context, opts Options) (result error) {
 		phaseCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 		defer cancel()
 		failureReason = "github_connection_failed"
-		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID() + "-bootstrap", Out: io.Discard, OnRequest: func(req githubonboarding.Request) error {
+		lifecycleURL := ""
+		recoveryURL := ""
+		if len(bundle.LifecycleTemplate) > 0 {
+			controls, e := readLifecycle(ctx, p)
+			if e != nil {
+				return e
+			}
+			lifecycleURL = controls.URL
+			recoveryURL = controls.RecoveryURL
+		}
+		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{RecoveryURL: recoveryURL, LifecycleURL: lifecycleURL, Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID() + "-bootstrap", OnRequest: func(req githubonboarding.Request) error {
 			return githubonboarding.WriteSetup(ctx, p, "onboarding", req.State, true)
-		}}, githubonboarding.ConnectClients{SSM: p, CFN: cfn, ManagementGitHub: management.NewGitHub()})
+		}}, githubonboarding.ConnectClients{SSM: p, CFN: cfn})
 		if err != nil {
 			return err
+		}
+		if len(bundle.LifecycleTemplate) > 0 {
+			if err = bindLifecycle(ctx, cfg, p, bundle, false); err != nil {
+				return err
+			}
 		}
 		if err = githubonboarding.WriteSetup(ctx, p, "github-connected", bundle.ID(), true); err != nil {
 			return err
@@ -395,8 +410,13 @@ func Run(ctx context.Context, opts Options) (result error) {
 		return err
 	}
 	failureReason = "review_infrastructure_failed"
-	if err = install.BrowserPhase(ctx, bundle, install.Options{Account: opts.Account, Region: opts.Region}, false, io.Discard); err != nil {
+	if err = install.BrowserPhase(ctx, bundle, install.Options{Account: opts.Account, Region: opts.Region}, false); err != nil {
 		return err
+	}
+	if len(bundle.LifecycleTemplate) > 0 {
+		if err = bindLifecycle(ctx, cfg, p, bundle, true); err != nil {
+			return err
+		}
 	}
 	failureReason = "account_connection_failed"
 	if err := progress("linking_account", "AWS resources are ready. Securely linking the original MAR account."); err != nil {
@@ -419,6 +439,11 @@ func Run(ctx context.Context, opts Options) (result error) {
 	}
 	if err := connection.ConnectSetup(ctx, opts.Installation, opts.ReleaseID, aws.ToString(proof.Parameter.Value), "AWS account "+opts.Account); err != nil {
 		return err
+	}
+	if len(bundle.LifecycleTemplate) > 0 {
+		if err := reportLifecycle(ctx, cfg, p, &connection); err != nil {
+			return err
+		}
 	}
 	return progress("complete", "AWS resources are ready, GitHub is connected, and your MAR account is linked. Continue to your workspace to connect the required review providers.")
 }

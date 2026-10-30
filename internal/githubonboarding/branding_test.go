@@ -9,9 +9,8 @@ import (
 )
 
 func TestReadyAppOffersLogoAndOwnerSettings(t *testing.T) {
-	for _, test := range []struct{ ownerType, name, flow string }{{"Organization", "cli", ""}, {"User", "cli", ""}, {"Organization", "browser", "&flow=browser"}, {"User", "browser", "&flow=browser"}} {
-		ownerType := test.ownerType
-		t.Run(ownerType+" "+test.name, func(t *testing.T) {
+	for _, ownerType := range []string{"Organization", "User"} {
+		t.Run(ownerType, func(t *testing.T) {
 			h, params, _, state, req := fixture(t)
 			req.OwnerType = ownerType
 			raw, _ := json.Marshal(req)
@@ -19,7 +18,7 @@ func TestReadyAppOffersLogoAndOwnerSettings(t *testing.T) {
 			params.values[path(state, "complete")] = "mar-test"
 			params.values[path(state, "ready")] = "mar-test"
 			w := httptest.NewRecorder()
-			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/github/setup?state="+state+test.flow, nil))
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/github/setup?state="+state, nil))
 			settings := "https://github.com/settings/apps/mar-test"
 			if ownerType == "Organization" {
 				settings = "https://github.com/organizations/conn-castle/settings/apps/mar-test"

@@ -243,8 +243,8 @@ original hour; queue work gets 70 seconds from dequeue with receipt/callback
 headroom. Expired callbacks are discarded before any mutation; uncertain claimed
 writes are never automatically repeated. Resume's durable controller retains
 its own reentry authority before the reporting claim. No default function has a
-positive concurrency reservation. See [installation operations](installation.md#shared-lambda-capacity-and-ordered-reporting)
-for backlog, DLQ and interruption repair limits. Reporting
+positive concurrency reservation. See [review evidence](review-evidence.md)
+for private reporting evidence and failure correlation. Reporting
 retries safe GET/PATCH operations and token minting, while Check/reaction POSTs
 remain single attempts with existing external-ID reconciliation on later reports. Native
 process groups receive termination and then hard kill if needed; normalization
@@ -258,11 +258,12 @@ new generation. It requires verified predecessor evidence and stopped work;
 missing termination proof prevents a successor. Each recovery attempt has its
 own truthful GitHub Check. See [Resume review](installation.md#recover-an-eligible-usage-limit-failure).
 
-Guarded installer updates stop ongoing installation-owned reviews, fixtures,
-and connection tasks before applying changed application resources. Interrupted
-review Checks say **Release interrupted review**. Operators must pause new
-starts during the maintenance window; the installer does not impose an atomic
-admission lock. It does not restart interrupted work. See [updates](installation.md#updates).
+Browser updates use independent owner-only lifecycle controls to pause new
+admission and let active work finish without force-stopping it. They retain and
+coalesce incoming requests, verify independent backups, and guard both stack
+plans before applying either. Reopening admission replays the latest eligible
+PR work. See [updates](browser-upgrades.md) for cancellation, same-target
+resume, verification retries and backup retention.
 
 ## Trust and credentials
 
@@ -336,7 +337,8 @@ and use a durable request identity to reconcile lost start responses through the
 existing review admission workflow. Aurora can pause after inactivity; storage,
 backups, EFS, S3, and ECR remain billable.
 
-`mar` embeds account-independent templates and digest-pinned images. The assets
+Verified browser release bundles contain account-independent templates and
+digest-pinned image references. The assets
 stack precedes the application stack; updates across the two are not atomic.
 Persistent resources are retained on removal/replacement, and Aurora has deletion
 protection and seven-day point-in-time backups. Retention across stack lifecycles

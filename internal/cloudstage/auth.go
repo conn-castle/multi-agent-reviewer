@@ -3,6 +3,7 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -85,7 +86,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.LaunchFailed, "aws-config", "AWS credentials or configuration are not available", err)
 	}
-	handoff, err := authhandoff.New(ssm.NewFromConfig(cfg), authhandoff.Binding{
+	handoff, err := authhandoff.New(ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), authhandoff.Binding{
 		Provider:            req.Provider,
 		AttemptID:           req.AttemptID,
 		HandoffID:           req.HandoffID,

@@ -21,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -62,6 +63,7 @@ type Started struct {
 }
 
 type ExecutionInput struct {
+	LifecycleEpoch         int64                          `json:"lifecycle_epoch,omitempty"`
 	StageAgents            *cloudstage.StageAgents        `json:"stage_agents,omitempty"`
 	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
 	Recovery               *cloudstage.RecoveryReference  `json:"recovery,omitempty"`
@@ -112,6 +114,25 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	// every failure returns the run ID so the caller's record carries it too.
 	ctx = logctx.With(ctx, "run_id", input.RunID)
 	minted := Started{RunID: input.RunID}
+	var barrier maintenance.Store
+	if outputs.LifecycleTable != "" {
+		api := clients.Barrier
+		if api == nil {
+			if raw, ok := clients.Dynamo.(maintenance.API); ok {
+				api = raw
+			}
+		}
+		if api == nil {
+			return minted, failure.New("retained review admission is not configured")
+		}
+		barrier = maintenance.Store{API: api, Table: outputs.LifecycleTable}
+		epoch, e := barrier.Epoch(ctx)
+		if e != nil {
+			return minted, e
+		}
+		input.LifecycleEpoch = epoch
+
+	}
 	if !opts.Fixture && outputs.DeploymentParameter != "" {
 		snapshot, err := LoadDeployment(ctx, clients.SSM, outputs.DeploymentParameter)
 		if err != nil {
@@ -136,11 +157,13 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 		}
 		fmt.Fprintln(opts.Stdout, string(raw))
 	}
-	out, err := clients.SFN.StartExecution(ctx, &sfn.StartExecutionInput{
-		StateMachineArn: aws.String(machine),
-		Name:            aws.String(input.RunID),
-		Input:           aws.String(string(raw)),
-	})
+	request := &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String(input.RunID), Input: aws.String(string(raw))}
+	var out *sfn.StartExecutionOutput
+	if outputs.LifecycleTable != "" {
+		out, err = barrier.StartExecution(ctx, clients.SFN, request)
+	} else {
+		out, err = clients.SFN.StartExecution(ctx, request)
+	}
 	if err != nil {
 		return minted, serviceFailure(ctx, "hosted execution could not be started", "StepFunctions", "StartExecution", machine, err)
 	}

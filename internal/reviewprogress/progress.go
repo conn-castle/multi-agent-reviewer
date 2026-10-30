@@ -20,6 +20,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
 const Key = "review-progress"
@@ -65,6 +66,7 @@ type Admission struct {
 	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
 }
 type Request struct {
+	LifecycleEpoch    int64
 	RepositoryID      int64
 	PullNumber        int
 	RunID, Head, Base string
@@ -83,8 +85,9 @@ type API interface {
 	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
 }
 type DynamoStore struct {
-	API   API
-	Table string
+	API            API
+	Table          string
+	LifecycleTable string
 }
 type state struct {
 	Revision   int64       `json:"revision"`
@@ -170,14 +173,23 @@ func admissionResult(a Admission) (Admission, error) {
 		return Admission{}, failure.New("stored review admission outcome is invalid")
 	}
 }
+
+// Lookup reads the canonical run claim strongly, including rejected admissions.
+// Callers proving that an old epoch never admitted must read it AFTER observing
+// the epoch fence; a missing native DescribeExecution response is insufficient.
+func (s DynamoStore) Lookup(ctx context.Context, repo int64, pr int, run string) (Admission, bool, error) {
+	var a Admission
+	found, err := s.get(ctx, prefix(repo, pr)+"run/"+run, &a)
+	return a, found, err
+}
+
 func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 	if r.RepositoryID < 1 || r.PullNumber < 1 || r.RunID == "" || r.Limit < 0 {
 		return Admission{}, failure.New("review admission request is invalid")
 	}
 	pre := prefix(r.RepositoryID, r.PullNumber)
 	for i := 0; i < 32; i++ {
-		var a Admission
-		found, err := s.get(ctx, pre+"run/"+r.RunID, &a)
+		a, found, err := s.Lookup(ctx, r.RepositoryID, r.PullNumber, r.RunID)
 		if err != nil {
 			return a, err
 		}
@@ -241,9 +253,26 @@ func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 			}
 			items = append(items, p)
 		}
+		if s.LifecycleTable != "" {
+			items = append(items, maintenance.CheckEpoch(s.LifecycleTable, r.LifecycleEpoch))
+		}
 		_, err = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
 		if err == nil {
 			return admissionResult(a)
+		}
+		if s.LifecycleTable != "" && conflict(err) {
+			out, readErr := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.LifecycleTable), Key: maintenance.Key(maintenance.Control), ConsistentRead: aws.Bool(true)})
+			if readErr != nil {
+				return Admission{}, classFailure("lifecycle admission could not be read", ErrStorage, readErr)
+			}
+			if out == nil {
+				return Admission{}, failure.New("lifecycle admission response is empty")
+			}
+			open, ok := out.Item["admission_open"].(*types.AttributeValueMemberBOOL)
+			epoch, hasEpoch := out.Item["admission_epoch"].(*types.AttributeValueMemberN)
+			if !ok || !open.Value || !hasEpoch || epoch.Value != strconv.FormatInt(r.LifecycleEpoch, 10) {
+				return Admission{}, maintenance.ErrPaused
+			}
 		}
 		if !conflict(err) {
 			return Admission{}, classFailure("review admission could not be saved", ErrStorage, artifacts.ServiceFailure(ctx, "DynamoDB", "TransactWriteItems", s.Table, err))

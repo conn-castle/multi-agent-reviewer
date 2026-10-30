@@ -200,40 +200,36 @@ func (p *fakeParameters) PutParameter(_ context.Context, in *ssm.PutParameterInp
 	return &ssm.PutParameterOutput{}, nil
 }
 
-func TestConfigureOwnerSecureStorageAndExplicitRecovery(t *testing.T) {
-	f := newFixture(t)
+func TestConfigureGeneratedOwnerSecureStorageAndPreservesIdentity(t *testing.T) {
 	p := &fakeParameters{}
 	ctx := context.Background()
-	setup, err := Configure(ctx, p, f.h.GitHub, "owner", "client", "secret", false)
-	if err != nil || setup.Origin != "https://workspace.example" || setup.Owner.ID != 10 || setup.Owner.Login != "owner" {
-		t.Fatalf("configure: %+v %v", setup, err)
+	err := ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if aws.ToString(p.put.Name) != ConfigParameter || p.put.Type != ssmtypes.ParameterTypeSecureString || aws.ToBool(p.put.Overwrite) {
 		t.Fatal("unsafe config write")
 	}
-	getsBefore := p.gets
+	getsBefore, batchesBefore := p.gets, p.batches
 	c, err := LoadConfig(ctx, p)
-	if err != nil || c.Owner.ID != 10 {
+	if err != nil || c.Owner.ID != 10 || c.Owner.Login != "owner" || c.Origin != "https://workspace.example" {
 		t.Fatal("owner not bound to stable ID")
 	}
-	if p.batches != 1 || p.gets != getsBefore {
-		t.Fatalf("config load was not one GetParameters call: batches=%d gets=%d", p.batches, p.gets-getsBefore)
+	if p.batches-batchesBefore != 1 || p.gets != getsBefore {
+		t.Fatalf("config load was not one GetParameters call: batches=%d gets=%d", p.batches-batchesBefore, p.gets-getsBefore)
 	}
-	if _, err = ConfigureGenerated(ctx, p, f.h.GitHub, "owner", "client", "secret"); err != nil {
+	if err = ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret"); err != nil {
 		t.Fatalf("same generated configuration did not resume: %v", err)
 	}
-	if _, err = ConfigureGenerated(ctx, p, f.h.GitHub, "owner", "client", "different"); err == nil {
+	if err = ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "different"); err == nil {
 		t.Fatal("generated configuration replaced a different secret")
 	}
-	if _, err = Configure(ctx, p, f.h.GitHub, "alice", "client", "secret", false); err == nil {
+	if err = ConfigureGeneratedOwner(ctx, p, User{ID: 20, Login: "alice", Type: "User"}, "client", "secret"); err == nil {
 		t.Fatal("owner silently replaced")
 	}
-	if _, err = Configure(ctx, p, f.h.GitHub, "alice", "client", "secret", true); err != nil {
-		t.Fatal(err)
-	}
 	next, err := LoadConfig(ctx, p)
-	if err != nil || next.Generation == c.Generation || next.Owner.ID != 20 {
-		t.Fatal("recovery did not reset generation/owner")
+	if err != nil || next.Generation != c.Generation || next.Owner.ID != c.Owner.ID {
+		t.Fatal("refused owner change modified the saved generation or owner")
 	}
 	for _, origin := range []string{"http://localhost", "https://host/path", "https://host?x=1", "https://user:pass@host"} {
 		next.Origin = origin
@@ -294,11 +290,16 @@ func TestConfigureGeneratedResumesMatchingConcurrentWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	setup, err := ConfigureGenerated(ctx, &generatedRaceParameters{stored: string(raw)}, f.h.GitHub, "owner", "client", "secret")
-	if err != nil || setup.Owner.ID != 10 || setup.Origin != "https://workspace.example" {
-		t.Fatalf("matching concurrent write rejected: %+v %v", setup, err)
+	p := &generatedRaceParameters{stored: string(raw)}
+	err = ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err = ConfigureGenerated(ctx, &generatedRaceParameters{stored: string(raw)}, f.h.GitHub, "owner", "client", "different"); err == nil {
+	storedConfig, err := LoadConfig(ctx, p)
+	if err != nil || storedConfig.Owner.ID != 10 || storedConfig.Origin != "https://workspace.example" {
+		t.Fatalf("matching concurrent write: %+v %v", storedConfig, err)
+	}
+	if err = ConfigureGeneratedOwner(ctx, &generatedRaceParameters{stored: string(raw)}, User{ID: 10, Login: "owner", Type: "User"}, "client", "different"); err == nil {
 		t.Fatal("mismatched concurrent write accepted")
 	}
 }
@@ -327,13 +328,12 @@ func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
 		err                         error
 	}{
 		{"absent", "outputs_missing", "install a release with management support", "", &ssmtypes.ParameterNotFound{Message: aws.String("raw-ssm-message")}},
-		{"throttled", "outputs_read_failed", "management deployment outputs could not be read (ThrottlingException); rerun this command", "ThrottlingException", &smithy.GenericAPIError{Code: "ThrottlingException", Message: "raw-ssm-message"}},
-		{"denied", "outputs_read_failed", "management deployment outputs could not be read (AccessDeniedException); rerun this command", "AccessDeniedException", &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-ssm-message"}},
+		{"throttled", "outputs_read_failed", "management deployment outputs could not be read (ThrottlingException); retry the saved browser setup", "ThrottlingException", &smithy.GenericAPIError{Code: "ThrottlingException", Message: "raw-ssm-message"}},
+		{"denied", "outputs_read_failed", "management deployment outputs could not be read (AccessDeniedException); retry the saved browser setup", "AccessDeniedException", &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-ssm-message"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t)
 			p := &outputsParameters{err: tc.err}
-			_, err := Configure(context.Background(), p, f.h.GitHub, "owner", "client", "secret", false)
+			err := ConfigureGeneratedOwner(context.Background(), p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
 			if err == nil || !strings.Contains(err.Error(), tc.message) || strings.Contains(err.Error(), "raw-ssm-message") {
 				t.Fatalf("configure error: %v", err)
 			}
@@ -360,16 +360,20 @@ func TestGeneratedOwnerKeepsApprovedIDAfterUsernameReassignment(t *testing.T) {
 	// No GitHub lookup client is passed: a later owner of this handle must
 	// never become the installation's administrator.
 	approved := User{ID: 77, Login: "reassigned-handle", Type: "User"}
-	setup, err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret")
-	if err != nil || setup.Owner.ID != 77 {
-		t.Fatalf("approved administrator not stored: %+v %v", setup, err)
+	err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedConfig, err := LoadConfig(ctx, p)
+	if err != nil || storedConfig.Owner.ID != 77 {
+		t.Fatalf("approved administrator not stored: %+v %v", storedConfig, err)
 	}
 	approved.Login = "renamed-owner"
-	if _, err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err != nil {
+	if err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err != nil {
 		t.Fatalf("rename prevented idempotent recovery: %v", err)
 	}
 	approved.ID = 999
-	if _, err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err == nil {
+	if err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err == nil {
 		t.Fatal("a different numeric identity replaced the administrator")
 	}
 	config, err := LoadConfig(ctx, p)

@@ -44,16 +44,15 @@ func failAttempt(reason, message, attempt string, cause error) error {
 }
 
 func reasonOf(err error, fallback string) string {
-	if reason, ok := Reason(err); ok {
+	if reason, ok := managementReason(err); ok {
 		return reason
 	}
 	return fallback
 }
 
-// Reason returns the stable management reason of err: the category of a
-// management operation failure or of a failed GitHub account call. Callers
-// in other packages (the mar CLI) log it as cause_reason.
-func Reason(err error) (string, bool) {
+// managementReason returns the stable management reason of err: the category of a
+// management operation failure or of a failed GitHub account call.
+func managementReason(err error) (string, bool) {
 	var e *opError
 	if errors.As(err, &e) && e.reason != "" {
 		return e.reason, true

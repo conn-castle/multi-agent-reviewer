@@ -53,7 +53,7 @@ func readinessLevel(err error) slog.Level {
 func (e *Error) ReadinessReason() string { return e.Reason }
 
 // ReadinessLevel grades a readiness failure by who must act. An unconnected
-// installation is the expected state before mar github connect (INFO).
+// installation is the expected state before browser GitHub setup (INFO).
 // Installation choices the GitHub owner makes in GitHub (suspension, scope,
 // unapproved permissions), a list that changed mid-read, and waits on an
 // external service (GitHub unavailable or rate-limiting, Parameter Store
@@ -90,15 +90,15 @@ func awsOutage(err error) bool {
 }
 
 // recoveryStep points the operator at the documented GitHub connection
-// recovery; mar github connect names the exact step for its state.
-const recoveryStep = "Ask your AWS operator to run mar github connect, which names the exact recovery step (see GitHub connection recovery in docs/installation.md)."
+// recovery, without offering a second App creation.
+const recoveryStep = "Open installation progress and inspect the GitHub connection recovery diagnostics (see docs/installation.md). Preserve the existing App and credentials."
 
 // ReadinessAction is the step that unblocks a readiness failure, written for
 // the administrator reading the management page.
 func (e *Error) ReadinessAction() string {
 	switch e.Reason {
 	case "setup_incomplete":
-		return "Ask your AWS operator to run mar github connect to finish connecting the GitHub App, then reload this page."
+		return "Finish connecting the GitHub App on your browser installation page, then reload this page."
 	case "credentials_missing", "credentials_invalid":
 		return recoveryStep
 	case "credentials_unreadable":

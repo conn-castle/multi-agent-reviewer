@@ -271,16 +271,16 @@ func TestWorkspaceManualStartRetriesExactFrozenRequestAfterLostResponse(t *testi
 	if response := f.request("POST", "/api/workspace/reviews/start", form, cookie); response.Code != 200 {
 		t.Fatalf("retry: %d %s", response.Code, response.Body)
 	}
-	if len(cloud.starts) != 2 || *cloud.starts[0].Name != *cloud.starts[1].Name || *cloud.starts[0].Input != *cloud.starts[1].Input {
+	if len(cloud.starts) != 1 || len(cloud.executions) != 1 {
 		t.Fatal("retry created a different execution")
 	}
 	form.Set("pull", "8")
-	if response := f.request("POST", "/api/workspace/reviews/start", form, cookie); response.Code != 409 || len(cloud.starts) != 2 {
+	if response := f.request("POST", "/api/workspace/reviews/start", form, cookie); response.Code != 409 || len(cloud.starts) != 1 {
 		t.Fatal("idempotency token was rebound to another pull request")
 	}
 	form.Set("pull", "7")
 	form.Set("csrf", "invalid")
-	if response := f.request("POST", "/api/workspace/reviews/start", form, cookie); response.Code != 403 || len(cloud.starts) != 2 {
+	if response := f.request("POST", "/api/workspace/reviews/start", form, cookie); response.Code != 403 || len(cloud.starts) != 1 {
 		t.Fatal("manual start bypassed CSRF")
 	}
 }

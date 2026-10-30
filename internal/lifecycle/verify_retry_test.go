@@ -1,0 +1,311 @@
+package lifecycle
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	"github.com/aws/aws-sdk-go-v2/service/codebuild"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+)
+
+// Native termination coverage is qualified separately; this harness focuses on
+// real Worker/Controller retry actions and AWS.Verify's complete check ordering.
+type verificationTasks struct{ *AWS }
+
+func (verificationTasks) Reconcile(context.Context, *Operation) (bool, error) { return true, nil }
+
+func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t *testing.T) {
+	ctx := context.Background()
+	store, api := localStore(t)
+	appStore, _ := localStore(t)
+	target := fixtureCandidate().Pinned()
+	target.Worker = ObjectRef{Key: "worker", SHA256: target.Compatibility.WorkerSHA}
+	source := SourceInventory{App: install.StackIdentity{ID: "app", Outputs: map[string]string{}, Resources: map[string]string{}}, Assets: install.StackIdentity{ID: "assets", Outputs: map[string]string{}, Resources: map[string]string{}}, Bucket: "history", Table: appStore.Table}
+	var a *AWS
+	var mu sync.Mutex
+	counts := map[string]int{}
+	objects := map[string][]byte{}
+	tasks := map[string]map[string]string{}
+	executions := map[string]bool{}
+	healthy := false
+	machine := "arn:aws:states:us-east-1:111122223333:stateMachine:fixture"
+	cluster := "arn:aws:ecs:us-east-1:111122223333:cluster/helpers"
+	// AWS fakes retain real launch input and native identities; they never call a
+	// cloud API. Helper dispatch/receipts and workflow manifests use real adapters.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/assets/logo.svg" {
+			mu.Lock()
+			counts["health"]++
+			ok := healthy
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(503)
+			}
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/2015-03-31/functions/") {
+			if strings.HasSuffix(r.URL.Path, "/invocations") {
+				mu.Lock()
+				counts["configuration"]++
+				mu.Unlock()
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			mu.Lock()
+			counts["controller"]++
+			mu.Unlock()
+			fmt.Fprintf(w, `{"Configuration":{"Version":"2"},"Code":{"ResolvedImageUri":"repo@%s"}}`, target.Compatibility.ControllerDigest)
+			return
+		}
+		if r.URL.Query().Has("versions") { // No originals; additions still require the operation ledger.
+			mu.Lock()
+			defer mu.Unlock()
+			fmt.Fprint(w, `<ListVersionsResult><IsTruncated>false</IsTruncated>`)
+			for key, body := range objects {
+				fmt.Fprintf(w, `<Version><Key>%s</Key><VersionId>1</VersionId><LastModified>2026-10-01T00:00:00Z</LastModified><Size>%d</Size><ETag>etag</ETag></Version>`, key, len(body))
+			}
+			fmt.Fprint(w, `</ListVersionsResult>`)
+			return
+		}
+		if r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/history/") {
+			mu.Lock()
+			defer mu.Unlock()
+			if body, ok := objects[strings.TrimPrefix(r.URL.Path, "/history/")]; ok {
+				_, _ = w.Write(body)
+				return
+			}
+			w.WriteHeader(404)
+			fmt.Fprint(w, `<Error><Code>NoSuchKey</Code></Error>`)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var in map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &in)
+		get := func(k string) string { var value string; _ = json.Unmarshal(in[k], &value); return value }
+		action := r.Header.Get("X-Amz-Target")
+		switch {
+		case strings.HasSuffix(action, "GetParameter"):
+			outputs := map[string]any{"fixtureStateMachineArn": machine, "bucket": "history", "lifecycleFixtureDefinitions": []string{"fixture:1"}, "lifecycleSQL": SQLTask{Cluster: cluster, Definition: "sql:1", Subnets: []string{"subnet-1"}, SecurityGroups: []string{"sg-1"}}, "lifecycleEFS": SQLTask{Cluster: cluster, Definition: "efs:1", Subnets: []string{"subnet-1"}, SecurityGroups: []string{"sg-1"}}}
+			value, _ := json.Marshal(outputs)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Value": string(value)}})
+		case strings.HasSuffix(action, "RunTask"):
+			var request ecs.RunTaskInput
+			_ = json.Unmarshal(raw, &request)
+			env := map[string]string{}
+			for _, v := range request.Overrides.ContainerOverrides[0].Environment {
+				env[aws.ToString(v.Name)] = aws.ToString(v.Value)
+			}
+			mode := env["MAR_SQL_MODE"]
+			mu.Lock()
+			counts[mode]++
+			id := fmt.Sprintf("arn:aws:ecs:us-east-1:111122223333:task/helpers/%d", len(tasks)+1)
+			tasks[id] = map[string]string{"definition": aws.ToString(request.TaskDefinition), "startedBy": aws.ToString(request.StartedBy), "group": aws.ToString(request.Group)}
+			mu.Unlock()
+			if _, e := a.Cache.Write(ctx, env["MAR_SQL_RECEIPT"], map[string]string{"mode": mode, "verified": "synthetic native helper receipt"}); e != nil {
+				t.Error(e)
+			}
+			fmt.Fprintf(w, `{"tasks":[{"taskArn":%q}]}`, id)
+		case strings.HasSuffix(action, "DescribeTasks"):
+			var ids []string
+			_ = json.Unmarshal(in["tasks"], &ids)
+			mu.Lock()
+			task := tasks[ids[0]]
+			mu.Unlock()
+			fmt.Fprintf(w, `{"tasks":[{"taskArn":%q,"clusterArn":%q,"taskDefinitionArn":%q,"startedBy":%q,"group":%q,"lastStatus":"STOPPED","containers":[{"name":"host","exitCode":0}]}]}`, ids[0], cluster, task["definition"], task["startedBy"], task["group"])
+		case strings.HasSuffix(action, "StartBuild"):
+			var request codebuild.StartBuildInput
+			_ = json.Unmarshal(raw, &request)
+			env := map[string]string{}
+			for _, v := range request.EnvironmentVariablesOverride {
+				env[aws.ToString(v.Name)] = aws.ToString(v.Value)
+			}
+			mu.Lock()
+			counts["storage"]++
+			mu.Unlock()
+			if e := RunBuild(ctx, a, func(k string) string { return env[k] }); e != nil {
+				t.Error(e)
+				w.WriteHeader(400)
+				return
+			}
+			fmt.Fprint(w, `{"build":{"id":"storage-build"}}`)
+		case strings.HasSuffix(action, "BatchGetBuilds"):
+			fmt.Fprint(w, `{"builds":[{"id":"storage-build","buildComplete":true,"buildStatus":"SUCCEEDED"}]}`)
+		case strings.HasSuffix(action, "DescribeExecution"):
+			id := get("executionArn")
+			mu.Lock()
+			exists := executions[id]
+			mu.Unlock()
+			if id != "first" && !exists {
+				w.WriteHeader(400)
+				fmt.Fprint(w, `{"__type":"ExecutionDoesNotExist"}`)
+				return
+			}
+			status := "FAILED"
+			if exists {
+				status = "SUCCEEDED"
+			}
+			fmt.Fprintf(w, `{"executionArn":%q,"status":%q}`, id, status)
+		case strings.HasSuffix(action, "StartExecution"):
+			var input hosted.ExecutionInput
+			if get("stateMachineArn") == machine {
+				if e := json.Unmarshal([]byte(get("input")), &input); e != nil {
+					t.Error(e)
+				}
+				// Assert the immutable ledger and operation authority precede the launch.
+				st, e := store.Read(ctx)
+				if e != nil {
+					t.Error(e)
+				}
+				runs, e := a.fixtureRuns(ctx, st.Operation)
+				if e != nil || !containsRun(runs, input.RunID) {
+					t.Errorf("launch lacks evidence: %v %v", runs, e)
+				}
+				mu.Lock()
+				counts["fixture"]++
+				executions[replaceMachine(machine)+":"+input.RunID] = true
+				for key, body := range fixtureManifestObjects(t, input) {
+					objects[key] = body
+				}
+				mu.Unlock()
+			}
+			if get("stateMachineArn") != machine {
+				mu.Lock()
+				counts["lifecycle-start"]++
+				executions[replaceMachine(get("stateMachineArn"))+":"+get("name")] = true
+				mu.Unlock()
+			}
+			fmt.Fprint(w, `{"executionArn":"started","startDate":1}`)
+		default:
+			// CloudFormation query protocol is used by the actual identity inspector.
+			r.Body = io.NopCloser(strings.NewReader(string(raw)))
+			_ = r.ParseForm()
+			action = r.Form.Get("Action")
+			id := r.Form.Get("StackName")
+			w.Header().Set("Content-Type", "text/xml")
+			if action == "DescribeStacks" {
+				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackId>%s</StackId><StackName>%s</StackName><CreationTime>2026-10-01T00:00:00Z</CreationTime><StackStatus>UPDATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, id, id, target.Compatibility.BundleID)
+				return
+			}
+			if action == "ListStackResources" {
+				fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries/></ListStackResourcesResult></ListStackResourcesResponse>`)
+				return
+			}
+			t.Errorf("unexpected native request %s %s %s", r.Method, r.URL.Path, action)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	cfg := syntheticConfig(server.URL)
+	a = &AWS{Config: cfg, Store: store, Cache: memoryRecovery(), Dynamo: api, CFN: cloudformation.NewFromConfig(cfg), Build: codebuild.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), S3: s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true }), Project: "verify", ConfigurationFunction: "configuration"}
+	before, _ := store.Read(ctx)
+	after := before
+	o := &Operation{ID: strings.Repeat("e", 64), Execution: "first", Source: before.Binding, Phase: "verify", Attempt: 1, ApplyStarted: true, Hold: true, PreviousAdmission: true, PreviousWriters: true, Target: target, Native: map[string]string{}, Backup: &Backup{ID: strings.Repeat("b", 64), Hold: true}}
+	o.Source.Origin = server.URL
+	o.Source.ManagementOrigin = server.URL
+	o.Native["installed-controller-digest"] = target.Compatibility.ControllerDigest
+	for i := 0; i < 6; i++ {
+		prefix := fmt.Sprintf("controller/%d/", i)
+		o.Native[prefix+"function"] = fmt.Sprint(i)
+		o.Native[prefix+"installed"] = "2"
+	}
+	o.Backup.InventoryKey = backupPrefix(o) + "inventory/0.json"
+	for key, value := range map[string]any{sourceKey(o): source, o.Backup.InventoryKey: InventoryPage{Page: 0, Finished: true, Objects: []VersionProof{}, DynamoKey: backupPrefix(o) + "durable.json"}} {
+		if _, e := a.Cache.Write(ctx, key, value); e != nil {
+			t.Fatal(e)
+		}
+	}
+	items, e := a.durableDynamo(ctx, appStore.Table)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = a.Cache.Write(ctx, backupPrefix(o)+"durable.json", items); e != nil {
+		t.Fatal(e)
+	}
+	after.Operation = o
+	after.AdmissionOpen = false
+	after.WritersOpen = false
+	if e = store.Save(ctx, before, after); e != nil {
+		t.Fatal(e)
+	}
+	controller := Controller{Store: store, SFN: a.SFN, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:lifecycle"}
+	worker := Worker{Controller: controller, Tasks: verificationTasks{a}}
+	for attempt := 1; attempt <= 3; attempt++ {
+		mu.Lock()
+		healthy = attempt == 3
+		mu.Unlock()
+		for tick := 0; tick < 30; tick++ {
+			st, e := store.Read(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			result, e := worker.Tick(ctx, Tick{Operation: o.ID, Execution: st.Operation.Execution})
+			if e != nil {
+				t.Fatal(e)
+			}
+			if result.Done || result.Failed {
+				break
+			}
+			if tick == 29 {
+				t.Fatal("verify never completed")
+			}
+		}
+		st, e := store.Read(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(st.Operation.FixtureKeys) != attempt {
+			t.Fatalf("prior fixture launch evidence lost; phase=%s native=%v counts=%v", st.Operation.Phase, st.Operation.Native, counts)
+		}
+		mu.Lock()
+		for _, check := range []string{"verify", "efs-verify", "storage", "configuration", "fixture"} {
+			if counts[check] != attempt {
+				t.Errorf("%s was reused/skipped: %v", check, counts)
+			}
+		}
+		mu.Unlock()
+		if attempt < 3 {
+			if st.Operation.Phase != "checks_failed" || st.AdmissionOpen || !st.Operation.Hold {
+				t.Fatal("late failure reopened installation")
+			}
+			if e = controller.Action(ctx, st.Binding.OwnerID, st.Revision, "retry-checks"); e != nil {
+				t.Fatal(e)
+			}
+			st, _ = store.Read(ctx)
+			for key := range st.Operation.Native {
+				if strings.HasPrefix(key, "verified-") {
+					t.Fatal("owner retry retained a completed preservation check")
+				}
+			}
+		} else if st.Operation.Phase != "complete" || !st.AdmissionOpen || !st.WritersOpen || st.Operation.Hold {
+			t.Fatal("successful rechecks did not complete")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if counts["controller"] != 6 || counts["health"] < 3 {
+		t.Fatalf("late health/controller checks skipped: %v", counts)
+	}
+}
+func containsRun(runs []string, run string) bool {
+	for _, r := range runs {
+		if r == run {
+			return true
+		}
+	}
+	return false
+}

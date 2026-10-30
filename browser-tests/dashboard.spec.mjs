@@ -864,8 +864,13 @@ test("history loading eventually offers a retry instead of spinning forever", as
 }) => {
   await page.clock.install();
   let reads = 0;
-  await page.route("**/api/workspace/reviews?**", (route) => {
+  let releaseFirst;
+  const firstResponse = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  await page.route("**/api/workspace/reviews?**", async (route) => {
     reads++;
+    if (reads === 1) await firstResponse;
     return route.fulfill({
       status: 503,
       json: {
@@ -876,9 +881,27 @@ test("history loading eventually offers a retry instead of spinning forever", as
   });
   await open(page);
   await expect.poll(() => reads).toBe(1);
+  // Observe retry readiness after the response handler runs. Counting a
+  // routed request alone can advance the clock before its next wait exists.
+  await page.evaluate(() => {
+    window.historyRetryWaits = 0;
+    const schedule = window.setTimeout;
+    window.setTimeout = (callback, delay, ...args) => {
+      const timer = schedule.call(window, callback, delay, ...args);
+      if (delay === 5000) window.historyRetryWaits++;
+      return timer;
+    };
+  });
+  releaseFirst();
+  await expect
+    .poll(() => page.evaluate(() => window.historyRetryWaits))
+    .toBe(1);
   for (let read = 2; read <= 12; read++) {
     await page.clock.runFor(5000);
     await expect.poll(() => reads).toBe(read);
+    await expect
+      .poll(() => page.evaluate(() => window.historyRetryWaits))
+      .toBe(read);
   }
   // The one-minute deadline ends the wait instead of starting another read.
   await page.clock.runFor(5000);
@@ -1251,6 +1274,63 @@ test("pull picker reports an unconfigured start without claiming a review was la
   await expect(
     dialog.getByRole("radio", { name: /Fix session expiry/ }),
   ).toBeChecked();
+});
+
+test("a queued pull request leaves the picker usable for another request", async ({
+  page,
+}) => {
+  await page.route("**/api/workspace/pulls?*", (route) =>
+    route.fulfill({
+      json: {
+        pulls: [
+          {
+            repo: "acme/widget",
+            number: 7,
+            title: "First waiting request",
+            author: "owner",
+          },
+          {
+            repo: "acme/widget",
+            number: 8,
+            title: "Second waiting request",
+            author: "owner",
+          },
+        ],
+      },
+    }),
+  );
+  const requests = [];
+  await page.route("**/api/workspace/reviews/start", (route) => {
+    requests.push(new URLSearchParams(route.request().postData()));
+    return route.fulfill({
+      status: 202,
+      json: { queued: true, message: "Your review request is saved." },
+    });
+  });
+  await open(page);
+  await page
+    .getByRole("button", { name: "Review a pull request", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  const start = dialog.getByRole("button", {
+    name: "Start review",
+    exact: true,
+  });
+  await dialog.getByRole("radio", { name: /First waiting request/ }).check();
+  await start.click();
+  await expect(
+    dialog.getByText("Your review request is saved.", { exact: true }),
+  ).toBeVisible();
+  await expect(start).toBeDisabled();
+  await dialog.getByRole("radio", { name: /Second waiting request/ }).check();
+  await expect(
+    dialog.getByText("Your review request is saved.", { exact: true }),
+  ).toHaveCount(0);
+  await expect(start).toBeEnabled();
+  await start.click();
+  await expect(start).toBeDisabled();
+  expect(requests.map((request) => request.get("pull"))).toEqual(["7", "8"]);
+  expect(requests[0].get("request")).not.toBe(requests[1].get("request"));
 });
 
 test("workspace API fallback failure keeps recovery and sign-out available", async ({
@@ -2126,4 +2206,20 @@ test("a running review detail keeps polling through a failed check and can be re
     detail.getByRole("heading", { name: "Independent reviewers" }),
   ).toBeVisible();
   expect(details[stopped.id]).toBe(2);
+});
+
+test("customer installation displays real API version metadata and one persistent update entry", async ({
+  page,
+}) => {
+  await open(page, "installation");
+  const update = page.getByRole("region", { name: "MAR update", exact: true });
+  await expect(update).toContainText("Installed v1.0.0");
+  await expect(update).toContainText("Available v1.2.3");
+  await expect(
+    update.getByRole("link", { name: "Review update", exact: true }),
+  ).toHaveAttribute(
+    "href",
+    "https://syntheticupdate.lambda-url.us-east-1.on.aws/",
+  );
+  await expect(update.getByRole("link")).toHaveCount(1);
 });

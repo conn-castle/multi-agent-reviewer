@@ -69,14 +69,18 @@ RUN set -eux; \
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
+# Keep compressed inputs in build cache, outside the loaded runtime image.
+FROM scratch AS codex-download
+ADD --checksum=sha256:cbc00a26d3d0e2ceefc4be8891f8a81ef1e349b3b175bc0ae308762bc001fd93 \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.166.0-linux-x64.tgz \
+    /tmp/codex.tgz
+
 FROM runtime-deps AS codex
-ENV MAR_NATIVE_VERSION=codex-0.165.0
+ENV MAR_NATIVE_VERSION=codex-0.166.0
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:f997cd6ef5987126e19cd3c82e847a4a6461270f32f97340c5e99a65fb6f9b8a \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.165.0-linux-x64.tgz \
-    /tmp/codex.tgz
-RUN set -eux; \
+RUN --mount=type=bind,from=codex-download,source=/tmp/codex.tgz,target=/tmp/codex.tgz \
+    set -eux; \
     mkdir -p /tmp/codex; \
     tar -xzf /tmp/codex.tgz -C /tmp/codex; \
     vendor="$(find /tmp/codex -type d -name x86_64-unknown-linux-musl | head -n 1)"; \
@@ -85,36 +89,39 @@ RUN set -eux; \
     cp -a "$vendor"/. /opt/providers/codex/vendor/; \
     ln -s vendor/bin/codex /opt/providers/codex/codex; \
     test -x /opt/providers/codex/vendor/bin/codex; \
-    rm -rf /tmp/codex /tmp/codex.tgz; \
+    rm -rf /tmp/codex; \
     chmod -R a-w /opt/providers/codex
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.312
+ENV MAR_NATIVE_VERSION=claude-2.1.314
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:4f4178ce41d83e23341ebfbaecdbcf8ea6bf7baea0690025abe49eeec3a5d01d \
+ADD --checksum=sha256:4487042b4c4f5d88d4568f68ae98aae0b1ffae58864cf57fb868641bc5f84594 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.312/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.314/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod a-w /opt/providers/claude
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
+FROM scratch AS antigravity-download
+ADD --checksum=sha256:d17c426977326361f3d81f3ea22820e967164285923de020247e460dcb9d15c3 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.11-5180209989812224/linux-x64/cli_linux_x64.tar.gz \
+    /tmp/agy.tgz
+
 FROM runtime-deps AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.4.9-4962164969177088
+ENV MAR_NATIVE_VERSION=antigravity-1.4.11-5180209989812224
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:3d84e3a461b9cbf9ffc9deede155a01921380e964f51a82c0bc505db80ae8525 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.9-4962164969177088/linux-x64/cli_linux_x64.tar.gz \
-    /tmp/agy.tgz
-RUN set -eux; \
+RUN --mount=type=bind,from=antigravity-download,source=/tmp/agy.tgz,target=/tmp/agy.tgz \
+    set -eux; \
     mkdir -p /tmp/agy; \
     tar -xzf /tmp/agy.tgz -C /tmp/agy; \
     install -d -m 0755 /opt/providers/antigravity; \
     install -m 0555 /tmp/agy/antigravity /opt/providers/antigravity/agy; \
-    rm -rf /tmp/agy /tmp/agy.tgz; \
+    rm -rf /tmp/agy; \
     chmod -R a-w /opt/providers/antigravity
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer

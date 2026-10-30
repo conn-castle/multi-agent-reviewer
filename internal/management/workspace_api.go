@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -117,6 +118,7 @@ func workspaceError(r *http.Request, w http.ResponseWriter, status int, reason, 
 // workspaceView is the authenticated workspace snapshot shared by the API and
 // the initial page. Credentials and approval material are never included.
 type workspaceView struct {
+	Update              *lifecycle.Summary         `json:"update,omitempty"`
 	CSRF                string                     `json:"csrf"`
 	Revision            int64                      `json:"revision"`
 	User                User                       `json:"user"`
@@ -228,7 +230,8 @@ func (h Handler) workspaceState(ctx context.Context, c Config, session Record, p
 	for _, grant := range grants {
 		users = append(users, grant.User)
 	}
-	return &workspaceView{session.CSRF, doc.Revision, session.User, c.Owner, branding.InstallationFrom(ctx), workspaceDefaults(doc.Defaults), workspaceDefaults(reviewsettings.Defaults()), repositories, connections, models, catalog, users, p.AccountLinked, p.AccountConnection, p.Ready && p.AccountLinked && installed, p.GitHubMessage, p.ProviderMessage, p.GitHubFailed, p.Installation.Incomplete, p.Installation.SettingsURL, installed, installationMessage}, nil
+	update := p.Update
+	return &workspaceView{update, session.CSRF, doc.Revision, session.User, c.Owner, branding.InstallationFrom(ctx), workspaceDefaults(doc.Defaults), workspaceDefaults(reviewsettings.Defaults()), repositories, connections, models, catalog, users, p.AccountLinked, p.AccountConnection, p.Ready && p.AccountLinked && installed, p.GitHubMessage, p.ProviderMessage, p.GitHubFailed, p.Installation.Incomplete, p.Installation.SettingsURL, installed, installationMessage}, nil
 }
 
 func workspaceProvider(name string) string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"log/slog"
 	"os"
 	"time"
@@ -31,7 +32,7 @@ func RefreshCatalog(ctx context.Context, raw []byte, _ Host) (Outcome, error) {
 	if err != nil {
 		return Outcome{Stage: "catalog", Status: "catalog_failed", Provider: job.Provider}, err
 	}
-	store := modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")}
+	store := modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), Table: os.Getenv("MAR_AUTH_TABLE")}
 	if store.Table == "" {
 		return Outcome{Stage: "catalog", Status: "catalog_failed", Provider: job.Provider}, errors.New("model catalog table is not configured")
 	}

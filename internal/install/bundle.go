@@ -2,7 +2,6 @@ package install
 
 import (
 	"crypto/sha256"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,9 +15,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 )
 
-//go:embed assets/*
-var assets embed.FS
-
 var Targets = slices.Concat([]string{"trusted"}, reviewsettings.Providers, []string{"webhook", "review-status", "management"})
 var versionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$`)
 var publicAliasPattern = regexp.MustCompile(`^[a-z][a-z0-9]+([._-][a-z0-9]+)*$`)
@@ -30,14 +26,7 @@ type Bundle struct {
 	AssetsTemplate      json.RawMessage   `json:"assets_template"`
 	ApplicationTemplate json.RawMessage   `json:"application_template"`
 	BootstrapTemplate   json.RawMessage   `json:"bootstrap_template,omitempty"`
-}
-
-func Embedded() (Bundle, error) {
-	raw, err := assets.ReadFile("assets/release.json")
-	if err != nil {
-		return Bundle{}, fail("release_not_embedded", "this is a source build, not an installable release; download a packaged mar release", err)
-	}
-	return DecodeBundle(raw)
+	LifecycleTemplate   json.RawMessage   `json:"lifecycle_template,omitempty"`
 }
 
 // DecodeBundle validates release image pins and stack parameter contracts before
@@ -45,7 +34,7 @@ func Embedded() (Bundle, error) {
 func DecodeBundle(raw []byte) (Bundle, error) {
 	var b Bundle
 	if err := json.Unmarshal(raw, &b); err != nil {
-		return b, fail("release_invalid", "embedded release is not valid JSON", err)
+		return b, fail("release_invalid", "release is not valid JSON", err)
 	}
 	if !versionPattern.MatchString(b.Version) || len(b.Images) != len(Targets) {
 		return b, fail("release_invalid", fmt.Sprintf("release must have a version and exactly %d images", len(Targets)), nil)
@@ -60,6 +49,9 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 		alias = publicAlias
 	}
 	templates := map[string]json.RawMessage{"assets": b.AssetsTemplate, "application": b.ApplicationTemplate}
+	if len(b.LifecycleTemplate) > 0 {
+		templates["lifecycle"] = b.LifecycleTemplate
+	}
 	if len(b.BootstrapTemplate) > 0 {
 		templates["bootstrap"] = b.BootstrapTemplate
 	}
@@ -69,7 +61,7 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 			return b, fail("release_invalid", fmt.Sprintf("release has no valid %s CloudFormation template", label), nil)
 		}
 	}
-	// Install submits these parameter names; a template that does not declare
+	// BrowserPhase submits these parameter names; a template that does not declare
 	// each one would fail only after images were copied.
 	for _, label := range []string{"application", "bootstrap"} {
 		if len(templates[label]) == 0 {
@@ -114,7 +106,7 @@ func digestParameter(target string) string {
 	return strings.Join(parts, "") + "Digest"
 }
 
-// applicationParameterKeys lists every parameter Install or GitHub connect
+// applicationParameterKeys lists every parameter BrowserPhase or GitHub connect
 // submits to the application stack.
 func applicationParameterKeys() []string {
 	keys := []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"}

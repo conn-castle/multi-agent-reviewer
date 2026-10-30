@@ -7,6 +7,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"io"
 	"log/slog"
 	"os"
@@ -45,6 +51,23 @@ func main() {
 		os.Exit(commandInvalid("", usageFailure("missing_command", "a command is required; run 'reviewer help' for usage")))
 	}
 	switch os.Args[1] {
+	case "lifecycle-sql", "lifecycle-efs":
+		ctx, cancel := lifecycle.SQLDeadline(context.Background())
+		defer cancel()
+		cfg, e := config.LoadDefaultConfig(ctx)
+		if e == nil {
+			if os.Args[1] == "lifecycle-efs" {
+				e = lifecycle.RunEFS(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
+			} else {
+				e = lifecycle.RunSQL(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
+			}
+		}
+		if e != nil {
+			slog.Error("lifecycle_sql_failed", "reason", lifecycle.SafeDiagnostic(e))
+			os.Exit(1)
+		}
+		return
+
 	case "findings":
 		os.Exit(normalize.RunFindingTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
 	case "groups":
@@ -587,6 +610,20 @@ func runCloudStage(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if table := os.Getenv("MAR_LIFECYCLE_TABLE"); table != "" {
+		cfg, gateErr := config.LoadDefaultConfig(ctx)
+		if gateErr == nil {
+			var arn string
+			arn, gateErr = telemetry.TaskARN(ctx)
+			if gateErr == nil {
+				gateErr = (maintenance.Store{API: dynamodb.NewFromConfig(cfg), Table: table}).AuthorizeTask(ctx, ecs.NewFromConfig(cfg), os.Getenv("MAR_LIFECYCLE_PARENT"), os.Getenv("MAR_LIFECYCLE_WRITER"), arn)
+			}
+		}
+		if gateErr != nil {
+			slog.Error("stage_maintenance_registration_failed", "reason", "registered_native_owner_required")
+			return 1
+		}
+	}
 	var out cloudstage.Outcome
 	if args[0] != "auth" {
 		var cancel context.CancelFunc
@@ -1051,8 +1088,7 @@ func stepFunctionsName(value string) string {
 
 // failureAttrs describes a terminal failure without its raw error text: the
 // MAR-authored detail, the classification and phase when the error carries
-// them, the allowlisted AWS metadata of a service failure (the same keys as
-// mar_command_failed), and the error type chain.
+// them, the allowlisted AWS metadata of a service failure, and the error type chain.
 func failureAttrs(err error) []any {
 	attrs := []any{"detail", reviewer.FailureMessage(err), "error_types", artifacts.CauseTypes(err)}
 	var classified *reviewer.Error

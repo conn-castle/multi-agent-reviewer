@@ -58,6 +58,15 @@ test('manifest verification hashes exact raw bytes and requires schema2 Docker d
     assert.throws(() => validatePublished(bytes, hash(bytes)), /schema2/);
   }
 });
+test('scratch archive stages preserve the final image notice requirement',()=>{
+  const root=fs.mkdtempSync(path.resolve('.agent-layer/tmp/scratch-notice-'));
+  const archives=source+'\nFROM scratch AS archive-fixture\nADD --checksum=sha256:'+ 'a'.repeat(64)+' https://example.invalid/archive /input\n';
+  assert.doesNotThrow(()=>checkRedistribution(archives,syntheticClearance(root,archives),root));
+  const missing=archives.replace('FROM runtime-deps AS codex\n','FROM scratch AS codex\n');
+  assert.notEqual(missing,archives);
+  assert.throws(()=>checkRedistribution(missing,syntheticClearance(root,missing),root),/Notice lineage: codex must receive/);
+});
+
 test('complete redistribution gate binds source dependency licenses, exact pins and every notice lineage', () => {
   const root = fs.mkdtempSync(path.resolve('.agent-layer/tmp/issue98-clearance-'));
   const synthetic = syntheticClearance(root);

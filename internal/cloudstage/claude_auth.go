@@ -3,6 +3,7 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"io"
 	"os"
 	"os/exec"
@@ -34,7 +35,7 @@ func authenticateClaude(ctx context.Context, req AuthRequest) (Outcome, error) {
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(reviewer.Claude, reviewer.LaunchFailed, "aws-config", "Claude authentication AWS configuration is unavailable", err)
 	}
-	api := ssm.NewFromConfig(cfg)
+	api := ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE")))
 	h, err := authhandoff.New(api, authhandoff.Binding{Provider: req.Provider, AttemptID: req.AttemptID, HandoffID: req.HandoffID, CheckpointParameter: req.CheckpointParameter, ResponseParameter: req.ResponseParameter, ResultParameter: req.ResultParameter})
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err

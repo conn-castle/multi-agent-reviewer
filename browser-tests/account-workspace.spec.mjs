@@ -46,7 +46,7 @@ test.beforeAll(async () => {
     ],
   });
   const script = readFileSync(outfile);
-  const styles = ["website/app/globals.css", "website/app/account/account.css"]
+  const styles = ["internal/branding/assets/notice.css", "website/app/globals.css", "website/app/account/account.css"]
     .map((file) => readFileSync(join(root, file), "utf8"))
     .join("\n");
   server = createServer((request, response) => {
@@ -1154,3 +1154,10 @@ for (const status of ["pending", "disconnected", "connection_incomplete"]) {
     await expect(page.getByRole("dialog").getByRole("link", { name: /installation|setup/ })).toHaveAttribute("href", dashboard);
   });
 }
+
+test("central installation displays last-reported versions and exactly one neutral Open update entry",async({page})=>{
+ await savedInstallations(page,[{...installation,status:"connected",details:{github_account:{id:123,login:"setup-admin",type:"User"},dashboard_url:"https://workspace123.lambda-url.us-east-1.on.aws/",lifecycle_url:"https://syntheticupdate.lambda-url.us-east-1.on.aws/",installed_version:"v1.0.0",available_version:"v1.2.3",version_checked:"2026-10-28T12:00:00Z"}}]);
+ await page.goto(origin+"/account#installations");
+ const entry=page.getByRole("link",{name:"Open update",exact:true});await expect(entry).toHaveCount(1);await expect(entry).toHaveAttribute("href","https://syntheticupdate.lambda-url.us-east-1.on.aws/");
+ await expect(page.getByText(/Installed v1.0.0/)).toBeVisible();await expect(page.getByText(/Last reported 2026-10-28/)).toBeVisible();
+});

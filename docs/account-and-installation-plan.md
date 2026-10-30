@@ -51,7 +51,7 @@ reviewer settings and all five provider connections were preserved.
 The customer linking fixture used an owned disposable administrator session;
 it did not exercise customer GitHub OAuth sign-in or a new AWS installation.
 
-Customer AWS already has the packaged installer, image import and guarded
+Customer AWS has browser installation, image import and the independent guarded
 update flow, GitHub App manifest onboarding, customer-owned GitHub dashboard
 authentication, provider connections, reviewer settings, durable review
 admission and the Resume action. Reuse those behaviors. The browser-installation
@@ -121,9 +121,10 @@ response. Durable job state makes retries and repeated emails measurable.
 
 Complete and verify one working slice at a time. Apply the user's active
 commit/deployment/release authorization; a local qualification result does not
-itself authorize publication or a paid launch. Preserve the existing working
-installation and CLI until its browser replacement is qualified. This plan
-review changes documentation only; it does not implement or deploy the installer.
+itself authorize publication or a paid launch. Preserve existing installations
+and their history while qualifying browser installation and upgrades. The public
+MAR CLI is retired; no delivery step relies on it. The plan itself does not
+authorize installation changes or deployment.
 
 | Step | Build | Completion evidence |
 | --- | --- | --- |
@@ -240,7 +241,7 @@ Use existing code boundaries:
 | Release packaging and install safety | `scripts/package-release.mjs`, `internal/install/`, `infrastructure/lib/release.ts` | Customer-accessible versioned bootstrap/images; verified source/destination digests; account/region/ownership and release checks; no borrowed credentials |
 | Endpoints and phased infrastructure | `infrastructure/lib/stack.ts`, `cmd/management/main.go` | Bootstrap-capable handlers and explicit resource ownership; identical URLs before/after completion and retry; no replacement of existing customer endpoints/storage/workflow identities |
 | GitHub setup and administrator binding | `internal/githubonboarding/`, `internal/management/config.go`, `internal/management/handler.go` | Freeze approved numeric administrator; bounded, one-time App exchange; wrong user/replay/race rejection; final callback addresses; GitHub permission verification |
-| Progress and recovery | Existing installer update/interruption code and customer-owned durable storage | Customer AWS owns deployment progress after the browser closes; idempotent restart joins the intended release/attempt and retains App credentials and completed steps |
+| Progress and recovery | Independent browser lifecycle and customer-owned durable storage | Customer AWS owns deployment progress after the browser closes; idempotent restart joins the intended release/attempt and retains App credentials and completed steps |
 | Reviewer and stage readiness | `internal/management/readiness.go`, `internal/reviewsettings/`, `internal/modelcatalog/` | Enabled reviewers plus selected normalizer/combiner providers; real catalog errors/staleness visible; preserve saved choices, overrides and inheritance |
 
 The current endpoints belong to the full `MultiAgentReviewer` application;
@@ -264,7 +265,8 @@ control deployment. If setup expires or the browser state is lost, recovery
 must rely on AWS authority or the already configured App and cannot reset the
 intended administrator or create a duplicate App. New onboarding requests now carry the frozen numeric administrator and selected
 owner identity; configuration does not re-resolve the administrator handle.
-Older CLI attempts without those fields retain their legacy recovery path.
+Requests without positive numeric owner and administrator IDs are rejected;
+mutable usernames cannot authorize conversion or installation recovery.
 
 Retain preflight checks before substantial deployment: current fresh installs
 need 10 available unreserved Lambda concurrency slots, and native reviewer
@@ -285,15 +287,15 @@ Qualification must exercise the real customer-hosted HTTP/AWS boundaries:
 - CloudFormation failure, quota/image failure and partial assets/application update remain visible with exact-release recovery; setup cannot start a review while incomplete.
 - Existing connection, inheritance and independent stage choices survive; provider/catalog failure is distinct from missing configuration or remaining allowance.
 
-Reuse the guarded update lifecycle when browser updates are implemented: pause
-Webhook and Management admission (including connection and catalog-triggered
-work), confirm owned workflows/tasks stop, report **Release interrupted review**,
-and recover partial/reporting failures with the exact release before restoring
-admission. Progress/recovery must remain usable when ordinary Management
-admission is paused. Catalog work now participates in that lifecycle. Do not
-claim an atomic cross-stack update, general rollback engine or automatic
-restart of interrupted reviews. Browser update UI is not a new design scope
-for this installer slice, but its control path must not preclude these guarantees.
+Use the independent browser update lifecycle: pause new admission (including
+connection and catalog work), let active work finish without force-stopping it,
+verify independent backups and guard both stack plans before either mutation.
+Retain and coalesce incoming requests durably and replay the latest eligible
+PR work after reopening. Progress/recovery stays usable while ordinary
+Management admission is paused. Support safe cancellation before apply,
+same-target apply resume and checks-only verification retry. Never roll back
+over live data. See [browser updates](browser-upgrades.md) for the implemented
+contract and qualification limits.
 
 ## Billing implementation and qualification
 

@@ -504,6 +504,63 @@ test(
             ))!.data.details,
             renamed,
           );
+          const verified = {
+            ...renamed,
+            lifecycle_url: "https://lifecycle123.lambda-url.us-east-1.on.aws/",
+            installed_version: "v1.0.0",
+            available_version: "v2.0.0",
+            version_checked: "2026-10-30T02:00:00Z",
+          };
+          assert.equal((await post(verified)).status, 200);
+          const accountOnly = {
+            ...renamed,
+            dashboard_url: "https://moved123.lambda-url.us-east-1.on.aws/",
+          };
+          assert.equal((await post(accountOnly)).status, 200);
+          const preserved = (await service.installations(accountA)).find(
+            (item) => item.id === installation,
+          )!.details;
+          assert.deepEqual(
+            preserved,
+            { ...verified, dashboard_url: accountOnly.dashboard_url },
+            "account-only report erased last verified lifecycle metadata",
+          );
+          await store.lock(
+            installation,
+            () => now,
+            async () => {
+              assert.equal(
+                (await post(accountOnly)).status,
+                200,
+                "partial lost-response retry contended despite identical merged state",
+              );
+            },
+          );
+          const withdrawn = {
+            ...accountOnly,
+            lifecycle_url: verified.lifecycle_url,
+            installed_version: verified.installed_version,
+            version_checked: "2026-10-30T02:05:00Z",
+          };
+          assert.equal((await post(withdrawn)).status, 200);
+          assert.deepEqual(
+            (await service.installations(accountA)).find(
+              (item) => item.id === installation,
+            )!.details,
+            withdrawn,
+            "a complete verified snapshot retained a withdrawn update offer",
+          );
+          await store.lock(
+            installation,
+            () => now,
+            async () => {
+              assert.equal(
+                (await post(withdrawn)).status,
+                200,
+                "complete lost-response retry contended despite identical state",
+              );
+            },
+          );
         },
       );
       await t.test(

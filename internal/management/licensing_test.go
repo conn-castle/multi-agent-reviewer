@@ -12,9 +12,13 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -57,6 +61,16 @@ func (s *privateLicenseParameters) DeleteParameter(_ context.Context, in *ssm.De
 	}
 	delete(s.values, aws.ToString(in.Name))
 	return &ssm.DeleteParameterOutput{}, nil
+}
+
+type deadlineLicenseParameters struct {
+	licenseParameters
+	observe func(context.Context)
+}
+
+func (p deadlineLicenseParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	p.observe(ctx)
+	return p.licenseParameters.GetParameter(ctx, in, opts...)
 }
 
 type licenseTestTransport func(*http.Request) (*http.Response, error)
@@ -699,6 +713,42 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 	if view := read(admin); !strings.Contains(view.AccountMessage, "Ask @"+f.config.Owner.Login+" to reconnect") || strings.Contains(view.AccountMessage, "Open Manage") {
 		t.Fatal("administrator received owner-only instructions", view.AccountMessage)
 	}
+	// A lifecycle read failure remains visible but must not silently skip the
+	// installation's independent account/dashboard report.
+	f.detailsScope = false
+	f.h.LifecycleURL = "https://syntheticupdate.lambda-url.us-east-1.on.aws/"
+	var summaryDeadline time.Time
+	f.h.Licensing.Parameters = deadlineLicenseParameters{f.parameters, func(ctx context.Context) {
+		deadline, ok := ctx.Deadline()
+		if !ok || !deadline.After(summaryDeadline) {
+			t.Fatal("reporting reused the summary's spent budget")
+		}
+	}}
+	f.h.UpdateSummary = func(ctx context.Context) (lifecycle.Summary, error) {
+		summaryDeadline, _ = ctx.Deadline()
+		if d, ok := ctx.Deadline(); !ok || time.Until(d) > 2*time.Second {
+			t.Fatal("unbounded lifecycle summary")
+		}
+		return lifecycle.Summary{}, errors.New("synthetic lifecycle read failure")
+	}
+	count := len(f.details)
+	if view := read(); view.Update == nil || view.Update.Blocker == "" || len(f.details) != count+1 {
+		t.Fatal("lifecycle failure hid reporting or recovery message")
+	}
+	if last := f.details[len(f.details)-1]; last.InstalledVersion != "" || last.AvailableVersion != "" || last.VersionChecked != "" {
+		t.Fatal("failed summary reported empty/unverified versions")
+	}
+	f.h.Licensing.Parameters = f.parameters
+	account.Login = "paused-org"
+	f.h.UpdateSummary = func(context.Context) (lifecycle.Summary, error) {
+		return lifecycle.Summary{AdmissionOpen: false, Installed: "v1.0.0 (last verified)", Available: "v2.0.0", Phase: "backup"}, nil
+	}
+	read()
+	if last := f.details[len(f.details)-1]; last.Account != account || last.InstalledVersion != "" || last.AvailableVersion != "" {
+		t.Fatal("maintenance report published interim versions or skipped account details")
+	}
+	f.h.UpdateSummary = nil
+	account.Login = "stalled-org"
 	// A stalled vendor request is bounded without cancelling the display request.
 	f.detailsScope = false
 	release := make(chan struct{})
@@ -710,5 +760,62 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 	}
 	if time.Since(started) > 5*time.Second {
 		t.Fatal("display reporting exceeded its short deadline")
+	}
+}
+
+type pauseAfterLifecycleRead struct {
+	maintenance.API
+	after func()
+	reads int
+}
+
+func (s *pauseAfterLifecycleRead) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	out, err := s.API.GetItem(ctx, in, opts...)
+	if key, ok := in.Key["sk"].(*dt.AttributeValueMemberS); ok && key.Value == maintenance.Control && err == nil {
+		s.reads++
+		if s.reads == 1 {
+			s.after()
+		}
+	}
+	return out, err
+}
+func TestReportLifecycleUsesItsSummaryAdmissionObservation(t *testing.T) {
+	f := newLicenseFixture(t)
+	owner := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, owner))
+	f.approved = true
+	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, owner)
+	if response := f.request("GET", "/license", nil, owner); response.Code != 200 {
+		t.Fatal(response.Body.String())
+	}
+	account := licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{Account: account}, nil }
+	_, native, _ := nativeReentryClient(t, false, false)
+	original := native.Store
+	before, err := original.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused := before
+	paused.AdmissionOpen = false
+	paused.AdmissionEpoch++
+	paused.Operation = &lifecycle.Operation{Phase: "backup", Hold: true, Target: lifecycle.Candidate{Version: "v2.0.0"}}
+	api := &pauseAfterLifecycleRead{API: original.API, after: func() {
+		if err := original.Save(context.Background(), before, paused); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	native.Store.API = api
+	f.h.Lifecycle = native
+	count := len(f.details)
+	if err := f.h.ReportLifecycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if api.reads != 2 || len(f.details) != count+1 {
+		t.Fatalf("did not cross raced state/report boundaries: reads=%d reports=%d", api.reads, len(f.details)-count)
+	}
+	report := f.details[len(f.details)-1]
+	if report.Account != account || report.LifecycleURL != "" || report.InstalledVersion != "" || report.AvailableVersion != "" || report.VersionChecked != "" {
+		t.Fatalf("raced report published interim versions: %+v", report)
 	}
 }

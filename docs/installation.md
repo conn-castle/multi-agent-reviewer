@@ -1,9 +1,10 @@
-# Installing on AWS
+# Installing and maintaining MAR on AWS
 
-The current installer is the packaged `mar` CLI. It installs into your AWS
-account and opens browser-based GitHub setup and the hosted management dashboard.
-It needs no repository checkout, Go, Node.js, CDK, or Docker. The browser path is documented in [browser-installation.md](browser-installation.md);
-its interface5 cutover and live qualification prerequisites are tracked separately.
+Install MAR through the [browser installation journey](browser-installation.md).
+There is no public MAR CLI or platform archive. The internal installation engine,
+browser worker, developer reviewer tools and native provider CLIs remain separate.
+Published availability still depends on the release and distribution qualification
+gates; a source build or local test does not make a release available.
 
 ## Prerequisites
 
@@ -28,144 +29,18 @@ AWS compute, requests, storage, and verification are billable. Paused Aurora
 compute and idle review workers do not eliminate retained storage/backup costs.
 Provider subscriptions and usage are separate.
 
-## Download
+## Browser setup and sign-in
 
-Choose a published version and your platform: `darwin_arm64`, `darwin_amd64`,
-`linux_arm64`, or `linux_amd64`. Download into a fresh directory for each release.
-This example uses Apple Silicon; GitHub CLI is a download option, not an
-installer dependency.
+Start from your MAR account, select the intended AWS account and region, and
+follow the browser approval. Existing installations are not cleared or adopted.
+The approved numeric GitHub owner creates the GitHub App and confirms setup.
+The App credentials go directly to customer AWS. Sign in to the customer dashboard
+with GitHub; owner-granted administrators can manage reviews and settings.
 
-```bash
-gh release list --repo conn-castle/multi-agent-reviewer
-export MAR_VERSION='<published-version>'
-mkdir "mar-$MAR_VERSION"
-cd "mar-$MAR_VERSION"
-export MAR_ARCHIVE="mar_${MAR_VERSION}_darwin_arm64.tar.gz"
-gh release download "$MAR_VERSION" --repo conn-castle/multi-agent-reviewer \
-  --pattern "$MAR_ARCHIVE" --pattern checksums.txt
-awk -v archive="$MAR_ARCHIVE" '$2 == archive { print }' checksums.txt | shasum -a 256 --check
-tar -xzf "$MAR_ARCHIVE"
-./mar version
-```
-
-Verify that the checksum command found and passed the archive's entry before
-extracting. Checksums detect corruption; their trust comes from the same
-release channel, not a separate signature. The binary contains its templates
-and digests and needs no adjacent files. It never updates itself. Move it onto
-your PATH if desired; examples below use `./mar`.
-
-## Install
-
-For an already configured SSO profile, start device authorization:
-
-```bash
-aws sso login --profile your-profile --use-device-code --no-browser
-```
-
-Follow AWS's printed approval link/code. `mar` uses the normal AWS credential
-chain. Image pulls authenticate with those customer AWS credentials using
-`ecr-public:GetAuthorizationToken` and `sts:GetServiceBearerToken` in us-east-1,
-regardless of the selected deployment region. No vendor GitHub or registry token
-is needed; public authorization failure stops installation. Images are copied
-to ordinary customer ECR in the selected region before Lambda/ECS deployment.
-See [distribution prerequisites and costs](ecr-public-distribution.md).
-
-For a GitHub organization:
-
-```bash
-./mar install --profile your-profile --account YOUR_12_DIGIT_ACCOUNT --region us-east-1 \
-  --github-organization YOUR_GITHUB_ORG --github-admin YOUR_GITHUB_USERNAME
-```
-
-For a personal installation, replace the GitHub options with
-`--github-personal YOUR_GITHUB_USERNAME`. That user is the initial administrator
-unless `--github-admin` overrides it. `--github-admin` alone is invalid.
-`--account` checks the authenticated identity; it does not select credentials.
-The CLI prints the account, region, release, and resource summary and asks you
-to type the account number. `--yes` skips only that confirmation.
-
-Installation checks identity/ownership/quota/image access, creates the retained
-`MarAssets` bucket and image repository, copies the release's nine digest-pinned
-images without Docker, and deploys `MultiAgentReviewer`. One secure setup link
-asks you to create the customer-owned GitHub App and choose repositories. GitHub
-sends its credentials directly to the installation; you do not download/copy keys.
-The installer saves them in SSM SecureString, verifies configuration/access,
-and prints the management URL and verification command.
-
-The App requests these repository permissions:
-
-| Permission    | Access          | Purpose                                            |
-| ------------- | --------------- | -------------------------------------------------- |
-| Contents      | Read            | Repository snapshot                                |
-| Pull requests | Write           | Read PRs, publish reviews, acknowledgment reaction |
-| Checks        | Write           | Progress, failures, Resume review action           |
-| Metadata      | Read, automatic | Repository identity                                |
-
-No organization/account permissions or commit-status permission are required.
-Native reviewers receive no GitHub installation token. If permissions change,
-the installation owner must approve the request in GitHub. Webhooks subscribe
-to pull-request events and Check run events; comments do not trigger reviews.
-
-Omitting GitHub options installs infrastructure only. Resume connection with the
-same AWS scope:
-
-```bash
-./mar github connect --organization YOUR_GITHUB_ORG --admin YOUR_GITHUB_USERNAME \
-  --profile your-profile --account YOUR_12_DIGIT_ACCOUNT --region us-east-1
-```
-
-Use `--personal YOUR_GITHUB_USERNAME` for a personal App. Rerunning resumes a
-recoverable onboarding attempt rather than creating a second App. Templates,
-credentials, and existing state are not taken from another development account.
-
-## Verify infrastructure
-
-```bash
-./mar verify --profile your-profile --account YOUR_12_DIGIT_ACCOUNT --region us-east-1
-```
-
-Verification runs billable real AWS fixture tasks through preparation, parallel
-branches, extraction, grouping, and history, including a simulated provider
-failure. It does not invoke native subscription agents, authenticate provider
-accounts, or publish to GitHub. It checks committed outcomes, not just the
-workflow's `SUCCEEDED` status, and prints the execution ARN.
-
-The wait uses the deployed workflow deadline plus ten minutes. Missing deployment
-snapshot metadata fails before starting; update the installation rather than
-assuming a timeout. `fixture_unobserved` means completion could not be observed,
-not that execution failed. Inspect the ARN in Step Functions: interrupted local
-waits do not stop AWS, a failed describe requires investigation, and a deadline
-requires checking the still-running execution. Avoid starting another billable
-fixture until the first is understood. See [diagnostics](review-evidence.md).
-
-## Management sign-in and access
-
-Open the printed management URL and sign in through the same customer-owned
-GitHub App. The initial owner grants access by GitHub username after confirming
-the linked numeric identity. Every added user is an administrator; the owner
-cannot be removed in the UI. Grants follow stable account IDs across renames.
-Organization membership alone does not grant or revoke access; teams, viewer
-roles, invitations, and Enterprise Managed User discovery are not implemented.
-
-Sessions last eight hours. Logout removes the session. Revoked users are rejected
-on subsequent authorization checks, including after re-add; an already-authorized
-operation may finish. GitHub user/refresh tokens are not retained. This does not
-independently enforce an organization's MFA/SSO policy. Retry rate-limited username
-lookups later. Repeated sign-in clicks reuse the pending redirect.
-
-For management OAuth/owner recovery on an **already connected App**:
-
-```bash
-./mar access configure --owner YOUR_GITHUB_USERNAME --client-id YOUR_APP_CLIENT_ID \
-  --profile your-profile --account YOUR_12_DIGIT_ACCOUNT --region us-east-1
-```
-
-The CLI prompts for the client secret without echo (stdin is also supported),
-saves SSM configuration, and prints the Callback URL to set in GitHub. Complete
-browser sign-in to verify it. Adding `--replace` resets owner/grants and
-invalidates previous sessions; it does not reset review credentials. This command
-configures management only: using it before App connection can block
-`mar github connect`. See [GitHub recovery](#github-connection-recovery).
+Installation progress remains the entry point for interrupted setup. Preserve the
+App, credentials and AWS resources when setup reports an inconsistency. Do not
+create another App or delete stacks to retry. Read the exact setup diagnostics
+before repairing a missing credential or resuming the saved installation.
 
 ## Connect reviewer accounts
 
@@ -282,100 +157,46 @@ already claimed head. See the [hosted canary](review-qualification.md#hosted-res
 
 ## Updates
 
-Download the new packaged binary, then run the same scoped `mar install` command.
-An older installer never fetches newer application code. Existing provider accounts,
-settings, and history stay in place; do not reconnect merely to update.
-The old reserved development installation requires the
-[controlled transition](#maintainer-transition-from-the-sole-reserved-development-installation)
-instead of this ordinary update procedure.
+The approved standard upgrade is customer-owned: review an immutable release,
+explicitly start it, pause admission, drain running work, create an independent
+backup, inspect both stack changes, apply, verify preservation and health, then
+restore the prior admission state. Live availability must remain blocked until
+the release, source schema and real AWS component restore evidence are qualified.
+Local orchestration checks do not qualify a live installation or prove recovery.
 
-1. Set **reserved concurrency to 0 on both the Webhook and Management Lambda
-   functions**, record their previous concurrency settings, and pause CLI/operator
-   starts during the maintenance window. Management admits provider connections,
-   settings changes, and scheduled/connect/deployment model catalog refreshes;
-   pausing only the webhook leaves those automatic starts active. The installer
-   inventories/stops owned work but does not establish an atomic admission lock.
-   This procedure requires both functions' reserved concurrency to remain
-   unchanged in the release's ordinary change sets. Inspect those properties
-   before applying the release: an intentional concurrency change or a
-   drift-reconciling update can undo the operator's pause. Such an update needs
-   a maintenance plan that keeps admission disabled throughout; setting the
-   functions to zero only before the update is insufficient.
-2. Apply the new release. A changed application update force-stops ongoing reviews,
-   fixtures, login tasks, and catalog discovery, verifies they stopped, then applies validated changes.
-3. Complete interruption reporting and any exact-release retry before moving to
-   another release. For the default unreserved installation, restore both functions
-   with `aws lambda delete-function-concurrency --function-name <owned-function>`
-   only after the stack is terminal and interruption reporting finishes. Do not
-   restore a positive reservation. Scheduled
-   refresh events can then retry. Run infrastructure verification and a real PR
-   afterward.
+The persistent customer lifecycle page is the control and recovery entry
+from both dashboards. Numeric installation owners alone control updates; dashboard
+administrators have read-only update status. Signing in or reading status cannot
+start work. Sessions may expire without losing an operation.
 
-Interrupted review Checks say **Release interrupted review** with failure. Saved
-credentials/published reviews are not undone, and interrupted work is not restarted.
-Connection retries retain the stop delay. A reporting failure can happen after
-the release was installed: keep starts paused and rerun **that exact release**
-to repair Checks. Same-release reruns, empty change sets, fresh creates, and
-asset-only work do not stop new work again; reporting can still be replayed.
+Requests received during maintenance must be acknowledged only after durable
+customer-AWS acceptance, coalesced per PR and automatically rechecked against
+current PR state, permissions and settings when reopening. Active reviews finish;
+the standard update never force-stops them. A failure keeps maintenance and recovery
+holds until the owner chooses the phase-specific retry or safe pre-apply cancel.
 
-Updates are assets-first then application, not atomic across both stacks. Partial
-failure may leave assets ahead; retry the same release. AWS deployments continue
-if the local CLI stops. The installer checks stack ownership, release identity,
-all change-set pages, and storage references. It refuses removals/imports,
-unowned stacks, concurrent unrelated updates, and replacing persistent or workflow
-identities. Migration refusals are not instructions to delete the installation.
-It is not a general database migration or backwards-compatible rollback engine.
+Cancellation ends at the first release mutation, including images and assets.
+After apply starts, resume reconciles the same exact operation/release. Verification
+retry runs checks only. These controls must never imply an automatic rollback.
 
-The deployment identity also needs stack resource listing, workflow listing/
-description/stopping, ECS task listing/description/stopping, status FIFO send,
-and artifact receipt read/exact-list permissions. Rejected executable
-plans are deleted; if deletion fails, the installer identifies the plan and
-explicitly warns against executing it. Ordinary updates also refuse changes to
-Webhook or Management's reserved concurrency. Direct CDK/CloudFormation updates or older installers
-bypass interruption safeguards. Use the packaged guarded installer for updates;
-[development](development.md#deployment-and-release) describes maintainer preparation.
+See [Browser upgrades and independent recovery](browser-upgrades.md) for the
+implemented flow, waiting-request semantics, native retry states and release gates.
 
-## GitHub connection recovery
+## Recovery and backup retention
 
-A secure onboarding link expires after 24 hours. Rerun the same scoped connection
-command to resume an attempt that already holds the App result. Expired pages
-remain invalid; a resumable stored result need not be discarded. An expired attempt without usable result/markers can start a new request. The
-one-hour expiry grace controls cleanup of old request records, not starting a
-replacement credential-free attempt. Credential-read throttles/denials are read failures,
-not proof that the App should be replaced.
+Managed pre-update copies expire 60 days after creation. Copies required by an
+unresolved operation or recovery stay held through controller outages and browser
+closure. Expiry verifies exact product ownership and operation linkage; it never
+expires existing backups or live data. Partial copies are labelled incomplete and
+cannot authorize an update. AWS compute, requests, backup and storage charges apply.
 
-For `app_settings_mismatch`, `result_invalid`, or `attempt_failed`, use the
-attempt ID/owner/App slug named by the error. If abandoning that failed attempt,
-remove its SSM parameters in this order: **result → complete → ready → failed →
-conversion → request last**, then remove the unused App in GitHub and rerun connection.
-Request-last preserves discoverability if cleanup is interrupted. Never remove
-another attempt or an App still used by the installation.
-
-The same inspection and request-last cleanup applies to an abandoned manifest
-conversion with a `conversion` marker but no saved `result` (for example, the
-one-time callback was lost or expired). Inspect the existing GitHub App and AWS
-state before deciding it is unused. An expired attempt reports these steps;
-an unexpired attempt remains bound to its original callback. Do not remove the
-marker automatically or create another App to bypass an uncertain conversion.
-
-A connection consists of stack `GitHubAppId` / `GitHubInstallationId` and
-SSM SecureStrings `/multi-agent-reviewer/github-app/private-key`,
-`/multi-agent-reviewer/github-app/webhook-secret`, and
-`/multi-agent-reviewer/management/oauth`. Onboarding attempts are under
-`/multi-agent-reviewer/github-app/onboarding/`. Recovery refusals name the
-specific missing/conflicting state:
-
-| Error                         | Recovery                                                                                                                                                                                                                                |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connection_partial`          | Reconcile both App/installation IDs to the intended App, or deliberately clear an unused partial setup before reconnecting.                                                                                                             |
-| `connection_inconsistent`     | Generate a new private key in the connected App and save it as its SecureString; for a missing webhook secret, set a new secret in GitHub and save the same value in SSM. Use `mar access configure` for missing management OAuth only. |
-| `credentials_without_attempt` | Reconcile IDs to the App still in use, or remove only abandoned credentials/App before starting again. Management OAuth alone may have been written by `mar access configure`.                                                          |
-
-When changing stack IDs, retain the current template and every other parameter.
-MAR has no review-App adoption/repair command; management OAuth recovery alone
-cannot connect a review App. A changed dashboard URL requires updating the App's
-callback. Do not guess credentials or repeatedly create Apps to mask inconsistent
-state. Use [diagnostics](review-evidence.md) with the reported AWS/GitHub identifiers.
+Recovery means separate restored resources plus verified history, artifact,
+configuration and provenance reads, with an explicit plan for newer live data.
+Never restore an older lifecycle snapshot over current requests/control state,
+reactivate expired sessions or revoked permissions, or overwrite live storage.
+Same-account backups are not cross-account disaster recovery or a full cloned app.
+Live component restore qualification and any actual recovery require their own
+controlled authorization. No cloud restore is implied by local tests.
 
 ## Data retention and removal
 
@@ -391,100 +212,6 @@ preserve before authorizing deletion. See [architecture](architecture.md#runtime
 
 ## Further reference
 
-- [Diagnostics and timings](review-evidence.md)
-- [Development and release production](development.md)
-- [CLI upgrade contract](cli-upgrades.md)
-- [Qualification gates and limitations](review-qualification.md)
-
-## Shared Lambda capacity and ordered reporting
-
-ReviewStatus consumes one private SQS FIFO queue, with constant group
-`review-status`, batch size 1 and event-source maximum concurrency 2 (AWS's
-minimum; the single group actually permits one writer). SFN, EventBridge,
-signed Resume requests and installer interruption repair all use that boundary.
-Native reviews remain parallel Fargate work. Public Webhook and Management
-requests still need shared Lambda capacity; arbitrary account traffic can cause
-visible request failures. Retry a failed user action explicitly; no mutation or
-login reset is automatically replayed to hide contention.
-
-The worker timeout is 90 seconds, with at most 70 seconds for work and the
-remaining time for durable delivery receipts and callbacks. Its work clock starts
-on dequeue. Workflow callback waits are at most 1,200 seconds, capped by the
-original execution hour, without a heartbeat timer. One crashed receive can hold
-the whole group for the 540-second visibility timeout (nine minutes). The wait
-allows one such stall plus six worst-case 90-second reports; repeated failures
-or arbitrary backlog can still exhaust it. Reporting then stays visibly unknown
-or unverified, never successful by assumption.
-
-Monitor SQS `ApproximateAgeOfOldestMessage`, visible/in-flight message counts,
-DLQ depth, Lambda Throttles and ERROR logs (`status_queue_*` and
-`review_status_update_failed`). These metrics do not send notifications by
-themselves. Source retention is one day, FIFO DLQ retention 14 days, with ten
-receives before redrive. The artifact bucket retains immutable `status-queue/`
-claims/results beyond that lifetime and denies object deletion. Never log queue
-bodies: workflow task tokens and signed Resume action data are private.
-
-A completed delivery replays only its bounded receipt/callback. A report claim
-without a result means an uncertain effect and never automatically repeats a
-GitHub write. Malformed messages and known report failures are acknowledged and
-logged so they do not block the group for another nine minutes. Failed callback
-transport or unresolved pre-claim infrastructure may cause redelivery. Corrupt
-stored receipts or mismatched claim/receipt identities fail a waiting workflow
-with `ReportFailed.invalid_evidence` and an ERROR log, then acknowledge delivery
-so immutable poison evidence does not block every PR. The stored evidence is
-preserved for explicit reconciliation; acknowledgment never confirms reporting.
-Temporary receipt/claim storage failures still redeliver. A repeated ingress
-nonce with the same complete payload shares its claim/result even when SQS
-assigns a new message ID after the deduplication window. Resume
-controller errors are acknowledged with an actionable `status_queue_resume_failed`
-log and no reporting claim; the existing recovery authority allows an explicit
-retry without holding the shared group. Rejected workflow envelopes with a
-readable callback token fail that task promptly. Transport accepts up to the
-256 KiB Step Functions payload limit. SFN sends are not automatically re-enqueued
-on service errors; they follow the explicit reporting-failure path instead of
-relying on speculative error names or replaying an uncertain send.
-
-For DLQ recovery, first inspect private delivery evidence and reporter logs,
-resolve permissions/capacity, and confirm canonical execution/Check state. Do
-not bulk redrive uncertain claims or change message bodies to force reporting.
-An expired/closed callback cannot resume its SFN task. Use a new explicit repair
-or terminal refresh only after reconciling an uncertain GitHub creation; operator
-repair uses a fresh nonce and polls its own receipt outside Lambda. Enqueue
-acceptance alone never confirms reporting. Successful deliberate no-Check skips
-remain successful. Keep starts paused until interruption reporting is confirmed.
-The installer enqueues the complete interruption batch before polling all pending
-receipts under one bounded 20-minute operation. Arbitrary backlog can still
-exhaust that bound. An explicit rerun uses fresh repair nonces and may report
-previously confirmed executions again; Check identity still comes from canonical
-execution/external-ID reconciliation, not from transport receipts. Reconcile
-uncertain GitHub creation before retrying; this is not exactly-once publication.
-
-## Maintainer transition from the sole reserved development installation
-
-The previous reserved installation is not a zero-pause upgrade target: removing
-Management's reservation during an update can erase an operator's concurrency-0
-pause. Use a separately reviewed admission-stop and rebuild procedure; this is
-not an automatic migration feature. Ordinary updates reject the unsupported
-inventory before asset changes or image copies. No rebuild is performed by
-local verification.
-
-Before any infrastructure change, inventory and export **all** data and
-configuration: S3 objects/versions including frozen inputs and receipts,
-Aurora history with a verified restore, DynamoDB settings/auth/recovery state,
-SSM parameters and SecureStrings, Secrets Manager versions, EFS provider state,
-GitHub App ownership/private key/webhook configuration, deployment provenance,
-retained queues and any undelivered messages, and operational evidence/logs.
-Keep exports private. Record resource identities, counts/checksums, backups and
-restore checks before approving a rebuild. Retained CloudFormation resources
-alone do not prove that all data is preserved. Review imports/bindings and verify
-restored data/configuration before enabling admission. Do not delete the old
-resources until preservation and restored behavior have been independently
-confirmed by the maintainer.
-
-Live qualification is still required at the actual observed regional quota:
-record STS identity and `GetAccountSettings` first. Run six reviewer branches
-with dashboard reads, controlled capacity rejections, backlog drain, delayed
-terminal/refresh events, Check identity uniqueness, Resume and guarded release
-interruption repair. A larger quota or function reservation set to ten does not
-establish behavior in an actual ten-slot account. Native/provider/Fargate quotas
-and end-to-end latency require separate qualification.
+- [Browser installation](browser-installation.md)
+- [Development and qualification](development.md)
+- [Native CLI upgrade contract](cli-upgrades.md)

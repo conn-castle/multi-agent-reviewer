@@ -191,7 +191,7 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 		params                               Parameters
 		appID                                int64
 	}{
-		{name: "setup incomplete", reason: "setup_incomplete", level: "INFO", message: "GitHub App setup is incomplete", action: "run mar github connect to finish", params: &memoryParameters{values: map[string]string{}}},
+		{name: "setup incomplete", reason: "setup_incomplete", level: "INFO", message: "GitHub App setup is incomplete", action: "browser installation page", params: &memoryParameters{values: map[string]string{}}},
 		{name: "key missing", reason: "credentials_missing", level: "ERROR", message: "private key is missing from Parameter Store", action: "GitHub connection recovery", params: &memoryParameters{values: map[string]string{}}, appID: 1},
 		{name: "key read throttled", reason: "credentials_unreadable", level: "WARN", message: "could not be read (ThrottlingException)", action: "Retry shortly", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "ThrottlingException"}, appID: 1},
 		{name: "key read denied", reason: "credentials_unreadable", level: "ERROR", message: "could not be read (AccessDeniedException)", action: "access to the GitHub App parameters", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "AccessDeniedException"}, appID: 1},
@@ -207,7 +207,7 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 			if !errors.As(err, &state) || state.ReadinessReason() != test.reason || !strings.Contains(state.ReadinessAction(), test.action) {
 				t.Fatalf("readiness state: %v", err)
 			}
-			if test.reason == "credentials_unreadable" && strings.Contains(state.ReadinessAction(), "mar github connect") {
+			if test.reason == "credentials_unreadable" && strings.Contains(state.ReadinessAction(), "browser installation page") {
 				t.Fatal("retryable read failure told the operator to reconnect")
 			}
 			records := logRecords(t, logs, "github_readiness_failed")
@@ -240,7 +240,7 @@ func TestEveryReadinessStateHasItsLevelAndAction(t *testing.T) {
 		level  slog.Level
 		action string
 	}{
-		{&Error{Reason: "setup_incomplete"}, slog.LevelInfo, "mar github connect"},
+		{&Error{Reason: "setup_incomplete"}, slog.LevelInfo, "browser installation page"},
 		{&Error{Reason: "installation_unavailable"}, slog.LevelWarn, "Unsuspend or reinstall"},
 		{&Error{Reason: "installation_scope_invalid"}, slog.LevelWarn, "Only select repositories"},
 		{&Error{Reason: "installation_permissions"}, slog.LevelWarn, "approve any pending permission request; the App must have exactly checks:write, contents:read, pull_requests:write (plus metadata:read)"},

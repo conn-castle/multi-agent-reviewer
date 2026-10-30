@@ -3,6 +3,8 @@ package hosted
 import (
 	"context"
 	"encoding/json"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"os"
 	"strconv"
 	"strings"
 
@@ -31,6 +33,8 @@ type AuthTask struct {
 // exists only in a deployment synthesized with the resumeCanaryRepository
 // context, and serves only that repository.
 type Outputs struct {
+	LifecycleFixtureDefinitions []string            `json:"lifecycleFixtureDefinitions,omitempty"`
+	LifecycleTable              string              `json:"lifecycleTable,omitempty"`
 	DeploymentParameter         string              `json:"deploymentParameter"`
 	SettingsTable               string              `json:"settingsTable"`
 	GitHubAppID                 int64               `json:"githubAppId"`
@@ -47,11 +51,12 @@ type Outputs struct {
 }
 
 type Clients struct {
-	Store  artifacts.Store
-	Dynamo reviewsettings.DynamoAPI
-	SSM    SSMAPI
-	SFN    SFNAPI
-	ECS    ECSAPI
+	Barrier maintenance.API
+	Store   artifacts.Store
+	Dynamo  reviewsettings.DynamoAPI
+	SSM     SSMAPI
+	SFN     SFNAPI
+	ECS     ECSAPI
 }
 
 type SSMAPI interface {
@@ -83,12 +88,15 @@ func LoadClients(ctx context.Context) (Clients, error) {
 	if strings.TrimSpace(cfg.Region) == "" {
 		return Clients{}, failure.New("AWS region is not configured; set AWS_REGION or the profile's region")
 	}
+	barrier := dynamodb.NewFromConfig(cfg)
+	cfg = maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))
 	return Clients{
-		Store:  &artifacts.S3{Client: s3.NewFromConfig(cfg)},
-		Dynamo: dynamodb.NewFromConfig(cfg),
-		SSM:    ssm.NewFromConfig(cfg),
-		SFN:    sfn.NewFromConfig(cfg),
-		ECS:    ecs.NewFromConfig(cfg),
+		Barrier: barrier,
+		Store:   &artifacts.S3{Client: s3.NewFromConfig(cfg)},
+		Dynamo:  dynamodb.NewFromConfig(cfg),
+		SSM:     ssm.NewFromConfig(cfg),
+		SFN:     sfn.NewFromConfig(cfg),
+		ECS:     ecs.NewFromConfig(cfg),
 	}, nil
 }
 

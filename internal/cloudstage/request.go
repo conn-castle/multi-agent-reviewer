@@ -42,6 +42,7 @@ type ProviderWork struct {
 }
 
 type PrepareRequest struct {
+	LifecycleEpoch         int64                          `json:"lifecycle_epoch,omitempty"`
 	StageAgents            *StageAgents                   `json:"stage_agents,omitempty"`
 	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
 	Recovery               *RecoveryReference             `json:"recovery,omitempty"`

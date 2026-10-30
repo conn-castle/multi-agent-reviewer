@@ -641,6 +641,14 @@ export class ReviewerStack extends cdk.Stack {
         },
       );
     }
+    for (const task of Object.values(authTasks))
+      task.definition.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["ecs:DescribeTasks"],
+          resources: ["*"],
+          conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+        }),
+      );
     authTasks.claude.definition.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         actions: ["ssm:PutParameter", "ssm:DeleteParameter"],
@@ -802,6 +810,7 @@ export class ReviewerStack extends cdk.Stack {
 
     const statusDLQ = new sqs.Queue(this, "ReviewStatusDLQ", {
       fifo: true,
+      visibilityTimeout: cdk.Duration.seconds(540),
       retentionPeriod: cdk.Duration.days(14),
       encryption: sqs.QueueEncryption.SQS_MANAGED,
       enforceSSL: true,
@@ -828,6 +837,7 @@ export class ReviewerStack extends cdk.Stack {
       // One FIFO group serializes status writes without reserved Lambda slots.
       environment: {
         MAR_STATUS_QUEUE_ARN: statusQueue.queueArn,
+        MAR_STATUS_DLQ_ARN: statusDLQ.queueArn,
         MAR_EXECUTION_PREFIX: `arn:${this.partition}:states:${this.region}:${this.account}:execution:`,
         MAR_BUCKET: bucket.bucketName,
         MAR_GITHUB_APP_ID: githubIdString(props.githubAppId),
@@ -845,6 +855,12 @@ export class ReviewerStack extends cdk.Stack {
     );
     reporting.addEventSource(
       new sources.SqsEventSource(statusQueue, {
+        batchSize: 1,
+        maxConcurrency: 2,
+      }),
+    );
+    reporting.addEventSource(
+      new sources.SqsEventSource(statusDLQ, {
         batchSize: 1,
         maxConcurrency: 2,
       }),
@@ -1764,6 +1780,157 @@ export class ReviewerStack extends cdk.Stack {
         removalPolicy: cdk.RemovalPolicy.RETAIN,
       },
     );
+    const configurationRoleArn = ssm.StringParameter.valueForStringParameter(
+      this,
+      "/multi-agent-reviewer/lifecycle/configuration-role",
+    );
+    for (const secret of [aurora.secret!, historyReaderSecret]) {
+      secret.addToResourcePolicy(
+        new iam.PolicyStatement({
+          principals: [new iam.ArnPrincipal(configurationRoleArn)],
+          actions: [
+            "secretsmanager:GetSecretValue",
+            "secretsmanager:ListSecretVersionIds",
+          ],
+          resources: [secret.secretArn],
+        }),
+      );
+    }
+    const lifecycleTable = "MultiAgentReviewerLifecycle";
+    const lifecycleCache = ssm.StringParameter.valueForStringParameter(
+      this,
+      "/multi-agent-reviewer/lifecycle/cache",
+    );
+    const lifecycleKey = ssm.StringParameter.valueForStringParameter(
+      this,
+      "/multi-agent-reviewer/lifecycle/key",
+    );
+    const lifecycleSQL = trustedStage(this, "LifecycleSQL", {
+      image: trustedImage,
+      cpu: 256,
+      memory: 512,
+      securityGroup: finalizerSg,
+      command: ["lifecycle-sql"],
+      databaseSecret: aurora.secret,
+    });
+    (
+      lifecycleSQL.definition.node.defaultChild as ecs.CfnTaskDefinition
+    ).family = "multi-agent-reviewer-lifecycle-sql";
+    const sqlContainer = lifecycleSQL.definition.defaultContainer!;
+    sqlContainer.addSecret(
+      "MAR_HISTORY_READER_SECRET",
+      ecs.Secret.fromSecretsManager(historyReaderSecret),
+    );
+    for (const [name, value] of Object.entries({
+      MAR_LIFECYCLE_TABLE: lifecycleTable,
+      MAR_LIFECYCLE_CACHE: lifecycleCache,
+      MAR_LIFECYCLE_KEY: lifecycleKey,
+      MAR_AWS_ACCOUNT: this.account,
+    }))
+      sqlContainer.addEnvironment(name, value);
+    lifecycleSQL.definition.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "dynamodb:GetItem",
+          "dynamodb:Query",
+          "dynamodb:TransactWriteItems",
+        ],
+        resources: [
+          this.formatArn({
+            service: "dynamodb",
+            resource: "table",
+            resourceName: lifecycleTable,
+          }),
+        ],
+      }),
+    );
+    lifecycleSQL.definition.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject", "s3:PutObject"],
+        resources: [
+          `arn:${this.partition}:s3:::${lifecycleCache}/operations/*`,
+          `arn:${this.partition}:s3:::${lifecycleCache}/initialization/*`,
+        ],
+      }),
+    );
+    lifecycleSQL.definition.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"],
+        resources: [lifecycleKey],
+      }),
+    );
+    const lifecycleSQLBinding = {
+      Cluster: cluster.clusterArn,
+      Definition: lifecycleSQL.definition.taskDefinitionArn,
+      Subnets: vpc.publicSubnets.map((subnet) => subnet.subnetId),
+      SecurityGroups: [finalizerSg.securityGroupId],
+    };
+    const lifecycleEFS = trustedStage(this, "LifecycleEFS", {
+      image: trustedImage,
+      cpu: 256,
+      memory: 512,
+      securityGroup: modelSg,
+      command: ["lifecycle-efs"],
+    });
+    (
+      lifecycleEFS.definition.node.defaultChild as ecs.CfnTaskDefinition
+    ).family = "multi-agent-reviewer-lifecycle-efs";
+    for (const [provider, point] of Object.entries(accessPoints)) {
+      lifecycleEFS.definition.addVolume({
+        name: provider,
+        efsVolumeConfiguration: {
+          fileSystemId: authFs.fileSystemId,
+          transitEncryption: "ENABLED",
+          authorizationConfig: {
+            accessPointId: point.accessPointId,
+            iam: "ENABLED",
+          },
+        },
+      });
+      lifecycleEFS.definition.defaultContainer!.addMountPoints({
+        containerPath: `/var/lib/mar/lifecycle-credentials/${provider}`,
+        sourceVolume: provider,
+        readOnly: true,
+      });
+      lifecycleEFS.definition.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["elasticfilesystem:ClientMount"],
+          resources: [authFs.fileSystemArn],
+          conditions: {
+            StringEquals: {
+              "elasticfilesystem:AccessPointArn": point.accessPointArn,
+            },
+          },
+        }),
+      );
+    }
+    for (const [name, value] of Object.entries({
+      MAR_LIFECYCLE_TABLE: lifecycleTable,
+      MAR_LIFECYCLE_CACHE: lifecycleCache,
+      MAR_LIFECYCLE_KEY: lifecycleKey,
+      MAR_AWS_ACCOUNT: this.account,
+    }))
+      lifecycleEFS.definition.defaultContainer!.addEnvironment(name, value);
+    lifecycleEFS.definition.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject", "s3:PutObject"],
+        resources: [
+          `arn:${this.partition}:s3:::${lifecycleCache}/operations/*`,
+        ],
+      }),
+    );
+    lifecycleEFS.definition.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"],
+        resources: [lifecycleKey],
+      }),
+    );
+    const lifecycleEFSBinding = {
+      Cluster: cluster.clusterArn,
+      Definition: lifecycleEFS.definition.taskDefinitionArn,
+      Subnets: vpc.publicSubnets.map((s) => s.subnetId),
+      SecurityGroups: [modelSg.securityGroupId],
+    };
     const historyReaderProvisioner = new lambda.DockerImageFunction(
       this,
       "HistoryReaderProvisioner",
@@ -1776,10 +1943,11 @@ export class ReviewerStack extends cdk.Stack {
         // Aurora Serverless v2 may resume from zero capacity first.
         timeout: cdk.Duration.minutes(10),
         environment: {
-          MAR_HANDLER_MODE: "history-reader-provision",
-          MAR_HISTORY_CLUSTER_ARN: aurora.clusterArn,
-          MAR_HISTORY_MASTER_SECRET_ARN: aurora.secret!.secretArn,
-          MAR_HISTORY_READER_SECRET_ARN: historyReaderSecret.secretArn,
+          MAR_HANDLER_MODE: "lifecycle-schema-provision",
+          MAR_LIFECYCLE_TABLE: lifecycleTable,
+          MAR_LIFECYCLE_CACHE: lifecycleCache,
+          MAR_LIFECYCLE_KEY: lifecycleKey,
+          MAR_AWS_ACCOUNT: this.account,
         },
         logGroup: new logs.LogGroup(this, "HistoryReaderProvisionerLogs", {
           retention: logs.RetentionDays.ONE_WEEK,
@@ -1792,21 +1960,6 @@ export class ReviewerStack extends cdk.Stack {
       "Code.ImageUri",
       repository.repositoryUriForDigest(props.imageDigests.management),
     );
-    historyReaderProvisioner.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: [
-          "rds-data:BeginTransaction",
-          "rds-data:CommitTransaction",
-          "rds-data:ExecuteStatement",
-          "rds-data:RollbackTransaction",
-        ],
-        resources: [aurora.clusterArn],
-      }),
-    );
-    // The Data API authenticates as the master secret's user; the
-    // provisioner itself needs only the reader password.
-    aurora.secret!.grantRead(historyReaderProvisioner);
-    historyReaderSecret.grantRead(historyReaderProvisioner);
     const historyReader = new cdk.CustomResource(this, "HistoryReader", {
       serviceToken: historyReaderProvisioner.functionArn,
       resourceType: "Custom::HistoryReader",
@@ -1817,11 +1970,100 @@ export class ReviewerStack extends cdk.Stack {
         ManagementImage: props.imageDigests.management,
         // Increment when the provisioning SQL changes, so every installation
         // converges even if a release reuses the management image.
-        Version: "2",
+        Version: "3",
+        SQLTask: cdk.Stack.of(this).toJsonString(lifecycleSQLBinding),
       },
     });
     // The writer instance and the provisioner's IAM policy must exist first.
-    historyReader.node.addDependency(aurora, historyReaderProvisioner);
+    historyReader.node.addDependency(
+      aurora,
+      historyReaderProvisioner,
+      lifecycleSQL.definition,
+    );
+    new cdk.CfnOutput(this, "LifecycleSchemaReceipt", {
+      value: historyReader.getAttString("SchemaReceipt"),
+    });
+    historyReaderProvisioner.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:ListTasks"],
+        resources: ["*"],
+        conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+      }),
+    );
+    historyReaderProvisioner.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"],
+        resources: [
+          this.formatArn({
+            service: "dynamodb",
+            resource: "table",
+            resourceName: lifecycleTable,
+          }),
+        ],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "dynamodb:LeadingKeys": ["lifecycle-provision"],
+          },
+        },
+      }),
+    );
+    historyReaderProvisioner.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:RunTask", "ecs:DescribeTasks"],
+        conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+        resources: [
+          lifecycleSQL.definition.taskDefinitionArn,
+          this.formatArn({
+            service: "ecs",
+            resource: "task",
+            resourceName: `${cluster.clusterName}/*`,
+          }),
+        ],
+      }),
+    );
+    historyReaderProvisioner.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["iam:PassRole"],
+        resources: [
+          lifecycleSQL.definition.taskRole.roleArn,
+          lifecycleSQL.definition.executionRole!.roleArn,
+        ],
+        conditions: {
+          StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" },
+        },
+      }),
+    );
+    historyReaderProvisioner.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "dynamodb:GetItem",
+          "dynamodb:Query",
+          "dynamodb:TransactWriteItems",
+        ],
+        resources: [
+          this.formatArn({
+            service: "dynamodb",
+            resource: "table",
+            resourceName: lifecycleTable,
+          }),
+        ],
+      }),
+    );
+    historyReaderProvisioner.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [
+          `arn:${this.partition}:s3:::${lifecycleCache}/initialization/*`,
+          `arn:${this.partition}:s3:::${lifecycleCache}/operations/*/source.json`,
+        ],
+      }),
+    );
+    historyReaderProvisioner.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["kms:Decrypt"],
+        resources: [lifecycleKey],
+      }),
+    );
     const management = new lambda.DockerImageFunction(this, "Management", {
       code: lambda.DockerImageCode.fromEcr(repository, {
         tagOrDigest: props.imageDigests.management,
@@ -1860,6 +2102,7 @@ export class ReviewerStack extends cdk.Stack {
       "dynamodb:PutItem",
       "dynamodb:DeleteItem",
       "dynamodb:Query",
+      "dynamodb:TransactWriteItems",
     );
     // The HTTP API issues only fixed, bounded history SELECTs, as a database
     // role that cannot write. Aurora stays private; the console needs neither
@@ -1874,7 +2117,7 @@ export class ReviewerStack extends cdk.Stack {
     // Create or update the management function only after the reader is
     // provisioned. Only the function depends on it: the Function URL must
     // stay identical to the bootstrap stack's permanent endpoint.
-    (management.node.defaultChild as lambda.CfnFunction).addDependency(
+    (management.node.defaultChild as lambda.CfnFunction).addResourceDependency(
       historyReader.node.defaultChild as cdk.CfnResource,
     );
     reviewMachine.grantStartExecution(management);
@@ -1944,7 +2187,12 @@ export class ReviewerStack extends cdk.Stack {
     management.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.DENY,
-        actions: ["dynamodb:*"],
+        actions: [
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:TransactWriteItems",
+        ],
         resources: [authTable.tableArn],
         conditions: {
           "ForAnyValue:StringEquals": {
@@ -2254,6 +2502,10 @@ export class ReviewerStack extends cdk.Stack {
                     Name: "MAR_EXECUTION_DEADLINE",
                     Value: "{% $fromMillis($states.input.expires * 1000) %}",
                   },
+                  {
+                    Name: "MAR_LIFECYCLE_PARENT",
+                    Value: "{% $states.context.Execution.Id %}",
+                  },
                 ],
               },
             ],
@@ -2465,13 +2717,42 @@ export class ReviewerStack extends cdk.Stack {
       grantReadOnly(bucket, task.definition.taskRole, ["deployments/*.json"]);
     }
 
+    const lifecycleFixtureTasks = [
+      fixturePrepareTask,
+      fixtureReviewTask,
+      fixtureExtractTask,
+      fixtureNormalizeTask,
+      fixtureFinalizeTask,
+    ];
+    for (const task of lifecycleFixtureTasks)
+      task.definition.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["ecs:DescribeTasks"],
+          conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+          resources: [
+            this.formatArn({
+              service: "ecs",
+              resource: "task",
+              resourceName: `${cluster.clusterName}/*`,
+            }),
+          ],
+        }),
+      );
     const outputs = {
+      lifecycleSQL: lifecycleSQLBinding,
+      lifecycleEFS: lifecycleEFSBinding,
+      lifecycleFixtureDefinitions: lifecycleFixtureTasks.map(
+        (task) => task.definition.taskDefinitionArn,
+      ),
+      lifecycleReplayFunction: management.functionArn,
+      lifecycleTable,
       deploymentParameter: deploymentParameter.parameterName,
       settingsTable: authTable.tableName,
       githubAppId: githubIdString(props.githubAppId),
       githubInstallationId: githubIdString(props.githubInstallationId),
       stateMachineArn: reviewMachine.stateMachineArn,
       fixtureStateMachineArn: fixtureMachine.stateMachineArn,
+      lifecycleStatusFunction: reporting.functionArn,
       ...(canaryMachine
         ? {
             resumeCanaryStateMachineArn: canaryMachine.stateMachineArn,
@@ -2505,6 +2786,184 @@ export class ReviewerStack extends cdk.Stack {
       value: fixtureMachine.stateMachineArn,
     });
     new cdk.CfnOutput(this, "ClusterName", { value: cluster.clusterName });
+    for (const child of this.node.findAll()) {
+      if (child instanceof lambda.DockerImageFunction && child !== authorizer) {
+        child.addEnvironment("MAR_LIFECYCLE_TABLE", lifecycleTable);
+        if (child === management) {
+          child.addEnvironment(
+            "MAR_LIFECYCLE_URL",
+            ssm.StringParameter.valueForStringParameter(
+              this,
+              "/multi-agent-reviewer/lifecycle/url",
+            ),
+          );
+          child.addEnvironment("MAR_LIFECYCLE_CACHE", lifecycleCache);
+          child.addEnvironment("MAR_LIFECYCLE_KEY", lifecycleKey);
+          child.addEnvironment(
+            "MAR_CATALOG_URL",
+            "https://multiagentreviewer.com/api/releases",
+          );
+        }
+        if (child === management || child === webhook)
+          child.addEnvironment(
+            "MAR_LIFECYCLE_REPLAY",
+            ssm.StringParameter.valueForStringParameter(
+              this,
+              "/multi-agent-reviewer/lifecycle/replay",
+            ),
+          );
+        child.addToRolePolicy(
+          new iam.PolicyStatement({
+            actions: [
+              "kms:Decrypt",
+              "kms:Encrypt",
+              "kms:GenerateDataKey",
+              "kms:DescribeKey",
+            ],
+            resources: [lifecycleKey],
+            conditions: {
+              StringEquals: {
+                "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
+              },
+            },
+          }),
+        );
+        child.addToRolePolicy(
+          new iam.PolicyStatement({
+            actions: [
+              "dynamodb:GetItem",
+              "dynamodb:Query",
+              "dynamodb:ConditionCheckItem",
+            ],
+            resources: [
+              this.formatArn({
+                service: "dynamodb",
+                resource: "table",
+                resourceName: lifecycleTable,
+              }),
+            ],
+          }),
+        );
+        child.addToRolePolicy(
+          new iam.PolicyStatement({
+            actions: [
+              "dynamodb:PutItem",
+              "dynamodb:DeleteItem",
+              "dynamodb:UpdateItem",
+            ],
+            resources: [
+              this.formatArn({
+                service: "dynamodb",
+                resource: "table",
+                resourceName: lifecycleTable,
+              }),
+            ],
+            conditions: {
+              "ForAllValues:StringEquals": {
+                "dynamodb:LeadingKeys": [
+                  "lifecycle-writer",
+                  "lifecycle-intent",
+                  "lifecycle-delivery",
+                  "lifecycle-availability",
+                  "lifecycle-status",
+                ],
+              },
+            },
+          }),
+        );
+      }
+      if (child instanceof ecs.FargateTaskDefinition) {
+        child.defaultContainer?.addEnvironment(
+          "MAR_LIFECYCLE_TABLE",
+          lifecycleTable,
+        );
+        child.taskRole.addToPrincipalPolicy(
+          new iam.PolicyStatement({
+            actions: [
+              "kms:Decrypt",
+              "kms:Encrypt",
+              "kms:GenerateDataKey",
+              "kms:DescribeKey",
+            ],
+            resources: [lifecycleKey],
+            conditions: {
+              StringEquals: {
+                "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
+              },
+            },
+          }),
+        );
+        child.taskRole.addToPrincipalPolicy(
+          new iam.PolicyStatement({
+            actions: [
+              "dynamodb:GetItem",
+              "dynamodb:Query",
+              "dynamodb:ConditionCheckItem",
+            ],
+            resources: [
+              this.formatArn({
+                service: "dynamodb",
+                resource: "table",
+                resourceName: lifecycleTable,
+              }),
+            ],
+          }),
+        );
+        child.taskRole.addToPrincipalPolicy(
+          new iam.PolicyStatement({
+            actions: [
+              "dynamodb:PutItem",
+              "dynamodb:DeleteItem",
+              "dynamodb:UpdateItem",
+            ],
+            resources: [
+              this.formatArn({
+                service: "dynamodb",
+                resource: "table",
+                resourceName: lifecycleTable,
+              }),
+            ],
+            conditions: {
+              "ForAllValues:StringEquals": {
+                "dynamodb:LeadingKeys": [
+                  "lifecycle-writer",
+                  "lifecycle-intent",
+                  "lifecycle-delivery",
+                  "lifecycle-availability",
+                  "lifecycle-status",
+                ],
+              },
+            },
+          }),
+        );
+      }
+    }
+    for (const caller of [management, webhook])
+      caller.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["lambda:InvokeFunction"],
+          resources: [
+            this.formatArn({
+              service: "lambda",
+              resource: "function",
+              resourceName: "MultiAgentReviewerLifecycle-Replay*",
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          ],
+        }),
+      );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject", "s3:PutObject"],
+        resources: [`arn:${this.partition}:s3:::${lifecycleCache}/releases/*`],
+      }),
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"],
+        resources: [lifecycleKey],
+      }),
+    );
     new cdk.CfnOutput(this, "HostedOutputsParameter", {
       value: "/multi-agent-reviewer/hosted/outputs",
     });
@@ -3951,6 +4410,10 @@ function ecsTask(
                 Name: "MAR_CLOUD_REQUEST",
                 Value: request,
               },
+              {
+                Name: "MAR_LIFECYCLE_PARENT",
+                Value: "{% $states.context.Execution.Id %}",
+              },
               ...(reviewExecution
                 ? [
                     {
@@ -4020,6 +4483,7 @@ function prepareRequest(): string {
   return `{% $string({
     "admission": $exists($states.input.admission) ? $states.input.admission : null,
     "automatic": $exists($states.input.automatic) ? $states.input.automatic : false,
+    "lifecycle_epoch": $exists($states.input.lifecycle_epoch) ? $states.input.lifecycle_epoch : 0,
     "settings": $exists($states.input.settings) ? $states.input.settings : null,
     "stored_input": $exists($states.input.stored_input) ? $states.input.stored_input : null,
  "stored_input_path": $exists($states.input.stored_input_path) ? $states.input.stored_input_path : "",

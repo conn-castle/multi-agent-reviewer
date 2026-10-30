@@ -20,6 +20,7 @@ import (
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
 const TokenEnv = "MAR_ECS_COMPLETION_TOKEN"
@@ -102,6 +103,7 @@ func (b Broker) Handle(ctx context.Context, r Request) (Result, error) {
 	if err != nil || ex == nil || ex.Status != st.ExecutionStatusRunning || ex.StartDate == nil || aws.ToString(ex.ExecutionArn) != aws.ToString(t.Group) || aws.ToString(ex.StateMachineArn) != groupMachine(aws.ToString(t.Group)) {
 		return fail("execution_identity")
 	}
+	ctx = maintenance.WithParent(ctx, aws.ToString(t.Group))
 	now := time.Now()
 	if b.Now != nil {
 		now = b.Now()

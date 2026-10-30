@@ -521,9 +521,8 @@ func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 	}
 }
 
-// The mar CLI records reviewer.FailureMessage(err) in mar_command_failed, so
-// configuration and start rejections must carry their specific MAR-authored
-// message instead of the generic stage-diagnostics fallback.
+// Configuration and start rejections must retain their specific MAR-authored
+// message at the developer runner error boundary.
 func TestHostedConfigurationAndStartRejectionsAreAuthored(t *testing.T) {
 	valid := `{"stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket"}`
 	for value, want := range map[string]string{

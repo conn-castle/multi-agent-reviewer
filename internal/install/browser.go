@@ -3,20 +3,11 @@ package install
 import (
 	"context"
 	"encoding/json"
-	"io"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 )
-
-// BrowserPhase uses the same release and guarded installer. The bootstrap
-// transition is allowed only for the endpoint-only resource inventory of this
-// exact release; existing complete installations retain normal interruption.
-func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool, out io.Writer) error {
-	opts.browser, opts.bootstrap, opts.Yes = true, bootstrap, true
-	return Install(ctx, b, opts, nil, out)
-}
 
 func phaseOutputs(outputs map[string]string, bootstrap bool) error {
 	if !bootstrap {
@@ -28,18 +19,22 @@ func phaseOutputs(outputs map[string]string, bootstrap bool) error {
 	return nil
 }
 
-type bootstrapCloud struct {
-	*releaseCloud
-	release            string
-	template           []byte
-	completedBootstrap bool
+type stackResources interface {
+	ListStackResources(context.Context, *cloudformation.ListStackResourcesInput, ...func(*cloudformation.Options)) (*cloudformation.ListStackResourcesOutput, error)
 }
 
-func (c *bootstrapCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack, target string, out io.Writer) error {
+type bootstrapCloud struct {
+	updateAPI
+	resources stackResources
+	release   string
+	template  []byte
+}
+
+func (c *bootstrapCloud) validateCompletion(ctx context.Context, stack *cfntypes.Stack, target string) error {
 	if releaseID(stack) != c.release+"-bootstrap" {
-		return c.releaseCloud.interruptWork(ctx, stack, target, out)
+		return fail("browser_release_mismatch", "browser setup cannot update a complete installation; use the guarded update process", nil)
 	}
-	// The only exception to interruption is a verified new endpoint-only stack.
+	// Only a verified new endpoint-only stack can transition during setup.
 	// The change-set safety rules still run unchanged before this method.
 	if target != c.release {
 		return fail("bootstrap_release_mismatch", "bootstrap must complete its exact release", nil)
@@ -63,7 +58,7 @@ func (c *bootstrapCloud) interruptWork(ctx context.Context, stack *cfntypes.Stac
 			id := aws.ToString(r.LogicalResourceId)
 			expected, ok := full.Resources[id]
 			if !ok || expected.Type != aws.ToString(r.ResourceType) || seen[id] {
-				return fail("bootstrap_inventory_invalid", "bootstrap contains unexpected resources; refusing to bypass release interruption", nil)
+				return fail("bootstrap_inventory_invalid", "bootstrap contains unexpected resources; refusing browser completion", nil)
 			}
 			seen[id] = true
 		}
@@ -79,12 +74,5 @@ func (c *bootstrapCloud) interruptWork(ctx context.Context, stack *cfntypes.Stac
 	if len(seen) != len(full.Resources) {
 		return fail("bootstrap_inventory_invalid", "bootstrap resource inventory is incomplete", nil)
 	}
-	c.completedBootstrap = true
 	return nil
-}
-func (c *bootstrapCloud) reportInterruptions(ctx context.Context, stack *cfntypes.Stack, out io.Writer) error {
-	if c.completedBootstrap || releaseID(stack) == c.release+"-bootstrap" {
-		return nil
-	}
-	return c.releaseCloud.reportInterruptions(ctx, stack, out)
 }

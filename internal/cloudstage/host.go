@@ -3,6 +3,7 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"log/slog"
 	"os"
 	"slices"
@@ -57,7 +58,8 @@ func (h Host) loadProgress(ctx context.Context) (reviewprogress.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return reviewprogress.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, nil
+	lifecycleTable, _ := h.Lookup("MAR_LIFECYCLE_TABLE")
+	return reviewprogress.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), Table: table, LifecycleTable: lifecycleTable}, nil
 }
 
 func (h Host) defaults() Host {

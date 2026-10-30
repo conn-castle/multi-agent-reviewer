@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -37,19 +36,19 @@ const (
 
 type ConnectOptions struct {
 	Owner, OwnerType, Admin, BundleID string
+	LifecycleURL                      string
+	RecoveryURL                       string
 	AdminID                           int64
 	OwnerID                           int64
-	Out                               io.Writer
 	Now                               func() time.Time
 	OnRequest                         func(Request) error
 }
 
 type ConnectClients struct {
-	SSM              ConnectParameters
-	CFN              CloudFormation
-	HTTP             *http.Client
-	GitHubAPI        string
-	ManagementGitHub management.GitHub
+	SSM       ConnectParameters
+	CFN       CloudFormation
+	HTTP      *http.Client
+	GitHubAPI string
 }
 
 type ConnectParameters interface {
@@ -79,6 +78,12 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if opts.OwnerID < 0 || opts.AdminID < 0 || !validOwner(opts.Owner) || !validOwner(opts.Admin) || (opts.OwnerType != "User" && opts.OwnerType != "Organization") || opts.BundleID == "" {
 		return fail("invalid_options", "valid GitHub owner, owner type, administrator, and release identity are required", nil)
 	}
+	if opts.AdminID == 0 {
+		return fail("admin_invalid", "the approved numeric GitHub administrator identity is required before connecting GitHub", nil)
+	}
+	if opts.OwnerID == 0 {
+		return fail("owner_invalid", "the approved numeric GitHub owner identity is required before connecting GitHub", nil)
+	}
 	if clients.SSM == nil || clients.CFN == nil {
 		return fail("clients_unavailable", "GitHub onboarding clients are unavailable", nil)
 	}
@@ -92,11 +97,11 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	}
 	managementURL, webhookURL := stackOutput(stack, "ManagementUrl"), stackOutput(stack, "WebhookUrl")
 	if managementURL == "" || webhookURL == "" {
-		return fail("release_unsupported", "this installed release does not support automatic GitHub App creation; install a current release with mar install, then rerun mar github connect (mar access configure only restores management sign-in and does not connect an App)", nil)
+		return fail("release_unsupported", "this installed release does not support automatic GitHub App creation; open the browser installation status and inspect compatibility before resuming setup", nil)
 	}
 	configuredIDs := connectionIDs(stack)
 	if len(configuredIDs) == 1 {
-		return fail("connection_partial", fmt.Sprintf("the MultiAgentReviewer stack sets only %s of its GitHub connection; do not create another App. Set both GitHubAppId and GitHubInstallationId to the connected App's values, or set both to 0 and delete the parameters under %s and %s to start over, then rerun mar github connect (see GitHub connection recovery in docs/installation.md)", configuredIDs[0], AppParameterPrefix, management.ConfigParameter), nil)
+		return fail("connection_partial", fmt.Sprintf("the MultiAgentReviewer stack sets only %s of its GitHub connection; do not create another App. Preserve the connected App and the parameters under %s and %s. Inspect browser setup diagnostics before repairing the connection (see GitHub connection recovery in docs/installation.md)", configuredIDs[0], AppParameterPrefix, management.ConfigParameter), nil)
 	}
 	if len(configuredIDs) == 2 {
 		missing, privateKey, err := missingCanonical(ctx, clients.SSM)
@@ -104,13 +109,13 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 			return err
 		}
 		if len(missing) > 0 {
-			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but Parameter Store is missing "+strings.Join(missing, ", ")+"; do not create another App. To repair it, "+repairSteps(missing)+", then rerun mar github connect (see GitHub connection recovery in docs/installation.md)", nil)
+			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but Parameter Store is missing "+strings.Join(missing, ", ")+"; do not create another App. To repair it, "+repairSteps(missing)+", then resume the saved browser setup (see GitHub connection recovery in docs/installation.md)", nil)
 		}
 		// A stored key that cannot sign the App's JWT blocks every review;
 		// reporting the connection as healthy would hide it.
 		appID, _ := strconv.ParseInt(stackParameter(stack, "GitHubAppId"), 10, 64)
 		if _, keyErr := githubapp.AppJWT(appID, privateKey, now); keyErr != nil {
-			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but the private key stored in "+PrivateKeyParameter+" is unusable; do not create another App. To repair it, generate a private key in the App's GitHub settings and store it as SecureString "+PrivateKeyParameter+" (overwriting the unusable value), then rerun mar github connect (see GitHub connection recovery in docs/installation.md)", keyErr)
+			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but the private key stored in "+PrivateKeyParameter+" is unusable; do not create another App. To repair it, generate a private key in the App's GitHub settings and store it as SecureString "+PrivateKeyParameter+" (overwriting the unusable value), then resume the saved browser setup (see GitHub connection recovery in docs/installation.md)", keyErr)
 		}
 		attempt, resumeErr := resumeAttempt(ctx, clients.SSM, opts.Owner, opts.OwnerType, opts.Admin, now)
 		if resumeErr != nil {
@@ -122,12 +127,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 				return err
 			}
 		}
-		fmt.Fprintln(opts.Out, "GitHub is already connected to this installation.")
 		return nil
-	}
-	mg := clients.ManagementGitHub
-	if mg.HTTP == nil {
-		mg = management.NewGitHub()
 	}
 	attempt, err := resumeAttempt(ctx, clients.SSM, opts.Owner, opts.OwnerType, opts.Admin, now)
 	if err != nil {
@@ -142,13 +142,6 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 		if len(existing) > 0 {
 			return credentialsWithoutAttempt(existing)
 		}
-		if opts.AdminID == 0 {
-			admin, lookupErr := mg.Lookup(ctx, opts.Admin)
-			if lookupErr != nil {
-				return fail("admin_invalid", "validate initial GitHub administrator: "+lookupErr.Error(), lookupErr)
-			}
-			opts.AdminID = admin.ID
-		}
 		attempt, err = newRequest(opts, managementURL, webhookURL, now)
 		if err != nil {
 			return err
@@ -161,7 +154,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 		action = "created"
 	}
 	state = attempt.State
-	if (opts.AdminID > 0 && attempt.AdminID != opts.AdminID) || (opts.OwnerID > 0 && attempt.OwnerID != opts.OwnerID) {
+	if attempt.AdminID != opts.AdminID || attempt.OwnerID != opts.OwnerID {
 		return fail("admin_conflict", "the onboarding attempt belongs to a different approved administrator", nil)
 	}
 	if opts.OnRequest != nil {
@@ -170,16 +163,9 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 		}
 	}
 	// An expired attempt is resumed only because GitHub already returned its
-	// credentials; its setup link no longer works, so none is printed.
+	// credentials; its expired setup link cannot authorize a new conversion.
 	expired := !attempt.valid(now)
 	slog.InfoContext(ctx, "github_onboarding_attempt", "action", action, "expired", expired, "state_digest", stateDigest(attempt.State), "owner", attempt.Owner, "owner_type", attempt.OwnerType)
-	if expired {
-		fmt.Fprintln(opts.Out, "Resuming the earlier GitHub onboarding attempt; its setup link expired after GitHub returned the App credentials.")
-	} else {
-		setupURL := strings.TrimRight(managementURL, "/") + "/github/setup?state=" + url.QueryEscape(attempt.State)
-		fmt.Fprintln(opts.Out, "Open this secure setup link:", setupURL)
-		fmt.Fprintln(opts.Out, "Approve App creation and repository access in GitHub. This command will continue automatically.")
-	}
 	result, err := waitResult(ctx, clients.SSM, attempt.State, !expired)
 	var invalid *Error
 	if errors.As(err, &invalid) && invalid.Reason == "result_invalid" {
@@ -218,19 +204,17 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if admin.ID <= 0 {
 		return fail("admin_invalid", "The approved GitHub administrator identity is missing", nil)
 	}
-	if _, err = management.ConfigureGeneratedOwner(ctx, clients.SSM, admin, result.ClientID, result.ClientSecret); err != nil {
+	if err = management.ConfigureGeneratedOwner(ctx, clients.SSM, admin, result.ClientID, result.ClientSecret); err != nil {
 		return fail("management_config_failed", "configure management sign-in: "+err.Error(), err)
 	}
 	if err = putSameOrNew(ctx, clients.SSM, path(attempt.State, "ready"), "onboarding ready marker", result.Slug, ssmtypes.ParameterTypeString); err != nil {
 		return err
 	}
-	fmt.Fprintln(opts.Out, "If the browser was closed, install the App here: https://github.com/apps/"+result.Slug+"/installations/new")
-	fmt.Fprintln(opts.Out, "App credentials secured. In GitHub, install the App and choose at least one repository.")
 	installationID, err := api.waitInstallation(ctx, attempt)
 	if err != nil {
 		return err
 	}
-	if err = updateConnection(ctx, clients.CFN, stack, result.ID, installationID, opts.Out); err != nil {
+	if err = updateConnection(ctx, clients.CFN, stack, result.ID, installationID); err != nil {
 		return err
 	}
 	if err = verifyConnection(ctx, clients.CFN, result.ID, installationID); err != nil {
@@ -239,7 +223,6 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if err = cleanupAttempt(ctx, clients.SSM, attempt.State, connectedCleanupFailure); err != nil {
 		return err
 	}
-	fmt.Fprintf(opts.Out, "GitHub connected as %s. Management: %s\n", result.Slug, managementURL)
 	return nil
 }
 
@@ -270,12 +253,12 @@ func failedAttemptRecovery(state, slug string) string {
 	if slug != "" {
 		app = "GitHub App " + slug
 	}
-	return fmt.Sprintf("delete the attempt's parameters under %s%s… in this order: result, complete, ready, failed, conversion, then request last, delete %s in GitHub settings if it is unused, then rerun this command to start a new attempt", Prefix, attemptID(state), app)
+	return fmt.Sprintf("delete the attempt's parameters under %s%s… in this order: result, complete, ready, failed, conversion, then request last, delete %s in GitHub settings if it is unused, then resume the saved browser setup to start a new attempt", Prefix, attemptID(state), app)
 }
 
 // connectedCleanupFailure is the message of a cleanup that fails after the
 // connection succeeded; its format receives the AWS error code.
-const connectedCleanupFailure = "GitHub is connected, but temporary onboarding data cleanup failed (%s); rerun this command"
+const connectedCleanupFailure = "GitHub is connected, but temporary onboarding data cleanup failed (%s); resume the saved browser setup"
 
 // cleanupAttempt deletes an attempt's parameters; format is the failure
 // message, which receives the sanitized AWS error code.
@@ -298,7 +281,7 @@ func deleteAttemptParameters(ctx context.Context, p ConnectParameters, state str
 
 // expiredAttemptGrace is how long past its expiry an attempt without GitHub's
 // result is kept. The handler checks expiry only when a callback starts and
-// stores the result seconds later, and this CLI's clock can run ahead of the
+// stores the result seconds later, and the worker's clock can run ahead of the
 // handler's; the grace keeps removal clear of a callback still in flight.
 const expiredAttemptGrace = time.Hour
 
@@ -308,7 +291,7 @@ const expiredAttemptGrace = time.Hour
 // listing found (complete, then request), never result, ready or failed: a
 // result a late callback stores after the listing survives, and the next run
 // reports that attempt instead of creating a second App. A failed delete is
-// logged and does not block the command; the next run retries it.
+// logged and does not block the worker; the next run retries it.
 func removeExpiredAttempts(ctx context.Context, p ConnectParameters, expired []*storedAttempt) {
 	for _, a := range expired {
 		attrs := []any{"state_digest", stateDigest(a.state), "owner", a.request.Owner, "owner_type", a.request.OwnerType}
@@ -325,6 +308,9 @@ func removeExpiredAttempts(ctx context.Context, p ConnectParameters, expired []*
 }
 
 func newRequest(opts ConnectOptions, managementURL, webhookURL string, now time.Time) (Request, error) {
+	if opts.OwnerID <= 0 || opts.AdminID <= 0 {
+		return Request{}, fail("identity_invalid", "approved numeric GitHub owner and administrator identities are required", nil)
+	}
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return Request{}, fail("identity_unavailable", "secure onboarding identity could not be generated", err)
@@ -337,7 +323,7 @@ func newRequest(opts ConnectOptions, managementURL, webhookURL string, now time.
 		ownerLabel = ownerLabel[:30]
 	}
 	name := "MAR " + ownerLabel
-	return Request{State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, OwnerID: opts.OwnerID, Admin: opts.Admin, AdminID: opts.AdminID, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}, nil
+	return Request{RecoveryURL: strings.TrimRight(opts.RecoveryURL, "/"), LifecycleURL: strings.TrimRight(opts.LifecycleURL, "/"), State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, OwnerID: opts.OwnerID, Admin: opts.Admin, AdminID: opts.AdminID, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}, nil
 }
 
 // storedAttempt is one onboarding state's parameters as found in SSM.
@@ -363,8 +349,8 @@ func (a storedAttempt) label() string {
 	return strings.Join(parts, ", ")
 }
 
-// resumeAttempt returns the one onboarding attempt this command may continue.
-// Besides unexpired requests, the AWS-authorized CLI resumes an expired request
+// resumeAttempt returns the one onboarding attempt the worker may continue.
+// Besides unexpired requests, the AWS-authorized worker resumes an expired request
 // that already holds GitHub's result or ready marker: that App exists, and a
 // new request would invite a second one. It never allows a new request while
 // any attempt holds credentials. The unauthenticated handler routes still
@@ -375,7 +361,7 @@ func resumeAttempt(ctx context.Context, p ConnectParameters, owner, ownerType, a
 	for {
 		out, err := p.GetParametersByPath(ctx, &ssm.GetParametersByPathInput{Path: aws.String(Prefix), Recursive: aws.Bool(true), WithDecryption: aws.Bool(true), NextToken: token})
 		if err != nil {
-			return Request{}, awsFailure(ctx, "attempts_unreadable", "SSM", "GetParametersByPath", "onboarding attempts", err, "existing GitHub onboarding attempts could not be inspected (%s); rerun this command")
+			return Request{}, awsFailure(ctx, "attempts_unreadable", "SSM", "GetParametersByPath", "onboarding attempts", err, "existing GitHub onboarding attempts could not be inspected (%s); resume the saved browser setup")
 		}
 		for _, parameter := range out.Parameters {
 			state, kind, ok := strings.Cut(strings.TrimPrefix(aws.ToString(parameter.Name), Prefix), "/")
@@ -482,14 +468,14 @@ func waitResult(ctx context.Context, p ConnectParameters, state string, wait boo
 			return result, nil
 		}
 		if err != nil && !parameterNotFound(err) {
-			return Result{}, awsFailure(ctx, "result_unreadable", "SSM", "GetParameter", "onboarding result", err, "GitHub onboarding result could not be read (%s); rerun this command")
+			return Result{}, awsFailure(ctx, "result_unreadable", "SSM", "GetParameter", "onboarding result", err, "GitHub onboarding result could not be read (%s); resume the saved browser setup")
 		}
 		if !wait {
 			return Result{}, fail("attempt_result_missing", "the earlier GitHub onboarding attempt has no stored App result to resume; inspect the existing GitHub App and saved AWS state before abandoning it; "+failedAttemptRecovery(state, ""), nil)
 		}
 		select {
 		case <-ctx.Done():
-			return Result{}, fail("local_wait_interrupted", "local wait interrupted; rerun the same command to resume", ctx.Err())
+			return Result{}, fail("local_wait_interrupted", "local wait interrupted; resume the saved browser setup", ctx.Err())
 		case <-time.After(3 * time.Second):
 		}
 	}
@@ -506,11 +492,11 @@ func putSameOrNew(ctx context.Context, p ConnectParameters, name, label, value s
 		return fail("parameter_conflict", fmt.Sprintf("parameter %s already contains different configuration; refusing to overwrite it", label), nil)
 	}
 	if err != nil && !parameterNotFound(err) {
-		return awsFailure(ctx, "parameter_unreadable", "SSM", "GetParameter", label, err, "inspect "+label+" failed (%s); rerun this command")
+		return awsFailure(ctx, "parameter_unreadable", "SSM", "GetParameter", label, err, "inspect "+label+" failed (%s); resume the saved browser setup")
 	}
 	_, err = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(name), Type: kind, Value: aws.String(value), Overwrite: aws.Bool(false)})
 	if err != nil {
-		return awsFailure(ctx, "parameter_store_failed", "SSM", "PutParameter", label, err, "store "+label+" failed (%s); rerun this command")
+		return awsFailure(ctx, "parameter_store_failed", "SSM", "PutParameter", label, err, "store "+label+" failed (%s); resume the saved browser setup")
 	}
 	return nil
 }
@@ -534,7 +520,7 @@ func missingCanonical(ctx context.Context, p ConnectParameters) (missing []strin
 	for _, name := range canonicalParameters {
 		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
 		if err != nil && !parameterNotFound(err) {
-			return nil, "", awsFailure(ctx, "credentials_unreadable", "SSM", "GetParameter", name, err, "GitHub credential parameters could not be read (%s); rerun this command")
+			return nil, "", awsFailure(ctx, "credentials_unreadable", "SSM", "GetParameter", name, err, "GitHub credential parameters could not be read (%s); resume the saved browser setup")
 		}
 		if err != nil || out == nil || out.Parameter == nil || aws.ToString(out.Parameter.Value) == "" {
 			missing = append(missing, name)
@@ -558,7 +544,7 @@ func repairSteps(missing []string) string {
 		case WebhookSecretParameter:
 			steps = append(steps, "set a new webhook secret in the App's GitHub settings and store the same value as SecureString "+name)
 		case management.ConfigParameter:
-			steps = append(steps, "run mar access configure with the App's client ID and a new client secret to restore "+name)
+			steps = append(steps, "have the AWS operator repair the existing App's OAuth configuration in "+name)
 		}
 	}
 	return strings.Join(steps, "; ")
@@ -571,7 +557,7 @@ func presentCanonical(ctx context.Context, p ConnectParameters) ([]string, error
 	for _, name := range canonicalParameters {
 		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name)})
 		if err != nil && !parameterNotFound(err) {
-			return nil, awsFailure(ctx, "credentials_uncheckable", "SSM", "GetParameter", name, err, "GitHub credential parameters could not be checked (%s); rerun this command")
+			return nil, awsFailure(ctx, "credentials_uncheckable", "SSM", "GetParameter", name, err, "GitHub credential parameters could not be checked (%s); resume the saved browser setup")
 		}
 		if err == nil && out != nil && out.Parameter != nil {
 			present = append(present, name)
@@ -584,9 +570,9 @@ func presentCanonical(ctx context.Context, p ConnectParameters) ([]string, error
 // exist on an unconnected stack, naming them and the exact next step.
 func credentialsWithoutAttempt(present []string) error {
 	if len(present) == 1 && present[0] == management.ConfigParameter {
-		return fail("credentials_without_attempt", "management sign-in parameter "+management.ConfigParameter+" exists but no GitHub App is connected; it was written by mar access configure, which configures management sign-in only. Delete it (aws ssm delete-parameter --name "+management.ConfigParameter+"), then rerun mar github connect", nil)
+		return fail("credentials_without_attempt", "management sign-in parameter "+management.ConfigParameter+" exists but no GitHub App is connected; management OAuth alone does not connect an App. Preserve it and inspect browser setup diagnostics before repairing the connection", nil)
 	}
-	return fail("credentials_without_attempt", "GitHub credentials ("+strings.Join(present, ", ")+") exist but the MultiAgentReviewer stack is not connected and no onboarding attempt can resume; do not create another App. If they belong to an App you still use, set the stack's GitHubAppId and GitHubInstallationId to its values; otherwise delete these parameters, then rerun mar github connect (see GitHub connection recovery in docs/installation.md)", nil)
+	return fail("credentials_without_attempt", "GitHub credentials ("+strings.Join(present, ", ")+") exist but the MultiAgentReviewer stack is not connected and no onboarding attempt can resume; do not create another App. Preserve the App, stored credentials and stack; inspect browser setup diagnostics before repairing the connection (see GitHub connection recovery in docs/installation.md)", nil)
 }
 
 func loadOwnedStack(ctx context.Context, c CloudFormation, bundleID string) (*cfntypes.Stack, error) {
@@ -750,6 +736,9 @@ type installation struct {
 }
 
 func (a appAPI) waitInstallation(ctx context.Context, request Request) (int64, error) {
+	if request.OwnerID <= 0 || request.AdminID <= 0 {
+		return 0, fail("identity_invalid", "approved numeric GitHub owner and administrator identities are required", nil)
+	}
 	for {
 		token, err := a.jwt()
 		if err != nil {
@@ -762,7 +751,7 @@ func (a appAPI) waitInstallation(ctx context.Context, request Request) (int64, e
 				return 0, err
 			}
 			for i := range installs {
-				if installs[i].Account.Type == request.OwnerType && ((request.OwnerID > 0 && installs[i].Account.ID == request.OwnerID) || (request.OwnerID == 0 && strings.EqualFold(installs[i].Account.Login, request.Owner))) {
+				if installs[i].Account.Type == request.OwnerType && installs[i].Account.ID == request.OwnerID {
 					if match != nil {
 						return 0, fail("installation_ambiguous", "multiple matching GitHub App installations found", nil)
 					}
@@ -784,7 +773,7 @@ func (a appAPI) waitInstallation(ctx context.Context, request Request) (int64, e
 		}
 		select {
 		case <-ctx.Done():
-			return 0, fail("local_wait_interrupted", "local wait interrupted; rerun the same command to resume", ctx.Err())
+			return 0, fail("local_wait_interrupted", "local wait interrupted; resume the saved browser setup", ctx.Err())
 		case <-time.After(4 * time.Second):
 		}
 	}
@@ -849,7 +838,7 @@ func (a appAPI) verifyRepositories(ctx context.Context, jwt string, i installati
 	return nil
 }
 
-func updateConnection(ctx context.Context, c CloudFormation, stack *cfntypes.Stack, appID, installationID int64, out io.Writer) error {
+func updateConnection(ctx context.Context, c CloudFormation, stack *cfntypes.Stack, appID, installationID int64) error {
 	params := make([]cfntypes.Parameter, 0, len(stack.Parameters))
 	for _, p := range stack.Parameters {
 		name := aws.ToString(p.ParameterKey)
@@ -864,20 +853,19 @@ func updateConnection(ctx context.Context, c CloudFormation, stack *cfntypes.Sta
 	}
 	_, err := c.UpdateStack(ctx, &cloudformation.UpdateStackInput{StackName: stack.StackName, UsePreviousTemplate: aws.Bool(true), Parameters: params, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}})
 	if err != nil {
-		return awsFailure(ctx, "connection_update_failed", "CloudFormation", "UpdateStack", "MultiAgentReviewer", err, "GitHub connection parameters could not be updated (%s); rerun this command")
+		return awsFailure(ctx, "connection_update_failed", "CloudFormation", "UpdateStack", "MultiAgentReviewer", err, "GitHub connection parameters could not be updated (%s); resume the saved browser setup")
 	}
 	last := ""
 	for {
 		current, loadErr := c.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: stack.StackName})
 		if loadErr != nil {
-			return awsFailure(ctx, "connection_update_uninspectable", "CloudFormation", "DescribeStacks", "MultiAgentReviewer", loadErr, "GitHub connection stack update could not be inspected (%s); rerun this command")
+			return awsFailure(ctx, "connection_update_uninspectable", "CloudFormation", "DescribeStacks", "MultiAgentReviewer", loadErr, "GitHub connection stack update could not be inspected (%s); resume the saved browser setup")
 		}
 		if len(current.Stacks) != 1 {
 			return fail("connection_update_uninspectable", "GitHub connection stack update could not be inspected", nil)
 		}
 		status := stackStatusLabel(current.Stacks[0].StackStatus)
 		if status != last {
-			fmt.Fprintln(out, "MultiAgentReviewer", status)
 			slog.InfoContext(ctx, "stack_status", "stack", "MultiAgentReviewer", "stack_id", aws.ToString(current.Stacks[0].StackId), "status", status, "operation", "github_connection_update")
 			last = status
 		}
@@ -886,7 +874,7 @@ func updateConnection(ctx context.Context, c CloudFormation, stack *cfntypes.Sta
 			return nil
 		case cfntypes.StackStatusUpdateInProgress, cfntypes.StackStatusUpdateCompleteCleanupInProgress, cfntypes.StackStatusUpdateRollbackInProgress, cfntypes.StackStatusUpdateRollbackCompleteCleanupInProgress:
 		case cfntypes.StackStatusUpdateRollbackComplete:
-			return fail("connection_update_rolled_back", "GitHub connection stack update rolled back; inspect CloudFormation events, correct the cause, and rerun this command to resume", nil)
+			return fail("connection_update_rolled_back", "GitHub connection stack update rolled back; inspect CloudFormation events, correct the cause, and resume the saved browser setup", nil)
 		default:
 			return fail("connection_update_failed_state", fmt.Sprintf("GitHub connection stack update ended in %s", status), nil)
 		}
@@ -912,7 +900,7 @@ func stackStatusLabel(status cfntypes.StackStatus) string {
 func verifyConnection(ctx context.Context, c CloudFormation, appID, installationID int64) error {
 	out, err := c.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
 	if err != nil {
-		return awsFailure(ctx, "connection_unverified", "CloudFormation", "DescribeStacks", "MultiAgentReviewer", err, "updated GitHub connection could not be verified (%s); rerun this command")
+		return awsFailure(ctx, "connection_unverified", "CloudFormation", "DescribeStacks", "MultiAgentReviewer", err, "updated GitHub connection could not be verified (%s); resume the saved browser setup")
 	}
 	if len(out.Stacks) != 1 {
 		return fail("connection_unverified", "updated GitHub connection could not be verified", nil)

@@ -1,13 +1,11 @@
 package install
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"strings"
 
@@ -16,11 +14,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
-	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -98,29 +93,24 @@ func prefixed(target string, err error) error {
 var accountPattern = regexp.MustCompile(`^[0-9]{12}$`)
 
 type Options struct {
-	Profile, Region, Account string
-	Yes                      bool
-	bootstrap, browser       bool
+	LifecycleTemplateBucket string
+	Region, Account         string
 }
 
 func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
 	if !accountPattern.MatchString(opts.Account) {
-		return aws.Config{}, fail("invalid_arguments", "--account must explicitly name the expected 12-digit AWS account", nil)
+		return aws.Config{}, fail("invalid_arguments", "the expected 12-digit AWS account must be explicit", nil)
 	}
 	if !regexp.MustCompile(`^[a-z]{2}-[a-z]+-[0-9]+$`).MatchString(opts.Region) {
-		return aws.Config{}, fail("invalid_arguments", "--region must name an AWS region", nil)
+		return aws.Config{}, fail("invalid_arguments", "an AWS region must be explicit", nil)
 	}
-	load := []func(*config.LoadOptions) error{config.WithRegion(opts.Region)}
-	if opts.Profile != "" {
-		load = append(load, config.WithSharedConfigProfile(opts.Profile))
-	}
-	cfg, err := config.LoadDefaultConfig(ctx, load...)
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(opts.Region))
 	if err != nil {
-		return cfg, fail("aws_config_unavailable", "AWS configuration could not be loaded; check --profile and the shared AWS configuration", err)
+		return cfg, fail("aws_config_unavailable", "AWS configuration could not be loaded; check the AWS credential and region configuration", err)
 	}
 	identity, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 	if err != nil {
-		return cfg, awsFailure(ctx, "aws_identity_unverified", "AWS identity could not be verified; for SSO use aws sso login --profile <profile> --use-device-code --no-browser", "STS", "GetCallerIdentity", "caller", err)
+		return cfg, awsFailure(ctx, "aws_identity_unverified", "AWS identity could not be verified; check the browser setup credentials", "STS", "GetCallerIdentity", "caller", err)
 	}
 	if actual := aws.ToString(identity.Account); actual != opts.Account {
 		if !accountPattern.MatchString(actual) {
@@ -134,21 +124,18 @@ func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
 	return cfg, nil
 }
 
-func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.Writer) error {
+// BrowserPhase installs or resumes the exact browser setup release. Existing
+// installations use the independent guarded lifecycle for upgrades.
+func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) error {
 	cfg, err := AWSConfig(ctx, opts)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Release %s → AWS account %s, region %s\n", b.Version, opts.Account, opts.Region)
 	cfnClient := cloudformation.NewFromConfig(cfg)
-	runtime := &releaseCloud{updateAPI: cfnClient, resources: cfnClient, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), sender: sqs.NewFromConfig(cfg), receipts: &artifacts.S3{Client: s3.NewFromConfig(cfg)}}
-	var cfn cloudFormationAPI = runtime
-	if opts.browser {
-		cfn = &bootstrapCloud{releaseCloud: runtime, release: b.ID(), template: b.BootstrapTemplate}
-	}
+	cfn := &bootstrapCloud{updateAPI: cfnClient, resources: cfnClient, release: b.ID(), template: b.BootstrapTemplate}
 	applicationID := b.ID()
 	template := b.ApplicationTemplate
-	if opts.bootstrap {
+	if bootstrap {
 		if len(b.BootstrapTemplate) == 0 {
 			return fail("bootstrap_unavailable", "release has no browser bootstrap template", nil)
 		}
@@ -183,10 +170,10 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if err != nil {
 		return err
 	}
-	if opts.browser && !opts.bootstrap && existing != nil && releaseID(existing) != b.ID() && releaseID(existing) != b.ID()+"-bootstrap" {
+	if !bootstrap && existing != nil && releaseID(existing) != b.ID() && releaseID(existing) != b.ID()+"-bootstrap" {
 		return fail("browser_release_mismatch", "browser completion cannot replace a different installed release; use the guarded update process", nil)
 	}
-	if opts.bootstrap && existing != nil && releaseID(existing) != applicationID {
+	if bootstrap && existing != nil && releaseID(existing) != applicationID {
 		return fail("bootstrap_existing_installation", "browser bootstrap cannot replace an existing installation or another release; use the existing dashboard or guarded update", nil)
 	}
 	if existing != nil {
@@ -195,24 +182,14 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		}
 	}
 	if existing != nil && assetsStack != nil && releaseID(assetsStack) == b.ID() && (releaseID(existing) == applicationID || updating(existing)) {
-		outputs, waitErr := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, applicationID, out)
+		outputs, waitErr := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, applicationID)
 		if waitErr != nil {
 			return waitErr
 		}
-		if err = phaseOutputs(outputs, opts.bootstrap); err != nil {
+		if err = phaseOutputs(outputs, bootstrap); err != nil {
 			return err
 		}
-		fmt.Fprintln(out, "This exact release is already installed.")
-		printInstallNextSteps(out, opts, outputs, existing)
 		return nil
-	}
-	// Reject unsupported ordinary updates before changing assets or copying
-	// images. Browser completion intentionally begins with a partial bootstrap
-	// inventory, and has its own exact-release checks above.
-	if existing != nil && !opts.browser && releaseID(existing) != applicationID {
-		if _, err := runtime.inventory(ctx, existing); err != nil {
-			return err
-		}
 	}
 	if existing == nil {
 		quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
@@ -223,12 +200,9 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 			return fail("lambda_quota_insufficient", "Lambda needs at least 10 available unreserved concurrency slots; verify regional capacity before retrying (no resources created)", nil)
 		}
 	}
-	if existing == nil {
-		fmt.Fprintln(out, "MAR shares Lambda capacity with other account functions. Background status work can queue; an optional concurrency quota increase improves throughput.")
-	}
 	var sourceAuth authn.Authenticator
 	sourceRepository := ""
-	if opts.browser && !opts.bootstrap {
+	if !bootstrap {
 		if assetsStack == nil {
 			return fail("image_cache_missing", "browser completion requires its existing asset storage", nil)
 		}
@@ -258,7 +232,6 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	}
 	images := map[string]v1.Image{}
 	for _, target := range Targets {
-		fmt.Fprintln(out, "Checking release image", target)
 		source := b.Images[target]
 		if sourceRepository != "" {
 			source = sourceRepository + "@" + strings.Split(source, "@")[1]
@@ -268,19 +241,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 			return prefixed(target, err)
 		}
 	}
-	if existing == nil {
-		fmt.Fprintln(out, "This creates private S3/ECR storage, a VPC, EFS, Aurora, DynamoDB authentication storage, Fargate task definitions, workflows, and Lambda functions. AWS usage/storage charges apply. No GitHub or provider accounts are connected.")
-	} else {
-		fmt.Fprintln(out, "This updates the existing MAR installation using inspected CloudFormation change sets. Existing GitHub configuration and stored credentials are preserved. Resource removal and persistent-resource replacement are refused. Application updates stop ongoing reviews, fixtures, and login tasks. Set reserved concurrency to 0 on the Webhook and Management Lambda functions and pause CLI starts until installation and interruption reporting finish; Management also admits automatic model catalog refreshes. Verify the change sets leave both reserved-concurrency settings unchanged; otherwise arrange a maintenance plan that keeps admission disabled throughout the update. AWS usage/storage charges apply.")
-	}
-	if !opts.Yes {
-		fmt.Fprintf(out, "Type %s to install into this account: ", opts.Account)
-		response, err := bufio.NewReader(in).ReadString('\n')
-		if err != nil || strings.TrimSpace(response) != opts.Account {
-			return fail("installation_not_confirmed", "installation not confirmed; no resources created", nil)
-		}
-	}
-	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate))}, b.ID(), out)
+	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate))}, b.ID())
 	if err != nil {
 		return err
 	}
@@ -306,9 +267,24 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		return err
 	}
 	for _, target := range Targets {
-		fmt.Fprintln(out, "Copying image to destination ECR:", target)
 		if err = copyImage(ctx, images[target], expectedURI+":"+b.Version+"-"+target, destinationAuth); err != nil {
 			return prefixed(target, err)
+		}
+	}
+	if bootstrap && len(b.LifecycleTemplate) > 0 {
+		existingLifecycle, inspectErr := findStack(ctx, cfn, "MultiAgentReviewerLifecycle")
+		if inspectErr != nil {
+			return inspectErr
+		}
+		if existingLifecycle != nil && releaseID(existingLifecycle) != b.ID() {
+			return fail("lifecycle_exists", "independent lifecycle controls already exist for another release; preserve them and resume the original setup", nil)
+		}
+		templateURL, e := retainInitialTemplate(ctx, s3.NewFromConfig(cfg), opts.LifecycleTemplateBucket, opts.Account, opts.Region, b.ID(), b.LifecycleTemplate)
+		if e != nil {
+			return e
+		}
+		if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: []cfntypes.Parameter{{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])}, {ParameterKey: aws.String("ControllerDigest"), ParameterValue: aws.String(strings.Split(b.Images["management"], "@")[1])}}, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID()); err != nil {
+			return err
 		}
 	}
 	key := "releases/" + applicationID + "/application.json"
@@ -322,19 +298,13 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		StackName:   aws.String("MultiAgentReviewer"),
 		TemplateURL: aws.String(fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", assets["Bucket"], opts.Region, key)),
 		Parameters:  parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam},
-	}, applicationID, out)
+	}, applicationID)
 	if err != nil {
 		return err
 	}
-	if err = phaseOutputs(outputs, opts.bootstrap); err != nil {
+	if err = phaseOutputs(outputs, bootstrap); err != nil {
 		return err
 	}
-	if existing == nil {
-		fmt.Fprintln(out, "Infrastructure installed. GitHub and provider onboarding are not configured.")
-	} else {
-		fmt.Fprintln(out, "Infrastructure updated. Existing GitHub configuration and stored credentials were preserved; run verification to check the updated installation.")
-	}
-	printInstallNextSteps(out, opts, outputs, existing)
 	return nil
 }
 
@@ -352,28 +322,6 @@ func ecrAuthenticator(authorization *ecr.GetAuthorizationTokenOutput) (authn.Aut
 		return nil, fail("ecr_authorization_invalid", "invalid ECR authorization", nil)
 	}
 	return authn.FromConfig(authn.AuthConfig{Username: username, Password: password}), nil
-}
-
-func printInstallNextSteps(out io.Writer, opts Options, outputs map[string]string, existing *cfntypes.Stack) {
-	fmt.Fprintln(out, "Management:", outputs["ManagementUrl"])
-	configured := map[string]bool{}
-	if existing != nil {
-		for _, p := range existing.Parameters {
-			configured[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue) != "" && aws.ToString(p.ParameterValue) != "0"
-		}
-	}
-	if !configured["GitHubAppId"] || !configured["GitHubInstallationId"] {
-		fmt.Fprintf(out, "Connect GitHub:\n  mar github connect --organization <github-org> --admin <github-user> --account %s --region %s", opts.Account, opts.Region)
-		if opts.Profile != "" {
-			fmt.Fprintf(out, " --profile %s", opts.Profile)
-		}
-		fmt.Fprintln(out)
-	}
-	fmt.Fprintf(out, "Verify: mar verify --account %s --region %s", opts.Account, opts.Region)
-	if opts.Profile != "" {
-		fmt.Fprintf(out, " --profile %s", opts.Profile)
-	}
-	fmt.Fprintln(out)
 }
 
 func applicationStorageParameters(existing *cfntypes.Stack, assets map[string]string) ([]cfntypes.Parameter, error) {

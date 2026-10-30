@@ -5,6 +5,7 @@
 - [Product overview](README.md)
 - [Documentation guide](docs/README.md)
 - [Installation and updates](docs/installation.md)
+- [Browser upgrades and independent recovery](docs/browser-upgrades.md)
 - [Architecture](docs/architecture.md)
 - [Development and releases](docs/development.md)
 - [Diagnostics](docs/review-evidence.md)
@@ -23,7 +24,6 @@
 
 | Location                                      | Responsibility                                                              |
 | --------------------------------------------- | --------------------------------------------------------------------------- |
-| [cmd/mar](cmd/mar/)                           | Packaged installer, GitHub connection, access recovery, hosted verification |
 | [cmd/reviewer](cmd/reviewer/)                 | Local orchestration, container stages, native diagnostics, hosted commands  |
 | [cmd/management](cmd/management/)             | Hosted dashboard entrypoint                                                 |
 | [internal/management](internal/management/)   | GitHub sign-in, account connections, reviewer settings, access management   |

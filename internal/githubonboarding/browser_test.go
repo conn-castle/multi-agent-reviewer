@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -645,24 +644,14 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 			t.Fatalf("a finished run was shown as stopped setup: %d %s", w.Code, body)
 		}
 	})
-	for _, browser := range []bool{false, true} {
-		t.Run(fmt.Sprintf("GitHub link, browser=%t", browser), func(t *testing.T) {
-			p := attempt(t, path(state, "request"))
-			target := setupURL(state, browser)
-			w := httptest.NewRecorder()
-			Handler{Parameters: p, Now: func() time.Time { return now }, Status: running}.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example"+target, nil))
-			body := w.Body.String()
-			if p.then != nil || strings.Contains(body, `name="manifest"`) || strings.Contains(body, "settings/apps/new") {
-				t.Fatalf("an old GitHub link re-offered App creation during cleanup: %d %s", w.Code, body)
-			}
-			if browser && (w.Code != 303 || w.Header().Get("Location") != "/setup") {
-				t.Fatalf("browser link did not return to installation status: %d %v", w.Code, w.Header())
-			}
-			if !browser && (w.Code != 200 || !strings.Contains(body, "GitHub App saved")) {
-				t.Fatalf("CLI link did not report the saved App: %d %s", w.Code, body)
-			}
-		})
-	}
+	t.Run("GitHub link during cleanup", func(t *testing.T) {
+		p := attempt(t, path(state, "request"))
+		w := httptest.NewRecorder()
+		Handler{Parameters: p, Now: func() time.Time { return now }, Status: running}.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example"+setupURL(state), nil))
+		if p.then != nil || w.Code != 303 || w.Header().Get("Location") != "/setup" || strings.Contains(w.Body.String(), `name="manifest"`) {
+			t.Fatalf("saved link re-offered creation or lost canonical progress during cleanup: %d %s", w.Code, w.Body.String())
+		}
+	})
 	// A page can also read the attempt mid-conversion (claimed, nothing
 	// saved yet) while the callback and installer save the credentials and
 	// clean up. Whatever it observed, its last read before offering creation
@@ -695,10 +684,10 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 			t.Fatalf("a conversion in flight re-offered App creation: %d %s", w.Code, body)
 		}
 	})
-	t.Run("CLI link, credentials saved and cleaned up after their read", func(t *testing.T) {
+	t.Run("saved link, credentials saved and cleaned up after their read", func(t *testing.T) {
 		p := inFlight(t)
 		w := httptest.NewRecorder()
-		Handler{Parameters: p, Now: func() time.Time { return now }}.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example"+setupURL(state, false), nil))
+		Handler{Parameters: p, Now: func() time.Time { return now }}.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example"+setupURL(state), nil))
 		if body := w.Body.String(); p.then != nil || strings.Contains(body, `name="manifest"`) || strings.Contains(body, "settings/apps/new") {
 			t.Fatalf("a conversion in flight re-offered App creation: %d %s", w.Code, body)
 		}

@@ -146,11 +146,11 @@ No public redistribution clearance is established for these pinned binaries:
 
 | Component | Exact version | Evidence gap |
 | --- | --- | --- |
-| Claude | 2.1.312 | [Upstream license](https://github.com/anthropics/claude-code/blob/main/LICENSE.md) reserves rights; access/use under [commercial terms](https://www.anthropic.com/legal/commercial-terms) does not establish permission to republish the binary. |
-| Antigravity | 1.4.9-4962164969177088 | [Product terms](https://antigravity.google/terms) have not established public binary redistribution rights. Gemini CLI's license is not this binary's license. |
+| Claude | 2.1.314 | [Upstream license](https://github.com/anthropics/claude-code/blob/main/LICENSE.md) reserves rights; access/use under [commercial terms](https://www.anthropic.com/legal/commercial-terms) does not establish permission to republish the binary. |
+| Antigravity | 1.4.11-5180209989812224 | [Product terms](https://antigravity.google/terms) have not established public binary redistribution rights. Gemini CLI's license is not this binary's license. |
 | Grok | 1.0.70 | [xAI terms](https://x.ai/legal/terms-of-service) and download access do not establish redistribution clearance. |
 | Muse | 1.4.14-R7309.1 | A product announcement/download is insufficient; obtain actual applicable binary license or written permission. |
-| Codex | 0.165.0 | Audit the pinned package's license, bundled dependencies and required notices. No completed exact-package audit is asserted. |
+| Codex | 0.166.0 | Audit the pinned package's license, bundled dependencies and required notices. No completed exact-package audit is asserted. |
 | Agent Layer / gh | al 1.1.0 / gh 2.103.3 | Audit exact released artifacts and ship applicable licenses/notices, including dependencies. No completed audit is asserted. |
 
 The RDS certificate bundle, base images and installed Debian packages are also
@@ -168,7 +168,7 @@ or binary behavior change and does not select that alternative automatically.
 
 ## Transfer, authentication and evidence
 
-The CLI and browser worker use the customer's AWS credential chain for
+The internal browser worker uses the customer's AWS credential chain for
 `ecr-public:GetAuthorizationToken` and `sts:GetServiceBearerToken`, calling ECR
 Public in **us-east-1** regardless of deployment region. Failure is actionable;
 there is no anonymous or GitHub-token fallback. Authorization tokens expire in

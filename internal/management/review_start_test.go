@@ -210,8 +210,8 @@ func TestWorkspaceFrozenStartConfirmsAfterPullClosesOrGitHubFails(t *testing.T) 
 			t.Fatal("retry changed the frozen execution input or name")
 		}
 	}
-	if len(cloud.starts) != 3 {
-		t.Fatalf("expected one start attempt per request, got %d", len(cloud.starts))
+	if len(cloud.starts) != 1 {
+		t.Fatalf("confirming an existing frozen workflow retried native start: %d", len(cloud.starts))
 	}
 }
 
@@ -292,7 +292,7 @@ func TestWorkspaceNewStartUsesSnapshotReadinessAndFrozenReplayDoesNot(t *testing
 	frozen := *cloud.starts[0].Input
 	setAccountConnection(t, f, "unlinked")
 	code, _, body = post(form(request))
-	if code != 200 || len(cloud.starts) != 2 || *cloud.starts[1].Input != frozen || *cloud.starts[1].Name != *cloud.starts[0].Name {
+	if code != 200 || len(cloud.starts) != 1 || *cloud.starts[0].Input != frozen {
 		t.Fatalf("frozen replay after unlink: %d %s", code, body)
 	}
 	setAccountConnection(t, f, "connected")
@@ -301,14 +301,14 @@ func TestWorkspaceNewStartUsesSnapshotReadinessAndFrozenReplayDoesNot(t *testing
 	}
 	other := "62345678-1234-4234-8234-123456789abc"
 	code, _, body = post(form(other))
-	if code != 409 || !strings.Contains(body, "review_not_ready") || !strings.Contains(body, "Codex is required") || len(cloud.starts) != 2 {
+	if code != 409 || !strings.Contains(body, "review_not_ready") || !strings.Contains(body, "Codex is required") || len(cloud.starts) != 1 {
 		t.Fatalf("disconnected provider started a review: %d %s", code, body)
 	}
 	if _, err := f.store.Get(context.Background(), "review-start:"+userKey(f.config.Owner.ID), other); !errors.Is(err, ErrMissing) {
 		t.Fatalf("unready provider request recorded a start: %v", err)
 	}
 	code, _, body = post(form(request))
-	if code != 200 || len(cloud.starts) != 3 || *cloud.starts[2].Input != frozen {
+	if code != 200 || len(cloud.starts) != 1 || *cloud.starts[0].Input != frozen {
 		t.Fatalf("frozen replay after provider disconnect: %d %s", code, body)
 	}
 }

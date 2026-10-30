@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Build release binaries from already-published, digest-pinned images.
+// Package browser/internal release metadata from digest-pinned images.
 // This command never uploads artifacts or accesses an AWS account.
 // A failure is one JSON line on stderr: msg release_package_failed, a stable
 // reason, and a MAR-authored detail. Build tools keep their own output.
@@ -96,7 +96,7 @@ function main(args) {
   fs.mkdirSync(out); // Refuse to overwrite an earlier release build.
   const assembly = path.join(out, "assembly");
   run("cdk_synth_failed", "CDK synthesis of the release templates failed", process.execPath, ["node_modules/aws-cdk/bin/cdk", "synth",
-    "MarAssets", "MultiAgentReviewer", "--output", assembly,
+    "MarAssets", "MultiAgentReviewer", "MultiAgentReviewerLifecycle", "--output", assembly,
     "--no-version-reporting", "--no-path-metadata", "--no-asset-metadata", "--lookups", "false", "--quiet"], {
     cwd: path.join(root, "infrastructure"), stdio: "inherit",
   });
@@ -107,29 +107,11 @@ function main(args) {
   };
   checkImageParameters(bundle.application_template);
   bundle.bootstrap_template = bootstrapTemplate(bundle.application_template);
-  const source = fs.mkdtempSync(path.join(out, "build-"));
-  for (const entry of ["go.mod", "go.sum", "internal", "cmd/mar"]) {
-    fs.cpSync(path.join(root, entry), path.join(source, entry), { recursive: true });
-  }
+  bundle.lifecycle_template = JSON.parse(fs.readFileSync(path.join(assembly,"MultiAgentReviewerLifecycle.template.json"),"utf8"));
   const raw = JSON.stringify(bundle);
-  fs.writeFileSync(path.join(source, "internal/install/assets/release.json"), raw);
   fs.writeFileSync(path.join(out, "release.json"), raw);
-  const checksums = [];
-  for (const platform of ["linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"]) {
-    const [GOOS, GOARCH] = platform.split("/");
-    const dir = path.join(out, `${GOOS}-${GOARCH}`);
-    fs.mkdirSync(dir);
-    run("go_build_failed", `mar could not be built for ${GOOS}/${GOARCH}`, "go",
-      ["build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", "-o", path.join(dir, "mar"), "./cmd/mar"], {
-        cwd: source, env: { ...process.env, CGO_ENABLED: "0", GOOS, GOARCH }, stdio: "inherit",
-      });
-    const archive = `mar_${values.version}_${GOOS}_${GOARCH}.tar.gz`;
-    run("archive_failed", `${archive} could not be created`, "tar", ["-czf", path.join(out, archive), "-C", dir, "mar"], { stdio: "inherit" });
-    checksums.push(`${createHash("sha256").update(fs.readFileSync(path.join(out, archive))).digest("hex")}  ${archive}`);
-  }
-  checksums.push(`${createHash("sha256").update(raw).digest("hex")}  release.json`);
-  fs.writeFileSync(path.join(out, "checksums.txt"), checksums.join("\n") + "\n");
-  console.log(`Release archives and checksums: ${out}`);
+  fs.writeFileSync(path.join(out, "checksums.txt"), `${createHash("sha256").update(raw).digest("hex")}  release.json\n`);
+  console.log(`Release metadata and checksums: ${out}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

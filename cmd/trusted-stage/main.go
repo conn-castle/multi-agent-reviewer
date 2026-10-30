@@ -27,6 +27,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -52,14 +53,15 @@ func main() {
 	parameters := ssm.NewFromConfig(cfg)
 	mode := os.Getenv("MAR_HANDLER_MODE")
 	if mode == "prepare" || mode == "fixture-prepare" {
-		lambda.Start(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
+		lambda.Start(maintenance.Wrap(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
+			ctx = maintenance.WithParent(ctx, input.Execution)
 			check := trustedworkflow.Checker{API: workflows, Identity: input.Identity()}.Check
 			return handlePreparation(ctx, input, mode, "/tmp", store, check, func(root string) cloudstage.Host {
 				return cloudstage.Host{PrepareRoot: root, CapacityCheck: cloudstage.IsStorageExhausted, TokenRunner: func(token string) prepare.Runner { return scopedRunner(token, root, githubcli.Run) }, Mint: func(ctx context.Context, owner, repo string, _ bool) (string, error) {
 					return mintGitHubToken(ctx, parameters, owner, repo)
 				}}
 			})
-		})
+		}, cfg, os.Getenv("MAR_LIFECYCLE_TABLE")))
 		return
 	}
 	panic("invalid preparation handler mode")

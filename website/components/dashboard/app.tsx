@@ -1019,6 +1019,7 @@ function PullRequestPicker({
   const [selected, setSelected] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [accepted, setAccepted] = useState("");
   const startRequest = useRef<{ key: string; id: string } | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -1026,6 +1027,7 @@ function PullRequestPicker({
     const controller = new AbortController();
     setLoading(true);
     setSelected(null);
+    setAccepted("");
     setPulls([]);
     setError("");
     request<{ pulls: PullRequest[] }>(
@@ -1081,7 +1083,10 @@ function PullRequestPicker({
                   type="radio"
                   name="pull-request"
                   checked={selected === pr.number}
-                  onChange={() => setSelected(pr.number)}
+                  onChange={() => {
+                    setSelected(pr.number);
+                    setAccepted("");
+                  }}
                 />
                 <span>
                   <strong>{pr.title}</strong>
@@ -1094,6 +1099,7 @@ function PullRequestPicker({
             {!pulls.length && <p>No open pull requests in this repository.</p>}
           </fieldset>
         )}
+        {accepted && <p role="status">{accepted}</p>}
         <div className="modal-actions">
           <button
             className="button button-secondary"
@@ -1104,7 +1110,7 @@ function PullRequestPicker({
           </button>
           <button
             className="button button-primary"
-            disabled={!selected || starting}
+            disabled={!selected || starting || Boolean(accepted)}
             onClick={async () => {
               if (!selected) return;
               const key = repository + "#" + selected;
@@ -1113,14 +1119,19 @@ function PullRequestPicker({
               setStarting(true);
               setError("");
               try {
-                onStarted(
-                  await request<ReviewSummary>("/api/workspace/reviews/start", {
-                    csrf: workspace.csrf,
-                    repository,
-                    pull: String(selected),
-                    request: startRequest.current.id,
-                  }),
-                );
+                const result = await request<
+                  ReviewSummary | { queued: true; message: string }
+                >("/api/workspace/reviews/start", {
+                  csrf: workspace.csrf,
+                  repository,
+                  pull: String(selected),
+                  request: startRequest.current.id,
+                });
+                if ("queued" in result) {
+                  setAccepted(result.message);
+                } else {
+                  onStarted(result);
+                }
               } catch (e) {
                 setError(message(e));
               } finally {
@@ -1496,6 +1507,28 @@ function InstallationPage({
             {workspace.installed ? "Running" : "Installation in progress"}
           </Status>
         </div>
+        {workspace.update && (
+          <section aria-label="MAR update">
+            <h3>Update MAR</h3>
+            <p>
+              Installed {workspace.update.installed || "Status unavailable"} ·
+              Available {workspace.update.available || "No qualified update"}
+            </p>
+            <p>{workspace.update.pending} waiting review requests</p>
+            {workspace.update.blocker && (
+              <p role="status">{workspace.update.blocker}</p>
+            )}
+            {workspace.update.url && (
+              <a className="button secondary" href={workspace.update.url}>
+                {workspace.update.action || "View update status"}
+              </a>
+            )}
+            <p>
+              Update controls and recovery stay available on the independent
+              update page.
+            </p>
+          </section>
+        )}
         <p className="installation-ownership">
           This workspace runs in infrastructure you own. Repository access and
           provider credentials are managed in your AWS account.

@@ -267,9 +267,12 @@ The endpoint-only application template is derived from the canonical full
 template. It retains the same function, URL, role, log, auth-table and Outputs
 resource identities. Completion adds review infrastructure to that same stack.
 The installer keeps existing change-set safety checks. Its narrowly separated
-bootstrap transition verifies the exact deployed resource inventory before
-skipping interruption; a complete installation still requires normal guarded
-release interruption. Fresh installations require 10 available unreserved Lambda slots. Status work
+bootstrap transition verifies the exact release and deployed resource inventory
+immediately before executing completion. Setup refuses to replace a complete
+installation from another release; existing installations use the independent
+[browser update lifecycle](browser-upgrades.md), which drains active work and
+verifies backups before applying guarded changes. Fresh installations require
+10 available unreserved Lambda slots. Status work
 queues outside Lambda; other account functions share capacity, and a quota
 increase is optional for throughput. The bootstrap excludes deferred queue
 resources, environment and permissions.
@@ -582,8 +585,8 @@ refresh remains. A creation callback whose request expired or was
 removed cannot save GitHub's one-time credentials: it says so, links to the
 installation status, and asks the user to keep or delete the unsaved App rather
 than create another. An existing ready App links
-directly to repository approval. CLI onboarding links retain their explicit
-confirmation pages and installer guidance. A Resume from a
+directly to repository approval. Previously saved onboarding links retain their explicit
+confirmation pages and direct users to browser setup diagnostics. A Resume from a
 stale page while the
 workflow runs shows the running setup instead of starting work. After GitHub
 connects, **Continue →** opens the dashboard sign-in. **Finish setup** there starts
@@ -639,7 +642,7 @@ Cleanup shows account-specific manual instructions for stopping installation
 work, deleting its stacks and reviewing retained resources. It does not delete
 AWS resources. The owner explicitly acknowledges that responsibility before
 removing the saved MAR entry. The same guide remains available at its URL after
-removal, including on reload. Current CLI setups can select their AWS region to
+removal, including on reload. Older setups without saved AWS destination metadata can select their AWS region to
 find their resources without claiming MAR knows their AWS destination.
 
 Removal is owner-scoped, revision-checked and serialized with connection claims.
@@ -647,3 +650,13 @@ It cancels pending connections, removes membership and destination reservation,
 and retains a tombstone so old setup URLs, download grants and progress reports
 cannot revive the entry. Existing AWS resources, billing and trial history are
 unchanged. A fresh setup receives a new installation ID after deliberate cleanup.
+
+## Independent upgrades after setup
+
+Normal new installations also provision retained lifecycle controls and register
+their active and recovery callbacks in the same GitHub App. After the original
+account link is established, the MAR account receives the installed version and
+persistent update address. Both dashboards open the same customer-owned flow;
+only the numeric installation owner controls it. See [Browser upgrades and
+independent recovery](browser-upgrades.md). No legacy account is automatically
+adopted or retrofitted.

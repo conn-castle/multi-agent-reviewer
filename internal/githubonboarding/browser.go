@@ -107,7 +107,7 @@ type BrowserSetup struct {
 	Status     func(context.Context) (BuildStatus, error)
 	// Final serves the full management function after the final AWS update
 	// replaces bootstrap: the same progress view, read-only, until and after
-	// AWS reports completion. Installations without setup records (CLI) keep
+	// AWS reports completion. Installations without setup records keep
 	// going to the dashboard.
 	Final bool
 }
@@ -694,7 +694,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var status int
-			p.GitHub, status, err = onboarding.offer(r.Context(), req, true)
+			p.GitHub, status, err = onboarding.offer(r.Context(), req)
 			if err != nil && status >= 500 {
 				failed(err)
 				return
@@ -719,7 +719,6 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if icon && p.GitHub.InstallURL != "" {
 				// Setup authorization resumes the saved App's optional icon
 				// page, with this installation's approved identity.
-				p.GitHub.Browser = true
 				logResponse(http.StatusOK, "offer_icon")
 				onboarding.render(branding.WithInstallation(r.Context(), p.Identity.installation()), w, http.StatusOK, p.GitHub)
 				return

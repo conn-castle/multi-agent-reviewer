@@ -1,10 +1,8 @@
 package install
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,14 +20,14 @@ type updateCloud struct {
 	executions                       int
 	createErr, executeErr, deleteErr error
 	rollback, stale, pending         bool
-	staleAfterInterruption           bool
+	staleAfterInventory              bool
 	planStatus                       types.ChangeSetStatus
 	executionStatus                  types.ExecutionStatus
 	reason                           string
 	deletes                          int
 	afterExecute                     []types.Stack
 	inspectStack                     func(context.Context) error
-	interrupt                        func(context.Context) error
+	inventory                        func(context.Context) error
 	inspectCleanup                   func(context.Context)
 	pageErr                          error
 }
@@ -69,7 +67,7 @@ func newUpdateCloud() *updateCloud {
 	return &updateCloud{fakeCFN: fakeCFN{stack: &types.Stack{
 		StackName: aws.String("MultiAgentReviewer"), StackId: aws.String("stack-identity"),
 		StackStatus: types.StackStatusUpdateComplete, LastUpdatedTime: aws.Time(time.Unix(100, 0)),
-		Tags:       []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("old")}, {Key: aws.String("customer"), Value: aws.String("retained")}},
+		Tags:       []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("new-bootstrap")}, {Key: aws.String("customer"), Value: aws.String("retained")}},
 		Parameters: []types.Parameter{{ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("123")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("456")}, {ParameterKey: aws.String("ClaudeDigest"), ParameterValue: aws.String("old-digest")}},
 		Outputs:    []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://unchanged.example")}},
 	}}, pages: [][]types.Change{{resourceChange("Task", "AWS::ECS::TaskDefinition", types.ChangeActionModify, types.ReplacementTrue)}}}
@@ -133,10 +131,9 @@ func updateInput() *cloudformation.CreateStackInput {
 	return &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer"), TemplateBody: aws.String(`{"Resources":{}}`), Parameters: []types.Parameter{{ParameterKey: aws.String("ClaudeDigest"), ParameterValue: aws.String("new-digest")}}, Capabilities: []types.Capability{types.CapabilityCapabilityIam}}
 }
 
-func TestUpdatePreservesConfigurationAndRepeatsWithoutMutation(t *testing.T) {
+func TestBootstrapCompletionPreservesConfigurationAndRepeatsWithoutMutation(t *testing.T) {
 	f := newUpdateCloud()
-	var log bytes.Buffer
-	outputs, err := ensureStack(context.Background(), f, updateInput(), "new", &log)
+	outputs, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new")
 	if err != nil || outputs["ManagementUrl"] != "https://unchanged.example" {
 		t.Fatalf("update: %v %v", outputs, err)
 	}
@@ -161,7 +158,7 @@ func TestUpdatePreservesConfigurationAndRepeatsWithoutMutation(t *testing.T) {
 	if len(f.plan.Parameters) != 3 || len(f.plan.Tags) != 3 || aws.ToString(f.plan.Tags[2].Value) != "retained" {
 		t.Fatal("existing parameters/tags lost")
 	}
-	if _, err = ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err != nil || f.executions != 1 {
+	if _, err = ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err != nil || f.executions != 1 {
 		t.Fatalf("repeat: %v", err)
 	}
 }
@@ -183,7 +180,7 @@ func TestUpdateRejectsUnsafePlansIncludingLaterPages(t *testing.T) {
 	} {
 		f := newUpdateCloud()
 		f.pages = append(f.pages, []types.Change{bad})
-		if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.executions != 0 || releaseID(f.stack) != "old" {
+		if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err == nil || f.executions != 0 || releaseID(f.stack) != "new-bootstrap" {
 			t.Fatalf("unsafe update executed: %+v, err=%v", bad, err)
 		}
 		if f.deletes != 1 {
@@ -200,7 +197,7 @@ func TestMaintenanceConcurrencyChangesAreRefusedAndTheirPlansDeleted(t *testing.
 				change := resourceChange(id, "AWS::Lambda::Function", types.ChangeActionModify, types.ReplacementFalse)
 				change.ResourceChange.Details = []types.ResourceChangeDetail{{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeProperties, Name: aws.String(property)}}}
 				f.pages = [][]types.Change{{change}}
-				_, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard)
+				_, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new")
 				if property == "ReservedConcurrentExecutions" {
 					var typed *Error
 					if !errors.As(err, &typed) || typed.Reason != "change_set_unsafe" || f.executions != 0 || f.deletes != 1 {
@@ -218,7 +215,7 @@ func TestRejectedPlanDeletionFailureRemainsActionable(t *testing.T) {
 	f := newUpdateCloud()
 	f.pages = [][]types.Change{{resourceChange("History", "AWS::RDS::DBCluster", types.ChangeActionRemove, types.ReplacementFalse)}}
 	f.deleteErr = errors.New("private service response")
-	_, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard)
+	_, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new")
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "change_set_cleanup_failed" || typed.StackID != "stack-identity" || typed.ChangeSet == "" || !strings.Contains(err.Error(), "do not execute") || strings.Contains(err.Error(), "private service response") || f.executions != 0 {
 		t.Fatalf("unsafe cleanup outcome: %v", err)
@@ -226,7 +223,7 @@ func TestRejectedPlanDeletionFailureRemainsActionable(t *testing.T) {
 }
 
 func TestUpdateRollbackAndUncertainStartAreNotSuccess(t *testing.T) {
-	for _, scenario := range []string{"rollback", "execute error", "stale", "stale after interruption"} {
+	for _, scenario := range []string{"rollback", "execute error", "stale", "stale after inventory"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newUpdateCloud()
 			switch scenario {
@@ -236,10 +233,10 @@ func TestUpdateRollbackAndUncertainStartAreNotSuccess(t *testing.T) {
 				f.executeErr = errors.New("lost response")
 			case "stale":
 				f.stale = true
-			case "stale after interruption":
-				f.staleAfterInterruption = true
+			case "stale after inventory":
+				f.staleAfterInventory = true
 			}
-			if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || releaseID(f.stack) != "old" {
+			if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err == nil || releaseID(f.stack) != "new-bootstrap" {
 				t.Fatalf("failed update reported success: %v", err)
 			}
 			if strings.HasPrefix(scenario, "stale") && (f.deletes != 1 || f.executions != 0) {
@@ -254,13 +251,13 @@ func TestInterruptedUpdatePlanCanBeResumed(t *testing.T) {
 	f.pending = true
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := ensureStack(ctx, f, updateInput(), "new", io.Discard); !errors.Is(err, context.Canceled) || f.executions != 0 {
+	if _, err := ensureStack(ctx, f.bootstrap(), updateInput(), "new"); !errors.Is(err, context.Canceled) || f.executions != 0 {
 		t.Fatalf("interrupted plan: %v", err)
 	}
 	firstName := aws.ToString(f.plan.ChangeSetName)
 	f.pending = false
 	f.createErr = &types.AlreadyExistsException{}
-	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err != nil || aws.ToString(f.plan.ChangeSetName) != firstName || f.executions != 1 {
+	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err != nil || aws.ToString(f.plan.ChangeSetName) != firstName || f.executions != 1 {
 		t.Fatalf("resume: %v", err)
 	}
 }
@@ -340,13 +337,13 @@ func TestFailedPlanIsClearedAndNextInvocationCanRetry(t *testing.T) {
 		f.planStatus = types.ChangeSetStatusFailed
 		f.executionStatus = types.ExecutionStatusUnavailable
 		f.reason = reason
-		if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.executions != 0 || f.deletes != 1 {
+		if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err == nil || f.executions != 0 || f.deletes != 1 {
 			t.Fatalf("failed/empty plan wasn't safely cleared: %v", err)
 		}
-		if releaseID(f.stack) != "old" {
+		if releaseID(f.stack) != "new-bootstrap" {
 			t.Fatal("empty plan falsely advanced release")
 		}
-		if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err != nil || f.executions != 1 {
+		if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err != nil || f.executions != 1 {
 			t.Fatalf("retry blocked: %v", err)
 		}
 	}
@@ -355,7 +352,7 @@ func TestFailedPlanIsClearedAndNextInvocationCanRetry(t *testing.T) {
 func TestRolledBackReleaseRemainsUsableWithoutAnotherUpdate(t *testing.T) {
 	f := newUpdateCloud()
 	f.stack.StackStatus = types.StackStatusUpdateRollbackComplete
-	if _, err := ensureStack(context.Background(), f, updateInput(), "old", io.Discard); err != nil || f.executions != 0 {
+	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new-bootstrap"); err != nil || f.executions != 0 {
 		t.Fatalf("healthy rolled-back release rejected: %v", err)
 	}
 }
@@ -389,7 +386,7 @@ func TestUpdateWaitsThroughStaleRollbackAndAsynchronousTransitions(t *testing.T)
 			finished.Tags = initial.Tags
 		}
 		f.afterExecute = append(f.afterExecute, finished)
-		_, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard)
+		_, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new")
 		if (err != nil) != rollback || len(f.afterExecute) != 0 {
 			t.Fatalf("incorrect async result rollback=%v remaining=%d err=%v", rollback, len(f.afterExecute), err)
 		}
@@ -409,7 +406,7 @@ func TestUpdateRefusesReplacedStackDuringWait(t *testing.T) {
 	replacement.StackStatus = types.StackStatusUpdateComplete
 	replacement.Tags = updateTags(initial.Tags, "new")
 	f.afterExecute = []types.Stack{initial, running, replacement}
-	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || !strings.Contains(err.Error(), "replaced") {
+	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err == nil || !strings.Contains(err.Error(), "replaced") {
 		t.Fatalf("replaced stack accepted: %v", err)
 	}
 }
@@ -417,7 +414,7 @@ func TestUpdateRefusesReplacedStackDuringWait(t *testing.T) {
 func TestAlreadyExecutingPlanResumesWithoutExecutingTwice(t *testing.T) {
 	f := newUpdateCloud()
 	f.executionStatus = types.ExecutionStatusExecuteInProgress
-	if err := updateStack(context.Background(), f, f.stack, updateInput(), "new", io.Discard); err != nil || f.executions != 0 {
+	if err := updateStack(context.Background(), f.bootstrap(), f.stack, updateInput(), "new"); err != nil || f.executions != 0 {
 		t.Fatalf("active plan retry: %v", err)
 	}
 }
@@ -427,39 +424,25 @@ func TestFunctionURLAllowsOnlyProvenStableFunctionDependency(t *testing.T) {
 	function.ResourceChange.PhysicalResourceId = aws.String("stable-function")
 	url := resourceChange("URL", "AWS::Lambda::Url", types.ChangeActionModify, types.ReplacementConditional)
 	url.ResourceChange.Details = []types.ResourceChangeDetail{{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeProperties, Name: aws.String("TargetFunctionArn"), RequiresRecreation: types.RequiresRecreationAlways}, Evaluation: types.EvaluationTypeDynamic, ChangeSource: types.ChangeSourceResourceAttribute, CausingEntity: aws.String("Function.Arn")}}
-	if err := safeChanges([]types.Change{url, function}, io.Discard); err != nil {
+	if err := safeChanges([]types.Change{url, function}); err != nil {
 		t.Fatal(err)
 	}
 	function.ResourceChange.Replacement = types.ReplacementTrue
-	if err := safeChanges([]types.Change{url, function}, io.Discard); err == nil {
+	if err := safeChanges([]types.Change{url, function}); err == nil {
 		t.Fatal("replaced function allowed to change URL")
 	}
 	function.ResourceChange.Replacement = types.ReplacementFalse
 	url.ResourceChange.Replacement = types.ReplacementFalse
 	url.ResourceChange.Details[0].Target.Name = aws.String("AuthType")
-	if err := safeChanges([]types.Change{url, function}, io.Discard); err == nil {
+	if err := safeChanges([]types.Change{url, function}); err == nil {
 		t.Fatal("in-place URL configuration change allowed")
-	}
-}
-
-func TestUpdateNextStepsDoNotRequestReconnectingConfiguredGitHub(t *testing.T) {
-	f := newUpdateCloud()
-	var out bytes.Buffer
-	printInstallNextSteps(&out, Options{Account: "123456789012", Region: "us-east-1"}, map[string]string{"ManagementUrl": "https://unchanged.example"}, f.stack)
-	if strings.Contains(out.String(), "Connect GitHub") || !strings.Contains(out.String(), "mar verify") {
-		t.Fatal("misleading update instructions")
-	}
-	out.Reset()
-	printInstallNextSteps(&out, Options{}, map[string]string{}, nil)
-	if !strings.Contains(out.String(), "Connect GitHub") {
-		t.Fatal("new installation lost onboarding guidance")
 	}
 }
 
 func TestUpdateLogsPlanLifecycleWithCorrelation(t *testing.T) {
 	logs := captureLogs(t)
 	f := newUpdateCloud()
-	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err != nil {
+	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err != nil {
 		t.Fatal(err)
 	}
 	changeSet := aws.ToString(f.plan.ChangeSetName)
@@ -494,37 +477,35 @@ func TestUpdateFailuresCarryReasonAndCorrelation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := newUpdateCloud()
 			test.change(f)
-			var out bytes.Buffer
-			_, err := ensureStack(context.Background(), f, updateInput(), "new", &out)
+			logs := captureLogs(t)
+			_, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new")
 			var typed *Error
 			if !errors.As(err, &typed) || typed.Reason != test.reason || typed.StackID != "stack-identity" {
 				t.Fatalf("want %s with stack correlation, got %#v", test.reason, err)
 			}
-			if strings.Contains(err.Error(), "raw CloudFormation text") {
-				t.Fatalf("CloudFormation text in error: %v", err)
+			if strings.Contains(err.Error(), cloudReason) || strings.Contains(logs.String(), cloudReason) {
+				t.Fatalf("raw CloudFormation reason exposed in error or logs: %v", err)
 			}
 			if test.reason != "stack_rolled_back" && typed.ChangeSet != aws.ToString(f.plan.ChangeSetName) {
 				t.Fatalf("change set not correlated: %#v", typed)
-			}
-			if f.reason != "" && !strings.Contains(out.String(), cloudReason) {
-				t.Fatalf("operator did not see the CloudFormation reason: %s", out.String())
 			}
 		})
 	}
 }
 
-// Existing change-set tests isolate CloudFormation planning. Interruption's AWS
-// boundaries and lifecycle ordering are exercised in interruption_test.go.
-func (f *updateCloud) interruptWork(ctx context.Context, _ *types.Stack, _ string, _ io.Writer) error {
-	if f.interrupt != nil {
-		return f.interrupt(ctx)
-	}
-	if f.staleAfterInterruption {
-		f.stack.LastUpdatedTime = aws.Time(time.Unix(200, 0))
-	}
-	return nil
+// Exercise real setup admission and inventory checks around change-set execution.
+func (f *updateCloud) bootstrap() *bootstrapCloud {
+	resources := &bootstrapResources{resources: []types.StackResourceSummary{{LogicalResourceId: aws.String("Management"), ResourceType: aws.String("AWS::Lambda::Function")}}, inspect: func(ctx context.Context) error {
+		if f.inventory != nil {
+			return f.inventory(ctx)
+		}
+		if f.staleAfterInventory {
+			f.stack.LastUpdatedTime = aws.Time(time.Unix(200, 0))
+		}
+		return nil
+	}}
+	return &bootstrapCloud{updateAPI: f, resources: resources, release: "new", template: []byte(`{"Resources":{"Management":{"Type":"AWS::Lambda::Function"}}}`)}
 }
-func (f *updateCloud) reportInterruptions(context.Context, *types.Stack, io.Writer) error { return nil }
 
 func TestExecutablePlanIsDeletedWhenBaseStackCannotBeRechecked(t *testing.T) {
 	for _, failAt := range []int{1, 2} {
@@ -538,7 +519,7 @@ func TestExecutablePlanIsDeletedWhenBaseStackCannotBeRechecked(t *testing.T) {
 				}
 				return nil
 			}
-			if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.executions != 0 || f.deletes != 1 {
+			if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err == nil || f.executions != 0 || f.deletes != 1 {
 				t.Fatalf("unchecked executable plan retained: err=%v execute=%d delete=%d", err, f.executions, f.deletes)
 			}
 		})
@@ -550,7 +531,7 @@ func TestExecutablePlanCleanupSurvivesCallerCancellation(t *testing.T) {
 	type correlationKey struct{}
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), correlationKey{}, "retained"))
 	defer cancel()
-	f.interrupt = func(context.Context) error {
+	f.inventory = func(context.Context) error {
 		cancel()
 		return context.Canceled
 	}
@@ -560,7 +541,7 @@ func TestExecutablePlanCleanupSurvivesCallerCancellation(t *testing.T) {
 			t.Fatal("cleanup did not get a bounded live context with correlation")
 		}
 	}
-	_, err := ensureStack(ctx, f, updateInput(), "new", io.Discard)
+	_, err := ensureStack(ctx, f.bootstrap(), updateInput(), "new")
 	if !errors.Is(err, context.Canceled) || f.deletes != 1 || f.executions != 0 {
 		t.Fatalf("canceled refusal retained executable plan: err=%v deletes=%d executes=%d", err, f.deletes, f.executions)
 	}
@@ -570,7 +551,24 @@ func TestIncompleteExecutablePlanIsDeleted(t *testing.T) {
 	f := newUpdateCloud()
 	f.pages = append(f.pages, f.pages[0])
 	f.pageErr = errors.New("temporary plan pagination failure")
-	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.deletes != 1 || f.executions != 0 {
+	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), "new"); err == nil || f.deletes != 1 || f.executions != 0 {
 		t.Fatalf("partial executable plan retained: err=%v deletes=%d executes=%d", err, f.deletes, f.executions)
+	}
+}
+
+func TestBootstrapAdmissionRefusesInstalledOrForeignReleaseBeforeExecution(t *testing.T) {
+	for _, release := range []string{"new", "other", "other-bootstrap"} {
+		t.Run(release, func(t *testing.T) {
+			f := newUpdateCloud()
+			f.stack.Tags = updateTags(f.stack.Tags, release)
+			target := "new"
+			if release == "new" {
+				target = "other"
+			}
+			_, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), target)
+			if err == nil || f.executions != 0 || f.deletes != 1 {
+				t.Fatalf("invalid setup executed or executable plan retained: %v executes=%d deletes=%d", err, f.executions, f.deletes)
+			}
+		})
 	}
 }

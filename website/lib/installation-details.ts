@@ -6,6 +6,10 @@ export type InstalledGitHubAccount = {
 export type InstallationDetails = {
   github_account: InstalledGitHubAccount;
   dashboard_url: string;
+  lifecycle_url?: string;
+  installed_version?: string;
+  available_version?: string;
+  version_checked?: string;
 };
 
 export function isInstalledGitHubAccount(

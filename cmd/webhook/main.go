@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"log/slog"
 	"os"
 	"strconv"
@@ -42,7 +45,11 @@ func main() {
 	if err != nil {
 		os.Exit(1)
 	}
-	lambda.Start(handler.Handle)
+	rawConfig, err := config.LoadDefaultConfig(context.Background())
+	if err != nil {
+		os.Exit(1)
+	}
+	lambda.Start(maintenance.Wrap(handler.Handle, rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
 }
 
 // configure builds the handler from the Lambda environment. A startup failure
@@ -67,10 +74,19 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 	if getenv("MAR_DEPLOYMENT_PARAMETER") != deployment.Parameter {
 		return fail("deployment_parameter_invalid", nil)
 	}
+	rawCfg := cfg
+	cfg = maintenance.Configure(cfg, getenv("MAR_LIFECYCLE_TABLE"))
 	parameters := ssm.NewFromConfig(cfg)
 	queue := sqs.NewFromConfig(cfg)
 	secretParameter := getenv("MAR_WEBHOOK_SECRET_PARAMETER")
-	return webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: getenv("MAR_STATE_MACHINE_ARN"), Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
+	life := (*lifecycle.AWS)(nil)
+	if getenv("MAR_LIFECYCLE_TABLE") != "" {
+		life = lifecycle.NewAWS(rawCfg, getenv)
+	}
+	return webhook.Handler{Lifecycle: life, KickReplay: func(ctx context.Context) error {
+		_, e := awslambda.NewFromConfig(rawCfg).Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_LIFECYCLE_REPLAY")), InvocationType: "Event", Payload: []byte(`{}`)})
+		return e
+	}, SFN: sfn.NewFromConfig(cfg), Machine: getenv("MAR_STATE_MACHINE_ARN"), Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
 		Resume: func(ctx context.Context, a reviewstatus.CheckActionRequest) error {
 			nonce, err := statusqueue.Nonce()
 			if err != nil {

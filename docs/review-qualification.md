@@ -174,7 +174,7 @@ enabled and race detection (`go test -race -json`), vet (including the
 diagnostics, qualification, CLI-freshness and release-packaging tests
 (`scripts/package-release.test.mjs`). It does not use cloud credentials.
 The release-packaging tests include a real packaging run (CDK synthesis and
-four cross-builds), so run `npm ci --prefix infrastructure` first; the test
+internal browser worker compilation), so run `npm ci --prefix infrastructure` first; the test
 fails with that instruction when the dependencies are missing.
 The ordinary PR/push Tests workflow installs the checksum-pinned Agent Layer CLI
 and the infrastructure dependencies, lints the workflows with checksum-pinned

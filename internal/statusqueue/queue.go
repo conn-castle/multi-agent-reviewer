@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
@@ -106,6 +107,8 @@ func validate(e Envelope) error {
 		valid = e.RequestID == "" && e.EventID != "" && len(e.EventID) <= 256 && e.TaskToken == "" && e.Event.CheckAction == nil
 	case "resume":
 		valid = noncePattern.MatchString(e.RequestID) && e.TaskToken == "" && e.Event.CheckAction != nil
+	// Earlier installations can have persisted operator deliveries. Keep decoding
+	// and receipt replay compatibility even though no producer remains.
 	case "operator":
 		valid = noncePattern.MatchString(e.RequestID) && e.TaskToken == "" && e.Event.CheckAction == nil
 	}
@@ -116,13 +119,6 @@ func validate(e Envelope) error {
 		return errors.New("status queue execution identity missing")
 	}
 	return nil
-}
-
-// Digest binds an acknowledged envelope to its private result receipt.
-func Digest(e Envelope) string {
-	raw, _ := json.Marshal(e)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
 }
 
 func ReceiptKey(queueARN, messageID, requestID string) string {
@@ -210,6 +206,8 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 		}
 		return nil
 	}
+	ctx = maintenance.WithParent(ctx, e.Event.ExecutionARN)
+	work = maintenance.WithParent(work, e.Event.ExecutionARN)
 	// A probe has no configured heartbeat timer; it checks token liveness only.
 	if e.TaskToken != "" {
 		_, err := w.Callbacks.SendTaskHeartbeat(work, &sfn.SendTaskHeartbeatInput{TaskToken: aws.String(e.TaskToken)})

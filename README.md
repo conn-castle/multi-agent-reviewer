@@ -22,9 +22,11 @@ qualified before release.
 
 ## Get started
 
-The current release uses a packaged `mar` installer and a browser dashboard:
+MAR uses a browser installation journey and a customer-hosted dashboard. Public
+MAR CLI binaries are no longer packaged; release availability remains subject to
+distribution and qualification gates:
 
-1. [Download and install MAR](docs/installation.md) in your AWS account.
+1. [Install MAR in your browser](docs/installation.md) in your AWS account.
 2. Approve the customer-owned GitHub App and choose its repositories.
 3. Sign in to the dashboard and connect the accounts selected for your reviewers
    and normalization and combination stages.
@@ -38,9 +40,8 @@ The dashboard supports multiple configurations of a provider and up to ten
 enabled reviewer instances. Connecting an account does not add it to the roster.
 
 AWS compute, requests, and retained storage incur charges. Provider subscriptions
-and usage are separate. The proposed browser-only installation and commercial
-licensing journey are [being designed](docs/user-experience.md); they are not
-implemented release behavior.
+and usage are separate. See [browser installation](docs/browser-installation.md) for setup behavior and
+release availability gates. Source changes do not imply a published or deployed release.
 
 ## Everyday review behavior
 

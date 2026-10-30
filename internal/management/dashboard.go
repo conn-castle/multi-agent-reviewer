@@ -54,12 +54,36 @@ func (h Handler) dashboardNext(ctx context.Context, p *page) {
 // Display reporting is separate from dashboardNext, which also runs during
 // review admission. It never starts a review or changes account readiness.
 func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
+	// Both consumers share one bounded observation; reporting gets its own
+	// original budget, so a slow catalog does not starve the independent report.
+	summaryReader := h.UpdateSummary
+	if summaryReader == nil && h.Lifecycle != nil {
+		summaryReader = h.Lifecycle.Summary
+	}
+	if summaryReader != nil {
+		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+		summary, err := summaryReader(bounded)
+		cancel()
+		if err != nil {
+			slog.ErrorContext(ctx, "installation_update_summary_failed", "error_type", fmt.Sprintf("%T", err))
+			summary.Blocker = "Update status could not be read. Open the independent update page to retry."
+			if summary.URL == "" {
+				summary.URL = h.LifecycleURL
+			}
+		}
+		p.Update = &summary
+	}
 	if !p.AccountLinked || p.Installation.Account.ID <= 0 || h.Licensing == nil || h.Licensing.Client == nil {
 		return
 	}
+	var update licensing.UpdateDetails
+	if p.Update != nil && p.Update.AdmissionOpen && p.Update.Blocker == "" {
+		summary := p.Update
+		update = licensing.UpdateDetails{LifecycleURL: summary.URL, InstalledVersion: summary.Installed, AvailableVersion: summary.Available, VersionChecked: summary.Checked}
+	}
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := h.Licensing.ReportDetails(bounded, p.Installation.Account); err != nil {
+	if err := h.Licensing.ReportDetails(bounded, p.Installation.Account, update); err != nil {
 		slog.ErrorContext(ctx, "installation_details_report_failed", "error", err)
 		p.AccountConnection = "Connected to your MAR account. Installation account details and dashboard link could not be updated. Reload this workspace to retry."
 		var denied *licensing.Error

@@ -3,8 +3,10 @@ package statusqueue
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -48,7 +50,7 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 			raw := []byte(`{`)
 			switch kind {
 			case "receipt_identity", "receipt_timestamp":
-				r := Receipt{Version: Version, MessageID: "one", Digest: Digest(e), CompletedAt: time.Now().Format(time.RFC3339Nano)}
+				r := Receipt{Version: Version, MessageID: "one", Digest: payloadDigest(e), CompletedAt: time.Now().Format(time.RFC3339Nano)}
 				if kind == "receipt_identity" {
 					r.MessageID = "another"
 				} else {
@@ -56,9 +58,9 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 				}
 				raw, _ = json.Marshal(r)
 			case "claim_identity":
-				raw, _ = json.Marshal(map[string]any{"version": Version, "MessageID": "another", "Digest": Digest(e)})
+				raw, _ = json.Marshal(map[string]any{"version": Version, "MessageID": "another", "Digest": payloadDigest(e)})
 			case "claim_version":
-				raw, _ = json.Marshal(map[string]any{"version": Version + 1, "MessageID": "one", "Digest": Digest(e)})
+				raw, _ = json.Marshal(map[string]any{"version": Version + 1, "MessageID": "one", "Digest": payloadDigest(e)})
 			case "receipt_oversized":
 				raw = []byte(strings.Repeat("x", MaxBytes+1))
 			case "claim_oversized":
@@ -129,7 +131,7 @@ func TestRepeatedIngressNonceReusesDeliveryEvidenceAcrossSQSIDs(t *testing.T) {
 					t.Fatalf("duplicate ingress repeated effects: reports=%d resolves=%d", *calls, resolves)
 				}
 				r, err := LoadReceipt(context.Background(), store, w.Bucket, ReceiptKey(queueARN, "one", e.RequestID))
-				if err != nil || r == nil || !r.Matches("after-dedup-window", Digest(e), e.RequestID) {
+				if err != nil || r == nil || !r.Matches("after-dedup-window", payloadDigest(e), e.RequestID) {
 					t.Fatalf("same acknowledged work rejected: %v %+v", err, r)
 				}
 				if lostResult && r.ErrorType != "ReportFailed.unknown" {
@@ -153,11 +155,20 @@ func TestExistingClaimPreservesDeadlineFailureClassification(t *testing.T) {
 		w, store, cb, calls := setup()
 		e := envelope()
 		e.Deadline = tc.deadline
-		claim, _ := json.Marshal(map[string]any{"version": Version, "MessageID": "one", "Digest": Digest(e)})
+		claim, _ := json.Marshal(map[string]any{"version": Version, "MessageID": "one", "Digest": payloadDigest(e)})
 		key := strings.TrimSuffix(ReceiptKey(queueARN, "one", ""), "result.json") + "claim.json"
 		store.objects[key] = claim
 		if err := w.Handle(context.Background(), message(e)); err != nil || cb.kind != tc.want || *calls != 0 {
 			t.Fatalf("deadline classification lost: err=%v kind=%s reports=%d", err, cb.kind, *calls)
 		}
 	}
+}
+
+// Receipts bind the exact delivered bytes, independently of production encoding.
+func payloadDigest(e Envelope) string {
+	raw, err := json.Marshal(e)
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }

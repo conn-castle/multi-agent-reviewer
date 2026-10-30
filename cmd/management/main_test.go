@@ -230,20 +230,20 @@ func TestInstallationPageSurvivesFullFunctionReplacement(t *testing.T) {
 	fake.parameters = map[string]string{}
 	fake.mu.Unlock()
 	if w := get(full, false); w.Code != 303 || w.Header().Get("Location") != "/" {
-		t.Fatalf("CLI installation lost its dashboard redirect: %d %v", w.Code, w.Header())
+		t.Fatalf("installation without setup records lost its dashboard redirect: %d %v", w.Code, w.Header())
 	}
-	// A CLI onboarding link on the full function, without setup records,
+	// A saved onboarding link on the full function, without setup records,
 	// renders the credential wait page, which loads the status script below.
 	state := strings.Repeat("c", 43)
-	request, _ := json.Marshal(githubonboarding.Request{State: state, Owner: "example-org", OwnerType: "Organization", Admin: "admin", AppName: "MAR example-org", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: time.Now().Add(time.Hour)})
+	request, _ := json.Marshal(githubonboarding.Request{State: state, Owner: "example-org", OwnerID: 9, OwnerType: "Organization", Admin: "admin", AdminID: 77, AppName: "MAR example-org", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: time.Now().Add(time.Hour)})
 	fake.mu.Lock()
 	fake.parameters[githubonboarding.Prefix+state+"/request"] = string(request)
 	fake.parameters[githubonboarding.Prefix+state+"/complete"] = "mar-test"
 	fake.mu.Unlock()
 	waitingPage := httptest.NewRecorder()
-	full.ServeHTTP(waitingPage, httptest.NewRequest("GET", "https://customer.example/github/setup?state="+state, nil))
+	full.ServeHTTP(waitingPage, httptest.NewRequest("GET", "https://customer.example/github/setup?state="+state+"&flow=browser", nil))
 	if body := waitingPage.Body.String(); waitingPage.Code != 200 || !strings.Contains(body, `<script src="/setup/status.js" defer>`) || !strings.Contains(body, `data-poll="true"`) || !strings.Contains(body, `data-poll-url="/github/setup?state=`+state+`"`) {
-		t.Fatalf("full function did not serve the CLI credential wait page: %d %s", waitingPage.Code, body)
+		t.Fatalf("full function did not serve the browser credential wait page: %d %s", waitingPage.Code, body)
 	}
 	script := httptest.NewRecorder()
 	full.ServeHTTP(script, httptest.NewRequest("GET", "https://customer.example/setup/status.js", nil))

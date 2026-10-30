@@ -32,7 +32,7 @@ export function checkNoticeLineage(dockerfile) {
       const match = line.match(/^FROM (?:--platform=linux\/amd64 )?(\S+) AS ([a-z][a-z0-9-]*)$/);
       if (!match || stages.has(match[2])) throw new Error('Notice lineage: unsupported or duplicate FROM stage');
       const [, parent, name] = match;
-      if (!stages.has(parent) && !/[/:]/.test(parent)) throw new Error(`Notice lineage: unknown parent stage ${parent}`);
+      if (parent !== 'scratch' && !stages.has(parent) && !/[/:]/.test(parent)) throw new Error(`Notice lineage: unknown parent stage ${parent}`);
       stage = { notices: stages.get(parent)?.notices ?? false };
       stages.set(name, stage);
     } else {

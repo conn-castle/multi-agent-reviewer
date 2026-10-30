@@ -97,7 +97,7 @@ func LoadOrigin(ctx context.Context, p interface {
 		// would not help. Keep only allowlisted AWS metadata.
 		cause := artifacts.ServiceFailure(ctx, "SSM", "GetParameter", OutputsParameter, err)
 		d, _ := artifacts.ServiceDetails(cause)
-		return "", fail("outputs_read_failed", fmt.Sprintf("management deployment outputs could not be read (%s); rerun this command", d.Code), cause)
+		return "", fail("outputs_read_failed", fmt.Sprintf("management deployment outputs could not be read (%s); retry the saved browser setup", d.Code), cause)
 	}
 	if err != nil || out == nil || out.Parameter == nil {
 		return "", fail("outputs_missing", "management deployment outputs are unavailable; install a release with management support", err)
@@ -116,96 +116,50 @@ func parameterNotFound(err error) bool {
 	return errors.As(err, &api) && api.ErrorCode() == "ParameterNotFound"
 }
 
-// SetupResult exposes only non-secret confirmation data to the operator.
-type SetupResult struct {
-	Origin string
-	Owner  User
-}
-
-// Configure is AWS-authorized, never exposed as a public HTTP operation.
-func Configure(ctx context.Context, p Parameters, g GitHub, owner, clientID, clientSecret string, replace bool) (SetupResult, error) {
-	if !ValidUsername(owner) || strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" || len(clientID) > 128 || len(clientSecret) > 512 {
-		return SetupResult{}, fail("config_input_invalid", "valid owner username, client ID and client secret are required", nil)
-	}
-	origin, err := LoadOrigin(ctx, p)
-	if err != nil {
-		return SetupResult{}, err
-	}
-	u, err := g.Lookup(ctx, owner)
-	if err != nil {
-		return SetupResult{}, err
-	}
-	c := Config{ClientID: strings.TrimSpace(clientID), ClientSecret: strings.TrimSpace(clientSecret), Origin: origin, Owner: u, Generation: secret()}
-	if !c.Valid() {
-		return SetupResult{}, fail("config_invalid", "invalid management configuration", nil)
-	}
-	raw, _ := json.Marshal(c)
-	_, err = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(ConfigParameter), Type: types.ParameterTypeSecureString, Value: aws.String(string(raw)), Overwrite: aws.Bool(replace)})
-	var exists *types.ParameterAlreadyExists
-	if errors.As(err, &exists) {
-		return SetupResult{}, fail("config_exists", "management is already configured; --replace resets access to the named owner and invalidates every session", nil)
-	}
-	if err != nil {
-		return SetupResult{}, configWriteFailed(ctx, err)
-	}
-	return SetupResult{Origin: c.Origin, Owner: u}, nil
-}
-
-// ConfigureGenerated stores credentials returned directly by GitHub's App
-// Manifest conversion. Repeating the same completed onboarding is idempotent;
-// it never replaces a different administrator or App.
-func ConfigureGenerated(ctx context.Context, p Parameters, g GitHub, owner, clientID, clientSecret string) (SetupResult, error) {
-	u, err := g.Lookup(ctx, owner)
-	if err != nil {
-		return SetupResult{}, err
-	}
-	return ConfigureGeneratedOwner(ctx, p, u, clientID, clientSecret)
-}
-
 // ConfigureGeneratedOwner binds the AWS-approved numeric identity directly.
 // Login is a display value; resolving it again could transfer ownership after
 // a rename and reassignment. Only trusted AWS setup code may call this method.
-func ConfigureGeneratedOwner(ctx context.Context, p Parameters, u User, clientID, clientSecret string) (SetupResult, error) {
+func ConfigureGeneratedOwner(ctx context.Context, p Parameters, u User, clientID, clientSecret string) error {
 	if !u.valid() || strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" || len(clientID) > 128 || len(clientSecret) > 512 {
-		return SetupResult{}, fail("config_input_invalid", "valid generated management credentials and approved administrator identity are required", nil)
+		return fail("config_input_invalid", "valid generated management credentials and approved administrator identity are required", nil)
 	}
 	origin, err := LoadOrigin(ctx, p)
 	if err != nil {
-		return SetupResult{}, err
+		return err
 	}
 	existing, err := LoadConfig(ctx, p)
 	if err == nil {
 		if generatedMatches(existing, u, clientID, clientSecret) {
-			return SetupResult{Origin: existing.Origin, Owner: existing.Owner}, nil
+			return nil
 		}
-		return SetupResult{}, fail("config_conflict", "management is already configured for a different GitHub App or owner", nil)
+		return fail("config_conflict", "management is already configured for a different GitHub App or owner", nil)
 	}
 	if !errors.Is(err, ErrMissing) {
-		return SetupResult{}, err
+		return err
 	}
 	c := Config{ClientID: strings.TrimSpace(clientID), ClientSecret: strings.TrimSpace(clientSecret), Origin: origin, Owner: u, Generation: secret()}
 	if !c.Valid() {
-		return SetupResult{}, fail("config_invalid", "invalid generated management configuration", nil)
+		return fail("config_invalid", "invalid generated management configuration", nil)
 	}
 	raw, _ := json.Marshal(c)
 	_, err = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(ConfigParameter), Type: types.ParameterTypeSecureString, Value: aws.String(string(raw)), Overwrite: aws.Bool(false)})
 	if err == nil {
-		return SetupResult{Origin: c.Origin, Owner: u}, nil
+		return nil
 	}
 	var exists *types.ParameterAlreadyExists
 	if !errors.As(err, &exists) {
-		return SetupResult{}, configWriteFailed(ctx, err)
+		return configWriteFailed(ctx, err)
 	}
 	// A concurrent writer stored a configuration first; it is accepted only
 	// when it is this same App and owner.
 	existing, err = LoadConfig(ctx, p)
 	if err != nil {
-		return SetupResult{}, fail("config_write_failed", "management configuration was stored concurrently but could not be read back", err)
+		return fail("config_write_failed", "management configuration was stored concurrently but could not be read back", err)
 	}
 	if generatedMatches(existing, u, clientID, clientSecret) {
-		return SetupResult{Origin: existing.Origin, Owner: existing.Owner}, nil
+		return nil
 	}
-	return SetupResult{}, fail("config_conflict", "management is already configured for a different GitHub App or owner", nil)
+	return fail("config_conflict", "management is already configured for a different GitHub App or owner", nil)
 }
 
 // configWriteFailed keeps only allowlisted AWS metadata of a failed

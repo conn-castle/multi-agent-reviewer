@@ -185,7 +185,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		}
 	}
 	step("claim_admission")
-	a, err = progress.Admit(ctx, reviewprogress.Request{RepositoryID: identity.RepositoryID, PullNumber: req.PullNumber, RunID: req.RunID, Head: identity.Head, Base: identity.Base, Automatic: req.Automatic, Limit: settings.FollowupLimit(), NoChanges: func(ctx context.Context, previous, head string) (bool, error) {
+	a, err = progress.Admit(ctx, reviewprogress.Request{LifecycleEpoch: req.LifecycleEpoch, RepositoryID: identity.RepositoryID, PullNumber: req.PullNumber, RunID: req.RunID, Head: identity.Head, Base: identity.Base, Automatic: req.Automatic, Limit: settings.FollowupLimit(), NoChanges: func(ctx context.Context, previous, head string) (bool, error) {
 		return compare(ctx, token, req.Repository, previous, head)
 	}})
 	result.Decision = "accepted"

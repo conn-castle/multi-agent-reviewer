@@ -1,0 +1,37 @@
+.notice {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  align-items: center;
+  padding: 17px 20px;
+  border: 1px solid #d2dbbf;
+  border-left: 3px solid #6f956a;
+  border-radius: 5px;
+  background: #f1f3e8;
+  margin-bottom: 24px;
+  font-size: 16px;
+}
+.notice strong {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 5px;
+}
+.notice > svg {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+}
+.notice.warning {
+  background: #fffaf0;
+  border-color: #eadabc;
+  border-left-color: #a77d35;
+}
+.notice.danger {
+  background: #fdf5f3;
+  border-color: #e6c9c1;
+  border-left-color: var(--coral);
+}
+.notice .actions {
+  margin: 0;
+  flex: none;
+}

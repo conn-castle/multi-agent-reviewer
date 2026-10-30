@@ -54,19 +54,41 @@ func fixture(t *testing.T) (Handler, *memoryParameters, *fakeConverter, string, 
 	t.Helper()
 	state := strings.Repeat("a", 43)
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "nicholasjconn", AppName: "MAR conn-castle abc123", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "conn-castle", OwnerID: 9, OwnerType: "Organization", Admin: "nicholasjconn", AdminID: 77, AppName: "MAR conn-castle abc123", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	raw, _ := json.Marshal(req)
 	params := &memoryParameters{values: map[string]string{path(state, "request"): string(raw)}}
 	convert := &fakeConverter{result: Result{ID: 123, Slug: "mar-test", ClientID: "Iv1.test", ClientSecret: "secret", WebhookSecret: "hook", PEM: "-----BEGIN RSA PRIVATE KEY-----\nkey\n-----END RSA PRIVATE KEY-----", Owner: Owner{Login: "conn-castle", ID: 9, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}}
 	return Handler{Parameters: params, GitHub: convert, Now: func() time.Time { return now }}, params, convert, state, req
 }
 
-func TestSetupRendersExactNoScriptManifest(t *testing.T) {
-	h, _, _, state, req := fixture(t)
+// browserCreationPage exercises the authorized browser boundary that offers App
+// creation. The unauthenticated saved link only bridges credentials to GitHub.
+func browserCreationPage(t *testing.T, h Handler, p *memoryParameters, req Request) *httptest.ResponseRecorder {
+	t.Helper()
+	token := strings.Repeat("s", 43)
+	for key, value := range map[string]any{
+		"identity":   BrowserIdentity{Admin: management.User{ID: req.AdminID, Login: req.Admin, Type: "User"}},
+		"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: h.now().Add(time.Hour).Unix()},
+		"selection":  Owner{ID: req.OwnerID, Login: req.Owner, Type: req.OwnerType},
+		"progress":   BrowserProgress{Phase: "connect_github"},
+		"onboarding": req.State,
+	} {
+		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := httptest.NewRequest("GET", "https://management.example/setup", nil)
+	r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
+	BrowserSetup{Parameters: &connectSSM{values: p.values}, Now: h.Now}.ServeHTTP(w, r)
+	return w
+}
+
+func TestSetupRendersExactNoScriptManifest(t *testing.T) {
+	h, p, _, state, req := fixture(t)
+	w := browserCreationPage(t, h, p, req)
 	body := w.Body.String()
-	if w.Code != 200 || strings.Contains(body, "<script") || !strings.Contains(body, "https://github.com/organizations/conn-castle/settings/apps/new") {
+	if w.Code != 200 || !strings.Contains(body, "https://github.com/organizations/conn-castle/settings/apps/new") {
 		t.Fatalf("unexpected setup: %d %s", w.Code, body)
 	}
 	for _, want := range []string{"github/manifest/callback", "github/install/callback", "auth/callback", "pull_request", "check_run", "checks", "webhook.example"} {
@@ -96,8 +118,7 @@ func TestPersonalManifestUsesDocumentedStateAction(t *testing.T) {
 	req.Owner, req.OwnerType = "nicholasjconn", "User"
 	raw, _ := json.Marshal(req)
 	p.values[path(state, "request")] = string(raw)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
+	w := browserCreationPage(t, h, p, req)
 	if !strings.Contains(w.Body.String(), "https://github.com/settings/apps/new?state="+state) {
 		t.Fatal("personal action or CSRF state missing")
 	}
@@ -153,7 +174,7 @@ func TestBrowserApprovalOffersOptionalIconOnlyAfterCredentialsAreReady(t *testin
 	callback := "/github/manifest/callback?state=" + state + "&code=once&flow=browser"
 	w := get(callback)
 	continuation := w.Header().Get("Location")
-	if w.Code != 303 || continuation != "/github/setup?state="+state+"&flow=browser" || convert.calls != 1 {
+	if w.Code != 303 || continuation != "/github/setup?state="+state || convert.calls != 1 {
 		t.Fatal("GitHub creation did not preserve the browser continuation")
 	}
 	w = get(continuation)
@@ -180,16 +201,16 @@ func TestBrowserApprovalOffersOptionalIconOnlyAfterCredentialsAreReady(t *testin
 		t.Fatal("Browser callback replay created or converted another App")
 	}
 	w = get("/github/setup?state=" + state)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Install the App and choose repositories") {
-		t.Fatal("CLI onboarding lost its explicit installation link")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Add MAR’s icon to your reviews.") {
+		t.Fatal("saved onboarding link lost the browser continuation")
 	}
 	p.values[path(state, "failed")] = "app-settings-mismatch"
 	w = get(continuation)
 	if w.Code != 303 || w.Header().Get("Location") != "/setup" {
 		t.Fatal("Failed App verification did not return to the installation status")
 	}
-	if w = get("/github/setup?state=" + state); w.Code != 409 || strings.Contains(w.Body.String(), `href="/setup"`) {
-		t.Fatal("CLI recovery linked to the browser installation status")
+	if w = get("/github/setup?state=" + state); w.Code != 303 || w.Header().Get("Location") != "/setup" {
+		t.Fatal("saved onboarding link lost canonical recovery")
 	}
 	// GitHub's return grants nothing, so a late or replayed one reaches the
 	// installation status even after the request is gone or expired.
@@ -200,21 +221,21 @@ func TestBrowserApprovalOffersOptionalIconOnlyAfterCredentialsAreReady(t *testin
 		}
 	}
 	// An old browser link after cleanup returns to canonical progress rather
-	// than installer-command guidance; the CLI link keeps that guidance.
+	// than retired installer-command guidance, with or without a flow query.
 	if w = get(continuation); w.Code != 303 || w.Header().Get("Location") != "/setup" {
 		t.Fatalf("A cleaned-up browser link did not return to the installation status: %d", w.Code)
 	}
-	if w = get("/github/setup?state=" + state); w.Code != 410 || !strings.Contains(w.Body.String(), "Rerun the installer command") || strings.Contains(w.Body.String(), `href="/setup"`) {
-		t.Fatalf("CLI link lost its installer guidance: %d", w.Code)
+	if w = get("/github/setup?state=" + state); w.Code != 303 || w.Header().Get("Location") != "/setup" {
+		t.Fatalf("saved link lost browser recovery: %d", w.Code)
 	}
 	// A creation callback without its request cannot save GitHub's one-time
 	// credentials. It stays a 410 that keeps the existing App and points to
-	// installation status in the browser, and to the installer on the CLI.
+	// installation status regardless of the flow query.
 	if w = get(callback); w.Code != 410 || !strings.Contains(w.Body.String(), "Review installation status →") || !strings.Contains(w.Body.String(), "don’t create another one") || strings.Contains(w.Body.String(), "installer") || convert.calls != 1 {
 		t.Fatalf("A browser creation callback without its request lacked browser recovery: %d", w.Code)
 	}
-	if w = get(strings.Replace(callback, "&flow=browser", "", 1)); w.Code != 410 || !strings.Contains(w.Body.String(), "Rerun the installer command") || strings.Contains(w.Body.String(), `href="/setup"`) {
-		t.Fatalf("CLI creation callback lost its installer guidance: %d", w.Code)
+	if w = get(strings.Replace(callback, "&flow=browser", "", 1)); w.Code != 410 || !strings.Contains(w.Body.String(), "Review installation status →") {
+		t.Fatalf("creation callback lost browser recovery: %d", w.Code)
 	}
 }
 
@@ -337,10 +358,16 @@ func TestExactResultAllowsOnlyImplicitMetadata(t *testing.T) {
 	if err := validateResult(req, g.result); err != nil {
 		t.Fatalf("implicit metadata rejected: %v", err)
 	}
-	g.result.Owner.Login = "other"
-	if validateResult(req, g.result) == nil {
-		t.Fatal("wrong owner accepted")
+	g.result.Owner.Login = "renamed-owner"
+	if err := validateResult(req, g.result); err != nil {
+		t.Fatalf("same numeric owner rename rejected: %v", err)
 	}
+	g.result.Owner.Login = req.Owner
+	g.result.Owner.ID++
+	if validateResult(req, g.result) == nil {
+		t.Fatal("matching handle with a different numeric owner accepted")
+	}
+	g.result.Owner.ID = req.OwnerID
 	g.result.Owner.Login = req.Owner
 	g.result.Permissions["administration"] = "write"
 	if validateResult(req, g.result) == nil {
@@ -457,7 +484,7 @@ func TestCallbackCompleteMarkerFailureKeepsCredentialsAndLogs(t *testing.T) {
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=one-time", nil))
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "installer confirmation delayed") || p.values[path(state, "result")] == "" {
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "setup confirmation delayed") || p.values[path(state, "result")] == "" {
 		t.Fatalf("marker failure: %d %s", w.Code, w.Body.String())
 	}
 	record := onlyRecord(t, logs, "github_onboarding_failed", state)
@@ -491,10 +518,10 @@ func TestHandlerStillRejectsExpiredRequestWithStoredResult(t *testing.T) {
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
-	if w.Code != http.StatusGone {
-		t.Fatalf("expired request accepted by unauthenticated route: %d", w.Code)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/setup" {
+		t.Fatalf("expired request did not return to authorized setup: %d", w.Code)
 	}
-	record := onlyRecord(t, logs, "github_onboarding_failed", state)
+	record := onlyRecord(t, logs, "github_onboarding_redirected", state)
 	if record["level"] != "WARN" || record["reason"] != "request_expired" {
 		t.Fatalf("expiry record: %v", record)
 	}
@@ -536,9 +563,10 @@ func (f *failingWriter) WriteHeader(int)           {}
 func (f *failingWriter) Write([]byte) (int, error) { return 0, errors.New("client disconnected") }
 
 func TestRenderFailureIsLogged(t *testing.T) {
-	h, _, _, state, _ := fixture(t)
+	h, p, _, state, _ := fixture(t)
+	p.values[path(state, "complete")] = "mar-test"
 	logs := captureLogs(t)
-	h.ServeHTTP(&failingWriter{header: http.Header{}}, httptest.NewRequest(http.MethodGet, "https://management.example/github/install/callback?state="+state, nil))
+	h.ServeHTTP(&failingWriter{header: http.Header{}}, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
 	record := onlyRecord(t, logs, "github_onboarding_failed", state)
 	if record["level"] != "ERROR" || record["reason"] != "render_failed" || record["response_status"] != float64(200) {
 		t.Fatalf("render record: %v", record)
@@ -589,7 +617,7 @@ func TestClientConvertHTTPContract(t *testing.T) {
 	}
 }
 
-func TestSetupSendsFailedAttemptToInstallerRecovery(t *testing.T) {
+func TestSetupSendsFailedAttemptToBrowserRecovery(t *testing.T) {
 	for _, marker := range []string{"app-settings-mismatch", "result-invalid"} {
 		h, p, _, state, _ := fixture(t)
 		p.values[path(state, "complete")] = "mar-test"
@@ -597,10 +625,10 @@ func TestSetupSendsFailedAttemptToInstallerRecovery(t *testing.T) {
 		logs := captureLogs(t)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
-		if w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "installations/new") || !strings.Contains(w.Body.String(), "Rerun the installer command; it names the exact recovery step") {
-			t.Fatalf("%s: failed attempt page: %d %s", marker, w.Code, w.Body.String())
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/setup" || strings.Contains(w.Body.String(), "installations/new") {
+			t.Fatalf("%s: failed attempt lost browser recovery: %d %s", marker, w.Code, w.Body.String())
 		}
-		record := onlyRecord(t, logs, "github_onboarding_failed", state)
+		record := onlyRecord(t, logs, "github_onboarding_redirected", state)
 		if record["reason"] != "attempt_failed" || record["level"] != "WARN" {
 			t.Fatalf("%s: record %v", marker, record)
 		}
@@ -608,7 +636,7 @@ func TestSetupSendsFailedAttemptToInstallerRecovery(t *testing.T) {
 }
 
 func TestCallbackKeepsOneManifestCodeAcrossUncertainConversion(t *testing.T) {
-	h, p, g, state, _ := fixture(t)
+	h, p, g, state, req := fixture(t)
 	g.err = errors.New("transport failure")
 	first := httptest.NewRecorder()
 	h.ServeHTTP(first, httptest.NewRequest("GET", "https://management.example/github/manifest/callback?state="+state+"&code=original", nil))
@@ -620,9 +648,8 @@ func TestCallbackKeepsOneManifestCodeAcrossUncertainConversion(t *testing.T) {
 	if other.Code != 409 || g.calls != 1 {
 		t.Fatal("a second App conversion replaced an uncertain first conversion")
 	}
-	setup := httptest.NewRecorder()
-	h.ServeHTTP(setup, httptest.NewRequest("GET", "https://management.example/github/setup?state="+state, nil))
-	if setup.Code != 409 || strings.Contains(setup.Body.String(), `name="manifest"`) || !strings.Contains(setup.Body.String(), "original GitHub callback") {
+	setup := browserCreationPage(t, h, p, req)
+	if setup.Code != 409 || strings.Contains(setup.Body.String(), `name="manifest"`) || !strings.Contains(setup.Body.String(), "go back to it and reload it") {
 		t.Fatalf("uncertain conversion offered another App: %d %s", setup.Code, setup.Body.String())
 	}
 	g.err = nil
@@ -787,5 +814,28 @@ func TestGitHubReturnKeepsPrivateInstallationContext(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCallbackRejectsRequestsWithoutNumericIdentity(t *testing.T) {
+	for _, field := range []string{"owner", "administrator"} {
+		t.Run(field, func(t *testing.T) {
+			h, p, convert, state, req := fixture(t)
+			if field == "owner" {
+				req.OwnerID = 0
+			} else {
+				req.AdminID = 0
+			}
+			raw, _ := json.Marshal(req)
+			p.values[path(state, "request")] = string(raw)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", "https://management.example/github/manifest/callback?state="+state+"&code=one-time", nil))
+			if w.Code != http.StatusGone || convert.calls != 0 {
+				t.Fatalf("invalid identity reached conversion: status=%d calls=%d", w.Code, convert.calls)
+			}
+			if p.values[path(state, "result")] != "" || p.values[path(state, "conversion")] != "" {
+				t.Fatal("invalid request claimed or stored credentials")
+			}
+		})
 	}
 }

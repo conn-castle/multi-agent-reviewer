@@ -251,12 +251,30 @@ export async function handleLicense(
     if (path === "/api/license/installation") {
       const value = await data(
         request,
-        ["github_account", "dashboard_url"],
+        [
+          "github_account",
+          "dashboard_url",
+          "lifecycle_url",
+          "installed_version",
+          "available_version",
+          "version_checked",
+        ],
         1024,
       );
       if (
         !isInstalledGitHubAccount(value.github_account) ||
         !isDashboardURL(value.dashboard_url) ||
+        (value.lifecycle_url !== undefined &&
+          !isDashboardURL(value.lifecycle_url)) ||
+        ["installed_version", "available_version"].some(
+          (key) =>
+            value[key] !== undefined &&
+            (typeof value[key] !== "string" ||
+              (value[key] as string).length > 128),
+        ) ||
+        (value.version_checked !== undefined &&
+          (typeof value.version_checked !== "string" ||
+            !Number.isFinite(Date.parse(value.version_checked)))) ||
         Object.keys(value.github_account).some(
           (key) => !["id", "login", "type"].includes(key),
         )
@@ -273,6 +291,18 @@ export async function handleLicense(
             type: account.type,
           },
           dashboard_url: value.dashboard_url as string,
+          ...(value.lifecycle_url
+            ? { lifecycle_url: value.lifecycle_url as string }
+            : {}),
+          ...(value.installed_version
+            ? { installed_version: value.installed_version as string }
+            : {}),
+          ...(value.available_version
+            ? { available_version: value.available_version as string }
+            : {}),
+          ...(value.version_checked
+            ? { version_checked: value.version_checked as string }
+            : {}),
         }),
       );
     }

@@ -240,10 +240,11 @@ only with authorization and after required checks; compare per-step/per-reviewer
 run timings in the retrospective. Focus follow-up work on reliability and UX,
 not custom review-quality tuning.
 
-Use the guarded packaged installer for deployment/update. It interrupts active
-work on changed application updates; pause new starts and complete interruption
-reporting. Do not bypass its persistent-resource protections with direct stack
-updates. Instructions are in [installation updates](installation.md#updates).
+Use browser setup for installation and the independent browser lifecycle for
+updates. Updates pause new admission, drain active work without force-stopping
+it, verify backups and inspect both stack plans before applying changes. Do not
+bypass persistent-resource protections with direct stack updates. See
+[browser updates](browser-upgrades.md) for recovery and qualification limits.
 
 ### Producing a release
 
@@ -276,7 +277,7 @@ Its dependency-free publisher builds and publishes the nine digest-pinned ECR
 Public images using vendor AWS OIDC. A third job without OIDC permission consumes
 the publishing job's small JSON pins/provenance artifact by its immutable ID from
 the same workflow run. It synthesizes both templates from TypeScript CDK,
-cross-compiles four Go binaries, and prepares the small interface5 browser worker
+prepares the small interface5 browser worker
 and original release metadata. Image payloads remain in the registry;
 packaging never rebuilds or transfers them. The GitHub release remains a **draft**
 for human inspection.
@@ -293,14 +294,13 @@ references, and a new output directory. It names every missing, extra, or invali
 `images.json` target, refuses an existing output directory, and fails if the
 synthesized application template's `*Digest` parameters differ from the nine
 release targets (tests: `scripts/package-release.test.mjs`). Packaging requires
-Go, Node/npm dependencies, and `tar`, but no AWS access. It never uploads artifacts. Source `go build ./cmd/mar`
-supports help/version but deliberately refuses installation without generated release
-assets; placeholder images must never be published as a release.
+Go and Node/npm dependencies, but no AWS access. It never uploads artifacts.
+The internal browser worker requires checksum-pinned release metadata; placeholder
+images and unqualified compatibility evidence must never be offered as a release.
 A packaging failure logs one `release_package_failed` JSON line on stderr with
 the workflow identifiers, a MAR-authored `detail`, and `reason` `usage`,
 `invalid_images`, `images_unreadable`, `output_exists`,
-`template_parameters_mismatch`, `cdk_synth_failed`, `go_build_failed`,
-`archive_failed`, or `unexpected_error` (named by `error_type`); build tools
+`template_parameters_mismatch`, `cdk_synth_failed`, or `unexpected_error` (named by `error_type`); build tools
 keep their own output. The `targets` list in `scripts/package-release.mjs` is
 the only release target list.
 

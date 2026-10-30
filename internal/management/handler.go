@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"html/template"
 	"log/slog"
 	"net"
@@ -82,6 +83,13 @@ const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
+	UpdateSummary func(context.Context) (lifecycle.Summary, error)
+	LifecycleURL  string
+	Lifecycle     *lifecycle.AWS
+	KickReplay    func(context.Context) error
+	// PrivatePage reuses this handler's PKCE, session and CSRF boundary on an independent origin.
+	PrivatePage func(http.ResponseWriter, *http.Request, Config, Record)
+
 	Reviews              *ReviewService
 	InstallationComplete func(context.Context) (bool, string, error)
 	SetupContext         func(*http.Request) (branding.Installation, error)
@@ -108,6 +116,7 @@ type page struct {
 	// Bootstrap is the workspace API snapshot embedded in the initial shell as
 	// inert JSON, so the application starts without repeating these checks.
 	Bootstrap            *workspaceView
+	Update               *lifecycle.Summary
 	AccountLinked        bool
 	InstallationContext  branding.Installation
 	Settings             *settingsView
@@ -289,10 +298,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/setup", 303)
 			return
 		}
-		// Setup in progress, not a failure: the operator has not run mar
-		// github connect yet.
+		// Setup in progress: GitHub is not connected yet.
 		slog.InfoContext(ctx, "management_setup_incomplete", "reason", "config_missing", "response_status", 503)
-		render(ctx, w, 503, page{Title: "Connect GitHub", Message: "This installation is locked until its AWS operator completes mar github connect. No visitor can claim access. (mar access configure only restores management sign-in for an App that is already connected; it does not connect one.)"})
+		render(ctx, w, 503, page{Title: "Connect GitHub", Message: "This installation is locked until the approved owner connects GitHub through the browser installation page. No visitor can claim access."})
 		return
 	}
 	if err == nil && !c.Valid() {
@@ -326,6 +334,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, ErrMissing) {
 		cookie(w, sessionCookie, "", -1)
 		if r.URL.Path == "/" && r.Method == "GET" {
+			if h.PrivatePage != nil {
+				h.PrivatePage(w, r, c, Record{})
+				return
+			}
 			if h.Bootstrap {
 				ready, err := h.setupReady(ctx)
 				if err != nil {
@@ -376,6 +388,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == "POST" && (len(s.CSRF) != 43 || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(s.CSRF)) != 1) {
 		reject(ctx, w, 403, "csrf_mismatch", "This form has expired. Reload the page and try again.")
+		return
+	}
+	if h.PrivatePage != nil && r.URL.Path != "/auth/logout" {
+		h.PrivatePage(w, r, c, s)
 		return
 	}
 	if h.Bootstrap && r.URL.Path != "/" && r.URL.Path != "/auth/logout" && r.URL.Path != "/setup/complete" {

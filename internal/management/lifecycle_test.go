@@ -1,0 +1,147 @@
+package management
+
+import (
+	"context"
+	"encoding/json"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+type lifecycleRead struct {
+	maintenance.API
+	state lifecycle.State
+}
+
+func (s lifecycleRead) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	raw, _ := json.Marshal(s.state)
+	return &dynamodb.GetItemOutput{Item: map[string]dt.AttributeValue{"data": maintenance.S(string(raw)), "admission_open": &dt.AttributeValueMemberBOOL{Value: s.state.AdmissionOpen}, "admission_epoch": maintenance.N(s.state.AdmissionEpoch)}}, nil
+}
+func TestAcceptedLifecycleDeliveryLaunchReceiptDoesNotExpireDuringLongRecovery(t *testing.T) {
+	f, cloud, _, _, _, _ := liveStartFixture(t)
+	state := lifecycle.State{AdmissionOpen: true, AdmissionEpoch: 7, Binding: lifecycle.Binding{InstallationID: 3, AppTable: "application"}}
+	f.h.Lifecycle = &lifecycle.AWS{Store: lifecycle.Store{API: lifecycleRead{state: state}, Table: "lifecycle"}}
+	result, e := f.h.ReplayIntent(context.Background(), lifecycle.Intent{RepositoryID: 42, Repository: "acme/widget", Pull: 7, SenderID: f.config.Owner.ID, InstallationID: 3, Delivery: "durable-owner-request", Kind: "manual"}, 7)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if result.RunID == "" || len(cloud.starts) != 1 {
+		t.Fatalf("no native attempt %+v", result)
+	}
+	receipts := 0
+	for key, record := range f.store.records {
+		if strings.HasPrefix(key, "lifecycle-review:") {
+			receipts++
+			if record.Expires != 0 || record.ReviewStart == nil {
+				t.Fatalf("accepted delivery could expire or lose native identity: %+v", record)
+			}
+		}
+	}
+	if receipts != 1 {
+		t.Fatalf("durable per-delivery receipts=%d", receipts)
+	}
+}
+
+func TestTerminatedUnadmittedReplayDoesNotCreateEndlessFreshExecutions(t *testing.T) {
+	f, cloud, _, _, _, _ := liveStartFixture(t)
+	state := lifecycle.State{AdmissionOpen: true, AdmissionEpoch: 7, Binding: lifecycle.Binding{InstallationID: 3, AppTable: "application"}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		_, _ = w.Write([]byte(`{"Item":{}}`))
+	}))
+	defer server.Close()
+	f.h.Lifecycle = &lifecycle.AWS{Store: lifecycle.Store{API: lifecycleRead{state: state}, Table: "lifecycle"}, Dynamo: dynamodb.NewFromConfig(aws.Config{Region: "us-east-1", BaseEndpoint: aws.String(server.URL), Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")})}
+	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: f.h.Lifecycle.Dynamo, Table: "application"}
+	intent := lifecycle.Intent{RepositoryID: 42, Repository: "acme/widget", Pull: 7, SenderID: f.config.Owner.ID, InstallationID: 3, Delivery: "failed-unadmitted", Kind: "manual"}
+	if _, e := f.h.ReplayIntent(context.Background(), intent, 7); e != nil {
+		t.Fatal(e)
+	}
+	for _, execution := range cloud.executions {
+		execution.Status = "FAILED"
+	}
+	for range 3 {
+		if _, e := f.h.ReplayIntent(context.Background(), intent, 7); e == nil || !strings.Contains(e.Error(), "ended before admission") {
+			t.Fatalf("missing saved blocker: %v", e)
+		}
+	}
+	if len(cloud.starts) != 1 {
+		t.Fatalf("failed request launched %d executions", len(cloud.starts))
+	}
+}
+
+func TestOpenLifecycleKeepsSynchronousValidatedManualStart(t *testing.T) {
+	f, cloud, _, _, form, post := liveStartFixture(t)
+	_, retained, _ := nativeReentryClient(t, false, false)
+	f.h.Lifecycle = retained
+	code, original, body := post(form("22345678-1234-4234-8234-123456789abc"))
+	if summary := original; code != 200 || summary.ID == "" || strings.Contains(body, `"queued"`) || len(cloud.starts) != 1 {
+		t.Fatalf("open admission did not start normal review: %d %s", code, body)
+	}
+	f.h.InstallationComplete = func(context.Context) (bool, string, error) { return false, "Finish installation first.", nil }
+	if code, _, body := post(form("32345678-1234-4234-8234-123456789abc")); code != 409 || !strings.Contains(body, "review_not_ready") || len(cloud.starts) != 1 {
+		t.Fatalf("unready request acknowledged: %d %s", code, body)
+	}
+	before, err := retained.Store.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused := before
+	paused.AdmissionOpen = false
+	if err := retained.Store.Save(context.Background(), before, paused); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, body := post(form("42345678-1234-4234-8234-123456789abc")); code != 202 || !strings.Contains(body, `"queued":true`) || len(cloud.starts) != 1 {
+		t.Fatalf("paused request was not retained: %d %s", code, body)
+	}
+	if pending, err := retained.Store.Pending(context.Background()); err != nil || len(pending) != 1 || pending[0].Pull != 7 {
+		t.Fatalf("accepted request was not durable: %+v %v", pending, err)
+	}
+	if code, summary, body := post(form("22345678-1234-4234-8234-123456789abc")); code != 200 || summary.ID != original.ID || strings.Contains(body, `"queued"`) {
+		t.Fatalf("frozen request became a duplicate maintenance intent: %d %s", code, body)
+	}
+	if pending, err := retained.Store.Pending(context.Background()); err != nil || len(pending) != 1 {
+		t.Fatal("confirming frozen review created another intent")
+	}
+}
+
+type countedLifecycleRead struct {
+	lifecycleRead
+	t              *testing.T
+	reads, queries int
+}
+
+func (s *countedLifecycleRead) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	s.reads++
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > 2*time.Second {
+		s.t.Fatal("lifecycle read escaped display budget")
+	}
+	return s.lifecycleRead.GetItem(ctx, in, opts...)
+}
+func (s *countedLifecycleRead) Query(ctx context.Context, _ *dynamodb.QueryInput, _ ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	s.queries++
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > 2*time.Second {
+		s.t.Fatal("lifecycle count escaped display budget")
+	}
+	return &dynamodb.QueryOutput{Count: 3}, nil
+}
+func TestWorkspaceUsesOneBoundedLifecycleSummary(t *testing.T) {
+	f, _, _, _, _, _ := liveStartFixture(t)
+	api := &countedLifecycleRead{t: t, lifecycleRead: lifecycleRead{state: lifecycle.State{AdmissionOpen: false, Binding: lifecycle.Binding{Version: "v1.0.0", Origin: "https://syntheticupdate.lambda-url.us-east-1.on.aws"}, Operation: &lifecycle.Operation{Phase: "backup", Hold: true}}}}
+	f.h.Lifecycle = &lifecycle.AWS{Store: lifecycle.Store{API: api, Table: "fixture"}}
+	f.h.Licensing.Client = licensing.NewClient()
+	response := f.request("GET", "/api/workspace", nil, f.login(t))
+	var view workspaceView
+	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.Update == nil || view.Update.Phase != "backup" || view.Update.Pending != 3 || api.reads != 1 || api.queries != 1 {
+		t.Fatalf("summary not shared: reads=%d counts=%d response=%s", api.reads, api.queries, response.Body.String())
+	}
+}

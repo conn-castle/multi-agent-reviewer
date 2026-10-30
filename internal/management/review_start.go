@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
@@ -17,6 +18,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
 type ReviewStart struct {
@@ -29,6 +32,29 @@ type ReviewStart struct {
 }
 
 var reviewRequestID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func reviewStartConflict(w http.ResponseWriter, r *http.Request, err error) bool {
+	if !errors.Is(err, lifecycle.ErrDeliveryConflict) {
+		return false
+	}
+	workspaceError(r, w, 409, "review_start_conflict", "This request already belongs to another review. Reopen the dialog for a new request.")
+	return true
+}
+
+func (h Handler) frozenReviewInput(record Record, repo Repository, pull int) (cloudstage.PrepareRequest, error) {
+	start := record.ReviewStart
+	if start == nil {
+		return cloudstage.PrepareRequest{}, errors.New("saved review start is missing")
+	}
+	if start.RepositoryID != repo.ID || start.Repository != repo.Name || start.Pull != pull || start.Machine != h.Reviews.Machine {
+		return cloudstage.PrepareRequest{}, lifecycle.ErrDeliveryConflict
+	}
+	input, err := cloudstage.DecodeExecutionInput([]byte(start.Input))
+	if err != nil || input.Bucket != h.Reviews.Bucket || input.Repository != repo.Name || input.PullNumber != pull {
+		return cloudstage.PrepareRequest{}, errors.New("saved review input is invalid")
+	}
+	return input, nil
+}
 
 type reviewStartConfigError struct{ Message string }
 
@@ -66,17 +92,23 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 		workspaceError(r, w, 400, "review_start_invalid", "Choose a valid pull request and retry from its current review dialog.")
 		return
 	}
+	pk := "review-start:" + strconv.FormatInt(session.User.ID, 10)
+	record, err := h.Store.Get(r.Context(), pk, requestID)
+	previouslyFrozen := err == nil
+	// Resolve a frozen request through its native execution or retained owner,
+	// even during maintenance. A lost response must not become a second intent.
+	if errors.Is(err, ErrMissing) && h.acceptReview(w, r, session, repos[index], pull, requestID, nil, retainReview) {
+		return
+	}
 	if h.Settings == nil || h.Reviews.Pulls == nil || h.Reviews.Outputs == nil {
 		workspaceError(r, w, 503, "review_start_unconfigured", "Review initiation is unavailable.")
 		return
 	}
-	pk := "review-start:" + strconv.FormatInt(session.User.ID, 10)
-	record, err := h.Store.Get(r.Context(), pk, requestID)
 	// Only a new request checks the pull request's current state. A frozen
 	// request is confirmed exactly, even if the pull request closed after it
 	// was frozen or GitHub is unavailable now.
 	var verified *PullRequest
-	if errors.Is(err, ErrMissing) {
+	for attempt := 0; errors.Is(err, ErrMissing) && attempt < 2; attempt++ {
 		current, pullErr := h.Reviews.Pulls.Current(r.Context(), name, pull)
 		if pullErr != nil {
 			operationFailed(r.Context(), 502, "review_pull_unverified", pullErr)
@@ -101,8 +133,19 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 			err = h.Store.Create(r.Context(), pk, requestID, next)
 			if errors.Is(err, ErrExists) {
 				record, err = h.Store.Get(r.Context(), pk, requestID)
+				previouslyFrozen = err == nil
 			} else if err == nil {
 				record = next
+			}
+		}
+		if errors.Is(err, maintenance.ErrPaused) && record.ReviewStart == nil {
+			if h.acceptReview(w, r, session, repos[index], pull, requestID, nil, retainReview) {
+				return
+			}
+			// Paused acceptance lost atomically to reopening. Revalidate the
+			// ordinary start once, keeping this same UUID and all CAS checks.
+			if attempt == 0 {
+				err = ErrMissing
 			}
 		}
 	}
@@ -112,32 +155,83 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 			workspaceError(r, w, 400, "review_settings_not_ready", configuration.Error())
 			return
 		}
-		operationFailed(r.Context(), 503, "review_start_freeze_failed", err)
+		reason := "review_start_freeze_failed"
+		if errors.Is(err, maintenance.ErrPaused) {
+			reason = "review_start_paused"
+		}
+		operationFailed(r.Context(), 503, reason, err)
 		workspaceError(r, w, 503, "review_start_freeze_failed", "The review request could not be confirmed. Retry this same dialog safely.")
 		return
 	}
+	input, err := h.frozenReviewInput(record, repos[index], pull)
+	if err != nil {
+		if !reviewStartConflict(w, r, err) {
+			workspaceError(r, w, 503, "review_start_record_invalid", "The saved review request could not be verified.", err)
+		}
+		return
+	}
 	start := record.ReviewStart
-	if start.RepositoryID != repos[index].ID || start.Repository != name || start.Pull != pull || start.Machine != h.Reviews.Machine {
-		workspaceError(r, w, 409, "review_start_conflict", "This request already belongs to another review. Reopen the dialog for a new request.")
+	executionARN := strings.Replace(start.Machine, ":stateMachine:", ":execution:", 1) + ":" + input.RunID
+	var execution *sfn.DescribeExecutionOutput
+	if previouslyFrozen {
+		// Describe the exact workflow before any possible launch, including
+		// after writer retirement. Verify its admission/retained owner below
+		// before returning a visible workflow as the canonical review.
+		execution, err = h.Reviews.Executions.DescribeExecution(r.Context(), &sfn.DescribeExecutionInput{ExecutionArn: aws.String(executionARN)})
+		var missing *types.ExecutionDoesNotExist
+		if errors.As(err, &missing) {
+			execution = nil
+			if h.acceptReview(w, r, session, repos[index], pull, requestID, &input, retainReview) {
+				return
+			}
+		} else if err != nil || execution == nil {
+			if h.acceptReview(w, r, session, repos[index], pull, requestID, &input, acknowledgeReceipt) {
+				return
+			}
+			operationFailed(r.Context(), 503, "review_start_unconfirmed", err, "run_id", input.RunID)
+			workspaceError(r, w, 503, "review_start_unconfirmed", "AWS has not confirmed the start. Retry this dialog to confirm the same review; do not create a second request.")
+			return
+		}
+	}
+	// A new freeze can span maintenance and reopen. Recheck durable ownership
+	// after saving it, before any launch, so an already queued UUID wins.
+	if !previouslyFrozen && h.acceptReview(w, r, session, repos[index], pull, requestID, &input, retainReview) {
 		return
 	}
-	input, err := cloudstage.DecodeExecutionInput([]byte(start.Input))
-	if err != nil || input.Bucket != h.Reviews.Bucket || input.Repository != name || input.PullNumber != pull {
-		workspaceError(r, w, 503, "review_start_record_invalid", "The saved review request could not be verified.")
+	if execution == nil {
+		// A missing native lookup can lag reality. Reuse the exact execution
+		// identity through the guarded launch unless a fenced, strong admission
+		// observation above proved that retained replay is safe.
+		_, err = h.Reviews.Executions.StartExecution(r.Context(), &sfn.StartExecutionInput{StateMachineArn: aws.String(start.Machine), Name: aws.String(input.RunID), Input: aws.String(start.Input)})
+		if errors.Is(err, maintenance.ErrPaused) && h.acceptReview(w, r, session, repos[index], pull, requestID, &input, retainReview) {
+			return
+		}
+		var exists *types.ExecutionAlreadyExists
+		if err != nil && !errors.As(err, &exists) {
+			operationFailed(r.Context(), 503, "review_start_unconfirmed", err, "run_id", input.RunID)
+			workspaceError(r, w, 503, "review_start_unconfirmed", "AWS has not confirmed the start. Retry this dialog to confirm the same review; do not create a second request.")
+			return
+		}
+		execution, err = h.Reviews.Executions.DescribeExecution(r.Context(), &sfn.DescribeExecutionInput{ExecutionArn: aws.String(executionARN)})
+	}
+	if err != nil || execution == nil || aws.ToString(execution.ExecutionArn) != executionARN || aws.ToString(execution.Input) != start.Input {
+		workspaceError(r, w, 503, "review_start_unconfirmed", "The saved request's execution identity could not be verified. Retry this dialog safely.")
 		return
 	}
-	// AWS compares these exact frozen bytes; never re-encode them.
-	_, err = h.Reviews.Executions.StartExecution(r.Context(), &sfn.StartExecutionInput{StateMachineArn: aws.String(start.Machine), Name: aws.String(input.RunID), Input: aws.String(start.Input)})
-	var exists *types.ExecutionAlreadyExists
-	if err != nil && !errors.As(err, &exists) {
-		operationFailed(r.Context(), 503, "review_start_unconfirmed", err, "run_id", input.RunID)
-		workspaceError(r, w, 503, "review_start_unconfirmed", "AWS has not confirmed the start. Retry this dialog to confirm the same review; do not create a second request.")
-		return
-	}
-	execution, err := h.Reviews.Executions.DescribeExecution(r.Context(), &sfn.DescribeExecutionInput{ExecutionArn: aws.String(strings.Replace(start.Machine, ":stateMachine:", ":execution:", 1) + ":" + input.RunID)})
-	if err != nil || execution == nil || aws.ToString(execution.Input) != start.Input {
-		workspaceError(r, w, 503, "review_start_unconfirmed", "The saved request was submitted, but its current execution could not be confirmed. Retry this dialog safely.")
-		return
+	if h.Lifecycle != nil {
+		// Native visibility does not establish review ownership: an obsolete,
+		// unadmitted workflow can appear after this UUID joined retained replay.
+		// A real accepted claim proves it cannot have been replaced, and lets
+		// normal confirmations remain independent of lifecycle/receipt outages.
+		claim, found, read := h.reviewClaim(r.Context(), nil, repos[index].ID, pull, input.RunID)
+		if read != nil {
+			attrs := append([]any{"run_id", input.RunID}, failureAttrs("review_admission_lookup_failed", read)...)
+			slog.ErrorContext(r.Context(), "review_admission_lookup_failed", attrs...)
+		}
+		admitted := read == nil && found && reviewAdmitted(claim, input.RunID)
+		if !admitted && h.acceptReview(w, r, session, repos[index], pull, requestID, &input, confirmNativeReview) {
+			return
+		}
 	}
 	// The summary describes the frozen schedule, which the compact input
 	// references by hash. Hydrate a copy; the stored bytes stay unchanged.
@@ -214,6 +308,10 @@ func reviewNotReadyMessage(p page, installed bool, installationMessage string) s
 }
 
 func (h Handler) freezeReview(ctx context.Context, repo Repository, pull int) (Record, error) {
+	return h.freezeReviewMode(ctx, repo, pull, false)
+}
+
+func (h Handler) freezeReviewMode(ctx context.Context, repo Repository, pull int, automatic bool, epochs ...int64) (Record, error) {
 	doc, err := h.Settings.Load(ctx)
 	if err != nil {
 		return Record{}, err
@@ -235,9 +333,21 @@ func (h Handler) freezeReview(ctx context.Context, repo Repository, pull int) (R
 	if outputs.StateMachineArn != h.Reviews.Machine || outputs.Bucket != h.Reviews.Bucket {
 		return Record{}, errors.New("deployed review workflow differs from management configuration")
 	}
-	input, err := hosted.NewExecutionInput(hosted.StartOptions{Settings: &settings, Repository: repo.Name, PullNumber: pull, Bucket: outputs.Bucket})
+	input, err := hosted.NewExecutionInput(hosted.StartOptions{Automatic: automatic, Settings: &settings, Repository: repo.Name, PullNumber: pull, Bucket: outputs.Bucket})
 	if err != nil {
 		return Record{}, err
+	}
+	if len(epochs) == 1 {
+		input.LifecycleEpoch = epochs[0]
+	} else if h.Lifecycle != nil {
+		state, err := h.Lifecycle.Store.Read(ctx)
+		if err != nil {
+			return Record{}, err
+		}
+		if !state.AdmissionOpen {
+			return Record{}, maintenance.ErrPaused
+		}
+		input.LifecycleEpoch = state.AdmissionEpoch
 	}
 	snapshot, err := hosted.LoadDeployment(ctx, h.Reviews.Clients.SSM, outputs.DeploymentParameter)
 	if err != nil {

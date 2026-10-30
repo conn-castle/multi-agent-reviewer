@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
@@ -55,5 +56,5 @@ func (b Broker) RetainStopped(ctx context.Context, raw json.RawMessage) error {
 	if !known {
 		return errors.New("ECS stop event task definition unrecognized")
 	}
-	return taskproof.Write(ctx, b.Store, b.Bucket, taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: e.Cluster, Task: e.Task, Group: e.Group, Definition: e.Definition, StoppedAt: e.StoppedAt, StopCode: e.StopCode})
+	return taskproof.Write(maintenance.WithParent(ctx, e.Group), b.Store, b.Bucket, taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: e.Cluster, Task: e.Task, Group: e.Group, Definition: e.Definition, StoppedAt: e.StoppedAt, StopCode: e.StopCode})
 }

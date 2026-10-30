@@ -318,7 +318,7 @@ export default function Installations({
                         <span className="installation-detail">
                           {item.selection
                             ? item.selection.region
-                            : "Installed with the MAR CLI"}
+                            : "AWS destination not recorded"}
                         </span>
                       </div>
                       {item.selection &&
@@ -411,6 +411,18 @@ export default function Installations({
                       </button>
                     </td>
                     <td data-label="Actions">
+                      {item.details?.installed_version && (
+                        <p>
+                          Installed {item.details.installed_version} · Available{" "}
+                          {item.details.available_version ||
+                            "Open update to check"}
+                          <br />
+                          <small>
+                            Last reported{" "}
+                            {item.details.version_checked || "time unavailable"}
+                          </small>
+                        </p>
+                      )}
                       <div className="installation-actions">
                         <a
                           className="installation-continue"
@@ -424,6 +436,14 @@ export default function Installations({
                             ? installationAction(item) + " →"
                             : "Manage →"}
                         </a>
+                        {isDashboardURL(item.details?.lifecycle_url) && (
+                          <a
+                            className="installation-continue"
+                            href={item.details!.lifecycle_url}
+                          >
+                            Open update
+                          </a>
+                        )}
                         {/* Unfinished-setup cleanup ends once AWS reports completion. */}
                         {item.cleanup_available &&
                           item.aws_stage !== "aws_complete" && (

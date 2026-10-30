@@ -2,6 +2,7 @@ import * as cdk from "aws-cdk-lib";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as ecr from "aws-cdk-lib/aws-ecr";
 import * as iam from "aws-cdk-lib/aws-iam";
+import { LifecycleStack } from "./lifecycle";
 import { IMAGE_TARGETS, ImageTarget, ReviewerStack } from "./stack";
 
 export function releaseStacks(app: cdk.App): {
@@ -10,9 +11,11 @@ export function releaseStacks(app: cdk.App): {
 } {
   const assets = new cdk.Stack(app, "MarAssets", {
     synthesizer: new cdk.BootstraplessSynthesizer(),
+    suppressTemplateIndentation: true,
   });
   const bucket = new s3.Bucket(assets, "Artifacts", {
     versioned: true,
+    eventBridgeEnabled: true,
     encryption: s3.BucketEncryption.S3_MANAGED,
     blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
     objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
@@ -54,6 +57,7 @@ export function releaseStacks(app: cdk.App): {
     cdk.Lazy.number({ produce: () => numbers.get(name)!.valueAsNumber });
   const reviewer = new ReviewerStack(app, "MultiAgentReviewer", {
     synthesizer: new cdk.BootstraplessSynthesizer(),
+    suppressTemplateIndentation: true,
     artifactBucketName: text("ArtifactsBucket"),
     imageRepositoryName: text("ImageRepositoryName"),
     imageDigests: Object.fromEntries(
@@ -67,6 +71,7 @@ export function releaseStacks(app: cdk.App): {
     // scripts/package-release.mjs passes no context, so releases omit it.
     resumeCanaryRepository: app.node.tryGetContext("resumeCanaryRepository"),
   });
+  new LifecycleStack(app, reviewer);
   // Installer updates resubmit every previously deployed parameter name.
   // Removing a CfnParameter below makes CloudFormation reject the change set.
   for (const name of ["ArtifactsBucket", "ImageRepositoryName"]) {

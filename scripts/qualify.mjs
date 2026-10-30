@@ -63,10 +63,8 @@ function run(name,command,args,env={},inspect) {
   const log=join(directory,name+'.log');
   const fd=openSync(log,'w',0o600);
   let result;
-  // Steps never inherit the opt-in live lifecycle test's AWS-mutating mode.
-  const {MAR_LIFECYCLE_MODE,MAR_LIFECYCLE_EVIDENCE_DIR,...inherited}=process.env;
   console.error(name+': started');
-  try { result=spawnSync(command,args,{cwd:root,env:{...inherited,TMPDIR:temporary,...env},stdio:['ignore',fd,fd]}); }
+  try { result=spawnSync(command,args,{cwd:root,env:{...process.env,TMPDIR:temporary,...env},stdio:['ignore',fd,fd]}); }
   finally { closeSync(fd); }
   const step={name,exit:result.status,signal:result.signal,elapsed_ms:Date.now()-start};
   if(result.error) step.error=result.error.code ?? result.error.name;
@@ -103,6 +101,7 @@ try {
     run('go','go',['test','-race','-json','./...','-count=1'],{
       MAR_SERVICE_QUALIFICATION:'1',MAR_QUALIFICATION_S3_ENDPOINT:'http://127.0.0.1:14566',
       MAR_QUALIFICATION_DYNAMODB_ENDPOINT:'http://127.0.0.1:14566',
+      MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT:'http://127.0.0.1:14566',
       MAR_DATABASE_URL:'postgres://mar:mar@127.0.0.1:15433/mar_qualification?sslmode=disable',
       MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
     },goSkips);
@@ -113,8 +112,6 @@ try {
       MAR_TEST_DYNAMODB_ENDPOINT:'http://127.0.0.1:14566',
     });
     run('vet','go',['vet','./...']);
-    // The opt-in live lifecycle test is excluded from default builds.
-    run('vet-live','go',['vet','-tags','live','./internal/install']);
     run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/qualify-images.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs','scripts/public-release.test.mjs']);
     run('management-browser','npm',['test','--prefix','browser-tests']);
   } else if(mode==='native-corpus') {

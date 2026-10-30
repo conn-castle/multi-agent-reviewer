@@ -941,8 +941,8 @@ func TestReadinessStatesUseTheirLevelAndShowTheirAction(t *testing.T) {
 		name, level, msg, readinessReason, detail, action, link string
 		err                                                     error
 	}{
-		{name: "setup incomplete", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "setup_incomplete", detail: "GitHub App setup is incomplete", action: "run mar github connect",
-			err: &readinessState{reason: "setup_incomplete", message: "GitHub App setup is incomplete", action: "Ask your AWS operator to run mar github connect.", level: slog.LevelInfo}},
+		{name: "setup incomplete", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "setup_incomplete", detail: "GitHub App setup is incomplete", action: "open the browser installation page",
+			err: &readinessState{reason: "setup_incomplete", message: "GitHub App setup is incomplete", action: "Ask your AWS operator to open the browser installation page.", level: slog.LevelInfo}},
 		{name: "permissions awaiting approval", level: "WARN", msg: "management_readiness_not_ready", readinessReason: "installation_permissions", detail: "GitHub App installation is missing checks:write approval", action: "approve any pending permission request", link: installationSettings,
 			err: &readinessState{reason: "installation_permissions", message: "GitHub App installation is missing checks:write approval", action: "In the App's GitHub installation settings, approve any pending permission request.", level: slog.LevelWarn}},
 		{name: "credentials unreadable", level: "ERROR", msg: "management_operation_failed", readinessReason: "credentials_unreadable", detail: "GitHub App credentials could not be read (ThrottlingException)", action: "check the management function's access",
@@ -1011,7 +1011,7 @@ func TestProviderReadinessGradesTransientAndPermissionFailures(t *testing.T) {
 	}
 }
 
-// A management page served before mar github connect is setup in progress:
+// A management page served before browser GitHub setup is setup in progress:
 // one correlated INFO record, never an ERROR.
 func TestLockedPageLogsSetupIncomplete(t *testing.T) {
 	f := newFixture(t)

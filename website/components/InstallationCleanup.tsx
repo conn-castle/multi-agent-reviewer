@@ -146,12 +146,12 @@ export default function InstallationCleanup({ id }: { id: string }) {
             <div className="installation-access">
               <h2>{setup.label}</h2>
               <p>
-                This setup was started with the MAR CLI. Sign in to the same AWS
-                account you used there and check the account ID in the AWS
-                account menu before deleting resources.
+                This older setup has no saved AWS destination. Sign in to the
+                AWS account originally used for this setup and check the account
+                ID in the AWS account menu before following the cleanup guide.
               </p>
               <label htmlFor="cleanup-region">
-                Where did you run the installer?
+                Which AWS region did you use?
               </label>
               <select
                 id="cleanup-region"
@@ -218,8 +218,8 @@ export default function InstallationCleanup({ id }: { id: string }) {
                       </>
                     ) : (
                       <>
-                        Use the AWS account and region where you ran the
-                        installer.{" "}
+                        Use the AWS account and region selected for this
+                        installation.{" "}
                       </>
                     )}
                     Delete only resources belonging to this setup. If another
@@ -231,8 +231,8 @@ export default function InstallationCleanup({ id }: { id: string }) {
                       <h2>Find the setup and stop its work</h2>
                       {!context && (
                         <p>
-                          Stop the local MAR installer in your terminal before
-                          deleting AWS resources.
+                          Installation progress has not reported an AWS setup.
+                          Check the selected account before removing resources.
                         </p>
                       )}
                       <p>

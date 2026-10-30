@@ -266,14 +266,14 @@ test("signed-out retry returns through sign-in to the same saved setup without s
  await expect(page.getByRole("heading",{name:"Continue your saved AWS setup.",exact:true})).toBeVisible();
  expect(state.starts).toHaveLength(0);
 });
-test("CLI cleanup stops the local installer and points to its application stack",async({page})=>{
+test("unreported installation cleanup explains the missing AWS setup without retired CLI instructions",async({page})=>{
  await api(page);
- await page.route(`**/api/account/installations/${id}/cleanup`, r=>r.fulfill({json:{id,revision:0,status:"pending",selection:null,label:"My CLI setup",aws_reported:false,created_at:"2026-10-21T12:00:00Z"}}));
+ await page.route(`**/api/account/installations/${id}/cleanup`, r=>r.fulfill({json:{id,revision:0,status:"pending",selection:null,label:"My saved setup",aws_reported:false,created_at:"2026-10-21T12:00:00Z"}}));
  await page.goto(`${origin}/install?installation=${id}&step=cleanup`);
- await expect(page.getByText("Stop the local MAR installer in your terminal before deleting AWS resources.",{exact:true})).toBeVisible();
+ await expect(page.getByText("Installation progress has not reported an AWS setup. Check the selected account before removing resources.",{exact:true})).toBeVisible();
  await expect(page.getByText("MultiAgentReviewerSetup",{exact:true})).toHaveCount(0);
- await page.getByRole("combobox",{name:"Where did you run the installer?",exact:true}).selectOption("us-east-1");
- await expect(page.getByRole("link",{name:"Open the application stack in AWS ↗",exact:true})).toHaveAttribute("href",/MultiAgentReviewer/);
+ await expect(page.getByText("Use the AWS account and region selected for this installation.",{exact:false})).toBeVisible();
+ await expect(page.locator(".cleanup-steps li").filter({has:page.getByRole("heading",{name:"Find the setup and stop its work",exact:true})}).getByText("MultiAgentReviewer",{exact:true})).toBeVisible();
  await expect(page.getByText("Stop a setup that started running",{exact:true})).toHaveCount(0);
 });
 

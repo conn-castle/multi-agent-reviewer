@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"log/slog"
 	"net/http"
 	"os"
@@ -31,6 +35,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -47,13 +52,27 @@ func (e *startupError) Unwrap() error { return e.cause }
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
 	slog.SetLogLoggerLevel(slog.LevelError)
+	if strings.HasPrefix(os.Getenv("MAR_HANDLER_MODE"), "lifecycle-") {
+		cfg, e := config.LoadDefaultConfig(context.Background())
+		if e != nil {
+			logStartupFailure(slog.Default(), &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: e})
+			os.Exit(1)
+		}
+		handler, e := lifecycleruntime.Handler(os.Getenv("MAR_HANDLER_MODE"), cfg, os.Getenv)
+		if e != nil {
+			logStartupFailure(slog.Default(), e)
+			os.Exit(1)
+		}
+		lambda.Start(handler)
+		return
+	}
 	if os.Getenv("MAR_HANDLER_MODE") == "model-catalog-result" {
 		cfg, err := config.LoadDefaultConfig(context.Background())
 		if err != nil {
 			logStartupFailure(slog.Default(), err)
 			os.Exit(1)
 		}
-		lambda.Start(management.CatalogFailure(modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")}))
+		lambda.Start(maintenance.Wrap(management.CatalogFailure(modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), Table: os.Getenv("MAR_AUTH_TABLE")}), cfg, os.Getenv("MAR_LIFECYCLE_TABLE")))
 		return
 	}
 	if os.Getenv("MAR_HANDLER_MODE") == "history-reader-provision" {
@@ -91,7 +110,12 @@ func main() {
 		logStartupFailure(slog.Default(), err)
 		os.Exit(1)
 	}
-	lambda.Start(management.Invocation(h))
+	rawConfig, err := config.LoadDefaultConfig(context.Background())
+	if err != nil {
+		logStartupFailure(slog.Default(), &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: err})
+		os.Exit(1)
+	}
+	lambda.Start(maintenance.Wrap(management.Invocation(h), rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
 }
 
 func load(ctx context.Context) (management.Handler, error) {
@@ -116,7 +140,7 @@ func installationComplete(ctx context.Context, readProgress func(context.Context
 	}
 	current, err := status(ctx)
 	if missing {
-		// CLI installations have no browser setup records at all. A browser
+		// Older installations may have no browser setup records. A browser
 		// installation records progress first, so without it only installer
 		// work that is still running, unconfirmed or failed means incomplete.
 		switch {
@@ -148,6 +172,8 @@ func installationComplete(ctx context.Context, readProgress func(context.Context
 }
 
 func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler, error) {
+	rawCfg := cfg
+	cfg = maintenance.Configure(cfg, getenv("MAR_LIFECYCLE_TABLE"))
 	table := getenv("MAR_AUTH_TABLE")
 	if table == "" {
 		return management.Handler{}, &startupError{reason: "auth_table_unset", message: "management auth table is not configured"}
@@ -157,7 +183,8 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		return management.Handler{}, &startupError{reason: "codex_machine_unset", message: "Codex connection workflow is not configured"}
 	}
 	p := ssm.NewFromConfig(cfg)
-	store := management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}
+	appDynamo := dynamodb.NewFromConfig(cfg)
+	store := management.DynamoStore{API: appDynamo, Table: table}
 	machines := map[string]string{}
 	for _, provider := range reviewsettings.Providers {
 		machines[provider] = getenv("MAR_" + strings.ToUpper(provider) + "_AUTH_MACHINE")
@@ -165,13 +192,21 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	appID, _ := strconv.ParseInt(getenv("MAR_GITHUB_APP_ID"), 10, 64)
 	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
+	if getenv("MAR_LIFECYCLE_TABLE") != "" && getenv("MAR_BOOTSTRAP") != "1" {
+		h.Lifecycle = lifecycle.NewAWS(rawCfg, getenv)
+		h.LifecycleURL = getenv("MAR_LIFECYCLE_URL")
+		h.KickReplay = func(ctx context.Context) error {
+			_, e := awslambda.NewFromConfig(rawCfg).Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_LIFECYCLE_REPLAY")), InvocationType: "Event", Payload: []byte(`{}`)})
+			return e
+		}
+	}
 	h.SetupContext = func(r *http.Request) (branding.Installation, error) {
 		return githubonboarding.SetupInstallation(r, p, time.Now())
 	}
 	h.Installation = func(ctx context.Context) (branding.Installation, error) {
 		var identity githubonboarding.BrowserIdentity
 		err := githubonboarding.ReadSetup(ctx, p, "identity", &identity)
-		// CLI installations have no browser setup identity.
+		// Older installations may have no browser setup identity.
 		if errors.Is(err, management.ErrMissing) {
 			return branding.Installation{Account: getenv("MAR_AWS_ACCOUNT"), Region: cfg.Region}, nil
 		}
@@ -269,6 +304,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 			return *out.Parameter.Value, nil
 		}}
 		h.Reviews = &management.ReviewService{History: &postgres.History{API: rdsdata.NewFromConfig(cfg), Cluster: getenv("MAR_HISTORY_CLUSTER_ARN"), Secret: getenv("MAR_HISTORY_SECRET_ARN")}, Executions: executions, Artifacts: artifactsStore, Pulls: pulls, Bucket: getenv("MAR_REVIEW_BUCKET"), Machine: machine, Outputs: func(ctx context.Context) (hosted.Outputs, error) { return hosted.LoadOutputs(ctx, p) }, Clients: hosted.Clients{Store: artifactsStore, SSM: p, SFN: executions, Dynamo: store.API}}
+		h.Reviews.Claims = &reviewprogress.DynamoStore{API: appDynamo, Table: table}
 	}
 	if machine := getenv("MAR_CATALOG_MACHINE"); machine != "" {
 		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: sfn.NewFromConfig(cfg), Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {

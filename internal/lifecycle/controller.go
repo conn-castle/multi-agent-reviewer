@@ -1,0 +1,251 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+)
+
+type Executions interface {
+	StartExecution(context.Context, *sfn.StartExecutionInput, ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error)
+	DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
+}
+type Controller struct {
+	Store       Store
+	SFN         Executions
+	Machine     string
+	Now         func() time.Time
+	CheckSource func(context.Context, Binding) error
+}
+
+func (c Controller) now() time.Time {
+	if c.Now != nil {
+		return c.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+func executionARN(machine, id string, attempt int) string {
+	return replaceMachine(machine) + fmt.Sprintf(":%s-%d", id, attempt)
+}
+func replaceMachine(machine string) string {
+	for i := 0; i+14 <= len(machine); i++ {
+		if machine[i:i+14] == ":stateMachine:" {
+			return machine[:i] + ":execution:" + machine[i+14:]
+		}
+	}
+	return ""
+}
+func Readiness(st State, target Candidate) string {
+	return fingerprint(struct {
+		Binding  Binding
+		Revision int64
+		Target   Candidate
+	}{st.Binding, st.Revision, target.Pinned()})
+}
+
+// Start persists the exact accepted target and maintenance before native start.
+// Lost StartExecution responses are reconciled with the deterministic ARN.
+func (c Controller) Start(ctx context.Context, owner int64, expected string, target Candidate, id string) error {
+	if c.SFN == nil || replaceMachine(c.Machine) == "" {
+		return errors.New("independent lifecycle workflow is not configured")
+	}
+	st, e := c.Store.Read(ctx)
+	if e != nil {
+		return e
+	}
+	if st.Binding.Setup {
+		return errors.New("installation lifecycle binding is not ready")
+	}
+	if owner != st.Binding.OwnerID {
+		return errors.New("only the numeric installation owner can start an update")
+	}
+	if !hashPattern.MatchString(id) {
+		return errors.New("operation identity is invalid")
+	}
+	if st.Operation != nil && !st.Operation.Terminal() {
+		return errors.New("another update is unresolved; open its progress")
+	}
+	if expected != Readiness(st, target) {
+		return ErrStale
+	}
+	if c.CheckSource != nil {
+		if e = c.CheckSource(ctx, st.Binding); e != nil {
+			return e
+		}
+	}
+	if e = target.Ready(st.Binding.Installed, st.Binding.Schema); e != nil {
+		return e
+	}
+	next := st
+	next.AdmissionOpen = false
+	next.AdmissionEpoch++
+	next.Operation = &Operation{ID: id, Target: target.Pinned(), Source: st.Binding, Readiness: expected, Created: c.now(), Updated: c.now(), Phase: "drain", Hold: true, PreviousAdmission: st.AdmissionOpen, PreviousWriters: st.WritersOpen, Attempt: 1, Execution: executionARN(c.Machine, id, 1), Native: map[string]string{}}
+	if e = c.Store.Save(ctx, st, next); e != nil {
+		return e
+	}
+	return c.EnsureExecution(ctx, id)
+}
+func (c Controller) EnsureExecution(ctx context.Context, id string) error {
+	st, e := c.Store.Read(ctx)
+	if e != nil {
+		return e
+	}
+	o := st.Operation
+	if o == nil || o.ID != id {
+		return ErrStale
+	}
+	if o.Terminal() {
+		return nil
+	}
+	d, e := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
+	var missing *types.ExecutionDoesNotExist
+	if e == nil {
+		if d == nil {
+			return errors.New("empty lifecycle execution response")
+		}
+		if aws.ToString(d.Input) != string(mustJSON(map[string]string{"operation": id})) {
+			return errors.New("execution identity differs from accepted operation")
+		}
+		return nil
+	}
+	if !errors.As(e, &missing) {
+		return fmt.Errorf("reconcile update execution: %w", e)
+	}
+	if o.Predecessor != "" {
+		d, e = c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Predecessor)})
+		if e != nil || d == nil {
+			return errors.New("predecessor termination cannot be proved")
+		}
+		if d.Status == types.ExecutionStatusRunning || d.Status == types.ExecutionStatusPendingRedrive {
+			return errors.New("previous update attempt has not terminated")
+		}
+	}
+	name := fmt.Sprintf("%s-%d", id, o.Attempt)
+	_, e = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(name), Input: aws.String(string(mustJSON(map[string]string{"operation": id})))})
+	if e != nil {
+		return fmt.Errorf("update start is unconfirmed; its saved operation remains paused: %w", e)
+	}
+	return nil
+}
+func (c Controller) Action(ctx context.Context, owner int64, revision int64, action string) error {
+	st, e := c.Store.Read(ctx)
+	if e != nil {
+		return e
+	}
+	if st.Binding.OwnerID != owner {
+		return errors.New("only the numeric installation owner can control updates")
+	}
+	if st.Revision != revision || st.Operation == nil || st.Operation.Terminal() {
+		return ErrStale
+	}
+	next := st
+	o := *st.Operation
+	o.Native = maps.Clone(st.Operation.Native)
+	if o.Native == nil {
+		o.Native = map[string]string{}
+	}
+	next.Operation = &o
+	o.Updated = c.now()
+	if action == "cancel" {
+		if o.ApplyStarted {
+			return errors.New("the update has begun; cancellation is no longer available")
+		}
+		o.Cancel = true
+		// A paused failed execution is terminal. Cancellation needs a new,
+		// predecessor-bound attempt of the SAME operation to reconcile and reopen.
+		if strings.HasSuffix(o.Phase, "_failed") {
+			d, describe := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
+			if describe != nil || d == nil {
+				return errors.New("cancellation cannot prove predecessor termination; maintenance and hold remain")
+			}
+			if d.Status == types.ExecutionStatusRunning || d.Status == types.ExecutionStatusPendingRedrive {
+				return errors.New("previous update attempt is still active; reload before canceling")
+			}
+			if e = c.Store.taskFree(ctx, o.Execution); e != nil {
+				return e
+			}
+			o.Predecessor = o.Execution
+			o.Attempt++
+			o.Execution = executionARN(c.Machine, o.ID, o.Attempt)
+		}
+		if e = c.Store.Save(ctx, st, next); e != nil {
+			return e
+		}
+		if o.Predecessor != "" {
+			return c.EnsureExecution(ctx, o.ID)
+		}
+		return nil
+	}
+	if o.Cancel {
+		return errors.New("cancellation is pending; only cancellation reconciliation may continue")
+	}
+	if o.RecoveryRequired {
+		return errors.New("this native state requires separately authorized recovery; preserve maintenance and backup holds and inspect the saved AWS diagnostics")
+	}
+	expected := map[string]string{"retry-backup": "backup_failed", "retry-plan": "plan_failed", "resume": "apply_failed", "retry-checks": "checks_failed"}[action]
+	if expected == "" || o.Phase != expected {
+		return errors.New("this action is not available in the current phase")
+	}
+	d, e := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
+	if e != nil || d == nil {
+		return errors.New("previous execution termination is unconfirmed; maintenance and backup hold remain")
+	}
+	if d.Status == types.ExecutionStatusRunning || d.Status == types.ExecutionStatusPendingRedrive {
+		return errors.New("previous execution is still active")
+	}
+	if e = c.Store.taskFree(ctx, o.Execution); e != nil {
+		return e
+	}
+	o.Predecessor = o.Execution
+	o.Attempt++
+	o.Execution = executionARN(c.Machine, o.ID, o.Attempt)
+	o.Failure = ""
+	switch action {
+	case "retry-backup":
+		o.Phase = "drain"
+		o.Native["retry-backup"] = "true"
+	case "retry-plan":
+		o.Phase = "plan"
+		o.PlanHash = ""
+		delete(o.Native, "plan-prepared")
+		delete(o.Native, "plan-inspected")
+	case "resume":
+		o.Phase = "apply"
+		if o.ApplyStarted {
+			o.Native["resume-replan"] = "true"
+		}
+	case "retry-checks":
+		o.Native["retry-fixture"] = "true"
+		o.Phase = "verify"
+		o.VerificationKey = ""
+		for key := range o.Native {
+			if strings.HasPrefix(key, "verified-") {
+				delete(o.Native, key)
+			}
+		}
+	}
+	if e = c.Store.Save(ctx, st, next); e != nil {
+		return e
+	}
+	return c.EnsureExecution(ctx, o.ID)
+}
+
+// Trusted terminal receipts outlive SFN's closed-execution retention period.
+func (c Controller) describe(ctx context.Context, in *sfn.DescribeExecutionInput) (*sfn.DescribeExecutionOutput, error) {
+	var receipt NativeReceipt
+	e := c.Store.get(ctx, nativeKey(aws.ToString(in.ExecutionArn)), &receipt)
+	if e == nil {
+		return &sfn.DescribeExecutionOutput{ExecutionArn: in.ExecutionArn, Status: types.ExecutionStatus(receipt.Status), Input: aws.String(receipt.Input)}, nil
+	}
+	if !errors.Is(e, ErrMissing) {
+		return nil, e
+	}
+	return c.SFN.DescribeExecution(ctx, in)
+}

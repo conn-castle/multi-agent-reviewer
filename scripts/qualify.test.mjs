@@ -79,15 +79,6 @@ test('an unknown mode prints usage naming every command without creating evidenc
   assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
 });
 
-test('local qualification never passes the live lifecycle mode to its steps',()=>{
-  // Shell builtins only; the stub PATH holds no env or grep.
-  const record='if [ -n "${MAR_LIFECYCLE_MODE+x}${MAR_LIFECYCLE_EVIDENCE_DIR+x}" ]; then echo "$0" >> "${0%/*}/lifecycle-env"; fi\nexit 0';
-  const repo=candidate({docker:record,go:record,node:record,npm:record});
-  const {result}=qualify(repo,'local',{MAR_LIFECYCLE_MODE:'apply',MAR_LIFECYCLE_EVIDENCE_DIR:join(repo.repo,'.agent-layer/tmp/live')});
-  assert.equal(result.status,0,result.stderr);
-  assert.equal(existsSync(join(repo.bin,'lifecycle-env')),false,'a step saw MAR_LIFECYCLE_* variables');
-});
-
 test('unreadable native settings retain a terminal failure report without invoking providers',()=>{
   const repo=candidate({});
   const {result,report}=qualify(repo,'native-containers',{MAR_QUALIFICATION_SETTINGS:join(repo.repo,'missing.json')});
@@ -152,13 +143,6 @@ test('skipped Go tests are recorded, not hidden inside a pass',()=>{
   const go=report.steps.find(step=>step.name==='go');
   assert.deepEqual(go.skipped,[{package:'example/pkg',test:'TestNeedsDocker'}]);
   assert.ok(readFileSync(join(directory,'go.log'),'utf8').includes('"Action":"skip"'),'raw go test -json output is retained');
-});
-
-test('local qualification vets the opt-in live lifecycle test build',()=>{
-  const repo=candidate({docker:'exit 0',node:'exit 0',npm:'exit 0',go:'echo "$*" >> "${0%/*}/go-calls"'});
-  const {result}=qualify(repo,'local');
-  assert.equal(result.status,0,result.stderr);
-  assert.ok(readFileSync(join(repo.bin,'go-calls'),'utf8').split('\n').includes('vet -tags live ./internal/install'));
 });
 
 test('local qualification runs every script test file and the management browser suite',()=>{
@@ -413,6 +397,80 @@ test('build input evidence rejects uncaptured RUN mounts and ONBUILD while retai
   }
   writeFileSync(dockerfile,original+'\nONBUILD ADD . /app\n');
   assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_onbuild_inputs');
+});
+
+function archiveMountFixture() {
+  const repo=buildInputsFixture();
+  const dockerfile=`FROM debian:stable AS build
+COPY go.mod go.sum ./
+COPY cmd ./cmd
+COPY internal ./internal
+COPY schemas /opt/mar/schemas
+FROM scratch AS archive
+ADD --checksum=sha256:${'a'.repeat(64)} https://example.invalid/native.tgz /tmp/native.tgz
+FROM build AS runtime
+RUN --mount=type=bind,from=archive,source=/tmp/native.tgz,target=/tmp/install.tgz test -f /tmp/install.tgz
+`;
+  writeFileSync(join(repo,'docker/Dockerfile'),dockerfile);
+  return {repo,dockerfile};
+}
+
+test('build input evidence CLI records checksum-pinned read-only archive stage mounts',()=>{
+  const {repo,dockerfile}=archiveMountFixture();
+  const recorded=[];
+  for(const [checksum,readonly] of [['a',''],['b',',readonly']]) {
+    writeFileSync(join(repo,'docker/Dockerfile'),dockerfile.replace('a'.repeat(64),checksum.repeat(64)).replace('target=/tmp/install.tgz ','target=/tmp/install.tgz'+readonly+' '));
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,0,result.stdout+result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'passed');
+    assert.deepEqual(report.stage_bind_inputs,[{stage:'runtime',from:'archive',source:'/tmp/native.tgz',target:'/tmp/install.tgz',sha256:checksum.repeat(64),readonly:true}]);
+    assert.ok(report.records.some(record=>record.path==='internal/main.go'));
+    recorded.push(report);
+  }
+  assert.notEqual(recorded[0].inputs_sha256,recorded[1].inputs_sha256);
+});
+
+test('build input evidence CLI rejects inherited archive destinations',()=>{
+  const {repo,dockerfile}=archiveMountFixture();
+  // WORKDIR creates a directory; the subsequent COPYs populate it before ADD.
+  const inherited=dockerfile.replace(/FROM (?:build|scratch) AS archive/,'FROM build AS archive')
+    .replace('COPY go.mod go.sum ./','WORKDIR /tmp/native.tgz\nCOPY go.mod go.sum ./');
+  writeFileSync(join(repo,'docker/Dockerfile'),inherited);
+  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+  assert.equal(result.status,1,result.stdout+result.stderr);
+  const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+  assert.equal(report.failure.reason,'unsupported_run_inputs');
+  assert.equal(report.stage_bind_inputs,undefined);
+  assert.equal(report.inputs_sha256,undefined);
+});
+
+test('build input evidence CLI rejects writable, unproven and modified archive mounts',()=>{
+  const {repo,dockerfile}=archiveMountFixture();
+  const cases=[
+    dockerfile.replace('type=bind,from=archive,','type=bind,'),
+    dockerfile.replace('type=bind,from=archive,','from=archive,'),
+    ...['build','runtime','external','later'].map(from=>dockerfile.replace('from=archive,','from='+from+',')),
+    ...[',rw',',readwrite',',from=build'].map(option=>dockerfile.replace('target=/tmp/install.tgz ','target=/tmp/install.tgz'+option+' ')),
+    dockerfile.replace('source=/tmp/native.tgz,','source=/tmp/unknown.tgz,'),
+    dockerfile.replace('source=/tmp/native.tgz,','source=/tmp/../tmp/native.tgz,'),
+    dockerfile.replace('target=/tmp/install.tgz ','target=relative '),
+    dockerfile.replace('FROM build AS runtime','RUN printf changed > /tmp/native.tgz\nFROM build AS runtime'),
+    dockerfile.replace('FROM build AS runtime','COPY --from=build /other /tmp/native.tgz\nFROM build AS runtime'),
+    dockerfile.replace('FROM build AS runtime',`ADD --checksum=sha256:${'b'.repeat(64)} https://example.invalid/other /tmp/other\nFROM build AS runtime`),
+    dockerfile.replace('FROM build AS runtime','FROM build AS archive\nFROM build AS runtime'),
+  ];
+  for(const source of cases) {
+    writeFileSync(join(repo,'docker/Dockerfile'),source);
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,source);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.ok(['unsupported_run_inputs','unsupported_stage_inputs'].includes(report.failure.reason),source);
+    assert.equal(report.records,undefined);
+    assert.equal(report.stage_bind_inputs,undefined);
+    assert.equal(report.inputs_sha256,undefined);
+  }
 });
 
 test('build input evidence permits only earlier known stage COPY sources',()=>{
