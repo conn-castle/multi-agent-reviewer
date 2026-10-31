@@ -1,3 +1,4 @@
+import {dockerfileInstructions} from './dockerfile-instructions.mjs';
 // Diagnostic identity of COPY inputs and declared pinned stage bind inputs,
 // not a BuildKit cache checksum.
 // Resolved bases/frontend/builder and cache scopes remain in the existing
@@ -27,29 +28,7 @@ export function captureBuildInputs(root) {
     if(['**/*_test.go','**/testdata','**/__pycache__','**/*.py[cod]'].includes(pattern)) exclusions.push(pattern);
     else if(!/^[\w.-]+(?:\/[\w.-]+)*$/.test(pattern) || pattern.split('/').some(part=>['.','..'].includes(part)) || roots.some(root=>pattern===root || root.startsWith(pattern+'/') || pattern.startsWith(root+'/'))) fail('unsupported_dockerignore');
   }
-  // Default Dockerfile escaping only: comments and empty continuation lines
-  // disappear before folding, and continuation fragments concatenate verbatim.
-  // Other escape directives and heredocs require parsing outside this contract.
-  const instructions=[];
-  let pending='', continuing=false;
-  for(const physical of dockerfile.toString('utf8').replace(/^\uFEFF/,'').split(/\r?\n/)) {
-    // Unicode folding can split a builder flag that BuildKit keeps intact.
-    // Reject that unsupported form before comments, trimming or normalization.
-    if(/[^\S\x00-\x7f]/u.test(physical)) fail('unsupported_dockerfile_whitespace');
-    const syntax=physical.trim().match(/^#\s*syntax\s*=\s*(.*?)\s*$/i);
-    if(syntax && syntax[1]!=='docker/dockerfile:1.7') fail('unsupported_dockerfile_syntax');
-    const escape=physical.trim().match(/^#\s*escape\s*=\s*(.*?)\s*$/i);
-    if(escape && escape[1]!=='\\') fail('unsupported_dockerfile_escape');
-    if(!physical.trim() || physical.trimStart().startsWith('#')) continue;
-    const line=continuing ? physical : physical.trimStart();
-    continuing=/(?:[^\\]|^)\\[ \t]*$/.test(line);
-    pending+=continuing ? line.replace(/\\[ \t]*$/,'') : line;
-    if(continuing) continue;
-    instructions.push(pending.trim().replace(/\s+/g,' ').replace(/^\S+/,word=>word.toUpperCase()));
-    pending='';
-  }
-  if(continuing) fail('unsupported_dockerfile_continuation');
-  if(instructions.some(line=>/^(?:RUN|ADD|COPY)\s.*<</.test(line))) fail('unsupported_dockerfile_heredoc');
+  const instructions=dockerfileInstructions(dockerfile);
   // ONBUILD registers a downstream trigger; it is outside today's contract.
   if(instructions.some(line=>/^ONBUILD\b/.test(line))) fail('unsupported_onbuild_inputs');
   // Today's ADD instructions only fetch checksum-pinned HTTPS artifacts.

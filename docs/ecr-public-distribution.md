@@ -66,6 +66,13 @@ uses OIDC, with no long-lived AWS keys. The AWS credentials action is pinned to
 commit `8e892652a41b1e9ca2f311aa8742dfd36271f739`, verified against upstream during
 implementation (2026-10-28 UTC).
 
+ECR Public login requires both `ecr-public:GetAuthorizationToken` and
+`sts:GetServiceBearerToken`. The bearer dependency allows `Resource: "*"` without
+requiring caller service context, following the [AWS bearer-token policy example](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_bearer.html)
+and [ECR Public policy example](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonElasticContainerRegistryPublicPowerUser.html).
+Tokens work only in the generating service and region. Repository writes remain
+limited to the nine exact repository ARNs above.
+
 Before the first authorized publication, the release workflow must probe
 **verified preexisting empty** vendor public repositories with the intended
 OIDC publisher identity. After authentication,

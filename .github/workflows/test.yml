@@ -15,6 +15,7 @@ jobs:
       contents: read
       actions: read
     env:
+      MAR_TRUSTED_IMAGE: mar-trusted-qualification:ci
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
       MAR_GROK_IMAGE: mar-grok-qualification:ci
       MAR_ANTIGRAVITY_IMAGE: mar-antigravity-qualification:ci
@@ -113,6 +114,9 @@ jobs:
           GOCACHE="$website_go_cache" npm test --prefix website
           rm -rf -- "$website_go_cache"
           npm run build --prefix website
+      - name: Verify current RDS CA bundle against Dockerfile pin
+        timeout-minutes: 2
+        run: timeout -k 5s 45s node scripts/check-rds-ca.mjs
       - name: Record disk usage before image builds
         if: ${{ !cancelled() }}
         run: |
@@ -132,7 +136,7 @@ jobs:
       - name: Record Docker build inputs
         timeout-minutes: 3
         run: timeout -k 30s 60s node scripts/ci-build-evidence.mjs
-      # The pinned build-push action needs explicit REST inputs for all four cache exports.
+      # The pinned build-push action needs explicit REST inputs for all five cache exports.
       - name: Build codex qualification image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -209,7 +213,26 @@ jobs:
           cache-to: type=gha,mode=max,scope=qualification-muse,repository=${{ github.repository }},ghtoken=${{ github.token }}
       # Loaded images and exported GHA caches are independent of this builder's cache.
       # Keep the builder and history for build-push-action's post-job summaries.
-      - name: Release qualification build cache
+      - name: Release muse qualification build cache
+        timeout-minutes: 5
+        env:
+          QUALIFICATION_BUILDER: ${{ steps.qualification-builder.outputs.name }}
+        run: *release-qualification-build-cache
+      - name: Build trusted qualification image
+        id: qualification-trusted
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          target: trusted
+          tags: ${{ env.MAR_TRUSTED_IMAGE }}
+          load: true
+          cache-from: |
+            type=gha,scope=qualification-trusted
+            type=gha,scope=qualification-codex
+          cache-to: type=gha,mode=max,scope=qualification-trusted,repository=${{ github.repository }},ghtoken=${{ github.token }}
+      - name: Release trusted qualification build cache
         timeout-minutes: 5
         env:
           QUALIFICATION_BUILDER: ${{ steps.qualification-builder.outputs.name }}
@@ -227,6 +250,8 @@ jobs:
             echo "$variable=$runtime" >> "$GITHUB_ENV"
           done
       - name: Local integration and regression tests (no cloud credentials)
+        env:
+          MAR_TRUSTED_IMAGE: ${{ steps.qualification-trusted.outputs.imageid }}
         run: |
           # Qualify the raw Muse CLI against loopback model/auth fixtures.
           muse_container="$(docker create "$MAR_MUSE_IMAGE")"

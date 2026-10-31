@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {createRequire} from 'node:module';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync} from 'node:fs';
@@ -22,6 +23,7 @@ const done=(code=0)=>{writeFileSync(file,JSON.stringify(s));process.exit(code)};
 const byRef=ref=>s.images[ref] ?? Object.values(s.images).find(i=>i.Id===ref);
 if(a[0]==='build') {
   const ref=option('--tag'),target=option('--target');
+  (s.builds ??=[]).push({target,args:a});
   if(process.env.FAIL_BUILD===target && !process.env.EXPORT_FAILED_BUILD) done(19);
   const [key,value]=option('--label').split('=');
   const image={Id:'sha256:'+createHash('sha256').update(ref).digest('hex'),Config:{Labels:{[key]:value}}};
@@ -66,12 +68,18 @@ function fixture(useReal=false) {
   const repo=mkdtempSync(join(root,'.agent-layer/tmp/qualification-input-test-'));
   mkdirSync(join(repo,'scripts')); mkdirSync(join(repo,'docker')); mkdirSync(join(repo,'bin'));
   copyFileSync(join(root,'scripts/qualify-images.mjs'),join(repo,'scripts/qualify-images.mjs'));
+  // Lifecycle boundary stub: actual fresh HTTP behavior is tested in check-rds-ca.test.mjs.
+  writeFileSync(join(repo,'scripts/check-rds-ca.mjs'),`import {writeFileSync} from 'node:fs';
+writeFileSync('rds-checked','checked');
+if(process.env.FAIL_RDS_CHECK) {console.error('injected RDS mismatch');process.exit(17);}
+`);
   // No downloads, service ports, native accounts or shared image inputs.
   writeFileSync(join(repo,'docker/Dockerfile'),`FROM scratch AS grok
 COPY data.txt /fixture.txt
 COPY fixture.txt /opt/providers/codex/vendor/bin/codex
 COPY fixture.txt /opt/providers/muse/muse
 CMD ["/unused"]
+FROM grok AS trusted
 FROM grok AS codex
 FROM grok AS antigravity
 FROM grok AS muse
@@ -147,20 +155,109 @@ for(const key of ['MAR_CODEX_REVIEW_NATIVE_BINARY','MAR_MUSE_BINARY']) {
 test('the normal command builds the full candidate and invokes local qualification with its inputs',()=>{
   const f=fixture();
   writeFileSync(join(f.repo,'scripts/qualify.mjs'),`
-import {writeFileSync} from 'node:fs';
+import {writeFileSync,readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 if(process.argv[2]!=='local') throw Error('wrong qualification mode');
 if(!process.env.TMPDIR?.startsWith(process.cwd()+'/')) throw Error('scratch must stay in this checkout');
-for(const key of ['MAR_NORMALIZATION_IMAGE','MAR_GROK_IMAGE','MAR_ANTIGRAVITY_IMAGE','MAR_MUSE_IMAGE']) {
+for(const key of ['MAR_TRUSTED_IMAGE','MAR_NORMALIZATION_IMAGE','MAR_GROK_IMAGE','MAR_ANTIGRAVITY_IMAGE','MAR_MUSE_IMAGE']) {
   if(!process.env[key]?.startsWith('sha256:')) throw Error('missing candidate '+key);
 }
+const report=JSON.parse(readFileSync(process.env.MAR_QUALIFICATION_IMAGES_REPORT));
+const trusted=report.images.find(image=>image.target==='trusted');
+if(process.env.MAR_TRUSTED_IMAGE!==trusted?.id) throw Error('trusted input is not the built immutable identity');
+const inspected=JSON.parse(execFileSync('docker',['image','inspect',process.env.MAR_TRUSTED_IMAGE]))[0];
+if(inspected.Id!==trusted.id) throw Error('trusted input unavailable');
 writeFileSync('qualified','done');
 `);
   const result=spawnSync(process.execPath,[f.script],{cwd:f.repo,env:f.env,encoding:'utf8',timeout:120000});
   assert.equal(result.status,0,result.stderr);
   const {report}=evidence(result);
   assert.ok(existsSync(join(f.repo,'qualified')));
-  assert.equal(report.images.length,4);
+  assert.equal(report.images.length,5);
+  assert.equal(report.steps[0].name,'verify-rds-ca');
+  assert.equal(report.steps[0].exit,0);
+  assert.ok(existsSync(join(f.repo,'rds-checked')));
+  for(const build of remaining(f).builds) {
+    assert.equal(build.args.some(arg=>arg==='--no-cache' || arg.startsWith('--no-cache=')),false,'never disable the whole build cache');
+    assert.equal(build.args.includes('--no-cache-filter'),false,'all stages retain caching');
+  }
+  assert.deepEqual(report.images.map(image=>image.target),['trusted','codex','grok','antigravity','muse']);
+  assert.equal(report.bases.length,4,'trusted uses the base-only path, not provider preparation');
+  assert.ok(report.bases.every(image=>image.target!=='trusted'));
+  assert.equal(report.inputs.length,2);
+  assert.equal(report.cleanup.length,11);
   assert.ok(report.cleanup.every(item=>item.status==='removed'));
+  assert.deepEqual(Object.keys(remaining(f).images),['unrelated:keep']);
+  assert.deepEqual(remaining(f).containers,{});
+});
+
+test('an explicit trusted target verifies the bundle before its cached build',()=>{
+  const f=fixture();
+  const {result,report}=invoke(f,"if(!process.env.MAR_TRUSTED_IMAGE?.startsWith('sha256:')) throw Error('missing trusted image');",{targets:'trusted'});
+  assert.equal(result.status,0,result.stderr);
+  const [build]=remaining(f).builds;
+  assert.equal(build.target,'trusted');
+  assert.equal(report.steps[0].name,'verify-rds-ca');
+  assert.ok(existsSync(join(f.repo,'rds-checked')));
+  assert.equal(build.args.includes('--no-cache-filter'),false);
+  assert.equal(build.args.some(arg=>arg==='--no-cache' || arg.startsWith('--no-cache=')),false);
+  assert.ok(report.cleanup.every(item=>item.status==='removed'));
+});
+
+
+test('RDS verification failure blocks default and explicit trusted builds, including a warm second run',()=>{
+  for(const targets of [undefined,'trusted']) {
+    const f=fixture();
+    // Retain successful fake build history to model an already warm builder.
+    assert.equal(invoke(f,"",{targets:'trusted'}).result.status,0);
+    const before=remaining(f).builds.length;
+    const consumer=join(f.repo,'must-not-run.mjs');
+    writeFileSync(consumer,"throw Error('consumer must not run');");
+    const result=spawnSync(process.execPath,[f.script,...(targets?['--targets',targets]:[]),'--',process.execPath,consumer],{
+      cwd:f.repo,env:{...f.env,FAIL_RDS_CHECK:'1'},encoding:'utf8',timeout:120000});
+    assert.equal(result.status,17,result.stderr);
+    const {report}=evidence(result);
+    assert.equal(remaining(f).builds.length,before,'no build may reuse a warm cache after failed verification');
+    assert.deepEqual(report.images,[]);
+    assert.deepEqual(report.cleanup,[]);
+    assert.deepEqual(report.steps.map(step=>step.name),['verify-rds-ca']);
+    assert.match(readFileSync(report.steps[0].log,'utf8'),/injected RDS mismatch/);
+    assert.equal(report.status,'failed');
+  }
+});
+
+test('provider-only selection skips RDS verification even when the checker would fail',()=>{
+  const f=fixture();
+  const {result,report}=invoke(f,inspectConsumer,{env:{FAIL_RDS_CHECK:'1'}});
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(existsSync(join(f.repo,'rds-checked')),false);
+  assert.equal(report.steps.some(step=>step.name==='verify-rds-ca'),false);
+});
+
+test('a trusted build failure blocks default qualification and retires only its exact owned export',()=>{
+  for(const exported of [false,true]) {
+    const f=fixture();
+    writeFileSync(join(f.repo,'scripts/qualify.mjs'),"throw Error('consumer must not run');");
+    const result=spawnSync(process.execPath,[f.script],{
+      cwd:f.repo,env:{...f.env,FAIL_BUILD:'trusted',...(exported?{EXPORT_FAILED_BUILD:'1'}:{})},encoding:'utf8',timeout:120000,
+    });
+    assert.equal(result.status,19,result.stderr);
+    const {report,directory}=evidence(result);
+    assert.equal(report.status,'failed');
+    assert.equal(report.exit_code,19);
+    assert.match(report.failure,/build-trusted failed/);
+    assert.deepEqual(report.images.map(image=>image.target),['trusted']);
+    assert.deepEqual(report.bases,[]);
+    assert.deepEqual(report.inputs,[]);
+    assert.equal(report.steps.some(step=>step.name==='consumers'),false);
+    const build=report.steps.find(step=>step.name==='build-trusted');
+    assert.equal(build.exit,19);
+    assert.ok(existsSync(build.log));
+    assert.ok(existsSync(join(directory,'report.json')));
+    assert.deepEqual(report.cleanup,[{reference:report.images[0].reference,status:exported?'removed':'absent'}]);
+    assert.deepEqual(Object.keys(remaining(f).images),['unrelated:keep']);
+    assert.deepEqual(remaining(f).containers,{});
+  }
 });
 
 test('a consumer that cannot start still retires built images',()=>{
@@ -507,3 +604,52 @@ CMD ["/unused"]
     }
     for(const run of f.runs) assert.equal(docker(['image','ls','--quiet','--filter','label='+ownerLabel+'='+run.report.owner]),'','fixture images must not accumulate');
   });
+
+// Hosted CI supplies externally built images to qualify.mjs instead of using
+// the wrapper. Keep trusted in that same required job and pass its loaded ID.
+test('required local integration builds trusted with scoped cache retirement and an immutable consumer input',()=>{
+  const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
+  const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
+  const job=workflow.jobs['local-integration'];
+  assert.ok(job,'required local-integration job must exist');
+  const steps=job.steps;
+  assert.equal(job.env.MAR_TRUSTED_IMAGE,'mar-trusted-qualification:ci');
+  const builds=steps.filter(step=>step.uses?.startsWith('docker/build-push-action@'));
+  const trustedBuilds=builds.filter(step=>step.with.target==='trusted');
+  assert.equal(trustedBuilds.length,1);
+  const trusted=trustedBuilds[0],codex=builds.find(step=>step.with.target==='codex');
+  assert.equal(trusted['continue-on-error'],undefined);
+  assert.equal(trusted.if,undefined);
+  assert.equal(trusted.uses,codex.uses);
+  for(const key of ['context','file','platforms','load']) assert.equal(trusted.with[key],codex.with[key]);
+  assert.equal(trusted.with.load,true);
+  const checks=steps.filter(step=>step.run?.includes('node scripts/check-rds-ca.mjs'));
+  assert.equal(checks.length,1);
+  const check=checks[0];
+  assert.equal(check.if,undefined);
+  assert.equal(check['continue-on-error'],undefined);
+  assert.ok(check['timeout-minutes']<=2);
+  assert.equal(check.run,'timeout -k 5s 45s node scripts/check-rds-ca.mjs');
+  assert.ok(builds.every(build=>steps.indexOf(check)<steps.indexOf(build)),'fresh verification must precede every image build');
+  for(const build of builds) {
+    assert.equal(build.with['no-cache'],undefined,'global cache bypass is not required');
+    assert.equal(build.with['no-cache-filters'],undefined,'all builds retain caching');
+  }
+  assert.equal(trusted.with.tags,'${{ env.MAR_TRUSTED_IMAGE }}');
+  assert.equal(trusted.with['cache-to'],codex.with['cache-to'].replaceAll('qualification-codex','qualification-trusted'));
+  assert.deepEqual(trusted.with['cache-from'].trim().split('\n'),['type=gha,scope=qualification-trusted','type=gha,scope=qualification-codex']);
+  const trustedIndex=steps.indexOf(trusted),retirement=steps[trustedIndex+1];
+  const existingRetirement=steps[steps.indexOf(codex)+1];
+  assert.equal(retirement.run,existingRetirement.run);
+  assert.deepEqual(retirement.env,existingRetirement.env);
+  assert.equal(retirement['timeout-minutes'],existingRetirement['timeout-minutes']);
+  const builder=steps.find(step=>step.uses?.startsWith('docker/setup-buildx-action@'));
+  assert.deepEqual(retirement.env,{QUALIFICATION_BUILDER:'${{ steps.'+builder.id+'.outputs.name }}'});
+  const muse=builds.find(build=>build.with.target==='muse'),museRetirement=steps[steps.indexOf(muse)+1];
+  assert.equal(museRetirement.run,retirement.run);
+  assert.ok(steps.indexOf(museRetirement)<trustedIndex);
+  assert.ok(trustedIndex+1<steps.findIndex(step=>step.run?.includes('internal-native prepare-local')));
+  const consumer=steps.find(step=>step.run?.includes('node scripts/qualify.mjs local'));
+  assert.equal(consumer.env.MAR_TRUSTED_IMAGE,'${{ steps.'+trusted.id+'.outputs.imageid }}');
+  assert.match(consumer.run,/node scripts\/qualify\.mjs local/);
+});

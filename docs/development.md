@@ -8,7 +8,9 @@ All agent-only logs, scripts, runs, and prototypes belong under `.agent-layer/tm
 
 ## Local checks
 
-Install infrastructure and browser-test dependencies before the local gate:
+The local gate and Node diagnostics tests require `openssl req` with `-addext`
+support for their loopback TLS fixtures. Install infrastructure and browser-test
+dependencies before the local gate:
 
 ```bash
 npm ci --prefix infrastructure
@@ -26,8 +28,9 @@ Chromium may also need its platform libraries; CI provisions them with Playwrigh
 [qualification guide](review-qualification.md) lists gate inputs, side effects,
 and known limits. Formatting/build/infra checks are separate from `qualify local`.
 
-`qualify-images.mjs` owns the local image lifetime: it builds payload-free Codex, Grok,
-Antigravity and Muse bases with unique run references, prepares runnable images
+`qualify-images.mjs` owns the local image lifetime: it builds `trusted` plus the
+payload-free Codex, Grok, Antigravity and Muse provider bases with unique run
+references, prepares runnable provider images
 through the exact compiled worker and shared Go assembler, verifies config/rootfs
 transport separately from registry manifest and Docker local IDs, then extracts the pinned Codex/Muse
 binaries, runs `qualify.mjs local`, and retires its verified temporary references
@@ -35,7 +38,17 @@ and disposable executable inputs after the foreground consumer finishes. Build,
 consumer and cleanup logs, image IDs and `report.json` remain under
 `.agent-layer/tmp/qualification-images-*`. It sets `TMPDIR` inside that run's
 directory and keeps normal compiler/download cache settings. It reuses the
-selected Docker builder and its cache. It does not publish images or prune cache,
+selected Docker builder and all of its cache. When `trusted` is selected,
+`scripts/check-rds-ca.mjs` first makes an independent, unconditional HTTPS GET of
+the current mutable AWS RDS bundle and verifies the Dockerfile's declared SHA256.
+This bounded check retries transient failures up to three attempts; a checksum
+mismatch fails without changing the pin or falling back to cached bytes. It
+does not refresh apt repositories or every immutable remote build input. Trusted qualification is a build gate,
+not a trusted-container runtime or RDS TLS probe. `MAR_TRUSTED_IMAGE` makes the
+immutable image available to consumers, but `qualify.mjs local` currently has no
+trusted runtime consumer. The fake consumer tests verify input wiring and
+ownership, not runtime behavior.
+It does not publish images or prune cache,
 parents, or volumes. The exact preparation worker and runtime identity JSON
 remain as engineering evidence. `MAR_QUALIFICATION_ARTIFACT_ROOT` can place the
 run directory under a task-specific scratch directory.
@@ -69,12 +82,13 @@ one foreground command that waits for **all** consumers:
 node scripts/qualify-images.mjs --targets codex,grok -- sh -c 'go test ./internal/cloudstage -count=1 && go test ./internal/reviewer -count=1'
 ```
 
-Consumers receive immutable image IDs in `MAR_NORMALIZATION_IMAGE` (Codex),
-`MAR_GROK_IMAGE`, `MAR_ANTIGRAVITY_IMAGE`, and `MAR_MUSE_IMAGE`, plus
+Consumers receive immutable image IDs in `MAR_TRUSTED_IMAGE` (trusted),
+`MAR_NORMALIZATION_IMAGE` (Codex), `MAR_GROK_IMAGE`, `MAR_ANTIGRAVITY_IMAGE`, and
+`MAR_MUSE_IMAGE`, plus
 `MAR_CODEX_REVIEW_NATIVE_BINARY`/`MAR_MUSE_BINARY` when those targets are built.
-Other selectable Dockerfile targets are `trusted`, `claude`, `management`,
-`webhook`, and `review-status`; their IDs use `MAR_TRUSTED_IMAGE`,
-`MAR_CLAUDE_IMAGE`, `MAR_MANAGEMENT_IMAGE`, `MAR_WEBHOOK_IMAGE`, and
+Other selectable Dockerfile targets are `claude`, `management`, `webhook`, and
+`review-status`; their IDs use `MAR_CLAUDE_IMAGE`, `MAR_MANAGEMENT_IMAGE`,
+`MAR_WEBHOOK_IMAGE`, and
 `MAR_REVIEW_STATUS_IMAGE`. `MAR_QUALIFICATION_IMAGES_REPORT` locates the ownership
 report. Consumers must use these inputs rather than rebuild under fixed names.
 The live `demo-native`/`review-pr` commands still build their own images; this

@@ -179,9 +179,17 @@ fails with that instruction when the dependencies are missing.
 The ordinary PR/push Tests workflow installs the checksum-pinned Agent Layer CLI
 and the infrastructure dependencies, lints the workflows with checksum-pinned
 actionlint v1.7.12 (a step in the `local-integration` job, not a separate
-job). That workflow and release validation build their own four images and run
-`node scripts/qualify.mjs local`; neither invokes `qualify-images.mjs` or uses it
-to retire those externally owned tags. Local runs require that CLI on
+job). That workflow builds five images (`trusted` plus four provider bases) and
+supplies them externally to `node scripts/qualify.mjs local`; it does not use
+`qualify-images.mjs` to retire those tags. Release validation runs the default
+`node scripts/qualify-images.mjs` wrapper, which builds the same five images and
+owns their temporary image lifetime. Both paths run the shared
+`scripts/check-rds-ca.mjs` before building: it independently downloads the current
+mutable RDS bundle and checks the Dockerfile pin, with bounded transient retries
+and no stale fallback. All build caching remains enabled. This check is scoped
+to the RDS bundle, not apt freshness or all immutable remote build inputs. This is trusted-image
+build qualification, not a trusted runtime or RDS TLS smoke test; the real local
+suite currently does not consume `MAR_TRUSTED_IMAGE`. Local runs require that CLI on
 PATH, along with the GitHub CLI. A real `gh` subprocess test uses a local HTTPS
 server and synthetic credentials to verify recovery from a transient GitHub
 read failure; it does not contact GitHub. Normalization tests run the real dispatch CLI with offline native-provider

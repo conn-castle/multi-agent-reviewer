@@ -261,14 +261,19 @@ function installerAllows(template,action,arn,{account="111122223333",region="us-
  return statements.some(s=>s.Effect==="Allow"&&applies(s))&&!statements.some(s=>s.Effect==="Deny"&&applies(s));
 }
 
-test("customer bearer tokens are restricted to ECR Public without conditioning unrelated actions",()=>{
+test("customer ECR Public login allows its bearer dependency without requiring service context",()=>{
  const template=browserStarter();
  for(const service of [undefined,"codeartifact.amazonaws.com","ecr-public.amazonaws.com"]){
   const context=service?{"sts:AWSServiceName":service}:{};
-  assert.equal(installerAllows(template,"sts:GetServiceBearerToken","*",{context}),service==="ecr-public.amazonaws.com");
+  assert.ok(installerAllows(template,"sts:GetServiceBearerToken","*",{context}),"ECR Public bearer dependency must be allowed without requiring service context");
   for(const action of ["sts:GetCallerIdentity","lambda:GetAccountSettings","ecr:GetAuthorizationToken","ecr-public:GetAuthorizationToken"])
    assert.ok(installerAllows(template,action,"*",{context}),`${action} must not inherit the bearer-token condition`);
  }
+ const statements=template.Resources.InstallerRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
+ assert.deepEqual(statements.filter(s=>s.Action==="sts:GetServiceBearerToken"),[
+  {Effect:"Allow",Action:"sts:GetServiceBearerToken",Resource:"*"},
+ ]);
+ assert.equal(installerAllows(template,"codeartifact:GetAuthorizationToken","*"),false,"bearer dependency must not grant CodeArtifact parent authorization");
 });
 
 test("installer manages the stack's generated managed policies but no policies outside the MAR namespace",()=>{

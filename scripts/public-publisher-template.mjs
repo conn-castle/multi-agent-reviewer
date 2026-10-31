@@ -83,11 +83,6 @@ export function publisherTemplate() {
                     Effect: "Allow",
                     Action: "sts:GetServiceBearerToken",
                     Resource: "*",
-                    Condition: {
-                      StringEquals: {
-                        "sts:AWSServiceName": "ecr-public.amazonaws.com",
-                      },
-                    },
                   },
                   {
                     Effect: "Allow",

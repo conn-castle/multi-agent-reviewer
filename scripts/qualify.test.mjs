@@ -163,7 +163,7 @@ function buildInputsFixture({omitModule=false}={}) {
   for(const name of ['cmd','internal','schemas','scripts','docker']) mkdirSync(join(repo,name));
   mkdirSync(join(repo,'docs/redistribution'),{recursive:true});
   writeFileSync(join(repo,'docs/redistribution/NOTICE-test.txt'),'Synthetic notice fixture');
-  for(const name of ['.dockerignore','docker/Dockerfile','scripts/ci-build-evidence.mjs']) copyFileSync(join(root,name),join(repo,name));
+  for(const name of ['.dockerignore','docker/Dockerfile','scripts/ci-build-evidence.mjs','scripts/dockerfile-instructions.mjs']) copyFileSync(join(root,name),join(repo,name));
   if(!omitModule) writeFileSync(join(repo,'go.mod'),'module fixture\n');
   writeFileSync(join(repo,'go.sum'),'');
   writeFileSync(join(repo,'internal/main.go'),'package fixture\n');

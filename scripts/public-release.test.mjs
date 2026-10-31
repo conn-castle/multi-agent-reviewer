@@ -77,7 +77,14 @@ test('generated infrastructure has observed immutable repository subject and onl
   assert.deepEqual(trust.Principal, { Federated: { Ref: 'GitHubOIDC' } });
   assert.equal(trust.Condition.StringEquals['token.actions.githubusercontent.com:aud'], 'sts.amazonaws.com');
   assert.equal(trust.Condition.StringLike['token.actions.githubusercontent.com:sub'], 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*');
-  assert.equal(role.Policies[0].PolicyDocument.Statement.find(s => s.Action.includes('ecr-public:PutImage')).Resource.length, 9);
+  const statements = role.Policies[0].PolicyDocument.Statement;
+  // ECR Public login must authorize its bearer dependency without caller context.
+  assert.deepEqual(statements.filter(s => s.Action === 'sts:GetServiceBearerToken'), [
+    { Effect: 'Allow', Action: 'sts:GetServiceBearerToken', Resource: '*' },
+  ]);
+  const writes = statements.find(s => s.Action.includes('ecr-public:PutImage'));
+  assert.equal(writes.Resource.length, 9);
+  assert.deepEqual(writes.Resource, targets.map(t => `arn:aws:ecr-public::555566667777:repository/mar/${t}`));
   assert.doesNotMatch(JSON.stringify(role), /CreateRepository|Delete|SetRepositoryPolicy|job_workflow_ref/);
 });
 

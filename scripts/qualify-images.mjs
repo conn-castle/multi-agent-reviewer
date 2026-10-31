@@ -12,7 +12,7 @@ const root=resolve(import.meta.dirname,'..');
 const variables={codex:'MAR_NORMALIZATION_IMAGE',grok:'MAR_GROK_IMAGE',antigravity:'MAR_ANTIGRAVITY_IMAGE',muse:'MAR_MUSE_IMAGE',
   trusted:'MAR_TRUSTED_IMAGE',claude:'MAR_CLAUDE_IMAGE',management:'MAR_MANAGEMENT_IMAGE',webhook:'MAR_WEBHOOK_IMAGE','review-status':'MAR_REVIEW_STATUS_IMAGE'};
 const args=process.argv.slice(2);
-let targets=['codex','grok','antigravity','muse'];
+let targets=['trusted','codex','grok','antigravity','muse'];
 if(args[0]==='--targets') { args.shift(); targets=(args.shift() ?? '').split(','); }
 if(args.length && args[0]!=='--' || targets.some(target=>!Object.hasOwn(variables,target)) || new Set(targets).size!==targets.length) {
   console.error('Usage: node scripts/qualify-images.mjs [--targets target,...] [-- COMMAND [ARG...]]');
@@ -112,6 +112,7 @@ let extraction;
 let exitCode=0;
 try {
   const env={...inherited,MAR_QUALIFICATION_IMAGES_REPORT:join(directory,'report.json')};
+  if(targets.includes('trusted')) await run('verify-rds-ca',process.execPath,[join(root,'scripts/check-rds-ca.mjs')],{timeout:45000});
   const worker=join(directory,'worker');
   await run('build-worker','go',['build','-trimpath','-buildvcs=false','-o',worker,'./cmd/browser-install'],{env:{...inherited,CGO_ENABLED:'0',GOOS:'linux',GOARCH:'amd64'},timeout:240000});
   for(const target of targets) {
