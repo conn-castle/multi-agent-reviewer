@@ -33,6 +33,28 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
+// Keep the approved setup message separate from the actionable structured
+// failure. Installer fields are authored metadata; never log raw registry text.
+func logInstallFailure(ctx context.Context, attrs []any, result error) {
+	attrs = append(attrs, "preparation_code", install.NativeFailureCode(result))
+	var detail *install.Error
+	if errors.As(result, &detail) {
+		if detail.ImageTarget != "" {
+			attrs = append(attrs, "image_target", detail.ImageTarget)
+		}
+		if detail.Registry != "" {
+			attrs = append(attrs, "registry", detail.Registry)
+		}
+		if detail.RegistryOperation != "" {
+			attrs = append(attrs, "registry_operation", detail.RegistryOperation)
+		}
+		if detail.HTTPStatus != 0 {
+			attrs = append(attrs, "registry_http_status", detail.HTTPStatus)
+		}
+	}
+	slog.ErrorContext(ctx, "browser_install_stopped", attrs...)
+}
+
 var safeServiceCode = regexp.MustCompile(`^[a-z0-9_]{1,80}$`)
 var safeServiceRequestID = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
 
@@ -105,7 +127,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			if errors.As(result, &transport) {
 				attrs = append(attrs, "service_operation", transport.Operation, "service_failure", transport.Category, "service_http_status", transport.Status)
 			}
-			slog.ErrorContext(reportCtx, "browser_install_stopped", attrs...)
+			logInstallFailure(reportCtx, attrs, result)
 			e := githubonboarding.WriteSetup(reportCtx, p, "progress", githubonboarding.BrowserProgress{Execution: os.Getenv("MAR_INSTALL_EXECUTION"), Phase: "failed", Message: githubonboarding.SetupFailureMessage(reason), Reason: reason, Release: opts.ReleaseID, Updated: time.Now().UTC()}, true)
 			if e != nil {
 				slog.ErrorContext(reportCtx, "browser_install_status_failed", "reason", "status_write_failed")
@@ -279,7 +301,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if err != nil {
 			return err
 		}
-		if bundle.ID() != opts.ReleaseID {
+		if bundle.ID() != opts.ReleaseID || bundle.NativeWorkerSHA != opts.WorkerSHA {
 			return fmt.Errorf("release identity does not match AWS approval")
 		}
 		failureReason = "release_cache_failed"
@@ -319,8 +341,12 @@ func Run(ctx context.Context, opts Options) (result error) {
 			return err
 		}
 		failureReason = "dashboard_deployment_failed"
-		installOpts := install.Options{Account: opts.Account, Region: opts.Region, LifecycleTemplateBucket: opts.CacheBucket}
+		installOpts := install.Options{Account: opts.Account, Region: opts.Region, LifecycleTemplateBucket: opts.CacheBucket, NativeProgress: func(message string) error { return progress("installing", message) }}
 		if err = install.BrowserPhase(ctx, bundle, installOpts, true); err != nil {
+			var native *install.Error
+			if errors.As(err, &native) && (native.Reason == "native_tool_preparation_failed" || native.Reason == "native_runtime_mismatch" || native.Reason == "native_recipe_mismatch") {
+				failureReason = "native_tool_preparation_failed"
+			}
 			return err
 		}
 
@@ -350,7 +376,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		return fmt.Errorf("cached release checksum or size verification failed")
 	}
 	bundle, err = install.DecodeBundle(raw)
-	if err != nil || bundle.ID() != opts.ReleaseID {
+	if err != nil || bundle.ID() != opts.ReleaseID || bundle.NativeWorkerSHA != cache.WorkerSHA {
 		return fmt.Errorf("cached release manifest failed verification")
 	}
 	if opts.Phase == "github" {

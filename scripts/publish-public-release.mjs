@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { targets, validPublicAlias } from './package-release.mjs';
-import { checkRedistribution } from './release-redistribution.mjs';
+import { validateArtifactDestination, stackName } from './publish-public-artifacts.mjs';
 
 const account = '555566667777';
 const source = 'https://github.com/conn-castle/multi-agent-reviewer';
@@ -20,7 +20,31 @@ function run(command, args, { seconds = 120, ...options } = {}) {
     throw error;
   }
 }
-function aws(args) { return JSON.parse(run('aws', [...args, '--region', 'us-east-1', '--output', 'json'])); }
+function aws(args, receipt) {
+  const raw = run('aws', [...args, '--region', 'us-east-1', '--output', 'json', '--no-cli-pager']);
+  if (receipt) fs.writeFileSync(receipt, raw);
+  return JSON.parse(raw);
+}
+// Read-only qualification under the actual OIDC role, before any image build or
+// push. Keep raw CLI observations, including empty inventories, for review.
+export function recordPublisherInventory(env = process.env) {
+  if (!/^refs\/tags\/v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(env.GITHUB_REF ?? '') || !/^[a-f0-9]{40}$/.test(env.GITHUB_SHA ?? '') || !/^\d+$/.test(env.GITHUB_RUN_ID ?? '') || !/^\d+$/.test(env.GITHUB_RUN_ATTEMPT ?? '')) throw new Error('Inventory probe requires the exact tagged workflow revision and run identity');
+  const directory = '.agent-layer/tmp/release-images/publisher-inventory';
+  fs.mkdirSync(directory, { recursive: true });
+  const version = run('aws', ['--version']);
+  if (!version.trim()) throw new Error('AWS CLI version output is unavailable');
+  fs.writeFileSync(`${directory}/aws-version.txt`, version);
+  const identity = aws(['sts', 'get-caller-identity'], `${directory}/identity.json`);
+  if (identity.Account !== account || identity.Arn !== `arn:aws:sts::${account}:assumed-role/MarECRPublicPublisher/mar-release-${env.GITHUB_RUN_ID}`) throw new Error('Inventory probe requires the intended vendor OIDC publisher identity');
+  validateArtifactDestination(aws(['cloudformation', 'describe-stacks', '--stack-name', stackName], `${directory}/artifact-stack.json`));
+  const inventories = [];
+  for (const target of targets) {
+    const inventory = aws(['ecr-public', 'describe-images', '--registry-id', account, '--repository-name', `mar/${target}`], `${directory}/${target}.json`);
+    if (!Array.isArray(inventory.imageDetails) || inventory.nextToken || inventory.NextToken) throw new Error(`${target}: incomplete or malformed inventory; publication refused`);
+    inventories.push({ target, count: inventory.imageDetails.length });
+  }
+  fs.writeFileSync(`${directory}/context.json`, JSON.stringify({ ref: env.GITHUB_REF, sha: env.GITHUB_SHA, run_id: env.GITHUB_RUN_ID, run_attempt: env.GITHUB_RUN_ATTEMPT, pagination: 'AWS CLI automatic pagination; no item limit or image-ID filter', inventories }) + '\n');
+}
 export function validatePublisher(identity, registries, repositories, alias) {
   if (!validPublicAlias(alias) || identity.Account !== account) throw new Error(`Publisher requires verified AWS account ${account} and actual configured public alias`);
   if (!registries.registries?.some(r => r.registryId === account && r.aliases?.some(a => a.name === alias && a.status === 'ACTIVE'))) throw new Error('Configured ECR Public alias is not ACTIVE in the exact publisher account; do not guess an alias');
@@ -62,9 +86,24 @@ function verifyImage(alias, target, digest, labels) {
   for (const [key, value] of Object.entries(labels)) if (config.config?.Labels?.[key] !== value) throw new Error(`${target}: candidate source label mismatch: ${key}; preserve the candidate and investigate`);
   return raw;
 }
+// Mechanical source checks complement the exact image layer scan; ordinary
+// notices remain inherited by every shipped target, with no clearance ledger.
+export function checkBaseInstructions(text) {
+ const stages=new Map();let current;
+ const logical=text.replace(/\\\n/g,' ').split('\n');
+ for(const raw of logical) {
+  const line=raw.trim();if(!line || line.startsWith('#'))continue;
+  const from=line.match(/^FROM (?:--platform=\S+ )?(\S+) AS (\S+)$/i);
+  if(from){current={notice:stages.get(from[1])?.notice??false};stages.set(from[2],current);continue;}
+  if(line==='COPY docs/redistribution /usr/share/doc/mar/third-party')current.notice=true;
+  if(/^ADD /.test(line) && !/^ADD --checksum=sha256:[a-f0-9]{64}\s/.test(line))throw Error('ADD requires an exact checksum');
+  if(/^(?:ADD|RUN) /.test(line) && /(?:codex|claude-code-releases|antigravity-public|x.ai\/cli|lookaside.facebook.com)/.test(line))throw Error('Public bases must not acquire provider payloads');
+ }
+ for(const target of targets)if(!stages.get(target)?.notice)throw Error('Notice lineage: '+target+' must receive ordinary third-party notices');
+}
+
 export function main(env = process.env) {
-  const clearance = () => checkRedistribution(fs.readFileSync('docker/Dockerfile', 'utf8'), JSON.parse(fs.readFileSync('config/release-redistribution.json', 'utf8')));
-  clearance();
+ checkBaseInstructions(fs.readFileSync("docker/Dockerfile","utf8"));
   const alias = env.MAR_ECR_PUBLIC_ALIAS, tag = env.TAG, revision = env.GITHUB_SHA;
   if (typeof tag !== 'string' || tag !== tag.trim() || !/^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(tag ?? '')) throw new Error('TAG must be a release version');
   if (typeof revision !== 'string' || revision.length !== 40 || !/^[a-f0-9]{40}$/.test(revision)) throw new Error('GITHUB_SHA must identify the exact 40-character source revision');
@@ -75,6 +114,8 @@ export function main(env = process.env) {
   const candidate = candidateTag(tag, revision);
   const out = `.agent-layer/tmp/release-images/${candidate}`;
   fs.mkdirSync(out, { recursive: true });
+  const worker=`${out}/worker`;
+  if(!fs.existsSync(worker))run('go',['build','-trimpath','-buildvcs=false','-o',worker,'./cmd/browser-install'],{seconds:240,stdio:'inherit',env:{...process.env,CGO_ENABLED:'0',GOOS:'linux',GOARCH:'amd64'}});
   const digests = {};
   for (const target of targets) {
     const labels = labelsFor(target, tag, revision);
@@ -85,9 +126,10 @@ export function main(env = process.env) {
     let digest = tagDigest(target, candidate);
     if (saved && digest !== saved.digest) throw new Error(`${target}: saved candidate pin is missing or changed in the registry; refusing rebuild or repin`);
     if (!digest) {
-      clearance(); // No candidate push can bypass the complete release gate.
-      run('docker', ['buildx', 'build', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false', '--target', target, '--file', 'docker/Dockerfile', '--tag', `public.ecr.aws/${alias}/mar/${target}:${candidate}`, ...Object.entries(labels).flatMap(([key, value]) => ['--label', `${key}=${value}`]), '--metadata-file', `${out}/${target}.build.json`, '--output=type=image,push=true,oci-mediatypes=false', '.'], { seconds: 1800, stdio: 'inherit' });
-      const built = JSON.parse(fs.readFileSync(`${out}/${target}.build.json`))['containerimage.digest'];
+      const local=`mar-publication-${candidate}:${target}`;
+      run('docker',['buildx','build','--platform','linux/amd64','--provenance=false','--sbom=false','--target',target,'--file','docker/Dockerfile','--tag',local,...Object.entries(labels).flatMap(([key,value])=>['--label',`${key}=${value}`]),'--load','.'],{seconds:1800,stdio:'inherit'});
+      run(worker,['internal-native','publish-base','--base',local,'--destination',`public.ecr.aws/${alias}/mar/${target}:${candidate}`,'--out',`${out}/${target}.build.json`],{seconds:1800,stdio:'inherit'});
+      const built=JSON.parse(fs.readFileSync(`${out}/${target}.build.json`)).manifest;
       digest = tagDigest(target, candidate);
       if (!isDigest(built) || built !== digest) throw new Error(`${target}: candidate push digest differs from build metadata; preserve state and investigate`);
     }
@@ -110,5 +152,10 @@ export function main(env = process.env) {
   fs.writeFileSync('.agent-layer/tmp/release-images/images.json', JSON.stringify(Object.fromEntries(targets.map(target => [target, `public.ecr.aws/${alias}/mar/${target}@${digests[target]}`]))));
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { main(); } catch (e) { console.error(e.message); process.exitCode = 1; }
+  try {
+    const args = process.argv.slice(2);
+    if (args.length === 1 && args[0] === '--probe') recordPublisherInventory();
+    else if (args.length === 0) main();
+    else throw new Error('Usage: node scripts/publish-public-release.mjs [--probe]');
+  } catch (e) { console.error(e.message); process.exitCode = 1; }
 }

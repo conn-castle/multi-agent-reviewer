@@ -79,21 +79,7 @@ jobs:
           browser-tests/node_modules/.bin/playwright install --with-deps chromium
           # Same local qualification as the required PR job, so a direct tag
           # cannot publish without service-integration, race and vet evidence.
-          docker build --platform linux/amd64 --target codex --tag "$MAR_NORMALIZATION_IMAGE" --file docker/Dockerfile .
-          docker build --platform linux/amd64 --target grok --tag "$MAR_GROK_IMAGE" --file docker/Dockerfile .
-          docker build --platform linux/amd64 --target antigravity --tag "$MAR_ANTIGRAVITY_IMAGE" --file docker/Dockerfile .
-          # Qualify the raw Muse CLI against loopback model/auth fixtures.
-          docker build --platform linux/amd64 --target muse --tag "$MAR_MUSE_IMAGE" --file docker/Dockerfile .
-          muse_container="$(docker create "$MAR_MUSE_IMAGE")"
-          docker cp "$muse_container:/opt/providers/muse/muse" "$RUNNER_TEMP/muse"
-          docker rm "$muse_container"
-          export MAR_MUSE_BINARY="$RUNNER_TEMP/muse"
-          # Exercise actual native review/session accounting without provider credentials.
-          codex_container="$(docker create "$MAR_NORMALIZATION_IMAGE")"
-          docker cp "$codex_container:/opt/providers/codex/vendor/bin/codex" "$RUNNER_TEMP/codex"
-          docker rm "$codex_container"
-          export MAR_CODEX_REVIEW_NATIVE_BINARY="$RUNNER_TEMP/codex"
-          node scripts/qualify.mjs local
+          node scripts/qualify-images.mjs
           npm run lint --prefix infrastructure
           npm run build --prefix infrastructure
           npm test --prefix infrastructure -- --runInBand
@@ -123,17 +109,21 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Require exact redistribution clearance before public access
-        run: timeout -k 30s 60s node scripts/release-redistribution.mjs
       - name: Authenticate vendor ECR Public publisher with OIDC
         uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
         with:
           role-to-assume: ${{ vars.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
           aws-region: us-east-1
-          allowed-account-ids: '555566667777'
+          allowed-account-ids: "555566667777"
           role-session-name: mar-release-${{ github.run_id }}
           unset-current-credentials: true
+      - name: Record publisher identity and complete image inventories before any push
+        run: timeout -k 30s 120s node scripts/publish-public-release.mjs --probe
       - name: Publish verified image candidates
         env:
           TAG: ${{ github.ref_name }}
@@ -149,12 +139,16 @@ jobs:
           name: release-publication-${{ github.run_attempt }}
           include-hidden-files: true
           if-no-files-found: ignore
-          path: .agent-layer/tmp/release-images/**/*.json
+          path: |
+            .agent-layer/tmp/release-images/**/*.json
+            .agent-layer/tmp/release-images/publisher-inventory/*.txt
   package:
     needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      package-artifact-id: ${{ steps.package-artifact.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -183,7 +177,23 @@ jobs:
         run: |
           npm ci --prefix infrastructure
           node scripts/package-release.mjs --version "$TAG" --images .agent-layer/tmp/release-images/images.json --out .agent-layer/tmp/release
-          timeout -k 30s 240s go run ./cmd/package-browser-release --release .agent-layer/tmp/release/release.json --out .agent-layer/tmp/browser-release
+          timeout -k 30s 240s go run ./cmd/package-browser-release --worker .agent-layer/tmp/release/worker --release .agent-layer/tmp/release/release.json --out .agent-layer/tmp/browser-release
+          timeout -k 30s 90s node scripts/publish-public-artifacts.mjs --prepare --browser .agent-layer/tmp/browser-release --checksums .agent-layer/tmp/release/checksums.txt --notices docs/redistribution --out .agent-layer/tmp/public-release
+      - name: Retain original immutable artifact package before draft creation
+        id: package-artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-originals-${{ github.run_attempt }}
+          include-hidden-files: true
+          if-no-files-found: error
+          path: .agent-layer/tmp/public-release
+      - name: Retain original package pin-computation provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-package-provenance-${{ github.run_attempt }}
+          include-hidden-files: true
+          if-no-files-found: error
+          path: .agent-layer/tmp/release/native-pins.json
       - name: Create draft release for human approval
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -192,3 +202,48 @@ jobs:
           gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes \
             .agent-layer/tmp/release/checksums.txt .agent-layer/tmp/release/release.json \
             .agent-layer/tmp/browser-release/worker .agent-layer/tmp/browser-release/manifest.json .agent-layer/tmp/browser-release/compatibility.json
+  publish-artifacts:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Require this package's immutable artifact ID
+        env:
+          PACKAGE_ARTIFACT_ID: ${{ needs.package.outputs.package-artifact-id }}
+        run: '[[ "$PACKAGE_ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "Missing package artifact ID" >&2; exit 1; }'
+      - name: Download original packaged bytes by immutable ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.package.outputs.package-artifact-id }}
+          path: .agent-layer/tmp/public-release
+          merge-multiple: true
+      - name: Authenticate vendor artifact publisher with OIDC
+        uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
+        with:
+          role-to-assume: ${{ vars.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
+          aws-region: us-east-1
+          allowed-account-ids: "555566667777"
+          role-session-name: mar-release-${{ github.run_id }}
+          unset-current-credentials: true
+      - name: Publish and verify original public HTTPS bytes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: timeout -k 30s 3510s node scripts/publish-public-artifacts.mjs --mode release --package .agent-layer/tmp/public-release --receipts .agent-layer/tmp/artifact-publication
+      - name: Retain per-attempt publication receipts including partial failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-artifact-receipts-${{ github.run_attempt }}
+          include-hidden-files: true
+          if-no-files-found: warn
+          path: |
+            .agent-layer/tmp/artifact-publication/attempt-*/*.json

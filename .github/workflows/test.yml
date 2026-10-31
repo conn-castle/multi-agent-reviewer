@@ -214,6 +214,18 @@ jobs:
         env:
           QUALIFICATION_BUILDER: ${{ steps.qualification-builder.outputs.name }}
         run: *release-qualification-build-cache
+      - name: Prepare customer-native qualification runtimes
+        run: |
+          mkdir -p .agent-layer/tmp/native-qualification
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o .agent-layer/tmp/native-qualification/worker ./cmd/browser-install
+          for pair in "codex:MAR_NORMALIZATION_IMAGE" "grok:MAR_GROK_IMAGE" "antigravity:MAR_ANTIGRAVITY_IMAGE" "muse:MAR_MUSE_IMAGE"; do
+            target="${pair%%:*}"
+            variable="${pair#*:}"
+            base="${!variable}"
+            runtime="$base-runtime"
+            .agent-layer/tmp/native-qualification/worker internal-native prepare-local --base "$base" --target "$target" --tag "$runtime" --out ".agent-layer/tmp/native-qualification/$target.json"
+            echo "$variable=$runtime" >> "$GITHUB_ENV"
+          done
       - name: Local integration and regression tests (no cloud credentials)
         run: |
           # Qualify the raw Muse CLI against loopback model/auth fixtures.

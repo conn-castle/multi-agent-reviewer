@@ -2,6 +2,7 @@ package containerrun
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -116,10 +119,15 @@ func cleanupContext(parent context.Context) (context.Context, context.CancelFunc
 // logged with ctx, so they carry the caller's logctx correlation (run_id).
 func BuildImages(ctx context.Context, repoRoot, logDir string, providers []string) error {
 	for _, provider := range providers {
+		image := ImageName(provider)
+		native := slices.Contains(install.NativeTargets, provider)
+		if native {
+			image += "-base"
+		}
 		cmd := dockerCommand(ctx, "build",
 			"--platform", providerImagePlatform,
 			"--target", provider,
-			"-t", ImageName(provider),
+			"-t", image,
 			"-f", filepath.Join(repoRoot, "docker", "Dockerfile"),
 			repoRoot,
 		)
@@ -137,6 +145,20 @@ func BuildImages(ctx context.Context, repoRoot, logDir string, providers []strin
 			}
 			slog.ErrorContext(ctx, "image_build_failed", "provider", provider, "docker_exit", dockerExitCode(err), "log_path", path)
 			return failure.Wrap(fmt.Sprintf("build %s image failed (%s); see %s", provider, exit, path), err)
+		}
+		if native {
+			identity, err := install.PrepareLocalNative(ctx, image, provider, ImageName(provider))
+			if err != nil {
+				slog.ErrorContext(ctx, "image_preparation_failed", "provider", provider, "reason", install.NativeFailureCode(err))
+				return failure.Wrap("prepare "+provider+" review tool image failed ("+install.NativeFailureCode(err)+")", err)
+			}
+			raw, err := json.Marshal(identity)
+			if err != nil {
+				return err
+			}
+			if err = os.WriteFile(filepath.Join(logDir, "image-native-"+provider+".json"), append(raw, '\n'), 0600); err != nil {
+				return failure.Wrap("prepared runtime identity could not be saved", err)
+			}
 		}
 	}
 	return nil

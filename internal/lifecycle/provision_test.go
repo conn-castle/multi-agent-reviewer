@@ -38,7 +38,8 @@ func TestNativeReconciliationPreservesSuccessfulSchemaHelperReceipt(t *testing.T
 		t.Fatal(err)
 	}
 	if !saved.Terminated || !saved.Succeeded || saved.ARN != task.ARN {
-		t.Fatalf("successful native schema receipt was lost: %+v", saved)
+		rows, queryErr := store.query(ctx, "provision/")
+		t.Fatalf("successful native schema receipt was lost: %+v; native_calls=%d current_provision_rows=%d query_error_type=%T fixture_table=%s", saved, calls, len(rows), queryErr, store.Table)
 	}
 	if done, err := native.Reconcile(ctx, operation); err != nil || !done || calls != 1 {
 		t.Fatalf("confirmed termination depended on expired native history: %v %v calls=%d", done, err, calls)

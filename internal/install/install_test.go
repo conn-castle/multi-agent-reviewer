@@ -3,7 +3,9 @@ package install
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,9 +47,12 @@ func applicationTemplate(parameters []string) json.RawMessage {
 }
 
 func testBundle() Bundle {
-	b := Bundle{Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(releaseParameters)}
+	b := Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: EmbeddedNativeRecipe(), NativeRecipe: EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(releaseParameters)}
 	for _, target := range Targets {
 		b.Images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
+	}
+	for _, target := range NativeTargets {
+		b.PreparedImages[target] = "sha256:" + strings.Repeat("a", 64)
 	}
 	return b
 }
@@ -248,7 +253,7 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 		{name: "unknown", quota: `{"AccountLimit":{"ConcurrentExecutions":1000}}`, want: "Lambda needs at least 10"},
 		{name: "missing", quota: `{}`, want: "Lambda needs at least 10"},
 		{name: "denied", quota: `denied`, want: "Lambda concurrency could not be checked"},
-		{name: "ten_passes", quota: `{"AccountLimit":{"ConcurrentExecutions":10,"UnreservedConcurrentExecutions":10}}`, want: "authorize ECR Public"},
+		{name: "ten_passes", quota: `{"AccountLimit":{"ConcurrentExecutions":10,"UnreservedConcurrentExecutions":10}}`, want: "create stack"},
 	} {
 		wrongAccount := tc.wrongAccount
 		t.Run(tc.name, func(t *testing.T) {
@@ -302,7 +307,7 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("expected %q: %v", want, err)
 			}
-			if mutations != 0 || (wrongAccount && cloudCalls != 0) {
+			if mutations != map[bool]int{true: 1, false: 0}[tc.name == "ten_passes"] || (wrongAccount && cloudCalls != 0) {
 				t.Fatalf("preflight performed unexpected calls: mutations=%d cloud=%d", mutations, cloudCalls)
 			}
 		})
@@ -567,8 +572,8 @@ func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 	}{
 		{name: "asset output missing", reason: "asset_outputs_missing", creates: 1, outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images"}},
 		{name: "repository in another account", reason: "ecr_destination_mismatch", creates: 1, outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": "999999999999.dkr.ecr.us-east-1.amazonaws.com/images"}},
-		{name: "ECR token not base64", reason: "ecr_authorization_invalid", creates: 1, ecrCalls: 1, token: "%%%", outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
-		{name: "ECR token for another user", reason: "ecr_authorization_invalid", creates: 1, ecrCalls: 1, token: base64.StdEncoding.EncodeToString([]byte("admin:password")), outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
+		{name: "ECR token not base64", reason: "native_tool_preparation_failed", creates: 1, ecrCalls: 1, token: "%%%", outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
+		{name: "ECR token for another user", reason: "native_tool_preparation_failed", creates: 1, ecrCalls: 1, token: base64.StdEncoding.EncodeToString([]byte("admin:password")), outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			b := localRelease(t)
@@ -617,8 +622,10 @@ var installedAssets = map[string]string{"Bucket": "bucket", "RepositoryName": "i
 func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 	b := localRelease(t)
 	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	seedPrivateProviders(t, &b)
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 	useAWS(t, cloud)
+	originalID := b.ID()
 	if err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true); err != nil {
 		t.Fatalf("install: %v", err)
 	}
@@ -641,6 +648,18 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 	if cloud.applicationParameters["ArtifactsBucket"] != "bucket" || cloud.applicationParameters["ImageRepositoryName"] != "images" {
 		t.Fatalf("storage parameters: %v", cloud.applicationParameters)
 	}
+	if b.ID() != originalID {
+		t.Fatal("installation mutated original public inputs or Bundle ID")
+	}
+	for _, target := range NativeTargets {
+		if cloud.applicationParameters[digestParameter(target)] != b.PreparedImages[target] {
+			t.Fatalf("%s deployed its public base instead of prepared runtime", target)
+		}
+	}
+	management, _ := name.NewDigest(b.Images["management"])
+	if cloud.applicationParameters["ManagementDigest"] != management.DigestStr() {
+		t.Fatal("management base digest was rewritten")
+	}
 	ref, _ := name.NewDigest(b.Images["trusted"])
 	if cloud.applicationParameters["TrustedDigest"] != ref.DigestStr() {
 		t.Fatalf("image digest parameter: %v", cloud.applicationParameters)
@@ -650,6 +669,7 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 func TestInstallTemplateUploadFailureStopsBeforeApplicationStack(t *testing.T) {
 	b := localRelease(t)
 	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	seedPrivateProviders(t, &b)
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password")), putStatus: http.StatusForbidden}
 	useAWS(t, cloud)
 	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
@@ -676,7 +696,7 @@ func TestInstallDestinationRegistryDenialNamesTargetAndRegistryCall(t *testing.T
 	useAWS(t, cloud)
 	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
 	var typed *Error
-	if !errors.As(err, &typed) || typed.Reason != "image_copy_failed" {
+	if !errors.As(err, &typed) || typed.Reason != "native_tool_preparation_failed" {
 		t.Fatalf("destination denial: %v", err)
 	}
 	if typed.ImageTarget != Targets[0] || typed.Registry != "destination" || typed.RegistryOperation != "inspect_destination" || typed.HTTPStatus != http.StatusForbidden {
@@ -738,6 +758,31 @@ func TestBundleIdentityRemainsStableForHistoricalFields(t *testing.T) {
 	}
 }
 
+func TestOldBundleProjectionCannotAcceptNewReleaseIdentity(t *testing.T) {
+	b := testBundle()
+	// The pre-cutover worker drops unknown native fields before computing ID.
+	var old struct {
+		Version             string            `json:"version"`
+		Images              map[string]string `json:"images"`
+		AssetsTemplate      json.RawMessage   `json:"assets_template"`
+		ApplicationTemplate json.RawMessage   `json:"application_template"`
+		BootstrapTemplate   json.RawMessage   `json:"bootstrap_template,omitempty"`
+		LifecycleTemplate   json.RawMessage   `json:"lifecycle_template,omitempty"`
+	}
+	raw, _ := json.Marshal(b)
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	projection, _ := json.Marshal(old)
+	sum := sha256.Sum256(projection)
+	if hex.EncodeToString(sum[:]) == b.ID() {
+		t.Fatal("old catalog worker accepted a new release ID")
+	}
+	if _, err := DecodeBundle(projection); err == nil {
+		t.Fatal("new worker accepted incomplete legacy native inputs")
+	}
+}
+
 func TestBundleRegistryAliasGrammar(t *testing.T) {
 	for _, alias := range []string{"ab", "conn-castle", "conn.castle", "conn_castle", "ab-1.c_d", strings.Repeat("a", 50), "a", strings.Repeat("a", 51), "1alias", "Alias", "ab-", "ab..cd", "a-b", "ab:tag", "ab@sha256:x"} {
 		t.Run(alias, func(t *testing.T) {
@@ -752,5 +797,80 @@ func TestBundleRegistryAliasGrammar(t *testing.T) {
 				t.Fatalf("alias %q valid=%v: %v", alias, valid, err)
 			}
 		})
+	}
+}
+
+func seedPrivateProviders(t *testing.T, b *Bundle) {
+	t.Helper()
+	image, err := random.Image(128, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := image.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range NativeTargets {
+		b.PreparedImages[p] = digest.String()
+		tag, _ := name.NewTag(ecrHost + "/images:" + b.Version + "-" + p)
+		if err = remote.Write(tag, image, remote.WithTransport(registryTransport)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCompletionWithoutAssetStorageRefusesBeforeCreatingResources(t *testing.T) {
+	cloud := &fakeAWS{t: t, calls: map[string]int{}}
+	useAWS(t, cloud)
+	err := BrowserPhase(context.Background(), testBundle(), Options{Account: "123456789012", Region: "us-east-1"}, false)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "image_cache_missing" {
+		t.Fatalf("missing assets refusal: %v", err)
+	}
+	if cloud.calls["CreateStack"] != 0 || cloud.calls["GetAccountSettings"] != 0 || cloud.calls["GetAuthorizationToken"] != 0 || cloud.calls["PutObject"] != 0 {
+		t.Fatalf("completion created resources or accessed images: %+v", cloud.calls)
+	}
+}
+
+func TestCachedCompletionDeploysPreparedPrivatePinsWithExternalRegistryDisabled(t *testing.T) {
+	b := localRelease(t)
+	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	seedPrivateProviders(t, &b)
+	base, err := readImage(context.Background(), b.Images["trusted"], authn.Anonymous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"trusted", "webhook", "review-status", "management"} {
+		tag, _ := name.NewTag(ecrHost + "/images:" + b.Version + "-" + target)
+		if err = remote.Write(tag, base, remote.WithTransport(registryTransport)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := registryTransport
+	registryTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != ecrHost {
+			t.Errorf("cached completion accessed external registry %s", r.URL.Host)
+			return nil, errors.New("external registry disabled")
+		}
+		return previous.RoundTrip(r)
+	})
+	defer func() { registryTransport = previous }()
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, createdRelease: b.ID(), ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+	useAWS(t, cloud)
+	before := b.ID()
+	if err = BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if cloud.calls["PublicAuthorization"] != 0 || before != b.ID() {
+		t.Fatal("cached completion used public authorization or rewrote bundle")
+	}
+	for _, p := range NativeTargets {
+		if cloud.applicationParameters[digestParameter(p)] != b.PreparedImages[p] {
+			t.Fatalf("cached %s runtime digest mismatch", p)
+		}
+	}
+	ref, _ := name.NewDigest(b.Images["management"])
+	if cloud.applicationParameters["ManagementDigest"] != ref.DigestStr() {
+		t.Fatal("cached completion rewrote management")
 	}
 }

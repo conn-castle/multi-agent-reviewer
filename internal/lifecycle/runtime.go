@@ -58,6 +58,9 @@ func (a *AWS) Failure(ctx context.Context, in Tick) error {
 	o := *st.Operation
 	next.Operation = &o
 	switch o.Phase {
+	case "prepare", "prepare_failed":
+		o.Phase = "prepare_failed"
+		o.Subphase = ""
 	case "apply":
 		o.Phase = "apply_failed"
 	case "plan":
@@ -285,12 +288,14 @@ func (a *AWS) Summary(ctx context.Context) (Summary, error) {
 	summary.Pending = pending
 	if st.Operation != nil && !st.Operation.Terminal() {
 		summary.Phase = st.Operation.Phase
+		if st.Operation.Hold {
+			summary.Installed += " (last verified)"
+		}
 		summary.Available = st.Operation.Target.DisplayVersion()
 		summary.Action = "View update progress"
 		if strings.HasSuffix(summary.Phase, "_failed") {
 			summary.Action = "View update status"
 		}
-		summary.Installed += " (last verified)"
 		return summary, nil
 	}
 	summary.Action = "Review update"

@@ -49,6 +49,8 @@ type RestoreQualification struct {
 }
 type Candidate struct {
 	Bundle           install.Bundle    `json:"-"`
+	NativeRecipe     string            `json:"native_recipe"`
+	PreparedImages   map[string]string `json:"prepared_images"`
 	Version          string            `json:"version"`
 	Images           map[string]string `json:"images"`
 	Release          ObjectRef         `json:"release"`
@@ -78,7 +80,7 @@ func (c Candidate) Ready(source, schema string) error {
 	if _, e := install.DecodeBundle(mustJSON(c.Bundle)); e != nil {
 		return e
 	}
-	if p.Protocol != Protocol || p.BundleID != c.Bundle.ID() || !hashPattern.MatchString(p.ReleaseSHA) || !hashPattern.MatchString(p.WorkerSHA) || !digestPattern.MatchString(p.ControllerDigest) {
+	if c.Bundle.NativeWorkerSHA != p.WorkerSHA || p.Protocol != Protocol || p.BundleID != c.Bundle.ID() || !hashPattern.MatchString(p.ReleaseSHA) || !hashPattern.MatchString(p.WorkerSHA) || !digestPattern.MatchString(p.ControllerDigest) {
 		return errors.New("release compatibility metadata or immutable pins are invalid")
 	}
 	if !strings.HasSuffix(c.Bundle.Images["management"], "@"+p.ControllerDigest) {
@@ -115,6 +117,8 @@ func (c Candidate) Pinned() Candidate {
 	if c.Bundle.Version != "" {
 		c.Version = c.Bundle.Version
 		c.Images = c.Bundle.Images
+		c.NativeRecipe = c.Bundle.NativeRecipe
+		c.PreparedImages = c.Bundle.PreparedImages
 	}
 	c.Bundle = install.Bundle{}
 	c.ReleaseBytes = nil

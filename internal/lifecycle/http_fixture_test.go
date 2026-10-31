@@ -40,7 +40,10 @@ func fixtureCandidate() Candidate {
 		params[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
 	app := mustJSON(map[string]any{"Parameters": params, "Resources": map[string]any{"Function": map[string]string{"Type": "AWS::Lambda::Function"}}})
-	b := install.Bundle{Version: "v1.2.3", Images: images, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: app}
+	b := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: app}
+	for _, p := range install.NativeTargets {
+		b.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
+	}
 	p := Compatibility{Protocol: Protocol, BundleID: b.ID(), ReleaseSHA: fingerprint(b), WorkerSHA: strings.Repeat("b", 64), ControllerDigest: "sha256:" + strings.Repeat("a", 64), Sources: []string{strings.Repeat("c", 64)}, SourceSchema: "schema1", TargetSchema: "schema1", AdditiveOnly: true}
 	for _, component := range []string{"aurora", "dynamodb", "efs", "s3", "configuration"} {
 		p.Restore = append(p.Restore, RestoreQualification{Component: component, Protocol: Protocol, Schema: "schema1", EvidenceSHA: strings.Repeat("d", 64), EvidenceURL: "https://example.test/test-evidence", QualifiedAt: time.Date(2026, 10, 28, 0, 0, 0, 0, time.UTC), RealAWS: true, AllVersions: true, FixtureReads: true})

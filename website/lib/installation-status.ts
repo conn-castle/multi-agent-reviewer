@@ -32,6 +32,8 @@ export type InstallationProgress = {
   received_at: string;
   completed_steps?: number;
   reason?: InstallationFailure;
+  message?:
+    "Preparing review tools" | "Download interrupted. Retrying automatically.";
   // Opaque setup handoff only the launching browser can decrypt; see
   // setup-handoff.ts. MAR never stores the customer URL itself.
   handoff?: string;
@@ -133,6 +135,7 @@ export async function handleInstallationStatus(
       "observed_at",
       "handoff",
       "reason",
+      "message",
     ]);
     if (
       value.installation_id !== credential.data.installation ||
@@ -145,6 +148,12 @@ export async function handleInstallationStatus(
       );
     if (
       !installationStages.includes(value.stage as InstallationStage) ||
+      (value.message !== undefined &&
+        (value.stage !== "installing" ||
+          ![
+            "Preparing review tools",
+            "Download interrupted. Retrying automatically.",
+          ].includes(value.message as string))) ||
       (value.reason !== undefined &&
         (!isInstallationFailure(value.reason) ||
           value.stage !== "needs_attention")) ||
@@ -200,6 +209,9 @@ export async function handleInstallationStatus(
       sequence: value.sequence as number,
       observed_at: value.observed_at,
       received_at: new Date(deps.now()).toISOString(),
+      ...(value.message
+        ? { message: value.message as InstallationProgress["message"] }
+        : {}),
       ...(value.reason ? { reason: value.reason as InstallationFailure } : {}),
       // The verified outcome can follow its phase write at the same version,
       // so an exact repeat may add or refresh this envelope.
@@ -225,7 +237,8 @@ export async function handleInstallationStatus(
           saved.data.sequence === incoming.sequence &&
           (saved.data.stage !== incoming.stage ||
             saved.data.observed_at !== incoming.observed_at ||
-            saved.data.reason !== incoming.reason)
+            saved.data.reason !== incoming.reason ||
+            saved.data.message !== incoming.message)
         )
           reject(
             409,

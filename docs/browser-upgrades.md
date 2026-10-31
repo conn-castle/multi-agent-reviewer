@@ -21,11 +21,28 @@ and cancellation boundary, then choose **Start update** once. The shared
 installation Journey presents **Prepare update**, **Update MAR**, and **Verify
 and reopen**, with the next automatic work and any required owner action.
 
-Preparation closes review admission transactionally and waits for admitted
-reviews, native tasks and bounded writers to finish. It never force-stops them.
-It then closes ordinary settings, connection, grant, license, catalog and status
-writers before taking the preservation baseline and recovery copies. Read-only
-status and fresh dashboard sign-in remain available. Ephemeral OAuth/session writes stay outside the durable writer gate. Paused status deliveries and dead-letter deliveries are retained without a TTL before acknowledgement, then replayed after reopening.
+Preparation first caches the SHA-pinned target worker and prepares all nine
+private images while the current version keeps running. The worker acquires
+checksum-pinned review tools directly from official providers in customer AWS,
+with bounded automatic retries and reuse of completed private images. No review,
+settings or connection gate changes during this phase, and no backup hold is
+claimed. Preparation failure keeps the current version running; the existing
+retry action continues the same operation and release.
+
+After all nine private pins are verified, MAR revalidates the source and release
+withdrawal, then atomically closes review admission and advances its epoch once.
+It waits for admitted reviews and native tasks to finish, without force-stopping
+them. Ordinary writers remain open during that drain and close only afterward,
+before taking preservation baselines and recovery copies. Read-only status and
+fresh dashboard sign-in remain available. Ephemeral OAuth/session writes stay
+outside the durable writer gate. Paused status deliveries and dead-letter
+deliveries are retained without a TTL before acknowledgement, then replayed after
+reopening.
+
+The qualified MAR release catalog is checked again before planning and before
+apply ownership is committed, so a release withdrawn during maintenance cannot
+start applying. These metadata checks do not download provider tools or pull
+public images; deployment and recovery use the prepared private image pins.
 
 New browser and GitHub PR requests are acknowledged only after durable storage
 in the retained customer lifecycle table. Requests coalesce per PR. The waiting
@@ -71,19 +88,29 @@ Both application and assets change sets are prepared outside the live artifact
 bucket and fully inspected before either executes. Plans retain exact stack and
 change-set identities, source revisions, protected bindings, target pins and
 change evidence. Unchanged assets are supported. Protected identities and
-endpoints must survive; safe additions are permitted. Images are copied only in
-**Update MAR**, after the complete backup and committed apply transition.
+endpoints must survive; safe additions are permitted. All images are prepared before maintenance. The existing image steps in
+**Update MAR** verify private pins after the complete backup and committed apply
+transition. Plan, apply and recovery retries use cached release/worker bytes
+and private images without vendor downloads or public-registry access.
 
-- Before the first release/image mutation, **Cancel update** reconciles native
-  work, restores the previous admission state and processes waiting requests.
+- Before the first application release mutation, **Cancel update** stops only
+  registered, owned preparation builds and proves native termination. An
+  unregistered request is durably fenced rather than reported as a stopped job;
+  a late helper cannot access provider or base images or publish results without
+  live operation, execution, attempt and exact build registration authority.
+  Before the maintenance
+  handoff it leaves gates untouched; afterward it restores the previous admission
+  state and processes waiting requests.
   The page remains **Canceling** until reopening is confirmed. Cancellation
   schedules no later update; retained copies follow their ordinary expiry.
 - **Try backup again** stays within the operation, reconciles earlier work and
   reuses completed recovery copies and inventory checkpoints. Unusable components
   receive new native attempts; earlier incomplete copies remain held and labelled.
   Backup failure stays paused; the owner can retry or cancel before apply.
-- **Try preparation again** inspects fresh plans for the same pinned release and
-  reuses the saved backup. Preparation failure stays paused and remains cancelable.
+- **Try preparation again** during tool acquisition rechecks existing private
+  pins and automatically prepares missing images for the same release. Reviews
+  keep running. After maintenance, this same existing control retries a failed
+  plan using the saved backup; that later failure remains paused and cancelable.
 - **Resume update** reconciles the same target and native work. Supported automatic
   CloudFormation rollbacks receive fresh inspected plans bound to the current
   revisions and original protected identities. Unsupported states, such as
@@ -104,8 +131,9 @@ schema, controller versions and the installed credential-free workflow before
 reopening. The workflow uses a retained authorization restricted to its exact
 execution and fixture task definitions. Its committed provider and grouping
 manifests must verify; SQL metadata probes alone do not establish acceptance.
-Installed version metadata advances only after this succeeds. Pending status
-always identifies the last verified installed version. Stale polling makes no
+Installed version metadata advances only after this succeeds. Preparation status identifies the current running version. During maintenance,
+the page marks the last verified version; the reported semantic version remains
+its undecorated canonical value. Stale polling makes no
 fresh completion or continuation claim.
 
 The independent recovery details show actual operation, phase, execution, build,
@@ -134,17 +162,22 @@ There is no automatic rollback or restore-over-live button.
 
 The public `/api/releases` catalog is configured by the website's non-secret
 `MAR_UPGRADE_CATALOG` JSON. An absent catalog offers no release. Entries bind
-HTTPS artifact URLs, sizes and SHA-256 hashes for the bundle, internal worker and
-compatibility sidecar. Component restore evidence and every fixture artifact
+direct public CloudFront HTTPS artifact URLs, sizes and SHA-256 hashes for the
+bundle, internal worker and compatibility sidecar. The private GitHub release
+is not an anonymous artifact source; see [public artifact transport](ecr-public-distribution.md#public-original-release-artifacts).
+Original release/worker bytes remain at their immutable keys; later actual
+qualification publishes a distinct sidecar and minimal public evidence projections. Component restore evidence and every fixture artifact
 must match the exact source schema, target bundle and worker. Withdrawal is
-checked again before release effects. Unknown sources, missing pins, incomplete
+checked again immediately before the preparation-to-maintenance handoff. Unknown sources, missing pins, incomplete
 coverage and unqualified restore evidence block availability.
 
-`cmd/package-browser-release` emits the internal worker, manifest and compatibility
-sidecar. Without explicit qualified compatibility input, the generated sidecar has
+`cmd/package-browser-release` copies the exact worker used to compute prepared
+runtime pins and emits its manifest and compatibility sidecar. Without explicit qualified compatibility input, the generated sidecar has
 no eligible sources or restore evidence and cannot be offered as an update.
-Historical bundle IDs remain stable when optional lifecycle fields are absent.
-The nine runtime image targets remain unchanged; there are no public MAR CLI
+Original saved worker and release bytes remain independently pinned. New
+bundles strictly require native inputs, recipe/worker identity and prepared pins;
+an old worker cannot reproduce their catalog Bundle ID. Installer interface 5 and
+lifecycle protocol 1 remain unchanged. The nine image targets remain unchanged; there are no public MAR CLI
 archives. Native provider CLI freshness gates still apply.
 
 Local transaction, helper, controller-response, schema, infrastructure and browser

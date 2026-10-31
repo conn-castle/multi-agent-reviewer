@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -73,6 +74,7 @@ type Backups struct {
 	RDS          RDSAPI
 	Dynamo       DynamoBackups
 	Vault, Role  string
+	KeyARN       string
 	BeforeEffect func(context.Context, *Backup) error
 	BeforeDelete func(context.Context, *Backup, int) error
 }
@@ -121,23 +123,22 @@ func (b Backups) Step(ctx context.Context, m *Backup, index int) (bool, error) {
 			r.Status = "COPYING"
 			return false, nil
 		}
-		out, e := b.AWS.DescribeBackupJob(ctx, &backup.DescribeBackupJobInput{BackupJobId: aws.String(r.Job)})
+		out, e := b.inspectBackupJob(ctx, *r, m.Account, m.Region)
+		if out != nil {
+			r.Status = string(out.State)
+			r.Copy = aws.ToString(out.RecoveryPointArn)
+			if errors.Is(e, errRecoveryPointPending) {
+				r.Status = "COPYING"
+				return false, nil
+			}
+			if out.State == btypes.BackupJobStateCompleted && e != nil {
+				r.Status = "INCOMPLETE"
+			}
+		}
 		if e != nil {
 			return false, e
 		}
-		if out == nil || aws.ToString(out.AccountId) != m.Account || aws.ToString(out.ResourceArn) != r.Source || aws.ToString(out.BackupVaultName) != b.Vault {
-			return false, errors.New("backup job ownership/binding differs from manifest")
-		}
-		r.Status = string(out.State)
-		r.Copy = aws.ToString(out.RecoveryPointArn)
 		if out.State == btypes.BackupJobStateCompleted {
-			// AWS documents COMPLETED with issues as a non-SUCCESS category. Fail
-			// closed, including absent categories, rather than guessing zero failures.
-			if !completeBackupJob(out) {
-				r.Status = "INCOMPLETE"
-				return false, errors.New("backup completed with issues or incomplete encryption/provenance")
-			}
-			r.Copy = aws.ToString(out.RecoveryPointArn)
 			return true, nil
 		}
 		if out.State == btypes.BackupJobStateFailed || out.State == btypes.BackupJobStateAborted || out.State == btypes.BackupJobStateExpired || out.State == btypes.BackupJobStatePartial {
@@ -403,16 +404,106 @@ func resourceBackupName(id string, r BackupResource, index int) string {
 	}
 	return backupName(id, index)
 }
-func completeBackupJob(out *backup.DescribeBackupJobOutput) bool {
-	if out == nil || out.State != btypes.BackupJobStateCompleted || aws.ToString(out.MessageCategory) != "SUCCESS" || aws.ToString(out.StatusMessage) != "" || !out.IsEncrypted || aws.ToString(out.RecoveryPointArn) == "" {
-		return false
-	}
-	for state, count := range out.ChildJobsInState {
-		if count > 0 && state != "COMPLETED" {
-			return false
+
+// A terminal unusable copy blocks apply, but does not by itself block pre-apply
+// cancellation. Definitive absence is unusable; other lookup failures and
+// ambiguous ownership remain ordinary errors.
+var errUnusableBackup = errors.New("backup recovery copy is unusable")
+
+var errRecoveryPointPending = errors.New("backup recovery point is still creating")
+
+// backupChildrenTerminated proves native termination separately from copy
+// usability. A terminal failed child makes the copy unusable, but cancellation
+// must still await every sibling and a known parent's explicit total.
+func backupChildrenTerminated(job *backup.DescribeBackupJobOutput) (bool, string) {
+	known := !job.IsParent || job.NumberOfChildJobs != nil
+	var terminated int64
+	failed := ""
+	for state, count := range job.ChildJobsInState {
+		if count <= 0 {
+			continue
+		}
+		switch state {
+		case "COMPLETED":
+			terminated += count
+		case "FAILED", "ABORTED", "EXPIRED", "PARTIAL":
+			terminated += count
+			failed = state
+		default:
+			known = false
 		}
 	}
-	return true
+	return known && terminated >= aws.ToInt64(job.NumberOfChildJobs), failed
+}
+
+// inspectBackupJob binds the native job before recording any receipt. For S3
+// and EFS, AWS Backup independently encrypts the copy with the vault's key;
+// DescribeBackupJob.IsEncrypted can be false even for a successful encrypted
+// copy. Only the exact recovery point proves its encryption and key binding.
+func (b Backups) inspectBackupJob(ctx context.Context, r BackupResource, account, region string) (*backup.DescribeBackupJobOutput, error) {
+	out, e := b.AWS.DescribeBackupJob(ctx, &backup.DescribeBackupJobInput{BackupJobId: aws.String(r.Job)})
+	if e != nil {
+		return nil, fmt.Errorf("describe backup job %s: %w", r.Job, e)
+	}
+	if out == nil || account == "" || region == "" || b.Vault == "" || b.Role == "" ||
+		aws.ToString(out.BackupJobId) != r.Job || aws.ToString(out.AccountId) != account ||
+		aws.ToString(out.ResourceArn) != r.Source || aws.ToString(out.ResourceType) != strings.ToUpper(r.Kind) ||
+		aws.ToString(out.BackupVaultName) != b.Vault || aws.ToString(out.IamRoleArn) != b.Role {
+		return nil, errors.New("backup job identity/source/account/type/vault/role differs from manifest or configuration")
+	}
+	vault, e := arn.Parse(aws.ToString(out.BackupVaultArn))
+	if e != nil || vault.Service != "backup" || vault.AccountID != account || vault.Region != region || vault.Resource != "backup-vault:"+b.Vault {
+		return nil, errors.New("backup job vault ARN differs from configured vault/account/region")
+	}
+	if r.Copy != "" && r.Copy != aws.ToString(out.RecoveryPointArn) {
+		return nil, errors.New("backup job recovery point differs from retained copy")
+	}
+	if out.State != btypes.BackupJobStateCompleted {
+		return out, nil
+	}
+	if aws.ToString(out.MessageCategory) != "SUCCESS" || aws.ToString(out.StatusMessage) != "" || aws.ToString(out.RecoveryPointArn) == "" {
+		return out, fmt.Errorf("%w: completed job has issues or no recovery point", errUnusableBackup)
+	}
+	childrenDone, failedChild := backupChildrenTerminated(out)
+	if failedChild != "" {
+		return out, fmt.Errorf("%w: child jobs are %s", errUnusableBackup, failedChild)
+	}
+	if !childrenDone {
+		return out, fmt.Errorf("%w: completed child job proof is incomplete", errRecoveryPointPending)
+	}
+	key, e := arn.Parse(b.KeyARN)
+	if e != nil || key.Service != "kms" || key.Partition != vault.Partition || key.AccountID != account || key.Region != region || !strings.HasPrefix(key.Resource, "key/") || len(key.Resource) <= len("key/") {
+		return out, errors.New("configured backup encryption key must be an exact KMS key ARN in the source account/region")
+	}
+	pointARN, e := arn.Parse(aws.ToString(out.RecoveryPointArn))
+	// The API specifies an ARN, not a universal service/resource prefix. Bind
+	// its scope and exact returned identity without imposing an ARN subtype.
+	if e != nil || pointARN.Partition != vault.Partition || pointARN.AccountID != account || pointARN.Region != region {
+		return out, errors.New("backup job recovery point ARN differs from expected account/region/partition")
+	}
+	point, e := b.AWS.DescribeRecoveryPoint(ctx, &backup.DescribeRecoveryPointInput{BackupVaultName: aws.String(b.Vault), RecoveryPointArn: out.RecoveryPointArn})
+	if e != nil {
+		var missing *btypes.ResourceNotFoundException
+		if errors.As(e, &missing) {
+			// A terminal job's exact point is absent. Retain its identity for
+			// diagnostics/retry; absence never proves a usable copy.
+			return out, fmt.Errorf("%w: describe recovery point %s in vault %s: %w", errUnusableBackup, aws.ToString(out.RecoveryPointArn), b.Vault, e)
+		}
+		return out, fmt.Errorf("describe recovery point %s in vault %s: %w", aws.ToString(out.RecoveryPointArn), b.Vault, e)
+	}
+	if point == nil || aws.ToString(point.RecoveryPointArn) != aws.ToString(out.RecoveryPointArn) ||
+		aws.ToString(point.ResourceArn) != r.Source || aws.ToString(point.ResourceType) != strings.ToUpper(r.Kind) ||
+		aws.ToString(point.BackupVaultArn) != aws.ToString(out.BackupVaultArn) || aws.ToString(point.BackupVaultName) != b.Vault ||
+		aws.ToString(point.IamRoleArn) != b.Role {
+		return out, errors.New("recovery point is missing or its identity/source/type/vault/role differs from the exact backup job")
+	}
+	if point.Status == btypes.RecoveryPointStatusCreating {
+		return out, errRecoveryPointPending
+	}
+	if (point.Status != btypes.RecoveryPointStatusCompleted && point.Status != btypes.RecoveryPointStatusAvailable) || aws.ToString(point.StatusMessage) != "" || !point.IsEncrypted || aws.ToString(point.EncryptionKeyArn) != b.KeyARN {
+		return out, fmt.Errorf("%w: recovery point must be COMPLETED or AVAILABLE without issues and encrypted with the configured vault key", errUnusableBackup)
+	}
+	return out, nil
 }
 
 // Retry only terminal unusable components. Retain every prior copy and its

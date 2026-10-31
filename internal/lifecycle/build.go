@@ -51,6 +51,12 @@ func RunBuild(ctx context.Context, a *AWS, getenv func(string) string) error {
 	}
 	o := st.Operation
 	id, mode, key := getenv("MAR_OPERATION_ID"), getenv("MAR_BUILD_MODE"), getenv("MAR_BUILD_KEY")
+	if strings.HasPrefix(mode, "prepare-") {
+		if o == nil || o.ID != id {
+			return ErrStale
+		}
+		return a.runPrepare(ctx, o, mode, key, getenv)
+	}
 	if o == nil || o.ID != id || !o.Hold || st.AdmissionOpen || st.WritersOpen || o.Cancel {
 		return errors.New("bounded lifecycle helper does not own a quiesced operation")
 	}
@@ -71,7 +77,7 @@ func RunBuild(ctx context.Context, a *AWS, getenv func(string) string) error {
 		if e != nil {
 			return e
 		}
-		if e = install.CopyPinnedImage(ctx, a.Config, target.Bundle, strings.TrimPrefix(mode, "image-"), source.Assets.Outputs["RepositoryUri"]); e != nil {
+		if e = install.VerifyPinnedImage(ctx, a.Config, target.Bundle, strings.TrimPrefix(mode, "image-"), source.Assets.Outputs["RepositoryUri"]); e != nil {
 			return e
 		}
 		_, e = a.Cache.Write(ctx, receipt, map[string]string{"operation": id, "image": mode, "release": target.Compatibility.BundleID})

@@ -112,7 +112,7 @@ try {
       MAR_TEST_DYNAMODB_ENDPOINT:'http://127.0.0.1:14566',
     });
     run('vet','go',['vet','./...']);
-    run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/qualify-images.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs','scripts/public-release.test.mjs']);
+    run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/qualify-images.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs','scripts/public-release.test.mjs','scripts/public-artifacts.test.mjs']);
     run('management-browser','npm',['test','--prefix','browser-tests']);
   } else if(mode==='native-corpus') {
     requireEnv('MAR_QUALIFICATION_MODEL','MAR_QUALIFICATION_REASONING','MAR_QUALIFICATION_AUTH');

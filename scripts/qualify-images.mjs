@@ -20,14 +20,15 @@ if(args.length && args[0]!=='--' || targets.some(target=>!Object.hasOwn(variable
 }
 if(args[0]==='--') args.shift();
 if(!args.length) args.push(process.execPath,join(root,'scripts/qualify.mjs'),'local');
-mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
-const directory=mkdtempSync(join(root,'.agent-layer/tmp/qualification-images-'));
+const artifactRoot=resolve(process.env.MAR_QUALIFICATION_ARTIFACT_ROOT ?? join(root,'.agent-layer/tmp'));
+mkdirSync(artifactRoot,{recursive:true});
+const directory=mkdtempSync(join(artifactRoot,'qualification-images-'));
 const temporary=join(directory,'tmp');
 mkdirSync(temporary,{mode:0o700});
 const inherited={...process.env,TMPDIR:temporary};
 const owner=randomUUID();
 const ownerLabel='org.conn-castle.mar.qualification-run';
-const report={version:1,owner,status:'running',started:new Date().toISOString(),images:[],inputs:[],steps:[],cleanup:[]};
+const report={version:1,owner,status:'running',started:new Date().toISOString(),images:[],bases:[],inputs:[],steps:[],cleanup:[]};
 const inputDirectory=lstatSync(directory,{bigint:true});
 const save=()=>{
   writeFileSync(join(directory,'report.json.tmp'),JSON.stringify(report,null,2)+'\n',{mode:0o600});
@@ -111,6 +112,8 @@ let extraction;
 let exitCode=0;
 try {
   const env={...inherited,MAR_QUALIFICATION_IMAGES_REPORT:join(directory,'report.json')};
+  const worker=join(directory,'worker');
+  await run('build-worker','go',['build','-trimpath','-buildvcs=false','-o',worker,'./cmd/browser-install'],{env:{...inherited,CGO_ENABLED:'0',GOOS:'linux',GOARCH:'amd64'},timeout:240000});
   for(const target of targets) {
     const reference='mar-qualification-'+owner+':'+target;
     if(await inspect('image',reference)) throw failure('Refusing preexisting reference '+reference);
@@ -125,8 +128,19 @@ try {
       throw failure('Build identity could not be verified for '+reference);
     }
     image.id=built.Id; save();
-    // Consumers use immutable IDs; mutable temporary names are cleanup handles.
-    env[variables[target]]=image.id;
+    // The exact worker assembles the runnable runtime from this exact base.
+    // Its report distinguishes manifest/config identities across Docker load.
+    if(['codex','claude','antigravity','grok','muse'].includes(target)) {
+      const runtime={target,reference:reference+'-runtime'};
+      report.bases.push({...image});image.reference=runtime.reference;delete image.id;save();
+      const identityFile=join(directory,target+'-runtime.json');
+      await run('prepare-'+target,worker,['internal-native','prepare-local','--base',reference,'--target',target,'--tag',runtime.reference,'--out',identityFile],{timeout:10*60*1000});
+      const prepared=await inspect('image',runtime.reference);
+      const identity=JSON.parse(readFileSync(identityFile,'utf8'));
+      if(!prepared || prepared.Id!==identity.local_id || prepared.Config.Labels?.[ownerLabel]!==owner)throw failure('Prepared runtime identity mismatch');
+      image.reference=runtime.reference;image.id=prepared.Id;image.runtime_identity=identity;
+      env[variables[target]]=image.id;save();
+    } else env[variables[target]]=image.id;
   }
   for(const [target,source,variable] of [
     ['codex','/opt/providers/codex/vendor/bin/codex','MAR_CODEX_REVIEW_NATIVE_BINARY'],
@@ -209,7 +223,7 @@ try {
       try { save(); } catch(error) { outcome.error ??= 'Cannot save input cleanup evidence: '+error.message; }
     }
   }
-  for(const image of report.images) {
+  for(const image of [...report.images,...report.bases]) {
     const outcome={reference:image.reference};
     try {
       if(unsafe) throw failure('Foreground process-group termination unconfirmed; preserving image');

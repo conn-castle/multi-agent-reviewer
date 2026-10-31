@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -62,9 +63,13 @@ func TestCatalogFetchesEveryPinnedFixtureArtifactAndRejectsTamperWithdrawalAndUn
 		return ObjectRef{URL: server.URL + path, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(raw))}
 	}
 	target := fixtureCandidate()
-	release := object("/release", target.ReleaseBytes)
 	worker := object("/worker", []byte("synthetic bounded helper"))
 	target.Compatibility.WorkerSHA = worker.SHA256
+	target.Bundle.NativeWorkerSHA = worker.SHA256
+	target.ReleaseBytes = mustJSON(target.Bundle)
+	release := object("/release", target.ReleaseBytes)
+	target.Compatibility.ReleaseSHA = release.SHA256
+	target.Compatibility.BundleID = target.Bundle.ID()
 	for index := range target.Compatibility.Restore {
 		q := &target.Compatibility.Restore[index]
 		artifact := object("/fixture/"+q.Component, []byte("synthetic fixture reads of history, artifact provenance, settings and revoked-session handling for "+q.Component))
@@ -92,6 +97,24 @@ func TestCatalogFetchesEveryPinnedFixtureArtifactAndRejectsTamperWithdrawalAndUn
 	if e != nil || hydrated.Bundle.ID() != target.Bundle.ID() {
 		t.Fatalf("pinned bundle hydration: %v", e)
 	}
+	// Exercise the actual catalog identity gate with the historical projection
+	// that omits mandatory native inputs. An old worker computes this different ID.
+	var projection struct {
+		Version     string            `json:"version"`
+		Images      map[string]string `json:"images"`
+		Assets      json.RawMessage   `json:"assets_template"`
+		Application json.RawMessage   `json:"application_template"`
+		Bootstrap   json.RawMessage   `json:"bootstrap_template,omitempty"`
+		Lifecycle   json.RawMessage   `json:"lifecycle_template,omitempty"`
+	}
+	if err := json.Unmarshal(target.ReleaseBytes, &projection); err != nil {
+		t.Fatal(err)
+	}
+	projected := entry
+	projected.BundleID = fingerprint(projection)
+	if _, err := catalog.Load(context.Background(), projected, binding); err == nil || !strings.Contains(err.Error(), "catalog release identity differs") {
+		t.Fatalf("catalog accepted old bundle projection: %v", err)
+	}
 	unpinned := entry
 	unpinned.Sidecar.SHA256 = ""
 	if _, e = catalog.Load(context.Background(), unpinned, binding); e == nil {
@@ -114,5 +137,39 @@ func TestCatalogFetchesEveryPinnedFixtureArtifactAndRejectsTamperWithdrawalAndUn
 	raw, _ := json.Marshal(loaded.Pinned())
 	if bytes.Contains(raw, []byte("application_template")) {
 		t.Fatal("durable target embedded release templates")
+	}
+}
+
+func TestNativePlanAndApplyRejectReleaseWithdrawnAfterPreparation(t *testing.T) {
+	for _, phase := range []string{"plan", "apply"} {
+		t.Run(phase, func(t *testing.T) {
+			target := fixtureCandidate().Pinned()
+			requests := 0
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.URL.Path != "/catalog" {
+					t.Errorf("withdrawn release requested another input: %s", r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(CatalogDocument{Protocol: Protocol, Entries: []CatalogEntry{{BundleID: target.Compatibility.BundleID, Withdrawn: true}}})
+			}))
+			defer server.Close()
+			native := &AWS{Catalog: Catalog{URL: server.URL + "/catalog", HTTP: server.Client()}}
+			operation := &Operation{Target: target, Phase: phase, Hold: true, Native: map[string]string{}}
+			var done bool
+			var err error
+			if phase == "plan" {
+				done, err = native.Plan(context.Background(), operation)
+			} else {
+				done, err = native.Apply(context.Background(), operation)
+			}
+			if done || err == nil || !strings.Contains(err.Error(), "withdrawn") {
+				t.Fatalf("withdrawn update proceeded after preparation: done=%v err=%v", done, err)
+			}
+			if requests != 1 || operation.ApplyStarted || len(operation.Native) != 0 || !operation.Hold {
+				t.Fatal("withdrawal check changed apply ownership or discarded recovery protection")
+			}
+		})
 	}
 }

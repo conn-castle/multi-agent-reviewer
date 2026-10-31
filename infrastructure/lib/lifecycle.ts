@@ -488,6 +488,15 @@ export class LifecycleStack extends cdk.Stack {
     table.grantReadData(buildRole);
     buildRole.addToPolicy(
       new iam.PolicyStatement({
+        actions: [
+          "cloudformation:DescribeStacks",
+          "cloudformation:ListStackResources",
+        ],
+        resources: stackArns,
+      }),
+    );
+    buildRole.addToPolicy(
+      new iam.PolicyStatement({
         actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"],
         resources: [table.tableArn],
         conditions: {
@@ -559,6 +568,7 @@ export class LifecycleStack extends cdk.Stack {
       new iam.PolicyStatement({
         actions: [
           "codebuild:StartBuild",
+          "codebuild:StopBuild",
           "codebuild:BatchGetBuilds",
           "codebuild:ListBuildsForProject",
         ],

@@ -84,11 +84,14 @@ func (c Catalog) fetch(ctx context.Context, ref ObjectRef, limit int64) ([]byte,
 	}
 	defer out.Body.Close()
 	if out.StatusCode != 200 {
-		return nil, fmt.Errorf("release metadata unavailable (HTTP %d)", out.StatusCode)
+		return nil, &install.Error{Reason: "release_metadata_unavailable", Message: fmt.Sprintf("release metadata unavailable (HTTP %d)", out.StatusCode), HTTPStatus: out.StatusCode}
 	}
 	raw, e := io.ReadAll(io.LimitReader(out.Body, limit+1))
-	if e != nil || int64(len(raw)) > limit {
-		return nil, errors.New("release object read exceeded bound or failed")
+	if e != nil {
+		return nil, fmt.Errorf("release object read failed: %w", e)
+	}
+	if int64(len(raw)) > limit {
+		return nil, errors.New("release object read exceeded bound")
 	}
 	if ref.SHA256 != "" {
 		sum := sha256.Sum256(raw)
@@ -162,7 +165,7 @@ func (c Catalog) Load(ctx context.Context, entry CatalogEntry, b Binding) (Candi
 	if json.Unmarshal(side, &p) != nil {
 		return target, errors.New("release compatibility sidecar is malformed")
 	}
-	if p.ReleaseSHA != entry.Release.SHA256 || p.WorkerSHA != entry.Worker.SHA256 || p.BundleID != bundle.ID() {
+	if bundle.NativeWorkerSHA != entry.Worker.SHA256 || p.ReleaseSHA != entry.Release.SHA256 || p.WorkerSHA != entry.Worker.SHA256 || p.BundleID != bundle.ID() {
 		return target, errors.New("catalog and sidecar pins differ")
 	}
 	target = Candidate{Bundle: bundle, Version: bundle.Version, Images: bundle.Images, Compatibility: p, ReleaseBytes: raw, Release: entry.Release, Worker: entry.Worker, Sidecar: entry.Sidecar}
@@ -225,8 +228,16 @@ func (c Cache) PutBytes(ctx context.Context, key string, raw []byte) (ObjectRef,
 	_, e := c.API.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(c.Bucket), ExpectedBucketOwner: aws.String(c.Account), Key: aws.String(key), Body: bytes.NewReader(raw), IfNoneMatch: aws.String("*"), ServerSideEncryption: stypes.ServerSideEncryptionAwsKms, SSEKMSKeyId: aws.String(c.KeyARN), Metadata: map[string]string{"sha256": ref.SHA256}})
 	if e != nil {
 		got, read := c.ReadRef(ctx, ref)
-		if read != nil || !bytes.Equal(raw, got) {
-			return ref, errors.New("immutable lifecycle cache write could not be confirmed")
+		if read != nil {
+			// A successful read with bad integrity/provenance is permanent even
+			// if the earlier PUT response was transient or lost.
+			if transientPreparation(read) || missingObject(read) {
+				return ref, fmt.Errorf("immutable lifecycle cache write could not be confirmed: %w", errors.Join(e, read))
+			}
+			return ref, read
+		}
+		if !bytes.Equal(raw, got) {
+			return ref, errors.New("immutable lifecycle cache content differs")
 		}
 	}
 	return ref, nil

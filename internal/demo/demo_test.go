@@ -384,11 +384,11 @@ esac
 	previous := slog.Default()
 	slog.SetDefault(logctx.NewJSONLogger(&logs))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	result, err := Run(ctx, Options{
+	result, err := run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),
 		ShortTimeoutProvider: reviewer.Codex,
 		Timeout:              100 * time.Millisecond,
-	})
+	}, prebuiltImages)
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
@@ -501,11 +501,11 @@ esac
 	previous := slog.Default()
 	slog.SetDefault(logctx.NewJSONLogger(&logs))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	result, err := Run(ctx, Options{
+	result, err := run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),
 		ShortTimeoutProvider: reviewer.Codex,
 		Timeout:              10 * time.Second,
-	})
+	}, prebuiltImages)
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
@@ -559,3 +559,7 @@ func repoRoot(t *testing.T) string {
 	}
 	return filepath.Clean(filepath.Join(wd, "../.."))
 }
+
+// These cancellation/outcome fixtures start after image preparation. Actual
+// native acquisition and daemon transport are qualified by install/cloudstage.
+func prebuiltImages(context.Context, string, string, []string) error { return nil }

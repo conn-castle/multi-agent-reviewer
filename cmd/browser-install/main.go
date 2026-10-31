@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/conn-castle/multi-agent-reviewer/internal/browserinstall"
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"log/slog"
@@ -14,6 +15,15 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "internal-native" {
+		ctx, cancel := context.WithTimeout(context.Background(), 26*time.Minute)
+		defer cancel()
+		if err := install.RunNativeEngineering(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "native preparation failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
 	if os.Getenv("MAR_BROWSER_PHASE") == "lifecycle" {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)

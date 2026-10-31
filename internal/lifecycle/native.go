@@ -57,7 +57,7 @@ func NewAWS(cfg aws.Config, getenv func(string) string) *AWS {
 	s := s3.NewFromConfig(cfg)
 	cache := Cache{API: s, Bucket: getenv("MAR_LIFECYCLE_CACHE"), Account: getenv("MAR_AWS_ACCOUNT"), KeyARN: getenv("MAR_LIFECYCLE_KEY")}
 	a := &AWS{Config: cfg, Store: Store{API: d, Table: getenv("MAR_LIFECYCLE_TABLE")}, Cache: cache, Catalog: Catalog{URL: getenv("MAR_CATALOG_URL"), Cache: cache}, CFN: cloudformation.NewFromConfig(cfg), Dynamo: d, S3: s, SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Build: codebuild.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), DeploymentRole: getenv("MAR_DEPLOYMENT_ROLE"), Project: getenv("MAR_LIFECYCLE_BUILD"), ConfigurationFunction: getenv("MAR_CONFIGURATION_FUNCTION")}
-	a.Backups = Backups{AWS: backup.NewFromConfig(cfg), RDS: rds.NewFromConfig(cfg), Dynamo: d, Vault: getenv("MAR_LIFECYCLE_VAULT"), Role: getenv("MAR_BACKUP_ROLE")}
+	a.Backups = Backups{AWS: backup.NewFromConfig(cfg), RDS: rds.NewFromConfig(cfg), Dynamo: d, Vault: getenv("MAR_LIFECYCLE_VAULT"), Role: getenv("MAR_BACKUP_ROLE"), KeyARN: cache.KeyARN}
 	return a
 }
 func (a *AWS) Controller(machine string) Controller {
@@ -335,12 +335,7 @@ func (a *AWS) Backup(ctx context.Context, o *Operation) (bool, error) {
 		return false, e
 	}
 	if o.Target.Worker.Key == "" {
-		ref, e := a.Catalog.CacheWorker(ctx, o.Target)
-		if e != nil {
-			return false, e
-		}
-		o.Target.Worker = ref
-		return false, nil
+		return false, errors.New("target worker was not cached before maintenance")
 	}
 	if o.Backup == nil {
 		backupID := fingerprint(fmt.Sprintf("%s/backup/%d", o.ID, o.Attempt))
@@ -493,7 +488,8 @@ func (a *AWS) Plan(ctx context.Context, o *Operation) (bool, error) {
 	return true, nil
 }
 func (a *AWS) Apply(ctx context.Context, o *Operation) (bool, error) {
-	// Pin withdrawal is checked again before any release image/cache execution.
+	// Prepared images remove provider download dependencies, while release
+	// withdrawal must still be checked before committing apply ownership.
 	if !o.ApplyStarted {
 		if _, e := a.Catalog.Revalidate(ctx, o.Target, o.Source); e != nil {
 			return false, e
@@ -689,6 +685,9 @@ func (a *AWS) Verify(ctx context.Context, o *Operation) (bool, error) {
 	return true, nil
 }
 func (a *AWS) Reconcile(ctx context.Context, o *Operation) (bool, error) {
+	if !o.Hold && !o.ApplyStarted && (o.Phase == "prepare" || o.Phase == "prepare_failed") {
+		return a.reconcilePreparation(ctx, o)
+	}
 	if arn := o.Native["fixture-execution"]; arn != "" {
 		done, e := a.executionTerminated(ctx, arn)
 		if e != nil || !done {
@@ -736,7 +735,13 @@ func (a *AWS) Reconcile(ctx context.Context, o *Operation) (bool, error) {
 
 	for key, value := range o.Native {
 		if strings.HasPrefix(key, "build-request/") && o.Native["build-id/"+strings.TrimPrefix(key, "build-request/")] == "" {
-			id, e := a.findBuild(ctx, o.ID, strings.TrimPrefix(key, "build-request/"))
+			owned := strings.TrimPrefix(key, "build-request/")
+			// Revoked unregistered preparation helpers remain inert after handoff.
+			// This is not termination proof for any registered or ordinary job.
+			if strings.HasPrefix(owned, "prepare-") && o.Native["build-fenced/"+owned] == "UNREGISTERED_FENCED" {
+				continue
+			}
+			id, e := a.findBuild(ctx, o.ID, owned)
 			if e != nil {
 				return false, e
 			}
@@ -775,6 +780,12 @@ func (a *AWS) Reconcile(ctx context.Context, o *Operation) (bool, error) {
 				return false, errors.New("native build termination is unconfirmed")
 			}
 			if !out.Builds[0].BuildComplete {
+				owned := strings.TrimPrefix(key, "build-id/")
+				if strings.HasPrefix(owned, "prepare-") {
+					if e = a.stopPrepareBuild(ctx, o, owned, out.Builds[0]); e != nil {
+						return false, e
+					}
+				}
 				return false, nil
 			}
 			o.Native["build-ended/"+strings.TrimPrefix(key, "build-id/")] = "true"
@@ -805,21 +816,33 @@ func (a *AWS) Reconcile(ctx context.Context, o *Operation) (bool, error) {
 					}
 					continue
 				}
-				job, e := a.Backups.AWS.DescribeBackupJob(ctx, &backup.DescribeBackupJobInput{BackupJobId: aws.String(r.Job)})
-				if e != nil {
+				job, e := a.Backups.inspectBackupJob(ctx, r, o.Source.Account, o.Source.Region)
+				if job == nil {
 					return false, e
-				}
-				if aws.ToString(job.ResourceArn) != r.Source || aws.ToString(job.AccountId) != o.Source.Account || aws.ToString(job.BackupVaultName) != a.Backups.Vault {
-					return false, errors.New("backup reconciliation ownership mismatch")
 				}
 				o.Backup.Resources[index].Copy = aws.ToString(job.RecoveryPointArn)
 				o.Backup.Resources[index].Status = string(job.State)
-				if string(job.State) == "COMPLETED" && !completeBackupJob(job) {
+				if errors.Is(e, errRecoveryPointPending) {
+					o.Backup.Resources[index].Status = "COPYING"
+					return false, nil
+				}
+				if string(job.State) == "COMPLETED" && e != nil {
 					o.Backup.Resources[index].Status = "INCOMPLETE"
+				}
+				if e != nil && !errors.Is(e, errUnusableBackup) {
+					return false, e
+				}
+				// A completed parent is insufficient termination proof while any
+				// child is active or its terminal outcome is unaccounted for.
+				if terminated, _ := backupChildrenTerminated(job); !terminated {
+					return false, nil
 				}
 				switch string(job.State) {
 				case "CREATED", "PENDING", "RUNNING", "ABORTING":
 					return false, nil
+				case "COMPLETED", "FAILED", "ABORTED", "EXPIRED", "PARTIAL":
+				default:
+					return false, fmt.Errorf("backup job %s termination is unconfirmed: state %q", r.Job, job.State)
 				}
 			}
 			if r.Kind == "aurora" && r.Job != "" {
@@ -857,6 +880,10 @@ func (a *AWS) Reconcile(ctx context.Context, o *Operation) (bool, error) {
 }
 func (a *AWS) build(ctx context.Context, o *Operation, mode string) (bool, string, error) {
 	key := fmt.Sprintf("%s/%d", mode, o.Attempt)
+	preparing := strings.HasPrefix(mode, "prepare-")
+	if preparing {
+		key += fmt.Sprintf("/%d", nativePrepareTry(o, mode))
+	}
 	receipt := "operations/" + o.ID + "/build/" + key + ".json"
 	if o.Native["build-ended/"+key] == "true" && o.Native["build-status/"+key] == "SUCCEEDED" {
 		if _, e := a.Cache.Read(ctx, receipt, 16<<20); e != nil {
@@ -866,54 +893,98 @@ func (a *AWS) build(ctx context.Context, o *Operation, mode string) (bool, strin
 	}
 	id := o.Native["build-id/"+key]
 	if id == "" {
+		if preparing && o.Native["build-fenced/"+key] != "" {
+			return a.retryUnregisteredPrepare(o, mode)
+		}
 		if o.Native["build-request/"+key] != "" {
 			var err error
 			id, err = a.findBuild(ctx, o.ID, key)
 			if err != nil {
+				if preparing && errors.Is(err, errBuildUnconfirmed) {
+					started, parse := time.Parse(time.RFC3339Nano, o.Native["build-started/"+key])
+					tries, _ := strconv.Atoi(o.Native["build-launch-tries/"+key])
+					if parse != nil || time.Since(started) > preparationLaunchWindow || tries >= 3 {
+						if err = a.fenceUnregisteredPrepare(ctx, o, key); err != nil {
+							return false, "", err
+						}
+						return a.retryUnregisteredPrepare(o, mode)
+					}
+					return a.startOwnedBuild(ctx, o, mode, key, preparing)
+				}
 				return false, "", err
 			}
-
 			o.Native["build-id/"+key] = id
+			if preparing {
+				if e := a.saveEffect(ctx, o); e != nil {
+					return false, "", e
+				}
+			}
 		} else {
 			o.Native["build-request/"+key] = key
+			o.Native["build-started/"+key] = time.Now().UTC().Format(time.RFC3339Nano)
 			if strings.HasPrefix(mode, "image-") {
 				o.ApplyStarted = true
 			}
 			if e := a.saveEffect(ctx, o); e != nil {
 				return false, "", e
 			}
-			vars := map[string]string{"MAR_OPERATION_ID": o.ID, "MAR_BUILD_MODE": mode, "MAR_BUILD_KEY": key, "MAR_WORKER_KEY": o.Target.Worker.Key, "MAR_WORKER_SHA256": o.Target.Worker.SHA256}
-			env := []cbtypes.EnvironmentVariable{}
-			for name, value := range vars {
-				env = append(env, cbtypes.EnvironmentVariable{Name: aws.String(name), Value: aws.String(value), Type: cbtypes.EnvironmentVariableTypePlaintext})
-			}
-			out, e := a.Build.StartBuild(ctx, &codebuild.StartBuildInput{ProjectName: aws.String(a.Project), IdempotencyToken: aws.String(fingerprint(o.ID + key)), EnvironmentVariablesOverride: env})
-			if e != nil {
-				return false, "", e
-			}
-			if out == nil || out.Build == nil {
-				return false, "", errors.New("build start returned no native identity")
-			}
-			o.Native["build-id/"+key] = aws.ToString(out.Build.Id)
-			return false, "", a.saveEffect(ctx, o)
+			return a.startOwnedBuild(ctx, o, mode, key, preparing)
 		}
 	}
 	out, e := a.Build.BatchGetBuilds(ctx, &codebuild.BatchGetBuildsInput{Ids: []string{id}})
 	if e != nil {
 		return false, "", e
 	}
-	if out == nil || len(out.Builds) != 1 {
+	if out == nil || len(out.Builds) != 1 || aws.ToString(out.Builds[0].Id) != id {
 		return false, "", errors.New("native build receipt is missing")
 	}
 	if !out.Builds[0].BuildComplete {
+		if preparing {
+			raw, read := a.Cache.Read(ctx, "operations/"+o.ID+"/build/"+key+"/retry-1.json", 4096)
+			if read == nil {
+				var d prepareDiagnostic
+				if json.Unmarshal(raw, &d) != nil || d.Operation != o.ID || d.Execution != o.Execution || d.Key != key || d.Target != mode {
+					return false, "", errors.New("preparation progress binding differs")
+				}
+				o.Subphase = "Download interrupted. Retrying automatically."
+				resumed, resumeErr := a.Cache.Read(ctx, "operations/"+o.ID+"/build/"+key+"/resumed.json", 4096)
+				if resumeErr == nil {
+					var d prepareDiagnostic
+					if json.Unmarshal(resumed, &d) != nil || d.Operation != o.ID || d.Execution != o.Execution || d.Key != key || d.Target != mode {
+						return false, "", errors.New("preparation progress binding differs")
+					}
+					o.Subphase = "Preparing review tools"
+				} else if !missingObject(resumeErr) {
+					return false, "", resumeErr
+				}
+			} else if !missingObject(read) {
+				return false, "", read
+			}
+		}
 		return false, "", nil
 	}
 	o.Native["build-ended/"+key] = "true"
 	o.Native["build-status/"+key] = string(out.Builds[0].BuildStatus)
 	if out.Builds[0].BuildStatus != cbtypes.StatusTypeSucceeded {
+		if preparing {
+			transient, err := a.prepareBuildOutcome(ctx, o, key, out.Builds[0].BuildStatus)
+			if err != nil {
+				return false, "", err
+			}
+			if transient && nativePrepareTry(o, mode) < 3 {
+				o.Native["prepare-try/"+mode] = strconv.Itoa(nativePrepareTry(o, mode) + 1)
+				o.Subphase = "Preparing review tools"
+				return false, "", nil
+			}
+			o.Subphase = ""
+			return false, "", errPreparationExhausted
+		}
 		return false, "", errors.New("bounded lifecycle build failed; inspect its native build logs")
 	}
 	if _, e = a.Cache.Read(ctx, receipt, 16<<20); e != nil {
+		if preparing && transientPreparation(e) {
+			return false, "", e
+		}
 		return false, "", errors.New("successful build has no verified lifecycle receipt")
 	}
 	return true, receipt, nil
@@ -1041,7 +1112,7 @@ func (a *AWS) findBuild(ctx context.Context, operation, key string) (string, err
 		in.NextToken = out.NextToken
 	}
 	if id == "" {
-		return "", errors.New("native build start is unconfirmed; reconcile the retained request before retrying")
+		return "", errBuildUnconfirmed
 	}
 	return id, nil
 }
@@ -1111,4 +1182,90 @@ func retainedSQLTask(raw, token string) (SQLTask, error) {
 		return SQLTask{}, errors.New("helper reconciliation requires its exact retained launch binding")
 	}
 	return SQLTask{Cluster: aws.ToString(request.Cluster), Definition: aws.ToString(request.TaskDefinition)}, nil
+}
+
+func nativePrepareTry(o *Operation, mode string) int {
+	n, _ := strconv.Atoi(o.Native["prepare-try/"+mode])
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+var errBuildUnconfirmed = errors.New("native build start is unconfirmed; reconcile the retained request before retrying")
+
+func (a *AWS) startOwnedBuild(ctx context.Context, o *Operation, mode, key string, preparing bool) (bool, string, error) {
+	vars := map[string]string{"MAR_OPERATION_ID": o.ID, "MAR_BUILD_MODE": mode, "MAR_BUILD_KEY": key, "MAR_WORKER_KEY": o.Target.Worker.Key, "MAR_WORKER_SHA256": o.Target.Worker.SHA256, "MAR_EXECUTION": o.Execution, "MAR_ATTEMPT": strconv.Itoa(o.Attempt)}
+	names := make([]string, 0, len(vars))
+	for n := range vars {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	env := []cbtypes.EnvironmentVariable{}
+	for _, n := range names {
+		env = append(env, cbtypes.EnvironmentVariable{Name: aws.String(n), Value: aws.String(vars[n]), Type: cbtypes.EnvironmentVariableTypePlaintext})
+	}
+	request := &codebuild.StartBuildInput{ProjectName: aws.String(a.Project), IdempotencyToken: aws.String(fingerprint(o.ID + key)), EnvironmentVariablesOverride: env}
+	if preparing {
+		request.TimeoutInMinutesOverride = aws.Int32(10)
+	}
+	tries, _ := strconv.Atoi(o.Native["build-launch-tries/"+key])
+	o.Native["build-launch-tries/"+key] = strconv.Itoa(tries + 1)
+	if err := a.saveEffect(ctx, o); err != nil {
+		return false, "", err
+	}
+	// The controller, rather than hidden SDK retries, owns bounded launch retries.
+	// A call cannot extend the four-minute resubmission bound past token expiry.
+	launch := ctx
+	if preparing {
+		started, parse := time.Parse(time.RFC3339Nano, o.Native["build-started/"+key])
+		// A slow before-effect save must not move submission outside the retained
+		// token window. The absolute deadline also bounds SDK signing/transport.
+		if parse != nil || time.Since(started) > preparationLaunchWindow {
+			if err := a.fenceUnregisteredPrepare(ctx, o, key); err != nil {
+				return false, "", err
+			}
+			return a.retryUnregisteredPrepare(o, mode)
+		}
+		deadline := time.Now().Add(preparationLaunchTimeout)
+		if limit := started.Add(preparationLaunchWindow + preparationLaunchTimeout); deadline.After(limit) {
+			deadline = limit
+		}
+		var cancel context.CancelFunc
+		launch, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	out, err := a.Build.StartBuild(launch, request, func(options *codebuild.Options) {
+		if preparing {
+			options.RetryMaxAttempts = 1
+		}
+	})
+	if err != nil {
+		if preparing && preparationLaunchRejected(err) {
+			// This response rejects this call. Earlier ambiguous submissions might
+			// still exist, so revoke unregistered authority rather than claiming stop.
+			if fence := a.fenceUnregisteredPrepare(ctx, o, key); fence != nil {
+				return false, "", fence
+			}
+			if transientPreparation(err) {
+				logPreparationRetry(ctx, o, key, err)
+				return a.retryUnregisteredPrepare(o, mode)
+			}
+			return false, "", err
+		}
+		if preparing {
+			logPreparationRetry(ctx, o, key, err)
+			o.Subphase = "Preparing review tools"
+			return false, "", nil
+		}
+		return false, "", err
+	}
+	if out == nil || out.Build == nil || aws.ToString(out.Build.Id) == "" {
+		if preparing {
+			return false, "", nil // ambiguous response; reconcile the retained token
+		}
+		return false, "", errors.New("build start returned no native identity")
+	}
+	o.Native["build-id/"+key] = aws.ToString(out.Build.Id)
+	return false, "", a.saveEffect(ctx, o)
 }

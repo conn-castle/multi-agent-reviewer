@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 )
 
 // registryTransport carries every registry call. Install's destination is the
@@ -27,6 +29,13 @@ func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1
 	if err != nil {
 		return nil, registryError("image_read_failed", "source", "read_image", "read release image", err)
 	}
+	media, err := img.MediaType()
+	if err != nil {
+		return nil, registryError("image_read_failed", "source", "read_manifest", "read release manifest", err)
+	}
+	if media != types.DockerManifestSchema2 {
+		return nil, fail("image_platform", "release image must be a Docker schema2 single-platform manifest", nil)
+	}
 	digest, err := img.Digest()
 	if err != nil || digest.String() != ref.DigestStr() {
 		return nil, fail("image_platform", "release image digest does not match; a single-platform image is required", err)
@@ -42,6 +51,30 @@ func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1
 }
 
 func copyImage(ctx context.Context, img v1.Image, destination string, auth authn.Authenticator) error {
+	return copyImageGuarded(ctx, img, destination, auth, nil)
+}
+
+// imageFenceError identifies a publication refusal before the manifest request
+// reaches the registry. Its cause remains available without another store read.
+type imageFenceError struct{ cause error }
+
+func (e *imageFenceError) Error() string { return "image publication ownership check failed" }
+func (e *imageFenceError) Unwrap() error { return e.cause }
+
+type fencedRegistryTransport struct {
+	base  http.RoundTripper
+	fence func() error
+}
+
+func (t fencedRegistryTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.fence != nil && r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/") {
+		if err := t.fence(); err != nil {
+			return nil, &imageFenceError{cause: err}
+		}
+	}
+	return t.base.RoundTrip(r)
+}
+func copyImageGuarded(ctx context.Context, img v1.Image, destination string, auth authn.Authenticator, fence func() error) error {
 	ref, err := name.NewTag(destination, name.StrictValidation)
 	if err != nil {
 		return fail("image_reference_invalid", "invalid destination image reference", nil)
@@ -50,7 +83,7 @@ func copyImage(ctx context.Context, img v1.Image, destination string, auth authn
 	if err != nil {
 		return fail("image_digest_unavailable", "cannot calculate source image digest", err)
 	}
-	opts := []remote.Option{remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(registryTransport)}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(fencedRegistryTransport{base: registryTransport, fence: fence})}
 	existing, err := remote.Head(ref, opts...)
 	if err == nil {
 		if existing.Digest != want {

@@ -22,6 +22,7 @@ export default async function proxy(
   const pathname = request.nextUrl.pathname;
   const apiRequest = pathname.startsWith("/api/");
   const machineRequest =
+    pathname === "/api/releases" ||
     pathname === "/api/installation-links" ||
     /^\/api\/installation-links\/[^/]+\/claim$/.test(pathname) ||
     pathname.startsWith("/api/installation-downloads/") ||

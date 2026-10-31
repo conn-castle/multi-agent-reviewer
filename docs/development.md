@@ -26,15 +26,19 @@ Chromium may also need its platform libraries; CI provisions them with Playwrigh
 [qualification guide](review-qualification.md) lists gate inputs, side effects,
 and known limits. Formatting/build/infra checks are separate from `qualify local`.
 
-`qualify-images.mjs` owns the local image lifetime: it builds Codex, Grok,
-Antigravity and Muse with unique run references, extracts the pinned Codex/Muse
+`qualify-images.mjs` owns the local image lifetime: it builds payload-free Codex, Grok,
+Antigravity and Muse bases with unique run references, prepares runnable images
+through the exact compiled worker and shared Go assembler, verifies config/rootfs
+transport separately from registry manifest and Docker local IDs, then extracts the pinned Codex/Muse
 binaries, runs `qualify.mjs local`, and retires its verified temporary references
 and disposable executable inputs after the foreground consumer finishes. Build,
 consumer and cleanup logs, image IDs and `report.json` remain under
 `.agent-layer/tmp/qualification-images-*`. It sets `TMPDIR` inside that run's
 directory and keeps normal compiler/download cache settings. It reuses the
 selected Docker builder and its cache. It does not publish images or prune cache,
-parents, or volumes.
+parents, or volumes. The exact preparation worker and runtime identity JSON
+remain as engineering evidence. `MAR_QUALIFICATION_ARTIFACT_ROOT` can place the
+run directory under a task-specific scratch directory.
 `qualify.mjs` still accepts externally built images and never claims their cleanup.
 
 Extracted executable paths exist only for the wrapped command's lifetime. The
@@ -74,7 +78,8 @@ Other selectable Dockerfile targets are `trusted`, `claude`, `management`,
 `MAR_REVIEW_STATUS_IMAGE`. `MAR_QUALIFICATION_IMAGES_REPORT` locates the ownership
 report. Consumers must use these inputs rather than rebuild under fixed names.
 The live `demo-native`/`review-pr` commands still build their own images; this
-wrapper does not own those builds.
+wrapper does not own those builds. Those drivers automatically prepare their
+provider runtimes through the same Go assembler after building the bases.
 
 Cleanup runs on success, failure, SIGINT, SIGTERM, and SIGHUP. It forwards signals
 to the command's process group and awaits termination before cleanup; commands
@@ -271,7 +276,7 @@ job has no OIDC permission and first runs
 the [CLI freshness gate](cli-upgrades.md) and the same
 `node scripts/qualify.mjs local` qualification as the required PR job, and retains
 the qualification reports and logs as the `release-qualification` workflow
-artifact. A separate publishing job depends on validation and alone receives
+artifact. A separate image publishing job depends on validation and receives
 `id-token: write`; it runs no npm installs, Playwright or qualification commands.
 Its dependency-free publisher builds and publishes the nine digest-pinned ECR
 Public images using vendor AWS OIDC. A third job without OIDC permission consumes
@@ -280,9 +285,24 @@ the same workflow run. It synthesizes both templates from TypeScript CDK,
 prepares the small interface5 browser worker
 and original release metadata. Image payloads remain in the registry;
 packaging never rebuilds or transfers them. The GitHub release remains a **draft**
-for human inspection.
-Publication is blocked until exact binary redistribution audits/notices and the
-actual vendor account/alias/repository setup are verified. See
+for human inspection. Packaging retains the original worker, release, sidecar,
+manifest and notices by immutable Actions artifact ID. The original worker's
+actual `native-pins.json` computation record is retained separately in
+`release-package-provenance-<run_attempt>`. Download it from the same workflow run
+and retain it with the original package and publication provenance for later
+qualification; do not reconstruct it from release metadata.
+A fourth `publish-artifacts` job downloads only the original package ID and uses
+the existing pinned vendor OIDC role to publish and verify the original bytes through private S3 and public CloudFront.
+It runs no installs, builds, Docker or provider downloads; the package job has
+no AWS credentials or OIDC permission. Failed public publication retains partial
+receipts and fails the workflow while the draft stays private. Rerunning that
+job uses the original package rather than rebuilding or repinning it.
+Immutable candidate image and original-artifact publication requires verified
+vendor account, alias and repository setup and ordinary mechanical notice and
+checksum checks. These public candidate bytes are needed before cloud
+qualification; the GitHub release remains a private draft. Final release or
+customer promotion requires actual customer-AWS native acquisition and real AWS
+upgrade qualification. See
 [ecr-public-distribution.md](ecr-public-distribution.md) for the reviewable
 publisher template, fail-closed gate, operational blockers and cutover inventory.
 No historical private package is republished or deleted by this change.

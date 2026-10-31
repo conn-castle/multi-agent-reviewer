@@ -36,10 +36,12 @@ test('lookup failures and malformed metadata fail closed while checking siblings
   assert.equal(byName.claude.reason,'invalid_metadata');
   assert.ok(!JSON.stringify(results).includes('<html>'), 'upstream body must not reach results');
 });
-test('pins match installed artifacts; duplicate and missing pins fail with distinct reasons', () => {
-  assert.throws(()=>pinnedVersions(dockerfile.replace(`ENV MAR_NATIVE_VERSION=codex-${pins.codex}`, 'ENV MAR_NATIVE_VERSION=codex-99.0.0')), {reason:'pin_mismatch',message:/download/});
-  assert.throws(()=>pinnedVersions(dockerfile+`\nENV MAR_NATIVE_VERSION=grok-${pins.grok}\n`), {reason:'invalid_pin',message:/one grok pin/});
-  assert.throws(()=>pinnedVersions(dockerfile.replace(/^ENV MAR_NATIVE_VERSION=claude-.*\n/m,'')), {reason:'invalid_pin',message:/one claude pin/});
+test('native inventory pins match exact artifacts; Docker al/gh pins remain mandatory',()=>{
+ const inventory=JSON.parse(readFileSync(new URL('../internal/install/native-tools.json',import.meta.url),'utf8'));
+ const changed=structuredClone(inventory);changed.providers.codex.version='99.0.0';
+ assert.throws(()=>pinnedVersions(dockerfile,changed),{reason:'pin_mismatch'});
+ delete inventory.providers.claude;assert.throws(()=>pinnedVersions(dockerfile,inventory),{reason:'invalid_pin'});
+ assert.throws(()=>pinnedVersions(dockerfile.replace('https://github.com/cli/cli/releases/download/v','https://example.invalid/v')),{reason:'invalid_pin'});
 });
 test('Antigravity build changes are significant; release feeds reject invalid releases', () => {
   assert.equal(latestVersion('antigravity',response('antigravity','1.2.7-456')), '1.2.7-456');
@@ -186,11 +188,11 @@ test('main reports a failed waiver lookup with its reason and correlation', asyn
 });
 
 test('main fails Dockerfile pin errors even when a waiver is applied', async () => {
-  const broken = dockerfile.replace(`ENV MAR_NATIVE_VERSION=codex-${pins.codex}`, 'ENV MAR_NATIVE_VERSION=codex-99.0.0');
+  const broken = dockerfile.replace(`https://github.com/cli/cli/releases/download/v${pins.gh}/`,'https://example.invalid/');
   const {code, records, requests} = await runMain({docker:broken, pulls: labeled([{name:bypassLabel}])});
   assert.equal(code,1);
   const failed = record(records,'cli_freshness_failed');
-  assert.deepEqual([failed.level,failed.reason,failed.detail],['ERROR','pin_mismatch','codex download does not match its reported version']);
+  assert.deepEqual([failed.level,failed.reason,failed.detail],['ERROR','invalid_pin','Expected one gh pin in Dockerfile']);
   assert.equal(requests.length,0);
 });
 

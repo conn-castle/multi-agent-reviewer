@@ -1,4 +1,4 @@
-// Read-only freshness gate. Dockerfile remains the source of pinned versions.
+// Read-only freshness gate. Native inventory and Dockerfile al/gh pins are canonical.
 // Every result is one JSON line on stderr. msg is a stable event name, reason
 // separates current, stale, lookup and metadata problems, and GitHub Actions
 // identifiers correlate each line with its run, commit and PR.
@@ -39,7 +39,7 @@ function isVersion(value) {
   return typeof value === 'string' && /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(value);
 }
 
-export function pinnedVersions(dockerfile) {
+export function pinnedVersions(dockerfile, inventory=JSON.parse(readFileSync(new URL("../internal/install/native-tools.json",import.meta.url),"utf8"))) {
   const pins = {};
   const pin = (name, matches) => {
     if (matches.length !== 1) throw gateError(`Expected one ${name} pin in Dockerfile`, {reason:'invalid_pin'});
@@ -47,7 +47,9 @@ export function pinnedVersions(dockerfile) {
     pins[name] = matches[0][1];
   };
   for (const name of ['codex','claude','antigravity','grok','muse']) {
-    pin(name, [...dockerfile.matchAll(new RegExp(`^ENV MAR_NATIVE_VERSION=${name}-(\\S+)$`, 'gm'))]);
+    const tool=inventory?.providers?.[name];
+    if(!tool || !isVersion(tool.version) || !/^[a-f0-9]{64}$/.test(tool.sha256)) throw gateError(`Invalid pinned ${name} native inventory`,{reason:'invalid_pin'});
+    pins[name]=tool.version;
   }
   for (const [name, repo] of [['al','conn-castle/agent-layer'],['gh','cli/cli']]) {
     pin(name, [...dockerfile.matchAll(new RegExp(`https://github.com/${repo}/releases/download/v([^/]+)/`, 'g'))]);
@@ -61,7 +63,7 @@ export function pinnedVersions(dockerfile) {
     muse: `https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${pins.muse}&file=muse-x86-linux`,
   };
   for (const [name,url] of Object.entries(artifacts)) {
-    if (!dockerfile.split(/\s+/).includes(url)) throw gateError(`${name} download does not match its reported version`, {reason:'pin_mismatch'});
+    if (inventory.providers[name].url!==url) throw gateError(`${name} download does not match its reported version`, {reason:'pin_mismatch'});
   }
   return pins;
 }

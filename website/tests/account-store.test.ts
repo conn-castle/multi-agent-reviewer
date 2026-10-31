@@ -12,7 +12,7 @@ test(
       ? false
       : "Set MAR_TEST_DYNAMODB_ENDPOINT to a disposable local DynamoDB endpoint.",
   },
-  async () => {
+  async (context) => {
     const url = new URL(endpoint!);
     assert.ok(
       ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname),
@@ -111,6 +111,9 @@ test(
         200,
       );
       assert.deepEqual((await (await call()).json()).github, []);
+      // Keep this concurrent batch in one window, then check the next window.
+      let lookupNow = Date.now();
+      context.mock.method(Date, "now", () => lookupNow);
       const limits = await Promise.all(
         Array.from({ length: 22 }, () =>
           store.limitLookup("rate-owner").then(
@@ -121,6 +124,8 @@ test(
       );
       assert.equal(limits.filter((status) => status === 200).length, 20);
       assert.equal(limits.filter((status) => status === 429).length, 2);
+      lookupNow += 60_000;
+      await store.limitLookup("rate-owner");
     } finally {
       client.destroy();
     }

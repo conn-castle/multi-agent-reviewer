@@ -1,4 +1,10 @@
 {
+  "native_tool_preparation_failed": {
+    "completed": 0,
+    "title": "Preparing review tools",
+    "summary": "Couldn’t prepare review tools. Your setup progress is saved.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the error and logs, then resume Prepare AWS."
+  },
   "dashboard_deployment_failed": {
     "completed": 0,
     "title": "Your AWS dashboard needs attention",

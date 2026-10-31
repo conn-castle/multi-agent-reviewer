@@ -60,8 +60,11 @@ func (c Cache) Read(ctx context.Context, key string, limit int64) ([]byte, error
 	}
 	defer out.Body.Close()
 	body, e := io.ReadAll(io.LimitReader(out.Body, limit+1))
-	if e != nil || int64(len(body)) > limit {
-		return nil, errors.New("recovery cache read failed or exceeded its bound")
+	if e != nil {
+		return nil, fmt.Errorf("recovery cache read failed: %w", e)
+	}
+	if int64(len(body)) > limit {
+		return nil, errors.New("recovery cache read exceeded its bound")
 	}
 	sum := sha256.Sum256(body)
 	if out.ServerSideEncryption != stypes.ServerSideEncryptionAwsKms || aws.ToString(out.SSEKMSKeyId) != c.KeyARN || out.Metadata["sha256"] != hex.EncodeToString(sum[:]) {

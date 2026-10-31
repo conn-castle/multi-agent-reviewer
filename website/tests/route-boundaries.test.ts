@@ -453,3 +453,115 @@ test("administrator route authenticates and validates before public lookup and r
     Object.assign(process.env, original);
   }
 });
+
+test("public release catalog passes coming-soon proxy without preview or Clerk while account routes stay gated", async (t) => {
+  const original = { ...process.env };
+  const ssm = t.mock.method(SSMClient.prototype, "send", async () => {
+    throw new Error("Public catalog must not load authentication credentials");
+  });
+  try {
+    for (const key of [
+      "CLERK_SECRET_KEY",
+      "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY",
+      "MAR_CLERK_SECRET_PARAMETER",
+    ])
+      delete process.env[key];
+    const proxy = await boundary("proxy.ts");
+    const catalog = await boundary("app/api/releases/route.ts");
+    const pin = (file: string) => ({
+      key: "",
+      url: `https://dfixture.cloudfront.net/releases/v1.2.3/${"b".repeat(64)}/${"a".repeat(64)}/${file}`,
+      sha256: "a".repeat(64),
+      bytes: 1,
+    });
+    const configured = {
+      protocol: "mar-lifecycle/1",
+      entries: [
+        {
+          version: "v1.2.3",
+          bundle_id: "b".repeat(64),
+          release: pin("release.json"),
+          worker: pin("worker"),
+          sidecar: pin("compatibility.json"),
+          withdrawn: false,
+        },
+      ],
+    };
+    // Both explicit true and the production default keep the preview gate on.
+    for (const comingSoon of ["true", undefined]) {
+      if (comingSoon === undefined) delete process.env.MAR_WEBSITE_COMING_SOON;
+      else process.env.MAR_WEBSITE_COMING_SOON = comingSoon;
+      for (const raw of [undefined, JSON.stringify(configured)]) {
+        if (raw === undefined) delete process.env.MAR_UPGRADE_CATALOG;
+        else process.env.MAR_UPGRADE_CATALOG = raw;
+        const request = new NextRequest(
+          "https://multiagentreviewer.com/api/releases",
+        );
+        assert.equal(request.cookies.get("mar_preview"), undefined);
+        const forwarded = await proxy.default(request, {});
+        assert.equal(forwarded.headers.get("x-middleware-next"), "1");
+        assert.match(forwarded.headers.get("cache-control"), /no-store/);
+        assert.equal(
+          forwarded.headers.get("x-middleware-request-x-mar-authentication"),
+          null,
+        );
+        const response = await catalog.GET();
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.equal(
+          await response.text(),
+          raw ?? JSON.stringify({ protocol: "mar-lifecycle/1", entries: [] }),
+        );
+      }
+      for (const raw of [
+        "invalid JSON",
+        JSON.stringify({ protocol: "wrong", entries: [] }),
+        JSON.stringify({ protocol: "mar-lifecycle/1", entries: {} }),
+      ]) {
+        process.env.MAR_UPGRADE_CATALOG = raw;
+        const forwarded = await proxy.default(
+          new NextRequest("https://multiagentreviewer.com/api/releases"),
+          {},
+        );
+        assert.equal(forwarded.headers.get("x-middleware-next"), "1");
+        const response = await catalog.GET();
+        assert.equal(
+          response.status,
+          503,
+          "invalid configuration fails in GET",
+        );
+        assert.deepEqual(await response.json(), {
+          error: "Release catalog configuration is invalid",
+        });
+      }
+      for (const pathname of [
+        "/api/account",
+        "/api/account/installations",
+        "/api/releases/extra",
+        "/api/releases/",
+        "/api/releases-other",
+      ]) {
+        const response = await proxy.default(
+          new NextRequest(`https://multiagentreviewer.com${pathname}`),
+          {},
+        );
+        assert.equal(response.status, 503);
+        assert.equal(response.headers.get("x-middleware-next"), null);
+        assert.deepEqual(await response.json(), {
+          message: "The website is not available yet.",
+        });
+      }
+      const license = await proxy.default(
+        new NextRequest("https://multiagentreviewer.com/api/license"),
+        {},
+      );
+      assert.equal(license.headers.get("x-middleware-next"), "1");
+    }
+    assert.equal(ssm.mock.callCount(), 0);
+    assert.equal(process.env.CLERK_SECRET_KEY, undefined);
+  } finally {
+    for (const key of Object.keys(process.env))
+      if (!(key in original)) delete process.env[key];
+    Object.assign(process.env, original);
+  }
+});

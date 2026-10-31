@@ -25,6 +25,8 @@ import (
 
 type browserTasks struct{}
 
+func (browserTasks) Prepare(context.Context, *Operation) (bool, error) { return true, nil }
+
 func (browserTasks) Drain(context.Context, State) (bool, error) { return true, nil }
 func (browserTasks) Backup(_ context.Context, o *Operation) (bool, error) {
 	resources := []BackupResource{}
@@ -70,7 +72,13 @@ func TestLifecycleBrowserServer(t *testing.T) {
 	store, api := localStore(t)
 	ctx := context.Background()
 	native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}}
-	controller := Controller{Store: store, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
+	fixtureSource := mustRead(t, store).Binding
+	controller := Controller{Store: store, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle", CheckSource: func(_ context.Context, source Binding) error {
+		if fingerprint(source) != fingerprint(fixtureSource) {
+			return ErrStale
+		}
+		return nil
+	}}
 	target := fixtureCandidate()
 	page := HTTP{Controller: controller, Target: func(context.Context) (Candidate, error) { return target, nil }}
 	auth := management.DynamoStore{API: api, Table: store.Table}
@@ -148,23 +156,10 @@ func TestLifecycleBrowserServer(t *testing.T) {
 				w.WriteHeader(204)
 			case "fail":
 				st := mustRead(t, store)
-				next := st
-				o := *st.Operation
-				next.Operation = &o
-				switch o.Phase {
-				case "apply":
-					o.Phase = "apply_failed"
-				case "plan":
-					o.Phase = "plan_failed"
-				case "verify":
-					o.Phase = "checks_failed"
-				default:
-					o.Phase = "backup_failed"
-				}
-				if e := store.Save(ctx, st, next); e != nil {
+				if e := (&AWS{Store: store}).Failure(ctx, Tick{Operation: st.Operation.ID, Execution: st.Operation.Execution}); e != nil {
 					t.Fatal(e)
 				}
-				native.executions[o.Execution].Status = sf.ExecutionStatusFailed
+				native.executions[st.Operation.Execution].Status = sf.ExecutionStatusFailed
 				w.WriteHeader(204)
 			case "intent":
 				st := mustRead(t, store)

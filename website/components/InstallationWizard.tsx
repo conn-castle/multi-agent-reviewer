@@ -476,6 +476,9 @@ function reportedView(progress: Progress): View {
   // A retry keeps the steps AWS already confirmed.
   return {
     ...view,
+    ...(progress.stage === "installing" && progress.message
+      ? { title: "Preparing review tools", description: progress.message }
+      : {}),
     done: Math.max(view.done, confirmedInstallationSteps(progress)),
   };
 }

@@ -47,6 +47,8 @@ func (p *browserPage) recoveryLinks() {
 // private paths or GitHub credential material.
 func SetupFailureMessage(reason string) string {
 	switch reason {
+	case "native_tool_preparation_failed":
+		return "Couldn’t prepare review tools. Your setup progress is saved."
 	case "build_capacity_exceeded":
 		return "CodeBuild could not start because AWS build capacity or its account quota was exceeded. Check the concurrent-build quota, then resume. No build log may exist."
 	case "build_access_denied":

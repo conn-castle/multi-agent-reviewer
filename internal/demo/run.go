@@ -64,6 +64,12 @@ func (r Result) ExitCode() int {
 // Run executes the native four-provider demo, or a single-provider short
 // timeout proof when those flags are set.
 func Run(ctx context.Context, opts Options) (Result, error) {
+	return run(ctx, opts, containerrun.BuildImages)
+}
+
+// run keeps the image-preparation boundary explicit for orchestration fixtures;
+// production Run always builds and prepares native runtimes.
+func run(ctx context.Context, opts Options, buildImages func(context.Context, string, string, []string) error) (Result, error) {
 	if opts.RepoRoot == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -92,7 +98,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	printer := &statePrinter{}
 	printer.Line("run directory: " + runDir)
 
-	if err := containerrun.BuildImages(ctx, opts.RepoRoot, runDir, providers); err != nil {
+	if err := buildImages(ctx, opts.RepoRoot, runDir, providers); err != nil {
 		if ctx.Err() != nil {
 			return Result{RunID: runID, RunDir: runDir, Reason: "interrupted"}, ctx.Err()
 		}

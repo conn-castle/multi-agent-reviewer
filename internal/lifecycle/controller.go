@@ -50,7 +50,7 @@ func Readiness(st State, target Candidate) string {
 	}{st.Binding, st.Revision, target.Pinned()})
 }
 
-// Start persists the exact accepted target and maintenance before native start.
+// Start persists the accepted target and preparation intent before native start.
 // Lost StartExecution responses are reconciled with the deterministic ARN.
 func (c Controller) Start(ctx context.Context, owner int64, expected string, target Candidate, id string) error {
 	if c.SFN == nil || replaceMachine(c.Machine) == "" {
@@ -84,9 +84,7 @@ func (c Controller) Start(ctx context.Context, owner int64, expected string, tar
 		return e
 	}
 	next := st
-	next.AdmissionOpen = false
-	next.AdmissionEpoch++
-	next.Operation = &Operation{ID: id, Target: target.Pinned(), Source: st.Binding, Readiness: expected, Created: c.now(), Updated: c.now(), Phase: "drain", Hold: true, PreviousAdmission: st.AdmissionOpen, PreviousWriters: st.WritersOpen, Attempt: 1, Execution: executionARN(c.Machine, id, 1), Native: map[string]string{}}
+	next.Operation = &Operation{ID: id, Target: target.Pinned(), Source: st.Binding, Readiness: expected, Created: c.now(), Updated: c.now(), Phase: "prepare", Hold: false, PreviousAdmission: st.AdmissionOpen, PreviousWriters: st.WritersOpen, Attempt: 1, Execution: executionARN(c.Machine, id, 1), Native: map[string]string{}}
 	if e = c.Store.Save(ctx, st, next); e != nil {
 		return e
 	}
@@ -130,7 +128,7 @@ func (c Controller) EnsureExecution(ctx context.Context, id string) error {
 	name := fmt.Sprintf("%s-%d", id, o.Attempt)
 	_, e = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(name), Input: aws.String(string(mustJSON(map[string]string{"operation": id})))})
 	if e != nil {
-		return fmt.Errorf("update start is unconfirmed; its saved operation remains paused: %w", e)
+		return fmt.Errorf("update start is unconfirmed; reload its saved operation: %w", e)
 	}
 	return nil
 }
@@ -163,6 +161,9 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 		if strings.HasSuffix(o.Phase, "_failed") {
 			d, describe := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
 			if describe != nil || d == nil {
+				if !o.Hold {
+					return errors.New("predecessor termination cannot be proved")
+				}
 				return errors.New("cancellation cannot prove predecessor termination; maintenance and hold remain")
 			}
 			if d.Status == types.ExecutionStatusRunning || d.Status == types.ExecutionStatusPendingRedrive {
@@ -189,12 +190,15 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 	if o.RecoveryRequired {
 		return errors.New("this native state requires separately authorized recovery; preserve maintenance and backup holds and inspect the saved AWS diagnostics")
 	}
-	expected := map[string]string{"retry-backup": "backup_failed", "retry-plan": "plan_failed", "resume": "apply_failed", "retry-checks": "checks_failed"}[action]
+	expected := map[string]string{"retry-prepare": "prepare_failed", "retry-backup": "backup_failed", "retry-plan": "plan_failed", "resume": "apply_failed", "retry-checks": "checks_failed"}[action]
 	if expected == "" || o.Phase != expected {
 		return errors.New("this action is not available in the current phase")
 	}
 	d, e := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
 	if e != nil || d == nil {
+		if !o.Hold {
+			return errors.New("previous execution termination is unconfirmed")
+		}
 		return errors.New("previous execution termination is unconfirmed; maintenance and backup hold remain")
 	}
 	if d.Status == types.ExecutionStatusRunning || d.Status == types.ExecutionStatusPendingRedrive {
@@ -208,6 +212,16 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 	o.Execution = executionARN(c.Machine, o.ID, o.Attempt)
 	o.Failure = ""
 	switch action {
+	case "retry-prepare":
+		o.Phase = "prepare"
+		o.Native["prepare-index"] = "0"
+		o.Subphase = "Preparing review tools"
+		delete(o.Native, "prepare-start")
+		for key := range o.Native {
+			if strings.HasPrefix(key, "prepare-try/") {
+				delete(o.Native, key)
+			}
+		}
 	case "retry-backup":
 		o.Phase = "drain"
 		o.Native["retry-backup"] = "true"

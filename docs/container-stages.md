@@ -9,8 +9,11 @@ S3 objects; containers need no shared checkout or output volume.
 ## Runtime requirements
 
 Build `trusted` for preparation/finalization and the corresponding provider
-target for reviews; extraction and grouping each use their selected agent's
-provider target. All targets come from `docker/Dockerfile`. The trusted image contains GitHub CLI, not a model.
+runtime for reviews; extraction and grouping each use their selected agent's
+prepared provider runtime. `docker/Dockerfile` provider targets are payload-free
+bases. Installation, upgrades and local build drivers automatically acquire pinned
+tools with the shared Go assembler before these images run. The trusted target
+runs directly and contains GitHub CLI, not a model.
 
 The common runtime parent supplies Python 3 for extraction/grouping JSON
 processing and exact UTF-8 byte slicing in every provider image. Normalization

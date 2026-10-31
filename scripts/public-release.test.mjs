@@ -5,22 +5,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { targets, parseImages, validPublicAlias } from './package-release.mjs';
-import { buildPins, checkRedistribution, sourceDependencies } from './release-redistribution.mjs';
-import { validatePublisher, refuseTagConflict, validatePublished, candidateTag } from './publish-public-release.mjs';
+import { validatePublisher, refuseTagConflict, validatePublished, candidateTag, checkBaseInstructions } from './publish-public-release.mjs';
 import { publisherTemplate } from './public-publisher-template.mjs';
 const digest = 'sha256:' + 'a'.repeat(64);
 const hash = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const source = fs.readFileSync('docker/Dockerfile', 'utf8');
 const revision = 'c'.repeat(40), release = 'v1.2.3';
 fs.mkdirSync('.agent-layer/tmp', { recursive: true });
-const fixtureAudit = { status: 'cleared', evidence: 'Synthetic test fixture only; no actual redistribution permission', notices: ['docs/redistribution/NOTICE-test.txt'] };
-function syntheticClearance(root, dockerfile = source) {
-  for (const file of ['go.mod', 'go.sum']) fs.copyFileSync(file, `${root}/${file}`);
-  fs.mkdirSync(`${root}/docs/redistribution`, { recursive: true });
-  fs.writeFileSync(`${root}/docs/redistribution/NOTICE-test.txt`, 'Synthetic test notice, never actual clearance.');
-  const dependencies = sourceDependencies(fs.readFileSync(`${root}/go.mod`), fs.readFileSync(`${root}/go.sum`, 'utf8'));
-  return { dockerfile_sha256: hash(dockerfile).slice(7), base_and_system_audit: fixtureAudit, source_dependency_audit: { ...dependencies, ...fixtureAudit, modules: dependencies.modules.map(pin => ({ ...pin, ...fixtureAudit })) }, components: buildPins(dockerfile).map(pin => ({ ...pin, ...fixtureAudit })) };
-}
 test('canonical aliases use AWS RegistryAlias grammar across publisher and packaging', () => {
   for (const alias of ['ab', 'verifiedalias', 'conn-castle', 'conn.castle', 'conn_castle', 'a'.repeat(50), 'ab-1.c_d']) {
     assert.ok(validPublicAlias(alias));
@@ -58,56 +49,16 @@ test('manifest verification hashes exact raw bytes and requires schema2 Docker d
     assert.throws(() => validatePublished(bytes, hash(bytes)), /schema2/);
   }
 });
-test('scratch archive stages preserve the final image notice requirement',()=>{
-  const root=fs.mkdtempSync(path.resolve('.agent-layer/tmp/scratch-notice-'));
-  const archives=source+'\nFROM scratch AS archive-fixture\nADD --checksum=sha256:'+ 'a'.repeat(64)+' https://example.invalid/archive /input\n';
-  assert.doesNotThrow(()=>checkRedistribution(archives,syntheticClearance(root,archives),root));
-  const missing=archives.replace('FROM runtime-deps AS codex\n','FROM scratch AS codex\n');
-  assert.notEqual(missing,archives);
-  assert.throws(()=>checkRedistribution(missing,syntheticClearance(root,missing),root),/Notice lineage: codex must receive/);
+test('public bases retain ordinary notice inheritance and checksum-pinned remaining ADD inputs',()=>{
+ checkBaseInstructions(source);
+ for(const stage of ['management','runtime-deps']) {
+  const changed=source.replace(new RegExp(`( AS ${stage}\\n)COPY docs/redistribution /usr/share/doc/mar/third-party\\n`),'$1');
+  assert.notEqual(changed,source);assert.throws(()=>checkBaseInstructions(changed),/Notice lineage/);
+ }
+ assert.throws(()=>checkBaseInstructions(source+'\nADD https://example.invalid/a /input\n'),/checksum/);
+ assert.throws(()=>checkBaseInstructions(source+'\nADD --checksum=sha256:'+'a'.repeat(64)+' https://x.ai/cli/grok-1 /grok\n'),/provider payload/);
 });
 
-test('complete redistribution gate binds source dependency licenses, exact pins and every notice lineage', () => {
-  const root = fs.mkdtempSync(path.resolve('.agent-layer/tmp/issue98-clearance-'));
-  const synthetic = syntheticClearance(root);
-  const real = JSON.parse(fs.readFileSync('config/release-redistribution.json'));
-  assert.throws(() => checkRedistribution(source, real), /BLOCKED before first push/);
-  assert.doesNotThrow(() => checkRedistribution(source, synthetic, root));
-  for (const index of synthetic.components.keys()) {
-    const missing = structuredClone(synthetic); missing.components[index].status = 'blocked';
-    assert.throws(() => checkRedistribution(source, missing, root), /uncleared exact pin/);
-  }
-  fs.writeFileSync(`${root}/docs/redistribution/README.md`, 'placeholder');
-  fs.writeFileSync(`${root}/docs/redistribution/empty.txt`, '');
-  fs.symlinkSync('NOTICE-test.txt', `${root}/docs/redistribution/symlink.txt`);
-  for (const notices of [[], ['docs/redistribution/missing.txt'], ['docs/redistribution/README.md'], ['docs/redistribution/./README.md'], ['docs/redistribution/symlink.txt'], ['docs/redistribution/empty.txt'], ['docs/redistribution/'], ['docs/redistribution/../outside.txt'], ['/etc/passwd']]) {
-    const invalid = structuredClone(synthetic); invalid.base_and_system_audit.notices = notices;
-    assert.throws(() => checkRedistribution(source, invalid, root), /Base-image\/system-package/);
-  }
-  const blank = structuredClone(synthetic); blank.base_and_system_audit.evidence = ' ';
-  assert.throws(() => checkRedistribution(source, blank, root), /Base-image\/system-package/);
-  const deps = structuredClone(synthetic); deps.source_dependency_audit.modules[0].notices = [];
-  assert.throws(() => checkRedistribution(source, deps, root), /Go module/);
-  const missing = structuredClone(synthetic); missing.source_dependency_audit.modules.pop();
-  assert.throws(() => checkRedistribution(source, missing, root), /Go module/);
-  for (const file of ['go.mod', 'go.sum']) {
-    const original = fs.readFileSync(`${root}/${file}`); fs.appendFileSync(`${root}/${file}`, '\n');
-    assert.throws(() => checkRedistribution(source, synthetic, root), /Go source dependencies changed/);
-    fs.writeFileSync(`${root}/${file}`, original);
-  }
-  const codexPin = source.match(/^ENV MAR_NATIVE_VERSION=codex-(\S+)$/m)[1];
-  const changedVersion = source.replace(`codex-${codexPin}`, `codex-${codexPin}-audit-mutation`);
-  assert.notEqual(changedVersion, source);
-  assert.throws(() => checkRedistribution(changedVersion, synthetic, root), /Dockerfile changed/);
-  assert.throws(() => checkRedistribution(source.replace(synthetic.components[0].sha256, 'b'.repeat(64)), synthetic, root), /uncleared exact pin/);
-  for (const stage of ['management', 'webhook', 'review-status', 'runtime-deps']) {
-    const changed = source.replace(new RegExp(`( AS ${stage}\\n)COPY docs/redistribution /usr/share/doc/mar/third-party\\n`), '$1');
-    assert.notEqual(changed, source);
-    const updated = { ...synthetic, dockerfile_sha256: hash(changed).slice(7) };
-    assert.throws(() => checkRedistribution(changed, updated, root), /Notice lineage/);
-  }
-  for (const changed of [source.replace('FROM runtime-deps AS codex', 'FROM missing-stage AS codex'), source.replace('--from=build', '--from=missing-stage'), source.replace('COPY docs/redistribution', 'COPY --from=build docs/redistribution'), source + '\nONBUILD COPY arbitrary /\n']) assert.throws(() => checkRedistribution(changed, synthetic, root), /Notice lineage/);
-});
 test('generated infrastructure has observed immutable repository subject and only exact push repositories', () => {
   const template = publisherTemplate();
   const generated = spawnSync(process.execPath, ['scripts/public-publisher-template.mjs'], { encoding: 'utf8', timeout: 10000 });
@@ -118,10 +69,59 @@ test('generated infrastructure has observed immutable repository subject and onl
   assert.deepEqual(repos.map(r => r.Properties.RepositoryName), targets.map(t => `mar/${t}`));
   assert.ok(repos.every(r => r.DeletionPolicy === 'Retain' && r.UpdateReplacePolicy === 'Retain'));
   const role = template.Resources.PublisherRole.Properties, trust = role.AssumeRolePolicyDocument.Statement[0];
+  const provider = template.Resources.GitHubOIDC;
+  assert.equal(provider.Type, 'AWS::IAM::OIDCProvider');
+  assert.equal(provider.DeletionPolicy, 'Retain');
+  assert.equal(provider.UpdateReplacePolicy, 'Retain');
+  assert.deepEqual(provider.Properties, { Url: 'https://token.actions.githubusercontent.com', ClientIdList: ['sts.amazonaws.com'] });
+  assert.deepEqual(trust.Principal, { Federated: { Ref: 'GitHubOIDC' } });
   assert.equal(trust.Condition.StringEquals['token.actions.githubusercontent.com:aud'], 'sts.amazonaws.com');
   assert.equal(trust.Condition.StringLike['token.actions.githubusercontent.com:sub'], 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*');
   assert.equal(role.Policies[0].PolicyDocument.Statement.find(s => s.Action.includes('ecr-public:PutImage')).Resource.length, 9);
   assert.doesNotMatch(JSON.stringify(role), /CreateRepository|Delete|SetRepositoryPolicy|job_workflow_ref/);
+});
+
+test('read-only publisher probe retains complete actual-role inventories and rejects unknown identity or incomplete reads', () => {
+  const entry = path.resolve('scripts/publish-public-release.mjs');
+  for (const mode of ['empty', 'existing', 'wrong-account', 'wrong-role', 'missing-outputs', 'missing-list', 'incomplete', 'api-error']) {
+    const root = fs.mkdtempSync(path.resolve('.agent-layer/tmp/publisher-probe-'));
+    fs.mkdirSync(`${root}/bin`);
+    fs.writeFileSync(`${root}/bin/aws`, `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2), mode = process.env.PROBE_TEST_MODE;
+fs.appendFileSync('calls.jsonl', JSON.stringify(args) + '\\n');
+if (args[0] === '--version') { console.log('aws-cli/fixture'); process.exit(0); }
+if (args[0] === 'sts') {
+  console.log(JSON.stringify({Account:mode === 'wrong-account' ? '333344445555' : '555566667777', Arn:mode === 'wrong-role' ? 'arn:aws:sts::555566667777:assumed-role/AdministratorAccess/session' : 'arn:aws:sts::555566667777:assumed-role/MarECRPublicPublisher/mar-release-123'}));
+} else if (args[0] === 'cloudformation') {
+  console.log(JSON.stringify({Stacks:[{StackName:'mar-ecr-public-publisher',StackId:'arn:aws:cloudformation:us-east-1:555566667777:stack/mar-ecr-public-publisher/fixture-123',StackStatus:'UPDATE_COMPLETE',Outputs:mode==='missing-outputs'?[]:[{OutputKey:'ArtifactBucketName',OutputValue:'fixture-artifact-bucket'},{OutputKey:'ArtifactDistributionDomainName',OutputValue:'d123fixture.cloudfront.net'},{OutputKey:'ArtifactDistributionId',OutputValue:'E123FIXTURE'}]}]}));
+} else if (args[0] === 'ecr-public' && args[1] === 'describe-images') {
+  if (mode === 'api-error') { console.error('AccessDeniedException'); process.exit(254); }
+  console.log(JSON.stringify(mode === 'missing-list' ? {} : {imageDetails:mode === 'existing' ? [{imageDigest:'${digest}'}] : [], ...(mode === 'incomplete' ? {nextToken:'unconsumed-page'} : {})}));
+} else { console.error('Unexpected or mutating command'); process.exit(90); }
+`, { mode: 0o755 });
+    const result = spawnSync(process.execPath, [entry, '--probe'], { cwd: root, encoding: 'utf8', timeout: 15000, env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, PROBE_TEST_MODE: mode, GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_SHA: revision, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' } });
+    const directory = `${root}/.agent-layer/tmp/release-images/publisher-inventory`;
+    const calls = fs.readFileSync(`${root}/calls.jsonl`, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(calls.every(args => args[0] === '--version' || args[0] === 'sts' || args[0] === 'cloudformation' && args[1] === 'describe-stacks' || args[0] === 'ecr-public' && args[1] === 'describe-images'));
+    if (mode === 'empty' || mode === 'existing') {
+      assert.equal(result.status, 0, result.stderr);
+      const context = JSON.parse(fs.readFileSync(`${directory}/context.json`));
+      assert.equal(context.ref, 'refs/tags/v1.2.3');
+      assert.equal(context.sha, revision);
+      assert.deepEqual(context.inventories, targets.map(target => ({ target, count: mode === 'existing' ? 1 : 0 })));
+      assert.equal(fs.readFileSync(`${directory}/aws-version.txt`, 'utf8'), 'aws-cli/fixture\n');
+      for (const target of targets) assert.ok(Array.isArray(JSON.parse(fs.readFileSync(`${directory}/${target}.json`)).imageDetails));
+      const inventories = calls.filter(args => args[0] === 'ecr-public');
+      assert.equal(inventories.length, targets.length);
+      assert.ok(inventories.every(args => !args.includes('--image-ids') && !args.includes('--no-paginate') && !args.includes('--max-items')));
+    } else {
+      assert.equal(result.status, 1, `${mode}: ${result.stderr}`);
+      assert.equal(fs.existsSync(`${directory}/context.json`), false);
+      if (mode.startsWith('wrong-')) assert.equal(calls.filter(args => args[0] === 'ecr-public').length, 0);
+      if (mode === 'missing-outputs') assert.equal(calls.filter(args => args[0] === 'ecr-public').length, 0);
+    }
+  }
 });
 
 // Isolated real publisher entry point with fake AWS/Docker executables. State
@@ -130,7 +130,6 @@ function publisherFixture(mode, dockerfile = source) {
   const root = fs.mkdtempSync(path.resolve('.agent-layer/tmp/issue98-publisher-cli-'));
   for (const dir of ['bin', 'docker', 'config']) fs.mkdirSync(`${root}/${dir}`, { recursive: true });
   fs.writeFileSync(`${root}/docker/Dockerfile`, dockerfile);
-  fs.writeFileSync(`${root}/config/release-redistribution.json`, JSON.stringify(syntheticClearance(root, dockerfile)));
   fs.writeFileSync(`${root}/state.json`, JSON.stringify({ events: [], images: {}, mode, failed: false }));
   const driver = `#!/usr/bin/env node
 const fs=require('node:fs'),crypto=require('node:crypto'),{spawnSync}=require('node:child_process');
@@ -168,8 +167,8 @@ if(name==='aws') {
 } else if(name==='docker') {
  if(a[0]==='login'){}else if(a[0]==='buildx'&&a[1]==='build') {
   const t=arg('--target'),r=repo(t),tag=arg('--tag').split(':').pop();
-  if(!tag.startsWith('candidate-')||Object.hasOwn(r.tags,tag))throw Error('candidate overwrite or release-tag build forbidden');
-  if(!a.includes('--output=type=image,push=true,oci-mediatypes=false')||!a.includes('--provenance=false')||!a.includes('--sbom=false')||arg('--platform')!=='linux/amd64')throw Error('invalid exporter');
+  if(!arg('--tag').startsWith('mar-publication-candidate-'))throw Error('owned local base required');
+  if(!a.includes('--load')||!a.includes('--provenance=false')||!a.includes('--sbom=false')||arg('--platform')!=='linux/amd64')throw Error('invalid exporter');
   const labels={};for(let i=0;i<a.length;i++)if(a[i]==='--label'){const [key,...value]=a[i+1].split('=');labels[key]=value.join('=');}
   const d='sha256:'+'a'.repeat(64),m={schemaVersion:2,mediaType:'application/vnd.docker.distribution.manifest.v2+json',config:{mediaType:'application/vnd.docker.container.image.v1+json',digest:d,size:123},layers:[{mediaType:'application/vnd.docker.image.rootfs.diff.tar.gzip',digest:d,size:456}]};
   if(mode==='schema')delete m.schemaVersion;
@@ -177,19 +176,26 @@ if(name==='aws') {
   if(mode==='oci-layer')m.layers[0].mediaType='application/vnd.oci.image.layer.v1.tar+gzip';
   if(mode==='descriptor')delete m.layers[0].size;
   r.raw=JSON.stringify(m,null,2)+'\\n';r.config={os:'linux',architecture:'amd64',config:{Labels:labels}};
-  r.tags[tag]=hash(r.raw);state.events.push({kind:'build',target:t,tag,digest:r.tags[tag]});save();
-  if(mode==='interrupted'&&!state.failed){state.failed=true;save();process.exit(1);}
-  fs.mkdirSync(require('node:path').dirname(arg('--metadata-file')),{recursive:true});fs.writeFileSync(arg('--metadata-file'),JSON.stringify({'containerimage.digest':r.tags[tag]}));
+  save();
  }else if(a[0]==='buildx'&&a[1]==='imagetools') {
   const ref=a.at(-1),t=ref.split('/').pop().split('@')[0],r=repo(t);
   if(!Object.values(r.tags).includes(ref.split('@')[1]))throw Error('unknown digest');
   if(a.includes('--raw'))process.stdout.write(r.raw+(mode==='corrupt'?'\\n':''));
   else {const c=structuredClone(r.config);if(mode==='labels')c.config.Labels['org.opencontainers.image.revision']='wrong';if(mode==='platform')c.architecture='arm64';output(c);}
  } else throw Error('Unexpected Docker call '+a.join(' '));
+ } else if(name==='go') {
+ const worker=arg('-o');fs.mkdirSync(require('node:path').dirname(worker),{recursive:true});fs.copyFileSync(__filename,worker);fs.chmodSync(worker,0o755);
+} else if(name==='worker') {
+ if(a[0]!=='internal-native'||a[1]!=='publish-base')throw Error('expected scanner and same-image transport');
+ const t=arg('--base').split(':').pop(),r=repo(t),tag=arg('--destination').split(':').pop();
+ if(Object.hasOwn(r.tags,tag))throw Error('candidate overwrite');
+ r.tags[tag]=hash(r.raw);state.events.push({kind:'build',target:t,tag,digest:r.tags[tag]});save();
+ if(mode==='interrupted'&&!state.failed){state.failed=true;save();process.exit(1);}
+ fs.writeFileSync(arg('--out'),JSON.stringify({manifest:r.tags[tag]}));
 } else throw Error('Unexpected fixture '+name);
 save();
 `;
-  for (const name of ['aws', 'docker', 'timeout']) fs.writeFileSync(`${root}/bin/${name}`, driver, { mode: 0o755 });
+  for (const name of ['aws', 'docker', 'timeout', 'go']) fs.writeFileSync(`${root}/bin/${name}`, driver, { mode: 0o755 });
   const invoke = () => spawnSync(process.execPath, [path.resolve('scripts/publish-public-release.mjs')], { cwd: root, encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, MAR_ECR_PUBLIC_ALIAS: 'test-alias', TAG: release, GITHUB_SHA: revision } });
   return { root, invoke, read: () => JSON.parse(fs.readFileSync(`${root}/state.json`)) };
 }
@@ -203,7 +209,7 @@ test('publisher single-build immutable candidates promote exact bytes and reuse 
   assert.notEqual(candidateTag(release, revision), candidateTag(release, 'd'.repeat(40)));
   const bounds = state.events.filter(e => e.kind === 'bound');
   assert.ok(bounds.filter(e => e.command.join(' ') === 'docker buildx build').every(e => e.seconds === '1800s'));
-  assert.ok(bounds.filter(e => e.command.join(' ') !== 'docker buildx build').every(e => e.seconds === '120s'));
+  assert.ok(bounds.filter(e => e.command[0] === 'aws' || e.command.join(' ').startsWith('docker login') || e.command.join(' ').startsWith('docker buildx imagetools')).every(e => e.seconds === '120s'));
   const pins = structuredClone(state.images);
   const retry = f.invoke(); assert.equal(retry.status, 0, retry.stderr);
   state = f.read();

@@ -284,6 +284,41 @@ const permits = (
       ),
   );
 
+test("phase worker verifies recovery points using its configured backup role and vault recovery key", () => {
+  const resources = template().Resources;
+  const worker = resources.PhaseWorker.Properties;
+  const env = worker.Environment.Variables;
+  const resourceID = (prefix: string, type: string) =>
+    Object.keys(resources).find(
+      (id) => id.startsWith(prefix) && resources[id].Type === type,
+    )!;
+  const backupRole = resourceID("BackupServiceRole", "AWS::IAM::Role");
+  const key = resourceID("RecoveryKey", "AWS::KMS::Key");
+  const vault = resourceID("PreUpdateVault", "AWS::Backup::BackupVault");
+  expect(backupRole).toBeDefined();
+  expect(key).toBeDefined();
+  expect(vault).toBeDefined();
+  expect(env.MAR_BACKUP_ROLE).toEqual({
+    "Fn::GetAtt": [backupRole, "Arn"],
+  });
+  expect(env.MAR_LIFECYCLE_KEY).toEqual({ "Fn::GetAtt": [key, "Arn"] });
+  expect(env.MAR_LIFECYCLE_VAULT).toEqual({
+    "Fn::GetAtt": [vault, "BackupVaultName"],
+  });
+  expect(resources[vault].Properties.EncryptionKeyArn).toEqual(
+    env.MAR_LIFECYCLE_KEY,
+  );
+  const statements = policiesFor(resources, worker.Role["Fn::GetAtt"][0]);
+  expect(
+    permits(
+      statements,
+      "backup:DescribeRecoveryPoint",
+      "arn:aws:backup:us-east-1:111122223333:recovery-point:copy",
+      { "aws:RequestedRegion": "us-east-1" },
+    ),
+  ).toBe(true);
+});
+
 test("every actual application machine is covered by native observers, receipt events and guarded deployment", () => {
   const { application, lifecycle } = release();
   const resources = lifecycle.Resources;

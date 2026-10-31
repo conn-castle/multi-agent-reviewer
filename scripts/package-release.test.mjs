@@ -24,9 +24,20 @@ function packageRelease(t, { version = "v1.2.3", images = valid, out } = {}) {
   const imagesFile = path.join(dir, "images.json");
   fs.writeFileSync(imagesFile, typeof images === "string" ? images : JSON.stringify(images));
   const outDir = out ? out(dir) : path.join(dir, "release");
-  const result = spawnSync(process.execPath, [script, "--version", version, "--images", imagesFile, "--out", outDir],
+  // Synthetic worker exercises packaging orchestration without nonexistent
+  // public fixture digests or vendor traffic. Go tests exercise the assembler.
+  const worker=path.join(dir,'synthetic-worker.cjs');
+  const inventory=JSON.parse(fs.readFileSync(new URL('../internal/install/native-tools.json',import.meta.url),'utf8'));
+  inventory.providers=Object.fromEntries(Object.entries(inventory.providers).sort().map(([p,t])=>[p,{...t,env:Object.fromEntries(Object.entries(t.env).sort())}]));
+  const recipe='sha256:'+createHash('sha256').update('mar-native-layer/1\n'+JSON.stringify(inventory).replaceAll('&','\\u0026')).digest('hex');
+  fs.writeFileSync(worker,`#!${process.execPath}
+const fs=require('node:fs'),crypto=require('node:crypto');const a=process.argv.slice(2),arg=n=>a[a.indexOf(n)+1];
+const images=JSON.parse(fs.readFileSync(arg('--images')));
+fs.writeFileSync(arg('--out'),JSON.stringify({images,native_tools:${JSON.stringify(inventory)},native_recipe:${JSON.stringify(recipe)},worker_sha256:crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex'),prepared_images:Object.fromEntries(['codex','claude','antigravity','grok','muse'].map(p=>[p,'sha256:'+'b'.repeat(64)]))}));
+`,{mode:0o755});
+  const result = spawnSync(process.execPath, [script, "--worker",worker, "--version", version, "--images", imagesFile, "--out", outDir],
     { encoding: "utf8", env: { ...process.env, ...ciEnv } });
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr, outDir };
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, outDir, worker };
 }
 
 // The failure is one correlated JSON record: stable reason, MAR detail.
@@ -192,7 +203,7 @@ test("packages browser metadata and matching checksums without public CLI archiv
 
   // Execute the actual browser producer with the same original release bytes.
   const browserOut = path.join(result.outDir, "browser");
-  const browser = spawnSync("timeout", ["-k", "30s", "180s", "go", "run", "./cmd/package-browser-release", "--release", path.join(result.outDir, "release.json"), "--out", browserOut], { encoding: "utf8", timeout: 220_000 });
+  const browser = spawnSync("timeout", ["-k", "30s", "180s", "go", "run", "./cmd/package-browser-release", "--worker",result.worker, "--release", path.join(result.outDir, "release.json"), "--out", browserOut], { encoding: "utf8", timeout: 220_000 });
   assert.equal(browser.status, 0, browser.stderr);
   assert.deepEqual(fs.readdirSync(browserOut).sort(), ["compatibility.json", "manifest.json", "release.json", "worker"]);
   assert.deepEqual(fs.readFileSync(path.join(browserOut, "release.json")), fs.readFileSync(path.join(result.outDir, "release.json")));

@@ -293,6 +293,37 @@ finally:fixture.doCleanups()
       new Date(now).toISOString(),
       "heartbeat renews receipt, not observation",
     );
+    for (const message of [
+      "Preparing review tools",
+      "Download interrupted. Retrying automatically.",
+    ]) {
+      const sequence = message === "Preparing review tools" ? 2 : 3;
+      const response = await send({
+        ...report,
+        stage: "installing",
+        sequence,
+        message,
+      });
+      assert.equal(response.status, 200);
+      const saved = await store.get<any>(
+        `installation-progress/${winner.installation_id}`,
+      );
+      assert.equal(saved!.data.message, message);
+      assert.equal(
+        (
+          await send({
+            ...report,
+            stage: "installing",
+            sequence,
+            message:
+              "Preparing review tools" === message
+                ? "Download interrupted. Retrying automatically."
+                : "Preparing review tools",
+          })
+        ).status,
+        409,
+      );
+    }
     const github = {
       ...report,
       stage: "github_setup",

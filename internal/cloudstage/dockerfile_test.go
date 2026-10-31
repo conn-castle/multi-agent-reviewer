@@ -151,14 +151,14 @@ func TestRuntimeBaseCopiesSchemasForNormalizerImage(t *testing.T) {
 	runtimeIdx := strings.Index(text, "FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps")
 	aliasIdx := strings.Index(text, "FROM runtime-deps AS runtime-base\n")
 	trustedIdx := strings.Index(text, "FROM runtime-deps AS trusted")
-	codexIdx := strings.Index(text, "FROM runtime-deps AS codex")
+	codexIdx := strings.Index(text, "FROM runtime-base AS codex")
 	if runtimeIdx < 0 || aliasIdx < runtimeIdx || trustedIdx < aliasIdx || codexIdx < trustedIdx {
 		t.Fatalf("dockerfile stage order is unexpected")
 	}
 	runtime := text[runtimeIdx:aliasIdx]
 	// Each runnable target needs schemas, but native installers should remain
 	// independent of schema edits so those edits do not invalidate downloads.
-	for _, target := range []string{"runtime-base", "trusted", "codex", "claude", "antigravity", "grok", "muse"} {
+	for _, target := range []string{"runtime-base", "trusted"} {
 		header := "FROM runtime-deps AS " + target + "\n"
 		_, stage, ok := strings.Cut(text, header)
 		if !ok {
@@ -196,7 +196,7 @@ func TestRuntimeTargetsContainReviewerEntrypoint(t *testing.T) {
 		t.Fatal("runtime dependencies consume the application build before native installation")
 	}
 	const reviewerCopy = "COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer"
-	for _, target := range []string{"runtime-base", "trusted", "codex", "claude", "antigravity", "grok", "muse"} {
+	for _, target := range []string{"runtime-base", "trusted"} {
 		t.Run(target, func(t *testing.T) {
 			header := "\nFROM runtime-deps AS " + target + "\n"
 			start := strings.Index(text, header)

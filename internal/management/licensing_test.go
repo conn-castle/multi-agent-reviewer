@@ -747,6 +747,13 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 	if last := f.details[len(f.details)-1]; last.Account != account || last.InstalledVersion != "" || last.AvailableVersion != "" {
 		t.Fatal("maintenance report published interim versions or skipped account details")
 	}
+	f.h.UpdateSummary = func(context.Context) (lifecycle.Summary, error) {
+		return lifecycle.Summary{AdmissionOpen: true, Installed: "v1.0.0", Available: "v2.0.0", Phase: "prepare", Checked: "2026-10-30T00:00:00Z"}, nil
+	}
+	read()
+	if last := f.details[len(f.details)-1]; last.InstalledVersion != "v1.0.0" || strings.Contains(last.InstalledVersion, "last verified") {
+		t.Fatal("preparation misreported the running version", last)
+	}
 	f.h.UpdateSummary = nil
 	account.Login = "stalled-org"
 	// A stalled vendor request is bounded without cancelling the display request.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
@@ -15,6 +16,7 @@ import (
 // PhaseTasks performs bounded native effects. Each method returns pending while
 // AWS owns long work; Standard Step Functions, not a Lambda loop, owns waiting.
 type PhaseTasks interface {
+	Prepare(context.Context, *Operation) (bool, error)
 	Drain(context.Context, State) (bool, error)
 	Backup(context.Context, *Operation) (bool, error)
 	Plan(context.Context, *Operation) (bool, error)
@@ -78,8 +80,10 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		if !done {
 			return result, w.save(ctx, st, next)
 		}
-		next.AdmissionOpen = o.PreviousAdmission
-		next.WritersOpen = o.PreviousWriters
+		if o.Hold {
+			next.AdmissionOpen = o.PreviousAdmission
+			next.WritersOpen = o.PreviousWriters
+		}
 		o.Phase = "canceled"
 		o.Hold = false
 		if o.Backup != nil {
@@ -89,8 +93,15 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		return result, w.save(ctx, st, next)
 	}
 	if o.Predecessor != "" && o.Native["reconciled-execution"] != o.Execution {
+		if o.Phase == "prepare" && !o.Hold && !o.ApplyStarted && o.Native["prepare-start"] == "" {
+			o.Native["prepare-start"] = w.Controller.now().Format(time.RFC3339Nano)
+		}
 		ready, err := w.Tasks.Reconcile(ctx, &o)
 		if err != nil {
+			if o.Phase == "prepare" && !o.Hold && !o.ApplyStarted && preparationPending(&o, err) {
+				logPreparationRetry(ctx, &o, "", err)
+				return result, w.save(ctx, st, next)
+			}
 			return result, err
 		}
 		if !ready {
@@ -111,6 +122,24 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 	}
 	done := false
 	switch o.Phase {
+	case "prepare":
+		if w.Controller.CheckSource == nil {
+			e = errors.New("source verification is required before maintenance handoff")
+			break
+		}
+		done, e = w.Tasks.Prepare(ctx, &o)
+		if e == nil && done {
+			e = w.Controller.CheckSource(ctx, o.Source)
+			if e == nil {
+				o.PreviousAdmission = st.AdmissionOpen
+				o.PreviousWriters = st.WritersOpen
+				o.Hold = true
+				o.Phase = "drain"
+				next.AdmissionOpen = false
+				next.AdmissionEpoch++
+				return result, w.save(ctx, st, next)
+			}
+		}
 	case "drain":
 		done, e = w.Tasks.Drain(ctx, st)
 		if e == nil && done {
@@ -180,8 +209,15 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		return result, fmt.Errorf("unknown update phase %q; maintenance remains closed", o.Phase)
 	}
 	if e != nil {
+		if o.Phase == "prepare" && preparationPending(&o, e) {
+			logPreparationRetry(ctx, &o, "", e)
+			return result, w.save(ctx, st, next)
+		}
 		slog.ErrorContext(ctx, "lifecycle_phase_failed", "operation", o.ID, "phase", o.Phase, "subphase", o.Subphase, "execution", o.Execution, "error_type", fmt.Sprintf("%T", e), "reason", SafeDiagnostic(e))
 		switch o.Phase {
+		case "prepare":
+			o.Phase = "prepare_failed"
+			o.Subphase = ""
 		case "plan":
 			o.Phase = "plan_failed"
 		case "drain", "backup":

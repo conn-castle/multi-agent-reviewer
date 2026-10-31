@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -19,7 +20,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/google/go-containerregistry/pkg/authn"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
 // Error is a MAR-authored installer failure. Error() is only Message, which
@@ -95,6 +95,7 @@ var accountPattern = regexp.MustCompile(`^[0-9]{12}$`)
 type Options struct {
 	LifecycleTemplateBucket string
 	Region, Account         string
+	NativeProgress          func(string) error
 }
 
 func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
@@ -191,6 +192,9 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		}
 		return nil
 	}
+	if !bootstrap && assetsStack == nil {
+		return fail("image_cache_missing", "prepared private images require existing asset storage", nil)
+	}
 	if existing == nil {
 		quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
 		if err != nil {
@@ -198,47 +202,6 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		}
 		if quota == nil || quota.AccountLimit == nil || aws.ToInt32(quota.AccountLimit.UnreservedConcurrentExecutions) < 10 {
 			return fail("lambda_quota_insufficient", "Lambda needs at least 10 available unreserved concurrency slots; verify regional capacity before retrying (no resources created)", nil)
-		}
-	}
-	var sourceAuth authn.Authenticator
-	sourceRepository := ""
-	if !bootstrap {
-		if assetsStack == nil {
-			return fail("image_cache_missing", "browser completion requires its existing asset storage", nil)
-		}
-		for _, output := range assetsStack.Outputs {
-			if aws.ToString(output.OutputKey) == "RepositoryUri" {
-				sourceRepository = aws.ToString(output.OutputValue)
-			}
-		}
-		prefix := fmt.Sprintf("%s.dkr.ecr.%s.amazonaws.com/", opts.Account, opts.Region)
-		if !strings.HasPrefix(sourceRepository, prefix) || sourceRepository == prefix {
-			return fail("ecr_destination_mismatch", "browser image cache does not belong to the approved account/region", nil)
-		}
-		authorization, authErr := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
-		if authErr != nil {
-			return awsFailure(ctx, "ecr_authorization_failed", "authorize cached destination images", "ECR", "GetAuthorizationToken", "registry", authErr)
-		}
-		sourceAuth, err = ecrAuthenticator(authorization)
-		if err != nil {
-			return err
-		}
-	}
-	if sourceRepository == "" {
-		sourceAuth, err = publicECRAuthenticator(ctx, cfg)
-		if err != nil {
-			return err
-		}
-	}
-	images := map[string]v1.Image{}
-	for _, target := range Targets {
-		source := b.Images[target]
-		if sourceRepository != "" {
-			source = sourceRepository + "@" + strings.Split(source, "@")[1]
-		}
-		images[target], err = readImage(ctx, source, sourceAuth)
-		if err != nil {
-			return prefixed(target, err)
 		}
 	}
 	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate))}, b.ID())
@@ -258,17 +221,66 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if assets["RepositoryUri"] != expectedURI {
 		return fail("ecr_destination_mismatch", "asset repository does not belong to expected destination account/region", nil)
 	}
+	if opts.NativeProgress != nil {
+		if err = opts.NativeProgress("Preparing review tools"); err != nil {
+			return err
+		}
+	}
 	authorization, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
 	if err != nil {
-		return awsFailure(ctx, "ecr_authorization_failed", "authorize destination ECR", "ECR", "GetAuthorizationToken", "registry", err)
+		failure := awsFailure(ctx, "ecr_authorization_failed", "authorize destination ECR", "ECR", "GetAuthorizationToken", "registry", err)
+		if bootstrap {
+			return preparationFailure(failure)
+		}
+		return failure
 	}
 	destinationAuth, err := ecrAuthenticator(authorization)
 	if err != nil {
+		if bootstrap {
+			return preparationFailure(err)
+		}
 		return err
 	}
+	prepareDeadline := time.Now().Add(26 * time.Minute)
+	if parent, ok := ctx.Deadline(); ok && parent.Add(-12*time.Minute).Before(prepareDeadline) {
+		prepareDeadline = parent.Add(-12 * time.Minute)
+	}
+	if !prepareDeadline.After(time.Now()) {
+		return fail("native_tool_preparation_failed", "Couldn’t prepare review tools. Your setup progress is saved.", context.DeadlineExceeded)
+	}
+	prepareCtx, cancelPrepare := context.WithDeadline(ctx, prepareDeadline)
+	defer cancelPrepare()
+	var sourceAuth authn.Authenticator
+	source := func() (authn.Authenticator, error) {
+		if sourceAuth == nil {
+			var e error
+			sourceAuth, e = publicECRAuthenticator(prepareCtx, cfg)
+			if e != nil {
+				return nil, e
+			}
+		}
+		return sourceAuth, nil
+	}
 	for _, target := range Targets {
-		if err = copyImage(ctx, images[target], expectedURI+":"+b.Version+"-"+target, destinationAuth); err != nil {
+		if bootstrap {
+			err = prepareImage(prepareCtx, b, target, expectedURI, source, destinationAuth, nil, opts.NativeProgress)
+		} else {
+			var ready bool
+			ready, err = inspectPrepared(ctx, expectedURI+":"+b.Version+"-"+target, b.DeploymentDigest(target), destinationAuth)
+			if err == nil && !ready {
+				err = fail("image_cache_missing", "prepared private image is missing", nil)
+			}
+		}
+		if err != nil {
+			if bootstrap {
+				err = preparationFailure(err)
+			}
 			return prefixed(target, err)
+		}
+	}
+	if bootstrap && opts.NativeProgress != nil {
+		if err = opts.NativeProgress("Installing the permanent dashboard and webhook endpoints in your AWS account."); err != nil {
+			return err
 		}
 	}
 	if bootstrap && len(b.LifecycleTemplate) > 0 {

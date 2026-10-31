@@ -21,6 +21,10 @@ var publicAliasPattern = regexp.MustCompile(`^[a-z][a-z0-9]+([._-][a-z0-9]+)*$`)
 var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 type Bundle struct {
+	NativeWorkerSHA     string            `json:"native_worker_sha256,omitempty"`
+	NativeTools         NativeRecipe      `json:"native_tools,omitzero"`
+	NativeRecipe        string            `json:"native_recipe,omitempty"`
+	PreparedImages      map[string]string `json:"prepared_images,omitempty"`
 	Version             string            `json:"version"`
 	Images              map[string]string `json:"images"`
 	AssetsTemplate      json.RawMessage   `json:"assets_template"`
@@ -38,6 +42,14 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 	}
 	if !versionPattern.MatchString(b.Version) || len(b.Images) != len(Targets) {
 		return b, fail("release_invalid", fmt.Sprintf("release must have a version and exactly %d images", len(Targets)), nil)
+	}
+	if err := b.NativeTools.Validate(); err != nil || !digestPattern.MatchString("sha256:"+b.NativeWorkerSHA) || b.NativeRecipe != b.NativeTools.ID() || len(b.PreparedImages) != len(NativeTargets) {
+		return b, fail("release_invalid", "release requires complete native inputs, recipe identity and prepared image pins", err)
+	}
+	for _, target := range NativeTargets {
+		if !digestPattern.MatchString(b.PreparedImages[target]) {
+			return b, fail("release_invalid", "release prepared image pin is invalid", nil)
+		}
 	}
 	alias := ""
 	for _, target := range Targets {
@@ -119,8 +131,7 @@ func applicationParameterKeys() []string {
 func imageParameters(b Bundle) []cfntypes.Parameter {
 	parameters := make([]cfntypes.Parameter, 0, len(Targets))
 	for _, target := range Targets {
-		ref, _ := name.NewDigest(b.Images[target], name.StrictValidation)
-		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String(digestParameter(target)), ParameterValue: aws.String(ref.DigestStr())})
+		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String(digestParameter(target)), ParameterValue: aws.String(b.DeploymentDigest(target))})
 	}
 	return parameters
 }
@@ -129,4 +140,13 @@ func (b Bundle) ID() string {
 	raw, _ := json.Marshal(b)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// DeploymentDigest preserves public base inputs while selecting prepared provider runtimes.
+func (b Bundle) DeploymentDigest(target string) string {
+	if slices.Contains(NativeTargets, target) {
+		return b.PreparedImages[target]
+	}
+	_, digest, _ := strings.Cut(b.Images[target], "@")
+	return digest
 }

@@ -54,6 +54,8 @@ def deliver():
             report = {"installation_id": c["installation"], "release_id": c["release"], "stage": STAGES[state["phase"]], "sequence": sequence, "observed_at": observed}
             if state["phase"] in ("paused", "failed") and state.get("reason") in PUBLIC_FAILURE_REASONS:
                 report["reason"] = state["reason"]
+            if state["phase"] == "installing" and state.get("message") in ("Preparing review tools", "Download interrupted. Retrying automatically."):
+                report["message"] = state["message"]
             # Forward only the opaque browser-key envelope; MAR cannot read it.
             outcome = read("bootstrap-outcome")
             if outcome and outcome.get("installation") == c["installation"] and outcome.get("release") == c["release"] and isinstance(outcome.get("handoff"), str) and HANDOFF.fullmatch(outcome["handoff"]):

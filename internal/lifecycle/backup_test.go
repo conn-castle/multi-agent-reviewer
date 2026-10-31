@@ -15,10 +15,13 @@ import (
 
 type backupNative struct {
 	BackupAPI
-	job     *backup.DescribeBackupJobOutput
-	tags    map[string]string
-	deletes int
-	start   *backup.StartBackupJobInput
+	job       *backup.DescribeBackupJobOutput
+	point     *backup.DescribeRecoveryPointOutput
+	pointErr  error
+	pointRead *backup.DescribeRecoveryPointInput
+	tags      map[string]string
+	deletes   int
+	start     *backup.StartBackupJobInput
 }
 
 func (n *backupNative) StartBackupJob(_ context.Context, in *backup.StartBackupJobInput, _ ...func(*backup.Options)) (*backup.StartBackupJobOutput, error) {
@@ -27,6 +30,10 @@ func (n *backupNative) StartBackupJob(_ context.Context, in *backup.StartBackupJ
 }
 func (n *backupNative) DescribeBackupJob(context.Context, *backup.DescribeBackupJobInput, ...func(*backup.Options)) (*backup.DescribeBackupJobOutput, error) {
 	return n.job, nil
+}
+func (n *backupNative) DescribeRecoveryPoint(_ context.Context, in *backup.DescribeRecoveryPointInput, _ ...func(*backup.Options)) (*backup.DescribeRecoveryPointOutput, error) {
+	n.pointRead = in
+	return n.point, n.pointErr
 }
 func (n *backupNative) ListTags(context.Context, *backup.ListTagsInput, ...func(*backup.Options)) (*backup.ListTagsOutput, error) {
 	return &backup.ListTagsOutput{Tags: n.tags}, nil
@@ -37,9 +44,8 @@ func (n *backupNative) DeleteRecoveryPoint(context.Context, *backup.DeleteRecove
 }
 func TestPartialNativeBackupCannotAuthorizeApply(t *testing.T) {
 	ctx := context.Background()
-	native := &backupNative{}
-	b := Backups{AWS: native, Vault: "vault", Role: "backup-role"}
-	m := Backup{Operation: strings.Repeat("a", 64), Account: "111122223333", Resources: []BackupResource{{Kind: "s3", Source: "arn:aws:s3:::history"}}}
+	b, m, native := encryptedBackupFixture(t, "s3")
+	m.Resources[0].Job = ""
 	done, e := b.Step(ctx, &m, 0)
 	if e != nil || done {
 		t.Fatalf("start=%v %v", done, e)
@@ -50,7 +56,7 @@ func TestPartialNativeBackupCannotAuthorizeApply(t *testing.T) {
 	if aws.ToString(native.start.IdempotencyToken) == "" {
 		t.Fatal("backup started without a replay identity")
 	}
-	native.job = &backup.DescribeBackupJobOutput{BackupJobId: aws.String("job"), AccountId: aws.String(m.Account), ResourceArn: aws.String(m.Resources[0].Source), BackupVaultName: aws.String("vault"), State: btypes.BackupJobStateCompleted, MessageCategory: aws.String("AccessDenied"), IsEncrypted: true, RecoveryPointArn: aws.String("copy")}
+	native.job.MessageCategory = aws.String("AccessDenied")
 	if done, e = b.Step(ctx, &m, 0); e == nil || done {
 		t.Fatal("completed-with-issues was accepted")
 	}
@@ -186,13 +192,20 @@ func (n retryComponentNative) DescribeBackupJob(_ context.Context, in *backup.De
 func TestBackupRetryPreservesCompleteCopiesAndRetainsEarlierIncompleteCopy(t *testing.T) {
 	store, _ := localStore(t)
 	ctx := context.Background()
-	native := &backupNative{job: &backup.DescribeBackupJobOutput{AccountId: aws.String("111122223333"), ResourceArn: aws.String("arn:aws:s3:::history"), BackupVaultName: aws.String("vault"), State: btypes.BackupJobStateCompleted, MessageCategory: aws.String("AccessDenied"), IsEncrypted: true, RecoveryPointArn: aws.String("arn:aws:backup:us-east-1:111122223333:recovery-point:incomplete")}}
-	efsSource := "arn:aws:elasticfilesystem:us-east-1:111122223333:file-system/owned"
-	efsCopy := "arn:aws:backup:us-east-1:111122223333:recovery-point:complete-efs"
-	m := Backup{ID: strings.Repeat("b", 64), Operation: strings.Repeat("a", 64), Resources: []BackupResource{{Kind: "s3", Name: "history", Source: "arn:aws:s3:::history", Job: "old-job", Status: "COPYING"}, {Kind: "efs", Source: efsSource, Job: "efs-job", Status: "COPYING"}}}
-	jobs := retryComponentNative{backupNative: native, jobs: map[string]*backup.DescribeBackupJobOutput{"old-job": native.job, "efs-job": {AccountId: aws.String("111122223333"), ResourceArn: aws.String(efsSource), BackupVaultName: aws.String("vault"), State: btypes.BackupJobStateCompleted, MessageCategory: aws.String("SUCCESS"), IsEncrypted: true, RecoveryPointArn: aws.String(efsCopy)}}}
-	a := &AWS{Store: store, Backups: Backups{AWS: jobs, Vault: "vault"}}
-	o := &Operation{ID: m.Operation, Source: Binding{Account: "111122223333"}, Backup: &m, Native: map[string]string{}}
+	b, fixture, native := encryptedBackupFixture(t, "s3")
+	native.job.BackupJobId = aws.String("old-job")
+	native.job.MessageCategory = aws.String("AccessDenied")
+	native.job.RecoveryPointArn = aws.String("arn:aws:backup:us-east-1:111122223333:recovery-point:incomplete")
+	_, efsFixture, efsNative := encryptedBackupFixture(t, "efs")
+	efsSource := efsFixture.Resources[0].Source
+	efsCopy := aws.ToString(efsNative.job.RecoveryPointArn)
+	efsNative.job.BackupJobId = aws.String("efs-job")
+	native.point = efsNative.point
+	m := Backup{ID: strings.Repeat("b", 64), Operation: strings.Repeat("a", 64), Account: fixture.Account, Region: fixture.Region, Hold: true, Resources: []BackupResource{{Kind: "s3", Name: "history", Source: fixture.Resources[0].Source, Job: "old-job", Status: "COPYING"}, {Kind: "efs", Source: efsSource, Job: "efs-job", Status: "COPYING"}}}
+	jobs := retryComponentNative{backupNative: native, jobs: map[string]*backup.DescribeBackupJobOutput{"old-job": native.job, "efs-job": efsNative.job}}
+	b.AWS = jobs
+	a := &AWS{Store: store, Backups: b}
+	o := &Operation{ID: m.Operation, Source: Binding{Account: m.Account, Region: m.Region}, Backup: &m, Native: map[string]string{}}
 	// Native reconciliation proves termination and preserves the complete EFS receipt.
 	if done, e := a.Reconcile(ctx, o); e != nil || !done {
 		t.Fatalf("native partial reconciliation %v %v", done, e)

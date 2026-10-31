@@ -462,7 +462,10 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
 	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters})
-	bundle := install.Bundle{Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template}
+	bundle := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template}
+	for _, p := range install.NativeTargets {
+		bundle.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
+	}
 	body, _ := json.Marshal(bundle)
 	sum := sha256.Sum256(body)
 	checksum := hex.EncodeToString(sum[:])

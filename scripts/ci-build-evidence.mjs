@@ -136,7 +136,7 @@ export function captureBuildInputs(root) {
   }
   records.sort((a,b)=>a.path<b.path ? -1 : a.path>b.path ? 1 : 0);
   const controls={dockerignore_sha256:hash(ignore),dockerfile_sha256:hash(dockerfile)};
-  return {controls,roots,exclusions,records,stage_bind_inputs,inputs_sha256:hash(JSON.stringify({controls,records,stage_bind_inputs}))};
+  return {controls,roots,exclusions,records,stage_bind_inputs,native_inventory_sha256:hash(readFileSync(join(root,"internal/install/native-tools.json"))),inputs_sha256:hash(JSON.stringify({controls,records,stage_bind_inputs}))};
 }
 
 export function main(root=resolve(import.meta.dirname,'..')) {

@@ -81,7 +81,22 @@ FROM grok AS muse
   const state=join(repo,'state.json');
   writeFileSync(state,JSON.stringify({images:{'unrelated:keep':{Id:'sha256:'+'a'.repeat(64),Config:{Labels:{}}}},containers:{}}));
   if(!useReal) writeFileSync(join(repo,'bin/docker'),fakeDocker,{mode:0o755});
-  const env={...process.env,FAKE_DOCKER_STATE:state,PATH:useReal?process.env.PATH:join(repo,'bin')+':'+process.env.PATH};
+  // Fake engineering boundary: these tests own lifecycle/cleanup, while Go
+  // tests qualify native acquisition and deterministic runtime assembly.
+  writeFileSync(join(repo,'bin/go'),`#!/bin/sh
+while [ "$1" != "-o" ]; do shift; done
+cp "${repo}/bin/native-worker" "$2"
+chmod 755 "$2"
+`,{mode:0o755});
+  writeFileSync(join(repo,'bin/native-worker'),`#!${process.execPath}
+const fs=require('node:fs'),cp=require('node:child_process'),crypto=require('node:crypto');
+const a=process.argv.slice(2),arg=n=>a[a.indexOf(n)+1],base=arg('--base'),tag=arg('--tag');
+let config;
+if(${useReal}) {cp.execFileSync('docker',['tag',base,tag]);config=JSON.parse(cp.execFileSync('docker',['image','inspect',tag]))[0].Id}
+else {const f=process.env.FAKE_DOCKER_STATE,s=JSON.parse(fs.readFileSync(f));const img=structuredClone(s.images[base]);img.Id='sha256:'+crypto.createHash('sha256').update(tag).digest('hex');s.images[tag]=img;fs.writeFileSync(f,JSON.stringify(s));config=img.Id}
+fs.writeFileSync(arg('--out'),JSON.stringify({config,local_id:config,manifest:'sha256:'+'d'.repeat(64),layers:[]}));
+`,{mode:0o755});
+  const env={...process.env,FAKE_DOCKER_STATE:state,PATH:join(repo,'bin')+':'+process.env.PATH};
   return {repo,env,state,runs:[],script:join(repo,'scripts/qualify-images.mjs')};
 }
 function invoke(f,body,{targets='grok',env={}}={}) {
@@ -115,7 +130,7 @@ for(const key of ['MAR_CODEX_REVIEW_NATIVE_BINARY','MAR_MUSE_BINARY']) {
 `,{targets:'codex,grok,antigravity,muse'});
     assert.equal(result.status,0,result.stderr);
     assert.equal(report.images.length,4);
-    assert.equal(report.cleanup.length,6);
+    assert.equal(report.cleanup.length,10);
     assert.ok(report.cleanup.every(item=>item.status==='removed'));
     assert.equal(existsSync(join(directory,'codex')),false);
     assert.equal(existsSync(join(directory,'muse')),false);
@@ -123,7 +138,7 @@ for(const key of ['MAR_CODEX_REVIEW_NATIVE_BINARY','MAR_MUSE_BINARY']) {
     assert.ok(report.inputs.every(input=>input.complete && input.fingerprint.sha256===createHash('sha256').update(binaryFixture).digest('hex')));
     assert.ok(report.inputs.every(input=>input.source.startsWith('/opt/providers/') && input.image.startsWith('sha256:')));
     assert.ok(readdirSync(directory).every(name=>statSync(join(directory,name)).isDirectory() || statSync(join(directory,name)).size<50000),'only small evidence may remain');
-    assert.ok(readdirSync(directory).every(name=>statSync(join(directory,name)).isDirectory() || !(statSync(join(directory,name)).mode & 0o111)),'ordinary runs must retain no executable files');
+    assert.ok(readdirSync(directory).every(name=>name==='worker' || statSync(join(directory,name)).isDirectory() || !(statSync(join(directory,name)).mode & 0o111)),'only the exact preparation worker may remain executable');
     assert.deepEqual(Object.keys(remaining(f).images),['unrelated:keep']);
     assert.deepEqual(remaining(f).containers,{});
   }

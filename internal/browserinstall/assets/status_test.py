@@ -70,6 +70,15 @@ class Status(unittest.TestCase):
         self.mod.handler({},None)
         self.assertNotIn("handoff", self.vendor.call_args.args[1])
 
+    def test_native_preparation_reports_only_approved_messages(self):
+        for message in ("Preparing review tools", "Download interrupted. Retrying automatically."):
+            self.mod.progress("installing",message,self.c["release"])
+            self.mod.handler({},None)
+            self.assertEqual(self.vendor.call_args.args[1]["message"],message)
+        self.mod.progress("installing","PRIVATE URL and credential material",self.c["release"])
+        self.mod.handler({},None)
+        self.assertNotIn("message",self.vendor.call_args.args[1])
+
     def test_failure_reports_safe_recovery_reason_without_private_logs(self):
         self.mod.progress("failed", "PRIVATE stack error and URL", self.c["release"], reason="review_infrastructure_failed")
         self.mod.handler({}, None)

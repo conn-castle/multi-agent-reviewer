@@ -1,6 +1,6 @@
 # Bundled CLI upgrade gate
 
-Every PR, branch push and release checks the Dockerfile pins for Codex, Claude, Antigravity,
+Every PR, branch push and release checks the Dockerfile and `internal/install/native-tools.json` pins for Codex, Claude, Antigravity,
 Grok, Muse, Agent Layer and GitHub CLI against their official current release feeds.
 Already-current pins pass without an artificial bump. A failed lookup fails the
 gate, rather than treating an unknown version as current. Antigravity's build ID
@@ -15,7 +15,7 @@ tagged commit. Branch pushes cannot use a waiver; direct tags without such a PR
 must pass freshness normally.
 Release checks query upstream again: a newer release after PR CI can block
 publication. A bypass waives only stale or unverified CLIs, including lookup
-failures. It never waives a malformed, duplicate or missing Dockerfile pin
+failures. It never waives a malformed, duplicate or missing Dockerfile and `internal/install/native-tools.json` pin
 (`invalid_pin`) or a download URL that does not match its pinned version
 (`pin_mismatch`); those always fail.
 
@@ -46,7 +46,7 @@ The release workflow then runs the same `node scripts/qualify.mjs local` gate as
 the required PR job and retains its reports and logs as the
 `release-qualification` workflow artifact.
 
-Pins and checksums remain explicit in `docker/Dockerfile`; runtime auto-updates
+Pins and checksums remain explicit in `docker/Dockerfile` and `internal/install/native-tools.json`; runtime auto-updates
 stay disabled. Update related CI tool pins when changing Agent Layer. Qualify
 updated commands and images before shipping; a fresh version is not proof that
 a native defect is fixed.

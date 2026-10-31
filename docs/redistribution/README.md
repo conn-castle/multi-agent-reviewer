@@ -1,19 +1,18 @@
-# Redistribution audit and notices
+# Third-party notices
 
-No component in `config/release-redistribution.json` is currently cleared for
-public publication. This file is an audit placeholder, not a license grant or
-third-party notice. Do not use it to clear actual publication.
+Every MAR image includes this directory at `/usr/share/doc/mar/third-party`.
+`go-dependencies.txt` contains the license and notice texts for linked Go
+modules and the Go standard library. `gh-LICENSE.txt` and
+`agent-layer-LICENSE.txt` retain the ordinary upstream CLI license texts.
+Debian package copyright files and base-image notices remain in their original
+locations. The trusted image also contains the AWS RDS CA trust bundle.
 
-A reviewed clearance must name the exact URL, SHA-256, version (covered by the
-whole Dockerfile hash), license/permission evidence and the applicable license,
-NOTICE and attribution files here. These files are copied into every final
-image at `/usr/share/doc/mar/third-party`. Audit al, gh, Codex, the RDS trust
-bundle, base images and system packages as well as the restricted provider
-binaries. See `../ecr-public-distribution.md` for the unresolved permissions.
+Public provider images contain MAR and runtime dependencies. They contain no
+native provider binaries or archives, including in earlier image layers. The
+release worker downloads exact checksum-pinned native artifacts directly from
+official providers inside the customer's AWS account and appends a deterministic
+layer. Archive notices within the installed vendor tree are preserved. Provider
+sign-in, authorization, billing and auto-update restrictions remain unchanged.
 
-`source_dependency_audit` must bind both go.mod and go.sum and inventory the
-applicable license/NOTICE/attribution obligations for each Go module/version.
-The current inventory is blocked; module checksum verification is not license
-clearance. Base/system audit also remains blocked: hashing the Dockerfile does
-not identify the changing contents behind base tags or unpinned apt packages.
-The publisher structurally requires notice COPY inheritance for all nine targets.
+These notices describe shipped components; successful acquisition alone is not
+a claim about every condition of a provider's terms.

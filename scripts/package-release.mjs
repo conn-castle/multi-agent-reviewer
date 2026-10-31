@@ -41,7 +41,7 @@ function parseOptions(args) {
   let values;
   try {
     ({ values } = parseArgs({ args, options: {
-      version: { type: "string" }, images: { type: "string" }, out: { type: "string" },
+      worker: {type:"string"}, version: { type: "string" }, images: { type: "string" }, out: { type: "string" },
     } }));
   } catch {
     throw failure("usage", usage);
@@ -94,6 +94,14 @@ function main(args) {
   if (fs.existsSync(out)) throw failure("output_exists", `Release output ${out} already exists; choose a new directory`);
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.mkdirSync(out); // Refuse to overwrite an earlier release build.
+  // Build ONCE, compute against actual published pins with that exact binary,
+  // and retain it for packaging without another Go compilation.
+  const worker = values.worker ? path.resolve(values.worker) : path.join(out,"worker");
+  if (!values.worker) run("worker_build_failed","Installation worker build failed","go",["build","-trimpath","-buildvcs=false","-ldflags=-s -w -buildid=","-o",worker,"./cmd/browser-install"],{cwd:root,stdio:"inherit",env:{...process.env,CGO_ENABLED:"0",GOOS:"linux",GOARCH:"amd64"},timeout:240000});
+  const nativeFile=path.join(out,"native-pins.json");
+  run("native_preparation_failed","Could not compute prepared runtime pins",worker,["internal-native","pins","--images",path.resolve(values.images),"--out",nativeFile],{cwd:root,stdio:"inherit",timeout:28*60*1000});
+  const native=JSON.parse(fs.readFileSync(nativeFile,"utf8"));
+  if (targets.some(target=>native.images?.[target]!==images[target])) throw failure("native_inputs_mismatch","Prepared runtimes do not match published bases");
   const assembly = path.join(out, "assembly");
   run("cdk_synth_failed", "CDK synthesis of the release templates failed", process.execPath, ["node_modules/aws-cdk/bin/cdk", "synth",
     "MarAssets", "MultiAgentReviewer", "MultiAgentReviewerLifecycle", "--output", assembly,
@@ -101,7 +109,7 @@ function main(args) {
     cwd: path.join(root, "infrastructure"), stdio: "inherit",
   });
   const bundle = {
-    version: values.version, images,
+    version: values.version, images, native_worker_sha256:native.worker_sha256, native_tools:native.native_tools, native_recipe:native.native_recipe, prepared_images:native.prepared_images,
     assets_template: JSON.parse(fs.readFileSync(path.join(assembly, "MarAssets.template.json"), "utf8")),
     application_template: JSON.parse(fs.readFileSync(path.join(assembly, "MultiAgentReviewer.template.json"), "utf8")),
   };

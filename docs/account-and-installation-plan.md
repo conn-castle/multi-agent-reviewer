@@ -147,7 +147,8 @@ The distribution direction is ECR Public for official digest-pinned release
 images, superseding the private-image direction approved on 2026-10-16.
 Interface5 delivers a checksum-pinned worker and small original `release.json`
 through the existing Clerk-authorized download ledger. Image layers travel
-directly from ECR Public to ordinary customer-owned regional ECR. The ledger
+as payload-free bases from ECR Public to customer-owned regional ECR; the
+customer worker adds pinned native review tools from official providers. The ledger
 records MAR account, release and request time. The installation record saves
 the selected public GitHub administrator, AWS account ID, region and original
 start time for display and continuation. Those selections do not prove the
@@ -161,8 +162,8 @@ worker/metadata download access. Public image access does not grant a commercial
 license or replace account, administrator and setup authorization controls.
 
 Current source accepts only interface5, with no archive or old-interface fallback.
-Publication remains blocked until vendor identity/alias/permissions and exact
-third-party redistribution clearance are verified. Live handoff and cutover
+Publication requires verified vendor identity/alias/permissions, payload-free
+public bases and exact-worker customer-AWS native acquisition qualification. Live handoff and cutover
 also require qualification and an inventory of saved pins and in-flight setups;
 unsupported records must not be silently repinned or deleted. See
 [ecr-public-distribution.md](ecr-public-distribution.md) for the current protocol,

@@ -245,7 +245,7 @@ esac
 	slog.SetDefault(logctx.NewJSONLogger(&logs))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	result, err := Run(context.Background(), Options{RepoRoot: cancellationRepoRoot(t), Providers: []string{reviewer.Codex}})
+	result, err := run(context.Background(), Options{RepoRoot: cancellationRepoRoot(t), Providers: []string{reviewer.Codex}}, prebuiltImages)
 	if !result.Failed || !result.Completed || err == nil {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}

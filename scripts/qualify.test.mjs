@@ -42,7 +42,7 @@ test('candidate inspection reports the same identity as qualification without ru
   assert.equal(report.candidate,result.stdout.trim());
 });
 
-test('candidate identity includes redistribution clearances and shipped notices',()=>{
+test('candidate identity includes configuration, native recipe inputs and shipped notices',()=>{
   const repo=candidate({});
   const identity=()=>{
     const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
@@ -50,11 +50,11 @@ test('candidate identity includes redistribution clearances and shipped notices'
   };
   const before=identity();
   mkdirSync(join(repo.repo,'config'),{recursive:true});
-  writeFileSync(join(repo.repo,'config/release-redistribution.json'),'{"status":"blocked"}');
-  const clearance=identity();assert.notEqual(clearance,before);
+  writeFileSync(join(repo.repo,'config/fixture.json'),'{"fixture":true}');
+  const configured=identity();assert.notEqual(configured,before);
   mkdirSync(join(repo.repo,'docs/redistribution'),{recursive:true});
   writeFileSync(join(repo.repo,'docs/redistribution/NOTICE.txt'),'Synthetic notice for identity test');
-  assert.notEqual(identity(),clearance);
+  assert.notEqual(identity(),configured);
 });
 
 test('candidate inspection outside a Git repository fails by reason without a stack trace',()=>{
@@ -167,6 +167,7 @@ function buildInputsFixture({omitModule=false}={}) {
   if(!omitModule) writeFileSync(join(repo,'go.mod'),'module fixture\n');
   writeFileSync(join(repo,'go.sum'),'');
   writeFileSync(join(repo,'internal/main.go'),'package fixture\n');
+  mkdirSync(join(repo,'internal/install'));writeFileSync(join(repo,'internal/install/native-tools.json'),'{"schema":1}');
   return repo;
 }
 
