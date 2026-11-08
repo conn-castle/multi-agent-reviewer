@@ -14,7 +14,6 @@ import {
   readPublic,
   validateArtifactDestination,
 } from "./publish-public-artifacts.mjs";
-import { publisherTemplate } from "./public-publisher-template.mjs";
 const scratchRoot =
   process.env.MAR_PUBLIC_ARTIFACT_TEST_TMPDIR ??
   path.resolve(".agent-layer/tmp");
@@ -243,8 +242,30 @@ function transport(mode = "create") {
   return { aws, read, sleep: async () => {}, objects, calls, publicCalls };
 }
 test("retained template preserves original identity/trust/ECR scope and enforces private create-only uncompressed delivery", () => {
-  const t = publisherTemplate(),
+  const t = JSON.parse(
+      fs.readFileSync("infrastructure/ecr-public-publisher.json", "utf8"),
+    ),
     r = t.Resources;
+  // Deployment must reject every destination except the vendor account/region.
+  assert.equal(t.Rules.PublisherDestination.RuleCondition, undefined);
+  assert.deepEqual(
+    t.Rules.PublisherDestination.Assertions.map((assertion) => assertion.Assert),
+    [
+      { "Fn::Equals": [{ Ref: "AWS::AccountId" }, "555566667777"] },
+      { "Fn::Equals": [{ Ref: "AWS::Region" }, "us-east-1"] },
+    ],
+  );
+  // Exact output names and resource bindings are the publisher's stack API.
+  assert.deepEqual(t.Outputs.PublisherRoleArn.Value, {
+    "Fn::GetAtt": ["PublisherRole", "Arn"],
+  });
+  assert.deepEqual(t.Outputs.ArtifactBucketName.Value, { Ref: "ArtifactBucket" });
+  assert.deepEqual(t.Outputs.ArtifactDistributionDomainName.Value, {
+    "Fn::GetAtt": ["ArtifactDistribution", "DomainName"],
+  });
+  assert.deepEqual(t.Outputs.ArtifactDistributionId.Value, {
+    Ref: "ArtifactDistribution",
+  });
   for (let i = 0; i < 9; i++)
     assert.deepEqual(r["Repository" + i], {
       Type: "AWS::ECR::PublicRepository",
@@ -316,7 +337,13 @@ test("retained template preserves original identity/trust/ECR scope and enforces
     SigningProtocol: "sigv4",
   });
   const d = r.ArtifactDistribution.Properties.DistributionConfig;
+  assert.equal(d.Enabled, true);
+  assert.equal(d.Origins.length, 1);
+  assert.equal(d.DefaultCacheBehavior.TargetOriginId, d.Origins[0].Id);
+  assert.deepEqual(d.Origins[0].OriginAccessControlId, { Ref: "ArtifactOAC" });
+  assert.deepEqual(d.DefaultCacheBehavior.CachedMethods, ["GET", "HEAD"]);
   assert.equal(d.DefaultCacheBehavior.Compress, false);
+  assert.equal(d.CacheBehaviors, undefined);
   assert.equal(
     d.DefaultCacheBehavior.CachePolicyId,
     "b2884449-e4de-46a7-ac36-70bc7f1ddd6d",
@@ -332,11 +359,17 @@ test("retained template preserves original identity/trust/ECR scope and enforces
     "Fn::GetAtt": ["ArtifactBucket", "RegionalDomainName"],
   });
   assert.equal(d.Origins[0].S3OriginConfig.OriginAccessIdentity, "");
-  const [allow, deny] =
-    r.ArtifactBucketPolicy.Properties.PolicyDocument.Statement;
-  assert.equal(allow.Principal.Service, "cloudfront.amazonaws.com");
+  const bucketPolicy = r.ArtifactBucketPolicy.Properties;
+  assert.deepEqual(bucketPolicy.Bucket, { Ref: "ArtifactBucket" });
+  assert.equal(bucketPolicy.PolicyDocument.Statement.length, 2);
+  const [allow, deny] = bucketPolicy.PolicyDocument.Statement;
+  assert.equal(allow.Effect, "Allow");
+  assert.deepEqual(allow.Principal, { Service: "cloudfront.amazonaws.com" });
   assert.equal(allow.Action, "s3:GetObject");
-  assert.equal(allow.Resource.length, 2);
+  assert.deepEqual(allow.Resource, [
+    { "Fn::Sub": "${ArtifactBucket.Arn}/releases/*" },
+    { "Fn::Sub": "${ArtifactBucket.Arn}/qualification/*" },
+  ]);
   assert.equal(
     allow.Condition.StringEquals["AWS:SourceAccount"],
     "555566667777",

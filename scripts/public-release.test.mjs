@@ -6,7 +6,6 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { targets, parseImages, validPublicAlias } from './package-release.mjs';
 import { validatePublisher, refuseTagConflict, validatePublished, candidateTag, checkBaseInstructions } from './publish-public-release.mjs';
-import { publisherTemplate } from './public-publisher-template.mjs';
 const digest = 'sha256:' + 'a'.repeat(64);
 const hash = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const source = fs.readFileSync('docker/Dockerfile', 'utf8');
@@ -59,16 +58,28 @@ test('public bases retain ordinary notice inheritance and checksum-pinned remain
  assert.throws(()=>checkBaseInstructions(source+'\nADD --checksum=sha256:'+'a'.repeat(64)+' https://x.ai/cli/grok-1 /grok\n'),/provider payload/);
 });
 
-test('generated infrastructure has observed immutable repository subject and only exact push repositories', () => {
-  const template = publisherTemplate();
-  const generated = spawnSync(process.execPath, ['scripts/public-publisher-template.mjs'], { encoding: 'utf8', timeout: 10000 });
-  assert.equal(generated.status, 0, generated.stderr);
-  assert.deepEqual(JSON.parse(generated.stdout), template);
-  assert.equal(generated.stdout, fs.readFileSync('infrastructure/ecr-public-publisher.json', 'utf8'));
+test('canonical infrastructure has observed immutable repository subject and only exact push repositories', () => {
+  const template = JSON.parse(fs.readFileSync('infrastructure/ecr-public-publisher.json', 'utf8'));
+  // A new resource or attached policy expands the reviewed publisher boundary.
+  assert.deepEqual(Object.fromEntries(Object.entries(template.Resources).map(([name, resource]) => [name, resource.Type])), {
+    ...Object.fromEntries(targets.map((_, i) => [`Repository${i}`, 'AWS::ECR::PublicRepository'])),
+    PublisherRole: 'AWS::IAM::Role',
+    GitHubOIDC: 'AWS::IAM::OIDCProvider',
+    ArtifactBucket: 'AWS::S3::Bucket',
+    ArtifactOAC: 'AWS::CloudFront::OriginAccessControl',
+    ArtifactDistribution: 'AWS::CloudFront::Distribution',
+    ArtifactBucketPolicy: 'AWS::S3::BucketPolicy',
+  });
   const repos = Object.values(template.Resources).filter(r => r.Type === 'AWS::ECR::PublicRepository');
   assert.deepEqual(repos.map(r => r.Properties.RepositoryName), targets.map(t => `mar/${t}`));
   assert.ok(repos.every(r => r.DeletionPolicy === 'Retain' && r.UpdateReplacePolicy === 'Retain'));
   const role = template.Resources.PublisherRole.Properties, trust = role.AssumeRolePolicyDocument.Statement[0];
+  assert.equal(role.MaxSessionDuration, 3600);
+  assert.equal(role.AssumeRolePolicyDocument.Statement.length, 1);
+  assert.equal(trust.Effect, 'Allow');
+  assert.equal(trust.Action, 'sts:AssumeRoleWithWebIdentity');
+  assert.deepEqual(role.Policies.map(policy => policy.PolicyName), ['PublishExactRepositories', 'PublishOriginalArtifacts']);
+  assert.equal(role.ManagedPolicyArns, undefined);
   const provider = template.Resources.GitHubOIDC;
   assert.equal(provider.Type, 'AWS::IAM::OIDCProvider');
   assert.equal(provider.DeletionPolicy, 'Retain');
@@ -78,13 +89,26 @@ test('generated infrastructure has observed immutable repository subject and onl
   assert.equal(trust.Condition.StringEquals['token.actions.githubusercontent.com:aud'], 'sts.amazonaws.com');
   assert.equal(trust.Condition.StringLike['token.actions.githubusercontent.com:sub'], 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*');
   const statements = role.Policies[0].PolicyDocument.Statement;
+  assert.equal(statements.length, 3);
+  assert.deepEqual(statements[0], {
+    Effect: 'Allow',
+    Action: ['ecr-public:GetAuthorizationToken', 'ecr-public:DescribeRegistries'],
+    Resource: '*',
+  });
   // ECR Public login must authorize its bearer dependency without caller context.
   assert.deepEqual(statements.filter(s => s.Action === 'sts:GetServiceBearerToken'), [
     { Effect: 'Allow', Action: 'sts:GetServiceBearerToken', Resource: '*' },
   ]);
   const writes = statements.find(s => s.Action.includes('ecr-public:PutImage'));
-  assert.equal(writes.Resource.length, 9);
-  assert.deepEqual(writes.Resource, targets.map(t => `arn:aws:ecr-public::555566667777:repository/mar/${t}`));
+  assert.deepEqual(writes, {
+    Effect: 'Allow',
+    Action: [
+      'ecr-public:DescribeRepositories', 'ecr-public:DescribeImages',
+      'ecr-public:BatchCheckLayerAvailability', 'ecr-public:InitiateLayerUpload',
+      'ecr-public:UploadLayerPart', 'ecr-public:CompleteLayerUpload', 'ecr-public:PutImage',
+    ],
+    Resource: targets.map(t => `arn:aws:ecr-public::555566667777:repository/mar/${t}`),
+  });
   assert.doesNotMatch(JSON.stringify(role), /CreateRepository|Delete|SetRepositoryPolicy|job_workflow_ref/);
 });
 
