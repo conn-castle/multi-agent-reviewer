@@ -423,8 +423,10 @@ jobs:
           npm ci --prefix website
           website/node_modules/.bin/prettier --check amplify.yml
           npm run format:check --prefix website
-          node website/scripts/build-dashboard.mjs --check
           npm run typecheck --prefix website
+          # These tests run without a database endpoint, the configuration Amplify's
+          # build:hosting uses. `qualify.mjs local --part website` below runs the
+          # dashboard check and repeats them against LocalStack DynamoDB.
           # A fresh build cache catches signer-fixture startup failures before merge.
           # This cache is disposable: reclaim it right after the tests; the trap covers failures.
           website_go_cache="$(mktemp -d "$RUNNER_TEMP/website-go-build.XXXXXX")"

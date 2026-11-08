@@ -2182,6 +2182,11 @@ test("a running review detail keeps polling through a failed check and can be re
   await table.getByRole("button", { name: running.title, exact: true }).click();
   const detail = page.getByRole("dialog");
   await expect(detail.locator(".detail-meta")).toContainText("In progress");
+  // The row already shows "In progress"; the reviewer section renders only
+  // after the first read, which is when the next poll is scheduled.
+  await expect(
+    detail.getByRole("heading", { name: "Independent reviewers" }),
+  ).toBeVisible();
   // One failed poll keeps the last details and schedules the next check.
   await page.clock.fastForward(15001);
   await expect(detail.getByRole("alert")).toContainText(
