@@ -607,8 +607,9 @@ CMD ["/unused"]
 
 // Hosted CI supplies externally built images to qualify.mjs parts instead of
 // using the wrapper. Every image job verifies the RDS pin before its builds;
-// trusted builds in the native-cloudstage part, which receives its loaded ID.
-test('hosted image jobs verify RDS first, retire build cache after their builds, export each cache scope once and pass trusted immutably',()=>{
+// trusted builds cache-only in native-cloudstage: no local part runs it, and
+// release qualification loads and verifies it.
+test('hosted image jobs verify RDS first, retire build cache after their builds, export each cache scope once and build trusted without loading it',()=>{
   const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
   const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
   const required=workflow.jobs['local-integration'];
@@ -645,8 +646,11 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
       assert.equal(build['continue-on-error'],undefined);
       assert.equal(build.if,undefined);
       assert.equal(build.uses,codex.uses);
-      for(const key of ['context','file','platforms','load']) assert.equal(build.with[key],codex.with[key]);
-      assert.equal(build.with.load,true);
+      for(const key of ['context','file','platforms']) assert.equal(build.with[key],codex.with[key]);
+      if(build.with.target!=='trusted') {
+        assert.equal(build.with.load,true);
+        assert.equal(build.with.outputs,undefined,'a loaded build sets no separate outputs');
+      }
       assert.equal(build.with['no-cache'],undefined,'global cache bypass is not required');
       assert.equal(build.with['no-cache-filters'],undefined,'all builds retain caching');
       assert.ok(build.with['cache-from'].includes('type=gha,scope=qualification-'+build.with.target));
@@ -665,11 +669,9 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
   assert.deepEqual(Object.keys(exporters).sort(),['antigravity','codex','grok','muse','trusted']);
   for(const target of Object.keys(exporters)) assert.equal(exporters[target],exporters.codex.replaceAll('qualification-codex','qualification-'+target));
   assert.equal(trustedJob,workflow.jobs['native-cloudstage']);
-  assert.equal(trustedJob.env.MAR_TRUSTED_IMAGE,'mar-trusted-qualification:ci');
-  assert.equal(trusted.with.tags,'${{ env.MAR_TRUSTED_IMAGE }}');
+  assert.equal(trusted.with.outputs,'type=cacheonly');
+  for(const key of ['load','tags']) assert.equal(trusted.with[key],undefined,key);
   assert.deepEqual(trusted.with['cache-from'].trim().split('\n'),['type=gha,scope=qualification-trusted','type=gha,scope=qualification-codex']);
-  const consumer=trustedJob.steps.find(step=>step.run?.includes('node scripts/qualify.mjs local --part native-cloudstage'));
-  assert.equal(consumer.env.MAR_TRUSTED_IMAGE,'${{ steps.'+trusted.id+'.outputs.imageid }}');
 });
 
 // Each qualify.mjs part runs in its own job, which local-integration requires.

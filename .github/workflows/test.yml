@@ -23,7 +23,6 @@ jobs:
       contents: read
       actions: read
     env:
-      MAR_TRUSTED_IMAGE: mar-trusted-qualification:ci
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
       MAR_GROK_IMAGE: mar-grok-qualification:ci
       MAR_ANTIGRAVITY_IMAGE: mar-antigravity-qualification:ci
@@ -152,16 +151,16 @@ jobs:
           tags: ${{ env.MAR_ANTIGRAVITY_IMAGE }}
           cache-from: type=gha,scope=qualification-antigravity
           cache-to: type=gha,mode=max,scope=qualification-antigravity,repository=${{ github.repository }},ghtoken=${{ github.token }}
+      # No local part runs the trusted image; release qualification loads and
+      # verifies it. Building it here, cache only, is the trusted build gate.
       - name: Build trusted qualification image
-        id: qualification-trusted
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
           target: trusted
-          tags: ${{ env.MAR_TRUSTED_IMAGE }}
-          load: true
+          outputs: type=cacheonly
           cache-from: |
             type=gha,scope=qualification-trusted
             type=gha,scope=qualification-codex
@@ -233,8 +232,6 @@ jobs:
           fi
           exit "$(cat "$RUNNER_TEMP/services-pull.exit")"
       - name: Local integration part (no cloud credentials)
-        env:
-          MAR_TRUSTED_IMAGE: ${{ steps.qualification-trusted.outputs.imageid }}
         run: node scripts/qualify.mjs local --part native-cloudstage
       # Service-backed tests have failed intermittently against LocalStack;
       # retain the services' own logs and memory state when a part fails.
