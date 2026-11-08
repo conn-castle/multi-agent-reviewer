@@ -229,6 +229,7 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 		o.Phase = "plan"
 		o.PlanHash = ""
 		delete(o.Native, "plan-prepared")
+		delete(o.Native, "plan-prepared-hash")
 		delete(o.Native, "plan-inspected")
 	case "resume":
 		o.Phase = "apply"

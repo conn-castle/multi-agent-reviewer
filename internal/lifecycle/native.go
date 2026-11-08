@@ -7,6 +7,7 @@ import (
 	"fmt"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -435,6 +436,29 @@ func (a *AWS) Backup(ctx context.Context, o *Operation) (bool, error) {
 	_, e = a.Cache.Write(ctx, "operations/"+o.ID+"/backups/"+o.Backup.ID+".json", o.Backup)
 	return e == nil, e
 }
+
+// planTemplates binds CloudFormation to service-selected immutable versions of
+// independently verified bundle bytes, including on same-target resume.
+func (a *AWS) planTemplates(ctx context.Context, o *Operation, b install.Bundle, phase string) (string, string, error) {
+	locations := []string{}
+	for _, template := range []struct {
+		name string
+		raw  []byte
+	}{{"assets", b.AssetsTemplate}, {"application", b.ApplicationTemplate}} {
+		key := fmt.Sprintf("operations/%s/templates/%s-%d-%s.json", o.ID, phase, o.Attempt, template.name)
+		ref, version, e := a.Cache.putBytesVersion(ctx, key, template.raw)
+		if e != nil {
+			return "", "", e
+		}
+		if version == "" || version == "null" {
+			return "", "", errors.New("lifecycle template cache requires a non-null S3 version ID")
+		}
+		location := url.URL{Scheme: "https", Host: fmt.Sprintf("%s.s3.%s.amazonaws.com", a.Cache.Bucket, o.Source.Region), Path: "/" + ref.Key, RawQuery: url.Values{"versionId": {version}}.Encode()}
+		locations = append(locations, location.String())
+	}
+	return locations[0], locations[1], nil
+}
+
 func (a *AWS) Plan(ctx context.Context, o *Operation) (bool, error) {
 	target, e := a.Catalog.Revalidate(ctx, o.Target, o.Source)
 	if e != nil {
@@ -445,18 +469,11 @@ func (a *AWS) Plan(ctx context.Context, o *Operation) (bool, error) {
 		return false, e
 	}
 	if o.Native["plan-prepared"] == "" {
-		assets, e := a.Cache.PutBytes(ctx, "operations/"+o.ID+"/templates/assets.json", target.Bundle.AssetsTemplate)
+		assetsURL, appURL, e := a.planTemplates(ctx, o, target.Bundle, "plan")
 		if e != nil {
 			return false, e
 		}
-		app, e := a.Cache.PutBytes(ctx, "operations/"+o.ID+"/templates/application.json", target.Bundle.ApplicationTemplate)
-		if e != nil {
-			return false, e
-		}
-		location := func(ref ObjectRef) string {
-			return fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", a.Cache.Bucket, o.Source.Region, ref.Key)
-		}
-		p, e := install.PrepareGuarded(ctx, a.CFN, target.Bundle, fingerprint(fmt.Sprintf("%s/plan/%d", o.ID, o.Attempt)), source.Assets, source.App, location(assets), location(app), a.DeploymentRole)
+		p, e := install.PrepareGuarded(ctx, a.CFN, target.Bundle, fingerprint(fmt.Sprintf("%s/plan/%d", o.ID, o.Attempt)), source.Assets, source.App, assetsURL, appURL, a.DeploymentRole)
 		if e != nil {
 			return false, e
 		}
@@ -465,6 +482,7 @@ func (a *AWS) Plan(ctx context.Context, o *Operation) (bool, error) {
 			return false, e
 		}
 		o.Native["plan-prepared"] = key
+		o.Native["plan-prepared-hash"] = p.Hash
 		return false, nil
 	}
 	var p install.GuardedPlan
@@ -474,6 +492,11 @@ func (a *AWS) Plan(ctx context.Context, o *Operation) (bool, error) {
 	}
 	if json.Unmarshal(raw, &p) != nil {
 		return false, errors.New("retained plan is invalid")
+	}
+	// Cache metadata proves transport integrity; only controller state authorizes
+	// the exact prepared plan produced in the earlier worker tick.
+	if o.Native["plan-prepared-hash"] == "" || p.Hash != o.Native["plan-prepared-hash"] {
+		return false, errors.New("retained prepared plan lacks or differs from controller authorization; owner must use retry-plan")
 	}
 	ready, e := install.InspectGuarded(ctx, a.CFN, &p)
 	if e != nil || !ready {
@@ -519,7 +542,11 @@ func (a *AWS) Apply(ctx context.Context, o *Operation) (bool, error) {
 			if e != nil {
 				return false, e
 			}
-			revised, e := install.ReprepareGuarded(ctx, a.CFN, target.Bundle, p, fingerprint(fmt.Sprintf("%s/resume/%d", o.ID, o.Attempt)))
+			assetsURL, appURL, e := a.planTemplates(ctx, o, target.Bundle, "resume")
+			if e != nil {
+				return false, e
+			}
+			revised, e := install.ReprepareGuarded(ctx, a.CFN, target.Bundle, p, fingerprint(fmt.Sprintf("%s/resume/%d", o.ID, o.Attempt)), assetsURL, appURL)
 			var busy *install.Error
 			if errors.As(e, &busy) && busy.Reason == "stack_busy" {
 				return false, nil
@@ -531,25 +558,30 @@ func (a *AWS) Apply(ctx context.Context, o *Operation) (bool, error) {
 				return false, e
 			}
 			o.Native["resume-plan-attempt"] = strconv.Itoa(o.Attempt)
+			o.Native["resume-plan-hash"] = revised.Hash
 			return false, nil
 		}
 		raw, e := a.Cache.Read(ctx, key, 2<<20)
 		if e != nil {
 			return false, e
 		}
-		if json.Unmarshal(raw, &p) != nil {
+		var resumed install.GuardedPlan
+		if json.Unmarshal(raw, &resumed) != nil {
 			return false, errors.New("resume plan is invalid")
 		}
-		ready, e := install.InspectGuarded(ctx, a.CFN, &p)
+		if o.Native["resume-plan-hash"] == "" || resumed.Hash != o.Native["resume-plan-hash"] {
+			return false, errors.New("retained resume plan lacks or differs from controller authorization; owner must use resume")
+		}
+		ready, e := install.InspectGuarded(ctx, a.CFN, &resumed)
 		if e != nil || !ready {
 			return false, e
 		}
 		inspected := fmt.Sprintf("operations/%s/resume-plan-%d-inspected.json", o.ID, o.Attempt)
-		if _, e = a.Cache.Write(ctx, inspected, p); e != nil {
+		if _, e = a.Cache.Write(ctx, inspected, resumed); e != nil {
 			return false, e
 		}
 		o.Native["plan-inspected"] = inspected
-		o.PlanHash = p.Hash
+		o.PlanHash = resumed.Hash
 		delete(o.Native, "assets-complete")
 		delete(o.Native, "resume-replan")
 		return false, nil

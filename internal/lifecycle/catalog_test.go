@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	st "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -21,27 +22,43 @@ type encryptedObject struct {
 	body     []byte
 	metadata map[string]string
 	key      string
+	version  string
 }
-type encryptedCache struct{ objects map[string]encryptedObject }
+type encryptedCache struct {
+	objects  map[string]encryptedObject
+	versions map[string]map[string]encryptedObject
+}
 
 func (c *encryptedCache) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	key := aws.ToString(in.Key)
-	if _, exists := c.objects[key]; exists {
+	if _, exists := c.objects[key]; exists && aws.ToString(in.IfNoneMatch) == "*" {
 		return nil, errors.New("immutable key already exists")
 	}
 	body, e := io.ReadAll(in.Body)
 	if e != nil {
 		return nil, e
 	}
-	c.objects[key] = encryptedObject{body, in.Metadata, aws.ToString(in.SSEKMSKeyId)}
-	return &s3.PutObjectOutput{}, nil
+	if c.versions == nil {
+		c.versions = map[string]map[string]encryptedObject{}
+	}
+	if c.versions[key] == nil {
+		c.versions[key] = map[string]encryptedObject{}
+	}
+	version := fmt.Sprintf("version/%d+?=&", len(c.versions[key])+1)
+	object := encryptedObject{body, in.Metadata, aws.ToString(in.SSEKMSKeyId), version}
+	c.objects[key] = object
+	c.versions[key][version] = object
+	return &s3.PutObjectOutput{VersionId: aws.String(version)}, nil
 }
 func (c *encryptedCache) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
 	object, ok := c.objects[aws.ToString(in.Key)]
+	if in.VersionId != nil {
+		object, ok = c.versions[aws.ToString(in.Key)][aws.ToString(in.VersionId)]
+	}
 	if !ok {
 		return nil, &st.NoSuchKey{}
 	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(object.body)), Metadata: object.metadata, ServerSideEncryption: st.ServerSideEncryptionAwsKms, SSEKMSKeyId: aws.String(object.key)}, nil
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(object.body)), Metadata: object.metadata, ServerSideEncryption: st.ServerSideEncryptionAwsKms, SSEKMSKeyId: aws.String(object.key), VersionId: aws.String(object.version)}, nil
 }
 
 // Synthetic HTTPS receipts test the contract; these are never published or
@@ -97,6 +114,7 @@ func TestCatalogFetchesEveryPinnedFixtureArtifactAndRejectsTamperWithdrawalAndUn
 	if e != nil || hydrated.Bundle.ID() != target.Bundle.ID() {
 		t.Fatalf("pinned bundle hydration: %v", e)
 	}
+	t.Run("native plan authority", func(t *testing.T) { checkPlanAuthority(t, catalog, loaded, binding) })
 	// Exercise the actual catalog identity gate with the historical projection
 	// that omits mandatory native inputs. An old worker computes this different ID.
 	var projection struct {

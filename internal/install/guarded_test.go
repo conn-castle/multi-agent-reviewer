@@ -234,7 +234,7 @@ func TestResumeReplansExactTargetAfterAutomaticRollbackAndBlocksUnsupportedState
 	}
 	n.stacks["app"].StackStatus = types.StackStatusUpdateRollbackComplete
 	n.stacks["app"].LastUpdatedTime = aws.Time(time.Now())
-	resumed, e := ReprepareGuarded(ctx, n, testBundle(), p, strings.Repeat("f", 64))
+	resumed, e := ReprepareGuarded(ctx, n, testBundle(), p, strings.Repeat("f", 64), "https://pinned/assets?versionId=1", "https://pinned/app?versionId=2")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -245,12 +245,37 @@ func TestResumeReplansExactTargetAfterAutomaticRollbackAndBlocksUnsupportedState
 		t.Fatalf("resumed plan: %v %v", ready, e)
 	}
 	n.stacks["app"].StackStatus = types.StackStatusUpdateRollbackFailed
-	_, e = ReprepareGuarded(ctx, n, testBundle(), p, strings.Repeat("a", 64))
+	_, e = ReprepareGuarded(ctx, n, testBundle(), p, strings.Repeat("a", 64), "https://pinned/assets?versionId=1", "https://pinned/app?versionId=2")
 	var blocked *Error
 	if !errors.As(e, &blocked) || blocked.Reason != "stack_recovery_required" || !strings.Contains(blocked.Message, "UPDATE_ROLLBACK_FAILED") {
 		t.Fatalf("missing actionable native blocker: %v", e)
 	}
 	if len(n.executed) != 0 {
 		t.Fatal("unsupported native state executed a stack")
+	}
+}
+
+func TestReprepareRejectsChangedAcceptedBodyBeforeNativeCalls(t *testing.T) {
+	n := newGuardedNative()
+	old := prepareFixturePlan(t, n)
+	if ready, err := InspectGuarded(context.Background(), n, &old); err != nil || !ready {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"role", "template", "hash"} {
+		t.Run(field, func(t *testing.T) {
+			changed := old
+			switch field {
+			case "role":
+				changed.Role = "other-role"
+			case "template":
+				changed.AppTemplate += "/changed"
+			case "hash":
+				changed.Hash = ""
+			}
+			// A nil native API makes any read or create an immediate test failure.
+			if _, err := ReprepareGuarded(context.Background(), nil, testBundle(), changed, strings.Repeat("b", 64), "https://pinned/assets", "https://pinned/app"); err == nil || !strings.Contains(err.Error(), "fingerprint mismatch") {
+				t.Fatalf("altered accepted body: %v", err)
+			}
+		})
 	}
 }

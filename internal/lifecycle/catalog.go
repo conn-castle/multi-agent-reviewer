@@ -220,41 +220,55 @@ func (c Catalog) Revalidate(ctx context.Context, pin Candidate, b Binding) (Cand
 	return Candidate{}, errors.New("accepted release is no longer present in the qualified catalog")
 }
 func (c Cache) PutBytes(ctx context.Context, key string, raw []byte) (ObjectRef, error) {
+	ref, _, e := c.putBytesVersion(ctx, key, raw)
+	return ref, e
+}
+
+func (c Cache) putBytesVersion(ctx context.Context, key string, raw []byte) (ObjectRef, string, error) {
 	sum := sha256.Sum256(raw)
 	ref := ObjectRef{Key: key, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(raw))}
 	if c.KeyARN == "" || c.Bucket == "" || c.Account == "" {
-		return ref, errors.New("independent encrypted cache is not configured")
+		return ref, "", errors.New("independent encrypted cache is not configured")
 	}
-	_, e := c.API.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(c.Bucket), ExpectedBucketOwner: aws.String(c.Account), Key: aws.String(key), Body: bytes.NewReader(raw), IfNoneMatch: aws.String("*"), ServerSideEncryption: stypes.ServerSideEncryptionAwsKms, SSEKMSKeyId: aws.String(c.KeyARN), Metadata: map[string]string{"sha256": ref.SHA256}})
+	out, e := c.API.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(c.Bucket), ExpectedBucketOwner: aws.String(c.Account), Key: aws.String(key), Body: bytes.NewReader(raw), IfNoneMatch: aws.String("*"), ServerSideEncryption: stypes.ServerSideEncryptionAwsKms, SSEKMSKeyId: aws.String(c.KeyARN), Metadata: map[string]string{"sha256": ref.SHA256}})
 	if e != nil {
-		got, read := c.ReadRef(ctx, ref)
+		got, version, read := c.readRefVersion(ctx, ref)
 		if read != nil {
 			// A successful read with bad integrity/provenance is permanent even
 			// if the earlier PUT response was transient or lost.
 			if transientPreparation(read) || missingObject(read) {
-				return ref, fmt.Errorf("immutable lifecycle cache write could not be confirmed: %w", errors.Join(e, read))
+				return ref, "", fmt.Errorf("immutable lifecycle cache write could not be confirmed: %w", errors.Join(e, read))
 			}
-			return ref, read
+			return ref, "", read
 		}
 		if !bytes.Equal(raw, got) {
-			return ref, errors.New("immutable lifecycle cache content differs")
+			return ref, "", errors.New("immutable lifecycle cache content differs")
 		}
+		return ref, version, nil
 	}
-	return ref, nil
+	if out == nil {
+		return ref, "", nil
+	}
+	return ref, aws.ToString(out.VersionId), nil
 }
 func (c Cache) ReadRef(ctx context.Context, ref ObjectRef) ([]byte, error) {
+	raw, _, e := c.readRefVersion(ctx, ref)
+	return raw, e
+}
+
+func (c Cache) readRefVersion(ctx context.Context, ref ObjectRef) ([]byte, string, error) {
 	if ref.Key == "" || !hashPattern.MatchString(ref.SHA256) || ref.Bytes < 1 || ref.Bytes > 128<<20 {
-		return nil, errors.New("lifecycle cache reference is invalid")
+		return nil, "", errors.New("lifecycle cache reference is invalid")
 	}
-	raw, e := c.Read(ctx, ref.Key, ref.Bytes)
+	raw, version, e := c.readVersion(ctx, ref.Key, ref.Bytes)
 	if e != nil {
-		return nil, e
+		return nil, "", e
 	}
 	sum := sha256.Sum256(raw)
 	if int64(len(raw)) != ref.Bytes || hex.EncodeToString(sum[:]) != ref.SHA256 {
-		return nil, errors.New("immutable lifecycle cache reference failed integrity")
+		return nil, "", errors.New("immutable lifecycle cache reference failed integrity")
 	}
-	return raw, nil
+	return raw, version, nil
 }
 func (c Catalog) Hydrate(ctx context.Context, pin Candidate) (Candidate, error) {
 	raw, e := c.Cache.ReadRef(ctx, pin.Release)

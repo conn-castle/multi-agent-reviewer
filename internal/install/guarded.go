@@ -395,8 +395,12 @@ func noChanges(reason string) bool {
 
 // ReprepareGuarded is the supported same-target resume boundary after a consumed
 // change set or an automatic rollback. It binds a new pair of plans to current
-// native revisions only after verifying the original protected identities.
-func ReprepareGuarded(ctx context.Context, api GuardedAPI, b Bundle, old GuardedPlan, operation string) (GuardedPlan, error) {
+// native revisions only after verifying the original plan and protected identities.
+// Callers supply newly pinned URLs for verified target bundle template bytes.
+func ReprepareGuarded(ctx context.Context, api GuardedAPI, b Bundle, old GuardedPlan, operation, assetsURL, appURL string) (GuardedPlan, error) {
+	if old.Hash == "" || guardFingerprint(old) != old.Hash {
+		return GuardedPlan{}, errors.New("guarded plan fingerprint mismatch")
+	}
 	current := []StackIdentity{}
 	for _, original := range []StackIdentity{old.Assets, old.App} {
 		stack, e := findStack(ctx, api, original.ID)
@@ -426,5 +430,5 @@ func ReprepareGuarded(ctx context.Context, api GuardedAPI, b Bundle, old Guarded
 		}
 		current = append(current, now)
 	}
-	return PrepareGuarded(ctx, api, b, operation, current[0], current[1], old.AssetsTemplate, old.AppTemplate, old.Role)
+	return PrepareGuarded(ctx, api, b, operation, current[0], current[1], assetsURL, appURL, old.Role)
 }
