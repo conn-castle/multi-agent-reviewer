@@ -38,8 +38,20 @@ all PR CI jobs, including `local-integration` and `CLI upgrades`, without weaken
 checks to merge failures. These names come from the workflows; verify the live
 ruleset when changing required jobs. New PR CI jobs must also be added to the required-check list;
 GitHub does not automatically require newly added jobs. The workflow itself does
-not change repository protection settings. Both jobs run on branch pushes so a
-candidate commit can earn its required checks before a direct `main` update.
+not change repository protection settings.
+
+Only `pull_request` runs earn the required `CLI upgrades` context. Branch pushes
+on every branch use `CLI upgrades (push)`, which is branch qualification, not a
+PR CI job. It is intentionally not required and must not be added to the ruleset:
+requiring it would nullify the human PR exception. It cannot satisfy the required
+PR context. Branch pushes still cannot use a waiver and fail for stale or
+unverified CLIs. Those failures remain visible even when the required PR checks pass.
+`local-integration` still runs on branch pushes under the same required context.
+A branch push alone cannot earn all required checks before a direct `main`
+update. PR freshness evaluates the merge ref; its success does not certify a
+different head tree. Direct updates must still satisfy the strict checks and
+fast-forward protection.
+
 Checks run before publishing any
 release image. No installer or upstream executable runs during freshness checks.
 The release workflow then runs the same `node scripts/qualify.mjs local` gate as

@@ -282,10 +282,20 @@ func (f *preparationReviewFixture) tick() State {
 
 func (f *preparationReviewFixture) until(phase string, limit int) State {
 	f.t.Helper()
+	var last State
 	for range limit {
 		st := f.tick()
+		last = st
 		if st.Operation.Phase == phase {
 			return st
+		}
+	}
+	if o := last.Operation; o != nil {
+		f.t.Logf("last state: revision=%d phase=%q subphase=%q failure=%q prepare-index=%q", last.Revision, o.Phase, o.Subphase, o.Failure, o.Native["prepare-index"])
+		for key, value := range o.Native {
+			if strings.HasPrefix(key, "build-request/") || strings.HasPrefix(key, "build-id/") || strings.HasPrefix(key, "build-launch-tries/") || strings.HasPrefix(key, "build-ended/") || strings.HasPrefix(key, "build-status/") || strings.HasPrefix(key, "build-fenced/") {
+				f.t.Logf("%s=%q", key, value)
+			}
 		}
 	}
 	f.t.Fatalf("did not reach %s within %d ticks", phase, limit)

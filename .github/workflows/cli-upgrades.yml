@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   cli-upgrades:
-    name: CLI upgrades
+    name: ${{ github.event_name == 'pull_request' && 'CLI upgrades' || 'CLI upgrades (push)' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
