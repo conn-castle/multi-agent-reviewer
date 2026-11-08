@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Package browser/internal release metadata from digest-pinned images.
-// This command never uploads artifacts or accesses an AWS account.
+// Native-pin reads use an AWS reader session; this command never uploads artifacts.
 // A failure is one JSON line on stderr: msg release_package_failed, a stable
 // reason, and a MAR-authored detail. Build tools keep their own output.
 import fs from "node:fs";
@@ -82,8 +82,27 @@ export function checkImageParameters(template) {
   }
 }
 
+// Keep build/synth inputs explicit. This limits credential inheritance; code in
+// the same CI job is not sandboxed by these child environments.
+function childEnvironments(env) {
+  const build = Object.fromEntries([
+    "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "SystemRoot", "LANG", "LC_ALL",
+    "GOCACHE", "GOMODCACHE", "GOPATH", "GOPROXY", "GOSUMDB", "GOTOOLCHAIN",
+    "GOFLAGS", "GOPRIVATE", "GONOSUMDB", "GOINSECURE", "GOENV",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+  ].filter(key => env[key] !== undefined).map(key => [key, env[key]]));
+  const pins = { ...build };
+  // AWS_CA_BUNDLE configures TLS, not credential identity, and is pins-only.
+  for (const key of ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_CA_BUNDLE"]) {
+    if (env[key] !== undefined) pins[key] = env[key];
+  }
+  return { build, pins };
+}
+
 function main(args) {
   const values = parseOptions(args);
+  const childEnv = childEnvironments(process.env);
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const out = path.resolve(values.out);
   let text;
@@ -97,16 +116,16 @@ function main(args) {
   // Build ONCE, compute against actual published pins with that exact binary,
   // and retain it for packaging without another Go compilation.
   const worker = values.worker ? path.resolve(values.worker) : path.join(out,"worker");
-  if (!values.worker) run("worker_build_failed","Installation worker build failed","go",["build","-trimpath","-buildvcs=false","-ldflags=-s -w -buildid=","-o",worker,"./cmd/browser-install"],{cwd:root,stdio:"inherit",env:{...process.env,CGO_ENABLED:"0",GOOS:"linux",GOARCH:"amd64"},timeout:240000});
+  if (!values.worker) run("worker_build_failed","Installation worker build failed","go",["build","-trimpath","-buildvcs=false","-ldflags=-s -w -buildid=","-o",worker,"./cmd/browser-install"],{cwd:root,stdio:"inherit",env:{...childEnv.build,CGO_ENABLED:"0",GOOS:"linux",GOARCH:"amd64"},timeout:240000});
   const nativeFile=path.join(out,"native-pins.json");
-  run("native_preparation_failed","Could not compute prepared runtime pins",worker,["internal-native","pins","--images",path.resolve(values.images),"--out",nativeFile],{cwd:root,stdio:"inherit",timeout:28*60*1000});
+  run("native_preparation_failed","Could not compute prepared runtime pins",worker,["internal-native","pins","--images",path.resolve(values.images),"--out",nativeFile],{cwd:root,stdio:"inherit",env:childEnv.pins,timeout:28*60*1000});
   const native=JSON.parse(fs.readFileSync(nativeFile,"utf8"));
   if (targets.some(target=>native.images?.[target]!==images[target])) throw failure("native_inputs_mismatch","Prepared runtimes do not match published bases");
   const assembly = path.join(out, "assembly");
   run("cdk_synth_failed", "CDK synthesis of the release templates failed", process.execPath, ["node_modules/aws-cdk/bin/cdk", "synth",
     "MarAssets", "MultiAgentReviewer", "MultiAgentReviewerLifecycle", "--output", assembly,
     "--no-version-reporting", "--no-path-metadata", "--no-asset-metadata", "--lookups", "false", "--quiet"], {
-    cwd: path.join(root, "infrastructure"), stdio: "inherit",
+    cwd: path.join(root, "infrastructure"), stdio: "inherit", env: childEnv.build,
   });
   const bundle = {
     version: values.version, images, native_worker_sha256:native.worker_sha256, native_tools:native.native_tools, native_recipe:native.native_recipe, prepared_images:native.prepared_images,

@@ -953,7 +953,7 @@ test("real bounded AWS CLI adapter carries owner/condition/checksum and profile 
     else process.env.ARTIFACT_TEST_CALLS = oldFile;
   }
 });
-test("workflow preserves packaging without OIDC and immutable ID lineage into dependency-free publication with failure receipts", () => {
+test("workflow isolates the environment reader session and preserves immutable artifact lineage", () => {
   const require = createRequire(
     new URL("../infrastructure/package.json", import.meta.url),
   );
@@ -965,7 +965,11 @@ test("workflow preserves packaging without OIDC and immutable ID lineage into de
     "package",
     "publish-artifacts",
   ]);
-  assert.equal(w.jobs.package.permissions["id-token"], undefined);
+  assert.equal(w.jobs.package.permissions["id-token"], "write");
+  assert.equal(w.jobs.package.environment, "release-package-reader");
+  // Only the two publisher jobs can mint a tag-form subject. Environment jobs
+  // get an environment-form subject even when triggered by a release tag.
+  assert.deepEqual(Object.entries(w.jobs).filter(([, job]) => job.permissions?.["id-token"] === "write" && !job.environment).map(([name]) => name), ["publish", "publish-artifacts"]);
   assert.equal(w.jobs["publish-artifacts"].permissions["id-token"], "write");
   assert.equal(w.jobs["publish-artifacts"].needs, "package");
   const steps = w.jobs["publish-artifacts"].steps;
@@ -982,6 +986,43 @@ test("workflow preserves packaging without OIDC and immutable ID lineage into de
     "${{ steps.package-artifact.outputs.artifact-id }}",
   );
   const packageSteps = w.jobs.package.steps;
+  const reader = packageSteps.find(s => s.id === "package-reader");
+  assert.equal(reader.uses, "aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739");
+  assert.deepEqual(reader.with, {
+    "role-to-assume": "${{ vars.MAR_ECR_PUBLIC_READER_ROLE }}",
+    "aws-region": "us-east-1", "allowed-account-ids": "555566667777",
+    "role-session-name": "mar-package-${{ github.run_id }}", "role-duration-seconds": 3600,
+    "unset-current-credentials": true, "output-env-credentials": false, "output-credentials": true,
+  });
+  assert.equal(w.jobs.package.env, undefined);
+  const credentialConsumers = packageSteps.filter(s => JSON.stringify(s.env ?? {}).includes("steps.package-reader.outputs."));
+  assert.equal(credentialConsumers.length, 1);
+  const pins = credentialConsumers[0];
+  assert.deepEqual(pins.env, {
+    TAG: "${{ github.ref_name }}",
+    AWS_ACCESS_KEY_ID: "${{ steps.package-reader.outputs.aws-access-key-id }}",
+    AWS_SECRET_ACCESS_KEY: "${{ steps.package-reader.outputs.aws-secret-access-key }}",
+    AWS_SESSION_TOKEN: "${{ steps.package-reader.outputs.aws-session-token }}",
+  });
+  assert.match(pins.run, /^node scripts\/package-release\.mjs [^\n]+\n$/);
+  assert.ok(packageSteps.indexOf(reader) < packageSteps.indexOf(pins));
+  for (const step of packageSteps.filter(s => s !== reader && s !== pins))
+    assert.doesNotMatch(JSON.stringify(step), /steps\.package-reader\.outputs\.|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN/);
+
+  const prepare = packageSteps.filter(s => s.run?.includes("node scripts/publish-public-artifacts.mjs --prepare"));
+  assert.equal(prepare.length, 1);
+  assert.deepEqual(prepare[0].env, { TAG: "${{ github.ref_name }}" });
+  // Exercise the indirect releaseContext dependency with the workflow's TAG.
+  const f = fixture();
+  const prepareEnv = Object.fromEntries(["GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"].map(key => [key, env[key]]));
+  prepareEnv.TAG = prepare[0].env.TAG === "${{ github.ref_name }}" ? env.TAG : prepare[0].env.TAG;
+  const prepareArgs = ["scripts/publish-public-artifacts.mjs", "--prepare", "--browser", path.join(f.directory, "browser"), "--checksums", path.join(f.directory, "checksums.txt"), "--notices", path.join(f.directory, "notices"), "--out", path.join(f.directory, "workflow-prepared")];
+  const prepared = spawnSync(process.execPath, prepareArgs, { env: prepareEnv, encoding: "utf8", timeout: 30_000 });
+  assert.equal(prepared.status, 0, prepared.stderr);
+  const missingTag = spawnSync(process.execPath, [...prepareArgs.slice(0, -1), path.join(f.directory, "missing-tag")], { env: { ...prepareEnv, TAG: undefined }, encoding: "utf8", timeout: 30_000 });
+  assert.equal(missingTag.status, 1);
+  assert.match(missingTag.stderr, /Release requires the exact repository, tag, revision and workflow run/);
+
   const originals = packageSteps.find((s) => s.id === "package-artifact");
   assert.ok(originals.uses.startsWith("actions/upload-artifact@"));
   // A second upload path in originals changes the archive's common ancestor

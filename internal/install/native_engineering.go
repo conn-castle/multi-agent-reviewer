@@ -16,6 +16,8 @@ import (
 	"path"
 	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -181,8 +183,22 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 			}
 			alias = a
 		}
+		accessKey, secretKey, sessionToken := os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"), os.Getenv("AWS_SESSION_TOKEN")
+		if strings.TrimSpace(accessKey) == "" || strings.TrimSpace(secretKey) == "" || strings.TrimSpace(sessionToken) == "" {
+			return fail("aws_reader_session_required", "export nonblank AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN for an already-assumed ECR Public reader session", ctx.Err())
+		}
+		cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion("us-east-1"),
+			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, sessionToken)),
+			config.WithSharedConfigFiles([]string{}), config.WithSharedCredentialsFiles([]string{}))
+		if err != nil {
+			return fail("aws_config_unavailable", "load AWS credentials for ECR Public native-pin reads", err)
+		}
+		sourceAuth, err := publicECRAuthenticator(ctx, cfg)
+		if err != nil {
+			return err
+		}
 		for _, p := range NativeTargets {
-			img, err := readImage(ctx, bases[p], authn.Anonymous)
+			img, err := readImage(ctx, bases[p], sourceAuth)
 			if err != nil {
 				return err
 			}

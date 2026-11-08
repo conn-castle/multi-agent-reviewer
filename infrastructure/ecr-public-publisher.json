@@ -165,6 +165,49 @@
         ]
       }
     },
+    "PackageReaderRole": {
+      "Type": "AWS::IAM::Role",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "RoleName": "MarECRPublicPackageReader",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": { "Federated": { "Ref": "GitHubOIDC" } },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+                  "token.actions.githubusercontent.com:sub": "repo:conn-castle@256624241/multi-agent-reviewer@1355324347:environment:release-package-reader"
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "ReadPublicBases",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecr-public:GetAuthorizationToken",
+                    "sts:GetServiceBearerToken"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
     "GitHubOIDC": {
       "Type": "AWS::IAM::OIDCProvider",
       "DeletionPolicy": "Retain",
@@ -281,6 +324,9 @@
     }
   },
   "Outputs": {
+    "PackageReaderRoleArn": {
+      "Value": { "Fn::GetAtt": ["PackageReaderRole", "Arn"] }
+    },
     "PublisherRoleArn": { "Value": { "Fn::GetAtt": ["PublisherRole", "Arn"] } },
     "AliasVerification": {
       "Value": "Read DescribeRegistries in account 555566667777; configure its actual ACTIVE alias as MAR_ECR_PUBLIC_ALIAS. No alias is asserted by this template."

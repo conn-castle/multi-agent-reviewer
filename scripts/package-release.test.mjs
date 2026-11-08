@@ -18,7 +18,7 @@ const ciEnv = { GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "2", GITHUB_REF: "refs/
 
 // Runs the packaging command as the release workflow does. The failing cases
 // stop at validation before synthesis, so no CDK or Go build runs.
-function packageRelease(t, { version = "v1.2.3", images = valid, out } = {}) {
+function packageRelease(t, { version = "v1.2.3", images = valid, out, environment = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mar-package-release-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const imagesFile = path.join(dir, "images.json");
@@ -36,9 +36,89 @@ const images=JSON.parse(fs.readFileSync(arg('--images')));
 fs.writeFileSync(arg('--out'),JSON.stringify({images,native_tools:${JSON.stringify(inventory)},native_recipe:${JSON.stringify(recipe)},worker_sha256:crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex'),prepared_images:Object.fromEntries(['codex','claude','antigravity','grok','muse'].map(p=>[p,'sha256:'+'b'.repeat(64)]))}));
 `,{mode:0o755});
   const result = spawnSync(process.execPath, [script, "--worker",worker, "--version", version, "--images", imagesFile, "--out", outDir],
-    { encoding: "utf8", env: { ...process.env, ...ciEnv } });
+    { encoding: "utf8", env: { ...process.env, ...ciEnv, ...environment } });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr, outDir, worker };
 }
+
+// Run real child processes in a tiny checkout. The CDK fixture records its
+// environment and deliberately stops before template assembly; the existing
+// packaging test below exercises successful synthesis and the original format.
+test("build and synth omit credentials while pins receives only the reader session", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mar-package-environments-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const scripts = path.join(dir, "scripts"), bin = path.join(dir, "bin");
+  const cdk = path.join(dir, "infrastructure/node_modules/aws-cdk/bin");
+  for (const directory of [scripts, bin, cdk]) fs.mkdirSync(directory, { recursive: true });
+  for (const name of ["package-release.mjs", "browser-bootstrap.mjs"])
+    fs.copyFileSync(new URL(name, import.meta.url), path.join(scripts, name));
+  const observations = path.join(dir, "observations.jsonl");
+  const record = `const fs=require('node:fs');const record=stage=>fs.appendFileSync(${JSON.stringify(observations)},JSON.stringify({stage,env:process.env,args:process.argv.slice(2)})+'\\n');`;
+  const worker = path.join(dir, "fixture-worker.cjs");
+  fs.writeFileSync(worker, `#!${process.execPath}
+${record}
+record('pins');
+const a=process.argv.slice(2),arg=n=>a[a.indexOf(n)+1];
+fs.writeFileSync(arg('--out'),JSON.stringify({images:JSON.parse(fs.readFileSync(arg('--images')))}));
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "go"), `#!${process.execPath}
+${record}
+record('build');
+fs.copyFileSync(${JSON.stringify(worker)},process.argv[process.argv.indexOf('-o')+1]);
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(cdk, "cdk"), `${record}
+record('synth');process.exit(42);`);
+  const images = path.join(dir, "images.json");
+  fs.writeFileSync(images, JSON.stringify(valid));
+  const session = { AWS_ACCESS_KEY_ID: "synthetic-reader", AWS_SECRET_ACCESS_KEY: "synthetic-secret", AWS_SESSION_TOKEN: "synthetic-session" };
+  const caFile = path.join(dir, "fixture-ca.pem");
+  fs.writeFileSync(caFile, "");
+  const networkAndBuild = {
+    HTTP_PROXY: "http://synthetic-proxy-user:synthetic-proxy-password@proxy.invalid:8080",
+    HTTPS_PROXY: "http://proxy.invalid:8080", NO_PROXY: "localhost,127.0.0.1",
+    http_proxy: "http://proxy.invalid:8080", https_proxy: "http://proxy.invalid:8080", no_proxy: "localhost",
+    SSL_CERT_FILE: caFile, SSL_CERT_DIR: dir, NODE_EXTRA_CA_CERTS: caFile,
+    GOFLAGS: "-mod=readonly", GOPRIVATE: "private.example.test", GONOSUMDB: "private.example.test",
+    GOINSECURE: "insecure.example.test", GOENV: "off",
+  };
+  // Do not inherit real parent proxy credentials into recorded observations.
+  const parentEnv = {
+    ...ciEnv, ...session, ...networkAndBuild, PATH: bin + path.delimiter + process.env.PATH, HOME: dir,
+    AWS_CA_BUNDLE: caFile, npm_config_registry_token: "synthetic-npm-token",
+    AWS_REGION: "eu-west-1", AWS_PROFILE: "unrelated-profile", AWS_CONFIG_FILE: "/unrelated/config",
+    AWS_SHARED_CREDENTIALS_FILE: "/unrelated/credentials", AWS_ROLE_ARN: "unrelated-role",
+    AWS_WEB_IDENTITY_TOKEN_FILE: "/unrelated/token", AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://invalid",
+    AWS_ENDPOINT_URL: "http://invalid", AWS_FUTURE_CREDENTIAL_SETTING: "unrelated",
+    ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.invalid", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "synthetic-oidc",
+    GH_TOKEN: "synthetic-github", GITHUB_TOKEN: "synthetic-github", NODE_OPTIONS: "--no-warnings",
+    UNRELATED_SERVICE_TOKEN: "synthetic-unrelated-token",
+  };
+  for (const suppliedWorker of [false, true]) {
+    fs.writeFileSync(observations, "");
+    const result = spawnSync(process.execPath, [path.join(scripts, "package-release.mjs"),
+      ...(suppliedWorker ? ["--worker", worker] : []), "--version", "v1.2.3", "--images", images,
+      "--out", path.join(dir, suppliedWorker ? "supplied" : "built")],
+      { encoding: "utf8", env: parentEnv, timeout: 30_000 });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(failureRecord(result).reason, "cdk_synth_failed");
+    const children = fs.readFileSync(observations, "utf8").trim().split("\n").map(JSON.parse);
+    assert.deepEqual(children.map(child => child.stage), suppliedWorker ? ["pins", "synth"] : ["build", "pins", "synth"]);
+    for (const { stage, env, args } of children) {
+      assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith("AWS_"))), stage === "pins" ? { ...session, AWS_CA_BUNDLE: caFile } : {}, stage);
+      assert.deepEqual(Object.keys(env).filter(key => key.startsWith("ACTIONS_") || key.startsWith("GITHUB_") || key === "GH_TOKEN" || key === "NODE_OPTIONS" || key.startsWith("npm_config_")), [], stage);
+      assert.equal(env.UNRELATED_SERVICE_TOKEN, undefined, stage + " unrelated secret inheritance");
+      assert.equal(env.PATH, parentEnv.PATH);
+      for (const [key, value] of Object.entries(networkAndBuild)) assert.equal(env[key], value, stage + " " + key);
+      for (const secret of [...Object.values(session), "synthetic-oidc", "synthetic-github", "synthetic-npm-token", "synthetic-proxy-password", "synthetic-unrelated-token"]) {
+        assert.equal(JSON.stringify(args).includes(secret), false, stage + " argument disclosure");
+        assert.equal((result.stdout + result.stderr).includes(secret), false, stage + " log disclosure");
+      }
+    }
+    const native = fs.readFileSync(path.join(dir, suppliedWorker ? "supplied" : "built", "native-pins.json"), "utf8");
+    for (const secret of Object.values(session)) assert.equal(native.includes(secret), false, "native-pin provenance contains credentials");
+    const pins = children.find(child => child.stage === "pins");
+    assert.deepEqual(pins.args.slice(0, 2), ["internal-native", "pins"]);
+  }
+});
 
 // The failure is one correlated JSON record: stable reason, MAR detail.
 function failureRecord(result) {
@@ -145,8 +225,14 @@ test("release targets are the stack's image targets", () => {
 test("packages browser metadata and matching checksums without public CLI archives", { timeout: 20 * 60_000 }, t => {
   const cdk = fileURLToPath(new URL("../infrastructure/node_modules/aws-cdk/bin/cdk", import.meta.url));
   assert.ok(fs.existsSync(cdk), "infrastructure dependencies are missing; run npm ci --prefix infrastructure first");
-  const result = packageRelease(t);
+  const session = { AWS_ACCESS_KEY_ID: "synthetic-reader", AWS_SECRET_ACCESS_KEY: "synthetic-secret", AWS_SESSION_TOKEN: "synthetic-session" };
+  const result = packageRelease(t, { environment: session });
   assert.equal(result.status, 0, result.stderr);
+  for (const secret of Object.values(session)) {
+    assert.equal((result.stdout + result.stderr).includes(secret), false, "credential in logs");
+    for (const name of ["release.json", "native-pins.json"])
+      assert.equal(fs.readFileSync(path.join(result.outDir, name), "utf8").includes(secret), false, "credential in " + name);
+  }
   assert.match(result.stdout, /Release metadata and checksums: /);
   const bundle = JSON.parse(fs.readFileSync(path.join(result.outDir, "release.json"), "utf8"));
   assert.equal(bundle.version, "v1.2.3");

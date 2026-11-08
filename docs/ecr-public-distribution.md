@@ -66,6 +66,49 @@ uses OIDC, with no long-lived AWS keys. The AWS credentials action is pinned to
 commit `8e892652a41b1e9ca2f311aa8742dfd36271f739`, verified against upstream during
 implementation (2026-10-28 UTC).
 
+The package job uses the separate retained `MarECRPublicPackageReader` role,
+added by this template, with only `ecr-public:GetAuthorizationToken` and
+`sts:GetServiceBearerToken`. It cannot push images, write S3 artifacts or mutate
+infrastructure. Its trust uses `StringEquals` for audience `sts.amazonaws.com`
+and the exact immutable environment subject
+`repo:conn-castle@256624241/multi-agent-reviewer@1355324347:environment:release-package-reader`.
+That subject cannot match the existing publisher's tag-form trust; the publisher
+role, its grants and all preexisting resources remain unchanged.
+
+Before using this workflow, the owner must create the GitHub environment
+`release-package-reader` and restrict its deployment policy to `v*` tags, inspect
+and deploy the additive reader-role change without replacing existing resources,
+and configure `MAR_ECR_PUBLIC_READER_ROLE` from `PackageReaderRoleArn`.
+Referencing an unconfigured environment may automatically create it without
+protections. These are setup prerequisites, not actions performed by this code
+change. Verify the actual minted environment subject and assumed reader role
+before a live release; retained API subject settings and offline tests do not
+establish that live proof.
+
+The pinned credential action supports `output-env-credentials: false` with
+`output-credentials: true`. Only the `package-release.mjs` invocation consumes
+those outputs; subsequent Go/Node artifact packaging and draft creation do not
+inherit that session through `GITHUB_ENV`. The Go build and CDK synthesis children
+receive an explicit environment allowlist; only the native-pin child additionally
+receives the reader access key, secret and session token. For local release
+packaging, export that already-assumed session as `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. All three must be nonblank;
+canonical image validation precedes that check and AWS configuration loading.
+Pins bind an explicit static credentials provider to that session, so forwarded
+`HOME` cannot select default-profile, SSO, web-identity, container or IMDS
+credentials. Shared AWS config and credentials files are explicitly ignored,
+so `HOME` cannot redirect the signed authorization request or supply TLS settings.
+The explicit `AWS_CA_BUNDLE` environment input remains supported. Profile
+selection and role/OIDC configuration variables are not forwarded. Common proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and
+lowercase forms), `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, and Go
+settings `GOFLAGS`, `GOPRIVATE`, `GONOSUMDB`, `GOINSECURE`, `GOENV` are preserved.
+`AWS_CA_BUNDLE` is a pins-only TLS setting, not a credential selector. Arbitrary
+`npm_config_*` values, which can contain tokens, are not forwarded. None of
+these children receives the runner's OIDC request inputs. This reduces credential inheritance, not access by
+malicious code in the same job: all package-job steps have OIDC minting capability,
+limited by the dedicated environment subject's reader trust. Review environment
+jobs alongside every tag job capable of requesting OIDC.
+
 ECR Public login requires both `ecr-public:GetAuthorizationToken` and
 `sts:GetServiceBearerToken`. The bearer dependency allows `Resource: "*"` without
 requiring caller service context, following the [AWS bearer-token policy example](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_bearer.html)
@@ -173,7 +216,11 @@ manifest digests into the original Bundle ID. Management always uses its
 unchanged public base digest. No prepared runtime is assigned a public URL.
 
 Packaging builds one Linux/amd64 worker, executes its internal native-pin mode
-against the actual published bases, and constructs the release with those pins.
+against the actual published bases using authenticated ECR Public reads, and
+constructs the release with those pins. Canonical image input validation precedes
+AWS credential loading and authorization in us-east-1. Credential/token failures
+stop without anonymous fallback or a successful native-pin output. Local daemon
+preparation remains credential-free.
 `package-browser-release --worker <that binary>` verifies the worker hash and
 copies it without rebuilding. Local image qualification runs the same assembler
 against its exact local bases and verifies Docker config/rootfs transport
@@ -247,8 +294,9 @@ object calls. Release mode also requires the exact tagged source/run and
 `releases/*`, plus DescribeStacks on the exact publisher stack. It has no bucket
 list, delete, policy or distribution mutation permissions.
 
-The package job remains without AWS credentials or OIDC permission. After native
-preparation and the canonical Go packager, the offline `--prepare` operation
+The package job obtains only the dedicated reader session described above for
+native-pin computation. After native preparation and the canonical Go packager,
+the offline `--prepare` operation
 copies exactly these nine original files into a new package:
 
 - `worker`, `release.json`, `manifest.json`, `compatibility.json`, `checksums.txt`;

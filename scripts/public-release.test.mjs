@@ -64,6 +64,7 @@ test('canonical infrastructure has observed immutable repository subject and onl
   assert.deepEqual(Object.fromEntries(Object.entries(template.Resources).map(([name, resource]) => [name, resource.Type])), {
     ...Object.fromEntries(targets.map((_, i) => [`Repository${i}`, 'AWS::ECR::PublicRepository'])),
     PublisherRole: 'AWS::IAM::Role',
+    PackageReaderRole: 'AWS::IAM::Role',
     GitHubOIDC: 'AWS::IAM::OIDCProvider',
     ArtifactBucket: 'AWS::S3::Bucket',
     ArtifactOAC: 'AWS::CloudFront::OriginAccessControl',
@@ -110,6 +111,32 @@ test('canonical infrastructure has observed immutable repository subject and onl
     Resource: targets.map(t => `arn:aws:ecr-public::555566667777:repository/mar/${t}`),
   });
   assert.doesNotMatch(JSON.stringify(role), /CreateRepository|Delete|SetRepositoryPolicy|job_workflow_ref/);
+});
+
+test('package reader trusts only the immutable environment subject and grants token reads only', () => {
+  const template = JSON.parse(fs.readFileSync('infrastructure/ecr-public-publisher.json', 'utf8'));
+  const subject = 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:environment:release-package-reader';
+  assert.deepEqual(template.Resources.PackageReaderRole, {
+    Type: 'AWS::IAM::Role', DeletionPolicy: 'Retain', UpdateReplacePolicy: 'Retain',
+    Properties: {
+      RoleName: 'MarECRPublicPackageReader', MaxSessionDuration: 3600,
+      AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [{
+        Effect: 'Allow', Principal: { Federated: { Ref: 'GitHubOIDC' } }, Action: 'sts:AssumeRoleWithWebIdentity',
+        Condition: { StringEquals: {
+          'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+          'token.actions.githubusercontent.com:sub': subject,
+        } },
+      }] },
+      Policies: [{ PolicyName: 'ReadPublicBases', PolicyDocument: { Version: '2012-10-17', Statement: [{
+        Effect: 'Allow', Action: ['ecr-public:GetAuthorizationToken', 'sts:GetServiceBearerToken'], Resource: '*',
+      }] } }],
+    },
+  });
+  assert.deepEqual(template.Outputs.PackageReaderRoleArn.Value, { 'Fn::GetAtt': ['PackageReaderRole', 'Arn'] });
+  const publisherSubject = template.Resources.PublisherRole.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringLike['token.actions.githubusercontent.com:sub'];
+  const pattern = new RegExp('^' + publisherSubject.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*') + '$');
+  assert.equal(pattern.test(subject), false, 'environment reader can assume publisher');
+  assert.equal(pattern.test('repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v1.2.3'), true);
 });
 
 test('read-only publisher probe retains complete actual-role inventories and rejects unknown identity or incomplete reads', () => {
