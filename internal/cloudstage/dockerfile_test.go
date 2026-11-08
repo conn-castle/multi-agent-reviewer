@@ -58,7 +58,7 @@ func TestGrokRuntimeHelpers(t *testing.T) {
 	if image == "" {
 		t.Skip("MAR_GROK_IMAGE must name a built candidate Grok image")
 	}
-	helper, err := filepath.Abs("testdata/grok-1.0.70/host.py")
+	helper, err := filepath.Abs("testdata/grok-1.0.77/host.py")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,9 +71,9 @@ func TestGrokRuntimeHelpers(t *testing.T) {
 		"--entrypoint", "python3", image, "-")
 	cmd.Stdin = strings.NewReader(`import errno, json, os, pathlib, re, stat, subprocess
 assert os.getuid() == 65532
-assert os.environ['MAR_NATIVE_VERSION'] == 'grok-1.0.70', 'Recapture the vendor helper when upgrading Grok'
+assert os.environ['MAR_NATIVE_VERSION'] == 'grok-1.0.77', 'Recapture the vendor helper when upgrading Grok'
 version = subprocess.check_output(['grok', '--version'], text=True).strip()
-assert re.search(r'\b1\.0\.70\b', version), version
+assert re.search(r'\b1\.0\.77\b', version), version
 assert not os.environ.get('USER') and not os.environ.get('USERNAME')
 try:
     pathlib.Path('/opt/mar/root-write-probe').write_text('must fail')

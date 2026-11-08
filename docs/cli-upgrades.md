@@ -60,7 +60,19 @@ that the required checks run as parallel parts, without skipping any part, and r
 `release-qualification` workflow artifact.
 
 Pins and checksums remain explicit in `docker/Dockerfile` and `internal/install/native-tools.json`; runtime auto-updates
-stay disabled. Update related CI tool pins when changing Agent Layer. Qualify
+stay disabled. Verify vendor-published integrity where available (Codex npm
+SHA-512, Claude platform SHA-256, Antigravity updater SHA-512, and Muse artifact
+checksum), and compute the inventory SHA-256 from the actual downloaded bytes.
+Grok has no vendor-published checksum in this flow; its inventory SHA-256 is
+computed from the official download. Check archive layout and measured sizes
+against the existing download, extraction and file-count limits.
+
+Keep native qualification tests bound to the upgraded versions. Grok helper
+fixtures require a real capture with matching binary and helper provenance; an
+existing capture can be reused when the official binary bytes are unchanged.
+Matching helper bytes alone do not establish provenance.
+
+Update related CI tool pins when changing Agent Layer. Qualify
 updated commands and images before shipping; a fresh version is not proof that
 a native defect is fixed.
 
