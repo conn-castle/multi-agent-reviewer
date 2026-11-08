@@ -176,11 +176,33 @@ diagnostics, qualification, CLI-freshness and release-packaging tests
 The release-packaging tests include a real packaging run (CDK synthesis and
 internal browser worker compilation), so run `npm ci --prefix infrastructure` first; the test
 fails with that instruction when the dependencies are missing.
-The ordinary PR/push Tests workflow installs the checksum-pinned Agent Layer CLI
-and the infrastructure dependencies, lints the workflows with checksum-pinned
-actionlint v1.7.12 (a step in the `local-integration` job, not a separate
-job). That workflow builds five images (`trusted` plus four provider bases) and
-supplies them externally to `node scripts/qualify.mjs local`; it does not use
+The Tests workflow runs once for each pushed branch head; a PR's required checks
+come from the push run of its head, because the strict ruleset merges only heads
+that contain `main`. It runs the same qualification as parallel
+parts on separate runners: `node scripts/qualify.mjs local --part <name>`, where
+the `parts` table in `scripts/qualify.mjs` assigns every local step and Go
+package to exactly one part (Go packages not named by a part run in `go`).
+Its `changes` job runs `node scripts/qualify.mjs plan`. On `main` that selects
+every part. Elsewhere `plan --base origin/main` selects the parts whose inputs
+differ from the branch's merge base with `main`, using the `scopes` table:
+documentation and agent configuration select no part, `website/` and
+`amplify.yml` select `website` and `browser`, `browser-tests/` selects
+`browser`, `infrastructure/` selects `scripts`, and any other path selects every
+part. A Go file, a Go module file (`go.mod`, `go.sum`, `go.work`), or a path in
+or below a directory holding a Go file selects every part even inside those areas, because Go discovers packages and embedded files
+anywhere. A change to `scripts/qualify.mjs` or the Tests workflow also selects
+every part, whatever the scopes say. Part jobs the plan does not select are skipped.
+Services start on each runner that needs them. The required `local-integration`
+job fails unless the plan and every planned part job succeeded, unplanned jobs
+were skipped, and `node scripts/qualify.mjs combine --base <merge base>`
+recomputes the plan and proves the reports qualified this candidate, ran exactly
+the planned parts and, when Go parts ran, every Go package exactly once. Plain
+`local` and release validation still run every part. Each
+job installs what its part needs (the checksum-pinned Agent Layer CLI for Go
+tests, infrastructure dependencies for packaging); the `scripts` job also lints
+the workflows with checksum-pinned actionlint v1.7.12. The `native-cloudstage`
+and `native-reviewer` jobs build the five images (`trusted` plus four provider
+bases) they consume and supply them externally to their parts; they do not use
 `qualify-images.mjs` to retire those tags. Release validation runs the default
 `node scripts/qualify-images.mjs` wrapper, which builds the same five images and
 owns their temporary image lifetime. Both paths run the shared
@@ -318,7 +340,11 @@ artifacts. The local `go.log` is raw `go test -json` output, and the `go` step i
 step that could not be started records its spawn `error` code. A failed run
 records `failure: {reason, message}`, where `reason` is `missing_prerequisite`,
 `step_failed`, `spawn_error`, `candidate_unidentified`, `candidate_changed`, or
-`internal_error` for an unexpected script fault. The script rejects candidate changes during a run. Do not delete
+`internal_error` for an unexpected script fault. The script rejects candidate changes during a run.
+The candidate is the tracked files plus untracked, non-ignored files inside a
+tracked top-level directory or reachable by Go; other untracked paths (such as
+root-level editor or IDE state) and nested repositories are excluded, so stage a
+new top-level input before qualifying it. Do not delete
 evidence automatically or describe results from an older candidate as current.
 The script does not automatically clean up containers or test data.
 

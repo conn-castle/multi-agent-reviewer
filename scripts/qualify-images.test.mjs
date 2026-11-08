@@ -605,51 +605,160 @@ CMD ["/unused"]
     for(const run of f.runs) assert.equal(docker(['image','ls','--quiet','--filter','label='+ownerLabel+'='+run.report.owner]),'','fixture images must not accumulate');
   });
 
-// Hosted CI supplies externally built images to qualify.mjs instead of using
-// the wrapper. Keep trusted in that same required job and pass its loaded ID.
-test('required local integration builds trusted with scoped cache retirement and an immutable consumer input',()=>{
+// Hosted CI supplies externally built images to qualify.mjs parts instead of
+// using the wrapper. Every image job verifies the RDS pin before its builds;
+// trusted builds in the native-cloudstage part, which receives its loaded ID.
+test('hosted image jobs verify RDS first, retire build cache after their builds, export each cache scope once and pass trusted immutably',()=>{
   const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
   const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
-  const job=workflow.jobs['local-integration'];
-  assert.ok(job,'required local-integration job must exist');
-  const steps=job.steps;
-  assert.equal(job.env.MAR_TRUSTED_IMAGE,'mar-trusted-qualification:ci');
-  const builds=steps.filter(step=>step.uses?.startsWith('docker/build-push-action@'));
-  const trustedBuilds=builds.filter(step=>step.with.target==='trusted');
-  assert.equal(trustedBuilds.length,1);
-  const trusted=trustedBuilds[0],codex=builds.find(step=>step.with.target==='codex');
-  assert.equal(trusted['continue-on-error'],undefined);
-  assert.equal(trusted.if,undefined);
-  assert.equal(trusted.uses,codex.uses);
-  for(const key of ['context','file','platforms','load']) assert.equal(trusted.with[key],codex.with[key]);
-  assert.equal(trusted.with.load,true);
-  const checks=steps.filter(step=>step.run?.includes('node scripts/check-rds-ca.mjs'));
-  assert.equal(checks.length,1);
-  const check=checks[0];
-  assert.equal(check.if,undefined);
-  assert.equal(check['continue-on-error'],undefined);
-  assert.ok(check['timeout-minutes']<=2);
-  assert.equal(check.run,'timeout -k 5s 45s node scripts/check-rds-ca.mjs');
-  assert.ok(builds.every(build=>steps.indexOf(check)<steps.indexOf(build)),'fresh verification must precede every image build');
-  for(const build of builds) {
-    assert.equal(build.with['no-cache'],undefined,'global cache bypass is not required');
-    assert.equal(build.with['no-cache-filters'],undefined,'all builds retain caching');
+  const required=workflow.jobs['local-integration'];
+  assert.ok(required,'required local-integration job must exist');
+  assert.equal(required.if,'always()');
+  const imageJobs=Object.entries(workflow.jobs).filter(([,job])=>job.steps.some(step=>step.uses?.startsWith('docker/build-push-action@')));
+  assert.deepEqual(imageJobs.map(([name])=>name).sort(),['native-cloudstage','native-reviewer']);
+  for(const name of imageJobs.map(([name])=>name)) assert.ok(required.needs.includes(name),name+' must gate local-integration');
+  const exporters={}, retirementRuns=new Set();
+  let trusted, trustedJob;
+  for(const [name,job] of imageJobs) {
+    const steps=job.steps;
+    const builds=steps.filter(step=>step.uses?.startsWith('docker/build-push-action@'));
+    const checks=steps.filter(step=>step.run?.includes('node scripts/check-rds-ca.mjs'));
+    assert.equal(checks.length,1,name);
+    const check=checks[0];
+    assert.equal(check.if,undefined);
+    assert.equal(check['continue-on-error'],undefined);
+    assert.ok(check['timeout-minutes']<=2);
+    assert.equal(check.run,'timeout -k 5s 45s node scripts/check-rds-ca.mjs');
+    assert.ok(builds.every(build=>steps.indexOf(check)<steps.indexOf(build)),'fresh verification must precede every image build');
+    const builder=steps.find(step=>step.uses?.startsWith('docker/setup-buildx-action@'));
+    const codex=builds.find(step=>step.with.target==='codex');
+    // Targets share the build and runtime stages: later builds reuse the
+    // builder cache, which is reclaimed once after the last build.
+    const retirements=steps.filter(step=>step.run?.includes('docker buildx prune'));
+    assert.equal(retirements.length,1,name);
+    const retirement=retirements[0];
+    assert.equal(steps.indexOf(retirement),steps.indexOf(builds.at(-1))+1);
+    assert.deepEqual(retirement.env,{QUALIFICATION_BUILDER:'${{ steps.'+builder.id+'.outputs.name }}'});
+    assert.ok(retirement['timeout-minutes']<=5);
+    retirementRuns.add(retirement.run);
+    for(const build of builds) {
+      assert.equal(build['continue-on-error'],undefined);
+      assert.equal(build.if,undefined);
+      assert.equal(build.uses,codex.uses);
+      for(const key of ['context','file','platforms','load']) assert.equal(build.with[key],codex.with[key]);
+      assert.equal(build.with.load,true);
+      assert.equal(build.with['no-cache'],undefined,'global cache bypass is not required');
+      assert.equal(build.with['no-cache-filters'],undefined,'all builds retain caching');
+      assert.ok(build.with['cache-from'].includes('type=gha,scope=qualification-'+build.with.target));
+      if(build.with['cache-to']) {
+        assert.equal(exporters[build.with.target],undefined,'one job exports each cache scope');
+        exporters[build.with.target]=build.with['cache-to'];
+      }
+      if(build.with.target==='trusted') { trusted=build;trustedJob=job; }
+    }
+    const prepare=steps.findIndex(step=>step.run?.includes('internal-native prepare-local'));
+    assert.ok(steps.indexOf(retirement)<prepare,'preparation follows every build and the cache retirement');
+    const consumer=steps.find(step=>step.run?.includes('node scripts/qualify.mjs local --part '+name));
+    assert.ok(steps.indexOf(consumer)>prepare);
   }
+  assert.equal(retirementRuns.size,1,'image jobs share one retirement command');
+  assert.deepEqual(Object.keys(exporters).sort(),['antigravity','codex','grok','muse','trusted']);
+  for(const target of Object.keys(exporters)) assert.equal(exporters[target],exporters.codex.replaceAll('qualification-codex','qualification-'+target));
+  assert.equal(trustedJob,workflow.jobs['native-cloudstage']);
+  assert.equal(trustedJob.env.MAR_TRUSTED_IMAGE,'mar-trusted-qualification:ci');
   assert.equal(trusted.with.tags,'${{ env.MAR_TRUSTED_IMAGE }}');
-  assert.equal(trusted.with['cache-to'],codex.with['cache-to'].replaceAll('qualification-codex','qualification-trusted'));
   assert.deepEqual(trusted.with['cache-from'].trim().split('\n'),['type=gha,scope=qualification-trusted','type=gha,scope=qualification-codex']);
-  const trustedIndex=steps.indexOf(trusted),retirement=steps[trustedIndex+1];
-  const existingRetirement=steps[steps.indexOf(codex)+1];
-  assert.equal(retirement.run,existingRetirement.run);
-  assert.deepEqual(retirement.env,existingRetirement.env);
-  assert.equal(retirement['timeout-minutes'],existingRetirement['timeout-minutes']);
-  const builder=steps.find(step=>step.uses?.startsWith('docker/setup-buildx-action@'));
-  assert.deepEqual(retirement.env,{QUALIFICATION_BUILDER:'${{ steps.'+builder.id+'.outputs.name }}'});
-  const muse=builds.find(build=>build.with.target==='muse'),museRetirement=steps[steps.indexOf(muse)+1];
-  assert.equal(museRetirement.run,retirement.run);
-  assert.ok(steps.indexOf(museRetirement)<trustedIndex);
-  assert.ok(trustedIndex+1<steps.findIndex(step=>step.run?.includes('internal-native prepare-local')));
-  const consumer=steps.find(step=>step.run?.includes('node scripts/qualify.mjs local'));
+  const consumer=trustedJob.steps.find(step=>step.run?.includes('node scripts/qualify.mjs local --part native-cloudstage'));
   assert.equal(consumer.env.MAR_TRUSTED_IMAGE,'${{ steps.'+trusted.id+'.outputs.imageid }}');
-  assert.match(consumer.run,/node scripts\/qualify\.mjs local/);
+});
+
+// Each qualify.mjs part runs in its own job, which local-integration requires.
+test('hosted local-integration requires the plan and every planned qualification part job and combines their reports',()=>{
+  const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
+  const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
+  const usage=spawnSync(process.execPath,[join(root,'scripts/qualify.mjs'),'unknown'],{encoding:'utf8'}).stderr;
+  const parts=usage.match(/local \[--part ([^\]]+)\]/)[1].split('|');
+  const partJobs=Object.entries(workflow.jobs).flatMap(([name,job])=>job.steps.flatMap(step=>[...(step.run ?? '').matchAll(/node scripts\/qualify\.mjs local --part (\S+)/g)].map(match=>({name,part:match[1]}))));
+  assert.deepEqual(partJobs.map(({part})=>part).sort(),[...parts].sort(),'every part runs in exactly one job');
+  for(const {name,part} of partJobs) {
+    assert.equal(name,part,'a part job is named after its part');
+    assert.equal(workflow.jobs[name].needs,'changes');
+    assert.equal(workflow.jobs[name].if,"contains(fromJSON(needs.changes.outputs.parts), '"+part+"')",'a part job runs exactly when planned');
+  }
+  const plan=workflow.jobs.changes.steps.find(step=>step.id==='plan');
+  assert.match(plan.run,/refs\/heads\/main[\s\S]*qualify\.mjs plan\)[\s\S]*qualify\.mjs plan --base origin\/main\)/,'main plans every part and branches plan against main');
+  assert.equal(workflow.jobs.changes.outputs.parts,'${{ steps.plan.outputs.parts }}');
+  assert.ok(workflow.jobs.changes.steps[0].with['fetch-depth']===0,'planning needs the merge base');
+  const required=workflow.jobs['local-integration'];
+  assert.deepEqual([...required.needs].sort(),Object.keys(workflow.jobs).filter(name=>name!=='local-integration').sort());
+  assert.equal(required.if,'always()');
+  const combine=required.steps.find(step=>step.run?.includes('node scripts/qualify.mjs combine'));
+  assert.equal(combine.env.BASE,'${{ needs.changes.outputs.base }}','combine recomputes the plan from the same base');
+  assert.ok(required.steps.find(step=>step.uses?.startsWith('actions/checkout@')).with['fetch-depth']===0);
+  assert.deepEqual(Object.keys(workflow.on),['push'],'one run per pushed head');
+});
+
+// Runs the real gate step with the needs context GitHub would supply.
+test('local-integration passes only when the plan and exactly the planned jobs succeed and the rest were skipped',()=>{
+  const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
+  const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
+  const gate=workflow.jobs['local-integration'].steps[0];
+  assert.equal(gate.env.NEEDS,'${{ toJSON(needs) }}');
+  const parts=workflow.jobs['local-integration'].needs.filter(name=>name!=='changes');
+  const run=(planned,results,changes='success')=>spawnSync('bash',['-e','-c',gate.run],{encoding:'utf8',env:{...process.env,NEEDS:JSON.stringify({
+    changes:{result:changes,outputs:changes==='success' ? {parts:JSON.stringify(planned)} : {}},
+    ...Object.fromEntries(parts.map(name=>[name,{result:results[name] ?? (planned.includes(name) ? 'success' : 'skipped'),outputs:{}}])),
+  })}}).status;
+  assert.equal(run(parts,{}),0,'every part planned and passed');
+  assert.equal(run([],{}),0,'nothing planned and everything skipped');
+  assert.equal(run(['website','browser'],{}),0,'planned parts passed and the rest skipped');
+  assert.equal(run(['website','browser'],{browser:'skipped'}),1,'a planned part was skipped');
+  assert.equal(run(['website','browser'],{browser:'failure'}),1,'a planned part failed');
+  assert.equal(run(['website','browser'],{browser:'cancelled'}),1,'a planned part was cancelled');
+  assert.equal(run(['website'],{go:'success'}),1,'an unplanned part ran');
+  assert.equal(run([],{},'failure'),1,'the plan failed');
+});
+
+// The capture runs its real script against a Docker daemon and kernel log that
+// fail, as on a wedged runner, and must still exit zero before the upload.
+test('service log capture after a failure runs only once services started and survives Docker failures',()=>{
+  const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
+  const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
+  const name='Record qualification service logs after a failure';
+  const captures=Object.entries(workflow.jobs).flatMap(([job,{steps}])=>steps.filter(step=>step.name===name).map(step=>({job,step})));
+  assert.deepEqual(captures.map(({job})=>job).sort(),['browser','go','lifecycle-normalize','native-cloudstage','native-reviewer','website'],'every service-backed part captures');
+  const {step}=captures[0];
+  assert.equal(step.if,'failure()');
+  assert.equal(step['continue-on-error'],true);
+  for(const {job,step:other} of captures) {
+    assert.equal(other.run,step.run,job+' runs the shared capture');
+    const steps=workflow.jobs[job].steps;
+    assert.ok(steps.indexOf(other)<steps.findIndex(s=>s.name==='Retain qualification part reports and logs'),'capture precedes the upload');
+  }
+  mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
+  const work=mkdtempSync(join(root,'.agent-layer/tmp/service-log-capture-test-'));
+  const bin=join(work,'bin'), calls=join(work,'calls');
+  mkdirSync(bin);
+  for(const tool of ['docker','sudo']) writeFileSync(join(bin,tool),'#!/bin/sh\necho "'+tool+' $*" >> "'+calls+'"\necho "'+tool+' unavailable" >&2\nexit 7\n',{mode:0o755});
+  const capture=cwd=>spawnSync('bash',['--noprofile','--norc','-eo','pipefail','-c',step.run],{cwd,encoding:'utf8',env:{...process.env,PATH:bin+':'+process.env.PATH}});
+  const unstarted=join(work,'unstarted');
+  mkdirSync(join(unstarted,'.agent-layer/tmp/qualification-abc123'),{recursive:true});
+  let result=capture(unstarted);
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(existsSync(calls),false,'no Docker command runs when services never started');
+  assert.equal(existsSync(join(unstarted,'.agent-layer/tmp/qualification-services')),false);
+  const started=join(work,'started');
+  mkdirSync(join(started,'.agent-layer/tmp/qualification-abc123'),{recursive:true});
+  writeFileSync(join(started,'.agent-layer/tmp/qualification-abc123/services.log'),'');
+  result=capture(started);
+  assert.equal(result.status,0,result.stderr);
+  const logs=join(started,'.agent-layer/tmp/qualification-services');
+  const state=readFileSync(join(logs,'state.log'),'utf8');
+  for(const failure of ['dmesg failed: 7','docker compose ps failed: 7','docker stats failed: 7']) assert.match(state,new RegExp(failure));
+  assert.match(readFileSync(join(logs,'compose.log'),'utf8'),/docker compose logs failed: 7/);
+  assert.deepEqual(readFileSync(calls,'utf8').trim().split('\n').map(line=>line.split(' ').slice(0,3).join(' ')),
+    ['sudo -n dmesg','docker compose -p','docker stats --no-stream','docker compose -p']);
+  for(const command of step.run.split('\n').filter(line=>/\b(docker|dmesg)\b/.test(line) && !line.trim().startsWith('if '))) {
+    assert.match(command,/timeout -k \S+ \S+ (sudo -n )?(docker|dmesg)/,'every Docker and kernel-log command is bounded: '+command.trim());
+  }
 });

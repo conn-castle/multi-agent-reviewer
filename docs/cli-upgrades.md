@@ -46,7 +46,8 @@ PR CI job. It is intentionally not required and must not be added to the ruleset
 requiring it would nullify the human PR exception. It cannot satisfy the required
 PR context. Branch pushes still cannot use a waiver and fail for stale or
 unverified CLIs. Those failures remain visible even when the required PR checks pass.
-`local-integration` still runs on branch pushes under the same required context.
+The Tests workflow runs only on branch pushes, so a PR's required `local-integration`
+context comes from the push run of its head.
 A branch push alone cannot earn all required checks before a direct `main`
 update. PR freshness evaluates the merge ref; its success does not certify a
 different head tree. Direct updates must still satisfy the strict checks and
@@ -54,8 +55,8 @@ fast-forward protection.
 
 Checks run before publishing any
 release image. No installer or upstream executable runs during freshness checks.
-The release workflow then runs the same `node scripts/qualify.mjs local` gate as
-the required PR job and retains its reports and logs as the
+The release workflow then runs the same `node scripts/qualify.mjs local` gate
+that the required checks run as parallel parts, without skipping any part, and retains its reports and logs as the
 `release-qualification` workflow artifact.
 
 Pins and checksums remain explicit in `docker/Dockerfile` and `internal/install/native-tools.json`; runtime auto-updates

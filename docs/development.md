@@ -288,7 +288,8 @@ cancel an older pending tag even with `cancel-in-progress: false`.
 The release workflow runs when an authorized version tag is pushed. Its validation
 job has no OIDC permission and first runs
 the [CLI freshness gate](cli-upgrades.md) and the same
-`node scripts/qualify.mjs local` qualification as the required PR job, and retains
+`node scripts/qualify.mjs local` qualification that the required checks run as
+parallel parts, without skipping parts a change cannot affect, and retains
 the qualification reports and logs as the `release-qualification` workflow
 artifact. A separate image publishing job depends on validation and receives
 `id-token: write`; it runs no npm installs, Playwright or qualification commands.

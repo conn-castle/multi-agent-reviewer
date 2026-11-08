@@ -21,6 +21,8 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/daemon"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/moby/moby/client"
 )
 
 type NativePins struct {
@@ -210,7 +212,12 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		img, err := readDaemonImage(ctx, ref)
+		exports, err := os.MkdirTemp("", "mar-native-export-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(exports)
+		img, err := readDaemonImage(ctx, ref, exports)
 		if err != nil {
 			return err
 		}
@@ -280,8 +287,34 @@ func (i canonicalDaemonImage) ConfigName() (v1.Hash, error) {
 	hash := sha256.Sum256(raw)
 	return v1.NewHash("sha256:" + hex.EncodeToString(hash[:]))
 }
-func readDaemonImage(ctx context.Context, ref name.Reference) (v1.Image, error) {
-	img, err := daemon.Image(ref, daemon.WithContext(ctx), daemon.WithUnbufferedOpener())
+
+// readDaemonImage exports ref once into dir, which the caller removes. Reading
+// an unbuffered daemon image repeats the whole export for every manifest,
+// config and layer access: minutes per image on overlay2 CI runners.
+func readDaemonImage(ctx context.Context, ref name.Reference, dir string) (v1.Image, error) {
+	docker, err := client.New(client.FromEnv)
+	if err != nil {
+		return nil, err
+	}
+	defer docker.Close()
+	saved, err := docker.ImageSave(ctx, []string{ref.Name()})
+	if err != nil {
+		return nil, err
+	}
+	defer saved.Close()
+	f, err := os.CreateTemp(dir, "image-*.tar")
+	if err != nil {
+		return nil, err
+	}
+	_, err = io.Copy(f, saved)
+	if ce := f.Close(); err == nil {
+		err = ce
+	}
+	if err != nil {
+		return nil, err
+	}
+	file := f.Name()
+	img, err := tarball.Image(func() (io.ReadCloser, error) { return os.Open(file) }, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -302,7 +335,12 @@ func PrepareLocalNative(ctx context.Context, base, provider, tag string) (ImageI
 	if ref.Name() == destination.Name() {
 		return ImageIdentity{}, errors.New("local native preparation requires distinct base and runtime references")
 	}
-	img, err := readDaemonImage(ctx, ref)
+	exports, err := os.MkdirTemp("", "mar-native-export-")
+	if err != nil {
+		return ImageIdentity{}, err
+	}
+	defer os.RemoveAll(exports)
+	img, err := readDaemonImage(ctx, ref, exports)
 	if err != nil {
 		return ImageIdentity{}, err
 	}
@@ -318,20 +356,45 @@ func PrepareLocalNative(ctx context.Context, base, provider, tag string) (ImageI
 	if err != nil {
 		return ImageIdentity{}, err
 	}
-	if _, err = daemon.Write(destination, img, daemon.WithContext(ctx), daemon.WithUnbufferedOpener()); err != nil {
-		return ImageIdentity{}, err
-	}
-	// Compare raw config and uncompressed layer identity separately from the
-	// daemon backend's local ID and the prepared registry manifest digest.
-	loaded, err := daemon.Image(destination, daemon.WithContext(ctx), daemon.WithUnbufferedOpener())
+	before, err := img.ConfigFile()
 	if err != nil {
 		return ImageIdentity{}, err
 	}
-	localID, err := loaded.ConfigName()
+	if _, err = daemon.Write(destination, img, daemon.WithContext(ctx)); err != nil {
+		return ImageIdentity{}, err
+	}
+	// Nothing reads the base export or assembled layers after the load: release
+	// their disk before exporting the runtime, since preparations run
+	// concurrently on one disk.
+	cleanup()
+	if err = os.RemoveAll(exports); err != nil {
+		return ImageIdentity{}, err
+	}
+	runtimeExports, err := os.MkdirTemp("", "mar-native-export-")
+	if err != nil {
+		return ImageIdentity{}, err
+	}
+	defer os.RemoveAll(runtimeExports)
+	// Compare raw config and uncompressed layer identity separately from the
+	// daemon backend's local ID and the prepared registry manifest digest.
+	docker, err := client.New(client.FromEnv)
+	if err != nil {
+		return ImageIdentity{}, err
+	}
+	defer docker.Close()
+	inspected, err := docker.ImageInspect(ctx, destination.String())
+	if err != nil {
+		return ImageIdentity{}, err
+	}
+	localID, err := v1.NewHash(inspected.ID)
 	if err != nil {
 		return ImageIdentity{}, err
 	}
 	identity.LocalID = localID.String()
+	loaded, err := readDaemonImage(ctx, destination, runtimeExports)
+	if err != nil {
+		return ImageIdentity{}, err
+	}
 	rawConfig, err := loaded.RawConfigFile()
 	if err != nil {
 		return ImageIdentity{}, err
@@ -340,11 +403,7 @@ func PrepareLocalNative(ctx context.Context, base, provider, tag string) (ImageI
 	if "sha256:"+hex.EncodeToString(configHash[:]) != identity.Config {
 		return ImageIdentity{}, errors.New("local runtime config transport mismatch")
 	}
-	before, err := img.ConfigFile()
-	if err != nil {
-		return ImageIdentity{}, err
-	}
-	after, err := (canonicalDaemonImage{Image: loaded}).ConfigFile()
+	after, err := loaded.ConfigFile()
 	if err != nil {
 		return ImageIdentity{}, err
 	}

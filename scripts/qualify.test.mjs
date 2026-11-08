@@ -1,16 +1,16 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {chmodSync, copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, truncateSync, writeFileSync} from 'node:fs';
+import {chmodSync, copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, truncateSync, writeFileSync} from 'node:fs';
 import {resolve, join} from 'node:path';
 import {captureBuildInputs} from './ci-build-evidence.mjs';
 
 const root=resolve(import.meta.dirname,'..');
 const gitPath=spawnSync('sh',['-c','command -v git'],{encoding:'utf8'}).stdout.trim();
 
-// Each case runs a copy of qualify.mjs in its own Git repository with a PATH
-// holding only git and the stubs it names, so steps never touch this checkout
-// and an absent stub is a real spawn failure.
+// Each case runs a copy of qualify.mjs, tracked as in a real checkout, in its
+// own Git repository with a PATH holding only git and the stubs it names, so
+// steps never touch this checkout and an absent stub is a real spawn failure.
 function candidate(stubs) {
   mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
   const work=mkdtempSync(join(root,'.agent-layer/tmp/qualification-script-test-'));
@@ -19,13 +19,14 @@ function candidate(stubs) {
   mkdirSync(bin);
   copyFileSync(join(root,'scripts/qualify.mjs'),join(repo,'scripts/qualify.mjs'));
   assert.equal(spawnSync(gitPath,['init','-q'],{cwd:repo}).status,0);
+  assert.equal(spawnSync(gitPath,['add','scripts/qualify.mjs'],{cwd:repo}).status,0);
   symlinkSync(gitPath,join(bin,'git'));
   for(const [name,body] of Object.entries(stubs)) writeFileSync(join(bin,name),'#!/bin/sh\n'+body+'\n',{mode:0o755});
   return {repo,bin};
 }
 
 function qualify({repo,bin},mode,env={}) {
-  const result=spawnSync(process.execPath,[join(repo,'scripts/qualify.mjs'),mode],{cwd:repo,encoding:'utf8',env:{...process.env,PATH:bin,...env}});
+  const result=spawnSync(process.execPath,[join(repo,'scripts/qualify.mjs'),...[mode].flat()],{cwd:repo,encoding:'utf8',env:{...process.env,PATH:bin,...env}});
   const directory=result.stdout.match(/^Qualification evidence: (.+)$/m)?.[1];
   assert.ok(directory,'must print the retained report directory');
   return {result,directory,report:JSON.parse(readFileSync(join(directory,'report.json'),'utf8'))};
@@ -51,10 +52,48 @@ test('candidate identity includes configuration, native recipe inputs and shippe
   const before=identity();
   mkdirSync(join(repo.repo,'config'),{recursive:true});
   writeFileSync(join(repo.repo,'config/fixture.json'),'{"fixture":true}');
+  assert.equal(spawnSync(gitPath,['add','config/fixture.json'],{cwd:repo.repo}).status,0);
   const configured=identity();assert.notEqual(configured,before);
   mkdirSync(join(repo.repo,'docs/redistribution'),{recursive:true});
   writeFileSync(join(repo.repo,'docs/redistribution/NOTICE.txt'),'Synthetic notice for identity test');
+  assert.equal(spawnSync(gitPath,['add','docs/redistribution/NOTICE.txt'],{cwd:repo.repo}).status,0);
   assert.notEqual(identity(),configured);
+});
+
+// Editor/IDE state and scratch clones outside the tracked tree are not
+// candidate content, so they never fail a run as candidate_changed; new files
+// inside the tracked tree and Go files anywhere are.
+test('candidate identity covers untracked files in the tracked tree and Go, but not local state or nested repositories',()=>{
+  const repo=candidate({});
+  const identity=()=>{
+    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+    assert.equal(result.status,0,result.stderr);return result.stdout.trim();
+  };
+  const nested=dir=>{
+    mkdirSync(join(repo.repo,dir),{recursive:true});
+    assert.equal(spawnSync(gitPath,['init','-q'],{cwd:join(repo.repo,dir)}).status,0);
+    writeFileSync(join(repo.repo,dir,'main.go'),'package scratch\n');
+  };
+  const before=identity();
+  writeFileSync(join(repo.repo,'.envrc'),'export A=1\n');
+  mkdirSync(join(repo.repo,'.idea'));
+  writeFileSync(join(repo.repo,'.idea/workspace.xml'),'<project/>');
+  nested('scratch-repo');
+  nested('scripts/clone');
+  assert.equal(identity(),before);
+  writeFileSync(join(repo.repo,'.idea/workspace.xml'),'<project changed="true"/>');
+  writeFileSync(join(repo.repo,'scratch-repo/main.go'),'package changed\n');
+  writeFileSync(join(repo.repo,'scripts/clone/main.go'),'package changed\n');
+  assert.equal(identity(),before,'local state and nested repositories may change during a run');
+  writeFileSync(join(repo.repo,'scripts/new.mjs'),'');
+  const added=identity();assert.notEqual(added,before,'a new file in the tracked tree is candidate content');
+  mkdirSync(join(repo.repo,'tools'));
+  writeFileSync(join(repo.repo,'tools/embedded.txt'),'');
+  assert.equal(identity(),added);
+  writeFileSync(join(repo.repo,'tools/main.go'),'package main\n');
+  const go=identity();assert.notEqual(go,added,'Go discovers packages outside the tracked tree');
+  writeFileSync(join(repo.repo,'tools/embedded.txt'),'changed');
+  assert.notEqual(identity(),go,'files beside an untracked Go file can be embedded');
 });
 
 test('candidate inspection outside a Git repository fails by reason without a stack trace',()=>{
@@ -75,7 +114,7 @@ test('an unknown mode prints usage naming every command without creating evidenc
   const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'unknown'],{
     cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
   assert.equal(result.status,2);
-  assert.equal(result.stderr,'Usage: node scripts/qualify.mjs candidate|local|native-corpus|native-containers|native-e2e\n');
+  assert.equal(result.stderr,'Usage: node scripts/qualify.mjs candidate|local [--part native-cloudstage|native-reviewer|lifecycle-normalize|go|website|scripts|browser]|plan [--base REV]|combine [--base REV] REPORT...|native-corpus|native-containers|native-e2e\n');
   assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
 });
 
@@ -110,12 +149,12 @@ test('a failed local step records its exit and step_failed',()=>{
 });
 
 test('a command that cannot start is a spawn_error, not a step failure',()=>{
-  const repo=candidate({docker:'exit 0'});
+  const repo=candidate({docker:'exit 0',go:'exit 0'});
   const {result,report}=qualify(repo,'local');
   assert.equal(result.status,1);
-  const go=report.steps.find(step=>step.name==='go');
-  assert.equal(go.error,'ENOENT');
-  assert.equal(go.exit,null);
+  const dashboard=report.steps.find(step=>step.name==='dashboard-build');
+  assert.equal(dashboard.error,'ENOENT');
+  assert.equal(dashboard.exit,null);
   assert.equal(report.failure.reason,'spawn_error');
 });
 
@@ -133,9 +172,10 @@ test('skipped Go tests are recorded, not hidden inside a pass',()=>{
     {Action:'skip',Package:'example/pkg',Test:'TestNeedsDocker'},
     {Action:'skip',Package:'example/empty'},
     {Action:'pass',Package:'example/pkg',Test:'TestPlain'},
+    {Action:'pass',Package:'example/pkg'},
   ].map(event=>"'"+JSON.stringify(event)+"'").join(' ');
   // printf is a shell builtin; the stub PATH holds no other tools.
-  const repo=candidate({docker:'exit 0',node:'exit 0',npm:'exit 0',go:'if [ "$1" = test ]; then printf \'%s\\n\' '+events+'; fi\nexit 0'});
+  const repo=candidate({docker:'exit 0',node:'exit 0',npm:'exit 0',go:'if [ "$1" = list ]; then printf \'%s\\n\' example/empty example/pkg; fi\nif [ "$1" = test ]; then printf \'%s\\n\' '+events+'; fi\nexit 0'});
   const {result,directory,report}=qualify(repo,'local');
   assert.equal(result.status,0,result.stderr);
   assert.equal(report.status,'passed');
@@ -154,6 +194,359 @@ test('local qualification runs every script test file and the management browser
   assert.deepEqual(ran,expected);
   assert.deepEqual(readFileSync(join(repo.bin,'npm-args'),'utf8').trim().split('\n'),['test','--prefix','browser-tests']);
   assert.ok(report.steps.some(step=>step.name==='management-browser' && step.exit===0));
+});
+
+// The stub module has packages named by hosted parts plus two only the
+// remaining part may run; test events report each package go test received.
+const partGo=`if [ "$1" = list ]; then
+  shift
+  if [ "$1" = ./... ]; then set -- ./cmd/a ./internal/b ./internal/cloudstage ./internal/lifecycle ./internal/normalize ./internal/reviewer; fi
+  for p in "$@"; do printf 'm/%s\\n' "\${p#./}"; done
+  exit 0
+fi
+if [ "$1" = test ]; then
+  for p in "$@"; do case "$p" in -*|test|"$OMIT") ;; *) printf '{"Action":"pass","Package":"%s"}\\n' "$p";; esac; done
+fi
+exit 0`;
+const nativeInputs={MAR_NORMALIZATION_IMAGE:'codex',MAR_GROK_IMAGE:'grok',MAR_ANTIGRAVITY_IMAGE:'antigravity',MAR_MUSE_BINARY:'/muse',MAR_CODEX_REVIEW_NATIVE_BINARY:'/codex'};
+const partNames=['native-cloudstage','native-reviewer','lifecycle-normalize','go','website','scripts','browser'];
+function partReports(prepare=()=>{}) {
+  const repo=candidate({docker:'exit 0',node:'exit 0',npm:'exit 0',go:partGo});
+  prepare(repo);
+  const reports={};
+  for(const part of partNames) {
+    const {result,directory,report}=qualify(repo,['local','--part',part],nativeInputs);
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(report.part,part);
+    reports[part]={file:join(directory,'report.json'),report};
+  }
+  return {repo,reports};
+}
+const combine=(repo,files)=>qualify(repo,['combine',...files]);
+
+test('hosted parts run only their steps and together cover every local step and Go package once',()=>{
+  const {repo,reports}=partReports();
+  const steps=Object.fromEntries(partNames.map(part=>[part,reports[part].report.steps.map(step=>step.name)]));
+  assert.deepEqual(steps,{
+    'native-cloudstage':['services','go'],'native-reviewer':['services','go'],'lifecycle-normalize':['services','go'],
+    go:['services','go','vet'],website:['services','dashboard-build','website'],scripts:['diagnostics'],browser:['services','management-browser'],
+  });
+  const packages=part=>reports[part].report.steps.find(step=>step.name==='go').packages;
+  assert.deepEqual(packages('native-cloudstage'),['m/internal/cloudstage']);
+  assert.deepEqual(packages('native-reviewer'),['m/internal/reviewer']);
+  assert.deepEqual(packages('lifecycle-normalize'),['m/internal/lifecycle','m/internal/normalize']);
+  assert.deepEqual(packages('go'),['m/cmd/a','m/internal/b'],'every unnamed package must run in the remaining part');
+  const {result,report}=combine(repo,partNames.map(part=>reports[part].file));
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(report.status,'passed');
+  assert.equal(report.go.packages,6);
+});
+
+test('combine rejects missing, duplicated, failed, stale and package-incomplete part evidence',()=>{
+  const {repo,reports}=partReports();
+  const files=partNames.map(part=>reports[part].file);
+  const rejects=(list,message)=>{
+    const {result,report}=combine(repo,list);
+    assert.equal(result.status,1);
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'incomplete_coverage');
+    assert.match(report.failure.message,message);
+  };
+  rejects(files.slice(0,-1),/Missing part reports: browser/);
+  rejects([...files,files[0]],/more than once/);
+  const altered=(part,change)=>{
+    const copy=reports[part].file+'.altered.json';
+    const report=structuredClone(reports[part].report);change(report);
+    writeFileSync(copy,JSON.stringify(report));
+    return files.map(file=>file===reports[part].file ? copy : file);
+  };
+  rejects(altered('browser',r=>{r.status='failed';}),/browser did not pass/);
+  rejects(altered('website',r=>{r.steps.pop();}),/website did not run exactly its steps/);
+  rejects(altered('lifecycle-normalize',r=>{r.steps[1].packages=['m/internal/lifecycle'];}),/each run exactly once/);
+  rejects(altered('go',r=>{r.steps[1].packages.push('m/internal/reviewer');}),/each run exactly once/);
+  const goReport=JSON.parse(readFileSync(reports.go.file,'utf8'));
+  const withoutSkips=structuredClone(goReport);delete withoutSkips.steps[1].skipped;
+  const withoutPackages=structuredClone(goReport);delete withoutPackages.steps[1].packages;
+  for(const malformed of ['null','{}','{"version":1,"mode":"local","part":"go","steps":[null]}',JSON.stringify(withoutSkips),JSON.stringify(withoutPackages)]) {
+    const copy=reports.go.file+'.malformed.json';
+    writeFileSync(copy,malformed);
+    rejects(files.map(file=>file===reports.go.file ? copy : file),/is not a local part report/);
+  }
+  writeFileSync(join(repo.repo,'scripts/changed-after-parts.mjs'),'');
+  rejects(files,/qualified a different candidate/);
+});
+
+// The candidate identity covers every path the planner treats as an input:
+// editing one after the parts ran invalidates their evidence, while
+// documentation no part reads does not.
+test('combine rejects part reports after an edit to any planned input and accepts them after documentation edits',()=>{
+  const tracked=['amplify.yml','.dockerignore','.gitignore','Makefile','docs/guide.md','README.md'];
+  const {repo,reports}=partReports(repo=>{
+    for(const file of tracked) write(repo,file,'original\n');
+    gitIn(repo,'add','--',...tracked);
+  });
+  const files=partNames.map(part=>reports[part].file);
+  const accepted=()=>{
+    const {result,report}=combine(repo,files);
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(report.status,'passed');
+  };
+  accepted();
+  for(const file of ['docs/guide.md','README.md']) write(repo,file,'edited after the parts ran\n');
+  accepted();
+  for(const [file,original] of [['amplify.yml','original\n'],['.dockerignore','original\n'],['.gitignore','original\n'],['Makefile','original\n'],['docs/tool/main.go',undefined]]) {
+    write(repo,file,'edited after the parts ran\n');
+    const {result,report}=combine(repo,files);
+    assert.equal(result.status,1,file);
+    assert.equal(report.failure.reason,'incomplete_coverage');
+    assert.match(report.failure.message,/qualified a different candidate/,file);
+    if(original===undefined) rmSync(join(repo.repo,file)); else write(repo,file,original);
+    accepted();
+  }
+});
+
+test('a hosted native part fails before services when its native inputs are missing',()=>{
+  const repo=candidate({docker:'exit 1',go:partGo});
+  const {result,report}=qualify(repo,['local','--part','native-reviewer'],{...nativeInputs,MAR_MUSE_BINARY:''});
+  assert.equal(result.status,1);
+  assert.deepEqual(report.steps,[]);
+  assert.deepEqual(report.failure,{reason:'missing_prerequisite',message:'Missing MAR_MUSE_BINARY'});
+});
+
+test('a Go package without a terminal test event fails coverage even when go test exits zero',()=>{
+  const repo=candidate({docker:'exit 0',go:partGo});
+  const {result,report}=qualify(repo,['local','--part','go'],{OMIT:'m/internal/b'});
+  assert.equal(result.status,1);
+  assert.equal(report.failure.reason,'incomplete_coverage');
+  assert.deepEqual(report.steps.map(step=>step.name),['services','go'],'vet must not run after a coverage failure');
+  assert.deepEqual(report.steps[1].completed_packages,['m/cmd/a']);
+});
+
+test('an unknown part prints usage without creating evidence',()=>{
+  const repo=candidate({});
+  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'local','--part','unknown'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  assert.equal(result.status,2);
+  assert.match(result.stderr,/^Usage: /);
+  assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
+});
+
+test('unrecognized local arguments print usage instead of running the whole suite',()=>{
+  const repo=candidate({});
+  for(const args of [['local','--prat','go'],['local','--part=go'],['local','--part','go','extra'],['native-e2e','--base','main'],['candidate','extra'],['candidate','--part','go']]) {
+    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),...args],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+    assert.equal(result.status,2,args.join(' '));
+    assert.match(result.stderr,/^Usage: /);
+  }
+  assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
+});
+
+const gitIn=(repo,...args)=>{
+  const result=spawnSync(gitPath,['-c','user.name=t','-c','user.email=t@example.com',...args],{cwd:repo.repo,encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  return result.stdout.trim();
+};
+function write(repo,file,body='') {
+  mkdirSync(join(repo.repo,file,'..'),{recursive:true});
+  writeFileSync(join(repo.repo,file),body);
+}
+// The base commit holds one file in each area a branch might change.
+const areas=['docs/guide.md','docs/redistribution/NOTICE','.agent-layer/config.toml','README.md','website/page.tsx','amplify.yml','browser-tests/a.spec.mjs','infrastructure/stack.ts','internal/a/a.go','scripts/tool.mjs','.github/workflows/test.yml','compose.qualification.yaml'];
+function branch(stubs={}) {
+  const repo=candidate(stubs);
+  for(const file of areas) write(repo,file,'base\n');
+  gitIn(repo,'add','-A');
+  gitIn(repo,'commit','-q','-m','base');
+  return {repo,base:gitIn(repo,'rev-parse','HEAD')};
+}
+function plan(repo,...args) {
+  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'plan',...args],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  return {result,plan:result.status===0 ? JSON.parse(result.stdout) : undefined};
+}
+
+test('without a base, the change plan selects every part',()=>{
+  const {repo}=branch();
+  write(repo,'docs/guide.md','changed\n');
+  const {result,plan:selected}=plan(repo);
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(selected,{base:null,parts:partNames});
+  assert.equal(existsSync(join(repo.repo,'.agent-layer/tmp')),false,'planning creates no evidence');
+});
+
+// Planning and the candidate identity share one definition of the candidate's
+// files: untracked local state selects nothing, untracked tree files do.
+test('untracked local state outside the tracked tree selects no parts, while an untracked file in it does',()=>{
+  const {repo,base}=branch();
+  write(repo,'.envrc','export A=1\n');
+  write(repo,'.idea/workspace.xml','<project/>');
+  mkdirSync(join(repo.repo,'scratch-repo'));
+  assert.equal(spawnSync(gitPath,['init','-q'],{cwd:join(repo.repo,'scratch-repo')}).status,0);
+  write(repo,'scratch-repo/main.go','package scratch\n');
+  let {result,plan:selected}=plan(repo,'--base',base);
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(selected,{base,parts:[]});
+  write(repo,'infrastructure/new.ts','');
+  ({result,plan:selected}=plan(repo,'--base',base));
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(selected,{base,parts:['scripts']});
+});
+
+test('a branch selects only the parts its changes can affect, and anything unscoped selects every part',()=>{
+  const cases=[
+    [['docs/guide.md','.agent-layer/config.toml','README.md'],[]],
+    [['website/page.tsx'],['website','browser']],
+    [['amplify.yml'],['website','browser']],
+    [['browser-tests/a.spec.mjs'],['browser']],
+    [['infrastructure/stack.ts'],['scripts']],
+    [['website/page.tsx','infrastructure/stack.ts','docs/guide.md'],['website','scripts','browser']],
+    [['docs/redistribution/NOTICE'],partNames],
+    [['internal/a/a.go'],partNames],
+    [['scripts/tool.mjs'],partNames],
+    [['.github/workflows/test.yml'],partNames],
+    [['compose.qualification.yaml'],partNames],
+  ];
+  for(const [files,expected] of cases) {
+    const {repo,base}=branch();
+    for(const file of files) write(repo,file,'changed\n');
+    gitIn(repo,'commit','-q','-am','change');
+    const {result,plan:selected}=plan(repo,'--base',base);
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(selected,{base,parts:expected},files.join(' '));
+    for(const file of files) assert.match(result.stderr,new RegExp('^'+file.replaceAll('.','\\.')+': ','m'),'each change is traced to its parts');
+  }
+});
+
+test('a Go or module file, or a change beside or below a Go file, selects every part even inside a scoped area',()=>{
+  for(const [setup,files] of [
+    [[],['docs/example/example_test.go']],
+    [['website/fixture/main.go'],['website/fixture/main.go']],
+    [['website/fixture/main.go'],['website/fixture/page.html']],
+    [['website/fixture/main.go'],['website/fixture/assets/logo.svg']],
+    [['doc.go'],['docs/guide.md']],
+    [[],['infrastructure/go.mod']],
+    [[],['docs/tool/go.work']],
+  ]) {
+    const {repo}=branch();
+    for(const file of setup) write(repo,file,'package fixture\n');
+    gitIn(repo,'add','-A');
+    gitIn(repo,'commit','-q','--allow-empty','-m','setup');
+    const base=gitIn(repo,'rev-parse','HEAD');
+    for(const file of files) write(repo,file,'changed\n');
+    const {result,plan:selected}=plan(repo,'--base',base);
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(selected.parts,partNames,files.join(' '));
+  }
+  const {repo}=branch();
+  write(repo,'website/fixture/main.go','package fixture\n');
+  gitIn(repo,'add','-A');
+  gitIn(repo,'commit','-q','-m','setup');
+  const base=gitIn(repo,'rev-parse','HEAD');
+  write(repo,'website/page.tsx','changed\n');
+  assert.deepEqual(plan(repo,'--base',base).plan.parts,['website','browser'],'a Go directory does not widen its parents');
+});
+
+test('a change to the planner or its workflow selects every part even if scopes would skip it',()=>{
+  for(const file of ['scripts/qualify.mjs','.github/workflows/test.yml']) {
+    let {repo,base}=branch();
+    // A scope regression in the planner must not certify its own change or a
+    // later workflow change.
+    const planner=join(repo.repo,'scripts/qualify.mjs');
+    writeFileSync(planner,readFileSync(planner,'utf8').replace('const scopes=[','const scopes=[\n  {paths:/^(scripts|\\.github)\\//,parts:[]},'));
+    if(file!=='scripts/qualify.mjs') {
+      gitIn(repo,'commit','-q','-am','planner');
+      base=gitIn(repo,'rev-parse','HEAD');
+      write(repo,file,'changed\n');
+    }
+    const {result,plan:selected}=plan(repo,'--base',base);
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(selected.parts,partNames,file);
+  }
+});
+
+test('combine refuses Go parts planned apart',()=>{
+  const {repo}=branch({docker:'exit 0',node:'exit 0',npm:'exit 0',go:partGo});
+  const planner=join(repo.repo,'scripts/qualify.mjs');
+  writeFileSync(planner,readFileSync(planner,'utf8').replace('const scopes=[','const scopes=[\n  {paths:/^fixtures\\//,parts:[\'native-reviewer\']},'));
+  gitIn(repo,'commit','-q','-am','planner');
+  const changed=gitIn(repo,'rev-parse','HEAD');
+  write(repo,'fixtures/a.json','{}\n');
+  gitIn(repo,'add','-A');
+  gitIn(repo,'commit','-q','-m','fixture');
+  const report=qualify(repo,['local','--part','native-reviewer'],nativeInputs).directory+'/report.json';
+  const {result,report:combined}=qualify(repo,['combine','--base',changed,report]);
+  assert.equal(result.status,1);
+  assert.equal(combined.failure.message,'Go parts must be planned together');
+});
+
+test('the plan counts deletions, renames out of an area, uncommitted and untracked changes',()=>{
+  const each=[
+    repo=>gitIn(repo,'rm','-q','internal/a/a.go'),
+    repo=>gitIn(repo,'mv','internal/a/a.go','docs/a.go.md'),
+    repo=>write(repo,'internal/a/a.go','uncommitted\n'),
+    repo=>write(repo,'internal/new.go','untracked\n'),
+  ];
+  for(const change of each) {
+    const {repo,base}=branch();
+    change(repo);
+    const {result,plan:selected}=plan(repo,'--base',base);
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(selected.parts,partNames);
+  }
+  const {repo,base}=branch();
+  gitIn(repo,'checkout','-q','-b','other');
+  write(repo,'internal/a/a.go','on another branch\n');
+  gitIn(repo,'commit','-q','-am','other');
+  gitIn(repo,'checkout','-q','-');
+  gitIn(repo,'checkout','-q','-b','feature',base);
+  write(repo,'docs/guide.md','feature\n');
+  gitIn(repo,'commit','-q','-am','feature');
+  const {plan:selected}=plan(repo,'--base','other');
+  assert.deepEqual(selected,{base,parts:[]},'changes on the base side of the merge base are not the branch\'s');
+});
+
+test('an unresolvable base fails the plan by reason',()=>{
+  const {repo}=branch();
+  const {result}=plan(repo,'--base','missing');
+  assert.equal(result.status,1);
+  assert.match(result.stderr,/^candidate_unidentified: git merge-base failed/m);
+  assert.equal(spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'plan','--base'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}}).status,2);
+});
+
+test('combine accepts exactly the planned parts for a branch, and every part without a base',()=>{
+  const {repo,base}=branch({docker:'exit 0',node:'exit 0',npm:'exit 0',go:partGo});
+  write(repo,'website/page.tsx','changed\n');
+  write(repo,'infrastructure/stack.ts','changed\n');
+  gitIn(repo,'commit','-q','-am','change');
+  const reports=Object.fromEntries(partNames.map(part=>[part,qualify(repo,['local','--part',part],nativeInputs).directory+'/report.json']));
+  const planned=['website','scripts','browser'].map(part=>reports[part]);
+  const accepted=qualify(repo,['combine','--base',base,...planned]);
+  assert.equal(accepted.result.status,0,accepted.result.stderr);
+  assert.deepEqual(accepted.report.plan,{base,parts:['website','scripts','browser']});
+  const rejects=(args,message)=>{
+    const {result,report}=qualify(repo,['combine',...args]);
+    assert.equal(result.status,1);
+    assert.equal(report.failure.reason,'incomplete_coverage');
+    assert.match(report.failure.message,message);
+  };
+  rejects(['--base',base,...planned.slice(1)],/Missing part reports: website/);
+  rejects(['--base',base,...planned,reports.go],/Part go was not planned/);
+  rejects(planned,/Missing part reports: native-cloudstage/);
+  const full=qualify(repo,['combine',...partNames.map(part=>reports[part])]);
+  assert.equal(full.result.status,0,full.result.stderr);
+  assert.deepEqual(full.report.plan,{base:null,parts:partNames});
+});
+
+test('a branch changing nothing qualification reads passes combine without part reports',()=>{
+  const {repo,base}=branch();
+  write(repo,'docs/guide.md','changed\n');
+  gitIn(repo,'commit','-q','-am','docs');
+  const {result,report}=qualify(repo,['combine','--base',base]);
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(report.plan,{base,parts:[]});
+  write(repo,'internal/a/a.go','changed\n');
+  gitIn(repo,'commit','-q','-am','code');
+  const code=qualify(repo,['combine','--base',base]);
+  assert.equal(code.result.status,1);
+  assert.match(code.report.failure.message,/Missing part reports: native-cloudstage, native-reviewer, lifecycle-normalize, go, website, scripts, browser/);
 });
 
 function buildInputsFixture({omitModule=false}={}) {

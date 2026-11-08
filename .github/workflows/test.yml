@@ -1,6 +1,8 @@
 name: Tests
+# Branch pushes qualify every PR head. The strict required-check policy merges
+# a PR only when its head contains main, so a pull_request run would repeat the
+# push run on the same tree.
 on:
-  pull_request:
   push:
     branches: ["**"]
 permissions:
@@ -8,8 +10,14 @@ permissions:
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
+# Local qualification runs as parallel parts of `node scripts/qualify.mjs local`
+# (see `parts` there). Branches run the parts their changes can affect (see
+# `scopes` there); main runs every part. local-integration proves the planned
+# parts covered it exactly.
 jobs:
-  local-integration:
+  native-cloudstage:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.parts), 'native-cloudstage')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -19,17 +27,44 @@ jobs:
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
       MAR_GROK_IMAGE: mar-grok-qualification:ci
       MAR_ANTIGRAVITY_IMAGE: mar-antigravity-qualification:ci
-      MAR_MUSE_IMAGE: mar-muse-qualification:ci
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - id: setup-go
+      # Hosted runners carry unused images that compete with Buildx and image loads.
+      # Release them before this job pulls or builds any image it uses.
+      - &release-runner-images
+        name: Release unused runner Docker images
+        timeout-minutes: 3
+        run: |
+          df -h . /var/lib/docker
+          df -B1 . /var/lib/docker
+          df -i . /var/lib/docker
+          docker system df
+          timeout -k 30s 120s docker image prune --all --force
+          df -B1 . /var/lib/docker
+          docker system df
+      # Pulls overlap setup; the join step fails the job if they failed. The
+      # background group holds no step output pipe, so this step ends at once.
+      # Go Docker tests run debian:trixie-slim and skip if it cannot start in
+      # time, so acquire it here where a failure fails the job.
+      - &pull-services
+        name: Start pulling qualification test images
+        run: |
+          {
+            if docker compose -p mar-qualification -f compose.qualification.yaml pull --quiet && docker pull --quiet debian:trixie-slim; then status=0; else status=$?; fi
+            echo "$status" > "$RUNNER_TEMP/services-pull.exit.tmp"
+            mv "$RUNNER_TEMP/services-pull.exit.tmp" "$RUNNER_TEMP/services-pull.exit"
+          } > "$RUNNER_TEMP/services-pull.log" 2>&1 < /dev/null &
+      - &setup-go
+        id: setup-go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: false
-      - name: Locate Go caches
+      - &locate-go-caches
+        name: Locate Go caches
         id: go-cache
         shell: bash
         run: |
@@ -39,104 +74,51 @@ jobs:
           # These roots cover Go, embeds, fixtures and every caller/build variant.
           inputs=$(git ls-tree -r -z HEAD -- go.mod go.sum cmd internal schemas fixtures scripts infrastructure browser-tests .github/workflows/test.yml | sha256sum | cut -d ' ' -f 1)
           echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
-      # Refresh compiled caches on build-input changes; identical inputs reuse exact keys.
-      - name: Restore Go module cache
-        id: go-module-cache
+      - &restore-go-modules
+        name: Restore Go module cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.go-cache.outputs.modules }}
           key: go-mod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
           restore-keys: |
             go-mod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-
-      - name: Restore and refresh Go build cache
-        id: go-build-cache
+      # Each job compiles a different package set (race, vet, fixture tags), so
+      # each refreshes its own build cache on build-input changes.
+      - &restore-go-build
+        name: Restore and refresh Go build cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.go-cache.outputs.build }}
-          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ steps.go-cache.outputs.inputs }}
+          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ github.job }}-${{ hashFiles('go.sum') }}-${{ steps.go-cache.outputs.inputs }}
           restore-keys: |
-            go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-
-      # Temporary migration bridge: split paths have different cache versions.
-      # Remove after hosted main and PR restores use the populated split caches.
-      - name: Restore legacy combined Go cache on split-cache misses
-        if: steps.go-module-cache.outputs.cache-hit == '' && steps.go-build-cache.outputs.cache-hit == ''
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ${{ steps.go-cache.outputs.build }}
-            ${{ steps.go-cache.outputs.modules }}
-          key: go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-
-      - name: Populate complete declared Go module cache
+            go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ github.job }}-${{ hashFiles('go.sum') }}-
+            go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ github.job }}-
+      - &download-go-modules
+        name: Populate complete declared Go module cache
         run: go mod download
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - &setup-node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: |
-            infrastructure/package-lock.json
-            browser-tests/package-lock.json
-            website/package-lock.json
-      - name: Lint workflows
-        run: |
-          curl --fail --location --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$RUNNER_TEMP/actionlint.tar.gz"
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint"
-      - name: Install pinned Agent Layer CLI for hermetic integration tests
+      - &install-al
+        name: Install pinned Agent Layer CLI for hermetic integration tests
         run: |
           curl --fail --location --retry 3 https://github.com/conn-castle/agent-layer/releases/download/v1.1.0/al-linux-amd64 --output "$RUNNER_TEMP/al"
           echo "652ce13d93931c3e05822e32d826ac9e0e55186ca3eb863a93e68f4c1526c177  $RUNNER_TEMP/al" | sha256sum --check
           chmod 0555 "$RUNNER_TEMP/al"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      # Qualification packages a real release, which synthesizes with the
-      # infrastructure dependencies.
-      - name: Install infrastructure dependencies
-        run: npm ci --prefix infrastructure
-      - name: Install management browser test dependencies
-        run: |
-          npm ci --prefix browser-tests
-          browser-tests/node_modules/.bin/playwright install --with-deps chromium
-      - name: Public website checks
-        run: |
-          npm ci --prefix website
-          website/node_modules/.bin/prettier --check amplify.yml
-          npm run format:check --prefix website
-          node website/scripts/build-dashboard.mjs --check
-          npm run typecheck --prefix website
-          # A fresh build cache catches signer-fixture startup failures before merge.
-          # This cache is disposable: reclaim it right after the tests; the trap covers failures.
-          website_go_cache="$(mktemp -d "$RUNNER_TEMP/website-go-build.XXXXXX")"
-          trap 'rm -rf -- "$website_go_cache"' EXIT
-          GOCACHE="$website_go_cache" npm test --prefix website
-          rm -rf -- "$website_go_cache"
-          npm run build --prefix website
-      - name: Verify current RDS CA bundle against Dockerfile pin
+      - &verify-rds-ca
+        name: Verify current RDS CA bundle against Dockerfile pin
         timeout-minutes: 2
         run: timeout -k 5s 45s node scripts/check-rds-ca.mjs
-      - name: Record disk usage before image builds
-        if: ${{ !cancelled() }}
-        run: |
-          df -h . /var/lib/docker
-          df -B1 . /var/lib/docker
-          df -i . /var/lib/docker
-          docker system df
-      # Hosted runners carry unused images that compete with Buildx and image loads.
-      - name: Release unused runner Docker images
-        timeout-minutes: 3
-        run: |
-          timeout -k 30s 120s docker image prune --all --force
-          df -B1 . /var/lib/docker
-          docker system df
       - id: qualification-builder
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Record Docker build inputs
+      - &record-build-inputs
+        name: Record Docker build inputs
         timeout-minutes: 3
         run: timeout -k 30s 60s node scripts/ci-build-evidence.mjs
-      # The pinned build-push action needs explicit REST inputs for all five cache exports.
+      # The pinned build-push action needs explicit REST inputs for cache exports.
+      # Each cache scope has one exporting job; other jobs only read it.
       - name: Build codex qualification image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -148,10 +130,47 @@ jobs:
           load: true
           cache-from: type=gha,scope=qualification-codex
           cache-to: type=gha,mode=max,scope=qualification-codex,repository=${{ github.repository }},ghtoken=${{ github.token }}
-      # Each completed action has loaded its image and saved its GHA cache.
-      # Reclaim this job's transient builder cache before the next image load;
-      # accumulating intermediate snapshots can otherwise exhaust runner disk.
-      - name: Release codex qualification build cache
+      - name: Build grok qualification image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          target: grok
+          tags: ${{ env.MAR_GROK_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=qualification-grok
+          cache-to: type=gha,mode=max,scope=qualification-grok,repository=${{ github.repository }},ghtoken=${{ github.token }}
+      - name: Build antigravity qualification image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: antigravity
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.MAR_ANTIGRAVITY_IMAGE }}
+          cache-from: type=gha,scope=qualification-antigravity
+          cache-to: type=gha,mode=max,scope=qualification-antigravity,repository=${{ github.repository }},ghtoken=${{ github.token }}
+      - name: Build trusted qualification image
+        id: qualification-trusted
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          target: trusted
+          tags: ${{ env.MAR_TRUSTED_IMAGE }}
+          load: true
+          cache-from: |
+            type=gha,scope=qualification-trusted
+            type=gha,scope=qualification-codex
+          cache-to: type=gha,mode=max,scope=qualification-trusted,repository=${{ github.repository }},ghtoken=${{ github.token }}
+      # Every target shares the build and runtime stages, so later builds reuse
+      # this builder's cache. After the last build, loaded images and exported
+      # GHA caches no longer need it: reclaim it before runtime image loads.
+      # Keep the builder and history for build-push-action's post-job summaries.
+      - name: Release qualification build cache
         timeout-minutes: 5
         env:
           QUALIFICATION_BUILDER: ${{ steps.qualification-builder.outputs.name }}
@@ -168,38 +187,138 @@ jobs:
           df -h . /var/lib/docker
           df -B1 . /var/lib/docker
           df -i . /var/lib/docker
-      - name: Build grok qualification image
+      # Preparations run concurrently; each must succeed before any consumer
+      # receives its runtime reference.
+      - name: Prepare customer-native qualification runtimes
+        env:
+          NATIVE_TARGETS: codex:MAR_NORMALIZATION_IMAGE grok:MAR_GROK_IMAGE antigravity:MAR_ANTIGRAVITY_IMAGE
+        run: &prepare-native-runtimes |
+          mkdir -p .agent-layer/tmp/native-qualification
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o .agent-layer/tmp/native-qualification/worker ./cmd/browser-install
+          pids=()
+          for pair in $NATIVE_TARGETS; do
+            target="${pair%%:*}"
+            variable="${pair#*:}"
+            base="${!variable}"
+            .agent-layer/tmp/native-qualification/worker internal-native prepare-local --base "$base" --target "$target" --tag "$base-runtime" --out ".agent-layer/tmp/native-qualification/$target.json" > ".agent-layer/tmp/native-qualification/$target.log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          for pair in $NATIVE_TARGETS; do
+            echo "::group::prepare ${pair%%:*}"
+            cat ".agent-layer/tmp/native-qualification/${pair%%:*}.log"
+            echo "::endgroup::"
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Native runtime preparation failed; see the grouped logs above"
+            exit 1
+          fi
+          for pair in $NATIVE_TARGETS; do
+            variable="${pair#*:}"
+            echo "$variable=${!variable}-runtime" >> "$GITHUB_ENV"
+          done
+      - &join-services
+        name: Join qualification test image pulls
+        timeout-minutes: 5
+        run: |
+          for _ in $(seq 240); do
+            [ -s "$RUNNER_TEMP/services-pull.exit" ] && break
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/services-pull.log"
+          if [ ! -s "$RUNNER_TEMP/services-pull.exit" ]; then
+            echo "::error::Qualification test image pulls did not finish within 240 seconds"
+            exit 1
+          fi
+          exit "$(cat "$RUNNER_TEMP/services-pull.exit")"
+      - name: Local integration part (no cloud credentials)
+        env:
+          MAR_TRUSTED_IMAGE: ${{ steps.qualification-trusted.outputs.imageid }}
+        run: node scripts/qualify.mjs local --part native-cloudstage
+      # Service-backed tests have failed intermittently against LocalStack;
+      # retain the services' own logs and memory state when a part fails.
+      # Capture only after qualify.mjs started the services step (its log
+      # exists). Every command is bounded and its failure recorded, so this
+      # step cannot fail the job or hold back the evidence upload below.
+      - &retain-service-logs
+        name: Record qualification service logs after a failure
+        if: failure()
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          if ! compgen -G '.agent-layer/tmp/qualification-*/services.log' > /dev/null; then
+            echo "Qualification services were not started; nothing to record"
+            exit 0
+          fi
+          logs=.agent-layer/tmp/qualification-services
+          mkdir -p "$logs"
+          {
+            free -m
+            { timeout -k 5s 20s sudo -n dmesg --ctime || echo "dmesg failed: $?"; } | grep -i -E 'out of memory|oom|killed process|dmesg failed' || echo 'no OOM kernel messages'
+            timeout -k 5s 30s docker compose -p mar-qualification -f compose.qualification.yaml ps --all || echo "docker compose ps failed: $?"
+            timeout -k 5s 30s docker stats --no-stream || echo "docker stats failed: $?"
+          } > "$logs/state.log" 2>&1
+          timeout -k 5s 60s docker compose -p mar-qualification -f compose.qualification.yaml logs --no-color --timestamps > "$logs/compose.log" 2>&1 || echo "docker compose logs failed: $?" >> "$logs/compose.log"
+      - &record-disk-after
+        name: Record disk usage after qualification
+        if: always()
+        run: |
+          df -h . /var/lib/docker
+          df -B1 . /var/lib/docker
+          df -i . /var/lib/docker
+          docker system df
+      - &retain-part
+        name: Retain qualification part reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qualification-${{ github.job }}
+          include-hidden-files: true
+          if-no-files-found: error
+          path: |
+            .agent-layer/tmp/ci-build-evidence/build-inputs.json
+            .agent-layer/tmp/native-qualification/*.json
+            .agent-layer/tmp/native-qualification/*.log
+            .agent-layer/tmp/qualification-*/report.json
+            .agent-layer/tmp/qualification-*/*.log
+
+  native-reviewer:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.parts), 'native-reviewer')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
+      MAR_MUSE_IMAGE: mar-muse-qualification:ci
+    steps:
+      - *checkout
+      - *release-runner-images
+      - *pull-services
+      - *setup-go
+      - *locate-go-caches
+      - *restore-go-modules
+      - *restore-go-build
+      - *download-go-modules
+      - *setup-node
+      - *install-al
+      - *verify-rds-ca
+      - id: qualification-builder
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - *record-build-inputs
+      # native-cloudstage exports the codex cache scope.
+      - name: Build codex qualification image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
-          target: grok
-          tags: ${{ env.MAR_GROK_IMAGE }}
+          target: codex
+          tags: ${{ env.MAR_NORMALIZATION_IMAGE }}
           load: true
-          cache-from: type=gha,scope=qualification-grok
-          cache-to: type=gha,mode=max,scope=qualification-grok,repository=${{ github.repository }},ghtoken=${{ github.token }}
-      - name: Release grok qualification build cache
-        timeout-minutes: 5
-        env:
-          QUALIFICATION_BUILDER: ${{ steps.qualification-builder.outputs.name }}
-        run: *release-qualification-build-cache
-      - name: Build antigravity qualification image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          target: antigravity
-          platforms: linux/amd64
-          load: true
-          tags: ${{ env.MAR_ANTIGRAVITY_IMAGE }}
-          cache-from: type=gha,scope=qualification-antigravity
-          cache-to: type=gha,mode=max,scope=qualification-antigravity,repository=${{ github.repository }},ghtoken=${{ github.token }}
-      - name: Release antigravity qualification build cache
-        timeout-minutes: 5
-        env:
-          QUALIFICATION_BUILDER: ${{ steps.qualification-builder.outputs.name }}
-        run: *release-qualification-build-cache
+          cache-from: type=gha,scope=qualification-codex
       - name: Build muse qualification image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -211,47 +330,17 @@ jobs:
           load: true
           cache-from: type=gha,scope=qualification-muse
           cache-to: type=gha,mode=max,scope=qualification-muse,repository=${{ github.repository }},ghtoken=${{ github.token }}
-      # Loaded images and exported GHA caches are independent of this builder's cache.
-      # Keep the builder and history for build-push-action's post-job summaries.
-      - name: Release muse qualification build cache
-        timeout-minutes: 5
-        env:
-          QUALIFICATION_BUILDER: ${{ steps.qualification-builder.outputs.name }}
-        run: *release-qualification-build-cache
-      - name: Build trusted qualification image
-        id: qualification-trusted
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/amd64
-          target: trusted
-          tags: ${{ env.MAR_TRUSTED_IMAGE }}
-          load: true
-          cache-from: |
-            type=gha,scope=qualification-trusted
-            type=gha,scope=qualification-codex
-          cache-to: type=gha,mode=max,scope=qualification-trusted,repository=${{ github.repository }},ghtoken=${{ github.token }}
-      - name: Release trusted qualification build cache
+      - name: Release qualification build cache
         timeout-minutes: 5
         env:
           QUALIFICATION_BUILDER: ${{ steps.qualification-builder.outputs.name }}
         run: *release-qualification-build-cache
       - name: Prepare customer-native qualification runtimes
-        run: |
-          mkdir -p .agent-layer/tmp/native-qualification
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o .agent-layer/tmp/native-qualification/worker ./cmd/browser-install
-          for pair in "codex:MAR_NORMALIZATION_IMAGE" "grok:MAR_GROK_IMAGE" "antigravity:MAR_ANTIGRAVITY_IMAGE" "muse:MAR_MUSE_IMAGE"; do
-            target="${pair%%:*}"
-            variable="${pair#*:}"
-            base="${!variable}"
-            runtime="$base-runtime"
-            .agent-layer/tmp/native-qualification/worker internal-native prepare-local --base "$base" --target "$target" --tag "$runtime" --out ".agent-layer/tmp/native-qualification/$target.json"
-            echo "$variable=$runtime" >> "$GITHUB_ENV"
-          done
-      - name: Local integration and regression tests (no cloud credentials)
         env:
-          MAR_TRUSTED_IMAGE: ${{ steps.qualification-trusted.outputs.imageid }}
+          NATIVE_TARGETS: codex:MAR_NORMALIZATION_IMAGE muse:MAR_MUSE_IMAGE
+        run: *prepare-native-runtimes
+      - *join-services
+      - name: Local integration part (no cloud credentials)
         run: |
           # Qualify the raw Muse CLI against loopback model/auth fixtures.
           muse_container="$(docker create "$MAR_MUSE_IMAGE")"
@@ -263,27 +352,214 @@ jobs:
           docker cp "$codex_container:/opt/providers/codex/vendor/bin/codex" "$RUNNER_TEMP/codex"
           docker rm "$codex_container"
           export MAR_CODEX_REVIEW_NATIVE_BINARY="$RUNNER_TEMP/codex"
-          node scripts/qualify.mjs local
-      - name: Record disk usage after qualification
-        if: always()
+          node scripts/qualify.mjs local --part native-reviewer
+      - *retain-service-logs
+      - *record-disk-after
+      - *retain-part
+
+  lifecycle-normalize:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.parts), 'lifecycle-normalize')
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *pull-services
+      - *setup-go
+      - *locate-go-caches
+      - *restore-go-modules
+      - *restore-go-build
+      - *download-go-modules
+      - *setup-node
+      - *install-al
+      - *join-services
+      - name: Local integration part (no cloud credentials)
+        run: node scripts/qualify.mjs local --part lifecycle-normalize
+      - *retain-service-logs
+      - *retain-part
+
+  go:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.parts), 'go')
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *pull-services
+      - *setup-go
+      - *locate-go-caches
+      - *restore-go-modules
+      - *restore-go-build
+      - *download-go-modules
+      - *setup-node
+      - *install-al
+      - *join-services
+      - name: Local integration part (no cloud credentials)
+        run: node scripts/qualify.mjs local --part go
+      - *retain-service-logs
+      - *retain-part
+
+  website:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.parts), 'website')
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *pull-services
+      - *setup-go
+      - *locate-go-caches
+      - *restore-go-modules
+      - *restore-go-build
+      - *download-go-modules
+      - &setup-node-npm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            infrastructure/package-lock.json
+            browser-tests/package-lock.json
+            website/package-lock.json
+      - name: Public website checks
         run: |
-          df -h . /var/lib/docker
-          df -B1 . /var/lib/docker
-          df -i . /var/lib/docker
-          docker system df
+          npm ci --prefix website
+          website/node_modules/.bin/prettier --check amplify.yml
+          npm run format:check --prefix website
+          node website/scripts/build-dashboard.mjs --check
+          npm run typecheck --prefix website
+          # A fresh build cache catches signer-fixture startup failures before merge.
+          # This cache is disposable: reclaim it right after the tests; the trap covers failures.
+          website_go_cache="$(mktemp -d "$RUNNER_TEMP/website-go-build.XXXXXX")"
+          trap 'rm -rf -- "$website_go_cache"' EXIT
+          GOCACHE="$website_go_cache" npm test --prefix website
+          rm -rf -- "$website_go_cache"
+          npm run build --prefix website
+      - *join-services
+      - name: Local integration part (no cloud credentials)
+        run: node scripts/qualify.mjs local --part website
+      - *retain-service-logs
+      - *retain-part
+
+  scripts:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.parts), 'scripts')
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *setup-go
+      - *locate-go-caches
+      - *restore-go-modules
+      - *restore-go-build
+      - *download-go-modules
+      - *setup-node-npm
+      - name: Lint workflows
+        run: |
+          curl --fail --location --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$RUNNER_TEMP/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+      # Qualification packages a real release, which synthesizes with the
+      # infrastructure dependencies.
+      - name: Install infrastructure dependencies
+        run: npm ci --prefix infrastructure
+      - name: Local integration part (no cloud credentials)
+        run: node scripts/qualify.mjs local --part scripts
       - name: Infrastructure contracts
         run: |
           npm run lint --prefix infrastructure
           npm run build --prefix infrastructure
           npm test --prefix infrastructure -- --runInBand
-      - name: Retain qualification reports and logs
+      - *retain-part
+
+  browser:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.parts), 'browser')
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *pull-services
+      - *setup-go
+      - *locate-go-caches
+      - *restore-go-modules
+      - *restore-go-build
+      - *download-go-modules
+      - *setup-node-npm
+      - name: Install management browser test dependencies
+        run: |
+          npm ci --prefix website
+          npm ci --prefix browser-tests
+          browser-tests/node_modules/.bin/playwright install --with-deps chromium
+      # Fixtures compile these packages inside bounded startup waits; build them
+      # first so a cold build cache cannot exhaust those bounds. Runs no tests.
+      - name: Compile browser fixture packages
+        run: go test -tags=browserfixture -count=1 -run '^$' ./internal/browserinstall ./internal/githubonboarding ./internal/lifecycle ./internal/management
+      - *join-services
+      - name: Local integration part (no cloud credentials)
+        run: node scripts/qualify.mjs local --part browser
+      - *retain-service-logs
+      - *retain-part
+
+  # Plans the parts this push must run. Branches compare with their merge base
+  # on main; main itself runs every part.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      parts: ${{ steps.plan.outputs.parts }}
+    steps:
+      - &checkout-history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - *setup-node
+      - name: Plan qualification parts
+        id: plan
+        run: |
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            plan="$(node scripts/qualify.mjs plan)"
+          else
+            plan="$(node scripts/qualify.mjs plan --base origin/main)"
+          fi
+          echo "base=$(jq -r '.base // ""' <<< "$plan")" >> "$GITHUB_OUTPUT"
+          echo "parts=$(jq -c .parts <<< "$plan")" >> "$GITHUB_OUTPUT"
+          jq -r '"Planned parts: \(.parts | join(" "))"' <<< "$plan"
+
+  # Required context: the plan and every planned part must pass, and their
+  # reports together must cover the planned local qualification of this
+  # candidate exactly once.
+  local-integration:
+    if: always()
+    needs: [changes, native-cloudstage, native-reviewer, lifecycle-normalize, go, website, scripts, browser]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the plan and every planned qualification job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e '.changes.result == "success"' <<< "$NEEDS" > /dev/null
+          jq -e '(.changes.outputs.parts | fromjson) as $parts
+            | del(.changes) | to_entries
+            | all(.value.result == (if (.key | IN($parts[])) then "success" else "skipped" end))' <<< "$NEEDS" > /dev/null
+      - *checkout-history
+      - *setup-node
+      - name: Download qualification part reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: qualification-*
+          path: .agent-layer/tmp/qualification-parts
+      - name: Prove the planned parts covered local qualification exactly once
+        env:
+          BASE: ${{ needs.changes.outputs.base }}
+        run: |
+          mapfile -t reports < <(find .agent-layer/tmp/qualification-parts -path '*/qualification-*/report.json' | sort)
+          plan=()
+          if [ -n "$BASE" ]; then plan=(--base "$BASE"); fi
+          node scripts/qualify.mjs combine "${plan[@]}" "${reports[@]}"
+      - name: Retain combined qualification report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: local-qualification
           include-hidden-files: true
           if-no-files-found: error
-          path: |
-            .agent-layer/tmp/ci-build-evidence/build-inputs.json
-            .agent-layer/tmp/qualification-*/report.json
-            .agent-layer/tmp/qualification-*/*.log
+          path: .agent-layer/tmp/qualification-*/report.json
