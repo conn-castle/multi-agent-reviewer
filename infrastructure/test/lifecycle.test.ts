@@ -78,7 +78,7 @@ test("independent recovery resources retain data and have no unconditional backu
     expect(permission.DependsOn?.length).toBeGreaterThan(0);
 });
 
-test("shipped lifecycle dependency graph is deployable and workflows invoke stable active aliases", () => {
+test("shipped lifecycle dependency graph is deployable and workflows retain legacy and immutable source routes", () => {
   const t = template();
   const resources = t.Resources as Record<string, any>;
   const dependencies = (value: any): string[] => {
@@ -801,5 +801,109 @@ test("helper response-loss discovery authorizes ListTasks only for bound applica
       }),
     ).toBe(false);
     expect(permits(list, "ecs:ListTasks", "*")).toBe(false);
+  }
+});
+
+test("workflow routes from original execution context with exact two-function IAM", () => {
+  const r = template().Resources;
+  const workflow = Object.values(r).find(
+    (v: any) => v.Type === "AWS::StepFunctions::StateMachine",
+  ) as any;
+  const d = workflow.Properties.Definition,
+    s = d.States;
+  expect(d.StartAt).toBe("Route");
+  expect(s.Route).toEqual({
+    Type: "Choice",
+    Choices: [
+      {
+        And: [
+          { Variable: "$$.Execution.Input.worker", IsPresent: false },
+          { Variable: "$$.Execution.Input.failure", IsPresent: false },
+        ],
+        Next: "Tick",
+      },
+      {
+        And: [
+          { Variable: "$$.Execution.Input.worker", IsPresent: true },
+          { Variable: "$$.Execution.Input.failure", IsPresent: true },
+        ],
+        Next: "PinnedTick",
+      },
+    ],
+    Default: "InvalidRouting",
+  });
+  expect(s.InvalidRouting.Type).toBe("Fail");
+  expect(s.Wait.Next).toBe("Route");
+  for (const [tick, failure, pinned] of [
+    ["Tick", "RecordFailure", false],
+    ["PinnedTick", "PinnedRecordFailure", true],
+  ] as const) {
+    expect(s[tick].Catch).toEqual([
+      { ErrorEquals: ["States.ALL"], ResultPath: "$.failure", Next: failure },
+    ]);
+    expect(s[tick].ResultPath).toBe("$");
+    expect(s[tick].Next).toBe("Outcome");
+    expect(s[tick].ResultSelector).toEqual({
+      "operation.$": "$.Payload.operation",
+      "done.$": "$.Payload.done",
+      "failed.$": "$.Payload.failed",
+    });
+    for (const [state, fn, field] of [
+      [tick, "PhaseWorker", "worker"],
+      [failure, "Failure", "failure"],
+    ]) {
+      expect(s[state].Parameters.Payload).toEqual({
+        "operation.$": "$.operation",
+        "execution.$": "$$.Execution.Id",
+      });
+      if (pinned)
+        expect(s[state].Parameters).toEqual({
+          "FunctionName.$": `$$.Execution.Input.${field}`,
+          Payload: s[state].Parameters.Payload,
+        });
+      else
+        expect(s[state].Parameters.FunctionName).toEqual({
+          "Fn::Join": ["", [{ "Fn::GetAtt": [fn, "Arn"] }, ":active"]],
+        });
+    }
+  }
+  const role = workflow.Properties.RoleArn["Fn::GetAtt"][0];
+  const invokes = policiesFor(r, role).filter((s) =>
+    actions(s).includes("lambda:InvokeFunction"),
+  );
+  expect(invokes).toHaveLength(1);
+  expect([invokes[0].Resource].flat()).toHaveLength(2);
+  expect([invokes[0].Resource].flat()).toEqual(
+    expect.arrayContaining(
+      ["Failure", "PhaseWorker"].map((fn) => ({
+        "Fn::Join": ["", [{ "Fn::GetAtt": [fn, "Arn"] }, ":*"]],
+      })),
+    ),
+  );
+  expect(
+    r.ControlHTTP.Properties.Environment.Variables
+      .MAR_LIFECYCLE_EXECUTION_ROUTING,
+  ).toBe("v1");
+  for (const fn of ["Replay", "Expiry"]) {
+    const role = r[fn].Properties.Role["Fn::GetAtt"][0];
+    expect(policiesFor(r, role).flatMap(actions)).not.toContain(
+      "lambda:GetFunction",
+    );
+    expect(
+      r[fn].Properties.Environment.Variables.MAR_LIFECYCLE_EXECUTION_ROUTING,
+    ).toBeUndefined();
+  }
+  // Every existing background target and its invoke permission remains active.
+  for (const resource of Object.values(r) as any[]) {
+    if (resource.Type === "AWS::Events::Rule")
+      for (const target of resource.Properties.Targets ?? [])
+        expect(JSON.stringify(target.Arn)).toContain(":active");
+    if (
+      resource.Type === "AWS::Lambda::Permission" &&
+      resource.Properties.Principal === "events.amazonaws.com"
+    )
+      expect(JSON.stringify(resource.Properties.FunctionName)).toContain(
+        ":active",
+      );
   }
 });

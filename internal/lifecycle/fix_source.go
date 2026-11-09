@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
@@ -70,23 +71,62 @@ func (a *AWS) CheckHeldSource(ctx context.Context, o *Operation) error {
 			return errors.New("original controller function identity is missing or duplicated")
 		}
 		seen[function] = true
-		alias, err := a.Lambda.GetAlias(ctx, &lambda.GetAliasInput{FunctionName: aws.String(function), Name: aws.String("active")})
-		if err != nil {
+		if _, err := a.sourceControllerVersion(ctx, function, mode, o.Source.ControllerDigest); err != nil {
 			return err
-		}
-		if alias == nil || aws.ToString(alias.FunctionVersion) == "" || aws.ToString(alias.FunctionVersion) == "$LATEST" {
-			return errors.New("original active controller version is missing")
-		}
-		if alias.RoutingConfig != nil && len(alias.RoutingConfig.AdditionalVersionWeights) != 0 {
-			return errors.New("original active controller alias has additional-version routing")
-		}
-		current, err := a.Lambda.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(function), Qualifier: alias.FunctionVersion})
-		if err != nil {
-			return err
-		}
-		if current == nil || current.Code == nil || current.Configuration == nil || aws.ToString(current.Configuration.Version) != aws.ToString(alias.FunctionVersion) || current.Configuration.Environment == nil || current.Configuration.Environment.Variables["MAR_HANDLER_MODE"] != mode || !strings.HasSuffix(aws.ToString(current.Code.ResolvedImageUri), "@"+o.Source.ControllerDigest) {
-			return errors.New("active controller differs from original verified digest or handler mode")
 		}
 	}
 	return nil
+}
+
+// sourceControllerVersion proves only the published digest, handler mode and
+// unweighted alias. It does not claim historical role or environment authority.
+func (a *AWS) sourceControllerVersion(ctx context.Context, function, mode, digest string) (string, error) {
+	alias, err := a.Lambda.GetAlias(ctx, &lambda.GetAliasInput{FunctionName: aws.String(function), Name: aws.String("active")})
+	if err != nil {
+		return "", err
+	}
+	if alias == nil || !publishedVersion.MatchString(aws.ToString(alias.FunctionVersion)) {
+		return "", errors.New("original active controller version is missing")
+	}
+	if alias.RoutingConfig != nil && len(alias.RoutingConfig.AdditionalVersionWeights) != 0 {
+		return "", errors.New("original active controller alias has additional-version routing")
+	}
+	current, err := a.Lambda.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(function), Qualifier: alias.FunctionVersion})
+	if err != nil {
+		return "", err
+	}
+	if current == nil || current.Code == nil || current.Configuration == nil || aws.ToString(current.Configuration.Version) != aws.ToString(alias.FunctionVersion) || current.Configuration.Environment == nil || current.Configuration.Environment.Variables["MAR_HANDLER_MODE"] != mode || !strings.HasSuffix(aws.ToString(current.Code.ResolvedImageUri), "@"+digest) {
+		return "", errors.New("active controller differs from original verified digest or handler mode")
+	}
+	return function + ":" + aws.ToString(alias.FunctionVersion), nil
+}
+
+func (a *AWS) sourceExecution(ctx context.Context, b Binding, machine string) (string, string, error) {
+	if a.SSM == nil || a.Lambda == nil {
+		return "", "", errors.New("source execution reads are not configured")
+	}
+	identity, err := arn.Parse(machine)
+	if err != nil || identity.Service != "states" || identity.Region != b.Region || identity.AccountID != b.Account || !strings.HasPrefix(b.ControllerDigest, "sha256:") || !hashPattern.MatchString(strings.TrimPrefix(b.ControllerDigest, "sha256:")) {
+		return "", "", errors.New("source execution identity is invalid")
+	}
+	var controls controllerOutputs
+	if err := a.parameter(ctx, "/multi-agent-reviewer/lifecycle/outputs", &controls); err != nil {
+		return "", "", err
+	}
+	worker, failure := controls.Controllers["PhaseWorker"], controls.Controllers["Failure"]
+	if _, err := executionFunction(worker, identity, false); err != nil {
+		return "", "", err
+	}
+	if _, err := executionFunction(failure, identity, false); err != nil {
+		return "", "", err
+	}
+	if worker == failure {
+		return "", "", errors.New("source execution functions are duplicated")
+	}
+	worker, err = a.sourceControllerVersion(ctx, worker, controllerModes["PhaseWorker"], b.ControllerDigest)
+	if err != nil {
+		return "", "", err
+	}
+	failure, err = a.sourceControllerVersion(ctx, failure, controllerModes["Failure"], b.ControllerDigest)
+	return worker, failure, err
 }

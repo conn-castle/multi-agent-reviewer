@@ -250,3 +250,44 @@ immutable recovery controllers do not gain this capability retroactively.
 Enabling an installation still requires a qualified
 feature-capable source and separately published real source/failure/fix and
 restore evidence; local tests and a code merge do not establish live qualification.
+
+### Workflow execution routing
+
+New updates accepted by a ControlHTTP version configured with
+`MAR_LIFECYCLE_EXECUTION_ROUTING=v1` save the source PhaseWorker and Failure
+numeric Lambda version ARNs in the acceptance transaction. Acceptance verifies
+canonical function identities, unweighted active aliases, the source controller
+image digest and handler modes. This does not prove historical environment or
+external role-policy state. Workflow ticks and caught task failures use those
+saved versions even after active aliases move; supported retries, verification
+retries, cancellation reconciliation and pre-controller newer-fix attempts keep
+the same source routing and exact native input.
+
+The capability requires the matching lifecycle template's workflow routing and
+invoke permissions and a newly published/selected configured ControlHTTP version.
+Code-only upgrades without that installed capability retain legacy operation-only
+inputs and active-alias routing, with no new source reads. A template change alone
+does not change an already published selected ControlHTTP version. Changing only
+the template changes `$LATEST`'s environment while the selected version retains
+its old environment; ordinary `UpgradeController` rejects that intermediate
+state as environment drift. Separately qualified enablement must deploy the
+matching template, workflow and permissions and select a configured published
+ControlHTTP source version before browser updates. Do not weaken the drift guard.
+Source and recovery controllers must support the feature; old immutable fallback
+endpoints are not retrofitted. Before ControlHTTP active moves, the capable source
+version is retained as recovery.
+
+Existing operations are not adopted or migrated. Unsupported nonempty capabilities
+reject new acceptance; existing-operation controls use their saved routing or
+legacy input without being blocked by that acceptance flag. Partial or malformed
+saved routes fail explicitly. Operators must retain all published lifecycle
+controller versions, including source and recovery versions, for all supported
+update, retry, cancellation, verification and newer-fix attempts, including paused
+failed operations. A deleted saved task version fails its workflow invocation;
+the workflow does not substitute an active alias. Terminal-event recording and
+reconciliation still use the active handlers described below and preserve
+maintenance and backup holds.
+Terminal event handlers, Replay and Expiry continue to use active aliases, and
+replay does not rediscover source versions. This protects workflow task routing,
+not every asynchronous handler or arbitrary controller failure. A future verified,
+owner-authorized controller-stage fix may define a separate successor route.

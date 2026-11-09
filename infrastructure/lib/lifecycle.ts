@@ -144,6 +144,10 @@ export class LifecycleStack extends cdk.Stack {
       expiry = fn("Expiry", "lifecycle-expiry", 300),
       replay = fn("Replay", "lifecycle-replay", 300),
       config = fn("ConfigurationCopy", "lifecycle-configuration", 840);
+    http.f.addPropertyOverride(
+      "Environment.Variables.MAR_LIFECYCLE_EXECUTION_ROUTING",
+      "v1",
+    );
     const machineRole = new iam.Role(this, "WorkflowRole", {
       assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
     });
@@ -151,13 +155,34 @@ export class LifecycleStack extends cdk.Stack {
       machineRole.addToPolicy(
         new iam.PolicyStatement({
           actions: ["lambda:InvokeFunction"],
-          resources: [f.arn],
+          resources: [`${f.f.attrArn}:*`],
         }),
       );
     const definition = {
-      StartAt: "Tick",
+      StartAt: "Route",
       TimeoutSeconds: 86400,
       States: {
+        Route: {
+          Type: "Choice",
+          Choices: [
+            {
+              And: [
+                { Variable: "$$.Execution.Input.worker", IsPresent: false },
+                { Variable: "$$.Execution.Input.failure", IsPresent: false },
+              ],
+              Next: "Tick",
+            },
+            {
+              And: [
+                { Variable: "$$.Execution.Input.worker", IsPresent: true },
+                { Variable: "$$.Execution.Input.failure", IsPresent: true },
+              ],
+              Next: "PinnedTick",
+            },
+          ],
+          Default: "InvalidRouting",
+        },
+        InvalidRouting: { Type: "Fail", Error: "InvalidExecutionRouting" },
         Tick: {
           Type: "Task",
           Resource: "arn:aws:states:::lambda:invoke",
@@ -183,6 +208,31 @@ export class LifecycleStack extends cdk.Stack {
             },
           ],
         },
+        PinnedTick: {
+          Type: "Task",
+          Resource: "arn:aws:states:::lambda:invoke",
+          Parameters: {
+            "FunctionName.$": "$$.Execution.Input.worker",
+            Payload: {
+              "operation.$": "$.operation",
+              "execution.$": "$$.Execution.Id",
+            },
+          },
+          ResultSelector: {
+            "operation.$": "$.Payload.operation",
+            "done.$": "$.Payload.done",
+            "failed.$": "$.Payload.failed",
+          },
+          ResultPath: "$",
+          Next: "Outcome",
+          Catch: [
+            {
+              ErrorEquals: ["States.ALL"],
+              ResultPath: "$.failure",
+              Next: "PinnedRecordFailure",
+            },
+          ],
+        },
         Outcome: {
           Type: "Choice",
           Choices: [
@@ -191,12 +241,24 @@ export class LifecycleStack extends cdk.Stack {
           ],
           Default: "Wait",
         },
-        Wait: { Type: "Wait", Seconds: 60, Next: "Tick" },
+        Wait: { Type: "Wait", Seconds: 60, Next: "Route" },
         RecordFailure: {
           Type: "Task",
           Resource: "arn:aws:states:::lambda:invoke",
           Parameters: {
             FunctionName: failure.arn,
+            Payload: {
+              "operation.$": "$.operation",
+              "execution.$": "$$.Execution.Id",
+            },
+          },
+          Next: "Finished",
+        },
+        PinnedRecordFailure: {
+          Type: "Task",
+          Resource: "arn:aws:states:::lambda:invoke",
+          Parameters: {
+            "FunctionName.$": "$$.Execution.Input.failure",
             Payload: {
               "operation.$": "$.operation",
               "execution.$": "$$.Execution.Id",

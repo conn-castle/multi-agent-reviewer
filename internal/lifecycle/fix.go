@@ -123,6 +123,10 @@ func (c Controller) AcceptFix(ctx context.Context, owner int64, revision int64, 
 	// Trusted terminal receipts remain authoritative after SFN expires its
 	// execution record. Source identities are checked freshly before acceptance:
 	// unchanged sources above, or the held partial source below.
+	input, err := operationInput(st.Operation)
+	if err != nil {
+		return err
+	}
 	d, err := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(st.Operation.Execution)})
 	if err != nil || d == nil {
 		return errors.New("previous execution termination is unconfirmed")
@@ -130,7 +134,7 @@ func (c Controller) AcceptFix(ctx context.Context, owner int64, revision int64, 
 	if d.Status != types.ExecutionStatusSucceeded && d.Status != types.ExecutionStatusFailed && d.Status != types.ExecutionStatusTimedOut && d.Status != types.ExecutionStatusAborted {
 		return errors.New("previous update attempt is still active")
 	}
-	if aws.ToString(d.ExecutionArn) != st.Operation.Execution || aws.ToString(d.Input) != string(mustJSON(map[string]string{"operation": st.Operation.ID})) {
+	if aws.ToString(d.ExecutionArn) != st.Operation.Execution || aws.ToString(d.Input) != input {
 		return errors.New("previous execution identity differs from the accepted operation")
 	}
 	if err = c.Store.taskFree(ctx, st.Operation.Execution); err != nil {

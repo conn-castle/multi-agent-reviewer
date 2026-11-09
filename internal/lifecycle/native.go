@@ -51,18 +51,28 @@ type AWS struct {
 	Backups                        Backups
 	Project, ConfigurationFunction string
 	DeploymentRole                 string
+	ExecutionRouting               string
 }
 
 func NewAWS(cfg aws.Config, getenv func(string) string) *AWS {
 	d := dynamodb.NewFromConfig(cfg)
 	s := s3.NewFromConfig(cfg)
 	cache := Cache{API: s, Bucket: getenv("MAR_LIFECYCLE_CACHE"), Account: getenv("MAR_AWS_ACCOUNT"), KeyARN: getenv("MAR_LIFECYCLE_KEY")}
-	a := &AWS{Config: cfg, Store: Store{API: d, Table: getenv("MAR_LIFECYCLE_TABLE")}, Cache: cache, Catalog: Catalog{URL: getenv("MAR_CATALOG_URL"), Cache: cache}, CFN: cloudformation.NewFromConfig(cfg), Dynamo: d, S3: s, SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Build: codebuild.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), DeploymentRole: getenv("MAR_DEPLOYMENT_ROLE"), Project: getenv("MAR_LIFECYCLE_BUILD"), ConfigurationFunction: getenv("MAR_CONFIGURATION_FUNCTION")}
+	a := &AWS{Config: cfg, Store: Store{API: d, Table: getenv("MAR_LIFECYCLE_TABLE")}, Cache: cache, Catalog: Catalog{URL: getenv("MAR_CATALOG_URL"), Cache: cache}, CFN: cloudformation.NewFromConfig(cfg), Dynamo: d, S3: s, SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Build: codebuild.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), ExecutionRouting: getenv("MAR_LIFECYCLE_EXECUTION_ROUTING"), DeploymentRole: getenv("MAR_DEPLOYMENT_ROLE"), Project: getenv("MAR_LIFECYCLE_BUILD"), ConfigurationFunction: getenv("MAR_CONFIGURATION_FUNCTION")}
 	a.Backups = Backups{AWS: backup.NewFromConfig(cfg), RDS: rds.NewFromConfig(cfg), Dynamo: d, Vault: getenv("MAR_LIFECYCLE_VAULT"), Role: getenv("MAR_BACKUP_ROLE"), KeyARN: cache.KeyARN}
 	return a
 }
 func (a *AWS) Controller(machine string) Controller {
-	return Controller{Store: a.Store, SFN: a.SFN, Machine: machine, CheckSource: a.CheckSource, CheckHeldSource: a.CheckHeldSource, FixTarget: a.ReviewFix, CheckFixNative: a.fixNativeReady}
+	c := Controller{Store: a.Store, SFN: a.SFN, Machine: machine, CheckSource: a.CheckSource, CheckHeldSource: a.CheckHeldSource, FixTarget: a.ReviewFix, CheckFixNative: a.fixNativeReady}
+	if a.ExecutionRouting != "" {
+		c.ResolveExecution = func(ctx context.Context, b Binding) (string, string, error) {
+			if a.ExecutionRouting != "v1" {
+				return "", "", errors.New("unsupported lifecycle execution routing capability")
+			}
+			return a.sourceExecution(ctx, b, machine)
+		}
+	}
+	return c
 }
 func (a *AWS) CheckSource(ctx context.Context, b Binding) error {
 	app, e := install.InspectIdentity(ctx, a.CFN, b.AppStack)

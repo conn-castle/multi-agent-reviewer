@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 )
@@ -18,14 +20,15 @@ type Executions interface {
 	DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
 }
 type Controller struct {
-	Store           Store
-	SFN             Executions
-	Machine         string
-	Now             func() time.Time
-	CheckSource     func(context.Context, Binding) error
-	CheckHeldSource func(context.Context, *Operation) error
-	FixTarget       func(context.Context, State) (Candidate, error)
-	CheckFixNative  func(context.Context, *Operation) (bool, error)
+	Store            Store
+	SFN              Executions
+	Machine          string
+	Now              func() time.Time
+	CheckSource      func(context.Context, Binding) error
+	ResolveExecution func(context.Context, Binding) (string, string, error)
+	CheckHeldSource  func(context.Context, *Operation) error
+	FixTarget        func(context.Context, State) (Candidate, error)
+	CheckFixNative   func(context.Context, *Operation) (bool, error)
 }
 
 func (c Controller) now() time.Time {
@@ -88,6 +91,16 @@ func (c Controller) Start(ctx context.Context, owner int64, expected string, tar
 	}
 	next := st
 	next.Operation = &Operation{ID: id, Target: target.Pinned(), Source: st.Binding, Readiness: expected, Created: c.now(), Updated: c.now(), Phase: "prepare", Hold: false, PreviousAdmission: st.AdmissionOpen, PreviousWriters: st.WritersOpen, Attempt: 1, Execution: executionARN(c.Machine, id, 1), Native: map[string]string{}}
+	if c.ResolveExecution != nil {
+		worker, failure, err := c.ResolveExecution(ctx, st.Binding)
+		if err != nil {
+			return err
+		}
+		next.Operation.Native["execution-worker"], next.Operation.Native["execution-failure"] = worker, failure
+		if _, err = operationInput(next.Operation); err != nil {
+			return err
+		}
+	}
 	if e = c.Store.Save(ctx, st, next); e != nil {
 		return e
 	}
@@ -105,13 +118,17 @@ func (c Controller) EnsureExecution(ctx context.Context, id string) error {
 	if o.Terminal() {
 		return nil
 	}
+	input, e := operationInput(o)
+	if e != nil {
+		return e
+	}
 	d, e := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
 	var missing *types.ExecutionDoesNotExist
 	if e == nil {
 		if d == nil {
 			return errors.New("empty lifecycle execution response")
 		}
-		if aws.ToString(d.Input) != string(mustJSON(map[string]string{"operation": id})) {
+		if aws.ToString(d.Input) != input {
 			return errors.New("execution identity differs from accepted operation")
 		}
 		return nil
@@ -129,7 +146,7 @@ func (c Controller) EnsureExecution(ctx context.Context, id string) error {
 		}
 	}
 	name := fmt.Sprintf("%s-%d", id, o.Attempt)
-	_, e = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(name), Input: aws.String(string(mustJSON(map[string]string{"operation": id})))})
+	_, e = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(name), Input: aws.String(input)})
 	if e != nil {
 		return fmt.Errorf("update start is unconfirmed; reload its saved operation: %w", e)
 	}
@@ -145,6 +162,10 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 	}
 	if st.Revision != revision || st.Operation == nil || st.Operation.Terminal() {
 		return ErrStale
+	}
+	input, e := operationInput(st.Operation)
+	if e != nil {
+		return e
 	}
 	next := st
 	o := *st.Operation
@@ -171,6 +192,9 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 			}
 			if d.Status == types.ExecutionStatusRunning || d.Status == types.ExecutionStatusPendingRedrive {
 				return errors.New("previous update attempt is still active; reload before canceling")
+			}
+			if e = checkPinnedExecution(&o, d, input); e != nil {
+				return e
 			}
 			if e = c.Store.taskFree(ctx, o.Execution); e != nil {
 				return e
@@ -209,6 +233,9 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 	}
 	if d.Status == types.ExecutionStatusRunning || d.Status == types.ExecutionStatusPendingRedrive {
 		return errors.New("previous execution is still active")
+	}
+	if e = checkPinnedExecution(&o, d, input); e != nil {
+		return e
 	}
 	if e = c.Store.taskFree(ctx, o.Execution); e != nil {
 		return e
@@ -258,6 +285,13 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 	return c.EnsureExecution(ctx, o.ID)
 }
 
+func checkPinnedExecution(o *Operation, d *sfn.DescribeExecutionOutput, input string) error {
+	if _, pinned := o.Native["execution-worker"]; pinned && (aws.ToString(d.ExecutionArn) != o.Execution || aws.ToString(d.Input) != input) {
+		return errors.New("execution identity differs from accepted operation")
+	}
+	return nil
+}
+
 // Trusted terminal receipts outlive SFN's closed-execution retention period.
 func (c Controller) describe(ctx context.Context, in *sfn.DescribeExecutionInput) (*sfn.DescribeExecutionOutput, error) {
 	var receipt NativeReceipt
@@ -269,4 +303,48 @@ func (c Controller) describe(ctx context.Context, in *sfn.DescribeExecutionInput
 		return nil, e
 	}
 	return c.SFN.DescribeExecution(ctx, in)
+}
+
+// operationInput is also the exact identity retained by native receipts. Legacy
+// operations retain their original bytes; routing is never rediscovered here.
+func operationInput(o *Operation) (string, error) {
+	input := map[string]string{"operation": o.ID}
+	worker, wok := o.Native["execution-worker"]
+	failure, fok := o.Native["execution-failure"]
+	if !wok && !fok {
+		return string(mustJSON(input)), nil
+	}
+	machine, err := arn.Parse(o.Execution)
+	if err != nil || machine.Service != "states" || machine.AccountID != o.Source.Account || machine.Region != o.Source.Region {
+		return "", errors.New("execution routing has invalid workflow identity")
+	}
+	wf, err := executionFunction(worker, machine, true)
+	if err != nil {
+		return "", err
+	}
+	ff, err := executionFunction(failure, machine, true)
+	if err != nil {
+		return "", err
+	}
+	if wf == ff {
+		return "", errors.New("execution routing functions must be distinct")
+	}
+	input["worker"], input["failure"] = worker, failure
+	return string(mustJSON(input)), nil
+}
+
+var publishedVersion = regexp.MustCompile(`^[1-9][0-9]*$`)
+var functionName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+func executionFunction(raw string, machine arn.ARN, qualified bool) (string, error) {
+	f, err := arn.Parse(raw)
+	parts := strings.Split(f.Resource, ":")
+	count := 2
+	if qualified {
+		count = 3
+	}
+	if err != nil || f.Service != "lambda" || f.Partition != machine.Partition || f.AccountID != machine.AccountID || f.Region != machine.Region || len(parts) != count || parts[0] != "function" || !functionName.MatchString(parts[1]) || (qualified && !publishedVersion.MatchString(parts[2])) {
+		return "", errors.New("execution routing requires canonical numeric source function versions")
+	}
+	return strings.Join(parts[:2], ":"), nil
 }
