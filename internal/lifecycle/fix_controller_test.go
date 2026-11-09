@@ -32,7 +32,7 @@ type fixControllerCloud struct {
 	lostRecovery                       bool
 	beforeRecoveryWrite                func()
 	afterRecoveryRead                  func()
-	published                          map[string]bool
+	published                          map[string]string
 	digests                            map[string]string
 	probes                             map[string]int
 	latestReads                        map[string]int
@@ -40,6 +40,16 @@ type fixControllerCloud struct {
 	mutations                          int
 	lostPublish, lostAlias, lostUpdate bool
 	status                             map[string]string
+}
+
+func (n *fixControllerCloud) digest(name, version string) string {
+	if version == "$LATEST" {
+		return n.latest[name]
+	}
+	if version == "3" {
+		return n.published[name]
+	}
+	return n.digests[version]
 }
 
 func (n *fixControllerCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -64,10 +74,7 @@ func (n *fixControllerCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n.mutations++
 	}
 	cfg := func(version string) map[string]any {
-		digest := n.digests[version]
-		if version == "$LATEST" {
-			digest = n.latest[name]
-		}
+		digest := n.digest(name, version)
 		role := "arn:aws:iam::111122223333:role/controller"
 		env := map[string]string{"MAR_HANDLER_MODE": controllerModes[name], "PRESERVED": "original"}
 		if n.scenario == "mode" {
@@ -181,7 +188,16 @@ func (n *fixControllerCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case "versions":
 			if r.Method == "POST" {
-				n.published[name] = true
+				if n.latest[name] == "" || (n.published[name] != "" && n.published[name] != n.latest[name]) {
+					w.Header().Set("X-Amzn-ErrorType", "InvalidParameterValueException")
+					http.Error(w, "fixture requires a current image and supports one new image per function", http.StatusBadRequest)
+					return
+				}
+				// Publish the actual last code-update image; a lost response must
+				// retain the same immutable version on retry.
+				if n.published[name] == "" {
+					n.published[name] = n.latest[name]
+				}
 				if n.lostPublish {
 					n.lostPublish = false
 					http.Error(w, "lost publish response", 500)
@@ -191,7 +207,7 @@ func (n *fixControllerCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			versions := []any{cfg("1"), cfg("2")}
-			if n.published[name] {
+			if n.published[name] != "" {
 				versions = append(versions, cfg("3"))
 			}
 			send(map[string]any{"Versions": versions})
@@ -233,9 +249,11 @@ func (n *fixControllerCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "deleted", 404)
 		return
 	}
-	digest := n.digests[version]
-	if version == "$LATEST" {
-		digest = n.latest[name]
+	digest := n.digest(name, version)
+	if digest == "" {
+		w.Header().Set("X-Amzn-ErrorType", "ResourceNotFoundException")
+		w.WriteHeader(http.StatusNotFound)
+		return
 	}
 	send(map[string]any{"Configuration": cfg(version), "Code": map[string]string{"ResolvedImageUri": "111122223333.dkr.ecr.us-east-1.amazonaws.com/images@" + digest}})
 }
@@ -244,7 +262,7 @@ func controllerHeldFailure(t *testing.T, unchanged bool, preservation ...SourceI
 	f, st, fix, stacks, _ := partialHeldFailure(t, preservation...)
 	o := st.Operation
 	o.Phase = "checks_failed"
-	n := &fixControllerCloud{controllers: map[string]string{}, active: map[string]string{}, latest: map[string]string{}, published: map[string]bool{}, probes: map[string]int{}, digests: map[string]string{"1": o.Source.ControllerDigest, "2": o.Target.Compatibility.ControllerDigest, "3": fix.Compatibility.ControllerDigest}}
+	n := &fixControllerCloud{controllers: map[string]string{}, active: map[string]string{}, latest: map[string]string{}, published: map[string]string{}, probes: map[string]int{}, digests: map[string]string{"1": o.Source.ControllerDigest, "2": o.Target.Compatibility.ControllerDigest}}
 	if !unchanged {
 		n.digests["2"] = "sha256:" + strings.Repeat("b", 64)
 		o.Target.Compatibility.ControllerDigest = n.digests["2"]
@@ -324,12 +342,18 @@ func TestControllerStageFixOwnerAcceptanceAndFreshSixProbes(t *testing.T) {
 			n.lostPublish, n.lostAlias, n.lostUpdate = !unchanged, !unchanged, !unchanged
 			failures := 0
 			for i := 0; i < 90; i++ {
-				current, _ := f.store.Read(ctx)
-				_, err := f.w.Tick(ctx, Tick{Operation: current.Operation.ID, Execution: current.Operation.Execution})
+				current, err := f.store.Read(ctx)
+				if err != nil || current.Operation == nil {
+					t.Fatalf("read rollout before tick %d: table=%s operation=%v err=%v", i, f.store.Table, current.Operation, err)
+				}
+				_, err = f.w.Tick(ctx, Tick{Operation: current.Operation.ID, Execution: current.Operation.Execution})
 				if err != nil {
 					t.Fatal(err)
 				}
-				current, _ = f.store.Read(ctx)
+				current, err = f.store.Read(ctx)
+				if err != nil || current.Operation == nil {
+					t.Fatalf("read rollout after tick %d: table=%s operation=%v err=%v", i, f.store.Table, current.Operation, err)
+				}
 				if current.Operation.Phase == "apply_failed" {
 					failures++
 					if failures > 3 {
@@ -440,8 +464,14 @@ func TestControllerStageFixFailedPreparationAndPlanRetrySameTarget(t *testing.T)
 			}
 			failed, _ := f.store.Read(ctx)
 			f.native.executions[failed.Operation.Execution].Status = "FAILED"
+			// No newer catalog entry exists; same-C retry must remain usable.
+			page := httptest.NewRecorder()
+			HTTP{Controller: f.c}.Serve(page, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
+			if page.Code != 200 || strings.Contains(page.Body.String(), "Choose this qualified fix") {
+				t.Fatal("same C was offered as a distinct fix")
+			}
 			if w := postReviewedFix(t, f.c, failed, fix); w.Code != 409 {
-				t.Fatal("partial C offered D")
+				t.Fatal("same C must not be accepted as a distinct fix")
 			}
 			action := "retry-prepare"
 			if stage == "plan_failed" {
@@ -601,7 +631,7 @@ func TestControllerStageFixRejectsRecoveryChangeOnMutationRead(t *testing.T) {
 			name := "ConfigurationCopy"
 			o.Native["controller/"+name+"/code-attempt"] = fmt.Sprint(o.Attempt)
 			n.latest[name] = fix.Compatibility.ControllerDigest
-			n.published[name] = true
+			n.published[name] = n.latest[name]
 			n.recoveryReads = map[string]int{}
 			n.recoveryDrift = drift
 			if err := f.store.Save(ctx, accepted, accepted); err != nil {
@@ -1106,5 +1136,152 @@ func TestWorkerTickControllerRejectsStaleFirstRecoveryEffect(t *testing.T) {
 	}
 	if fingerprint(after) != fingerprint(current) || preservedFixFacts(after) != facts || n.aliasWrites != writes || n.mutations != mutations {
 		t.Fatal("stale tick rewound current Native progress, holds or made a native mutation")
+	}
+}
+
+func TestControllerPrewritePlanFailuresKeepAppliedPredecessor(t *testing.T) {
+	ctx := context.Background()
+	f, st, fix, stacks, controllers := controllerHeldFailure(t, false)
+	if w := postReviewedFix(t, f.c, st, fix); w.Code != 303 {
+		t.Fatalf("C acceptance %d %s", w.Code, w.Body.String())
+	}
+	accepted, _ := f.store.Read(ctx)
+	facts := preservedFixFacts(accepted)
+	pointer, key, hash := accepted.Operation.Native["fix-controller-base"], accepted.Operation.Native["fix-base-key"], accepted.Operation.Native["fix-base-hash"]
+	pins := map[string]string{}
+	for k, v := range accepted.Operation.Native {
+		if strings.HasPrefix(k, "controller/") || strings.HasPrefix(k, "execution-") {
+			pins[k] = v
+		}
+	}
+	stacks.readOnly = false
+	for i := 0; i < 2; i++ {
+		planning := f.until("plan", 16)
+		stacks.planRelease = planning.Operation.Target.Compatibility.BundleID
+		if i == 0 {
+			// Inspect C's actual pair through the native adapter, retaining the
+			// planning cursor to exercise a subsequent real revalidation failure.
+			for j := 0; j < 2; j++ {
+				if _, err := f.a.Plan(ctx, planning.Operation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if planning.Operation.PlanHash == "" || planning.Operation.PlanHash == hash {
+				t.Fatal("C lacks its inspected unapplied plan")
+			}
+			if err := f.store.Save(ctx, planning, planning); err != nil {
+				t.Fatal(err)
+			}
+			f.catalogStatus.Store(503)
+		} else {
+			stacks.history = "unexpected-history"
+		}
+		creates, inspections := stacks.creates, stacks.inspections
+		failed := f.until("plan_failed", 2)
+		if i == 1 && (!strings.Contains(failed.Operation.Failure, "original protected identity") || stacks.creates != creates || stacks.inspections != inspections) {
+			t.Fatalf("D did not fail protected-history proof before change-set creation/inspection: failure=%q creates=%d want=%d inspections=%d want=%d", failed.Operation.Failure, stacks.creates, creates, stacks.inspections, inspections)
+		}
+		// C failed after inspection; D fails before inspection. Absence in the
+		// latter case must stay absent rather than inherit C’s unapplied plan.
+		want := i == 0
+		if (failed.Operation.PlanHash != "") != want || (failed.Operation.Native["plan-inspected"] != "") != want {
+			t.Fatalf("unexpected failed plan evidence at iteration %d: hash=%q inspected=%q", i, failed.Operation.PlanHash, failed.Operation.Native["plan-inspected"])
+		}
+		f.catalogStatus.Store(0)
+		stacks.history = "original-history"
+		f.native.executions[failed.Operation.Execution].Status = "FAILED"
+		next := laterFixCatalog(t, f, failed)
+		f.c = f.a.Controller(f.c.Machine)
+		f.c.SFN = f.native
+		f.w.Controller = f.c
+		page := httptest.NewRecorder()
+		HTTP{Controller: f.c}.Serve(page, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
+		if page.Code != 200 || !strings.Contains(page.Body.String(), "Choose this qualified fix") {
+			t.Fatal("next fix unavailable on owner page")
+		}
+		if w := postReviewedFix(t, f.c, failed, next); w.Code != 303 {
+			t.Fatalf("next fix acceptance %d %s", w.Code, w.Body.String())
+		}
+		later, _ := f.store.Read(ctx)
+		if later.Operation.Native["fix-controller-base"] != pointer || later.Operation.Native["fix-base-key"] != key || later.Operation.Native["fix-base-hash"] != hash || preservedFixFacts(later) != facts || later.Operation.PlanHash != "" {
+			t.Fatal("pre-write failure advanced applied authority or lost originals")
+		}
+		for k, v := range pins {
+			if later.Operation.Native[k] != v {
+				t.Fatal("lost original source/execution pin", k)
+			}
+		}
+		input, err := operationInput(later.Operation)
+		if err != nil || !strings.Contains(input, pins["execution-worker"]) || !strings.Contains(input, pins["execution-failure"]) {
+			t.Fatal("new execution lost either A route", err)
+		}
+		var saved failedTarget
+		row := fmt.Sprintf("failed-target/%s/%d/%d", failed.Operation.ID, failed.Operation.Attempt, failed.Revision)
+		if err := f.store.get(ctx, row, &saved); err != nil || saved.Target.Compatibility.BundleID != failed.Operation.Target.Compatibility.BundleID || saved.Execution != failed.Operation.Execution || saved.Phase != "plan_failed" || saved.Failure != failed.Operation.Failure || saved.PlanHash != failed.Operation.PlanHash || saved.Progress["plan-inspected"] != failed.Operation.Native["plan-inspected"] {
+			t.Fatal("failed row lost actual target/plan facts", err)
+		}
+		before := fingerprint(later)
+		if _, err := f.w.Tick(ctx, Tick{Operation: failed.Operation.ID, Execution: failed.Operation.Execution}); err == nil || err.Error() != "lifecycle task does not own this operation attempt" {
+			t.Fatalf("old execution was not rejected by the ownership fence: %v", err)
+		}
+		after, _ := f.store.Read(ctx)
+		if fingerprint(after) != before || controllers.mutations != 0 || stacks.executions != 0 {
+			t.Fatal("old execution or selection mutated release or opened holds")
+		}
+	}
+}
+
+func TestControllerPrewriteFixRefusesChangedBoundary(t *testing.T) {
+	for _, scenario := range []string{"apply_failed", "missing originals", "missing all controllers", "target progress", "pending build", "pending latest", "failed latest", "controller drift"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			f, st, fix, stacks, controllers := controllerHeldFailure(t, false)
+			if w := postReviewedFix(t, f.c, st, fix); w.Code != 303 {
+				t.Fatalf("C acceptance %d", w.Code)
+			}
+			f.cloud.failed, f.cloud.diagnostic = true, true
+			failed := f.until("prepare_failed", 8)
+			f.native.executions[failed.Operation.Execution].Status = "FAILED"
+			next := laterFixCatalog(t, f, failed)
+			f.c = f.a.Controller(f.c.Machine)
+			f.c.SFN = f.native
+			switch scenario {
+			case "apply_failed":
+				failed.Operation.Phase = "apply_failed"
+			case "missing originals":
+				delete(failed.Operation.Native, "controller/Failure/source")
+			case "missing all controllers":
+				for k := range failed.Operation.Native {
+					if strings.HasPrefix(k, "controller/") {
+						delete(failed.Operation.Native, k)
+					}
+				}
+			case "target progress":
+				failed.Operation.Native["controller/ControlHTTP/code-attempt"] = "uncertain"
+			case "pending build":
+				for k := range failed.Operation.Native {
+					if strings.HasPrefix(k, "build-ended/") {
+						delete(failed.Operation.Native, k)
+					}
+				}
+			case "pending latest":
+				controllers.scenario = "busy"
+			case "failed latest":
+				controllers.status = map[string]string{"ControlHTTP": "Failed"}
+			case "controller drift":
+				controllers.latest["ControlHTTP"] = "sha256:" + strings.Repeat("f", 64)
+			}
+			if err := f.store.Save(ctx, failed, failed); err != nil {
+				t.Fatal(err)
+			}
+			failed, _ = f.store.Read(ctx)
+			if w := postReviewedFix(t, f.c, failed, next); w.Code != 409 {
+				t.Fatalf("refusal %d %s", w.Code, w.Body.String())
+			}
+			after, _ := f.store.Read(ctx)
+			if fingerprint(after) != fingerprint(failed) || controllers.mutations != 0 || stacks.executions != 0 || after.AdmissionOpen || after.WritersOpen || !after.Operation.Hold || !after.Operation.Backup.Hold {
+				t.Fatal("refusal mutated state or released holds")
+			}
+		})
 	}
 }

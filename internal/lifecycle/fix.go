@@ -92,8 +92,8 @@ func fixSupported(st State) error {
 		return errors.New("choosing a fix requires original source binding, closed review gates, held recovery copies and no pending recovery")
 	}
 	if controllerStarted(*o) || o.Native["fix-controller-base"] != "" {
-		if !o.controllerFixEntry() {
-			return errors.New("a newer fix requires all six controllers fully installed and final checks failed; retry this release's current stage")
+		if !o.controllerFixEntry() && !((o.Phase == "prepare_failed" || o.Phase == "plan_failed") && o.heldFix() && o.controllerFixPreparing()) {
+			return errors.New("a newer fix requires all six controllers fully installed with failed final checks, or held preparation/planning failure before release writes with original controller pins; retry this release's current stage")
 		}
 	} else {
 		if o.ApplyStarted && o.Phase != "apply_failed" && !((o.Phase == "prepare_failed" || o.Phase == "plan_failed") && o.heldFix()) {

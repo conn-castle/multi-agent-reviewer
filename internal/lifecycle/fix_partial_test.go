@@ -329,8 +329,11 @@ func TestPartialForwardFixMissingHeldAuthorityCannotLaunch(t *testing.T) {
 }
 
 // Publish a distinct qualified D through the real catalog verification path.
-func laterFixCatalog(t *testing.T, f *preparationReviewFixture, st State) Candidate {
+func laterFixCatalog(t *testing.T, f *preparationReviewFixture, st State, controllerDigest ...string) Candidate {
 	t.Helper()
+	if len(controllerDigest) > 1 {
+		t.Fatal("laterFixCatalog accepts at most one controller digest")
+	}
 	documents := map[string][]byte{}
 	var doc CatalogDocument
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -350,7 +353,12 @@ func laterFixCatalog(t *testing.T, f *preparationReviewFixture, st State) Candid
 		return ObjectRef{URL: server.URL + path, SHA256: fmt.Sprintf("%x", sha256.Sum256(raw)), Bytes: int64(len(raw))}
 	}
 	d := fixtureCandidate()
-	worker := object("/worker", []byte("synthetic later D worker"))
+	if len(controllerDigest) != 0 {
+		repository, _, _ := strings.Cut(d.Bundle.Images["management"], "@")
+		d.Bundle.Images["management"] = repository + "@" + controllerDigest[0]
+		d.Compatibility.ControllerDigest = controllerDigest[0]
+	}
+	worker := object("/worker", []byte("synthetic later worker after "+st.Operation.Target.Compatibility.BundleID))
 	d.Bundle.NativeWorkerSHA, d.Compatibility.WorkerSHA = worker.SHA256, worker.SHA256
 	d.Compatibility.BundleID = d.Bundle.ID()
 	release := object("/release", mustJSON(d.Bundle))

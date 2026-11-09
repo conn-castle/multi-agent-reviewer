@@ -195,13 +195,16 @@ publication evidence remain separate authorized release gates.
 ## Choosing a newer qualified fix
 
 On a feature-capable independent update or recovery controller, an owner can
-review and choose a newer qualified fix when release planning or apply has
-failed before any controller upgrade begins. This includes a failed apply that
-has changed images, assets or application stacks, provided both protected stacks
-are stable at the original or last accepted plan's release (including supported
-automatic rollback). The catalog must place the fix
-ahead of the failed target and qualify it against the original installed release
-and backup schema. Previously accepted failed targets are excluded.
+review and choose a newer qualified fix through two entry paths. Before controller
+upgrades begin, release planning or apply may fail; this path includes a partial
+apply that changed images, assets or application stacks, provided both protected
+stacks are stable at the original or last accepted plan's release (including
+supported automatic rollback). After all six controllers are fully installed,
+the controller-stage path allows choosing a fix after failed final checks, or
+a later fix after the selected fix's preparation or planning fails before its
+first release write, as detailed below. The catalog must place the fix ahead of
+the failed target and qualify it against the original installed release and
+backup schema. Previously accepted failed targets are excluded.
 
 The review shows both targets and the proposed release notes. Only the owner's
 explicit confirmation changes the selected target; refreshing does not. Reviews
@@ -221,11 +224,14 @@ terminal execution receipts remain usable after AWS expires execution history.
 
 This option requires preserved original protected stack identities, a complete
 original held backup and baseline, closed review and writer gates, terminal
-previous native work, and fresh proof that all six active controller versions
-still use the original controller digest and handler modes. Busy, foreign,
-missing or recovery-required stacks retain their existing recovery paths.
-Before controllers begin upgrading, a failed new preparation or plan can be
-retried or superseded by a later qualified fix. The anchor remains the accepted
+previous native work, and fresh controller proof. Before controller upgrades,
+all six active versions must use the original controller digest and handler
+modes. The controller-stage path instead requires the fully applied predecessor's
+saved versions and digest while retaining all original recovery pins. Busy,
+foreign, missing or recovery-required stacks retain their existing recovery paths.
+Before a selected fix's first release write, its failed preparation or planning
+can be retried or superseded by a later qualified fix, including when the
+predecessor's controllers are already fully installed. The anchor remains the accepted
 plan of the last target that crossed its first release-write boundary. Inspecting
 the new target's plans does not advance that anchor: if C is withdrawn before
 its first release write, choosing D still uses the applied B anchor. Both new
@@ -236,9 +242,9 @@ Preserve the original recovery copies and inspect the saved failure and recovery
 guide before arranging separately authorized recovery; do not recapture changed
 data as a replacement baseline or cancel after release changes have begun.
 
-A newer fix is also supported after **Checks need attention** (`checks_failed`)
-when all six controllers have fully moved to the failed target's exact saved
-numeric versions. This requires valid saved source worker/failure execution pins,
+For the initial controller-stage choice after **Checks need attention**
+(`checks_failed`), all six controllers must have fully moved to the failed
+target's exact saved numeric versions. This requires valid saved source worker/failure execution pins,
 all original function/version pins, the original held backup and baselines,
 closed gates, stable protected stacks and confirmed termination of previous work.
 Fresh reads must prove the original immutable controller image, environment and
@@ -256,10 +262,16 @@ is attempted.
 Choosing C retains original A as configuration and recovery authority and uses
 only fully applied B as its predecessor. C prepares and inspects new plans and
 privately probes all six controllers, even when an image or numeric version is
-unchanged. Failed C preparation, planning, apply and checks retain their existing
-same-C retry actions. Choosing D from a partial or mixed C rollout is unsupported;
-C must first fully install and reach failed final checks. At that point a newer
-qualified D may be chosen against C's actually applied plan. Unknown native code
+unchanged. Failed C preparation or planning before its first release write also
+allows choosing a distinct currently qualified D, with fresh proof of settled B
+controllers and all original A pins. Repeated pre-write failures retain the same
+B predecessor and applied-plan anchor; inspected but unapplied C/D plans never
+replace it, and failed targets remain saved facts. Same-C retry remains available
+when no newer fix is offered. Failed C apply and checks retain their existing
+same-C retry actions. Choosing D from apply_failed (even before an image write)
+or a partial or mixed C rollout is unsupported; C must first fully install and
+reach failed final checks. At that point a newer qualified D may be chosen
+against C's actually applied plan. Unknown native code
 or unowned pending controller updates block progression. All preservation and
 health checks, including a fresh credential-free fixture launch, must pass before
 reopening; original data, backups and prior fixture evidence remain protected.

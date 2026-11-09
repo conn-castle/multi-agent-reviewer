@@ -30,12 +30,18 @@ type verificationTasks struct{ *AWS }
 func (verificationTasks) Reconcile(context.Context, *Operation) (bool, error) { return true, nil }
 
 func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t *testing.T) {
-	runLateVerificationRetry(t, false)
+	runLateVerificationRetry(t, false, false, false)
 }
 func TestChosenControllerFixFullVerificationRetriesAndReopens(t *testing.T) {
-	runLateVerificationRetry(t, true)
+	runLateVerificationRetry(t, true, false, false)
 }
-func runLateVerificationRetry(t *testing.T, controllerFix bool) {
+func TestControllerPrewritePreparationFailureChoosesFixAndFullyReopens(t *testing.T) {
+	runLateVerificationRetry(t, true, true, true)
+}
+func TestControllerPrewritePreparationFailureChangedImageChoosesFixAndFullyReopens(t *testing.T) {
+	runLateVerificationRetry(t, true, true, false)
+}
+func runLateVerificationRetry(t *testing.T, controllerFix, prewriteFailure, unchangedControllerImage bool) {
 	ctx := context.Background()
 	store, api := localStore(t)
 	appStore, _ := localStore(t)
@@ -278,7 +284,7 @@ func runLateVerificationRetry(t *testing.T, controllerFix bool) {
 		var st State
 		var fix Candidate
 		var stacks *partialFixCloud
-		chosen, st, fix, stacks, controllers = controllerHeldFailure(t, false, source)
+		chosen, st, fix, stacks, controllers = controllerHeldFailure(t, unchangedControllerImage, source)
 		store = chosen.store
 		a.Store = store
 		a.Cache = chosen.a.Cache
@@ -335,10 +341,52 @@ func runLateVerificationRetry(t *testing.T, controllerFix bool) {
 		if accepted.Operation.Native["fixture-execution"] != "" || accepted.Operation.Native["verified-fixture"] != "" {
 			t.Fatal("C retained B's active verification cursor")
 		}
+		if prewriteFailure {
+			facts := preservedFixFacts(accepted)
+			pointer, anchor := accepted.Operation.Native["fix-controller-base"], accepted.Operation.Native["fix-base-hash"]
+			chosen.cloud.failed, chosen.cloud.diagnostic = true, true
+			failed := chosen.until("prepare_failed", 8)
+			if chosen.cloud.starts == 0 || controllers.mutations != 0 || stacks.executions != 0 {
+				t.Fatal("C did not fail actual preparation before release writes")
+			}
+			chosen.native.executions[failed.Operation.Execution].Status = "FAILED"
+			failedControllerDigest := fix.Compatibility.ControllerDigest
+			if unchangedControllerImage {
+				fix = laterFixCatalog(t, chosen, failed)
+			} else {
+				fix = laterFixCatalog(t, chosen, failed, "sha256:"+strings.Repeat("d", 64))
+				if fix.Compatibility.ControllerDigest == failedControllerDigest {
+					t.Fatal("changed-image D setup reused unactivated C digest")
+				}
+			}
+			if same := controllers.digests["2"] == fix.Compatibility.ControllerDigest; same != unchangedControllerImage {
+				t.Fatalf("B/D controller digest relation: same=%v want=%v B=%s D=%s", same, unchangedControllerImage, controllers.digests["2"], fix.Compatibility.ControllerDigest)
+			}
+			chosen.c = chosen.a.Controller(chosen.c.Machine)
+			chosen.c.SFN = chosen.native
+			chosen.w.Controller = chosen.c
+			page := httptest.NewRecorder()
+			HTTP{Controller: chosen.c}.Serve(page, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
+			if page.Code != 200 || !strings.Contains(page.Body.String(), "Choose this qualified fix") {
+				t.Fatalf("D unavailable on owner GET: %d %s", page.Code, page.Body.String())
+			}
+			if w := postReviewedFix(t, chosen.c, failed, fix); w.Code != 303 {
+				t.Fatalf("D acceptance %d %s", w.Code, w.Body.String())
+			}
+			later, _ := store.Read(ctx)
+			if preservedFixFacts(later) != facts || later.Operation.Native["fix-controller-base"] != pointer || later.Operation.Native["fix-base-hash"] != anchor {
+				t.Fatal("D changed original protection or applied B authority")
+			}
+			chosen.cloud.failed, chosen.cloud.diagnostic = false, false
+		}
 		stacks.readOnly = false
+		creates, inspections := stacks.creates, stacks.inspections
 		chosen.until("plan", 16)
 		stacks.planRelease = fix.Bundle.ID()
 		chosen.until("apply", 3)
+		if stacks.creates-creates != 2 || stacks.inspections-inspections != 2 || stacks.executions != 0 {
+			t.Fatal("chosen target did not freshly inspect both plans before writes")
+		}
 		ready := chosen.until("verify", 80)
 		o = ready.Operation
 		target = o.Target
@@ -351,7 +399,7 @@ func runLateVerificationRetry(t *testing.T, controllerFix bool) {
 		}
 		before = ready
 		after = ready
-		// B's one launch is historical evidence; C must launch once on every checks attempt.
+		// B's one launch is historical evidence; the chosen target must launch once on every checks attempt.
 	}
 	if !controllerFix {
 		seedBaseline()
@@ -408,7 +456,7 @@ func runLateVerificationRetry(t *testing.T, controllerFix bool) {
 		mu.Unlock()
 		if controllerFix {
 			if fingerprint(st.Operation.Source) != originalSource || fingerprint(heldBackup(st.Operation.Backup)) != originalBackup {
-				t.Fatal("C verification changed original A protection before completion")
+				t.Fatal("chosen target verification changed original A protection before completion")
 			}
 			for _, key := range originalFixtureKeys {
 				found := false
@@ -420,7 +468,7 @@ func runLateVerificationRetry(t *testing.T, controllerFix bool) {
 				}
 			}
 			if st.Operation.Native["fixture-execution"] == originalFixtureARN {
-				t.Fatal("C reused B fixture launch")
+				t.Fatal("chosen target reused B fixture launch")
 			}
 		}
 		if attempt < 3 {
@@ -449,21 +497,26 @@ func runLateVerificationRetry(t *testing.T, controllerFix bool) {
 			t.Fatal(err)
 		}
 		if final.Operation.VerificationKey == "" || final.Binding.Installed != target.Compatibility.BundleID || final.Operation.Backup.Hold {
-			t.Fatal("C completed without final receipt/binding/hold release")
+			t.Fatal("chosen target completed without final receipt/binding/hold release")
 		}
 		raw, err := a.Cache.Read(ctx, final.Operation.VerificationKey, 2<<20)
 		var receipt map[string]any
 		if err != nil || json.Unmarshal(raw, &receipt) != nil || receipt["release"] != target.Compatibility.BundleID || receipt["credential_free_fixture"] != final.Operation.Native["verified-fixture"] {
-			t.Fatal("C receipt is not tied to fresh successful checks")
+			t.Fatal("chosen target receipt is not tied to fresh successful checks")
 		}
 		for name := range controllerModes {
-			if controllers.active[name] != "3" || controllers.probes[name+":3"] != 1 {
-				t.Fatal("C controller not freshly qualified", name)
+			version := "3"
+			if unchangedControllerImage {
+				version = "2"
+			}
+			installedImage := controllers.digest(name, version)
+			if controllers.active[name] != version || controllers.latest[name] != target.Compatibility.ControllerDigest || installedImage != target.Compatibility.ControllerDigest || controllers.probes[name+":"+version] != 1 {
+				t.Fatalf("chosen controller %s not freshly qualified: active=%s want=%s latest=%s published=%s want=%s probes=%d want=1", name, controllers.active[name], version, controllers.latest[name], installedImage, target.Compatibility.ControllerDigest, controllers.probes[name+":"+version])
 			}
 		}
 		items, err := a.durableDynamo(ctx, appStore.Table)
 		if err != nil || fingerprint(items) != originalDurable {
-			t.Fatal("C altered original durable data", err)
+			t.Fatal("chosen target altered original durable data", err)
 		}
 	}
 	mu.Lock()
