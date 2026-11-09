@@ -41,7 +41,7 @@ func TestControllerRolloutReconcilesLostPublicationAndAliasResponses(t *testing.
 	controllers := map[string]string{}
 	for _, name := range []string{"ControlHTTP", "PhaseWorker", "Failure", "Expiry", "Replay", "ConfigurationCopy"} {
 		controllers[name] = name
-		functions[name] = &nativeFunction{active: "1", recovery: "0", latest: repository + "@" + sourceDigest}
+		functions[name] = &nativeFunction{active: "1", recovery: "1", latest: repository + "@" + sourceDigest}
 	}
 	lostPublish, lostAlias := true, true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

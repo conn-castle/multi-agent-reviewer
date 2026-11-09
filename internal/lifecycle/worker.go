@@ -56,6 +56,7 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 	if e = json.Unmarshal(mustJSON(st.Operation), &o); e != nil {
 		return result, e
 	}
+	o.PersistedRevision = st.Revision
 	if o.Terminal() {
 		result.Done = true
 		return result, nil

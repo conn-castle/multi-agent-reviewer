@@ -30,6 +30,7 @@ type partialFixCloud struct {
 	status, revision, repository, history, planRelease string
 	creates, inspections, executions, forbidden        int
 	readOnly                                           bool
+	executed                                           map[string]bool
 }
 
 func (n *partialFixCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -62,10 +63,19 @@ func (n *partialFixCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<CreateChangeSetResponse><CreateChangeSetResult/></CreateChangeSetResponse>`)
 	case "DescribeChangeSet":
 		n.inspections++
-		name := r.Form.Get("ChangeSetName")
-		fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><StackId>%s</StackId><ChangeSetId>native-%s</ChangeSetId><Tags><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags><Status>CREATE_COMPLETE</Status><ExecutionStatus>AVAILABLE</ExecutionStatus><Changes><member><ResourceChange><Action>Modify</Action><LogicalResourceId>Task</LogicalResourceId><ResourceType>AWS::ECS::TaskDefinition</ResourceType><Replacement>True</Replacement></ResourceChange></member></Changes></DescribeChangeSetResult></DescribeChangeSetResponse>`, id, name, n.planRelease)
+		name := strings.TrimPrefix(r.Form.Get("ChangeSetName"), "native-")
+		execution := "AVAILABLE"
+		if n.executed["native-"+name] {
+			execution = "EXECUTE_COMPLETE"
+		}
+		fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><StackId>%s</StackId><ChangeSetId>native-%s</ChangeSetId><Tags><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags><Status>CREATE_COMPLETE</Status><ExecutionStatus>%s</ExecutionStatus><Changes><member><ResourceChange><Action>Modify</Action><LogicalResourceId>Task</LogicalResourceId><ResourceType>AWS::ECS::TaskDefinition</ResourceType><Replacement>True</Replacement></ResourceChange></member></Changes></DescribeChangeSetResult></DescribeChangeSetResponse>`, id, name, n.planRelease, execution)
 	case "ExecuteChangeSet":
 		n.executions++
+		if n.executed == nil {
+			n.executed = map[string]bool{}
+		}
+		n.executed[r.Form.Get("ChangeSetName")] = true
+		n.releases[id] = n.planRelease
 		fmt.Fprint(w, `<ExecuteChangeSetResponse><ExecuteChangeSetResult/></ExecuteChangeSetResponse>`)
 	default:
 		n.forbidden++
@@ -73,7 +83,7 @@ func (n *partialFixCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func partialHeldFailure(t *testing.T) (*preparationReviewFixture, State, Candidate, *partialFixCloud, install.GuardedPlan) {
+func partialHeldFailure(t *testing.T, preservation ...SourceInventory) (*preparationReviewFixture, State, Candidate, *partialFixCloud, install.GuardedPlan) {
 	t.Helper()
 	f, st, fix := heldFailure(t)
 	ctx := context.Background()
@@ -101,7 +111,11 @@ func partialHeldFailure(t *testing.T) (*preparationReviewFixture, State, Candida
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.a.Cache.Write(ctx, sourceKey(o), SourceInventory{Assets: assets, App: app}); err != nil {
+	inventory := SourceInventory{Assets: assets, App: app}
+	if len(preservation) != 0 {
+		inventory.Bucket, inventory.Table = preservation[0].Bucket, preservation[0].Table
+	}
+	if _, err = f.a.Cache.Write(ctx, sourceKey(o), inventory); err != nil {
 		t.Fatal(err)
 	}
 	o.PlanHash, o.Phase, o.ApplyStarted = p.Hash, "apply_failed", true

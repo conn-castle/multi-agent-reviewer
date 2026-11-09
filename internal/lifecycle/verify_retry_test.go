@@ -30,6 +30,12 @@ type verificationTasks struct{ *AWS }
 func (verificationTasks) Reconcile(context.Context, *Operation) (bool, error) { return true, nil }
 
 func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t *testing.T) {
+	runLateVerificationRetry(t, false)
+}
+func TestChosenControllerFixFullVerificationRetriesAndReopens(t *testing.T) {
+	runLateVerificationRetry(t, true)
+}
+func runLateVerificationRetry(t *testing.T, controllerFix bool) {
 	ctx := context.Background()
 	store, api := localStore(t)
 	appStore, _ := localStore(t)
@@ -37,6 +43,11 @@ func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t 
 	target.Worker = ObjectRef{Key: "worker", SHA256: target.Compatibility.WorkerSHA}
 	source := SourceInventory{App: install.StackIdentity{ID: "app", Outputs: map[string]string{}, Resources: map[string]string{}}, Assets: install.StackIdentity{ID: "assets", Outputs: map[string]string{}, Resources: map[string]string{}}, Bucket: "history", Table: appStore.Table}
 	var a *AWS
+	var controllers *fixControllerCloud
+	var chosen *preparationReviewFixture
+	var originalBackup, originalSource, originalDurable string
+	var originalFixtureKeys []string
+	var originalFixtureARN string
 	var mu sync.Mutex
 	counts := map[string]int{}
 	objects := map[string][]byte{}
@@ -58,12 +69,28 @@ func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t 
 			}
 			return
 		}
+		if controllers != nil && strings.Contains(r.URL.Path, "function:controller-") {
+			controllers.ServeHTTP(w, r)
+			return
+		}
+		if controllers != nil && strings.HasSuffix(r.Header.Get("X-Amz-Target"), "GetParameter") {
+			raw, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(strings.NewReader(string(raw)))
+			if strings.Contains(string(raw), "/multi-agent-reviewer/lifecycle/outputs") {
+				controllers.ServeHTTP(w, r)
+				return
+			}
+		}
 		if strings.HasPrefix(r.URL.Path, "/2015-03-31/functions/") {
 			if strings.HasSuffix(r.URL.Path, "/invocations") {
 				mu.Lock()
 				counts["configuration"]++
 				mu.Unlock()
 				fmt.Fprint(w, `{}`)
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/aliases/recovery") {
+				fmt.Fprint(w, `{"FunctionVersion":"1","RevisionId":"recovery-revision"}`)
 				return
 			}
 			mu.Lock()
@@ -222,20 +249,114 @@ func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t 
 		prefix := fmt.Sprintf("controller/%d/", i)
 		o.Native[prefix+"function"] = fmt.Sprint(i)
 		o.Native[prefix+"installed"] = "2"
+		o.Native[prefix+"source"] = "1"
 	}
-	o.Backup.InventoryKey = backupPrefix(o) + "inventory/0.json"
-	for key, value := range map[string]any{sourceKey(o): source, o.Backup.InventoryKey: InventoryPage{Page: 0, Finished: true, Objects: []VersionProof{}, DynamoKey: backupPrefix(o) + "durable.json"}} {
-		if _, e := a.Cache.Write(ctx, key, value); e != nil {
+	seedBaseline := func() {
+		o.Backup.InventoryKey = backupPrefix(o) + "inventory/0.json"
+		preserved := map[string]any{o.Backup.InventoryKey: InventoryPage{Page: 0, Finished: true, Objects: []VersionProof{}, DynamoKey: backupPrefix(o) + "durable.json"}}
+		if !controllerFix {
+			preserved[sourceKey(o)] = source
+		}
+		for key, value := range preserved {
+			if _, e := a.Cache.Write(ctx, key, value); e != nil {
+				t.Fatal(e)
+			}
+		}
+		items, e := a.durableDynamo(ctx, appStore.Table)
+		if e != nil {
 			t.Fatal(e)
 		}
+		if _, e = a.Cache.Write(ctx, backupPrefix(o)+"durable.json", items); e != nil {
+			t.Fatal(e)
+		}
+		if len(items) == 0 {
+			t.Fatal("preservation test requires original durable configuration")
+		}
+		originalDurable = fingerprint(items)
 	}
-	items, e := a.durableDynamo(ctx, appStore.Table)
-	if e != nil {
-		t.Fatal(e)
+	if controllerFix {
+		var st State
+		var fix Candidate
+		var stacks *partialFixCloud
+		chosen, st, fix, stacks, controllers = controllerHeldFailure(t, false, source)
+		store = chosen.store
+		a.Store = store
+		a.Cache = chosen.a.Cache
+		a.CFN = chosen.a.CFN
+		original, err := a.Cache.Read(ctx, sourceKey(st.Operation), 2<<20)
+		if err != nil || json.Unmarshal(original, &source) != nil {
+			t.Fatal("original inventory missing", err)
+		}
+		o = st.Operation
+		o.Source.Origin = server.URL
+		o.Source.ManagementOrigin = server.URL
+		st.Binding = o.Source
+		o.FixtureKeys = nil
+		o.Backup.InventoryKey = backupPrefix(o) + "inventory/0.json"
+		if err := store.Save(ctx, st, st); err != nil {
+			t.Fatal(err)
+		}
+		// Create actual immutable B fixture history and an active cursor before C is chosen.
+		for i := 0; i < 6; i++ {
+			live, _ := store.Read(ctx)
+			o = live.Operation
+			done, key, err := a.fixture(ctx, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh, _ := store.Read(ctx)
+			fresh.Operation = o
+			if done {
+				o.Native["verified-fixture"] = key
+			}
+			if err := store.Save(ctx, fresh, fresh); err != nil {
+				t.Fatal(err)
+			}
+			if done {
+				break
+			}
+			if i == 5 {
+				t.Fatal("B fixture did not finish")
+			}
+		}
+		st, _ = store.Read(ctx)
+		o = st.Operation
+		originalFixtureARN = o.Native["fixture-execution"]
+		originalFixtureKeys = append([]string(nil), o.FixtureKeys...)
+		seedBaseline()
+		originalBackup, originalSource = fingerprint(o.Backup), fingerprint(o.Source)
+		if err := store.Record(ctx, nativeKey(originalFixtureARN), NativeReceipt{ARN: originalFixtureARN, Status: "SUCCEEDED"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if w := postReviewedFix(t, chosen.c, st, fix); w.Code != 303 {
+			t.Fatalf("C acceptance %d %s", w.Code, w.Body.String())
+		}
+		accepted, _ := store.Read(ctx)
+		if accepted.Operation.Native["fixture-execution"] != "" || accepted.Operation.Native["verified-fixture"] != "" {
+			t.Fatal("C retained B's active verification cursor")
+		}
+		stacks.readOnly = false
+		chosen.until("plan", 16)
+		stacks.planRelease = fix.Bundle.ID()
+		chosen.until("apply", 3)
+		ready := chosen.until("verify", 80)
+		o = ready.Operation
+		target = o.Target
+		if o.Native["fix-controller-base"] == "" {
+			t.Fatal("test did not reach a real chosen controller fix")
+		}
+		raw, err := a.Cache.Read(ctx, sourceKey(o), 2<<20)
+		if err != nil || json.Unmarshal(raw, &source) != nil {
+			t.Fatal("lost original inventory", err)
+		}
+		before = ready
+		after = ready
+		// B's one launch is historical evidence; C must launch once on every checks attempt.
 	}
-	if _, e = a.Cache.Write(ctx, backupPrefix(o)+"durable.json", items); e != nil {
-		t.Fatal(e)
+	if !controllerFix {
+		seedBaseline()
 	}
+	var e error
 	after.Operation = o
 	after.AdmissionOpen = false
 	after.WritersOpen = false
@@ -243,6 +364,9 @@ func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t 
 		t.Fatal(e)
 	}
 	controller := Controller{Store: store, SFN: a.SFN, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:lifecycle"}
+	if controllerFix {
+		controller = chosen.c
+	}
 	worker := Worker{Controller: controller, Tasks: verificationTasks{a}}
 	for attempt := 1; attempt <= 3; attempt++ {
 		mu.Lock()
@@ -268,19 +392,43 @@ func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t 
 		if e != nil {
 			t.Fatal(e)
 		}
-		if len(st.Operation.FixtureKeys) != attempt {
+		if len(st.Operation.FixtureKeys) != attempt+len(originalFixtureKeys) {
 			t.Fatalf("prior fixture launch evidence lost; phase=%s native=%v counts=%v", st.Operation.Phase, st.Operation.Native, counts)
 		}
 		mu.Lock()
 		for _, check := range []string{"verify", "efs-verify", "storage", "configuration", "fixture"} {
-			if counts[check] != attempt {
+			expected := attempt
+			if controllerFix && check == "fixture" {
+				expected++
+			}
+			if counts[check] != expected {
 				t.Errorf("%s was reused/skipped: %v", check, counts)
 			}
 		}
 		mu.Unlock()
+		if controllerFix {
+			if fingerprint(st.Operation.Source) != originalSource || fingerprint(heldBackup(st.Operation.Backup)) != originalBackup {
+				t.Fatal("C verification changed original A protection before completion")
+			}
+			for _, key := range originalFixtureKeys {
+				found := false
+				for _, saved := range st.Operation.FixtureKeys {
+					found = found || key == saved
+				}
+				if !found {
+					t.Fatal("B immutable fixture evidence lost")
+				}
+			}
+			if st.Operation.Native["fixture-execution"] == originalFixtureARN {
+				t.Fatal("C reused B fixture launch")
+			}
+		}
 		if attempt < 3 {
-			if st.Operation.Phase != "checks_failed" || st.AdmissionOpen || !st.Operation.Hold {
+			if st.Operation.Phase != "checks_failed" || st.AdmissionOpen || st.WritersOpen || !st.Operation.Hold || !st.Operation.Backup.Hold || st.Operation.VerificationKey != "" {
 				t.Fatal("late failure reopened installation")
+			}
+			if controllerFix {
+				chosen.native.executions[st.Operation.Execution].Status = "FAILED"
 			}
 			if e = controller.Action(ctx, st.Binding.OwnerID, st.Revision, "retry-checks"); e != nil {
 				t.Fatal(e)
@@ -295,9 +443,32 @@ func TestLateVerificationFailureRetriesEveryCheckAndRetainsAllFixtureLaunches(t 
 			t.Fatal("successful rechecks did not complete")
 		}
 	}
+	if controllerFix {
+		final, err := store.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if final.Operation.VerificationKey == "" || final.Binding.Installed != target.Compatibility.BundleID || final.Operation.Backup.Hold {
+			t.Fatal("C completed without final receipt/binding/hold release")
+		}
+		raw, err := a.Cache.Read(ctx, final.Operation.VerificationKey, 2<<20)
+		var receipt map[string]any
+		if err != nil || json.Unmarshal(raw, &receipt) != nil || receipt["release"] != target.Compatibility.BundleID || receipt["credential_free_fixture"] != final.Operation.Native["verified-fixture"] {
+			t.Fatal("C receipt is not tied to fresh successful checks")
+		}
+		for name := range controllerModes {
+			if controllers.active[name] != "3" || controllers.probes[name+":3"] != 1 {
+				t.Fatal("C controller not freshly qualified", name)
+			}
+		}
+		items, err := a.durableDynamo(ctx, appStore.Table)
+		if err != nil || fingerprint(items) != originalDurable {
+			t.Fatal("C altered original durable data", err)
+		}
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if counts["controller"] != 6 || counts["health"] < 3 {
+	if !controllerFix && counts["controller"] != 6 || counts["health"] < 3 {
 		t.Fatalf("late health/controller checks skipped: %v", counts)
 	}
 }
@@ -308,4 +479,10 @@ func containsRun(runs []string, run string) bool {
 		}
 	}
 	return false
+}
+
+func heldBackup(b *Backup) *Backup {
+	copy := *b
+	copy.Hold = true
+	return &copy
 }

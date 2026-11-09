@@ -192,7 +192,7 @@ fixtures test these contracts. They do not qualify an AWS restore, publish a
 release, deploy the feature or enable an existing account. Actual AWS restore and
 publication evidence remain separate authorized release gates.
 
-## Choosing a fix before controllers begin upgrading
+## Choosing a newer qualified fix
 
 On a feature-capable independent update or recovery controller, an owner can
 review and choose a newer qualified fix when release planning or apply has
@@ -223,8 +223,8 @@ This option requires preserved original protected stack identities, a complete
 original held backup and baseline, closed review and writer gates, terminal
 previous native work, and fresh proof that all six active controller versions
 still use the original controller digest and handler modes. Busy, foreign,
-missing or recovery-required stacks, controller activity and failed final checks
-retain their existing recovery paths. A failed new preparation or plan can be
+missing or recovery-required stacks retain their existing recovery paths.
+Before controllers begin upgrading, a failed new preparation or plan can be
 retried or superseded by a later qualified fix. The anchor remains the accepted
 plan of the last target that crossed its first release-write boundary. Inspecting
 the new target's plans does not advance that anchor: if C is withdrawn before
@@ -235,6 +235,36 @@ baseline or accepted-plan evidence cannot be verified, preparation stays blocked
 Preserve the original recovery copies and inspect the saved failure and recovery
 guide before arranging separately authorized recovery; do not recapture changed
 data as a replacement baseline or cancel after release changes have begun.
+
+A newer fix is also supported after **Checks need attention** (`checks_failed`)
+when all six controllers have fully moved to the failed target's exact saved
+numeric versions. This requires valid saved source worker/failure execution pins,
+all original function/version pins, the original held backup and baselines,
+closed gates, stable protected stacks and confirmed termination of previous work.
+Fresh reads must prove the original immutable controller image, environment and
+role, unchanged recovery aliases pointing to that original version, and exact
+unweighted active aliases. Missing or drifted evidence blocks the choice and
+keeps data and recovery copies protected. Legacy operations without saved source
+execution pins cannot enter this controller-stage path. Ordinary rollout workers
+must also have established recovery aliases at that operation's verified source,
+including when controller images are unchanged. Already paused operations from
+older workers cannot retrofit this evidence through fix selection; preserve
+recovery copies and use separately authorized recovery. Qualifying a
+feature-capable source must include this worker behavior before the failed target
+is attempted.
+
+Choosing C retains original A as configuration and recovery authority and uses
+only fully applied B as its predecessor. C prepares and inspects new plans and
+privately probes all six controllers, even when an image or numeric version is
+unchanged. Failed C preparation, planning, apply and checks retain their existing
+same-C retry actions. Choosing D from a partial or mixed C rollout is unsupported;
+C must first fully install and reach failed final checks. At that point a newer
+qualified D may be chosen against C's actually applied plan. Unknown native code
+or unowned pending controller updates block progression. All preservation and
+health checks, including a fresh credential-free fixture launch, must pass before
+reopening; original data, backups and prior fixture evidence remain protected.
+If the catalog is unavailable, **Run checks again** remains available. This is a
+supported code path, not a claim of live deployment or qualification.
 
 HTTP source proof requires read-only GetAlias/GetFunction access scoped to the
 six retained controller functions/versions and GetParameter on the exact
@@ -289,5 +319,5 @@ reconciliation still use the active handlers described below and preserve
 maintenance and backup holds.
 Terminal event handlers, Replay and Expiry continue to use active aliases, and
 replay does not rediscover source versions. This protects workflow task routing,
-not every asynchronous handler or arbitrary controller failure. A future verified,
-owner-authorized controller-stage fix may define a separate successor route.
+not every asynchronous handler or arbitrary controller failure. Supported
+controller-stage newer-fix attempts retain the saved source execution routing.

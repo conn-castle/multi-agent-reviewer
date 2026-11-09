@@ -17,7 +17,7 @@ import (
 // heldFix is authority to prepare against the validated protected source while
 // retaining the original recovery copies. It never authorizes release mutation.
 func (o Operation) heldFix() bool {
-	return o.Native["held-fix"] == "true" && o.Hold && !o.RecoveryRequired && !controllerStarted(o) && (!o.ApplyStarted || (o.Native["fix-base-key"] != "" && o.Native["fix-base-hash"] != "")) && o.Backup != nil && o.Backup.Hold && o.Backup.Operation == o.ID && o.Backup.Usable() == nil && o.BaselineKey == o.Backup.BaselineKey
+	return o.Native["held-fix"] == "true" && o.Hold && !o.RecoveryRequired && (!controllerStarted(o) || o.controllerFixPreparing()) && (!o.ApplyStarted || (o.Native["fix-base-key"] != "" && o.Native["fix-base-hash"] != "")) && o.Backup != nil && o.Backup.Hold && o.Backup.Operation == o.ID && o.Backup.Usable() == nil && o.BaselineKey == o.Backup.BaselineKey
 }
 
 func (o Operation) canPrepare() bool {
@@ -33,16 +33,75 @@ func controllerStarted(o Operation) bool {
 	return false
 }
 
+// Retained A pins alone are allowed while preparing a controller-stage fix.
+// Target effects are deliberately excluded; this does not change controllerStarted.
+func (o Operation) controllerFixPreparing() bool {
+	if o.Native["fix-controller-base"] == "" {
+		return false
+	}
+	for key := range o.Native {
+		if key == "installed-controller-digest" {
+			return false
+		}
+		if strings.HasPrefix(key, "controller/") {
+			allowed := false
+			for name := range controllerModes {
+				allowed = allowed || key == "controller/"+name+"/source" || key == "controller/"+name+"/function"
+			}
+			if !allowed {
+				return false
+			}
+		}
+	}
+	for name := range controllerModes {
+		if !publishedVersion.MatchString(o.Native["controller/"+name+"/source"]) || o.Native["controller/"+name+"/function"] == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (o Operation) controllerFixEntry() bool {
+	if o.Phase != "checks_failed" || !o.ApplyStarted || o.Native["held-fix"] != "" || o.Native["installed-controller-digest"] != o.Target.Compatibility.ControllerDigest || o.Native["execution-worker"] == "" || o.Native["execution-failure"] == "" {
+		return false
+	}
+	if _, err := operationInput(&o); err != nil {
+		return false
+	}
+	for name := range controllerModes {
+		prefix := "controller/" + name + "/"
+		if !publishedVersion.MatchString(o.Native[prefix+"source"]) || !publishedVersion.MatchString(o.Native[prefix+"installed"]) || o.Native[prefix+"function"] == "" {
+			return false
+		}
+		if o.Native[prefix+"accepted"] != "" && o.Native[prefix+"accepted"] != o.Native[prefix+"installed"] {
+			return false
+		}
+		if o.Source.ControllerDigest != o.Target.Compatibility.ControllerDigest && o.Native[prefix+"accepted"] != o.Native[prefix+"installed"] {
+			return false
+		}
+		if o.Source.ControllerDigest == o.Target.Compatibility.ControllerDigest && o.Native[prefix+"accepted"] == "" && o.Native[prefix+"installed"] != o.Native[prefix+"source"] {
+			return false
+		}
+	}
+	return true
+}
+
 func fixSupported(st State) error {
 	o := st.Operation
-	if o == nil || o.Cancel || o.RecoveryRequired || controllerStarted(*o) || !o.Hold || st.AdmissionOpen || st.WritersOpen || fingerprint(st.Binding) != fingerprint(o.Source) {
-		return errors.New("choosing a fix requires original source binding, closed review gates and no controller activity or pending recovery")
+	if o == nil || o.Cancel || o.RecoveryRequired || !o.Hold || st.AdmissionOpen || st.WritersOpen || fingerprint(st.Binding) != fingerprint(o.Source) {
+		return errors.New("choosing a fix requires original source binding, closed review gates, held recovery copies and no pending recovery")
 	}
-	if o.ApplyStarted && o.Phase != "apply_failed" && !((o.Phase == "prepare_failed" || o.Phase == "plan_failed") && o.heldFix()) {
-		return errors.New("choosing a fix is unavailable after controller activity or outside a held fix failure")
-	}
-	if o.Phase != "plan_failed" && o.Phase != "apply_failed" && !(o.Phase == "prepare_failed" && o.heldFix()) {
-		return errors.New("choosing a fix is unavailable in this update stage")
+	if controllerStarted(*o) || o.Native["fix-controller-base"] != "" {
+		if !o.controllerFixEntry() {
+			return errors.New("a newer fix requires all six controllers fully installed and final checks failed; retry this release's current stage")
+		}
+	} else {
+		if o.ApplyStarted && o.Phase != "apply_failed" && !((o.Phase == "prepare_failed" || o.Phase == "plan_failed") && o.heldFix()) {
+			return errors.New("choosing a fix is unavailable after controller activity or outside a held fix failure")
+		}
+		if o.Phase != "plan_failed" && o.Phase != "apply_failed" && !(o.Phase == "prepare_failed" && o.heldFix()) {
+			return errors.New("choosing a fix is unavailable in this update stage")
+		}
 	}
 	if o.Backup == nil || !o.Backup.Hold || o.Backup.Operation != o.ID || o.Backup.Account != o.Source.Account || o.Backup.Region != o.Source.Region || o.BaselineKey == "" || o.BaselineKey != o.Backup.BaselineKey {
 		return errors.New("choosing a fix requires the original held backup and preservation baseline")
@@ -60,7 +119,16 @@ type failedTarget struct {
 }
 
 func fixProgress(key string) bool {
-	return key == "prepare-index" || key == "prepare-start" || strings.HasPrefix(key, "prepare-try/") || strings.HasPrefix(key, "plan-") || key == "image-index" || key == "assets-complete" || strings.HasPrefix(key, "installed-") || strings.HasPrefix(key, "resume-") || strings.HasPrefix(key, "verified-") || key == "verify-storage-batch"
+	if strings.HasPrefix(key, "controller/") {
+		for name := range controllerModes {
+			for _, suffix := range []string{"accepted", "installed", "code-attempt", "publish-sha"} {
+				if key == "controller/"+name+"/"+suffix {
+					return true
+				}
+			}
+		}
+	}
+	return strings.HasPrefix(key, "fixture-") || key == "retry-fixture" || key == "prepare-index" || key == "prepare-start" || strings.HasPrefix(key, "prepare-try/") || strings.HasPrefix(key, "plan-") || key == "image-index" || key == "assets-complete" || strings.HasPrefix(key, "installed-") || strings.HasPrefix(key, "resume-") || strings.HasPrefix(key, "verified-") || key == "verify-storage-batch"
 }
 
 func (a *AWS) ReviewFix(ctx context.Context, st State) (Candidate, error) {
@@ -177,6 +245,7 @@ func (c Controller) AcceptFix(ctx context.Context, owner int64, revision int64, 
 	if !ready {
 		return errors.New("previous native work has no retained terminal or no-launch proof; " + reconcile + ", then reload before choosing a fix")
 	}
+	controllerEntry := o.controllerFixEntry()
 	old := failedTarget{Target: o.Target, Attempt: o.Attempt, Execution: o.Execution, Phase: o.Phase, Subphase: o.Subphase, Failure: o.Failure, PlanHash: o.PlanHash, VerificationKey: o.VerificationKey, Progress: map[string]string{}}
 	for key, value := range o.Native {
 		if fixProgress(key) {
@@ -196,6 +265,9 @@ func (c Controller) AcceptFix(ctx context.Context, owner int64, revision int64, 
 		if fingerprint(saved) != fingerprint(old) {
 			return ErrStale
 		}
+	}
+	if controllerEntry {
+		o.Native["fix-controller-base"] = key
 	}
 	o.Target = target.Pinned()
 	o.Predecessor = o.Execution
