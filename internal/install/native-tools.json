@@ -18,9 +18,9 @@
       "payload_sha256": "cdcb45aaa01d0f14e298985e09465aebccd47f64ecd298aea44814af7b62bbda"
     },
     "claude": {
-      "version": "2.1.319",
-      "url": "https://downloads.claude.ai/claude-code-releases/2.1.319/linux-x64/claude",
-      "sha256": "dabafec82ca1319fa43d8be36a10fc61b1d11821cb98ad5df04ad95e199b8eed",
+      "version": "2.1.321",
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.321/linux-x64/claude",
+      "sha256": "426c33815ca6645a772f722fbff10dbf2cbdb124a8aeab733c1365dbf8bbf61f",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/claude/claude",
