@@ -152,6 +152,13 @@ they preserve control URLs, roles, storage and older versions. They do not repin
 release-frozen setup records. Unsupported protocols require a separately qualified
 migration and are not offered as ordinary compatible releases.
 
+Installations created with the older broad build-cache write grant need a
+separately qualified lifecycle-stack policy deployment before live upgrade
+qualification. Verify that the deployed build role can create helper outputs but
+cannot replace current objects or overwrite SQL baselines, source inventory,
+controller plans or configuration copies. The controller code update preserves
+the existing role policies.
+
 Recovery restores into separate resources, verifies history, artifacts, settings
 and provenance, and explicitly accounts for data newer than the backup. Never
 restore an older snapshot over the live lifecycle intent/control namespace,

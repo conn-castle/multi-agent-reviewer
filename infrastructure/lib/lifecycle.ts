@@ -483,7 +483,19 @@ export class LifecycleStack extends cdk.Stack {
       assumedBy: new iam.ServicePrincipal("codebuild.amazonaws.com"),
     });
     cache.grantRead(buildRole, "releases/*");
-    cache.grantReadWrite(buildRole, "operations/*");
+    cache.grantRead(buildRole, "operations/*");
+    buildRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:PutObject"],
+        resources: [
+          cache.arnForObjects("operations/*/build/*"),
+          cache.arnForObjects("operations/*/backups/*/inventory/*"),
+          cache.arnForObjects("operations/*/backups/*/durable-dynamodb.json"),
+        ],
+        // Cache.Write already uses IfNoneMatch: "*"; enforce immutability here too.
+        conditions: { Null: { "s3:if-none-match": "false" } },
+      }),
+    );
     key.grantEncryptDecrypt(buildRole);
     table.grantReadData(buildRole);
     buildRole.addToPolicy(

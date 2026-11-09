@@ -255,34 +255,142 @@ const permits = (
   statements: any[],
   action: string,
   resource: string,
-  resourceTags: Record<string, string> = {},
-) =>
-  statements.some(
-    (s) =>
-      s.Effect === "Allow" &&
-      actions(s).some((a: string) => matches(a, action)) &&
-      [s.Resource].flat().some((p) => matches(literal(p), resource)) &&
-      Object.entries(s.Condition ?? {}).every(([operator, conditions]) =>
-        Object.entries(conditions as Record<string, unknown>).every(
-          ([key, expected]) => {
-            const value = resourceTags[key.replace(/^aws:ResourceTag\//, "")];
-            if (value === undefined) return false;
-            const allowed = [expected].flat().map(literal);
-            if (
-              [
-                "StringEquals",
-                "ArnEquals",
-                "ForAllValues:StringEquals",
-              ].includes(operator)
+  context: Record<string, string> = {},
+) => {
+  const matching = (s: any) =>
+    actions(s).some((a: string) => matches(a, action)) &&
+    [s.Resource].flat().some((p) => matches(literal(p), resource)) &&
+    Object.entries(s.Condition ?? {}).every(([operator, conditions]) =>
+      Object.entries(conditions as Record<string, unknown>).every(
+        ([key, expected]) => {
+          const value = context[key.replace(/^aws:ResourceTag\//, "")];
+          if (operator === "Null")
+            return (value === undefined) === (expected === "true");
+          if (value === undefined) return false;
+          const allowed = [expected].flat().map(literal);
+          if (
+            ["StringEquals", "ArnEquals", "ForAllValues:StringEquals"].includes(
+              operator,
             )
-              return allowed.includes(value);
-            if (["StringLike", "ArnLike"].includes(operator))
-              return allowed.some((pattern) => matches(pattern, value));
-            throw new Error(`Unsupported IAM test condition: ${operator}`);
-          },
-        ),
+          )
+            return allowed.includes(value);
+          if (["StringLike", "ArnLike"].includes(operator))
+            return allowed.some((pattern) => matches(pattern, value));
+          throw new Error(`Unsupported IAM test condition: ${operator}`);
+        },
       ),
+    );
+  return (
+    !statements.some((s) => s.Effect === "Deny" && matching(s)) &&
+    statements.some((s) => s.Effect === "Allow" && matching(s))
   );
+};
+
+test("build helpers can write their outputs but cannot overwrite other lifecycle producers", () => {
+  const resources = template().Resources;
+  const project = Object.values(resources).find(
+    (r: any) => r.Type === "AWS::CodeBuild::Project",
+  ) as any;
+  const statements = policiesFor(
+    resources,
+    project.Properties.ServiceRole["Fn::GetAtt"][0],
+  );
+  const env = resources.PhaseWorker.Properties.Environment.Variables;
+  const bucket = literal({
+    "Fn::GetAtt": [env.MAR_LIFECYCLE_CACHE.Ref, "Arn"],
+  });
+  const object = (key: string) => `${bucket}/${key}`;
+  // Paths produced by RunBuild, runPrepare and inventoryBatch.
+  const outputs = [
+    "operations/op/build/image-management/1.json",
+    "operations/op/build/prepare-management/1/1.json",
+    "operations/op/build/prepare-management/1/1/failure.json",
+    "operations/op/build/prepare-management/1/1/resumed.json",
+    "operations/op/build/verify-storage-/1.json",
+    "operations/op/build/verify-storage-1/1.json",
+    "operations/op/build/inventory-0/1.json",
+    "operations/op/backups/backup/durable-dynamodb.json",
+    "operations/op/backups/backup/inventory/0.json",
+  ];
+  const conditionalPut = { "s3:if-none-match": "*" };
+  for (const key of outputs) {
+    expect({
+      key,
+      allowed: permits(statements, "s3:PutObject", object(key), conditionalPut),
+    }).toEqual({ key, allowed: true });
+    expect({
+      key,
+      allowedWithoutHeader: permits(statements, "s3:PutObject", object(key)),
+    }).toEqual({ key, allowedWithoutHeader: false });
+  }
+  const protectedObjects = [
+    "operations/op/sql/baseline/1.json",
+    "operations/op/source.json",
+    "operations/op/plan-1-prepared.json",
+    "operations/op/resume-plan-1-inspected.json",
+    "operations/op/templates/resume-1-app.json",
+    "operations/op/configuration.json",
+    "operations/op/backups/backup.json",
+    "operations/op/backups/backup/configuration.json",
+    "operations/op/verification-1.json",
+    "releases/release/worker",
+  ];
+  expect(
+    protectedObjects.map((key) => ({
+      key,
+      allowed: permits(statements, "s3:PutObject", object(key), conditionalPut),
+      allowedWithoutHeader: permits(statements, "s3:PutObject", object(key)),
+    })),
+  ).toEqual(
+    protectedObjects.map((key) => ({
+      key,
+      allowed: false,
+      allowedWithoutHeader: false,
+    })),
+  );
+  for (const key of [...outputs, ...protectedObjects])
+    for (const action of [
+      "s3:DeleteObject",
+      "s3:DeleteObjectVersion",
+      "s3:PutObjectTagging",
+      "s3:PutObjectVersionTagging",
+      "s3:PutObjectRetention",
+      "s3:PutObjectLegalHold",
+      "s3:PutObjectAcl",
+      "s3:AbortMultipartUpload",
+    ])
+      expect({
+        key,
+        action,
+        allowed: permits(statements, action, object(key), conditionalPut),
+      }).toEqual({ key, action, allowed: false });
+  for (const key of [
+    ...outputs,
+    "operations/op/source.json",
+    "releases/release/worker",
+  ])
+    for (const action of ["s3:GetObject", "s3:GetObjectVersion"])
+      expect(permits(statements, action, object(key))).toBe(true);
+  for (const key of [
+    "operations/op/configuration.json",
+    "operations/op/backups/backup/configuration.json",
+  ])
+    for (const action of ["s3:GetObject", "s3:GetObjectVersion"])
+      expect(permits(statements, action, object(key))).toBe(false);
+  expect(permits(statements, "s3:ListBucket", bucket)).toBe(true);
+  for (const action of ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"])
+    expect(permits(statements, action, literal(env.MAR_LIFECYCLE_KEY))).toBe(
+      true,
+    );
+  const stack =
+    "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/native";
+  for (const action of [
+    "cloudformation:DescribeStacks",
+    "cloudformation:ListStackResources",
+  ])
+    expect(permits(statements, action, stack)).toBe(true);
+  expect(permits(statements, "cloudformation:UpdateStack", stack)).toBe(false);
+});
 
 test("phase worker verifies recovery points using its configured backup role and vault recovery key", () => {
   const resources = template().Resources;
