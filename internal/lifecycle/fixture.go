@@ -26,7 +26,11 @@ func (a *AWS) fixture(ctx context.Context, o *Operation) (bool, string, error) {
 	if o.Native["verified-fixture"] != "" {
 		return true, o.Native["verified-fixture"], nil
 	}
-	var outputs hosted.Outputs
+	var outputs struct {
+		FixtureStateMachineArn      string   `json:"fixtureStateMachineArn"`
+		Bucket                      string   `json:"bucket"`
+		LifecycleFixtureDefinitions []string `json:"lifecycleFixtureDefinitions"`
+	}
 	if e := a.parameter(ctx, hosted.OutputsParameter, &outputs); e != nil {
 		return false, "", e
 	}

@@ -43,8 +43,9 @@ func TestNativeAcceptanceFixtureStartsRealWorkflowAndRequiresItsCommittedManifes
 		defer mu.Unlock()
 		target := r.Header.Get("X-Amz-Target")
 		if strings.HasSuffix(target, "GetParameter") {
-			value, _ := json.Marshal(hosted.Outputs{FixtureStateMachineArn: machine, Bucket: "fixture-bucket", LifecycleFixtureDefinitions: []string{"fixture:1"}})
-			_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Value": string(value)}})
+			// HostedOutputs emits GitHub IDs as strings in the deployed SSM document.
+			value := fmt.Sprintf(`{"fixtureStateMachineArn":%q,"bucket":"fixture-bucket","lifecycleFixtureDefinitions":["fixture:1"],"githubAppId":"123456","githubInstallationId":"789012"}`, machine)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Value": value}})
 			return
 		}
 		if strings.HasSuffix(target, "DescribeExecution") {
