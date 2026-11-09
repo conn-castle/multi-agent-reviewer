@@ -101,7 +101,7 @@ type prepareDiagnostic struct {
 }
 
 func (a *AWS) Prepare(ctx context.Context, o *Operation) (bool, error) {
-	if o.Phase != "prepare" || o.Cancel || o.ApplyStarted || o.Hold {
+	if o.Phase != "prepare" || o.Cancel || !o.canPrepare() {
 		return false, ErrStale
 	}
 	if o.Native["prepare-start"] == "" {
@@ -172,7 +172,7 @@ func (a *AWS) prepareFence(ctx context.Context, original *Operation, key, build 
 		return err
 	}
 	o := st.Operation
-	if o == nil || o.ID != original.ID || o.Execution != original.Execution || o.Attempt != original.Attempt || o.Cancel || o.Phase != "prepare" || o.Hold || o.ApplyStarted || o.Target.Compatibility.BundleID != original.Target.Compatibility.BundleID || o.Target.Worker.SHA256 != original.Target.Worker.SHA256 || o.Native["build-fenced/"+key] != "" || o.Native["build-request/"+key] != key || o.Native["build-id/"+key] != build || build == "" {
+	if o == nil || o.ID != original.ID || o.Execution != original.Execution || o.Attempt != original.Attempt || o.Cancel || o.Phase != "prepare" || !o.canPrepare() || (o.Hold && (st.AdmissionOpen || st.WritersOpen)) || o.Target.Compatibility.BundleID != original.Target.Compatibility.BundleID || o.Target.Worker.SHA256 != original.Target.Worker.SHA256 || o.Native["build-fenced/"+key] != "" || o.Native["build-request/"+key] != key || o.Native["build-id/"+key] != build || build == "" {
 		return ErrStale
 	}
 	return nil
@@ -197,7 +197,7 @@ func (a *AWS) runPrepare(ctx context.Context, o *Operation, mode, key string, ge
 			return e
 		}
 		live := current.Operation
-		if live == nil || live.ID != o.ID || live.Execution != o.Execution || live.Attempt != o.Attempt || live.Cancel || live.Phase != "prepare" || live.Hold || live.ApplyStarted || build == "" || live.Target.Compatibility.BundleID != o.Target.Compatibility.BundleID || live.Target.Worker.SHA256 != o.Target.Worker.SHA256 || live.Native["build-fenced/"+key] != "" || live.Native["build-request/"+key] != key {
+		if live == nil || live.ID != o.ID || live.Execution != o.Execution || live.Attempt != o.Attempt || live.Cancel || live.Phase != "prepare" || !live.canPrepare() || (live.Hold && (current.AdmissionOpen || current.WritersOpen)) || build == "" || live.Target.Compatibility.BundleID != o.Target.Compatibility.BundleID || live.Target.Worker.SHA256 != o.Target.Worker.SHA256 || live.Native["build-fenced/"+key] != "" || live.Native["build-request/"+key] != key {
 			return ErrStale
 		}
 		registered := live.Native["build-id/"+key]

@@ -34,6 +34,8 @@ type updatePage struct {
 	State                                                            State
 	Operation                                                        *Operation
 	Candidate                                                        *Candidate
+	Fix                                                              *Candidate
+	FixBlocker, FixReadiness                                         string
 	Actor                                                            Actor
 	Owner                                                            bool
 	Pending                                                          int
@@ -48,6 +50,7 @@ type updatePage struct {
 var updateTemplate = template.Must(template.New("update").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Update MAR</title>{{template "brand-head"}}{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css">{{if .Actor.ID}}<script src="/assets/update.js" defer></script>{{end}}</head><body>{{template "journey-header"}}<main data-revision="{{.State.Revision}}" data-pending="{{.Pending}}" data-automatic="{{.Poll}}" data-confirmed="{{not .Unconfirmed}}"><section aria-labelledby="journey-title"><p class="overline">Your AWS installation</p><h1 id="journey-title">Update MAR.</h1><p class="intro">Your update and recovery details stay available here, even if the review dashboard is unavailable.</p>{{if .Actor.ID}}{{template "journey-context" .Installation}}<dl class="context"><div><dt>Installed version</dt><dd>{{.State.Binding.Version}}{{if and .Operation .Operation.Hold (not .Operation.Terminal)}} (last verified){{end}}</dd></div><div><dt>Available version</dt><dd>{{if .Candidate}}{{.Candidate.DisplayVersion}}{{else}}No qualified update available{{end}}</dd></div><div><dt>Waiting review requests</dt><dd>{{.Pending}}</dd></div></dl>{{end}}<div class="panel">{{template "journey-steps" .Steps}}<section class="current" aria-labelledby="current-title"><h2 id="current-title">{{.Heading}}</h2><p class="description" role="status">{{.Description}}</p>{{template "journey-guidance" .}}{{if .Confirmation}}<p role="status">{{.Confirmation}}</p>{{end}}{{if and .Paused (not .Blocker)}}<div class="notice warning" role="status">{{template "alert-icon"}}<span><strong>New reviews are paused.</strong>Requests are saved in your AWS account and automatically checked against the latest PR state, access and settings after reopening.</span></div>{{end}}{{if .Blocker}}<div class="notice warning" role="alert">{{template "alert-icon"}}<span>{{.Blocker}}</span></div>{{end}}
 {{if not .Actor.ID}}<form action="/auth/login" method="post"><div class="actions"><button>Sign in with GitHub</button></div></form>{{else}}
 {{if .Review}}<h3>Before you start</h3><p>MAR pauses new review work and lets running work finish. Requests received during the update are saved in your AWS account and automatically checked against current PR state, access and settings after reopening. Only the latest eligible request per PR is processed.</p><p>A pre-update backup includes Aurora history, DynamoDB, EFS, all S3 object versions and encrypted configuration, including credentials. AWS backup and storage charges apply. Backups expire 60 days after creation; copies needed for an unresolved update or recovery remain held longer.</p><p>Backups protect the covered data in this AWS account. They are not cross-account disaster recovery or a full cloned application. Recovery uses separate resources, verification and explicit handling of newer data; it does not overwrite live data.</p><p>You can cancel until release assets or images begin changing. After that point, cancellation and rollback are unavailable.</p>{{if .Candidate}}<h3>Release notes · {{.Candidate.DisplayVersion}}</h3><p>{{.Candidate.Compatibility.Notes}}</p><p>Immutable release: <code>{{.Candidate.Compatibility.BundleID}}</code></p>{{end}}{{end}}
+{{if .Fix}}<h3>Review a newer qualified fix · {{.Fix.DisplayVersion}}</h3><p>Current failed target: {{.Operation.Target.DisplayVersion}} (<code>{{.Operation.Target.Compatibility.BundleID}}</code>).</p><p>{{.Fix.Compatibility.Notes}}</p><p>Proposed immutable release: <code>{{.Fix.Compatibility.BundleID}}</code></p><p>Reviews remain paused. Choosing this fix reuses the original held backup and prepares a fresh release plan against your unchanged original installation.</p>{{if .Owner}}<form action="/actions/accept-fix" method="post"><input type="hidden" name="csrf" value="{{.Actor.CSRF}}"><input type="hidden" name="revision" value="{{.Revision}}"><input type="hidden" name="readiness" value="{{.FixReadiness}}"><button>Choose this qualified fix</button></form>{{end}}{{end}}{{if .FixBlocker}}<p>Newer fix unavailable: {{.FixBlocker}}</p>{{end}}
 {{if .Owner}}{{if .Button}}<form action="/actions/{{.Command}}" method="post"><input type="hidden" name="csrf" value="{{.Actor.CSRF}}"><input type="hidden" name="revision" value="{{.Revision}}"><input type="hidden" name="readiness" value="{{.Readiness}}"><div class="actions"><button>{{.Button}}</button></div></form>{{end}}{{if .Cancel}}<form action="/actions/cancel" method="post"><input type="hidden" name="csrf" value="{{.Actor.CSRF}}"><input type="hidden" name="revision" value="{{.Revision}}"><div class="actions"><button class="secondary">Cancel update</button></div></form>{{end}}{{else}}<p>Only the installation owner can start, cancel, resume or retry this update. Administrator access permits viewing status.</p>{{end}}
 {{if .Operation}}<details{{if .Details}} open{{end}}><summary>Update and recovery details</summary><dl class="context"><div><dt>Operation</dt><dd>{{.Operation.ID}}</dd></div><div><dt>Last reported</dt><dd>{{.Operation.Updated}}</dd></div><div><dt>Stage</dt><dd>{{.Operation.Phase}} · {{.Operation.Subphase}}</dd></div><div><dt>AWS execution</dt><dd><a href="{{.DiagnosticURL}}" target="_blank" rel="noopener noreferrer">View AWS execution events and logs</a><br>{{.Operation.Execution}}</dd></div>{{if .Operation.Backup}}<div><dt>Backup hold</dt><dd>{{if .Operation.Hold}}Held while this operation or recovery is unresolved{{else}}Released{{end}}</dd></div><div><dt>Backup created / ordinary expiry</dt><dd>{{.Operation.Backup.Created}} / {{.Operation.Backup.Expires}}</dd></div><div><dt>Coverage</dt><dd>{{if .Operation.Backup.Complete}}Complete{{else}}Incomplete — not usable for an update{{end}}</dd></div>{{range .Operation.Backup.Resources}}<div><dt>{{.Kind}} · {{.Status}}{{if .Superseded}} · earlier incomplete copy{{end}}</dt><dd>{{.Copy}} {{.Job}}</dd></div>{{end}}{{end}}</dl>{{range $key,$value := .Operation.Native}}<p><code>{{$key}}</code>: {{$value}}</p>{{end}}{{if .Operation.Failure}}<p>{{.Operation.Failure}}</p>{{end}}<p>Preserve this operation, its recovery copies and all live data. Recovery requires restoring to separate resources, verifying history, artifacts and settings, and deciding how to preserve requests and data newer than the backup. Never restore a snapshot over the live lifecycle intent/control store or reactivate expired sessions or revoked access. Do not delete or manually update the application stacks to recover an update.</p></details>{{end}}
 <p id="update-freshness" class="muted">{{if .Unconfirmed}}Last reported status. Native AWS status is unconfirmed. Reload to try again; do not assume work has stopped or resumed.{{else if .Poll}}Updates automatically. Closing this page does not stop AWS work.{{else}}Reload to check the latest status.{{end}}</p><div class="status-footer"><a href="/">{{if .Details}}Back to update{{else}}Refresh status{{end}}</a>{{if .State.Binding.ManagementOrigin}}<a href="{{.State.Binding.ManagementOrigin}}/">Open review dashboard</a>{{end}}<a href="/guide">Recovery guide</a>{{if .State.Binding.RecoveryOrigin}}<a href="{{.State.Binding.RecoveryOrigin}}/">Last verified recovery controller</a>{{end}}<form action="/auth/logout" method="post"><input type="hidden" name="csrf" value="{{.Actor.CSRF}}"><button class="text-button">Sign out</button></form></div>{{end}}</section></div></section></main>{{template "journey-footer"}}</body></html>` + branding.Journey + branding.Templates))
@@ -148,7 +151,9 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 			http.Error(w, ErrStale.Error(), 409)
 			return
 		}
-		if action == "start" {
+		if action == "accept-fix" {
+			e = h.Controller.AcceptFix(r.Context(), a.ID, rev, r.PostForm.Get("readiness"))
+		} else if action == "start" {
 			if e != nil {
 				http.Error(w, p.Blocker, 409)
 				return
@@ -216,6 +221,12 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 			p.Button, p.Command = "Try preparation again", "retry-prepare"
 			p.Action = ""
 			p.Next = ""
+			if o.Hold {
+				p.Description = "Couldn’t prepare the selected fix. Inspect the saved diagnostics before retrying preparation or canceling safely."
+				if p.Paused && o.Backup != nil && o.Backup.Hold {
+					p.Description = "Couldn’t prepare the selected fix. Reviews remain paused and the original recovery copies stay held."
+				}
+			}
 		case "drain":
 			p.Description = "Waiting for running reviews and other admitted work to finish. They will not be force-stopped."
 		case "backup":
@@ -324,6 +335,21 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 				if p.Steps[i].Current {
 					p.Steps[i].State = "Needs attention"
 				}
+			}
+		}
+	}
+	if r.Method == "GET" && r.URL.Path == "/" && p.Owner && observation == nil && fixSupported(st) == nil {
+		if h.Controller.FixTarget == nil {
+			p.FixBlocker = "No qualified fix catalog is configured. You can still retry this release."
+		} else {
+			lookup, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			fix, err := h.Controller.FixTarget(lookup, st)
+			cancel()
+			if err != nil {
+				p.FixBlocker = SafeDiagnostic(err)
+			} else {
+				p.Fix = &fix
+				p.FixReadiness = Readiness(st, fix)
 			}
 		}
 	}

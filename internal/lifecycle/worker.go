@@ -92,13 +92,16 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		result.Done = true
 		return result, w.save(ctx, st, next)
 	}
-	if o.Predecessor != "" && o.Native["reconciled-execution"] != o.Execution {
-		if o.Phase == "prepare" && !o.Hold && !o.ApplyStarted && o.Native["prepare-start"] == "" {
+	if o.Phase == "prepare" && (!o.canPrepare() || (o.Hold && (st.AdmissionOpen || st.WritersOpen))) {
+		e = errors.New("preparation authority changed; verify the original held backup, baseline and closed review gates before retrying preparation, or cancel safely")
+	}
+	if e == nil && o.Predecessor != "" && o.Native["reconciled-execution"] != o.Execution {
+		if o.Phase == "prepare" && o.canPrepare() && o.Native["prepare-start"] == "" {
 			o.Native["prepare-start"] = w.Controller.now().Format(time.RFC3339Nano)
 		}
 		ready, err := w.Tasks.Reconcile(ctx, &o)
 		if err != nil {
-			if o.Phase == "prepare" && !o.Hold && !o.ApplyStarted && preparationPending(&o, err) {
+			if o.Phase == "prepare" && o.canPrepare() && preparationPending(&o, err) {
 				logPreparationRetry(ctx, &o, "", err)
 				return result, w.save(ctx, st, next)
 			}
@@ -109,13 +112,13 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		}
 		o.Native["reconciled-execution"] = o.Execution
 	}
-	if o.Native["retry-backup"] == "true" {
+	if e == nil && o.Native["retry-backup"] == "true" {
 		if o.Backup != nil {
 			o.Backup.retryComponents(o.Attempt)
 		}
 		delete(o.Native, "retry-backup")
 	}
-	if o.Native["retry-fixture"] == "true" {
+	if e == nil && o.Native["retry-fixture"] == "true" {
 		for _, key := range []string{"fixture-execution", "fixture-input", "fixture-run", "retry-fixture"} {
 			delete(o.Native, key)
 		}
@@ -123,6 +126,9 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 	done := false
 	switch o.Phase {
 	case "prepare":
+		if e != nil {
+			break
+		}
 		if w.Controller.CheckSource == nil {
 			e = errors.New("source verification is required before maintenance handoff")
 			break
@@ -131,6 +137,10 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		if e == nil && done {
 			e = w.Controller.CheckSource(ctx, o.Source)
 			if e == nil {
+				if o.heldFix() {
+					o.Phase = "plan"
+					return result, w.save(ctx, st, next)
+				}
 				o.PreviousAdmission = st.AdmissionOpen
 				o.PreviousWriters = st.WritersOpen
 				o.Hold = true

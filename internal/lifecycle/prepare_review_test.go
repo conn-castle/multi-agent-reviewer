@@ -170,6 +170,7 @@ type preparationReviewFixture struct {
 	catalogStatus atomic.Int32
 	sourceStatus  atomic.Int32
 	withdrawn     atomic.Bool
+	catalogDoc    *CatalogDocument
 }
 
 func newPreparationReviewFixture(t *testing.T) *preparationReviewFixture {
@@ -237,6 +238,7 @@ func newPreparationReviewFixture(t *testing.T) *preparationReviewFixture {
 	}
 	side := object("/sidecar", mustJSON(target.Compatibility))
 	doc = CatalogDocument{Protocol: Protocol, Entries: []CatalogEntry{{Version: target.Bundle.Version, BundleID: target.Bundle.ID(), Release: release, Worker: worker, Sidecar: side}}}
+	f.catalogDoc = &doc
 	catalog := Catalog{HTTP: catalogServer.Client(), URL: catalogServer.URL + "/catalog", Cache: cache}
 	st, err := f.store.Read(context.Background())
 	if err != nil {

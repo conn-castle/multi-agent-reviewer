@@ -62,7 +62,7 @@ func NewAWS(cfg aws.Config, getenv func(string) string) *AWS {
 	return a
 }
 func (a *AWS) Controller(machine string) Controller {
-	return Controller{Store: a.Store, SFN: a.SFN, Machine: machine, CheckSource: a.CheckSource}
+	return Controller{Store: a.Store, SFN: a.SFN, Machine: machine, CheckSource: a.CheckSource, FixTarget: a.ReviewFix, CheckFixNative: a.fixNativeReady}
 }
 func (a *AWS) CheckSource(ctx context.Context, b Binding) error {
 	app, e := install.InspectIdentity(ctx, a.CFN, b.AppStack)
@@ -717,7 +717,7 @@ func (a *AWS) Verify(ctx context.Context, o *Operation) (bool, error) {
 	return true, nil
 }
 func (a *AWS) Reconcile(ctx context.Context, o *Operation) (bool, error) {
-	if !o.Hold && !o.ApplyStarted && (o.Phase == "prepare" || o.Phase == "prepare_failed") {
+	if o.canPrepare() && (o.Phase == "prepare" || o.Phase == "prepare_failed") {
 		return a.reconcilePreparation(ctx, o)
 	}
 	if arn := o.Native["fixture-execution"]; arn != "" {

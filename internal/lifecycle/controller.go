@@ -18,11 +18,13 @@ type Executions interface {
 	DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
 }
 type Controller struct {
-	Store       Store
-	SFN         Executions
-	Machine     string
-	Now         func() time.Time
-	CheckSource func(context.Context, Binding) error
+	Store          Store
+	SFN            Executions
+	Machine        string
+	Now            func() time.Time
+	CheckSource    func(context.Context, Binding) error
+	FixTarget      func(context.Context, State) (Candidate, error)
+	CheckFixNative func(context.Context, *Operation) (bool, error)
 }
 
 func (c Controller) now() time.Time {

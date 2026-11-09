@@ -191,3 +191,33 @@ Local transaction, helper, controller-response, schema, infrastructure and brows
 fixtures test these contracts. They do not qualify an AWS restore, publish a
 release, deploy the feature or enable an existing account. Actual AWS restore and
 publication evidence remain separate authorized release gates.
+
+## Choosing a fix before release changes begin
+
+On a feature-capable independent update or recovery controller, an owner can
+review and choose a newer qualified fix when release planning or apply has
+failed **before any release changes begin**. The catalog must place the fix
+ahead of the failed target and qualify it against the original installed release
+and backup schema. Previously accepted failed targets are excluded.
+
+The review shows both targets and the proposed release notes. Only the owner's
+explicit confirmation changes the selected target; refreshing does not. Reviews
+stay paused, the complete original backup and preservation baselines stay held,
+and the new attempt prepares its own tools and release plan. Preparation failures
+can be retried or safely canceled. Ordinary same-target retry remains available
+when no qualified fix is published or the catalog is unavailable.
+
+Choosing a fix uses retained controller evidence that previous native work has
+finished, was rejected before launch, or has an explicit inert preparation fence.
+If that evidence is missing, retry the current release's stage to let its worker
+reconcile the saved native requests, or cancel safely, then reload. Selecting a
+fix does not poll or change backup jobs from the browser controller. Trusted
+terminal execution receipts remain usable after AWS expires execution history.
+
+This option requires unchanged original stack identities and closed review and
+writer gates. Updates that have begun changing release assets, images or
+controllers retain their existing recovery actions; this feature does not repair
+partially applied updates. Older immutable recovery controllers do not gain this
+capability retroactively. Enabling an installation still requires a qualified
+feature-capable source and separately published real source/failure/fix and
+restore evidence; local tests and a code merge do not establish live qualification.

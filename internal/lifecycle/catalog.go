@@ -136,6 +136,40 @@ func (c Catalog) Latest(ctx context.Context, b Binding) (Candidate, error) {
 	}
 	return Candidate{}, errors.New("no qualified compatible update is published")
 }
+
+// Forward uses only entries strictly ahead of the accepted failed target in
+// the publisher's authoritative order. Excluding B from Latest is insufficient.
+func (c Catalog) Forward(ctx context.Context, b Binding, failed Candidate, excluded map[string]bool) (Candidate, error) {
+	doc, err := c.Document(ctx)
+	if err != nil {
+		return Candidate{}, err
+	}
+	boundary := -1
+	for i, entry := range doc.Entries {
+		if entry.BundleID == failed.Compatibility.BundleID {
+			boundary = i
+			break
+		}
+	}
+	if boundary < 0 {
+		return Candidate{}, errors.New("failed target is missing from the qualified catalog; retry remains available")
+	}
+	var reasons []string
+	for _, entry := range doc.Entries[:boundary] {
+		if entry.Withdrawn || entry.BundleID == b.Installed || entry.BundleID == failed.Compatibility.BundleID || excluded[entry.BundleID] {
+			continue
+		}
+		target, err := c.Load(ctx, entry, b)
+		if err == nil {
+			return target, nil
+		}
+		reasons = append(reasons, err.Error())
+	}
+	if len(reasons) > 0 {
+		return Candidate{}, fmt.Errorf("no newer qualified fix is available; retry remains available: %s", strings.Join(reasons, "; "))
+	}
+	return Candidate{}, errors.New("no newer qualified fix is available; retry remains available")
+}
 func (c Catalog) Load(ctx context.Context, entry CatalogEntry, b Binding) (Candidate, error) {
 	var target Candidate
 	for _, ref := range []ObjectRef{entry.Release, entry.Worker, entry.Sidecar} {
