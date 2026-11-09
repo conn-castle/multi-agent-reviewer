@@ -127,6 +127,52 @@ func TestGuardedPlanningReadsBothFullPlansBeforeEitherApply(t *testing.T) {
 		t.Fatal("uninspected plan executed")
 	}
 }
+
+func TestGuardedForwardFixAfterPartialAssetsApply(t *testing.T) {
+	ctx := context.Background()
+	n := newGuardedNative()
+	old := prepareFixturePlan(t, n)
+	if ready, err := InspectGuarded(ctx, n, &old); err != nil || !ready {
+		t.Fatalf("inspect B: %v", err)
+	}
+	if _, err := ExecuteGuarded(ctx, n, old, false); err != nil {
+		t.Fatal(err)
+	}
+	fix := testBundle()
+	fix.Version = "v9.9.9"
+	next, err := ReprepareGuarded(ctx, n, fix, old, strings.Repeat("c", 64), "https://cache.test/C-assets", "https://cache.test/C-app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Assets.Release != old.Release || next.App.Release == old.Release || next.Release == old.Release {
+		t.Fatal("forward plan did not bind current partial B and distinct C")
+	}
+	if _, err := ExecuteGuarded(ctx, n, next, false); err == nil || len(n.executed) != 1 {
+		t.Fatal("C executed before both new plans were inspected")
+	}
+	if ready, err := InspectGuarded(ctx, n, &next); err != nil || !ready {
+		t.Fatalf("inspect C: %v", err)
+	}
+	for _, app := range []bool{false, true} {
+		if _, err := ExecuteGuarded(ctx, n, next, app); err != nil {
+			t.Fatal(err)
+		}
+		if done, err := ExecuteGuarded(ctx, n, next, app); err != nil || !done {
+			t.Fatalf("C completion: %v", err)
+		}
+	}
+	assets, err := InspectIdentity(ctx, n, "assets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := InspectIdentity(ctx, n, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assets.Release != fix.ID() || app.Release != fix.ID() || !PreservesIdentity(old.Assets, assets) || !PreservesIdentity(old.App, app) {
+		t.Fatal("C failed to preserve original protected stack identities")
+	}
+}
 func TestGuardedExecutionRefusesSourceDriftAndChangedNativePlan(t *testing.T) {
 	ctx := context.Background()
 	n := newGuardedNative()

@@ -62,7 +62,7 @@ func NewAWS(cfg aws.Config, getenv func(string) string) *AWS {
 	return a
 }
 func (a *AWS) Controller(machine string) Controller {
-	return Controller{Store: a.Store, SFN: a.SFN, Machine: machine, CheckSource: a.CheckSource, FixTarget: a.ReviewFix, CheckFixNative: a.fixNativeReady}
+	return Controller{Store: a.Store, SFN: a.SFN, Machine: machine, CheckSource: a.CheckSource, CheckHeldSource: a.CheckHeldSource, FixTarget: a.ReviewFix, CheckFixNative: a.fixNativeReady}
 }
 func (a *AWS) CheckSource(ctx context.Context, b Binding) error {
 	app, e := install.InspectIdentity(ctx, a.CFN, b.AppStack)
@@ -223,6 +223,9 @@ func (a *AWS) inventory(ctx context.Context, o *Operation) (SourceInventory, err
 		if !errors.As(e, &missing) || missing.ErrorCode() != "NoSuchKey" {
 			return source, e
 		}
+	}
+	if o.ApplyStarted {
+		return source, errors.New("original source inventory is missing after release changes; preserve backup holds")
 	}
 	var e error
 	source.App, e = install.InspectIdentity(ctx, a.CFN, o.Source.AppStack)
@@ -460,11 +463,10 @@ func (a *AWS) planTemplates(ctx context.Context, o *Operation, b install.Bundle,
 }
 
 func (a *AWS) Plan(ctx context.Context, o *Operation) (bool, error) {
-	target, e := a.Catalog.Revalidate(ctx, o.Target, o.Source)
-	if e != nil {
-		return false, e
+	if o.ApplyStarted && !o.heldFix() {
+		return false, ErrStale
 	}
-	source, e := a.inventory(ctx, o)
+	target, e := a.Catalog.Revalidate(ctx, o.Target, o.Source)
 	if e != nil {
 		return false, e
 	}
@@ -473,7 +475,20 @@ func (a *AWS) Plan(ctx context.Context, o *Operation) (bool, error) {
 		if e != nil {
 			return false, e
 		}
-		p, e := install.PrepareGuarded(ctx, a.CFN, target.Bundle, fingerprint(fmt.Sprintf("%s/plan/%d", o.ID, o.Attempt)), source.Assets, source.App, assetsURL, appURL, a.DeploymentRole)
+		var p install.GuardedPlan
+		if o.ApplyStarted && o.heldFix() {
+			old, assets, app, err := a.heldPlan(ctx, o)
+			if err != nil {
+				return false, err
+			}
+			p, e = install.PrepareGuarded(ctx, a.CFN, target.Bundle, fingerprint(fmt.Sprintf("%s/plan/%d", o.ID, o.Attempt)), assets, app, assetsURL, appURL, old.Role)
+		} else {
+			source, err := a.inventory(ctx, o)
+			if err != nil {
+				return false, err
+			}
+			p, e = install.PrepareGuarded(ctx, a.CFN, target.Bundle, fingerprint(fmt.Sprintf("%s/plan/%d", o.ID, o.Attempt)), source.Assets, source.App, assetsURL, appURL, a.DeploymentRole)
+		}
 		if e != nil {
 			return false, e
 		}
@@ -511,9 +526,12 @@ func (a *AWS) Plan(ctx context.Context, o *Operation) (bool, error) {
 	return true, nil
 }
 func (a *AWS) Apply(ctx context.Context, o *Operation) (bool, error) {
+	if o.Native["held-fix"] == "true" && !o.heldFix() {
+		return false, ErrStale
+	}
 	// Prepared images remove provider download dependencies, while release
 	// withdrawal must still be checked before committing apply ownership.
-	if !o.ApplyStarted {
+	if !o.ApplyStarted || o.heldFix() {
 		if _, e := a.Catalog.Revalidate(ctx, o.Target, o.Source); e != nil {
 			return false, e
 		}
@@ -956,6 +974,7 @@ func (a *AWS) build(ctx context.Context, o *Operation, mode string) (bool, strin
 			o.Native["build-started/"+key] = time.Now().UTC().Format(time.RFC3339Nano)
 			if strings.HasPrefix(mode, "image-") {
 				o.ApplyStarted = true
+				delete(o.Native, "held-fix")
 			}
 			if e := a.saveEffect(ctx, o); e != nil {
 				return false, "", e

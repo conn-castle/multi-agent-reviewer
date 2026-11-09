@@ -192,11 +192,14 @@ fixtures test these contracts. They do not qualify an AWS restore, publish a
 release, deploy the feature or enable an existing account. Actual AWS restore and
 publication evidence remain separate authorized release gates.
 
-## Choosing a fix before release changes begin
+## Choosing a fix before controllers begin upgrading
 
 On a feature-capable independent update or recovery controller, an owner can
 review and choose a newer qualified fix when release planning or apply has
-failed **before any release changes begin**. The catalog must place the fix
+failed before any controller upgrade begins. This includes a failed apply that
+has changed images, assets or application stacks, provided both protected stacks
+are stable at the original or last accepted plan's release (including supported
+automatic rollback). The catalog must place the fix
 ahead of the failed target and qualify it against the original installed release
 and backup schema. Previously accepted failed targets are excluded.
 
@@ -204,20 +207,46 @@ The review shows both targets and the proposed release notes. Only the owner's
 explicit confirmation changes the selected target; refreshing does not. Reviews
 stay paused, the complete original backup and preservation baselines stay held,
 and the new attempt prepares its own tools and release plan. Preparation failures
-can be retried or safely canceled. Ordinary same-target retry remains available
+can be retried; cancellation is available only if release changes have never
+begun. The original apply-started flag stays true after mutation. Ordinary same-target retry remains available
 when no qualified fix is published or the catalog is unavailable.
 
 Choosing a fix uses retained controller evidence that previous native work has
 finished, was rejected before launch, or has an explicit inert preparation fence.
 If that evidence is missing, retry the current release's stage to let its worker
-reconcile the saved native requests, or cancel safely, then reload. Selecting a
+reconcile the saved native requests, then reload. Before release changes begin,
+safe cancellation is also available. Selecting a
 fix does not poll or change backup jobs from the browser controller. Trusted
 terminal execution receipts remain usable after AWS expires execution history.
 
-This option requires unchanged original stack identities and closed review and
-writer gates. Updates that have begun changing release assets, images or
-controllers retain their existing recovery actions; this feature does not repair
-partially applied updates. Older immutable recovery controllers do not gain this
-capability retroactively. Enabling an installation still requires a qualified
+This option requires preserved original protected stack identities, a complete
+original held backup and baseline, closed review and writer gates, terminal
+previous native work, and fresh proof that all six active controller versions
+still use the original controller digest and handler modes. Busy, foreign,
+missing or recovery-required stacks, controller activity and failed final checks
+retain their existing recovery paths. A failed new preparation or plan can be
+retried or superseded by a later qualified fix. The anchor remains the accepted
+plan of the last target that crossed its first release-write boundary. Inspecting
+the new target's plans does not advance that anchor: if C is withdrawn before
+its first release write, choosing D still uses the applied B anchor. Both new
+stack plans are inspected before either executes, and withdrawal is checked
+again before the new target's first release write. If the original held backup,
+baseline or accepted-plan evidence cannot be verified, preparation stays blocked.
+Preserve the original recovery copies and inspect the saved failure and recovery
+guide before arranging separately authorized recovery; do not recapture changed
+data as a replacement baseline or cancel after release changes have begun.
+
+HTTP source proof requires read-only GetAlias/GetFunction access scoped to the
+six retained controller functions/versions and GetParameter on the exact
+`/multi-agent-reviewer/lifecycle/outputs` parameter. It also requires S3 GetObject
+on the lifecycle cache's canonical `operations/*/plan-*-inspected.json`,
+`operations/*/resume-plan-*-inspected.json` and `operations/*/source.json` object
+families. These reads include the original source inventory and accepted normal
+or resume plans with their inline content metadata; they grant no operation
+writes or access to configuration or backup-copy objects. A code-only update does not
+apply these role changes. Feature-capable source installations need the scoped
+policy through separately qualified and authorized setup or adoption. Older
+immutable recovery controllers do not gain this capability retroactively.
+Enabling an installation still requires a qualified
 feature-capable source and separately published real source/failure/fix and
 restore evidence; local tests and a code merge do not establish live qualification.

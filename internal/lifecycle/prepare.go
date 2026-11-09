@@ -104,6 +104,14 @@ func (a *AWS) Prepare(ctx context.Context, o *Operation) (bool, error) {
 	if o.Phase != "prepare" || o.Cancel || !o.canPrepare() {
 		return false, ErrStale
 	}
+	index := 0
+	if raw := o.Native["prepare-index"]; raw != "" {
+		var err error
+		index, err = strconv.Atoi(raw)
+		if err != nil || index < 0 || index > len(install.Targets) {
+			return false, errors.New("saved preparation index is invalid; inspect retained preparation diagnostics before retrying")
+		}
+	}
 	if o.Native["prepare-start"] == "" {
 		o.Native["prepare-start"] = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -142,7 +150,15 @@ func (a *AWS) Prepare(ctx context.Context, o *Operation) (bool, error) {
 		o.Target.Worker = ref
 		return false, a.saveEffect(ctx, o)
 	}
-	index, _ := strconv.Atoi(o.Native["prepare-index"])
+	// Cache acquisition cannot launch preparation. Prove the held source freshly
+	// before each first-build try, after any cache-only tick. Owned pending polls
+	// need no controller reads; the worker repeats the proof at handoff.
+	first := fmt.Sprintf("prepare-trusted/%d/%d", o.Attempt, nativePrepareTry(o, "prepare-trusted"))
+	if o.ApplyStarted && index == 0 && o.Native["build-request/"+first] == "" {
+		if err := a.CheckHeldSource(ctx, o); err != nil {
+			return false, err
+		}
+	}
 	for index < len(install.Targets) {
 		p := install.Targets[index]
 		done, _, err := a.build(ctx, o, "prepare-"+p)
@@ -245,12 +261,17 @@ func (a *AWS) runPrepare(ctx context.Context, o *Operation, mode, key string, ge
 	if target.Bundle.NativeRecipe != install.EmbeddedNativeRecipe().ID() {
 		return errors.New("target worker native recipe mismatch")
 	}
-	assets, err := install.InspectIdentity(ctx, a.CFN, o.Source.AssetsStack)
+	var assets install.StackIdentity
+	if o.ApplyStarted && o.heldFix() {
+		_, assets, _, err = a.heldPlan(ctx, o)
+	} else {
+		assets, err = install.InspectIdentity(ctx, a.CFN, o.Source.AssetsStack)
+		if err == nil && assets.Revision != o.Source.AssetsRevision {
+			err = ErrStale
+		}
+	}
 	if err != nil {
 		return err
-	}
-	if assets.Revision != o.Source.AssetsRevision {
-		return ErrStale
 	}
 	repository := assets.Outputs["RepositoryUri"]
 	if !strings.HasPrefix(repository, fmt.Sprintf("%s.dkr.ecr.%s.amazonaws.com/", o.Source.Account, o.Source.Region)) {

@@ -179,6 +179,70 @@ test("controller code rollout is versioned and credential-copy access stays sepa
   expect(deployment.flatMap(actions)).not.toContain("AdministratorAccess");
 });
 
+test("HTTP held-fix proof has only exact controller and outputs reads", () => {
+  const r = template().Resources;
+  const role = r.ControlHTTP.Properties.Role["Fn::GetAtt"][0];
+  const statements = policiesFor(r, role);
+  const reads = statements.filter((s) =>
+    actions(s).some((a) =>
+      ["lambda:GetAlias", "lambda:GetFunction"].includes(a),
+    ),
+  );
+  expect(reads).toHaveLength(1);
+  expect(reads[0].Action).toEqual(["lambda:GetAlias", "lambda:GetFunction"]);
+  expect(reads[0].Resource).toHaveLength(12);
+  expect(reads[0].Resource).toEqual(
+    expect.arrayContaining(
+      [
+        "ControlHTTP",
+        "PhaseWorker",
+        "Failure",
+        "Expiry",
+        "Replay",
+        "ConfigurationCopy",
+      ].flatMap((id) => [
+        { "Fn::GetAtt": [id, "Arn"] },
+        { "Fn::Join": ["", [{ "Fn::GetAtt": [id, "Arn"] }, ":*"]] },
+      ]),
+    ),
+  );
+  const outputs = statements.filter(
+    (s) =>
+      actions(s).includes("ssm:GetParameter") &&
+      JSON.stringify(s.Resource).includes("lifecycle/outputs"),
+  );
+  expect(outputs).toHaveLength(1);
+  expect(JSON.stringify(outputs[0].Resource)).toContain(
+    "parameter/multi-agent-reviewer/lifecycle/outputs",
+  );
+  expect(JSON.stringify(outputs[0].Resource)).not.toContain("*");
+  for (const action of [
+    "lambda:UpdateFunctionCode",
+    "lambda:UpdateAlias",
+    "lambda:PublishVersion",
+    "lambda:InvokeFunction",
+    "cloudformation:CreateChangeSet",
+    "cloudformation:ExecuteChangeSet",
+    "cloudformation:UpdateStack",
+    "backup:DescribeBackupJob",
+    "codebuild:StartBuild",
+    "codebuild:BatchGetBuilds",
+    "ecs:RunTask",
+    "ecs:DescribeTasks",
+    "rds:DescribeDBClusterSnapshots",
+  ])
+    expect(statements.flatMap(actions)).not.toContain(action);
+  const builder = Object.keys(r).find(
+    (id) => id.startsWith("ApplyBuildRole") && r[id].Type === "AWS::IAM::Role",
+  )!;
+  expect(policiesFor(r, builder).flatMap(actions)).not.toContain(
+    "lambda:GetFunction",
+  );
+  expect(policiesFor(r, builder).flatMap(actions)).not.toContain(
+    "lambda:GetAlias",
+  );
+});
+
 test("native terminal receipts use private EventBridge targets and helper cannot mutate control", () => {
   const resources = template().Resources;
   const rules = Object.values(resources).filter(
@@ -285,6 +349,84 @@ const permits = (
     statements.some((s) => s.Effect === "Allow" && matching(s))
   );
 };
+
+test("HTTP held-fix proof reads accepted plans and original inventory without operation writes or recovery-copy access", () => {
+  const resources = template().Resources;
+  const statements = policiesFor(
+    resources,
+    resources.ControlHTTP.Properties.Role["Fn::GetAtt"][0],
+  );
+  const env = resources.ControlHTTP.Properties.Environment.Variables;
+  const bucket = literal({
+    "Fn::GetAtt": [env.MAR_LIFECYCLE_CACHE.Ref, "Arn"],
+  });
+  const operation = "a".repeat(64);
+  const object = (key: string) => `${bucket}/${key}`;
+  // Real Cache.Read inputs: accepted initial/resume plans and sourceKey's
+  // canonical original inventory. Metadata is returned by the same GetObject.
+  const needed = [
+    `operations/${operation}/plan-1-inspected.json`,
+    `operations/${operation}/plan-12-inspected.json`,
+    `operations/${operation}/resume-plan-3-inspected.json`,
+    `operations/${operation}/resume-plan-42-inspected.json`,
+    `operations/${operation}/source.json`,
+    `operations/${"b".repeat(64)}/source.json`,
+  ];
+  for (const key of needed)
+    expect({
+      key,
+      allowed: permits(statements, "s3:GetObject", object(key)),
+    }).toEqual({ key, allowed: true });
+  const unrelated = [
+    `operations/${operation}/plan-1-prepared.json`,
+    `operations/${operation}/resume-plan-3-prepared.json`,
+    `operations/${operation}/source-replacement.json`,
+    `operations/${operation}/configuration.json`,
+    `operations/${operation}/backups/backup.json`,
+    `operations/${operation}/backups/backup/configuration.json`,
+    `operations/${operation}/backups/backup/inventory/0.json`,
+    `operations/${operation}/build/prepare-trusted/1/1.json`,
+    `operations/${operation}/sql/baseline/1.json`,
+    `operations/${operation}/templates/plan-1-app.json`,
+    `operations/${operation}/verification-1.json`,
+    "unrelated/source.json",
+  ];
+  for (const key of unrelated)
+    expect({
+      key,
+      allowed: permits(statements, "s3:GetObject", object(key)),
+    }).toEqual({ key, allowed: false });
+  for (const key of [...needed, ...unrelated])
+    for (const action of [
+      "s3:PutObject",
+      "s3:DeleteObject",
+      "s3:DeleteObjectVersion",
+      "s3:PutObjectAcl",
+      "s3:PutObjectTagging",
+      "s3:PutObjectRetention",
+      "s3:PutObjectLegalHold",
+    ])
+      expect({
+        key,
+        action,
+        allowed: permits(statements, action, object(key)),
+      }).toEqual({ key, action, allowed: false });
+  expect(
+    statements.some(
+      (s) =>
+        s.Effect === "Deny" &&
+        actions(s).includes("s3:GetObject") &&
+        [s.Resource]
+          .flat()
+          .some((resource) =>
+            matches(
+              literal(resource),
+              object(`operations/${operation}/configuration.json`),
+            ),
+          ),
+    ),
+  ).toBe(true);
+});
 
 test("build helpers can write their outputs but cannot overwrite other lifecycle producers", () => {
   const resources = template().Resources;

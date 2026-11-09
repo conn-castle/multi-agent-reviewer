@@ -18,13 +18,14 @@ type Executions interface {
 	DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
 }
 type Controller struct {
-	Store          Store
-	SFN            Executions
-	Machine        string
-	Now            func() time.Time
-	CheckSource    func(context.Context, Binding) error
-	FixTarget      func(context.Context, State) (Candidate, error)
-	CheckFixNative func(context.Context, *Operation) (bool, error)
+	Store           Store
+	SFN             Executions
+	Machine         string
+	Now             func() time.Time
+	CheckSource     func(context.Context, Binding) error
+	CheckHeldSource func(context.Context, *Operation) error
+	FixTarget       func(context.Context, State) (Candidate, error)
+	CheckFixNative  func(context.Context, *Operation) (bool, error)
 }
 
 func (c Controller) now() time.Time {
@@ -195,6 +196,9 @@ func (c Controller) Action(ctx context.Context, owner int64, revision int64, act
 	expected := map[string]string{"retry-prepare": "prepare_failed", "retry-backup": "backup_failed", "retry-plan": "plan_failed", "resume": "apply_failed", "retry-checks": "checks_failed"}[action]
 	if expected == "" || o.Phase != expected {
 		return errors.New("this action is not available in the current phase")
+	}
+	if action == "retry-prepare" && o.ApplyStarted && !o.heldFix() {
+		return errors.New("preparation authority changed; preserve recovery copies and inspect the saved failure and original evidence before separately authorized recovery")
 	}
 	d, e := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
 	if e != nil || d == nil {

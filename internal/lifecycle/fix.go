@@ -14,20 +14,32 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
-// heldFix is authority to prepare against the unchanged original source while
+// heldFix is authority to prepare against the validated protected source while
 // retaining the original recovery copies. It never authorizes release mutation.
 func (o Operation) heldFix() bool {
-	return o.Native["held-fix"] == "true" && o.Hold && !o.ApplyStarted && !o.RecoveryRequired && o.Backup != nil && o.Backup.Hold && o.Backup.Operation == o.ID && o.Backup.Usable() == nil && o.BaselineKey == o.Backup.BaselineKey
+	return o.Native["held-fix"] == "true" && o.Hold && !o.RecoveryRequired && !controllerStarted(o) && (!o.ApplyStarted || (o.Native["fix-base-key"] != "" && o.Native["fix-base-hash"] != "")) && o.Backup != nil && o.Backup.Hold && o.Backup.Operation == o.ID && o.Backup.Usable() == nil && o.BaselineKey == o.Backup.BaselineKey
 }
 
 func (o Operation) canPrepare() bool {
-	return !o.ApplyStarted && (!o.Hold || o.heldFix())
+	return o.heldFix() || !o.ApplyStarted && !o.Hold
+}
+
+func controllerStarted(o Operation) bool {
+	for key := range o.Native {
+		if strings.HasPrefix(key, "controller/") || key == "installed-controller-digest" {
+			return true
+		}
+	}
+	return false
 }
 
 func fixSupported(st State) error {
 	o := st.Operation
-	if o == nil || o.Cancel || o.RecoveryRequired || o.ApplyStarted || !o.Hold || st.AdmissionOpen || st.WritersOpen || fingerprint(st.Binding) != fingerprint(o.Source) {
-		return errors.New("choosing a fix requires unchanged original source, closed review gates and no release changes or pending recovery")
+	if o == nil || o.Cancel || o.RecoveryRequired || controllerStarted(*o) || !o.Hold || st.AdmissionOpen || st.WritersOpen || fingerprint(st.Binding) != fingerprint(o.Source) {
+		return errors.New("choosing a fix requires original source binding, closed review gates and no controller activity or pending recovery")
+	}
+	if o.ApplyStarted && o.Phase != "apply_failed" && !((o.Phase == "prepare_failed" || o.Phase == "plan_failed") && o.heldFix()) {
+		return errors.New("choosing a fix is unavailable after controller activity or outside a held fix failure")
 	}
 	if o.Phase != "plan_failed" && o.Phase != "apply_failed" && !(o.Phase == "prepare_failed" && o.heldFix()) {
 		return errors.New("choosing a fix is unavailable in this update stage")
@@ -48,7 +60,7 @@ type failedTarget struct {
 }
 
 func fixProgress(key string) bool {
-	return key == "prepare-index" || key == "prepare-start" || strings.HasPrefix(key, "prepare-try/") || strings.HasPrefix(key, "plan-") || key == "image-index" || strings.HasPrefix(key, "resume-") || strings.HasPrefix(key, "verified-") || key == "verify-storage-batch"
+	return key == "prepare-index" || key == "prepare-start" || strings.HasPrefix(key, "prepare-try/") || strings.HasPrefix(key, "plan-") || key == "image-index" || key == "assets-complete" || strings.HasPrefix(key, "installed-") || strings.HasPrefix(key, "resume-") || strings.HasPrefix(key, "verified-") || key == "verify-storage-batch"
 }
 
 func (a *AWS) ReviewFix(ctx context.Context, st State) (Candidate, error) {
@@ -103,11 +115,14 @@ func (c Controller) AcceptFix(ctx context.Context, owner int64, revision int64, 
 	if err = target.Ready(st.Operation.Source.Installed, st.Operation.Source.Schema); err != nil {
 		return err
 	}
-	if err = c.CheckSource(ctx, st.Operation.Source); err != nil {
-		return err
+	if !st.Operation.ApplyStarted {
+		if err = c.CheckSource(ctx, st.Operation.Source); err != nil {
+			return err
+		}
 	}
 	// Trusted terminal receipts remain authoritative after SFN expires its
-	// execution record. Source identities are still checked freshly above.
+	// execution record. Source identities are checked freshly before acceptance:
+	// unchanged sources above, or the held partial source below.
 	d, err := c.describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(st.Operation.Execution)})
 	if err != nil || d == nil {
 		return errors.New("previous execution termination is unconfirmed")
@@ -125,6 +140,23 @@ func (c Controller) AcceptFix(ctx context.Context, owner int64, revision int64, 
 	if err = json.Unmarshal(mustJSON(st.Operation), &o); err != nil {
 		return err
 	}
+	if o.ApplyStarted {
+		if c.CheckHeldSource == nil {
+			return errors.New("held fix source verification is not configured")
+		}
+		if err = c.CheckHeldSource(ctx, &o); err != nil {
+			return err
+		}
+		// A held target has not crossed its first release-write boundary. Its
+		// inspected plan cannot replace the previously applied target's anchor.
+		if o.Native["held-fix"] != "true" && o.PlanHash != "" {
+			o.Native["fix-base-key"], o.Native["fix-base-hash"] = o.Native["plan-inspected"], o.PlanHash
+		}
+	}
+	reconcile := "retry this release's current stage to reconcile it"
+	if !o.ApplyStarted {
+		reconcile += ", or cancel safely"
+	}
 	ready, err := c.CheckFixNative(ctx, &o)
 	if err != nil {
 		diagnostic := SafeDiagnostic(err)
@@ -136,10 +168,10 @@ func (c Controller) AcceptFix(ctx context.Context, owner int64, revision int64, 
 		case strings.HasPrefix(diagnostic, "dependency failure ("):
 			diagnostic = "dependency failure"
 		}
-		return &install.Error{Reason: "native_evidence_unconfirmed", Message: "native evidence cannot be confirmed; retry this release's current stage to reconcile it, or cancel safely: " + diagnostic, Cause: err}
+		return &install.Error{Reason: "native_evidence_unconfirmed", Message: "native evidence cannot be confirmed; " + reconcile + ": " + diagnostic, Cause: err}
 	}
 	if !ready {
-		return errors.New("previous native work has no retained terminal or no-launch proof; retry this release's current stage to reconcile it, or cancel safely, then reload before choosing a fix")
+		return errors.New("previous native work has no retained terminal or no-launch proof; " + reconcile + ", then reload before choosing a fix")
 	}
 	old := failedTarget{Target: o.Target, Attempt: o.Attempt, Execution: o.Execution, Phase: o.Phase, Subphase: o.Subphase, Failure: o.Failure, PlanHash: o.PlanHash, VerificationKey: o.VerificationKey, Progress: map[string]string{}}
 	for key, value := range o.Native {

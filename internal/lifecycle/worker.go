@@ -93,7 +93,14 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		return result, w.save(ctx, st, next)
 	}
 	if o.Phase == "prepare" && (!o.canPrepare() || (o.Hold && (st.AdmissionOpen || st.WritersOpen))) {
-		e = errors.New("preparation authority changed; verify the original held backup, baseline and closed review gates before retrying preparation, or cancel safely")
+		guidance := "preparation authority changed; keep reviews paused and preserve the original recovery copies. Inspect the original held backup, baseline, accepted-plan evidence and closed review gates before arranging separately authorized recovery"
+		if !o.ApplyStarted || o.heldFix() {
+			guidance = "preparation authority changed; verify the original held backup, baseline and closed review gates before retrying preparation"
+			if !o.ApplyStarted {
+				guidance += ", or cancel safely"
+			}
+		}
+		e = errors.New(guidance)
 	}
 	if e == nil && o.Predecessor != "" && o.Native["reconciled-execution"] != o.Execution {
 		if o.Phase == "prepare" && o.canPrepare() && o.Native["prepare-start"] == "" {
@@ -135,7 +142,15 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		}
 		done, e = w.Tasks.Prepare(ctx, &o)
 		if e == nil && done {
-			e = w.Controller.CheckSource(ctx, o.Source)
+			if o.ApplyStarted && o.heldFix() {
+				if w.Controller.CheckHeldSource == nil {
+					e = errors.New("held fix source verification is not configured")
+				} else {
+					e = w.Controller.CheckHeldSource(ctx, &o)
+				}
+			} else {
+				e = w.Controller.CheckSource(ctx, o.Source)
+			}
 			if e == nil {
 				if o.heldFix() {
 					o.Phase = "plan"

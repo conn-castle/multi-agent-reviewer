@@ -18,8 +18,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/codebuild"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
@@ -37,6 +39,33 @@ func fixHTTPAuthority(t *testing.T, f *preparationReviewFixture, st State, expir
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		switch {
+		case r.Header.Get("X-Amz-Target") == "AmazonSSM.GetParameter":
+			var request struct{ Name string }
+			_ = json.NewDecoder(r.Body).Decode(&request)
+			if request.Name != "/multi-agent-reviewer/lifecycle/outputs" {
+				denied.Add(1)
+				w.WriteHeader(403)
+				return
+			}
+			controls := controllerOutputs{Controllers: map[string]string{}}
+			for name := range controllerModes {
+				controls.Controllers[name] = "controller-" + name
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Value": string(mustJSON(controls))}})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/2015-03-31/functions/controller-"):
+			path := strings.TrimPrefix(r.URL.Path, "/2015-03-31/functions/controller-")
+			name, suffix, _ := strings.Cut(path, "/")
+			mode, known := controllerModes[name]
+			if !known || (suffix != "aliases/active" && (suffix != "" || r.URL.Query().Get("Qualifier") != "1")) {
+				denied.Add(1)
+				w.WriteHeader(403)
+				return
+			}
+			if suffix == "aliases/active" {
+				fmt.Fprint(w, `{"FunctionVersion":"1"}`)
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{"Code": map[string]string{"ResolvedImageUri": "111122223333.dkr.ecr.us-east-1.amazonaws.com/images@" + st.Operation.Source.ControllerDigest}, "Configuration": map[string]any{"Version": "1", "Environment": map[string]any{"Variables": map[string]string{"MAR_HANDLER_MODE": mode}}}})
+			}
 		case strings.HasSuffix(r.Header.Get("X-Amz-Target"), ".DescribeExecution"):
 			var request struct{ ExecutionArn string }
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -69,6 +98,8 @@ func fixHTTPAuthority(t *testing.T, f *preparationReviewFixture, st State, expir
 	cfg := syntheticConfig(server.URL)
 	httpAWS := *f.a
 	httpAWS.SFN = sfn.NewFromConfig(cfg)
+	httpAWS.SSM = ssm.NewFromConfig(cfg)
+	httpAWS.Lambda = lambda.NewFromConfig(cfg)
 	httpAWS.Build = codebuild.NewFromConfig(cfg)
 	httpAWS.ECS = ecs.NewFromConfig(cfg)
 	httpAWS.Backups = Backups{AWS: backup.NewFromConfig(cfg), RDS: rds.NewFromConfig(cfg), Dynamo: dynamodb.NewFromConfig(cfg)}

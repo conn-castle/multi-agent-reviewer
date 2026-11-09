@@ -243,6 +243,7 @@ func TestForwardFixHTTPRestrictsOfferLookupToEligibleOwnerPage(t *testing.T) {
 				st.Operation.Phase, st.Operation.ApplyStarted = "checks_failed", true
 			case "post-apply failure":
 				st.Operation.Phase, st.Operation.ApplyStarted = "apply_failed", true
+				st.Operation.Native["controller/ControlHTTP/source"] = "1"
 			case "canceling":
 				st.Operation.Cancel = true
 			case "recovery required":

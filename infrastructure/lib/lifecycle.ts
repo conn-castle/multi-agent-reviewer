@@ -213,6 +213,14 @@ export class LifecycleStack extends cdk.Stack {
       roleArn: machineRole.roleArn,
       definition,
     });
+    const controllerResources = [
+      http,
+      worker,
+      failure,
+      expiry,
+      replay,
+      config,
+    ].flatMap((f) => [f.f.attrArn, `${f.f.attrArn}:*`]);
     worker.role.addToPolicy(
       new iam.PolicyStatement({
         actions: [
@@ -225,12 +233,16 @@ export class LifecycleStack extends cdk.Stack {
           "lambda:UpdateAlias",
           "lambda:InvokeFunction",
         ],
-        resources: [http, worker, failure, expiry, replay, config].flatMap(
-          (f) => [f.f.attrArn, `${f.f.attrArn}:*`],
-        ),
+        resources: controllerResources,
       }),
     );
     const executions = arn("states", "execution:MultiAgentReviewerLifecycle:*");
+    http.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["lambda:GetAlias", "lambda:GetFunction"],
+        resources: controllerResources,
+      }),
+    );
     for (const f of [http, worker, replay, expiry, failure]) {
       f.role.addToPolicy(
         new iam.PolicyStatement({
@@ -353,6 +365,7 @@ export class LifecycleStack extends cdk.Stack {
         resources: [
           parameter("lifecycle/oauth"),
           parameter("management/oauth"),
+          parameter("lifecycle/outputs"),
         ],
       }),
     );
@@ -366,6 +379,18 @@ export class LifecycleStack extends cdk.Stack {
       }),
     );
     cache.grantReadWrite(http.role, "releases/*");
+    // Held-source proof reads these canonical objects and their inline metadata
+    // with GetObject; it needs no operation writes, listing or version reads.
+    http.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [
+          "operations/*/plan-*-inspected.json",
+          "operations/*/resume-plan-*-inspected.json",
+          "operations/*/source.json",
+        ].map((key) => cache.arnForObjects(key)),
+      }),
+    );
     for (const f of [http, worker])
       f.role.addToPolicy(
         new iam.PolicyStatement({

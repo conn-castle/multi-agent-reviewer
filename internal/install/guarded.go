@@ -398,37 +398,48 @@ func noChanges(reason string) bool {
 // native revisions only after verifying the original plan and protected identities.
 // Callers supply newly pinned URLs for verified target bundle template bytes.
 func ReprepareGuarded(ctx context.Context, api GuardedAPI, b Bundle, old GuardedPlan, operation, assetsURL, appURL string) (GuardedPlan, error) {
+	assets, app, err := ValidateReprepare(ctx, api, old)
+	if err != nil {
+		return GuardedPlan{}, err
+	}
+	return PrepareGuarded(ctx, api, b, operation, assets, app, assetsURL, appURL, old.Role)
+}
+
+// ValidateReprepare proves the accepted plan and current stable protected stack
+// identities without creating change sets. Acceptance and preparation share the
+// same native boundary as guarded replanning.
+func ValidateReprepare(ctx context.Context, api GuardedAPI, old GuardedPlan) (StackIdentity, StackIdentity, error) {
 	if old.Hash == "" || guardFingerprint(old) != old.Hash {
-		return GuardedPlan{}, errors.New("guarded plan fingerprint mismatch")
+		return StackIdentity{}, StackIdentity{}, errors.New("guarded plan fingerprint mismatch")
 	}
 	current := []StackIdentity{}
 	for _, original := range []StackIdentity{old.Assets, old.App} {
 		stack, e := findStack(ctx, api, original.ID)
 		if e != nil {
-			return GuardedPlan{}, e
+			return StackIdentity{}, StackIdentity{}, e
 		}
 		if stack == nil {
-			return GuardedPlan{}, errors.New("resume blocked: exact application/assets stack is missing")
+			return StackIdentity{}, StackIdentity{}, errors.New("resume blocked: exact application/assets stack is missing")
 		}
 		if updating(stack) {
-			return GuardedPlan{}, fail("stack_busy", "CloudFormation is still updating or rolling back; preserve maintenance and wait for its terminal state", nil)
+			return StackIdentity{}, StackIdentity{}, fail("stack_busy", "CloudFormation is still updating or rolling back; preserve maintenance and wait for its terminal state", nil)
 		}
 		switch stack.StackStatus {
 		case types.StackStatusCreateComplete, types.StackStatusUpdateComplete, types.StackStatusUpdateRollbackComplete:
 		default:
-			return GuardedPlan{}, fail("stack_recovery_required", "resume blocked by CloudFormation state "+string(stack.StackStatus)+"; preserve the original backup and all live data. Inspect this stack's AWS events; this state requires separately authorized recovery", nil)
+			return StackIdentity{}, StackIdentity{}, fail("stack_recovery_required", "resume blocked by CloudFormation state "+string(stack.StackStatus)+"; preserve the original backup and all live data. Inspect this stack's AWS events; this state requires separately authorized recovery", nil)
 		}
 		now, e := InspectIdentity(ctx, api, original.ID)
 		if e != nil {
-			return GuardedPlan{}, e
+			return StackIdentity{}, StackIdentity{}, e
 		}
 		if !PreservesIdentity(original, now) || (now.Release != original.Release && now.Release != old.Release) {
-			return GuardedPlan{}, errors.New("resume blocked: original protected identity, endpoint, App or release bindings changed")
+			return StackIdentity{}, StackIdentity{}, errors.New("resume blocked: original protected identity, endpoint, App or release bindings changed")
 		}
 		if now.Revision != original.Revision && now.Release != old.Release && stack.StackStatus != types.StackStatusUpdateRollbackComplete {
-			return GuardedPlan{}, errors.New("resume blocked: source revision changed outside a supported automatic rollback")
+			return StackIdentity{}, StackIdentity{}, errors.New("resume blocked: source revision changed outside a supported automatic rollback")
 		}
 		current = append(current, now)
 	}
-	return PrepareGuarded(ctx, api, b, operation, current[0], current[1], assetsURL, appURL, old.Role)
+	return current[0], current[1], nil
 }
