@@ -15,9 +15,14 @@ func TestAgentLayerPinMatchesInstallers(t *testing.T) {
 	// Verify the shipped installers against the runtime's canonical version.
 	url := "https://github.com/conn-castle/agent-layer/releases/download/v" + agentLayerVersion + "/al-linux-amd64"
 	imageSum := matchOne(t, dockerfile, "--checksum=sha256:([0-9a-f]{64}) \\\\\n\\s+--chmod=0555 \\\\\n\\s+"+regexp.QuoteMeta(url), "Dockerfile")
-	workflowPin := regexp.QuoteMeta(url) + " --output \"\\$RUNNER_TEMP/al\"\n\\s+echo \"([0-9a-f]{64})  \\$RUNNER_TEMP/al\""
+	workflowDownload := `gh release download v([0-9]+\.[0-9]+\.[0-9]+) --repo conn-castle/agent-layer --pattern al-linux-amd64 --output "\$RUNNER_TEMP/al"`
+	workflowPin := `echo "([0-9a-f]{64})  \$RUNNER_TEMP/al" \| sha256sum --check`
 	for _, name := range []string{"test.yml", "release.yml"} {
 		workflow := readRepoFile(t, filepath.Join(root, ".github", "workflows", name))
+		workflowVersion := matchOne(t, workflow, workflowDownload, name+" download")
+		if workflowVersion != agentLayerVersion {
+			t.Fatalf("Agent Layer version drift: runtime %s, %s %s", agentLayerVersion, name, workflowVersion)
+		}
 		workflowSum := matchOne(t, workflow, workflowPin, name)
 		if imageSum != workflowSum {
 			t.Fatalf("Agent Layer checksum drift: dockerfile %s, %s %s", imageSum, name, workflowSum)
