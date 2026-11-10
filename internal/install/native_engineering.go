@@ -12,9 +12,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -23,6 +25,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/daemon"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/moby/moby/client"
 )
@@ -251,15 +254,8 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			if err = remote.Write(dest, img, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain)); err != nil {
+			if err = publishPublicBase(ctx, dest, img, identity.Manifest); err != nil {
 				return err
-			}
-			got, err := remote.Head(dest, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
-			if err != nil {
-				return err
-			}
-			if got.Digest.String() != identity.Manifest {
-				return errors.New("published base manifest transport mismatch")
 			}
 		}
 	default:
@@ -279,6 +275,38 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 		err = ce
 	}
 	return err
+}
+
+func publishPublicBase(ctx context.Context, dest name.Tag, img v1.Image, manifest string) error {
+	if err := remote.Write(dest, img, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain)); err != nil {
+		return err
+	}
+	// A successful write can precede manifest HEAD visibility. Bound confirmation
+	// separately from the upload, retrying only missing manifest responses.
+	// The library's retry backoff sleeps cannot be interrupted by the context.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	for {
+		got, err := remote.Head(dest, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+		if err == nil {
+			if got.Digest.String() != manifest {
+				return errors.New("published base manifest transport mismatch")
+			}
+			return nil
+		}
+		var registryErr *transport.Error
+		if !errors.As(err, &registryErr) || registryErr.StatusCode != http.StatusNotFound ||
+			registryErr.Request == nil || registryErr.Request.Method != http.MethodHead {
+			return err
+		}
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("confirm published base %s: %w (last readback: %v)", dest, ctx.Err(), err)
+		case <-timer.C:
+		}
+	}
 }
 
 // Newer Docker image stores may report a manifest/index as inspect.ID. Parse
