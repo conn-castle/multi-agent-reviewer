@@ -88,11 +88,13 @@ func retainedTasks(ctx context.Context, api reviewstatus.Executions, arn string)
 		}
 		for _, e := range page.Events {
 			if d := e.TaskSucceededEventDetails; d != nil && strings.Contains(aws.ToString(d.ResourceType), "ecs") {
-				obj, err := taskOutput(d.Output, d.OutputDetails, "task completion history is truncated", "task completion history is invalid")
+				proof, err := taskproof.HistoryStopped(d)
 				if err != nil {
 					return nil, nil, err
 				}
-				collectStopped(obj, stopped)
+				for task := range proof {
+					stopped[task] = true
+				}
 			}
 			if d := e.TaskSubmittedEventDetails; d != nil && strings.Contains(aws.ToString(d.ResourceType), "ecs") {
 				obj, err := taskOutput(d.Output, d.OutputDetails, "task history is truncated", "task launch history is invalid")
@@ -204,22 +206,6 @@ func collectTaskARNs(v any, out map[string]bool) {
 	case []any:
 		for _, v := range x {
 			collectTaskARNs(v, out)
-		}
-	}
-}
-
-func collectStopped(v any, out map[string]bool) {
-	switch x := v.(type) {
-	case map[string]any:
-		if arn, ok := x["TaskArn"].(string); ok && strings.Contains(arn, ":task/") && x["LastStatus"] == "STOPPED" && x["DesiredStatus"] == "STOPPED" && x["StoppedAt"] != nil {
-			out[arn] = true
-		}
-		for _, v := range x {
-			collectStopped(v, out)
-		}
-	case []any:
-		for _, v := range x {
-			collectStopped(v, out)
 		}
 	}
 }

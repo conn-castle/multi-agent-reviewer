@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,8 @@ import (
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 // NativeReceipt is retained without TTL, independently of ECS/SFN retention.
@@ -395,6 +398,54 @@ func (r *NativeReceipt) projectHistory(history []st.HistoryEvent) error {
 }
 
 func (a *AWS) executionTasksStopped(ctx context.Context, r NativeReceipt, observe bool) (bool, error) {
+	var historyStopped map[string]bool
+	var historyErr error
+	historyRead := false
+	var hosted struct {
+		Cluster string `json:"clusterName"`
+		Bucket  string `json:"bucket"`
+	}
+	var hostedErr error
+	hostedRead := false
+	// Alternate evidence proves only termination of an already covered child.
+	// It must never be promoted to a native-event receipt or launch identity.
+	stopped := func(arn string) (bool, error) {
+		done, liveErr := a.taskStopped(ctx, arn)
+		if liveErr == nil {
+			return done, nil
+		}
+		if !hostedRead {
+			observed := hosted
+			hostedErr = a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &observed)
+			hostedRead = hostedErr == nil
+			if hostedRead {
+				hosted = observed
+			}
+		}
+		proofErr := hostedErr
+		if proofErr == nil {
+			cluster := os.Getenv("MAR_LIFECYCLE_CLUSTER")
+			if cluster == "" {
+				cluster = hosted.Cluster
+			}
+			if cluster == "" || hosted.Bucket == "" || a.S3 == nil {
+				proofErr = errors.New("retained ECS STOPPED evidence binding is missing")
+			} else {
+				proofErr = taskproof.Confirm(ctx, &artifacts.S3{Client: a.S3}, hosted.Bucket, clusterARN(a.Config.Region, a.Cache.Account, cluster), arn, r.ARN)
+				if proofErr == nil {
+					return true, nil
+				}
+			}
+		}
+		if !historyRead {
+			historyRead = true
+			historyStopped, historyErr = a.retainedWorkflowStops(ctx, r.ARN)
+		}
+		if historyErr == nil && historyStopped[arn] {
+			return true, nil
+		}
+		return false, fmt.Errorf("workflow child %s stop evidence unavailable: %w", arn, errors.Join(liveErr, proofErr, historyErr))
+	}
 	// Legacy receipts still need full coverage and stop proof, even SUCCEEDED.
 	if r.CoverageVersion == 0 {
 		if r.Scheduled != len(r.Tasks) {
@@ -402,7 +453,7 @@ func (a *AWS) executionTasksStopped(ctx context.Context, r NativeReceipt, observ
 		}
 		for _, arn := range r.Tasks {
 			if observe {
-				done, e := a.taskStopped(ctx, arn)
+				done, e := stopped(arn)
 				if e != nil || !done {
 					return false, e
 				}
@@ -433,7 +484,7 @@ func (a *AWS) executionTasksStopped(ctx context.Context, r NativeReceipt, observ
 			}
 			used[arn] = true
 			if observe {
-				done, e := a.taskStopped(ctx, arn)
+				done, e := stopped(arn)
 				if e != nil || !done {
 					return false, e
 				}
@@ -446,4 +497,32 @@ func (a *AWS) executionTasksStopped(ctx context.Context, r NativeReceipt, observ
 		}
 	}
 	return true, nil
+}
+
+// Read stop proof without converting it to a native-event receipt.
+func (a *AWS) retainedWorkflowStops(ctx context.Context, execution string) (map[string]bool, error) {
+	stopped := map[string]bool{}
+	in := &sfn.GetExecutionHistoryInput{ExecutionArn: aws.String(execution), IncludeExecutionData: aws.Bool(true), MaxResults: 1000}
+	for {
+		out, err := a.SFN.GetExecutionHistory(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		if out == nil {
+			return nil, errors.New("execution stop history is empty")
+		}
+		for _, event := range out.Events {
+			proof, err := taskproof.HistoryStopped(event.TaskSucceededEventDetails)
+			if err != nil {
+				return nil, err
+			}
+			for task := range proof {
+				stopped[task] = true
+			}
+		}
+		if aws.ToString(out.NextToken) == "" {
+			return stopped, nil
+		}
+		in.NextToken = out.NextToken
+	}
 }

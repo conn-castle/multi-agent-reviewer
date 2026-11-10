@@ -931,3 +931,37 @@ test("workflow routes from original execution context with exact two-function IA
       );
   }
 });
+
+test("workflow drain can read protected stop proof without granting writes or unrelated listing", () => {
+  const resources = template().Resources as Record<string, any>;
+  const worker = Object.values(resources).find(
+    (r) =>
+      r.Type === "AWS::Lambda::Function" &&
+      r.Properties.Environment.Variables.MAR_HANDLER_MODE ===
+        "lifecycle-worker",
+  )!;
+  const statements = policiesFor(
+    resources,
+    worker.Properties.Role["Fn::GetAtt"][0],
+  );
+  const stopGrants = statements.filter(
+    (s: any) =>
+      s.Effect === "Allow" &&
+      JSON.stringify(s.Resource).includes("ecs-stopped/"),
+  );
+  expect(stopGrants).toHaveLength(1);
+  expect(actions(stopGrants[0])).toEqual(["s3:GetObject"]);
+  expect([stopGrants[0].Resource].flat()).toEqual([
+    "arn:aws:s3:::marassets-*/ecs-stopped/*.json",
+  ]);
+  const listing = statements.filter(
+    (s: any) =>
+      s.Effect === "Allow" &&
+      actions(s).includes("s3:ListBucket") &&
+      [s.Resource].flat().includes("arn:aws:s3:::marassets-*"),
+  );
+  expect(listing).toHaveLength(1);
+  expect(listing[0].Condition).toEqual({
+    StringLike: { "s3:prefix": "ecs-stopped/*.json" },
+  });
+});

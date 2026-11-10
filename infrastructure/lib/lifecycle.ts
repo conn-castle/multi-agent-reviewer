@@ -387,6 +387,19 @@ export class LifecycleStack extends cdk.Stack {
         resources: ["arn:aws:s3:::marassets-*/runs/*"],
       }),
     );
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: ["arn:aws:s3:::marassets-*/ecs-stopped/*.json"],
+      }),
+    );
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:ListBucket"],
+        resources: ["arn:aws:s3:::marassets-*"],
+        conditions: { StringLike: { "s3:prefix": "ecs-stopped/*.json" } },
+      }),
+    );
     const endpoint = (
       name: string,
       qualifier: string,
