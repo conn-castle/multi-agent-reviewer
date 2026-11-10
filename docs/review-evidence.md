@@ -176,11 +176,12 @@ requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 the native review's prose or outcome. The offline reader verifies evidence
 before exposing counters and per-model sums. Older indexes remain unavailable.
 
-**Pinned upstream limitation:** Muse 1.4.14-R7309.1, like 1.4.13-R6996.1, 1.4.12-R6909.1, 1.4.11-R6667.1 and 1.4.10-R6427.1,
+**Pinned upstream limitation:** Muse 1.4.15-R8339.1, like 1.4.14-R7309.1, 1.4.13-R6996.1, 1.4.12-R6909.1, 1.4.11-R6667.1 and 1.4.10-R6427.1,
 links its skill-reminder child without retaining that child's session log. The earlier
 1.4.13-R6996.1 loopback fixture and the retained PR100 1.4.14-R7309.1 qualification
 observed 13 model calls but only nine usage records; a completed workflow
-fixture retained seven of ten calls. MAR therefore reports
+fixture retained seven of ten calls. The 1.4.15-R8339.1 offline fixtures
+re-observed both counts. MAR therefore reports
 `child_session_usage_missing` and partial observed counters, withholding a full
 total. Fixtures that disable reminders only for testing reconcile all calls,
 including a completed workflow's five calls across its two child sessions; MAR
@@ -188,6 +189,23 @@ preserves native reminder defaults. No supported CLI logging option was
 found that exposes those omitted calls. Historical PR73 usage cannot be
 recovered from its headless events/bootstrap traces. These counters carry no
 prices or subscription charges.
+
+The 2026-11-10 offline qualification used the raw binary reporting
+`Muse Code 1.4.15 (1.4.15-R8339.1)`, SHA-256
+`abe0a72878c62b570c6eed6c17c5fc3c520a990ecf040511741c00092312a3d5`.
+The retained `native-muse.log` records a passing
+`TestMuseNativeHeadlessReview/native_reminders` with 13 transport calls and nine
+usage records. The successful separate `workflow.log` records
+`TestMuseNativeWorkflowDiagnostics/hung=false/reminders=true` with ten calls and
+seven records. These are observations, not exact-count assertions.
+The separate workflow command was
+`/opt/mar/reviewer.test -test.v -test.timeout=110s -test.run "^TestMuseNativeWorkflowDiagnostics$"`,
+with `MAR_MUSE_BINARY=/opt/providers/muse/muse`, synthetic credentials, loopback
+responses and `--network none`; `workflow-result.json` records exit 0.
+The [headless fixture](../internal/reviewer/muse_native_test.go) asserts partial
+status, `child_session_usage_missing` and no total with native reminders; the
+workflow fixture asserts no total with reminders and complete reconciliation
+without reminders.
 
 ## What timings mean
 
