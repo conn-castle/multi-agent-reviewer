@@ -87,7 +87,7 @@ func TestLoopbackDynamoDiagnosticsPreserveResponsesAndRetries(t *testing.T) {
 		t.Fatalf("body failure changed: plain=%v traced=%v attempts=%d/%d", plainErr, tracedErr, plainAttempts, requests.Load()-first)
 	}
 	log := strings.Join(trace.snapshot(), "\n")
-	for _, want := range []string{"op=GetItem attempt=3", "reused=true", "first_byte", "status=200", "status=500", "fixture-request-5", "body_close bytes=", "*types.InternalServerError", "deadline_set=false", "truncated-response", "body_read bytes=8", "canceled=false"} {
+	for _, want := range []string{"op=GetItem attempt=3", "reused=true", "first_byte", "status=200", "status=500", "fixture-request-5", "body_close bytes=", "*types.InternalServerError", "deadline_set=false", "truncated-response", "body_read bytes=8", "canceled=false", "sentinels=unexpected_eof", "early_body_close bytes=8 expected=100 stack=github.com/aws/smithy-go/transport/http.CloseResponseBody"} {
 		if !strings.Contains(log, want) {
 			t.Fatalf("missing diagnostic %q", want)
 		}

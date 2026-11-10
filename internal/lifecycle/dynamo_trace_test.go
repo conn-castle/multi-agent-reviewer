@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http/httptrace"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,7 @@ type dynamoTrace struct {
 	mu                sync.Mutex
 	start             time.Time
 	calls             atomic.Uint64
+	anomalies         atomic.Uint64
 	events            [256]string
 	total             uint64
 }
@@ -53,6 +56,18 @@ func (d *dynamoTrace) record(format string, args ...any) {
 	defer d.mu.Unlock()
 	d.events[d.total%uint64(len(d.events))] = line
 	d.total++
+}
+
+// Emit anomalies even when SDK retries recover, with bounded output per fixture.
+func (d *dynamoTrace) anomaly(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	if len(line) > 1024 {
+		line = line[:1024]
+	}
+	d.record("%s", line)
+	if d.anomalies.Add(1) <= 16 {
+		fmt.Fprintf(os.Stderr, "dynamodb anomaly: fixture=%s %s\n", d.fixture, line)
+	}
 }
 
 func (d *dynamoTrace) snapshot() []string {
@@ -100,6 +115,9 @@ func (d *dynamoTrace) install(stack *middleware.Stack) error {
 			},
 			WroteRequest: func(info httptrace.WroteRequestInfo) {
 				d.record("%s wrote_request errors=%s", label, dynamoErrorTypes(info.Err))
+				if info.Err != nil {
+					d.anomaly("%s request_write %s", label, dynamoSafeClass(info.Err))
+				}
 			},
 			GotFirstResponseByte: func() { d.record("%s first_byte", label) },
 		})
@@ -119,7 +137,7 @@ func (d *dynamoTrace) install(stack *middleware.Stack) error {
 		if response, ok := out.RawResponse.(*smithyhttp.Response); ok && response.Response != nil {
 			d.record("%s headers status=%d request_id=%q content_length=%d", label, response.StatusCode, response.Header.Get("x-amzn-RequestId"), response.ContentLength)
 			if response.Body != nil {
-				response.Body = &dynamoTraceBody{ReadCloser: response.Body, trace: d, ctx: ctx, label: label}
+				response.Body = &dynamoTraceBody{ReadCloser: response.Body, trace: d, ctx: ctx, label: label, expected: response.ContentLength}
 			}
 		}
 		return out, metadata, err
@@ -128,22 +146,71 @@ func (d *dynamoTrace) install(stack *middleware.Stack) error {
 
 type dynamoTraceBody struct {
 	io.ReadCloser
-	trace *dynamoTrace
-	ctx   context.Context
-	label string
-	bytes atomic.Int64
+	trace    *dynamoTrace
+	ctx      context.Context
+	label    string
+	bytes    atomic.Int64
+	expected int64
 }
 
 func (b *dynamoTraceBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	b.bytes.Add(int64(n))
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.trace.anomaly("%s body_read bytes=%d expected=%d %s", b.label, b.bytes.Load(), b.expected, dynamoSafeClass(err))
+	}
 	if err != nil {
 		b.trace.record("%s body_read bytes=%d errors=%s %s", b.label, b.bytes.Load(), dynamoErrorTypes(err), dynamoContext(b.ctx))
 	}
 	return n, err
 }
 func (b *dynamoTraceBody) Close() error {
+	if b.expected > 0 && b.bytes.Load() < b.expected {
+		var pcs [20]uintptr
+		n := runtime.Callers(2, pcs[:])
+		frames := runtime.CallersFrames(pcs[:n])
+		names := []string{}
+		for {
+			f, more := frames.Next()
+			names = append(names, f.Function)
+			if !more {
+				break
+			}
+		}
+		b.trace.anomaly("%s early_body_close bytes=%d expected=%d stack=%s", b.label, b.bytes.Load(), b.expected, strings.Join(names, ";"))
+	}
 	err := b.ReadCloser.Close()
 	b.trace.record("%s body_close bytes=%d errors=%s", b.label, b.bytes.Load(), dynamoErrorTypes(err))
 	return err
+}
+
+// Safe fixed categories only; no request, header, URL, credential or arbitrary error text.
+func dynamoSafeClass(err error) string {
+	labels := []string{}
+	for _, s := range []struct {
+		name string
+		err  error
+	}{{"net_closed", net.ErrClosed}, {"eof", io.EOF}, {"unexpected_eof", io.ErrUnexpectedEOF}, {"closed_pipe", io.ErrClosedPipe}, {"context_canceled", context.Canceled}, {"context_deadline", context.DeadlineExceeded}, {"os_deadline", os.ErrDeadlineExceeded}} {
+		if errors.Is(err, s.err) {
+			labels = append(labels, s.name)
+		}
+	}
+	for depth, e := 0, err; e != nil && depth < 8; depth, e = depth+1, errors.Unwrap(e) {
+		text := e.Error()
+		switch {
+		case strings.HasPrefix(text, "http: ContentLength="):
+			labels = append(labels, "http_content_length_mismatch")
+		case text == "http: invalid Read on closed Body":
+			labels = append(labels, "http_read_closed_body")
+		case text == "http: invalid Write on closed Body":
+			labels = append(labels, "http_write_closed_body")
+		case text == "use of closed network connection":
+			labels = append(labels, "closed_network_connection")
+		case text == "http: server closed idle connection":
+			labels = append(labels, "http_server_closed_idle")
+		case text == "net/http: request canceled":
+			labels = append(labels, "http_request_canceled")
+		}
+	}
+	return "types=" + dynamoErrorTypes(err) + " sentinels=" + strings.Join(labels, ",")
 }
