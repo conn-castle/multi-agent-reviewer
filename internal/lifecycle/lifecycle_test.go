@@ -143,8 +143,12 @@ func localStore(t *testing.T) (Store, *dynamodb.Client) {
 	if !strings.HasPrefix(endpoint, "http://127.0.0.1:") {
 		t.Fatal("lifecycle test endpoint must be loopback")
 	}
-	api := dynamodb.NewFromConfig(aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")}, func(o *dynamodb.Options) { o.BaseEndpoint = aws.String(endpoint) })
 	table := fmt.Sprintf("mar-lifecycle-test-%d", time.Now().UnixNano())
+	trace := newDynamoTrace(t, table)
+	api := dynamodb.NewFromConfig(aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")}, func(o *dynamodb.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.APIOptions = append(o.APIOptions, trace.install)
+	})
 	ctx := context.Background()
 	_, e := api.CreateTable(ctx, &dynamodb.CreateTableInput{TableName: aws.String(table), BillingMode: dtypes.BillingModePayPerRequest, KeySchema: []dtypes.KeySchemaElement{{AttributeName: aws.String("pk"), KeyType: dtypes.KeyTypeHash}, {AttributeName: aws.String("sk"), KeyType: dtypes.KeyTypeRange}}, AttributeDefinitions: []dtypes.AttributeDefinition{{AttributeName: aws.String("pk"), AttributeType: dtypes.ScalarAttributeTypeS}, {AttributeName: aws.String("sk"), AttributeType: dtypes.ScalarAttributeTypeS}}})
 	if e != nil {

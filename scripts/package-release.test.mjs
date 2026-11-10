@@ -318,6 +318,7 @@ test("starter can deploy native tasks and a first failed install does not reserv
  const statements=template.Resources.InstallerRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
  const actions=new Set(statements.flatMap(s=>s.Action));
  for(const action of ["ecs:CreateCluster","ecs:RegisterTaskDefinition","ecs:TagResource","ecs:DescribeTaskDefinition","ecs:DeleteCluster","ecs:DeregisterTaskDefinition"])assert.ok(actions.has(action),`installer cannot perform required CloudFormation operation ${action}`);
+ assert.ok(installerAllows(template,"iam:CreateServiceLinkedRole","arn:aws:iam::111122223333:role/aws-service-role/ecs.amazonaws.com/AWSServiceRoleForECS"),"installer must retain service-linked-role creation");
  assert.equal(template.Resources.InstallerProject.Properties.ConcurrentBuildLimit,1);
  assert.ok(template.Resources.InstallerProject.Properties.TimeoutInMinutes<60,"worker must finish before the custom-resource callback expires");
  for(const key of ["DownloadToken","SetupToken"])assert.notEqual(template.Parameters[key].NoEcho,true,"AWS ignores NoEcho values in quick-create links");
@@ -358,12 +359,72 @@ test("installer can create, use and clean up the asset notification role within 
  for(const action of actions){
   assert.ok(installerAllows(template,action,role,{account}),`installer cannot ${action} the asset notification role`);
   for(const other of [`arn:aws:iam::${account}:role/CustomerRole`,`arn:aws:iam::${account}:role/team/MarAssets-NotificationRole`,
-   `arn:aws:iam::${account}:role/MarAssetsOther-NotificationRole`,"arn:aws:iam::222233334444:role/MarAssets-NotificationRole"])
+   `arn:aws:iam::${account}:role/MarAssetsOther-NotificationRole`,`arn:aws:iam::${account}:role/MarAssets-ops/CustomerRole`,
+   `arn:aws:iam::${account}:role/MarAssets-x/CustomerRole`,`arn:aws:iam::${account}:role/MarAssets-team/CustomerRole`,"arn:aws:iam::222233334444:role/MarAssets-NotificationRole"])
    assert.equal(installerAllows(template,action,other,{account}),false,`installer can ${action} ${other}`);
  }
  for(const action of ["iam:CreatePolicy","iam:DeletePolicy"])
   assert.equal(installerAllows(template,action,`arn:aws:iam::${account}:policy/MarAssets-NotificationPolicy`,{account}),false,
    "inline notification policy must not grant an asset managed-policy namespace");
+});
+
+for(const [description,roles,actions] of [
+ ["creates and cleans up truncated lifecycle roles",[
+  "MultiAgentReviewerLifecyc-ConfigurationCopyRole00DD-LF2Eh6PoJ8TP",
+  "MultiAgentReviewerLifecyc-BackupServiceRole3CD57978-2sIyyrCd2lnG",
+  "MultiAgentReviewerLifecycle-ReplayRoleD94AFF0C-geaw4UOSxNE6",
+  "MultiAgentReviewerLifecycle-WorkflowRole21EC4257-fgHFbVVHkGlW",
+ ],["iam:CreateRole","iam:GetRole","iam:TagRole","iam:UntagRole","iam:UpdateAssumeRolePolicy","iam:PassRole",
+  "iam:AttachRolePolicy","iam:DetachRolePolicy","iam:ListAttachedRolePolicies",
+  "iam:PutRolePolicy","iam:GetRolePolicy","iam:ListRolePolicies","iam:DeleteRolePolicy","iam:DeleteRole"]],
+ ["updates lifecycle role settings",[
+  "MultiAgentReviewerLifecyc-ConfigurationCopyRole00DD-LF2Eh6PoJ8TP",
+  "MultiAgentReviewerLifecyc-BackupServiceRole3CD57978-2sIyyrCd2lnG",
+  "MultiAgentReviewerLifecycle-ReplayRoleD94AFF0C-geaw4UOSxNE6",
+  "MultiAgentReviewerLifecycle-WorkflowRole21EC4257-fgHFbVVHkGlW",
+ ],["iam:UpdateRole","iam:UpdateRoleDescription"]],
+])test(`installer ${description} only within its namespace`,()=>{
+ const template=browserStarter(),account="111122223333";
+ // Exact physical names from the failed installation: CloudFormation shortened
+ // the stack prefix for the two longest role names to meet IAM's length limit.
+ for(const role of roles){
+  const arn=`arn:aws:iam::${account}:role/${role}`;
+  assert.deepEqual(actions.filter(action=>!installerAllows(template,action,arn,{account})),[],`missing permissions for ${role}`);
+  for(const action of actions){
+   for(const other of [`arn:aws:iam::222233334444:role/${role}`,`arn:aws:iam::${account}:role/team/${role}`,
+    `arn:aws:iam::${account}:role/CustomerRole`,`arn:aws:iam::${account}:role/MultiAgentReviewerLifecycOther-Role`,
+    `arn:aws:iam::${account}:role/MultiAgentReviewerLifecycleOther-Role`,
+    `arn:aws:iam::${account}:role/MultiAgentReviewerLifecyc-team/CustomerRole`,
+    `arn:aws:iam::${account}:role/MultiAgentReviewerLifecycle-team/CustomerRole`,
+    `arn:aws:iam::${account}:role/MultiAgentReviewer-team/AdminRole`,`arn:aws:iam::${account}:role/MultiAgentReviewer-team/CustomerRole`])
+    assert.equal(installerAllows(template,action,other,{account}),false,`installer can ${action} ${other}`);
+  }
+ }
+});
+
+test("installer can create a lifecycle backup vault and read its readiness without deleting it",()=>{
+ const template=browserStarter();
+ const vault="arn:aws:backup:us-east-1:111122223333:backup-vault:MultiAgentReviewerPreUpdate";
+ const key="arn:aws:kms:us-east-1:111122223333:key/74ff8aa3-69e4-4c2f-944d-35243669c705";
+ // Required vault-create dependencies and provider read operations, excluding
+ // optional notification/lock configuration and destructive operations.
+ const required=[
+  ...["backup:CreateBackupVault","backup:DescribeBackupVault","backup:PutBackupVaultAccessPolicy","backup:TagResource","backup:ListTags",
+   "backup:GetBackupVaultAccessPolicy","backup:GetBackupVaultNotifications"].map(action=>[action,vault]),
+  ...["backup-storage:Mount","backup-storage:MountCapsule"].map(action=>[action,"*"]),
+  ...["kms:CreateGrant","kms:GenerateDataKey","kms:Decrypt","kms:RetireGrant","kms:DescribeKey"].map(action=>[action,key]),
+ ];
+ assert.deepEqual(required.filter(([action,arn])=>!installerAllows(template,action,arn)),[],"missing vault create/read permissions");
+ assert.equal(installerAllows(template,"backup:DeleteBackupVault",vault),false);
+ assert.equal(installerAllows(template,"kms:ScheduleKeyDeletion",key),false);
+});
+
+test("installer can read lifecycle recovery key readiness without destructive key authority",()=>{
+ const template=browserStarter(),key="arn:aws:kms:us-east-1:111122223333:key/74ff8aa3-69e4-4c2f-944d-35243669c705";
+ const actions=["kms:DescribeKey","kms:GetKeyPolicy","kms:GetKeyRotationStatus","kms:ListResourceTags"];
+ assert.deepEqual(actions.filter(action=>!installerAllows(template,action,key)),[],"missing key provider read permissions");
+ for(const action of ["kms:ScheduleKeyDeletion","kms:DisableKey"])
+  assert.equal(installerAllows(template,action,key),false,`installer can ${action} the recovery key`);
 });
 
 test("customer ECR Public login allows its bearer dependency without requiring service context",()=>{
@@ -390,13 +451,15 @@ test("installer manages the stack's generated managed policies but no policies o
  const policyActions=["iam:CreatePolicy","iam:GetPolicy","iam:GetPolicyVersion","iam:ListEntitiesForPolicy","iam:ListPolicyVersions","iam:CreatePolicyVersion","iam:DeletePolicyVersion","iam:DeletePolicy"];
  for(const action of policyActions){
   assert.ok(installerAllows(template,action,marPolicy,{account}),`installer cannot ${action} a MAR managed policy`);
-  for(const other of [`arn:aws:iam::${account}:policy/CustomerPolicy`,`arn:aws:iam::${account}:policy/team/MultiAgentReviewer-Policy`,"arn:aws:iam::222233334444:policy/MultiAgentReviewer-Policy","arn:aws:iam::aws:policy/AdministratorAccess"])
+  for(const other of [`arn:aws:iam::${account}:policy/CustomerPolicy`,`arn:aws:iam::${account}:policy/team/MultiAgentReviewer-Policy`,"arn:aws:iam::222233334444:policy/MultiAgentReviewer-Policy","arn:aws:iam::aws:policy/AdministratorAccess",
+   `arn:aws:iam::${account}:policy/MultiAgentReviewer-shared/CustomerPolicy`,`arn:aws:iam::${account}:policy/MultiAgentReviewer-x/P`,`arn:aws:iam::${account}:policy/MultiAgentReviewerLifecycle-team/P`])
    assert.equal(installerAllows(template,action,other,{account}),false,`installer can ${action} ${other}`);
  }
  // Attachment is authorized on the role; the application never attaches users or groups.
  for(const action of ["iam:AttachRolePolicy","iam:DetachRolePolicy"]){
   assert.ok(installerAllows(template,action,marRole,{account}),`installer cannot ${action} a MAR role`);
-  assert.equal(installerAllows(template,action,`arn:aws:iam::${account}:role/CustomerRole`,{account}),false);
+  for(const role of ["CustomerRole","MultiAgentReviewer-team/AdminRole"])
+   assert.equal(installerAllows(template,action,`arn:aws:iam::${account}:role/${role}`,{account}),false);
  }
  for(const action of ["iam:AttachUserPolicy","iam:AttachGroupPolicy"])
   assert.equal(installerAllows(template,action,`arn:aws:iam::${account}:user/MultiAgentReviewer-User`,{account})||installerAllows(template,action,`arn:aws:iam::${account}:group/MultiAgentReviewer-Group`,{account}),false);
