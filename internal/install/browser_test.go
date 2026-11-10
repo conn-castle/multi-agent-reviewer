@@ -3,6 +3,7 @@ package install
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -31,6 +32,38 @@ func TestBootstrapCompletionRequiresExactOwnedInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestBrowserBootstrapAcknowledgesAssetIAMResources(t *testing.T) {
+	b := testBundle()
+	b.BootstrapTemplate = b.ApplicationTemplate
+	b.AssetsTemplate = []byte(`{"Resources":{"Role":{"Type":"AWS::IAM::Role","Properties":{"AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}}}}}`)
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets}
+	var capabilities []string
+	useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parse AWS request: %v", err)
+		}
+		if r.Form.Get("Action") == "CreateStack" && r.Form.Get("StackName") == "MarAssets" {
+			if r.Form.Get("TemplateBody") != string(b.AssetsTemplate) {
+				t.Error("asset creation did not submit the release template")
+			}
+			capabilities = r.Form["Capabilities.member.1"]
+		}
+		cloud.ServeHTTP(w, r)
+	}))
+	stop := errors.New("stop before image preparation")
+	err := BrowserPhase(context.Background(), b, Options{
+		Account: "123456789012", Region: "us-east-1",
+		NativeProgress: func(string) error { return stop },
+	}, true)
+	if !errors.Is(err, stop) || cloud.calls["CreateStack"] != 1 {
+		t.Fatalf("bootstrap did not create assets before image preparation: calls=%v err=%v", cloud.calls, err)
+	}
+	// CloudFormation requires IAM acknowledgement for templates containing roles.
+	if len(capabilities) != 1 || capabilities[0] != "CAPABILITY_IAM" {
+		t.Fatalf("MarAssets CreateStack must acknowledge IAM resources, got %v", capabilities)
+	}
+}
+
 func TestBrowserSetupResumesExactReleaseWithoutCreatingResources(t *testing.T) {
 	for _, bootstrap := range []bool{true, false} {
 		t.Run(fmt.Sprintf("bootstrap=%t", bootstrap), func(t *testing.T) {

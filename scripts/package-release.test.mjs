@@ -347,6 +347,25 @@ function installerAllows(template,action,arn,{account="111122223333",region="us-
  return statements.some(s=>s.Effect==="Allow"&&applies(s))&&!statements.some(s=>s.Effect==="Deny"&&applies(s));
 }
 
+test("installer can create, use and clean up the asset notification role within its namespace",()=>{
+ const template=browserStarter(),account="111122223333";
+ // The asset template has a generated Lambda role, AWSLambdaBasicExecutionRole
+ // attachment and inline notification policy; it creates no managed policy.
+ const role=`arn:aws:iam::${account}:role/MarAssets-BucketNotificationsHandler050a0587b754454-afu4N4D0TbmV`;
+ const actions=["iam:CreateRole","iam:GetRole","iam:TagRole","iam:UntagRole","iam:UpdateAssumeRolePolicy","iam:PassRole",
+  "iam:AttachRolePolicy","iam:DetachRolePolicy","iam:ListAttachedRolePolicies",
+  "iam:PutRolePolicy","iam:GetRolePolicy","iam:ListRolePolicies","iam:DeleteRolePolicy","iam:DeleteRole"];
+ for(const action of actions){
+  assert.ok(installerAllows(template,action,role,{account}),`installer cannot ${action} the asset notification role`);
+  for(const other of [`arn:aws:iam::${account}:role/CustomerRole`,`arn:aws:iam::${account}:role/team/MarAssets-NotificationRole`,
+   `arn:aws:iam::${account}:role/MarAssetsOther-NotificationRole`,"arn:aws:iam::222233334444:role/MarAssets-NotificationRole"])
+   assert.equal(installerAllows(template,action,other,{account}),false,`installer can ${action} ${other}`);
+ }
+ for(const action of ["iam:CreatePolicy","iam:DeletePolicy"])
+  assert.equal(installerAllows(template,action,`arn:aws:iam::${account}:policy/MarAssets-NotificationPolicy`,{account}),false,
+   "inline notification policy must not grant an asset managed-policy namespace");
+});
+
 test("customer ECR Public login allows its bearer dependency without requiring service context",()=>{
  const template=browserStarter();
  for(const service of [undefined,"codeartifact.amazonaws.com","ecr-public.amazonaws.com"]){

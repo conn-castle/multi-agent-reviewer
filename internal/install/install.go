@@ -204,7 +204,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return fail("lambda_quota_insufficient", "Lambda needs at least 10 available unreserved concurrency slots; verify regional capacity before retrying (no resources created)", nil)
 		}
 	}
-	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate))}, b.ID())
+	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate)), Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID())
 	if err != nil {
 		return err
 	}
