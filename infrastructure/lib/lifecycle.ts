@@ -353,7 +353,10 @@ export class LifecycleStack extends cdk.Stack {
         eventPattern: { source: [source], detailType: [detailType], detail },
       }).addTarget(
         new targets.LambdaFunction(
-          lambda.Function.fromFunctionArn(this, id + "Target", failure.arn),
+          lambda.Function.fromFunctionAttributes(this, id + "Target", {
+            functionArn: failure.arn,
+            sameEnvironment: true,
+          }),
         ),
       );
       for (const child of this.node.findAll())

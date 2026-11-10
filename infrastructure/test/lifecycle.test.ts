@@ -121,7 +121,31 @@ test("shipped lifecycle dependency graph is deployable and workflows retain lega
       r.Type === "AWS::Lambda::Permission" &&
       r.Properties.Principal === "events.amazonaws.com",
   );
-  expect(eventsPermissions).toHaveLength(2);
+  expect(eventsPermissions).toHaveLength(4);
+  for (const [ruleName, functionName] of [
+    ["NativeTaskReceipts", "Failure"],
+    ["NativeExecutionReceipts", "Failure"],
+    ["ReplaySchedule", "Replay"],
+    ["ExpirySchedule", "Expiry"],
+  ]) {
+    const [ruleId, rule] = Object.entries(resources).find(
+      ([id, r]) => id.startsWith(ruleName) && r.Type === "AWS::Events::Rule",
+    )!;
+    const permissions = eventsPermissions.filter(
+      (r: any) =>
+        JSON.stringify(r.Properties.SourceArn) ===
+        JSON.stringify({ "Fn::GetAtt": [ruleId, "Arn"] }),
+    ) as any[];
+    expect(permissions).toHaveLength(1);
+    expect(permissions[0].Properties.Action).toBe("lambda:InvokeFunction");
+    expect(permissions[0].DependsOn).toContain(`${functionName}Active`);
+    expect(permissions[0].Properties.FunctionName).toEqual(
+      rule.Properties.Targets[0].Arn,
+    );
+    expect(permissions[0].Properties.FunctionName).toEqual({
+      "Fn::Join": ["", [{ "Fn::GetAtt": [functionName, "Arn"] }, ":active"]],
+    });
+  }
 });
 
 test("controller code rollout is versioned and credential-copy access stays separated", () => {
