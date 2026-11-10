@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"io"
 	"net/http"
 	"os"
@@ -190,7 +191,7 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 		if strings.TrimSpace(accessKey) == "" || strings.TrimSpace(secretKey) == "" || strings.TrimSpace(sessionToken) == "" {
 			return fail("aws_reader_session_required", "export nonblank AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN for an already-assumed ECR Public reader session", ctx.Err())
 		}
-		cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion("us-east-1"),
+		cfg, err := awsbody.LoadConfig(ctx, config.WithRegion("us-east-1"),
 			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, sessionToken)),
 			config.WithSharedConfigFiles([]string{}), config.WithSharedCredentialsFiles([]string{}))
 		if err != nil {

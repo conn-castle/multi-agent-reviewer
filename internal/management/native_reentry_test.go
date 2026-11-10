@@ -21,6 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
@@ -39,7 +41,7 @@ func nativeReentryClient(t *testing.T, lost bool, running bool, respond ...http.
 	if !strings.HasPrefix(endpoint, "http://127.0.0.1:") {
 		t.Fatal("loopback required")
 	}
-	cfg := aws.Config{Region: "us-east-1", BaseEndpoint: aws.String(endpoint), Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
+	cfg := aws.Config{APIOptions: []func(*middleware.Stack) error{awsbody.HideWriterTo}, Region: "us-east-1", BaseEndpoint: aws.String(endpoint), Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
 	api := dynamodb.NewFromConfig(cfg)
 	table := fmt.Sprintf("mar-native-callers-%d", time.Now().UnixNano())
 	ctx := context.Background()

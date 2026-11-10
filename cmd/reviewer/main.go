@@ -7,9 +7,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -54,7 +54,7 @@ func main() {
 	case "lifecycle-sql", "lifecycle-efs":
 		ctx, cancel := lifecycle.SQLDeadline(context.Background())
 		defer cancel()
-		cfg, e := config.LoadDefaultConfig(ctx)
+		cfg, e := awsbody.LoadConfig(ctx)
 		if e == nil {
 			if os.Args[1] == "lifecycle-efs" {
 				e = lifecycle.RunEFS(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
@@ -611,7 +611,7 @@ func runCloudStage(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if table := os.Getenv("MAR_LIFECYCLE_TABLE"); table != "" {
-		cfg, gateErr := config.LoadDefaultConfig(ctx)
+		cfg, gateErr := awsbody.LoadConfig(ctx)
 		if gateErr == nil {
 			var arn string
 			arn, gateErr = telemetry.TaskARN(ctx)

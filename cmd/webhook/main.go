@@ -13,13 +13,13 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
@@ -40,12 +40,12 @@ func main() {
 		return
 	}
 	handler, err := configure(context.Background(), os.Getenv, func(ctx context.Context) (aws.Config, error) {
-		return config.LoadDefaultConfig(ctx)
+		return awsbody.LoadConfig(ctx)
 	})
 	if err != nil {
 		os.Exit(1)
 	}
-	rawConfig, err := config.LoadDefaultConfig(context.Background())
+	rawConfig, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
 		os.Exit(1)
 	}

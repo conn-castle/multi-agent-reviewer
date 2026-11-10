@@ -21,7 +21,6 @@ import (
 	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -30,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
@@ -98,7 +98,7 @@ func main() {
 	// aws-lambda-go reports handler failures through the standard log bridge.
 	slog.SetLogLoggerLevel(slog.LevelError)
 	mode := os.Getenv("MAR_HANDLER_MODE")
-	cfg, err := config.LoadDefaultConfig(context.Background())
+	cfg, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
 		logStartupFailure(mode, &startupError{Reason: "aws_config_load_failed", Cause: err})
 		os.Exit(1)

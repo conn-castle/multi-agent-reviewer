@@ -14,10 +14,10 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
@@ -45,7 +45,7 @@ var putRetryer = aws.NopRetryer{}
 // LoadDefault constructs an S3 store from the standard AWS configuration chain.
 // A non-empty Region is required.
 func LoadDefault(ctx context.Context) (*S3, string, error) {
-	cfg, err := config.LoadDefaultConfig(ctx)
+	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
 		return nil, "", failure.Wrap("AWS credentials or configuration are not available", err)
 	}

@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -77,7 +77,7 @@ func (r *Root) Complete(ctx context.Context, mode string, raw []byte) error {
 	if err != nil || arn == "" {
 		return errors.New("canonical task identity unavailable before ECS completion")
 	}
-	cfg, err := config.LoadDefaultConfig(work)
+	cfg, err := awsbody.LoadConfig(work)
 	if err != nil {
 		return errors.New("trusted ECS completion client unavailable")
 	}

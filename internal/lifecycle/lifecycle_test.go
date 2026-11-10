@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"os"
 	"strings"
 	"sync"
@@ -145,7 +147,7 @@ func localStore(t *testing.T) (Store, *dynamodb.Client) {
 	}
 	table := fmt.Sprintf("mar-lifecycle-test-%d", time.Now().UnixNano())
 	trace := newDynamoTrace(t, table)
-	api := dynamodb.NewFromConfig(aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")}, func(o *dynamodb.Options) {
+	api := dynamodb.NewFromConfig(aws.Config{APIOptions: []func(*middleware.Stack) error{awsbody.HideWriterTo}, Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")}, func(o *dynamodb.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
 		o.APIOptions = append(o.APIOptions, trace.install)
 	})

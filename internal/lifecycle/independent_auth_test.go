@@ -15,6 +15,8 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	. "github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
@@ -72,7 +74,7 @@ func TestIndependentRuntimeSignInUsesEachRetainedOriginWithSameApp(t *testing.T)
 		_, _ = io.Copy(w, response.Body)
 	}))
 	defer server.Close()
-	h, err := lifecycleruntime.Handler("lifecycle-http", aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), BaseEndpoint: aws.String(server.URL)}, func(k string) string {
+	h, err := lifecycleruntime.Handler("lifecycle-http", aws.Config{APIOptions: []func(*middleware.Stack) error{awsbody.HideWriterTo}, Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), BaseEndpoint: aws.String(server.URL)}, func(k string) string {
 		if k == "MAR_LIFECYCLE_TABLE" {
 			return store.Table
 		}

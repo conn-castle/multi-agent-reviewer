@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/creack/pty"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -31,7 +31,7 @@ func authenticateClaude(ctx context.Context, req AuthRequest) (Outcome, error) {
 	if err := PrepareNativeRuntime(); err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
-	cfg, err := config.LoadDefaultConfig(ctx)
+	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(reviewer.Claude, reviewer.LaunchFailed, "aws-config", "Claude authentication AWS configuration is unavailable", err)
 	}

@@ -7,11 +7,11 @@ import (
 	"os"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -21,7 +21,7 @@ func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
 	var err error
 	if req.Provider == reviewer.Claude {
 		var cfg aws.Config
-		cfg, err = config.LoadDefaultConfig(ctx)
+		cfg, err = awsbody.LoadConfig(ctx)
 		if err == nil {
 			_, err = ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))).DeleteParameter(ctx, &ssm.DeleteParameterInput{Name: aws.String(claudeSetupParameter)})
 			var missing *types.ParameterNotFound
@@ -37,7 +37,7 @@ func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.ArtifactTransfer, "credential-store", "Credential removal could not be confirmed; retry disconnect before reconnecting", artifacts.ServiceFailure(ctx, "CredentialStore", "Disconnect", req.Provider, err))
 	}
-	cfg, err := config.LoadDefaultConfig(ctx)
+	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}

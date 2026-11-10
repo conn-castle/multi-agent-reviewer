@@ -6,6 +6,8 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	. "github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
 	"os"
@@ -25,7 +27,7 @@ func TestPublishedRuntimeProbeRequiresHeldOperationAndRejectsHTTPEnvelope(t *tes
 	if e := store.Save(ctx, st, next); e != nil {
 		t.Fatal(e)
 	}
-	h, e := lifecycleruntime.Handler("lifecycle-worker", aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), BaseEndpoint: aws.String(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))}, func(key string) string {
+	h, e := lifecycleruntime.Handler("lifecycle-worker", aws.Config{APIOptions: []func(*middleware.Stack) error{awsbody.HideWriterTo}, Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), BaseEndpoint: aws.String(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))}, func(key string) string {
 		if key == "MAR_LIFECYCLE_TABLE" {
 			return store.Table
 		}

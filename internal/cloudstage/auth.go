@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
@@ -82,7 +82,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
-	cfg, err := config.LoadDefaultConfig(ctx)
+	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.LaunchFailed, "aws-config", "AWS credentials or configuration are not available", err)
 	}

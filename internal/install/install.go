@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"regexp"
 	"strings"
 	"time"
@@ -105,7 +106,7 @@ func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
 	if !regexp.MustCompile(`^[a-z]{2}-[a-z]+-[0-9]+$`).MatchString(opts.Region) {
 		return aws.Config{}, fail("invalid_arguments", "an AWS region must be explicit", nil)
 	}
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(opts.Region))
+	cfg, err := awsbody.LoadConfig(ctx, config.WithRegion(opts.Region))
 	if err != nil {
 		return cfg, fail("aws_config_unavailable", "AWS configuration could not be loaded; check the AWS credential and region configuration", err)
 	}

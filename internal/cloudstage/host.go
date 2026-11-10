@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
@@ -54,7 +54,7 @@ func (h Host) loadProgress(ctx context.Context) (reviewprogress.Store, error) {
 	if !ok || table == "" {
 		return nil, failure.New("MAR_REVIEW_PROGRESS_TABLE is not configured")
 	}
-	cfg, err := config.LoadDefaultConfig(ctx)
+	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
 		return nil, err
 	}

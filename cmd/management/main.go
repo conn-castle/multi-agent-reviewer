@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
@@ -18,7 +19,6 @@ import (
 	"github.com/aws/aws-lambda-go/cfn"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -53,7 +53,7 @@ func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
 	slog.SetLogLoggerLevel(slog.LevelError)
 	if strings.HasPrefix(os.Getenv("MAR_HANDLER_MODE"), "lifecycle-") {
-		cfg, e := config.LoadDefaultConfig(context.Background())
+		cfg, e := awsbody.LoadConfig(context.Background())
 		if e != nil {
 			logStartupFailure(slog.Default(), &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: e})
 			os.Exit(1)
@@ -67,7 +67,7 @@ func main() {
 		return
 	}
 	if os.Getenv("MAR_HANDLER_MODE") == "model-catalog-result" {
-		cfg, err := config.LoadDefaultConfig(context.Background())
+		cfg, err := awsbody.LoadConfig(context.Background())
 		if err != nil {
 			logStartupFailure(slog.Default(), err)
 			os.Exit(1)
@@ -76,7 +76,7 @@ func main() {
 		return
 	}
 	if os.Getenv("MAR_HANDLER_MODE") == "history-reader-provision" {
-		cfg, err := config.LoadDefaultConfig(context.Background())
+		cfg, err := awsbody.LoadConfig(context.Background())
 		if err != nil {
 			logStartupFailure(slog.Default(), err)
 			os.Exit(1)
@@ -88,7 +88,7 @@ func main() {
 		return
 	}
 	if os.Getenv("MAR_HANDLER_MODE") == "authorize-review" {
-		cfg, err := config.LoadDefaultConfig(context.Background())
+		cfg, err := awsbody.LoadConfig(context.Background())
 		if err != nil {
 			logStartupFailure(slog.Default(), err)
 			os.Exit(1)
@@ -110,7 +110,7 @@ func main() {
 		logStartupFailure(slog.Default(), err)
 		os.Exit(1)
 	}
-	rawConfig, err := config.LoadDefaultConfig(context.Background())
+	rawConfig, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
 		logStartupFailure(slog.Default(), &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: err})
 		os.Exit(1)
@@ -119,7 +119,7 @@ func main() {
 }
 
 func load(ctx context.Context) (management.Handler, error) {
-	cfg, err := config.LoadDefaultConfig(ctx)
+	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
 		return management.Handler{}, &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: err}
 	}

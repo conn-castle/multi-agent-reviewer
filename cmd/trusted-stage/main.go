@@ -18,10 +18,10 @@ import (
 	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
@@ -36,7 +36,7 @@ import (
 
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
-	cfg, err := config.LoadDefaultConfig(context.Background())
+	cfg, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
 		panic("trusted stage AWS configuration unavailable")
 	}

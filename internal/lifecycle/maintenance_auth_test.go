@@ -12,6 +12,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
@@ -27,7 +29,7 @@ func TestFreshDashboardOAuthStillWritesEphemeralStateDuringClosedMaintenance(t *
 		t.Fatal(e)
 	}
 	t.Setenv("MAR_AUTH_TABLE", store.Table)
-	cfg := aws.Config{Region: "us-east-1", BaseEndpoint: aws.String(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")}
+	cfg := aws.Config{APIOptions: []func(*middleware.Stack) error{awsbody.HideWriterTo}, Region: "us-east-1", BaseEndpoint: aws.String(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")}
 	auth := management.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, store.Table)), Table: store.Table}
 	config := management.Config{Origin: "https://dashboard.test", ClientID: "synthetic-client", ClientSecret: "synthetic-secret", Owner: management.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("g", 43)}
 	h := management.Handler{Store: auth, GitHub: management.NewGitHub(), Config: func(context.Context) (management.Config, error) { return config, nil }}

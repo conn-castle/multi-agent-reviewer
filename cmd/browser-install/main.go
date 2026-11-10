@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/browserinstall"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
@@ -28,7 +28,7 @@ func main() {
 	if os.Getenv("MAR_BROWSER_PHASE") == "lifecycle" {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 		defer cancel()
-		cfg, e := config.LoadDefaultConfig(ctx)
+		cfg, e := awsbody.LoadConfig(ctx)
 		if e == nil {
 			e = lifecycle.RunBuild(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
 		}
