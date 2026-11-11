@@ -43,9 +43,28 @@ for (const name of optional) {
     values.push([name, value]);
   }
 }
+
+function serialize(name, value) {
+  // A trailing backslash can escape the closing quote and consume later lines.
+  if (value.endsWith("\\"))
+    throw new Error(
+      `Invalid Amplify configuration: ${name} must not end in a backslash for safe Next.js dotenv quoting`,
+    );
+  // dotenv preserves escaped quotes; only double quotes expand \n and \r.
+  // Next's dotenv-expand also requires escaping every literal dollar sign.
+  const literal = value.replaceAll("$", "\\$");
+  const quote = ["'", "`", '"'].find(
+    (quote) =>
+      !value.includes(quote) && (quote !== '"' || !/\\[nr]/.test(value)),
+  );
+  if (quote) return `${name}=${quote}${literal}${quote}`;
+  throw new Error(
+    `Invalid Amplify configuration: ${name} cannot be safely represented in Next.js dotenv; leave a quote delimiter unused (double quotes also require no literal \\n or \\r)`,
+  );
+}
+
 writeFileSync(
   ".env.production",
-  values.map(([name, value]) => `${name}=${JSON.stringify(value)}`).join("\n") +
-    "\n",
+  values.map(([name, value]) => serialize(name, value)).join("\n") + "\n",
   { mode: 0o600 },
 );
