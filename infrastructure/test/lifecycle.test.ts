@@ -4,19 +4,25 @@ import { releaseStacks } from "../lib/release";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const release = () => {
+const synthRelease = () => {
   const app = new cdk.App({
     context: JSON.parse(readFileSync(resolve(__dirname, "../cdk.json"), "utf8"))
       .context,
   });
-  const { reviewer } = releaseStacks(app);
+  const { assets, reviewer } = releaseStacks(app);
   return {
+    assets: Template.fromStack(assets).toJSON(),
     application: Template.fromStack(reviewer).toJSON(),
     lifecycle: Template.fromStack(
       app.node.findChild("MultiAgentReviewerLifecycle") as cdk.Stack,
     ).toJSON(),
   };
 };
+let releaseTemplates: ReturnType<typeof synthRelease>;
+beforeAll(() => {
+  releaseTemplates = synthRelease();
+});
+const release = () => releaseTemplates;
 const template = () => release().lifecycle;
 const actions = (s: any) => [s.Action].flat();
 function policiesFor(resources: any, role: string) {
@@ -27,6 +33,16 @@ function policiesFor(resources: any, role: string) {
         r.Properties.Roles?.some((v: any) => v.Ref === role),
     )
     .flatMap((r: any) => r.Properties.PolicyDocument.Statement);
+}
+
+function deploymentStatements() {
+  const resources = template().Resources;
+  const role = Object.keys(resources).find(
+    (id) =>
+      id.startsWith("DeploymentRole") &&
+      resources[id].Type === "AWS::IAM::Role",
+  )!;
+  return policiesFor(resources, role);
 }
 
 test("independent recovery resources retain data and have no unconditional backup expiry", () => {
@@ -351,7 +367,7 @@ const permits = (
     Object.entries(s.Condition ?? {}).every(([operator, conditions]) =>
       Object.entries(conditions as Record<string, unknown>).every(
         ([key, expected]) => {
-          const value = context[key.replace(/^aws:ResourceTag\//, "")];
+          const value = context[key.replace(/^(?:aws|ec2):ResourceTag\//, "")];
           if (operator === "Null")
             return (value === undefined) === (expected === "true");
           if (value === undefined) return false;
@@ -591,6 +607,401 @@ test("phase worker verifies recovery points using its configured backup role and
       { "aws:RequestedRegion": "us-east-1" },
     ),
   ).toBe(true);
+});
+
+test("guarded deployment covers the notification role and application IAM namespace", () => {
+  const { assets, application } = release();
+  const deployment = deploymentStatements();
+  const notifications = Object.values(assets.Resources).find(
+    (r: any) => r.Type === "Custom::S3BucketNotifications",
+  ) as any;
+  expect(notifications).toBeDefined();
+  const handlerID = notifications.Properties.ServiceToken["Fn::GetAtt"][0];
+  const handler = assets.Resources[handlerID];
+  const notificationRole = handler.Properties.Role["Fn::GetAtt"][0];
+  // Additional asset role/function classes need an explicit permission review.
+  expect(
+    Object.keys(assets.Resources).filter(
+      (id) => assets.Resources[id].Type === "AWS::IAM::Role",
+    ),
+  ).toEqual([notificationRole]);
+  expect(
+    Object.keys(assets.Resources).filter(
+      (id) => assets.Resources[id].Type === "AWS::Lambda::Function",
+    ),
+  ).toEqual([handlerID]);
+  for (const role of Object.values(application.Resources) as any[])
+    if (
+      role.Type === "AWS::IAM::Role" &&
+      role.Properties.RoleName !== undefined
+    )
+      expect(literal(role.Properties.RoleName)).toMatch(/^MultiAgentReviewer-/);
+  expect(notificationRole).toBe(
+    "BucketNotificationsHandler050a0587b7544547bf325f094a3db834RoleB6FB88EC",
+  );
+  expect(assets.Resources[notificationRole].Type).toBe("AWS::IAM::Role");
+  expect(
+    assets.Resources[notificationRole].Properties.RoleName,
+  ).toBeUndefined();
+  // Observed installed physical name: do not reimplement CFN's truncation rules.
+  const arn =
+    "arn:aws:iam::111122223333:role/MarAssets-BucketNotificationsHandler050a0587b754454-E40w3wCFULFl";
+  const applicationRole =
+    application.Resources.AntigravityAuthTaskExecutionRole247B6FB9;
+  expect(applicationRole.Type).toBe("AWS::IAM::Role");
+  expect(applicationRole.Properties.RoleName).toBeUndefined();
+  // Independent role lifecycle requirements, including native read/tag contracts.
+  for (const action of [
+    "iam:ListRoleTags",
+    "iam:TagRole",
+    "iam:GetRole",
+    "iam:CreateRole",
+    "iam:DeleteRole",
+    "iam:UpdateAssumeRolePolicy",
+    "iam:PutRolePolicy",
+    "iam:DeleteRolePolicy",
+    "iam:GetRolePolicy",
+    "iam:ListRolePolicies",
+    "iam:ListAttachedRolePolicies",
+    "iam:AttachRolePolicy",
+    "iam:DetachRolePolicy",
+    "iam:UntagRole",
+    "iam:PassRole",
+  ]) {
+    expect({ action, allowed: permits(deployment, action, arn) }).toEqual({
+      action,
+      allowed: true,
+    });
+    // Preserve the existing application namespace contract.
+    expect(
+      permits(
+        deployment,
+        action,
+        "arn:aws:iam::111122223333:role/MultiAgentReviewer-AntigravityAuthTaskExecutionRole-yUTC8wyFwi11",
+      ),
+    ).toBe(true);
+    for (const other of [
+      arn.replace("111122223333", "444455556666"),
+      "arn:aws:iam::111122223333:role/OtherApplication-generated",
+      "arn:aws:iam::111122223333:role/MarAssets-OtherResource-generated",
+      "arn:aws:iam::111122223333:role/MarAssetsUnrelated-generated",
+      "arn:aws:iam::111122223333:role/MultiAgentReviewerLifecycle-generated",
+    ])
+      expect(permits(deployment, action, other)).toBe(false);
+  }
+});
+
+// Independent AWS provider read/tag contracts, checked against real release
+// resources and observed installed names. Read handlers receive identifiers, not
+// necessarily the template's optional properties, so absent settings need reads:
+// https://docs.aws.amazon.com/cloudformation-cli/latest/userguide/resource-type-test-contract.html
+// AWS::Lambda::Function's Tags documentation also requires all three tag APIs.
+test.each([
+  {
+    type: "AWS::S3::Bucket",
+    logicalId: "Artifacts82DD59A1",
+    arn: "arn:aws:s3:::marassets-artifacts82dd59a1-4ukiglzx4ptw",
+    unrelated: "arn:aws:s3:::other-application-artifacts",
+    actions: [
+      "s3:GetAccelerateConfiguration",
+      "s3:GetLifecycleConfiguration",
+      "s3:GetBucketPublicAccessBlock",
+      "s3:GetAnalyticsConfiguration",
+      "s3:GetBucketCORS",
+      "s3:GetEncryptionConfiguration",
+      "s3:GetInventoryConfiguration",
+      "s3:GetBucketLogging",
+      "s3:GetMetricsConfiguration",
+      "s3:GetBucketNotification",
+      "s3:GetBucketVersioning",
+      "s3:GetReplicationConfiguration",
+      "s3:GetBucketWebsite",
+      "s3:GetBucketObjectLockConfiguration",
+      "s3:GetBucketTagging",
+      "s3:ListTagsForResource",
+      "s3:GetBucketAbac",
+      "s3:GetBucketOwnershipControls",
+      "s3:GetIntelligentTieringConfiguration",
+      "s3:GetBucketMetadataTableConfiguration",
+      "s3:GetBucketDefaultStorageClass",
+      "s3:ListBucket",
+      "s3:PutBucketTagging",
+    ],
+    forbidden: [
+      "s3:PutLifecycleConfiguration",
+      "s3:DeleteBucket",
+      "s3:DeleteBucketLifecycle",
+    ],
+  },
+  {
+    type: "AWS::ECR::Repository",
+    logicalId: "Images2D38C313",
+    arn: "arn:aws:ecr:us-east-1:111122223333:repository/marassets-images2d38c313-hhbc6nnijfp4",
+    unrelated:
+      "arn:aws:ecr:us-east-1:111122223333:repository/other-application-images",
+    actions: [
+      "ecr:DescribeRepositories",
+      "ecr:GetLifecyclePolicy",
+      "ecr:GetRepositoryPolicy",
+      "ecr:ListTagsForResource",
+      "ecr:TagResource",
+      "ecr:UntagResource",
+    ],
+    forbidden: [
+      "ecr:PutLifecyclePolicy",
+      "ecr:DeleteLifecyclePolicy",
+      "ecr:DeleteRepository",
+      "ecr:BatchDeleteImage",
+    ],
+  },
+  {
+    type: "AWS::Lambda::Function",
+    logicalId:
+      "BucketNotificationsHandler050a0587b7544547bf325f094a3db8347ECC3691",
+    arn: "arn:aws:lambda:us-east-1:111122223333:function:MarAssets-BucketNotificationsHandler050a0587b75445-eZpMKbH9TdKk",
+    unrelated:
+      "arn:aws:lambda:us-east-1:111122223333:function:MarAssets-Unrelated",
+    actions: [
+      "lambda:GetFunction",
+      "lambda:GetFunctionCodeSigningConfig",
+      "lambda:GetFunctionRecursionConfig",
+      "lambda:GetRuntimeManagementConfig",
+      "lambda:GetFunctionScalingConfig",
+      "lambda:ListTags",
+      "lambda:TagResource",
+      "lambda:UntagResource",
+    ],
+    forbidden: [
+      "lambda:UpdateFunctionCode",
+      "lambda:UpdateFunctionConfiguration",
+      "lambda:DeleteFunction",
+    ],
+  },
+])(
+  "$type assets tag updates have provider reads without unrelated access",
+  ({ type, logicalId, arn, unrelated, actions: required, forbidden }) => {
+    const { assets } = release();
+    expect(assets.Resources[logicalId].Type).toBe(type);
+    const deployment = deploymentStatements();
+    for (const action of required) {
+      expect({
+        type,
+        action,
+        allowed: permits(deployment, action, arn),
+      }).toEqual({ type, action, allowed: true });
+      expect(permits(deployment, action, unrelated)).toBe(false);
+      if (type !== "AWS::S3::Bucket") {
+        expect(
+          permits(
+            deployment,
+            action,
+            arn.replace("111122223333", "444455556666"),
+          ),
+        ).toBe(false);
+        expect(
+          permits(deployment, action, arn.replace("us-east-1", "us-west-2")),
+        ).toBe(false);
+      }
+    }
+    for (const action of forbidden)
+      expect(permits(deployment, action, arn)).toBe(false);
+    if (type === "AWS::S3::Bucket") {
+      for (const action of [
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:PutObject",
+        "s3:DeleteObject",
+      ])
+        expect(
+          permits(deployment, action, `${arn}/history/retained.json`),
+        ).toBe(false);
+    }
+  },
+);
+
+// Current changed application resources and independent provider contracts.
+// Physical IDs are observed examples; account/region match literal()'s fixture.
+test.each([
+  {
+    type: "AWS::EC2::SecurityGroup",
+    logicalId: "AuroraSgFE0A4948",
+    arn: "arn:aws:ec2:us-east-1:111122223333:security-group/sg-0765673bb16c1325c",
+    required: ["ec2:CreateTags", "ec2:DeleteTags"],
+    restricted: ["ec2:DeleteTags"],
+    forbidden: ["ec2:DeleteVpc"],
+  },
+  {
+    type: "AWS::EFS::AccessPoint",
+    logicalId: "AuthFsAntigravity032DDFA0",
+    arn: "arn:aws:elasticfilesystem:us-east-1:111122223333:access-point/fsap-09e0d6504a9d3037f",
+    required: [
+      "elasticfilesystem:DescribeAccessPoints",
+      "elasticfilesystem:ListTagsForResource",
+      "elasticfilesystem:TagResource",
+      "elasticfilesystem:UntagResource",
+    ],
+    restricted: [
+      "elasticfilesystem:TagResource",
+      "elasticfilesystem:UntagResource",
+    ],
+    forbidden: [
+      "elasticfilesystem:CreateAccessPoint",
+      "elasticfilesystem:DeleteAccessPoint",
+      "elasticfilesystem:ClientMount",
+      "elasticfilesystem:ClientWrite",
+      "elasticfilesystem:ClientRootAccess",
+      "elasticfilesystem:DeleteTags",
+    ],
+  },
+  {
+    type: "AWS::EFS::FileSystem",
+    logicalId: "AuthFs34580688",
+    arn: "arn:aws:elasticfilesystem:us-east-1:111122223333:file-system/fs-0ce7a461e75d76e22",
+    required: [
+      "elasticfilesystem:DescribeBackupPolicy",
+      "elasticfilesystem:DescribeFileSystemPolicy",
+      "elasticfilesystem:DescribeFileSystems",
+      "elasticfilesystem:DescribeLifecycleConfiguration",
+      "elasticfilesystem:DescribeReplicationConfigurations",
+      "elasticfilesystem:TagResource",
+      "elasticfilesystem:ListTagsForResource",
+      "elasticfilesystem:UntagResource",
+      "elasticfilesystem:DeleteTags",
+    ],
+    restricted: ["elasticfilesystem:DeleteTags"],
+    forbidden: [
+      "elasticfilesystem:DeleteFileSystem",
+      "elasticfilesystem:ClientMount",
+      "elasticfilesystem:ClientWrite",
+      "elasticfilesystem:ClientRootAccess",
+    ],
+  },
+])(
+  "$type application metadata satisfies current read/tag contracts",
+  ({ type, logicalId, arn, required, restricted, forbidden }) => {
+    const { application } = release();
+    expect(application.Resources[logicalId].Type).toBe(type);
+    const deployment = deploymentStatements();
+    const stack =
+      "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/native-stack-id";
+    const owned = { "aws:cloudformation:stack-id": stack };
+    for (const action of required) {
+      expect({
+        type,
+        action,
+        allowed: permits(deployment, action, arn, owned),
+      }).toEqual({ type, action, allowed: true });
+      expect(
+        permits(
+          deployment,
+          action,
+          arn.replace("111122223333", "444455556666"),
+          owned,
+        ),
+      ).toBe(false);
+      expect(
+        permits(
+          deployment,
+          action,
+          arn.replace("us-east-1", "us-west-2"),
+          owned,
+        ),
+      ).toBe(false);
+      expect(permits(deployment, action, "*")).toBe(false);
+    }
+    for (const action of restricted) {
+      expect(permits(deployment, action, arn)).toBe(false);
+      for (const foreignStack of [
+        stack.replace("MultiAgentReviewer/", "OtherApplication/"),
+        stack.replace("MultiAgentReviewer/", "MultiAgentReviewerUnrelated/"),
+        stack.replace("111122223333", "444455556666"),
+        stack.replace("us-east-1", "us-west-2"),
+      ])
+        expect(
+          permits(deployment, action, arn, {
+            "aws:cloudformation:stack-id": foreignStack,
+          }),
+        ).toBe(false);
+    }
+    if (type === "AWS::EFS::FileSystem")
+      for (const action of [
+        "elasticfilesystem:TagResource",
+        "elasticfilesystem:UntagResource",
+      ])
+        expect(permits(deployment, action, arn)).toBe(true); // Pre-existing grants stay unchanged.
+    for (const action of forbidden)
+      expect(permits(deployment, action, arn, owned)).toBe(false);
+    if (type === "AWS::EC2::SecurityGroup") {
+      expect(
+        permits(
+          deployment,
+          "ec2:DeleteTags",
+          "arn:aws:ec2:us-east-1:111122223333:vpc/vpc-06387dafad063def3",
+          owned,
+        ),
+      ).toBe(true);
+      expect(
+        permits(
+          deployment,
+          "ec2:DeleteTags",
+          "arn:aws:ec2:us-east-1:111122223333:vpc/vpc-06387dafad063def3",
+        ),
+      ).toBe(false);
+      expect(
+        permits(
+          deployment,
+          "ec2:DeleteTags",
+          "arn:aws:ec2:us-east-1:111122223333:vpc/vpc-06387dafad063def3",
+          {
+            "aws:cloudformation:stack-id": stack.replace(
+              "MultiAgentReviewer/",
+              "OtherApplication/",
+            ),
+          },
+        ),
+      ).toBe(false);
+      expect(
+        permits(
+          deployment,
+          "ec2:DeleteTags",
+          "arn:aws:ec2:us-east-1:111122223333:subnet/subnet-0123456789abcdef0",
+        ),
+      ).toBe(false);
+    }
+  },
+);
+
+test("unscopable deployment reads use explicit read-only exceptions", () => {
+  const { application } = release();
+  expect(application.Resources.AntigravityAuthTask91139B77.Type).toBe(
+    "AWS::ECS::TaskDefinition",
+  );
+  expect(application.Resources.AntigravityAuthTaskLogs96B88B0A.Type).toBe(
+    "AWS::Logs::LogGroup",
+  );
+  const deployment = deploymentStatements();
+  // Current AWS SAR has no resource types for these three API actions.
+  // DescribeSecurityGroups was already a global read; do not broaden it again.
+  for (const action of [
+    "logs:DescribeIndexPolicies",
+    "logs:DescribeResourcePolicies",
+    "ecs:DescribeTaskDefinition",
+    "ec2:DescribeSecurityGroups",
+  ])
+    expect({ action, allowed: permits(deployment, action, "*") }).toEqual({
+      action,
+      allowed: true,
+    });
+  for (const action of [
+    "ec2:DeleteTags",
+    "iam:ListRoleTags",
+    "elasticfilesystem:TagResource",
+    "elasticfilesystem:DeleteTags",
+    "elasticfilesystem:DeleteFileSystem",
+    "kms:DescribeKey",
+    "kms:Decrypt",
+  ])
+    expect(permits(deployment, action, "*")).toBe(false);
 });
 
 test("every actual application machine is covered by native observers, receipt events and guarded deployment", () => {

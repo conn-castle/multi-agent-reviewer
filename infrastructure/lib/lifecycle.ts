@@ -78,6 +78,10 @@ export class LifecycleStack extends cdk.Stack {
     const stackArns = ["MarAssets", "MultiAgentReviewer"].map((name) =>
       arn("cloudformation", `stack/${name}/*`),
     );
+    const applicationStackArn = arn(
+      "cloudformation",
+      `stack/${application.stackName}/*`,
+    );
     const appTables = arn(
       "dynamodb",
       "table/MultiAgentReviewer-ManagementAuth*",
@@ -887,6 +891,7 @@ export class LifecycleStack extends cdk.Stack {
         "iam:DeleteRolePolicy",
         "iam:GetRolePolicy",
         "iam:ListRolePolicies",
+        "iam:ListRoleTags",
         "iam:ListAttachedRolePolicies",
         "iam:AttachRolePolicy",
         "iam:DetachRolePolicy",
@@ -894,7 +899,10 @@ export class LifecycleStack extends cdk.Stack {
         "iam:UntagRole",
         "iam:PassRole",
       ],
-      [arn("iam", "role/MultiAgentReviewer-*")],
+      [
+        arn("iam", "role/MultiAgentReviewer-*"),
+        arn("iam", "role/MarAssets-BucketNotificationsHandler*"),
+      ],
     );
     allow(
       [
@@ -932,6 +940,20 @@ export class LifecycleStack extends cdk.Stack {
       [parameter("lifecycle/configuration-role")],
     );
     allow(["lambda:*"], [arn("lambda", "function:MultiAgentReviewer-*")]);
+    // Stack-tag updates also read/tag the assets notification handler.
+    allow(
+      [
+        "lambda:GetFunction",
+        "lambda:GetFunctionCodeSigningConfig",
+        "lambda:GetFunctionRecursionConfig",
+        "lambda:GetRuntimeManagementConfig",
+        "lambda:GetFunctionScalingConfig",
+        "lambda:ListTags",
+        "lambda:TagResource",
+        "lambda:UntagResource",
+      ],
+      [arn("lambda", "function:MarAssets-BucketNotificationsHandler*")],
+    );
     // CreateEventSourceMapping has no resource-level IAM support. The native
     // FunctionArn condition restricts creation to the actual app namespace.
     deploymentRole.addToPolicy(
@@ -1000,6 +1022,16 @@ export class LifecycleStack extends cdk.Stack {
     allow(
       [
         "s3:GetBucket*",
+        // CFN's read handler discovers metadata, including absent settings.
+        "s3:GetAccelerateConfiguration",
+        "s3:GetLifecycleConfiguration",
+        "s3:GetAnalyticsConfiguration",
+        "s3:GetEncryptionConfiguration",
+        "s3:GetInventoryConfiguration",
+        "s3:GetMetricsConfiguration",
+        "s3:GetReplicationConfiguration",
+        "s3:GetIntelligentTieringConfiguration",
+        "s3:ListTagsForResource",
         "s3:ListBucket",
         "s3:PutBucketPolicy",
         "s3:DeleteBucketPolicy",
@@ -1013,6 +1045,7 @@ export class LifecycleStack extends cdk.Stack {
     allow(
       [
         "ecr:DescribeRepositories",
+        "ecr:GetLifecyclePolicy",
         "ecr:GetRepositoryPolicy",
         "ecr:SetRepositoryPolicy",
         "ecr:PutImageScanningConfiguration",
@@ -1045,11 +1078,13 @@ export class LifecycleStack extends cdk.Stack {
         "ecs:List*",
         "events:List*",
         "logs:DescribeLogGroups",
+        "logs:DescribeIndexPolicies",
+        "logs:DescribeResourcePolicies",
+        "ecs:DescribeTaskDefinition",
       ],
       ["*"],
     );
-    // EC2 assigns resource IDs on creation; region plus stack ownership tags
-    // constrain later mutations to customer-owned MAR infrastructure.
+    // Preserve the existing EC2 mutation scope within this account and region.
     allow(
       [
         "ec2:CreateSecurityGroup",
@@ -1061,6 +1096,17 @@ export class LifecycleStack extends cdk.Stack {
         "ec2:DeleteSecurityGroup",
       ],
       [arn("ec2", "security-group/*"), arn("ec2", "vpc/*")],
+    );
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ec2:DeleteTags"],
+        resources: [arn("ec2", "security-group/*"), arn("ec2", "vpc/*")],
+        conditions: {
+          StringLike: {
+            "ec2:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
+          },
+        },
+      }),
     );
     allow(
       [
@@ -1077,11 +1123,44 @@ export class LifecycleStack extends cdk.Stack {
     allow(
       [
         "elasticfilesystem:Describe*",
+        "elasticfilesystem:ListTagsForResource",
         "elasticfilesystem:TagResource",
         "elasticfilesystem:UntagResource",
         "elasticfilesystem:PutFileSystemPolicy",
       ],
       [arn("elasticfilesystem", "file-system/*")],
+    );
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["elasticfilesystem:DeleteTags"],
+        resources: [arn("elasticfilesystem", "file-system/*")],
+        conditions: {
+          StringLike: {
+            "aws:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
+          },
+        },
+      }),
+    );
+    allow(
+      [
+        "elasticfilesystem:DescribeAccessPoints",
+        "elasticfilesystem:ListTagsForResource",
+      ],
+      [arn("elasticfilesystem", "access-point/*")],
+    );
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "elasticfilesystem:TagResource",
+          "elasticfilesystem:UntagResource",
+        ],
+        resources: [arn("elasticfilesystem", "access-point/*")],
+        conditions: {
+          StringLike: {
+            "aws:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
+          },
+        },
+      }),
     );
     deploymentRole.addToPolicy(
       new iam.PolicyStatement({
@@ -1110,10 +1189,7 @@ export class LifecycleStack extends cdk.Stack {
               ),
           },
           StringLike: {
-            "aws:ResourceTag/aws:cloudformation:stack-id": arn(
-              "cloudformation",
-              `stack/${application.stackName}/*`,
-            ),
+            "aws:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
           },
         },
       }),

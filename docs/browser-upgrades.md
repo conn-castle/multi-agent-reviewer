@@ -159,6 +159,19 @@ cannot replace current objects or overwrite SQL baselines, source inventory,
 controller plans or configuration copies. The controller code update preserves
 the existing role policies.
 
+Deployment permission fixes apply to newly synthesized lifecycle templates;
+controller code updates do not migrate an existing `DeploymentRole` policy.
+Before a normal upgrade, preflight that role against the source policy and
+correct missing `role/MarAssets-BucketNotificationsHandler*` scope and
+required application and assets metadata and tag permissions. Verify the
+application's existing CloudFormation stack-id ownership tag on EC2/EFS
+resources before correcting the new tag-mutation grants. Assets updates
+propagate stack tags to the notification IAM role even when the assets
+templates are unchanged. If this omission has already caused
+`UPDATE_ROLLBACK_FAILED`, correct the policy before `ContinueUpdateRollback`
+without resource skips, confirm `UPDATE_ROLLBACK_COMPLETE`, then use product
+**Resume update** with the original held backup.
+
 Recovery restores into separate resources, verifies history, artifacts, settings
 and provenance, and explicitly accounts for data newer than the backup. Never
 restore an older snapshot over the live lifecycle intent/control namespace,
