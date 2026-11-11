@@ -2,9 +2,9 @@
   "schema": 1,
   "providers": {
     "codex": {
-      "version": "0.167.1",
-      "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.167.1-linux-x64.tgz",
-      "sha256": "944cbabe58a2c599a30141bc0220c31963205c33e69b43b414dd5da6adaf957f",
+      "version": "0.167.2",
+      "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.167.2-linux-x64.tgz",
+      "sha256": "637bf17e7a3082b62f8cbd11ed1936601014af4dedac7ce78f8e3614c6e4adf6",
       "format": "tar.gz",
       "member": "package/vendor/x86_64-unknown-linux-musl/",
       "destination": "/opt/providers/codex/vendor",
@@ -15,7 +15,7 @@
       "max_download_bytes": 234881024,
       "max_extracted_bytes": 671088640,
       "max_files": 256,
-      "payload_sha256": "dd5bfdf19d794dcc6fb482d2d5a2d9fb31d11f6caa44b303bb72890d461e8a02"
+      "payload_sha256": "a9672d0fa0dd8fcf8cad136fa0d056b914bc046f5ac3d78f4a5cf390655af56b"
     },
     "claude": {
       "version": "2.1.322",
