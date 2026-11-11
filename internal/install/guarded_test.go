@@ -354,3 +354,177 @@ func findReleaseParameter(parameters []types.Parameter) int {
 	}
 	panic("fixture missing ReleaseID")
 }
+
+func TestExistingSecretUpdatesPreserveCredentials(t *testing.T) {
+	property := func(name string) types.ResourceChangeDetail {
+		return types.ResourceChangeDetail{
+			Target:     &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeProperties, Name: aws.String(name), RequiresRecreation: types.RequiresRecreationNever},
+			Evaluation: types.EvaluationTypeStatic, ChangeSource: types.ChangeSourceDirectModification,
+		}
+	}
+	generated := property("GenerateSecretString")
+	generated.Evaluation = types.EvaluationTypeDynamic
+	generated.Target.Path = aws.String("/Properties/GenerateSecretString/PasswordLength")
+	for _, tc := range []struct {
+		name    string
+		action  types.ChangeAction
+		scope   []types.ResourceAttribute
+		details []types.ResourceChangeDetail
+		allowed bool
+	}{
+		{name: "explicit value", details: []types.ResourceChangeDetail{property("SecretString")}},
+		{name: "generated value dependency", details: []types.ResourceChangeDetail{generated}},
+		{name: "metadata alongside credential change", details: []types.ResourceChangeDetail{property("Description"), property("SecretString")}},
+		{name: "properties without details", scope: []types.ResourceAttribute{types.ResourceAttributeProperties}},
+		{name: "missing target", details: []types.ResourceChangeDetail{{}}},
+		{name: "unnamed property", details: []types.ResourceChangeDetail{property("")}},
+		{name: "unexplained properties scope", scope: []types.ResourceAttribute{types.ResourceAttributeProperties}, details: []types.ResourceChangeDetail{{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeTags}}}},
+		{name: "no scope or details"},
+		{name: "tags scope", scope: []types.ResourceAttribute{types.ResourceAttributeTags}, allowed: true},
+		{name: "description tags and policies", scope: []types.ResourceAttribute{types.ResourceAttributeProperties, types.ResourceAttributeTags, types.ResourceAttributeDeletionPolicy, types.ResourceAttributeUpdateReplacePolicy}, details: []types.ResourceChangeDetail{
+			property("Description"),
+			{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeTags}},
+			{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeDeletionPolicy}},
+			{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeUpdateReplacePolicy}},
+		}, allowed: true},
+		{name: "initial explicit value", action: types.ChangeActionAdd, details: []types.ResourceChangeDetail{property("SecretString")}, allowed: true},
+		{name: "initial generated value", action: types.ChangeActionAdd, details: []types.ResourceChangeDetail{generated}, allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			action := tc.action
+			if action == "" {
+				action = types.ChangeActionModify
+			}
+			change := resourceChange("Credentials", "AWS::SecretsManager::Secret", action, types.ReplacementFalse)
+			change.ResourceChange.Scope = tc.scope
+			change.ResourceChange.Details = tc.details
+			t.Run("bootstrap completion", func(t *testing.T) {
+				f := newUpdateCloud()
+				// Keep the secret on a later page to exercise complete plan admission.
+				f.pages = append(f.pages, []types.Change{change})
+				_, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), testNew, true)
+				if tc.allowed {
+					if err != nil || f.executions != 1 || f.deletes != 0 {
+						t.Fatalf("safe secret update refused: err=%v execute=%d delete=%d", err, f.executions, f.deletes)
+					}
+					return
+				}
+				var typed *Error
+				if !errors.As(err, &typed) || typed.Reason != "change_set_unsafe" || f.executions != 0 || f.deletes != 1 {
+					t.Fatalf("unsafe secret update not refused and cleared: err=%v execute=%d delete=%d", err, f.executions, f.deletes)
+				}
+			})
+			t.Run("guarded update", func(t *testing.T) {
+				n := newGuardedNative()
+				p := prepareFixturePlan(t, n)
+				n.pages[p.AppChange] = append(n.pages[p.AppChange], []types.Change{change})
+				ready, err := InspectGuarded(context.Background(), n, &p)
+				if tc.allowed {
+					if err != nil || !ready {
+						t.Fatalf("safe secret update refused: ready=%v err=%v", ready, err)
+					}
+					for _, app := range []bool{false, true} {
+						if _, err := ExecuteGuarded(context.Background(), n, p, app); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if len(n.executed) != 2 {
+						t.Fatalf("safe update did not execute both stacks: %v", n.executed)
+					}
+					return
+				}
+				var typed *Error
+				if ready || !errors.As(err, &typed) || typed.Reason != "change_set_unsafe" {
+					t.Fatalf("unsafe secret update accepted: ready=%v err=%v", ready, err)
+				}
+				if _, err := ExecuteGuarded(context.Background(), n, p, false); err == nil || len(n.executed) != 0 {
+					t.Fatalf("unsafe app plan allowed execution: err=%v executed=%v", err, n.executed)
+				}
+			})
+		})
+	}
+}
+
+func TestGuardedUpdatesRefuseIndirectSecretWriters(t *testing.T) {
+	for _, kind := range []string{"AWS::SecretsManager::SecretTargetAttachment", "AWS::SecretsManager::RotationSchedule"} {
+		for _, action := range []types.ChangeAction{types.ChangeActionAdd, types.ChangeActionModify, types.ChangeActionRemove} {
+			t.Run(kind+"/"+string(action), func(t *testing.T) {
+				n := newGuardedNative()
+				p := prepareFixturePlan(t, n)
+				// A simultaneous Secret Add does not prove this writer targets it.
+				n.pages[p.AppChange] = append(n.pages[p.AppChange], []types.Change{
+					resourceChange("UnrelatedNewSecret", "AWS::SecretsManager::Secret", types.ChangeActionAdd, ""),
+					resourceChange("Writer", kind, action, types.ReplacementFalse),
+				})
+				ready, err := InspectGuarded(context.Background(), n, &p)
+				var typed *Error
+				if ready || !errors.As(err, &typed) || typed.Reason != "change_set_unsafe" {
+					t.Fatalf("writer admitted: ready=%v err=%v", ready, err)
+				}
+				if _, err := ExecuteGuarded(context.Background(), n, p, false); err == nil || len(n.executed) != 0 {
+					t.Fatalf("unsafe later-page writer allowed execution: err=%v executed=%v", err, n.executed)
+				}
+			})
+		}
+	}
+}
+
+func TestBootstrapCompletionProvisionsNewSecretsAndWritersOnlyWithExactInventory(t *testing.T) {
+	for _, kind := range []string{"AWS::SecretsManager::SecretTargetAttachment", "AWS::SecretsManager::RotationSchedule"} {
+		for _, scenario := range []string{"fresh", "existing secret in inventory", "foreign release", "completed installation", "modify writer", "credential change"} {
+			t.Run(kind+"/"+scenario, func(t *testing.T) {
+				f := newUpdateCloud()
+				writer := resourceChange("NewWriter", kind, types.ChangeActionAdd, "")
+				f.pages = append(f.pages, []types.Change{
+					resourceChange("NewDatabase", "AWS::RDS::DBCluster", types.ChangeActionAdd, ""),
+					resourceChange("NewSecret", "AWS::SecretsManager::Secret", types.ChangeActionAdd, ""), writer,
+				})
+				setup := f.bootstrap()
+				inventoryChecks := 0
+				f.inventory = func(context.Context) error { inventoryChecks++; return nil }
+				switch scenario {
+				case "existing secret in inventory":
+					resources := setup.resources.(*bootstrapResources)
+					resources.resources = append(resources.resources, types.StackResourceSummary{LogicalResourceId: aws.String("ExistingSecret"), ResourceType: aws.String("AWS::SecretsManager::Secret")})
+				case "foreign release":
+					f.stack.Parameters[0] = releaseParameter(testOther)
+				case "completed installation":
+					f.stack.Outputs = f.stack.Outputs[1:]
+				case "modify writer":
+					writer.ResourceChange.Action = types.ChangeActionModify
+					writer.ResourceChange.Replacement = types.ReplacementFalse
+				case "credential change":
+					change := resourceChange("ExistingSecret", "AWS::SecretsManager::Secret", types.ChangeActionModify, types.ReplacementFalse)
+					change.ResourceChange.Details = []types.ResourceChangeDetail{{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeProperties, Name: aws.String("SecretString")}}}
+					f.pages[1] = append(f.pages[1], change)
+				}
+				_, err := ensureStack(context.Background(), setup, updateInput(), testNew, true)
+				if scenario == "fresh" && kind == "AWS::SecretsManager::SecretTargetAttachment" {
+					if err != nil || f.executions != 1 || f.deletes != 0 || inventoryChecks != 1 || isBootstrap(f.stack) {
+						t.Fatalf("initial provisioning failed or bypassed inventory: err=%v execute=%d delete=%d inventory=%d", err, f.executions, f.deletes, inventoryChecks)
+					}
+					return
+				}
+				if scenario == "completed installation" {
+					if err != nil || f.executions != 0 || f.plan != nil {
+						t.Fatalf("completed same-release installation was mutated: err=%v execute=%d", err, f.executions)
+					}
+					return
+				}
+				if err == nil || f.executions != 0 {
+					t.Fatalf("unsafe setup executed: err=%v execute=%d", err, f.executions)
+				}
+				if scenario == "fresh" && kind == "AWS::SecretsManager::RotationSchedule" {
+					var typed *Error
+					if !errors.As(err, &typed) || typed.Reason != "change_set_unsafe" {
+						t.Fatalf("rotation was not refused by writer admission: %v", err)
+					}
+				}
+				// Foreign-release stacks are refused before planning.
+				if scenario != "foreign release" && f.deletes != 1 {
+					t.Fatalf("rejected executable setup plan retained: deletes=%d err=%v", f.deletes, err)
+				}
+			})
+		}
+	}
+}

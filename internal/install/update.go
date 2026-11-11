@@ -143,6 +143,12 @@ func updateParameters(previous, desired []types.Parameter) []types.Parameter {
 // resource changes; their release and template contracts are checked separately.
 // FAILED no-change plans require independent confirmation of the target.
 func safeChanges(changes []types.Change) error {
+	return safeSetupChanges(changes, false)
+}
+
+// Initial attachment Adds are allowed only on the endpoint-only bootstrap path,
+// whose exact-release inventory admission must still pass. Rotation is refused.
+func safeSetupChanges(changes []types.Change, bootstrapCompletion bool) error {
 	for _, change := range changes {
 		r := change.ResourceChange
 		if r == nil || !safeName(aws.ToString(r.ResourceType), 256) || !safeName(aws.ToString(r.LogicalResourceId), 256) || !safeName(string(r.Action), 64) {
@@ -162,6 +168,12 @@ func safeChanges(changes []types.Change) error {
 		if kind == "AWS::Lambda::Url" && r.Action == types.ChangeActionModify && !stableFunctionURL(r, changes) {
 			return fail("change_set_unsafe", fmt.Sprintf("update could change the Function URL configuration/identity (%s); a separately reviewed migration is required", name), nil)
 		}
+		if kind == "AWS::SecretsManager::RotationSchedule" || (kind == "AWS::SecretsManager::SecretTargetAttachment" && !(bootstrapCompletion && r.Action == types.ChangeActionAdd)) {
+			return fail("change_set_unsafe", fmt.Sprintf("update could write an existing secret through %s (%s); a separately reviewed migration is required", kind, name), nil)
+		}
+		if kind == "AWS::SecretsManager::Secret" && r.Action == types.ChangeActionModify && !preservesSecretValue(r) {
+			return fail("change_set_unsafe", fmt.Sprintf("update could change the existing secret value (%s); a separately reviewed migration is required", name), nil)
+		}
 		protected := kind == "AWS::StepFunctions::StateMachine" || kind == "AWS::CloudFormation::Stack" || kind == "AWS::SQS::Queue"
 		for _, prefix := range []string{"AWS::S3::", "AWS::ECR::", "AWS::RDS::", "AWS::EFS::", "AWS::DynamoDB::", "AWS::SecretsManager::", "AWS::SSM::"} {
 			protected = protected || strings.HasPrefix(kind, prefix)
@@ -174,6 +186,35 @@ func safeChanges(changes []types.Change) error {
 		}
 	}
 	return nil
+}
+
+// Secret value updates create a new version even without resource replacement.
+// Require enough detail to rule out credential changes; scope alone identifies
+// only resource attributes, not which properties will change.
+func preservesSecretValue(r *types.ResourceChange) bool {
+	if len(r.Details) == 0 && len(r.Scope) == 0 {
+		return false
+	}
+	properties := false
+	for _, detail := range r.Details {
+		if detail.Target == nil || detail.Target.Attribute == "" {
+			return false
+		}
+		if detail.Target.Attribute != types.ResourceAttributeProperties {
+			continue
+		}
+		properties = true
+		switch aws.ToString(detail.Target.Name) {
+		case "", "SecretString", "GenerateSecretString":
+			return false
+		}
+	}
+	for _, scope := range r.Scope {
+		if scope == types.ResourceAttributeProperties && !properties {
+			return false
+		}
+	}
+	return true
 }
 
 // CloudFormation marks a URL conditional when the referenced function's tags
@@ -213,6 +254,8 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	if !ok || (aws.ToString(input.TemplateBody) == "" && aws.ToString(input.TemplateURL) == "") {
 		return fail("update_template_missing", fmt.Sprintf("updating %s requires a complete release template and change-set support", label), nil)
 	}
+	bootstrap, setup := api.(*bootstrapCloud)
+	bootstrapCompletion := setup && aws.ToString(stack.StackName) == "MultiAgentReviewer" && isBootstrap(stack) && releaseID(stack) == id && bootstrap.release == id
 	// Stable for a retried plan, different after an intervening stack operation.
 	stamp := aws.ToTime(stack.CreationTime)
 	if stack.LastUpdatedTime != nil {
@@ -330,12 +373,11 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	}
 	if change.Status == types.ChangeSetStatusCreateComplete && executionObserved(change.ExecutionStatus) {
 		if !firstExecuting {
-			if err := safeChanges(changes); err != nil {
+			if err := safeSetupChanges(changes, bootstrapCompletion); err != nil {
 				return rejectPlan(err)
 			}
 			if aws.ToString(stack.StackName) == "MultiAgentReviewer" {
-				bootstrap, ok := api.(*bootstrapCloud)
-				if !ok {
+				if !setup {
 					return rejectPlan(fail("bootstrap_completion_unavailable", "application setup requires exact-release bootstrap validation", nil))
 				}
 				if err := bootstrap.validateCompletion(ctx, stack, id); err != nil {
@@ -348,7 +390,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	if change.Status != types.ChangeSetStatusCreateComplete || change.ExecutionStatus != types.ExecutionStatusAvailable {
 		return planFailure(fail("change_set_not_executable", fmt.Sprintf("update plan is not executable (%s/%s); inspect the current stack operation", statusLabel(types.StackStatus(change.Status)), statusLabel(types.StackStatus(change.ExecutionStatus))), nil))
 	}
-	if err = safeChanges(changes); err != nil {
+	if err = safeSetupChanges(changes, bootstrapCompletion); err != nil {
 		return rejectPlan(err)
 	}
 	// Refuse a plan if another operation changed the base stack while it built.
@@ -360,8 +402,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		return rejectPlan(fail("stack_changed_during_plan", "stack changed while preparing its update; rerun to inspect current state", nil))
 	}
 	if aws.ToString(stack.StackName) == "MultiAgentReviewer" {
-		bootstrap, ok := api.(*bootstrapCloud)
-		if !ok {
+		if !setup {
 			return rejectPlan(fail("bootstrap_completion_unavailable", "application setup requires exact-release bootstrap validation; use the guarded update process for installed releases", nil))
 		}
 		if err := bootstrap.validateCompletion(ctx, stack, id); err != nil {

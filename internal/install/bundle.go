@@ -101,6 +101,42 @@ func (b Bundle) validateTemplates() error {
 			}
 		}
 	}
+	return validateAttachmentSecrets(b.ApplicationTemplate, b.BootstrapTemplate)
+}
+
+// Local references prove new secrets on create; exact inventory does so on completion.
+// Inspect only template references, never secret values or native Add details.
+func validateAttachmentSecrets(application, bootstrap json.RawMessage) error {
+	var app, boot struct {
+		Resources map[string]struct {
+			Type       string
+			Properties map[string]json.RawMessage
+		}
+	}
+	if json.Unmarshal(application, &app) != nil || (len(bootstrap) > 0 && json.Unmarshal(bootstrap, &boot) != nil) {
+		return fail("release_invalid", "release secret attachment template structure is invalid", nil)
+	}
+	for id, resource := range boot.Resources {
+		if resource.Type == "AWS::SecretsManager::SecretTargetAttachment" || resource.Type == "AWS::SecretsManager::RotationSchedule" {
+			return fail("release_invalid", fmt.Sprintf("endpoint-only bootstrap must not contain secret writer %s (%s)", id, resource.Type), nil)
+		}
+	}
+	for id, resource := range app.Resources {
+		if resource.Type == "AWS::SecretsManager::RotationSchedule" {
+			return fail("release_invalid", fmt.Sprintf("release application contains unsupported rotation schedule %s", id), nil)
+		}
+		if resource.Type != "AWS::SecretsManager::SecretTargetAttachment" {
+			continue
+		}
+		var binding map[string]json.RawMessage
+		var secret string
+		if json.Unmarshal(resource.Properties["SecretId"], &binding) == nil && len(binding) == 1 && json.Unmarshal(binding["Ref"], &secret) == nil && secret != "" && app.Resources[secret].Type == "AWS::SecretsManager::Secret" {
+			if _, exists := boot.Resources[secret]; !exists {
+				continue
+			}
+		}
+		return fail("release_invalid", fmt.Sprintf("release attachment %s SecretId must be a direct Ref to an application Secret absent from bootstrap", id), nil)
+	}
 	return nil
 }
 

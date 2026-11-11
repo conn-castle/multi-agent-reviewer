@@ -258,3 +258,89 @@ func TestBrowserCompletionJoinPreservesEndpointsAndReportsRollback(t *testing.T)
 		})
 	}
 }
+
+func TestBrowserAttachmentTargetsMustBeNewApplicationSecrets(t *testing.T) {
+	for _, tc := range []struct {
+		name, bootstrapType, bootstrapWriter         string
+		binding                                      any
+		allowed, noBootstrap, noAttachment, rotation bool
+	}{
+		{name: "direct Ref to new secret", binding: map[string]any{"Ref": "NewSecret"}, allowed: true},
+		{name: "no bootstrap external attachment", binding: "external-secret", noBootstrap: true},
+		{name: "no bootstrap local new secret", binding: map[string]any{"Ref": "NewSecret"}, noBootstrap: true, allowed: true},
+		{name: "bootstrap external attachment only", bootstrapWriter: "AWS::SecretsManager::SecretTargetAttachment", noAttachment: true},
+		{name: "bootstrap rotation only", bootstrapWriter: "AWS::SecretsManager::RotationSchedule", noAttachment: true},
+		{name: "application rotation with bootstrap", rotation: true, noAttachment: true},
+		{name: "application rotation without bootstrap", rotation: true, noAttachment: true, noBootstrap: true},
+		{name: "external secret name", binding: "external-secret"},
+		{name: "parameter Ref", binding: map[string]any{"Ref": "GitHubAppId"}},
+		{name: "non-secret resource", binding: map[string]any{"Ref": "Task"}},
+		{name: "unproven intrinsic", binding: map[string]any{"Fn::GetAtt": []string{"NewSecret", "Arn"}}},
+		{name: "extra Ref keys", binding: map[string]any{"Ref": "NewSecret", "extra": "key"}},
+		{name: "missing SecretId"},
+		{name: "existing bootstrap secret", binding: map[string]any{"Ref": "NewSecret"}, bootstrapType: "AWS::SecretsManager::Secret"},
+		{name: "existing bootstrap logical ID", binding: map[string]any{"Ref": "NewSecret"}, bootstrapType: "AWS::S3::Bucket"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testBundle()
+			var app, boot map[string]any
+			if err := json.Unmarshal(b.ApplicationTemplate, &app); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(applicationTemplate(releaseParameters), &boot); err != nil {
+				t.Fatal(err)
+			}
+			resources := app["Resources"].(map[string]any)
+			resources["NewSecret"] = map[string]any{"Type": "AWS::SecretsManager::Secret"}
+			properties := map[string]any{}
+			if tc.binding != nil {
+				properties["SecretId"] = tc.binding
+			}
+			if !tc.noAttachment {
+				resources["NewAttachment"] = map[string]any{"Type": "AWS::SecretsManager::SecretTargetAttachment", "Properties": properties}
+			}
+			if tc.rotation {
+				resources["Rotation"] = map[string]any{"Type": "AWS::SecretsManager::RotationSchedule", "Properties": map[string]any{"SecretId": "external-secret"}}
+			}
+			if tc.bootstrapWriter != "" {
+				boot["Resources"].(map[string]any)["Writer"] = map[string]any{"Type": tc.bootstrapWriter, "Properties": map[string]any{"SecretId": "external-secret"}}
+			}
+			if tc.bootstrapType != "" {
+				boot["Resources"].(map[string]any)["NewSecret"] = map[string]any{"Type": tc.bootstrapType}
+			}
+			b.ApplicationTemplate, _ = json.Marshal(app)
+			if !tc.noBootstrap {
+				b.BootstrapTemplate, _ = json.Marshal(boot)
+			}
+			if tc.bootstrapType != "" {
+				// This inventory is legitimate; only the attachment target proof fails.
+				f := newUpdateCloud()
+				setup := f.bootstrap()
+				setup.template = b.BootstrapTemplate
+				setup.resources = &bootstrapResources{resources: []cfntypes.StackResourceSummary{
+					{LogicalResourceId: aws.String("Task"), ResourceType: aws.String("AWS::ECS::TaskDefinition")},
+					{LogicalResourceId: aws.String("NewSecret"), ResourceType: aws.String(tc.bootstrapType)},
+				}}
+				if err := setup.validateCompletion(context.Background(), f.stack, testNew); err != nil {
+					t.Fatalf("declared bootstrap inventory rejected: %v", err)
+				}
+			}
+			raw, _ := json.Marshal(b)
+			_, decodeErr := DecodeBundle(raw)
+			requests := 0
+			useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				http.Error(w, "stop at first local AWS request", http.StatusBadRequest)
+			}))
+			err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, tc.bootstrapWriter != "")
+			var typed *Error
+			if tc.allowed {
+				if decodeErr != nil || requests == 0 || errors.As(err, &typed) && typed.Reason == "release_invalid" {
+					t.Fatalf("valid attachment rejected before AWS boundary: decode=%v browser=%v requests=%d", decodeErr, err, requests)
+				}
+			} else if !errors.As(decodeErr, &typed) || typed.Reason != "release_invalid" || !errors.As(err, &typed) || typed.Reason != "release_invalid" || requests != 0 {
+				t.Fatalf("unproven attachment reached AWS: decode=%v browser=%v requests=%d", decodeErr, err, requests)
+			}
+		})
+	}
+}
