@@ -6,6 +6,16 @@ and retained recovery callbacks automatically. Existing installations are not
 adopted, reset or retrofitted by this feature. Initial enablement of an older
 installation is a separately authorized operation.
 
+Release bundles require a `ReleaseID` parameter (a lowercase SHA-256 identity)
+and an output that references that parameter in each included application,
+assets, bootstrap and lifecycle template. Stable CloudFormation parameters
+identify the deployed release on each stack; stack tags stay unchanged across
+updates. Bootstrap and its completed application share the same release ID;
+`InstallPhase` identifies the bootstrap phase. The lifecycle binding records
+the last verified installation, while an operation records its desired target.
+Older alpha stacks without this contract require separately qualified owner
+adoption. Updating source does not update an older release's pinned worker.
+
 The MAR account installation entry reports the installed and available versions
 last received from customer AWS and has one **Open update** link. The customer
 review dashboard reports current update status and links to that same persistent

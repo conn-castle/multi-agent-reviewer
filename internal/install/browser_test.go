@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
@@ -16,26 +18,26 @@ import (
 
 func TestBootstrapCompletionRequiresExactOwnedInventory(t *testing.T) {
 	f := &bootstrapResources{}
-	stack := &cfntypes.Stack{Tags: []cfntypes.Tag{{Key: aws.String("mar:release-id"), Value: aws.String("release-bootstrap")}}}
+	stack := &cfntypes.Stack{Parameters: []cfntypes.Parameter{releaseParameter(testNew)}, Outputs: []cfntypes.Output{{OutputKey: aws.String("InstallPhase"), OutputValue: aws.String("bootstrap")}}}
 	f.resources = []cfntypes.StackResourceSummary{{LogicalResourceId: aws.String("Management1234ABCD"), ResourceType: aws.String("AWS::Lambda::Function")}, {LogicalResourceId: aws.String("ManagementFunctionUrl1234ABCD"), ResourceType: aws.String("AWS::Lambda::Url")}}
 	raw, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Management1234ABCD": map[string]string{"Type": "AWS::Lambda::Function"}, "ManagementFunctionUrl1234ABCD": map[string]string{"Type": "AWS::Lambda::Url"}}})
-	c := &bootstrapCloud{resources: f, release: "release", template: raw}
+	c := &bootstrapCloud{resources: f, release: testNew, template: raw}
 	if err := c.validateCompletion(context.Background(), stack, "other"); err == nil {
 		t.Fatal("cross-release bootstrap completion accepted")
 	}
 	f.resources = append(f.resources, cfntypes.StackResourceSummary{LogicalResourceId: aws.String("ReviewMachine1234ABCD"), ResourceType: aws.String("AWS::StepFunctions::StateMachine")})
-	if err := c.validateCompletion(context.Background(), stack, "release"); err == nil {
+	if err := c.validateCompletion(context.Background(), stack, testNew); err == nil {
 		t.Fatal("unexpected workflow accepted as bootstrap")
 	}
 	f.resources = f.resources[:2]
-	if err := c.validateCompletion(context.Background(), stack, "release"); err != nil {
+	if err := c.validateCompletion(context.Background(), stack, testNew); err != nil {
 		t.Fatal(err)
 	}
 }
 func TestBrowserBootstrapAcknowledgesAssetIAMResources(t *testing.T) {
 	b := testBundle()
 	b.BootstrapTemplate = b.ApplicationTemplate
-	b.AssetsTemplate = []byte(`{"Resources":{"Role":{"Type":"AWS::IAM::Role","Properties":{"AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}}}}}`)
+	b.AssetsTemplate = []byte(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Role":{"Type":"AWS::IAM::Role","Properties":{"AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}}}}}`)
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets}
 	var capabilities []string
 	useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,10 +67,22 @@ func TestBrowserBootstrapAcknowledgesAssetIAMResources(t *testing.T) {
 }
 
 func TestBrowserSetupResumesExactReleaseWithoutCreatingResources(t *testing.T) {
-	for _, bootstrap := range []bool{true, false} {
-		t.Run(fmt.Sprintf("bootstrap=%t", bootstrap), func(t *testing.T) {
+	useFastStackPoll(t)
+	for _, test := range []struct {
+		name                         string
+		bootstrap, creating, foreign bool
+		finalPhase, wantReason       string
+	}{
+		{name: "bootstrap creation without outputs", bootstrap: true, creating: true, finalPhase: "bootstrap"},
+		{name: "completed application"},
+		{name: "application appears after inspection", wantReason: "bootstrap_baseline_missing"},
+		{name: "creation ends in wrong phase", bootstrap: true, creating: true, wantReason: "bootstrap_outputs_missing"},
+		{name: "another release creating", bootstrap: true, creating: true, foreign: true, finalPhase: "bootstrap", wantReason: "stack_create_other_release"},
+		{name: "completed application cannot downgrade", bootstrap: true, wantReason: "bootstrap_existing_installation"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			b := testBundle()
-			b.BootstrapTemplate = []byte(`{"Resources":{"Management":{"Type":"AWS::Lambda::Function"}}}`)
+			b.BootstrapTemplate = b.ApplicationTemplate
 			cloud := &fakeAWS{t: t, calls: map[string]int{}}
 			appReads := 0
 			useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,27 +98,48 @@ func TestBrowserSetupResumesExactReleaseWithoutCreatingResources(t *testing.T) {
 				params := ""
 				if !asset {
 					stackName = "MultiAgentReviewer"
-					if bootstrap {
-						id += "-bootstrap"
-					}
 					appReads++
-					if bootstrap && appReads < 4 {
-						status = "CREATE_IN_PROGRESS"
+					if test.name == "application appears after inspection" && appReads == 1 {
+						cloud.ServeHTTP(w, r)
+						return
 					}
-					outputs = map[string]string{"ManagementUrl": "https://customer.example/", "WebhookUrl": "https://webhook.example/", "InstallPhase": "bootstrap", "FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:fixture"}
-					params = `<Parameters><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters>`
+					if test.foreign {
+						id = testOther
+					}
+					outputs = map[string]string{"ManagementUrl": "https://customer.example/", "WebhookUrl": "https://webhook.example/", "ManagementAuthTable": "auth-table", "FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:fixture"}
+					if test.finalPhase != "" {
+						outputs["InstallPhase"] = test.finalPhase
+					}
+					if test.creating && appReads < 5 {
+						status, outputs = "CREATE_IN_PROGRESS", nil
+					}
+					params = `<member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member>`
 				}
+				params = fmt.Sprintf(`<Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member>%s</Parameters>`, id, params)
 				w.Header().Set("Content-Type", "text/xml")
-				fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>%s</StackStatus><CreationTime>2026-10-16T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags>%s<Outputs>`, stackName, stackName, status, id, params)
+				fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>%s</StackStatus><CreationTime>2026-10-16T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags>%s<Outputs>`, stackName, stackName, status, b.ID(), params)
 				for key, value := range outputs {
 					fmt.Fprintf(w, "<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>", key, value)
 				}
 				fmt.Fprint(w, `</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`)
 			}))
-			if err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, bootstrap); err != nil {
-				t.Fatal(err)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err := BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, test.bootstrap)
+			if test.wantReason == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if test.creating && appReads < 5 {
+					t.Fatal("claimed bootstrap before its stable outputs were available")
+				}
+			} else {
+				var detail *Error
+				if !errors.As(err, &detail) || detail.Reason != test.wantReason {
+					t.Fatalf("got %v, want %s", err, test.wantReason)
+				}
 			}
-			for _, mutation := range []string{"CreateStack", "PutObject", "GetAuthorizationToken"} {
+			for _, mutation := range []string{"CreateStack", "PutObject", "GetAuthorizationToken", "CreateChangeSet", "ExecuteChangeSet"} {
 				if cloud.calls[mutation] != 0 {
 					t.Fatalf("joining bootstrap repeated work: %s", mutation)
 				}
@@ -114,10 +149,10 @@ func TestBrowserSetupResumesExactReleaseWithoutCreatingResources(t *testing.T) {
 }
 
 func TestBrowserCompletionRejectsCompleteInstallationWithoutLegacyFallback(t *testing.T) {
-	c := &bootstrapCloud{release: "release"}
+	c := &bootstrapCloud{release: testNew}
 	for _, id := range []string{"release", "another", "another-bootstrap"} {
 		stack := &cfntypes.Stack{Tags: []cfntypes.Tag{{Key: aws.String("mar:release-id"), Value: aws.String(id)}}}
-		if err := c.validateCompletion(context.Background(), stack, "release"); err == nil {
+		if err := c.validateCompletion(context.Background(), stack, testNew); err == nil {
 			t.Fatalf("non-bootstrap release %s accepted as setup completion", id)
 		}
 	}
@@ -135,4 +170,91 @@ func (f *bootstrapResources) ListStackResources(ctx context.Context, _ *cloudfor
 		}
 	}
 	return &cloudformation.ListStackResourcesOutput{StackResourceSummaries: f.resources}, nil
+}
+
+func TestBrowserCompletionJoinPreservesEndpointsAndReportsRollback(t *testing.T) {
+	for _, scenario := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable", "rollback", "early rollback", "early drift", "output-free", "failed join", "early failed join", "stable"} {
+		t.Run(scenario, func(t *testing.T) {
+			useFastStackPoll(t)
+			b := testBundle()
+			b.BootstrapTemplate = b.ApplicationTemplate
+			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, createdRelease: b.ID(), applicationRelease: b.ID(), applicationTemplateURL: "https://bucket/bootstrap.json", applicationParameters: map[string]string{"ArtifactsBucket": "bucket", "ImageRepositoryName": "images"}}
+			reads := 0
+			useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.ParseForm()
+				action := r.Form.Get("Action")
+				if action == "DescribeChangeSet" {
+					fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><ChangeSetId>native-completion</ChangeSetId><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/1</StackId><Status>CREATE_COMPLETE</Status><ExecutionStatus>EXECUTE_IN_PROGRESS</ExecutionStatus><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags></DescribeChangeSetResult></DescribeChangeSetResponse>`, b.ID())
+					return
+				}
+				if action == "DescribeStacks" && strings.Contains(r.Form.Get("StackName"), "MultiAgentReviewer") {
+					reads++
+					rec := httptest.NewRecorder()
+					cloud.ServeHTTP(rec, r)
+					text := strings.Replace(rec.Body.String(), "</Outputs>", "<member><OutputKey>ReleaseID</OutputKey><OutputValue>"+b.ID()+"</OutputValue></member></Outputs>", 1)
+					if scenario == "output-free" && reads < 5 {
+						a, z := strings.Index(text, "<Outputs>"), strings.Index(text, "</Outputs>")
+						text = text[:a] + "<Outputs>" + text[z:]
+					}
+					if scenario == "early drift" && reads >= 4 {
+						text = strings.ReplaceAll(text, "https://workspace.example", "https://changed.example")
+					}
+					if reads < 5 && !((scenario == "early rollback" || scenario == "early failed join") && reads >= func() int {
+						if scenario == "early failed join" {
+							return 2
+						}
+						return 3
+					}()) {
+						text = strings.Replace(text, "<StackStatus>CREATE_COMPLETE</StackStatus>", "<StackStatus>UPDATE_IN_PROGRESS</StackStatus><ChangeSetId>native-completion</ChangeSetId>", 1)
+					} else if scenario == "failed join" || scenario == "early failed join" {
+						text = strings.Replace(text, "<StackStatus>CREATE_COMPLETE</StackStatus>", "<StackStatus>UPDATE_ROLLBACK_FAILED</StackStatus>", 1)
+					} else if scenario == "rollback" || scenario == "early rollback" {
+						text = strings.Replace(text, "<StackStatus>CREATE_COMPLETE</StackStatus>", "<StackStatus>UPDATE_ROLLBACK_COMPLETE</StackStatus>", 1)
+					} else {
+						text = strings.Replace(text, "<StackStatus>CREATE_COMPLETE</StackStatus>", "<StackStatus>UPDATE_COMPLETE</StackStatus>", 1)
+						text = strings.ReplaceAll(text, "<OutputValue>bootstrap</OutputValue>", "<OutputValue>complete</OutputValue>")
+						if scenario != "stable" && scenario != "early drift" && scenario != "output-free" {
+							start := strings.Index(text, "<OutputKey>"+scenario+"</OutputKey>")
+							if start < 0 {
+								t.Fatalf("fixture missing %s output", scenario)
+							}
+							at := start + strings.Index(text[start:], "<OutputValue>") + len("<OutputValue>")
+							end := at + strings.Index(text[at:], "</OutputValue>")
+							text = text[:at] + "changed-permanent-binding" + text[end:]
+						}
+					}
+					w.Header().Set("Content-Type", "text/xml")
+					fmt.Fprint(w, text)
+					return
+				}
+				cloud.ServeHTTP(w, r)
+			}))
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, false)
+			want := "bootstrap_endpoint_changed"
+			if scenario == "rollback" || scenario == "early rollback" {
+				want = "stack_rolled_back"
+			}
+			if scenario == "output-free" {
+				want = "bootstrap_baseline_missing"
+			}
+			if scenario == "failed join" || scenario == "early failed join" {
+				want = "stack_failed_state"
+			}
+			var typed *Error
+			if scenario == "stable" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.As(err, &typed) || typed.Reason != want {
+				t.Fatalf("join must report %s: %v", want, err)
+			}
+			for _, mutation := range []string{"CreateChangeSet", "ExecuteChangeSet", "PutObject", "GetAuthorizationToken"} {
+				if cloud.calls[mutation] != 0 {
+					t.Fatalf("join silently retried/mutated: %v", cloud.calls)
+				}
+			}
+		})
+	}
 }

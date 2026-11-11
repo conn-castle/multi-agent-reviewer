@@ -193,7 +193,7 @@ func newPreparationReviewFixture(t *testing.T) *preparationReviewFixture {
 			fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries/></ListStackResourcesResult></ListStackResourcesResponse>`)
 			return
 		}
-		fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackId>%s</StackId><StackName>%s</StackName><CreationTime>2026-10-01T00:00:00Z</CreationTime><StackStatus>UPDATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags><Outputs><member><OutputKey>RepositoryUri</OutputKey><OutputValue>111122223333.dkr.ecr.us-east-1.amazonaws.com/images</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, id, id, strings.Repeat("c", 64))
+		fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackId>%s</StackId><StackName>%s</StackName><CreationTime>2026-10-01T00:00:00Z</CreationTime><StackStatus>UPDATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Outputs><member><OutputKey>RepositoryUri</OutputKey><OutputValue>111122223333.dkr.ecr.us-east-1.amazonaws.com/images</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, id, id, strings.Repeat("c", 64))
 	}))
 	t.Cleanup(sourceServer.Close)
 	target := fixtureCandidate()

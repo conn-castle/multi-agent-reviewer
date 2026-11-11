@@ -40,15 +40,19 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return b, fail("release_invalid", "release is not valid JSON", err)
 	}
+	return b, b.validate()
+}
+
+func (b Bundle) validate() error {
 	if !versionPattern.MatchString(b.Version) || len(b.Images) != len(Targets) {
-		return b, fail("release_invalid", fmt.Sprintf("release must have a version and exactly %d images", len(Targets)), nil)
+		return fail("release_invalid", fmt.Sprintf("release must have a version and exactly %d images", len(Targets)), nil)
 	}
 	if err := b.NativeTools.Validate(); err != nil || !digestPattern.MatchString("sha256:"+b.NativeWorkerSHA) || b.NativeRecipe != b.NativeTools.ID() || len(b.PreparedImages) != len(NativeTargets) {
-		return b, fail("release_invalid", "release requires complete native inputs, recipe identity and prepared image pins", err)
+		return fail("release_invalid", "release requires complete native inputs, recipe identity and prepared image pins", err)
 	}
 	for _, target := range NativeTargets {
 		if !digestPattern.MatchString(b.PreparedImages[target]) {
-			return b, fail("release_invalid", "release prepared image pin is invalid", nil)
+			return fail("release_invalid", "release prepared image pin is invalid", nil)
 		}
 	}
 	alias := ""
@@ -56,10 +60,17 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 		source := b.Images[target]
 		publicAlias, ok := publicImageAlias(source, target)
 		if !ok || (alias != "" && alias != publicAlias) {
-			return b, fail("release_invalid", fmt.Sprintf("release image %s must be canonical public.ecr.aws/<alias>/mar/%s@sha256:<digest> with one shared alias; old releases require an operator-reviewed restart/migration", target, target), nil)
+			return fail("release_invalid", fmt.Sprintf("release image %s must be canonical public.ecr.aws/<alias>/mar/%s@sha256:<digest> with one shared alias; old releases require an operator-reviewed restart/migration", target, target), nil)
 		}
 		alias = publicAlias
 	}
+	if err := b.validateTemplates(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b Bundle) validateTemplates() error {
 	templates := map[string]json.RawMessage{"assets": b.AssetsTemplate, "application": b.ApplicationTemplate}
 	if len(b.LifecycleTemplate) > 0 {
 		templates["lifecycle"] = b.LifecycleTemplate
@@ -68,9 +79,12 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 		templates["bootstrap"] = b.BootstrapTemplate
 	}
 	for label, raw := range templates {
+		if err := validateReleaseContract(raw); err != nil {
+			return fail("release_invalid", fmt.Sprintf("release %s template has an invalid ReleaseID contract", label), err)
+		}
 		var t struct{ Resources map[string]json.RawMessage }
 		if json.Unmarshal(raw, &t) != nil || len(t.Resources) == 0 {
-			return b, fail("release_invalid", fmt.Sprintf("release has no valid %s CloudFormation template", label), nil)
+			return fail("release_invalid", fmt.Sprintf("release has no valid %s CloudFormation template", label), nil)
 		}
 	}
 	// BrowserPhase submits these parameter names; a template that does not declare
@@ -83,11 +97,11 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 		_ = json.Unmarshal(templates[label], &application)
 		for _, key := range applicationParameterKeys() {
 			if _, ok := application.Parameters[key]; !ok {
-				return b, fail("release_invalid", fmt.Sprintf("release %s template does not declare the %s parameter", label, key), nil)
+				return fail("release_invalid", fmt.Sprintf("release %s template does not declare the %s parameter", label, key), nil)
 			}
 		}
 	}
-	return b, nil
+	return nil
 }
 
 // publicImageAlias accepts only the exact public.ecr.aws/<alias>/mar/<target>
@@ -121,7 +135,7 @@ func digestParameter(target string) string {
 // applicationParameterKeys lists every parameter BrowserPhase or GitHub connect
 // submits to the application stack.
 func applicationParameterKeys() []string {
-	keys := []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"}
+	keys := []string{"ReleaseID", "ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"}
 	for _, target := range Targets {
 		keys = append(keys, digestParameter(target))
 	}
@@ -149,4 +163,26 @@ func (b Bundle) DeploymentDigest(target string) string {
 	}
 	_, digest, _ := strings.Cut(b.Images[target], "@")
 	return digest
+}
+
+// A referenced output makes a parameter-only release change executable without
+// propagating release identity into resource properties or tags.
+func validateReleaseContract(raw []byte) error {
+	var template struct {
+		Parameters map[string]map[string]json.RawMessage
+		Outputs    map[string]map[string]json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &template); err != nil {
+		return err
+	}
+	p := template.Parameters["ReleaseID"]
+	if string(p["Type"]) != `"String"` || string(p["AllowedPattern"]) != `"[a-f0-9]{64}"` || p["Default"] != nil || p["NoEcho"] != nil {
+		return fmt.Errorf("ReleaseID must be a required String with AllowedPattern [a-f0-9]{64}")
+	}
+	output := template.Outputs["ReleaseID"]
+	var ref map[string]string
+	if len(output) != 1 || json.Unmarshal(output["Value"], &ref) != nil || len(ref) != 1 || ref["Ref"] != "ReleaseID" {
+		return fmt.Errorf("ReleaseID output must be exactly Value: Ref: ReleaseID")
+	}
+	return nil
 }

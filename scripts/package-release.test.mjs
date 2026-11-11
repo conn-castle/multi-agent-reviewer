@@ -238,6 +238,14 @@ test("packages browser metadata and matching checksums without public CLI archiv
   assert.equal(bundle.version, "v1.2.3");
   assert.deepEqual(bundle.images, valid);
   assert.ok(bundle.assets_template.Resources, "assets template");
+  for (const name of ["assets_template", "application_template", "bootstrap_template", "lifecycle_template"]) {
+    const template = bundle[name];
+    assert.deepEqual(template.Parameters.ReleaseID, {Type: "String", AllowedPattern: "[a-f0-9]{64}"}, name);
+    assert.deepEqual(template.Outputs.ReleaseID, {Value: {Ref: "ReleaseID"}}, name);
+    for (const resource of Object.values(template.Resources)) {
+      assert.equal(JSON.stringify(resource).includes('"Ref":"ReleaseID"'), false, `${name}: release identity propagated to resource`);
+    }
+  }
   assert.doesNotThrow(() => checkImageParameters(bundle.application_template));
   // The installer role can create every managed policy the synthesized stack declares.
   const starter = browserStarter();

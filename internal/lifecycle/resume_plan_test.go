@@ -36,11 +36,16 @@ func resumeCloudAPI(t *testing.T, bundle install.Bundle) (*cloudformation.Client
 		id := r.Form.Get("StackName")
 		switch action := r.Form.Get("Action"); action {
 		case "DescribeStacks":
-			bindings := `<Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>history-bucket</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs>`
+			bindings := `<Parameters></Parameters><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>history-bucket</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs>`
 			if id == "app" {
 				bindings = `<Parameters><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>history-bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters>`
 			}
-			fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackId>%s</StackId><StackName>%s</StackName><CreationTime>2026-10-01T00:00:00Z</CreationTime><StackStatus>UPDATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>source-release</Value></member></Tags>%s</member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, id, id, bindings)
+			release := strings.Repeat("c", 64)
+			if id == "assets" {
+				release = bundle.ID()
+			}
+			bindings = strings.Replace(bindings, "<Parameters>", "<Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>"+release+"</ParameterValue></member>", 1)
+			fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackId>%s</StackId><StackName>%s</StackName><CreationTime>2026-10-01T00:00:00Z</CreationTime><StackStatus>UPDATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags>%s</member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, id, id, bindings)
 		case "ListStackResources":
 			fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries><member><LogicalResourceId>History</LogicalResourceId><ResourceType>AWS::DynamoDB::Table</ResourceType><PhysicalResourceId>retained-history</PhysicalResourceId></member></StackResourceSummaries></ListStackResourcesResult></ListStackResourcesResponse>`)
 		case "GetTemplate":
@@ -53,9 +58,9 @@ func resumeCloudAPI(t *testing.T, bundle install.Bundle) (*cloudformation.Client
 			name := r.Form.Get("ChangeSetName")
 			status := `<Status>CREATE_COMPLETE</Status><ExecutionStatus>AVAILABLE</ExecutionStatus><Changes><member><ResourceChange><Action>Modify</Action><LogicalResourceId>Task</LogicalResourceId><ResourceType>AWS::ECS::TaskDefinition</ResourceType><Replacement>True</Replacement></ResourceChange></member></Changes>`
 			if name == "mar-"+oldOperation+"-assets" {
-				status = `<Status>FAILED</Status><StatusReason>No updates are to be performed</StatusReason>`
+				status = `<Status>FAILED</Status><ExecutionStatus>UNAVAILABLE</ExecutionStatus><StatusReason>No updates are to be performed</StatusReason>`
 			}
-			fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><StackId>%s</StackId><ChangeSetId>native-%s</ChangeSetId><Tags><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags>%s</DescribeChangeSetResult></DescribeChangeSetResponse>`, id, name, bundle.ID(), status)
+			fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><StackId>%s</StackId><ChangeSetId>native-%s</ChangeSetId><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters>%s</DescribeChangeSetResult></DescribeChangeSetResponse>`, id, name, bundle.ID(), status)
 		case "ExecuteChangeSet":
 			observed.executions.Add(1)
 			fmt.Fprint(w, `<ExecuteChangeSetResponse><ExecuteChangeSetResult/></ExecuteChangeSetResponse>`)

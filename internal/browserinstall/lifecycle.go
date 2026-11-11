@@ -59,6 +59,9 @@ func bindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 	if e != nil {
 		return e
 	}
+	if app.Release != b.ID() || assets.Release != b.ID() {
+		return errors.New("lifecycle source does not match this setup release")
+	}
 	appID, installation := int64(0), int64(0)
 	for _, v := range app.Parameters {
 		switch aws.ToString(v.ParameterKey) {
@@ -71,6 +74,24 @@ func bindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 	binding := lifecycle.Binding{OwnerLogin: oauth.Owner.Login, ControllerDigest: controls.ControllerDigest, RecoveryOrigin: strings.TrimRight(controls.RecoveryURL, "/"), Setup: !ready, ReplayFunction: controls.Replay, Account: strings.Split(app.ID, ":")[4], Region: cfg.Region, OwnerID: oauth.Owner.ID, AppID: appID, InstallationID: installation, AppStack: app.ID, AssetsStack: assets.ID, AppRevision: app.Revision, AssetsRevision: assets.Revision, Origin: strings.TrimRight(controls.URL, "/"), ManagementOrigin: strings.TrimRight(app.Outputs["ManagementUrl"], "/"), WebhookOrigin: strings.TrimRight(app.Outputs["WebhookUrl"], "/"), Installed: b.ID(), Version: b.Version, AppTable: app.Outputs["ManagementAuthTable"]}
 	store := lifecycle.Store{API: dynamodb.NewFromConfig(cfg), Table: controls.Table}
 	if ready {
+		prior, e := store.Read(ctx)
+		if e != nil {
+			return e
+		}
+		if prior.Binding.AppStack != binding.AppStack || prior.Binding.OwnerID != binding.OwnerID || prior.Binding.AppID != binding.AppID || prior.Binding.InstallationID != binding.InstallationID || prior.Binding.ManagementOrigin == "" || prior.Binding.ManagementOrigin != binding.ManagementOrigin || prior.Binding.WebhookOrigin == "" || prior.Binding.WebhookOrigin != binding.WebhookOrigin || prior.Binding.AppTable == "" || prior.Binding.AppTable != binding.AppTable {
+			return errors.New("lifecycle initial binding changed before setup completion")
+		}
+		if !prior.Binding.Setup {
+			binding.Schema = prior.Binding.Schema
+			binding.ControllerDigest = prior.Binding.ControllerDigest
+			if binding.Schema == "" || binding != prior.Binding {
+				return errors.New("retained completed lifecycle binding does not match this setup")
+			}
+			return nil
+		}
+		if prior.Operation != nil {
+			return errors.New("lifecycle operation changed before setup completion")
+		}
 		cache := lifecycle.Cache{API: s3.NewFromConfig(cfg), Bucket: controls.Cache, KeyARN: controls.Key, Account: binding.Account}
 		key := app.Outputs["LifecycleSchemaReceipt"]
 		if key == "" {
@@ -85,13 +106,7 @@ func bindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 			return errors.New("fresh installation schema/fixture verification is incomplete")
 		}
 		binding.Schema = receipt.Baseline.Schema
-		prior, e := store.Read(ctx)
-		if e != nil {
-			return e
-		}
-		if prior.Binding.AppStack != binding.AppStack || prior.Binding.OwnerID != binding.OwnerID || prior.Binding.AppID != binding.AppID || prior.Binding.InstallationID != binding.InstallationID || prior.Operation != nil {
-			return errors.New("lifecycle initial binding changed before setup completion")
-		}
+
 		next := prior
 		next.Binding = binding
 		next.AdmissionOpen = true
@@ -99,8 +114,23 @@ func bindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 		next.AdmissionEpoch = 1
 		return store.Save(ctx, prior, next)
 	}
-	if e = store.Initialize(ctx, binding); e != nil {
-		return e
+	prior, e := store.Read(ctx)
+	if e == nil && !prior.Binding.Setup {
+		// A GitHub retry must only validate completed setup. Keep the verified
+		// schema and controller pin, and never rewrite gates or operation history.
+		binding.Setup = false
+		binding.Schema = prior.Binding.Schema
+		binding.ControllerDigest = prior.Binding.ControllerDigest
+		if binding.Schema == "" || binding != prior.Binding {
+			return errors.New("retained completed lifecycle binding does not match this setup")
+		}
+	} else {
+		if e != nil && !errors.Is(e, lifecycle.ErrMissing) {
+			return e
+		}
+		if e = store.Initialize(ctx, binding); e != nil {
+			return e
+		}
 	}
 	record := lifecycleruntime.OAuth{ConfigParameter: management.ConfigParameter, Config: management.Config{Owner: oauth.Owner}, Origin: binding.Origin, Generation: oauth.Generation}
 	raw, _ := json.Marshal(record)

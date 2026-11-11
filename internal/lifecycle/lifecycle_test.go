@@ -31,6 +31,7 @@ func fixtureCandidate() Candidate {
 	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
 		params[key] = map[string]string{"Type": "String"}
 	}
+	params["ReleaseID"] = map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}
 	images := map[string]string{}
 	for _, target := range install.Targets {
 		images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
@@ -40,8 +41,8 @@ func fixtureCandidate() Candidate {
 		}
 		params[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
-	app := mustJSON(map[string]any{"Parameters": params, "Resources": map[string]any{"Function": map[string]string{"Type": "AWS::Lambda::Function"}}})
-	b := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: app}
+	app := mustJSON(map[string]any{"Parameters": params, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Function": map[string]string{"Type": "AWS::Lambda::Function"}}})
+	b := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: app}
 	for _, p := range install.NativeTargets {
 		b.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
 	}

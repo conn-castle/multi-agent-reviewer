@@ -30,6 +30,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -404,7 +405,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			lifecycleURL = controls.URL
 			recoveryURL = controls.RecoveryURL
 		}
-		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{RecoveryURL: recoveryURL, LifecycleURL: lifecycleURL, Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID() + "-bootstrap", OnRequest: func(req githubonboarding.Request) error {
+		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{RecoveryURL: recoveryURL, LifecycleURL: lifecycleURL, Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID(), OnRequest: func(req githubonboarding.Request) error {
 			return githubonboarding.WriteSetup(ctx, p, "onboarding", req.State, true)
 		}}, githubonboarding.ConnectClients{SSM: p, CFN: cfn})
 		if err != nil {
@@ -436,7 +437,23 @@ func Run(ctx context.Context, opts Options) (result error) {
 		return err
 	}
 	failureReason = "review_infrastructure_failed"
-	if err = install.BrowserPhase(ctx, bundle, install.Options{Account: opts.Account, Region: opts.Region}, false); err != nil {
+	installOpts := install.Options{Account: opts.Account, Region: opts.Region}
+	if len(bundle.LifecycleTemplate) > 0 {
+		controls, e := readLifecycle(ctx, p)
+		if e != nil {
+			return e
+		}
+		prior, e := (lifecycle.Store{API: dynamodb.NewFromConfig(cfg), Table: controls.Table}).Read(ctx)
+		if e != nil {
+			return fmt.Errorf("original lifecycle setup binding is unavailable; preserve setup records: %w", e)
+		}
+		binding := prior.Binding
+		if binding.Account != opts.Account || binding.Region != opts.Region || binding.OwnerID != config.Owner.ID || binding.Installed != bundle.ID() {
+			return fmt.Errorf("original lifecycle setup binding does not match this installation")
+		}
+		installOpts.ApplicationBaseline = &install.StackIdentity{ID: binding.AppStack, Release: binding.Installed, Outputs: map[string]string{"ManagementUrl": binding.ManagementOrigin, "WebhookUrl": binding.WebhookOrigin, "ManagementAuthTable": binding.AppTable}}
+	}
+	if err = install.BrowserPhase(ctx, bundle, installOpts, false); err != nil {
 		return err
 	}
 	if len(bundle.LifecycleTemplate) > 0 {

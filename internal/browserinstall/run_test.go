@@ -452,6 +452,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
 		parameters[key] = map[string]string{"Type": "String"}
 	}
+	parameters["ReleaseID"] = map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}
 	images := map[string]string{}
 	for _, target := range install.Targets {
 		images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("b", 64)
@@ -461,7 +462,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		}
 		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
-	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters})
+	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}})
 	bundle := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template}
 	for _, p := range install.NativeTargets {
 		bundle.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)

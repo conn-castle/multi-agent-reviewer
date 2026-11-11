@@ -11,6 +11,9 @@ import (
 
 func phaseOutputs(outputs map[string]string, bootstrap bool) error {
 	if !bootstrap {
+		if outputs["InstallPhase"] == "bootstrap" {
+			return fail("bootstrap_incomplete", "bootstrap has not completed its full application template", nil)
+		}
 		return requiredApplicationOutputs(outputs)
 	}
 	if outputs["InstallPhase"] != "bootstrap" || outputs["ManagementUrl"] == "" || outputs["WebhookUrl"] == "" {
@@ -31,7 +34,7 @@ type bootstrapCloud struct {
 }
 
 func (c *bootstrapCloud) validateCompletion(ctx context.Context, stack *cfntypes.Stack, target string) error {
-	if releaseID(stack) != c.release+"-bootstrap" {
+	if releaseID(stack) != c.release || !isBootstrap(stack) {
 		return fail("browser_release_mismatch", "browser setup cannot update a complete installation; use the guarded update process", nil)
 	}
 	// Only a verified new endpoint-only stack can transition during setup.
@@ -75,4 +78,13 @@ func (c *bootstrapCloud) validateCompletion(ctx context.Context, stack *cfntypes
 		return fail("bootstrap_inventory_invalid", "bootstrap resource inventory is incomplete", nil)
 	}
 	return nil
+}
+
+func isBootstrap(stack *cfntypes.Stack) bool {
+	for _, output := range stack.Outputs {
+		if aws.ToString(output.OutputKey) == "InstallPhase" {
+			return aws.ToString(output.OutputValue) == "bootstrap"
+		}
+	}
+	return false
 }

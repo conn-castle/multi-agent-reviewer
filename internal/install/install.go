@@ -97,6 +97,9 @@ type Options struct {
 	LifecycleTemplateBucket string
 	Region, Account         string
 	NativeProgress          func(string) error
+	// ApplicationBaseline is the retained lifecycle identity from GitHub setup.
+	// It supplies permanent bindings when an in-progress stack omits outputs.
+	ApplicationBaseline *StackIdentity
 }
 
 func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
@@ -129,6 +132,9 @@ func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
 // BrowserPhase installs or resumes the exact browser setup release. Existing
 // installations use the independent guarded lifecycle for upgrades.
 func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) error {
+	if err := b.validateTemplates(); err != nil {
+		return err
+	}
 	cfg, err := AWSConfig(ctx, opts)
 	if err != nil {
 		return err
@@ -141,10 +147,9 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		if len(b.BootstrapTemplate) == 0 {
 			return fail("bootstrap_unavailable", "release has no browser bootstrap template", nil)
 		}
-		applicationID += "-bootstrap"
 		template = b.BootstrapTemplate
 	}
-	var assetsStack *cfntypes.Stack
+	var assetsStack, bootstrapBaseline *cfntypes.Stack
 	// Inspect both names before creating anything. Never adopt existing resources
 	// just because they happen to have the expected names.
 	for _, stackName := range []string{"MarAssets", "MultiAgentReviewer"} {
@@ -164,6 +169,9 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 				return err
 			}
 		}
+		if stackName == "MultiAgentReviewer" {
+			bootstrapBaseline = stack
+		}
 		if stackName == "MarAssets" {
 			assetsStack = stack
 		}
@@ -172,10 +180,13 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if err != nil {
 		return err
 	}
-	if !bootstrap && existing != nil && releaseID(existing) != b.ID() && releaseID(existing) != b.ID()+"-bootstrap" {
+	if err = checkJoinedUpdate(bootstrapBaseline, existing); err != nil {
+		return err
+	}
+	if !bootstrap && existing != nil && releaseID(existing) != b.ID() {
 		return fail("browser_release_mismatch", "browser completion cannot replace a different installed release; use the guarded update process", nil)
 	}
-	if bootstrap && existing != nil && releaseID(existing) != applicationID {
+	if bootstrap && existing != nil && (releaseID(existing) != applicationID || !isBootstrap(existing) && existing.StackStatus != cfntypes.StackStatusCreateInProgress) {
 		return fail("bootstrap_existing_installation", "browser bootstrap cannot replace an existing installation or another release; use the existing dashboard or guarded update", nil)
 	}
 	if existing != nil {
@@ -183,15 +194,62 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return err
 		}
 	}
-	if existing != nil && assetsStack != nil && releaseID(assetsStack) == b.ID() && (releaseID(existing) == applicationID || updating(existing)) {
-		outputs, waitErr := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, applicationID)
+	if opts.ApplicationBaseline != nil {
+		baseline := opts.ApplicationBaseline
+		if bootstrap || existing == nil || baseline.ID != aws.ToString(existing.StackId) || baseline.Release != applicationID {
+			return fail("bootstrap_baseline_mismatch", "retained setup identity does not match the application stack/release; preserve setup records and inspect the original installation", nil)
+		}
+		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
+			value := stackOutputs(existing)[key]
+			if value != "" && strings.TrimRight(value, "/") != strings.TrimRight(baseline.Outputs[key], "/") {
+				return fail("bootstrap_endpoint_changed", "retained setup permanent bindings do not match the application stack", nil)
+			}
+			if baseline.Outputs[key] == "" {
+				return fail("bootstrap_baseline_missing", "retained setup has no complete permanent binding baseline; preserve setup records and inspect the original installation", nil)
+			}
+		}
+	} else if existing != nil && existing.StackStatus != cfntypes.StackStatusCreateInProgress && !bootstrap {
+		if bootstrapBaseline == nil {
+			return fail("bootstrap_baseline_missing", "application appeared after the first inspection; resume with its retained lifecycle setup record", nil)
+		}
+		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
+			if stackOutputs(bootstrapBaseline)[key] == "" {
+				return fail("bootstrap_baseline_missing", "application outputs cannot establish the original permanent bindings; resume with the retained lifecycle setup record", nil)
+			}
+		}
+	}
+	validateOutputs := func(outputs map[string]string) error {
+		if opts.ApplicationBaseline != nil {
+			if err := preservePermanentOutputs(opts.ApplicationBaseline.Outputs, outputs); err != nil {
+				return err
+			}
+		}
+		return preserveBootstrapOutputs(bootstrapBaseline, outputs)
+	}
+	if existing != nil && assetsStack != nil && releaseID(assetsStack) == b.ID() && (releaseID(existing) == applicationID && (isBootstrap(existing) == bootstrap || existing.StackStatus == cfntypes.StackStatusCreateInProgress) || updating(existing)) {
+		// Join the current operation first. A bootstrap create/update may finish
+		// during completion; only then can its full template be planned below.
+		outputs, waitErr := ensureStackObserved(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, applicationID, false, bootstrapBaseline)
 		if waitErr != nil {
 			return waitErr
 		}
-		if err = phaseOutputs(outputs, bootstrap); err != nil {
+		if err = validateOutputs(outputs); err != nil {
 			return err
 		}
-		return nil
+
+		if bootstrap || outputs["InstallPhase"] != "bootstrap" {
+			return phaseOutputs(outputs, bootstrap)
+		}
+		existing, err = findStack(ctx, cfn, aws.ToString(existing.StackId))
+		if err != nil {
+			return err
+		}
+		if existing == nil || releaseID(existing) != applicationID || !isBootstrap(existing) {
+			return fail("browser_release_mismatch", "bootstrap changed after its operation completed; rerun to inspect the installation", nil)
+		}
+		if err = checkAssetBindings(assetsStack, existing); err != nil {
+			return err
+		}
 	}
 	if !bootstrap && assetsStack == nil {
 		return fail("image_cache_missing", "prepared private images require existing asset storage", nil)
@@ -205,7 +263,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return fail("lambda_quota_insufficient", "Lambda needs at least 10 available unreserved concurrency slots; verify regional capacity before retrying (no resources created)", nil)
 		}
 	}
-	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate)), Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID())
+	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate)), Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID(), false)
 	if err != nil {
 		return err
 	}
@@ -296,11 +354,14 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		if e != nil {
 			return e
 		}
-		if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: []cfntypes.Parameter{{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])}, {ParameterKey: aws.String("ControllerDigest"), ParameterValue: aws.String(strings.Split(b.Images["management"], "@")[1])}}, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID()); err != nil {
+		if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: []cfntypes.Parameter{{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])}, {ParameterKey: aws.String("ControllerDigest"), ParameterValue: aws.String(strings.Split(b.Images["management"], "@")[1])}}, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID(), false); err != nil {
 			return err
 		}
 	}
 	key := "releases/" + applicationID + "/application.json"
+	if bootstrap {
+		key = "releases/" + applicationID + "/bootstrap.json"
+	}
 	store := s3.NewFromConfig(cfg)
 	_, err = store.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(assets["Bucket"]), Key: aws.String(key), ExpectedBucketOwner: aws.String(opts.Account), Body: bytes.NewReader(template), ContentType: aws.String("application/json")})
 	if err != nil {
@@ -311,8 +372,11 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		StackName:   aws.String("MultiAgentReviewer"),
 		TemplateURL: aws.String(fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", assets["Bucket"], opts.Region, key)),
 		Parameters:  parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam},
-	}, applicationID)
+	}, applicationID, !bootstrap)
 	if err != nil {
+		return err
+	}
+	if err = validateOutputs(outputs); err != nil {
 		return err
 	}
 	if err = phaseOutputs(outputs, bootstrap); err != nil {

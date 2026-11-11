@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
@@ -35,19 +36,20 @@ import (
 
 // releaseParameters are the application-template parameter names declared in
 // infrastructure/lib/release.ts (imageParameter for each image target).
-var releaseParameters = []string{"ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest", "AntigravityDigest", "GrokDigest", "MuseDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"}
+var releaseParameters = []string{"ReleaseID", "ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest", "AntigravityDigest", "GrokDigest", "MuseDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"}
 
 func applicationTemplate(parameters []string) json.RawMessage {
 	declared := map[string]any{}
 	for _, name := range parameters {
 		declared[name] = map[string]string{"Type": "String"}
 	}
-	raw, _ := json.Marshal(map[string]any{"Parameters": declared, "Resources": map[string]any{"Task": map[string]string{"Type": "AWS::ECS::TaskDefinition"}}})
+	declared["ReleaseID"] = map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}
+	raw, _ := json.Marshal(map[string]any{"Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Parameters": declared, "Resources": map[string]any{"Task": map[string]string{"Type": "AWS::ECS::TaskDefinition"}}})
 	return raw
 }
 
 func testBundle() Bundle {
-	b := Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: EmbeddedNativeRecipe(), NativeRecipe: EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(releaseParameters)}
+	b := Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: EmbeddedNativeRecipe(), NativeRecipe: EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(releaseParameters)}
 	for _, target := range Targets {
 		b.Images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
 	}
@@ -131,7 +133,7 @@ func (f *fakeCFN) CreateStack(_ context.Context, in *cloudformation.CreateStackI
 	if f.createError != nil {
 		return nil, f.createError
 	}
-	f.stack = &types.Stack{StackName: in.StackName, Tags: in.Tags, StackStatus: types.StackStatusCreateComplete, Outputs: []types.Output{{OutputKey: aws.String("Bucket"), OutputValue: aws.String("created-bucket")}}}
+	f.stack = &types.Stack{StackName: in.StackName, Tags: in.Tags, Parameters: in.Parameters, StackStatus: types.StackStatusCreateComplete, Outputs: []types.Output{{OutputKey: aws.String("Bucket"), OutputValue: aws.String("created-bucket")}}}
 	return &cloudformation.CreateStackOutput{}, nil
 }
 func (f *fakeCFN) DescribeStackEvents(context.Context, *cloudformation.DescribeStackEventsInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStackEventsOutput, error) {
@@ -142,7 +144,7 @@ func TestStackCreationAndRepeat(t *testing.T) {
 	f := &fakeCFN{}
 	in := &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String("template")}
 	for range 2 {
-		outputs, err := ensureStack(context.Background(), f, in, "bundle-id")
+		outputs, err := ensureStack(context.Background(), f, in, testOld, false)
 		if err != nil || outputs["Bucket"] != "created-bucket" {
 			t.Fatalf("install: %v %+v", err, outputs)
 		}
@@ -155,7 +157,7 @@ func TestStackCreationAndRepeat(t *testing.T) {
 func TestStackRefusesAdoptionAndFailedDeployment(t *testing.T) {
 	for _, scenario := range []string{"unowned", "failed", "describe denied"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("bundle")}}}}
+			f := &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), Parameters: []types.Parameter{releaseParameter(testOld)}, StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(testOld)}}}}
 			switch scenario {
 			case "unowned":
 				f.stack.Tags = nil
@@ -164,7 +166,7 @@ func TestStackRefusesAdoptionAndFailedDeployment(t *testing.T) {
 			case "describe denied":
 				f.describeError = &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
 			}
-			if _, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle"); err == nil {
+			if _, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, testOld, false); err == nil {
 				t.Fatal("unsafe stack accepted")
 			}
 			if f.creates != 0 {
@@ -177,7 +179,7 @@ func TestStackRefusesAdoptionAndFailedDeployment(t *testing.T) {
 func TestStackCreateFailureIsReturned(t *testing.T) {
 	denied := errors.New("IAM permission missing")
 	f := &fakeCFN{createError: denied}
-	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle")
+	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, testOld, false)
 	if !errors.Is(err, denied) {
 		t.Fatalf("lost create failure: %v", err)
 	}
@@ -333,7 +335,7 @@ func TestInstallSubmitsExactlyTheReleaseTemplateParameters(t *testing.T) {
 		t.Fatal(err)
 	}
 	submitted := map[string]string{}
-	for _, p := range append(storage, imageParameters(b)...) {
+	for _, p := range append(append(storage, imageParameters(b)...), releaseParameter(b.ID())) {
 		submitted[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
 	}
 	for _, name := range releaseParameters {
@@ -356,18 +358,22 @@ func TestInstallSubmitsExactlyTheReleaseTemplateParameters(t *testing.T) {
 // makes, recording every call by action. The application stack is created
 // complete with its required outputs; putStatus makes the template upload fail.
 type fakeAWS struct {
-	t              *testing.T
-	calls          map[string]int
-	assetOutputs   map[string]string
-	ecrToken       string
-	createdRelease string
-	putStatus      int
+	t                   *testing.T
+	calls               map[string]int
+	assetOutputs        map[string]string
+	ecrToken            string
+	createdRelease      string
+	lifecycleRelease    string
+	lifecycleParameters map[string]string
+	putStatus           int
 	// Recorded template upload and application stack submission.
 	putPath, putOwner         string
 	applicationRelease        string
 	applicationTemplateURL    string
 	applicationParameters     map[string]string
 	applicationParameterOrder []string
+	plannedTemplateURL        string
+	applicationUpdated        bool
 }
 
 func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -408,9 +414,9 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/xml")
 	const ns = ` xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"`
 	release := func() string {
-		for i := 1; r.Form.Get(fmt.Sprintf("Tags.member.%d.Key", i)) != ""; i++ {
-			if r.Form.Get(fmt.Sprintf("Tags.member.%d.Key", i)) == "mar:release-id" {
-				return r.Form.Get(fmt.Sprintf("Tags.member.%d.Value", i))
+		for i := 1; r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i)) != ""; i++ {
+			if r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i)) == "ReleaseID" {
+				return r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
 			}
 		}
 		return ""
@@ -424,16 +430,58 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for key, value := range outputs {
 			fmt.Fprintf(&rendered, `<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>`, key, value)
 		}
-		fmt.Fprintf(w, `<DescribeStacksResponse%s><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/1</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags><Outputs>%s</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, ns, name, name, release, rendered.String())
+		status, stamp, parameters := "CREATE_COMPLETE", "", ""
+		if name == "MultiAgentReviewer" {
+			if f.applicationUpdated {
+				status, stamp = "UPDATE_COMPLETE", "<LastUpdatedTime>2026-09-23T00:00:00Z</LastUpdatedTime>"
+			}
+			for key, value := range f.applicationParameters {
+				if key != "ReleaseID" {
+					parameters += fmt.Sprintf("<member><ParameterKey>%s</ParameterKey><ParameterValue>%s</ParameterValue></member>", key, value)
+				}
+			}
+		}
+		fmt.Fprintf(w, `<DescribeStacksResponse%s><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/1</StackId><StackStatus>%s</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime>%s<Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member>%s</Parameters><Outputs>%s</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, ns, name, name, status, stamp, release, parameters, rendered.String())
 	}
 	switch action {
 	case "GetCallerIdentity":
 		fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
+	case "CreateChangeSet":
+		f.plannedTemplateURL = r.Form.Get("TemplateURL")
+		if release() != f.applicationRelease {
+			f.t.Error("bootstrap completion changed release identity")
+		}
+		f.applicationParameters = map[string]string{}
+		for i := 1; r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i)) != ""; i++ {
+			if r.Form.Get(fmt.Sprintf("Parameters.member.%d.UsePreviousValue", i)) != "true" {
+				f.applicationParameters[r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
+			}
+		}
+		fmt.Fprint(w, `<CreateChangeSetResponse><CreateChangeSetResult><Id>native-completion</Id></CreateChangeSetResult></CreateChangeSetResponse>`)
+	case "DescribeChangeSet":
+		fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/1</StackId><ChangeSetId>native-completion</ChangeSetId><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Status>CREATE_COMPLETE</Status><ExecutionStatus>AVAILABLE</ExecutionStatus></DescribeChangeSetResult></DescribeChangeSetResponse>`, f.applicationRelease)
+	case "ListStackResources":
+		fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries><member><LogicalResourceId>Task</LogicalResourceId><ResourceType>AWS::ECS::TaskDefinition</ResourceType><PhysicalResourceId>same-task</PhysicalResourceId></member></StackResourceSummaries></ListStackResourcesResult></ListStackResourcesResponse>`)
+	case "ExecuteChangeSet":
+		if r.Form.Get("ChangeSetName") != "native-completion" {
+			f.t.Error("completion did not pin native change set")
+		}
+		f.applicationUpdated, f.applicationTemplateURL = true, f.plannedTemplateURL
+		fmt.Fprint(w, `<ExecuteChangeSetResponse><ExecuteChangeSetResult/></ExecuteChangeSetResponse>`)
 	case "CreateStack":
+		if r.Form.Get("Tags.member.1.Key") != "mar:managed-by" || r.Form.Get("Tags.member.1.Value") != "mar" || r.Form.Get("Tags.member.2.Key") != "" {
+			f.t.Error("new stack must have only the fixed managed-by tag")
+		}
 		name := r.Form.Get("StackName")
 		switch name {
 		case "MarAssets":
 			f.createdRelease = release()
+		case "MultiAgentReviewerLifecycle":
+			f.lifecycleRelease = release()
+			f.lifecycleParameters = map[string]string{}
+			for i := 1; r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i)) != ""; i++ {
+				f.lifecycleParameters[r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
+			}
 		case "MultiAgentReviewer":
 			f.applicationRelease, f.applicationTemplateURL = release(), r.Form.Get("TemplateURL")
 			f.applicationParameters = map[string]string{}
@@ -449,10 +497,16 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "DescribeStacks":
 		name := r.Form.Get("StackName")
 		switch {
+		case f.lifecycleRelease != "" && (name == "MultiAgentReviewerLifecycle" || strings.Contains(name, "stack/MultiAgentReviewerLifecycle/")):
+			describe("MultiAgentReviewerLifecycle", f.lifecycleRelease, map[string]string{"ReleaseID": f.lifecycleRelease})
 		case f.createdRelease != "" && (name == "MarAssets" || strings.Contains(name, "stack/MarAssets/")):
 			describe("MarAssets", f.createdRelease, f.assetOutputs)
 		case f.applicationRelease != "" && (name == "MultiAgentReviewer" || strings.Contains(name, "stack/MultiAgentReviewer/")):
-			describe("MultiAgentReviewer", f.applicationRelease, map[string]string{"FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:Fixture", "ManagementUrl": "https://workspace.example", "WebhookUrl": "https://webhook.example", "InstallPhase": "bootstrap"})
+			outputs := map[string]string{"FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:Fixture", "ManagementUrl": "https://workspace.example", "WebhookUrl": "https://webhook.example", "ManagementAuthTable": "auth-table", "InstallPhase": "bootstrap"}
+			if !strings.HasSuffix(f.applicationTemplateURL, "/bootstrap.json") {
+				delete(outputs, "InstallPhase")
+			}
+			describe("MultiAgentReviewer", f.applicationRelease, outputs)
 		default:
 			notFound()
 		}
@@ -604,13 +658,13 @@ func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 
 func TestStackFailuresCarryReasonAndAllowlistedServiceMetadata(t *testing.T) {
 	f := &fakeCFN{describeError: &smithy.GenericAPIError{Code: "AccessDenied", Message: "User arn:aws:iam::1:user/secret-name is not authorized"}}
-	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle")
+	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, testOld, false)
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "stack_inspect_failed" || !strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "secret-name") {
 		t.Fatalf("describe failure: %v", err)
 	}
-	f = &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), StackId: aws.String("stack-id"), StackStatus: types.StackStatusRollbackComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("bundle")}}}}
-	_, err = ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle")
+	f = &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), StackId: aws.String("stack-id"), Parameters: []types.Parameter{releaseParameter(testOld)}, StackStatus: types.StackStatusRollbackComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(testOld)}}}}
+	_, err = ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, testOld, false)
 	if !errors.As(err, &typed) || typed.Reason != "stack_failed_state" || typed.StackID != "stack-id" {
 		t.Fatalf("failed stack: %+v", err)
 	}
@@ -621,19 +675,23 @@ var installedAssets = map[string]string{"Bucket": "bucket", "RepositoryName": "i
 
 func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 	b := localRelease(t)
+	b.LifecycleTemplate = applicationTemplate(nil)
 	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 	seedPrivateProviders(t, &b)
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 	useAWS(t, cloud)
 	originalID := b.ID()
-	if err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true); err != nil {
+	if err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}, true); err != nil {
 		t.Fatalf("install: %v", err)
 	}
-	key := "releases/" + b.ID() + "-bootstrap/application.json"
-	if cloud.calls["PutObject"] != 1 || cloud.putPath != "/bucket/"+key || cloud.putOwner != "123456789012" {
+	if cloud.lifecycleRelease != b.ID() || cloud.lifecycleParameters["ReleaseID"] != b.ID() || cloud.lifecycleParameters["ImageRepositoryName"] != "images" {
+		t.Fatalf("initial lifecycle stack did not receive native release identity: %+v", cloud.lifecycleParameters)
+	}
+	key := "releases/" + b.ID() + "/bootstrap.json"
+	if cloud.calls["PutObject"] != 2 || cloud.putPath != "/bucket/"+key || cloud.putOwner != "123456789012" {
 		t.Fatalf("template upload: calls=%v path=%s owner=%s", cloud.calls, cloud.putPath, cloud.putOwner)
 	}
-	if cloud.applicationTemplateURL != "https://bucket.s3.us-east-1.amazonaws.com/"+key || cloud.applicationRelease != b.ID()+"-bootstrap" {
+	if cloud.applicationTemplateURL != "https://bucket.s3.us-east-1.amazonaws.com/"+key || cloud.applicationRelease != b.ID() {
 		t.Fatalf("application stack: template %s release %s", cloud.applicationTemplateURL, cloud.applicationRelease)
 	}
 	var want []string
@@ -728,7 +786,7 @@ func TestBrowserSetupRefusesDifferentInstallationBeforeAssetOrImageWrites(t *tes
 						w.WriteHeader(400)
 						return
 					}
-					fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>old-release</Value></member></Tags><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>owned-artifacts</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Parameters><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>owned-artifacts</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, name, name)
+					fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>old-release</Value></member></Tags><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>owned-artifacts</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>owned-artifacts</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, name, name)
 				case "ListStackResources":
 					inventoryReads++
 					fmt.Fprint(w, `<ListStackResourcesResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><ListStackResourcesResult><StackResourceSummaries/></ListStackResourcesResult></ListStackResourcesResponse>`)
@@ -833,44 +891,248 @@ func TestCompletionWithoutAssetStorageRefusesBeforeCreatingResources(t *testing.
 }
 
 func TestCachedCompletionDeploysPreparedPrivatePinsWithExternalRegistryDisabled(t *testing.T) {
-	b := localRelease(t)
-	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
-	seedPrivateProviders(t, &b)
-	base, err := readImage(context.Background(), b.Images["trusted"], authn.Anonymous)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, target := range []string{"trusted", "webhook", "review-status", "management"} {
-		tag, _ := name.NewTag(ecrHost + "/images:" + b.Version + "-" + target)
-		if err = remote.Write(tag, base, remote.WithTransport(registryTransport)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	previous := registryTransport
-	registryTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != ecrHost {
-			t.Errorf("cached completion accessed external registry %s", r.URL.Host)
-			return nil, errors.New("external registry disabled")
-		}
-		return previous.RoundTrip(r)
-	})
-	defer func() { registryTransport = previous }()
-	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, createdRelease: b.ID(), ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
-	useAWS(t, cloud)
-	before := b.ID()
-	if err = BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, false); err != nil {
-		t.Fatal(err)
-	}
-	if cloud.calls["PublicAuthorization"] != 0 || before != b.ID() {
-		t.Fatal("cached completion used public authorization or rewrote bundle")
-	}
-	for _, p := range NativeTargets {
-		if cloud.applicationParameters[digestParameter(p)] != b.PreparedImages[p] {
-			t.Fatalf("cached %s runtime digest mismatch", p)
-		}
-	}
-	ref, _ := name.NewDigest(b.Images["management"])
-	if cloud.applicationParameters["ManagementDigest"] != ref.DigestStr() {
-		t.Fatal("cached completion rewrote management")
+	for _, scenario := range []string{"stable", "stable rollback", "creating", "updating", "uncertain available progress", "uncertain available complete", "uncertain available tags", "uncertain available foreign", "uncertain available unsafe", "uncertain available inventory", "uncertain available regression", "uncertain progress", "uncertain regression", "uncertain native identity", "uncertain release", "uncertain tags", "uncertain creation status", "uncertain late regression", "mismatch release", "mismatch tags", "mismatch stack", "mismatch busy"} {
+		t.Run(scenario, func(t *testing.T) {
+			useFastStackPoll(t)
+			b := localRelease(t)
+			routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+			seedPrivateProviders(t, &b)
+			base, err := readImage(context.Background(), b.Images["trusted"], authn.Anonymous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, target := range []string{"trusted", "webhook", "review-status", "management"} {
+				tag, _ := name.NewTag(ecrHost + "/images:" + b.Version + "-" + target)
+				if err = remote.Write(tag, base, remote.WithTransport(registryTransport)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			previous := registryTransport
+			registryTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != ecrHost {
+					t.Errorf("cached completion accessed external registry %s", r.URL.Host)
+					return nil, errors.New("external registry disabled")
+				}
+				return previous.RoundTrip(r)
+			})
+			defer func() { registryTransport = previous }()
+			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, createdRelease: b.ID(), applicationRelease: b.ID(), applicationTemplateURL: "https://bucket.s3.us-east-1.amazonaws.com/releases/" + b.ID() + "/bootstrap.json", applicationParameters: map[string]string{"ArtifactsBucket": "bucket", "ImageRepositoryName": "images"}, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+			appReads, pageReads := 0, 0
+			uncertain, cleared := false, false
+			useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.ParseForm()
+				action := r.Form.Get("Action")
+				if action == "DescribeStacks" && strings.Contains(r.Form.Get("StackName"), "MultiAgentReviewer") && !cloud.applicationUpdated {
+					appReads++
+					if scenario == "stable rollback" {
+						recorder := httptest.NewRecorder()
+						cloud.ServeHTTP(recorder, r)
+						fmt.Fprint(w, strings.Replace(recorder.Body.String(), "<StackStatus>CREATE_COMPLETE</StackStatus>", "<StackStatus>UPDATE_ROLLBACK_COMPLETE</StackStatus>", 1))
+						return
+					}
+					if (scenario == "creating" || scenario == "updating") && appReads < 5 {
+						recorder := httptest.NewRecorder()
+						cloud.ServeHTTP(recorder, r)
+						status := "CREATE_IN_PROGRESS"
+						if scenario == "updating" {
+							status = "UPDATE_IN_PROGRESS"
+						}
+						text := strings.Replace(recorder.Body.String(), "<StackStatus>CREATE_COMPLETE</StackStatus>", "<StackStatus>"+status+"</StackStatus><ChangeSetId>native-completion</ChangeSetId>", 1)
+						if scenario == "creating" {
+							a := strings.Index(text, "<Outputs>")
+							z := strings.Index(text, "</Outputs>")
+							text = text[:a] + "<Outputs>" + text[z:]
+						}
+						w.Header().Set("Content-Type", "text/xml")
+						fmt.Fprint(w, text)
+						return
+					}
+				}
+				if action == "DeleteChangeSet" && (strings.HasPrefix(scenario, "mismatch") || scenario == "uncertain available foreign") {
+					if r.Form.Get("ChangeSetName") != "native-completion" || !strings.Contains(r.Form.Get("StackName"), "MultiAgentReviewer/1") {
+						t.Error("cleanup did not pin owned plan")
+					}
+					cloud.calls["DeleteChangeSet"]++
+					cleared = true
+					fmt.Fprint(w, `<DeleteChangeSetResponse><DeleteChangeSetResult/></DeleteChangeSetResponse>`)
+					return
+				}
+				if action == "CreateChangeSet" && strings.HasPrefix(scenario, "mismatch") && !cleared {
+					recorder := httptest.NewRecorder()
+					cloud.ServeHTTP(recorder, r)
+					w.Header().Set("Content-Type", "text/xml")
+					w.WriteHeader(400)
+					fmt.Fprint(w, `<ErrorResponse><Error><Code>AlreadyExistsException</Code><Message>synthetic retained same-name plan</Message></Error></ErrorResponse>`)
+					return
+				}
+				if action == "DescribeChangeSet" && strings.HasPrefix(scenario, "mismatch") && !cleared {
+					recorder := httptest.NewRecorder()
+					cloud.ServeHTTP(recorder, r)
+					text := recorder.Body.String()
+					switch scenario {
+					case "mismatch release", "mismatch busy":
+						text = strings.ReplaceAll(text, b.ID(), testOther)
+					case "mismatch tags":
+						text = strings.ReplaceAll(text, "<Value>mar</Value>", "<Value>changed</Value>")
+					case "mismatch stack":
+						text = strings.ReplaceAll(text, "MultiAgentReviewer/1", "MultiAgentReviewer/foreign")
+					}
+					if scenario == "mismatch busy" {
+						text = strings.ReplaceAll(text, "AVAILABLE", "EXECUTE_IN_PROGRESS")
+					}
+					w.Header().Set("Content-Type", "text/xml")
+					fmt.Fprint(w, text)
+					return
+				}
+				if action == "ExecuteChangeSet" && strings.HasPrefix(scenario, "uncertain") && !uncertain {
+					uncertain = true
+					w.Header().Set("Content-Type", "text/xml")
+					w.WriteHeader(400)
+					fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>synthetic uncertain execution response</Message></Error></ErrorResponse>`)
+					return
+				}
+				if action == "DescribeChangeSet" && uncertain {
+					pageReads++
+					recorder := httptest.NewRecorder()
+					cloud.ServeHTTP(recorder, r)
+					status := "EXECUTE_IN_PROGRESS"
+					if strings.HasPrefix(scenario, "uncertain available") {
+						status = "AVAILABLE"
+					}
+					text := recorder.Body.String()
+					if r.Form.Get("NextToken") == "" {
+						text = strings.Replace(text, "</DescribeChangeSetResult>", "<NextToken>next</NextToken></DescribeChangeSetResult>", 1)
+					} else {
+						status = "EXECUTE_COMPLETE"
+						switch scenario {
+						case "uncertain available foreign":
+							text = strings.ReplaceAll(text, "native-completion", "foreign-plan")
+						case "uncertain available unsafe":
+							text = strings.Replace(text, "</DescribeChangeSetResult>", `<Changes><member><ResourceChange><Action>Remove</Action><LogicalResourceId>History</LogicalResourceId><ResourceType>AWS::DynamoDB::Table</ResourceType></ResourceChange></member></Changes></DescribeChangeSetResult>`, 1)
+						case "uncertain available inventory":
+							// Inventory changes after the first uncertain execution response.
+						case "uncertain available tags":
+							text = strings.ReplaceAll(text, "<Value>mar</Value>", "<Value>foreign</Value>")
+						case "uncertain available regression":
+							if r.Form.Get("NextToken") == "next" {
+								status = "EXECUTE_IN_PROGRESS"
+								text = strings.Replace(text, "</DescribeChangeSetResult>", "<NextToken>third</NextToken></DescribeChangeSetResult>", 1)
+							} else {
+								status = "AVAILABLE"
+							}
+						case "uncertain available progress":
+							status = "EXECUTE_IN_PROGRESS"
+						case "uncertain late regression":
+							if r.Form.Get("NextToken") == "next" {
+								text = strings.Replace(text, "</DescribeChangeSetResult>", "<NextToken>third</NextToken></DescribeChangeSetResult>", 1)
+							} else {
+								status = "EXECUTE_IN_PROGRESS"
+							}
+						case "uncertain regression":
+							status = "AVAILABLE"
+						case "uncertain native identity":
+							text = strings.ReplaceAll(text, "native-completion", "replacement")
+						case "uncertain release":
+							text = strings.ReplaceAll(text, b.ID(), testOther)
+						case "uncertain tags":
+							text = strings.ReplaceAll(text, "<Value>mar</Value>", "<Value>foreign</Value>")
+						case "uncertain creation status":
+							text = strings.ReplaceAll(text, "CREATE_COMPLETE", "DELETE_COMPLETE")
+						}
+						if scenario == "uncertain progress" || strings.HasPrefix(scenario, "uncertain available") {
+							cloud.applicationUpdated = true
+							cloud.applicationTemplateURL = cloud.plannedTemplateURL
+						}
+					}
+					text = strings.ReplaceAll(text, "AVAILABLE", status)
+					w.Header().Set("Content-Type", "text/xml")
+					fmt.Fprint(w, text)
+					return
+				}
+				if action == "ListStackResources" && uncertain && scenario == "uncertain available inventory" {
+					fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries/></ListStackResourcesResult></ListStackResourcesResponse>`)
+					return
+				}
+				cloud.ServeHTTP(w, r)
+			}))
+			before := b.ID()
+			wantExecutions := 1
+			if strings.HasPrefix(scenario, "uncertain") {
+				wantExecutions = 0
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 13*time.Minute)
+			defer cancel()
+			err = BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, false)
+			if strings.HasPrefix(scenario, "mismatch") {
+				var native *Error
+				if !errors.As(err, &native) || native.Reason != "change_set_mismatch" {
+					t.Fatalf("mismatched plan accepted: %v", err)
+				}
+				wantDeletes := 1
+				if scenario == "mismatch stack" || scenario == "mismatch busy" {
+					wantDeletes = 0
+				}
+				if cloud.calls["DeleteChangeSet"] != wantDeletes || cloud.calls["ExecuteChangeSet"] != 0 {
+					t.Fatalf("unsafe cleanup/execution: %v", cloud.calls)
+				}
+				if wantDeletes == 0 {
+					return
+				}
+				err = BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, false)
+			}
+			if strings.HasPrefix(scenario, "uncertain") {
+				var native *Error
+				if !errors.As(err, &native) || native.Reason != "change_set_execute_unconfirmed" {
+					t.Fatalf("expected uncertain start: %v", err)
+				}
+				err = BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, false)
+				if scenario != "uncertain progress" && scenario != "uncertain available progress" && scenario != "uncertain available complete" {
+					if !errors.As(err, &native) || native.Reason != func() string {
+						if scenario == "uncertain available unsafe" {
+							return "change_set_unsafe"
+						}
+						if scenario == "uncertain available inventory" {
+							return "bootstrap_inventory_invalid"
+						}
+						return "change_set_invalid"
+					}() {
+						t.Fatalf("invalid resume page accepted: %v", err)
+					}
+					if cloud.calls["ExecuteChangeSet"] != 0 || cloud.calls["DeleteChangeSet"] != func() int {
+						if scenario == "uncertain available foreign" {
+							return 1
+						}
+						return 0
+					}() || pageReads < 2 {
+						t.Fatal("invalid resume executed or did not read all pages")
+					}
+					return
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cloud.calls["ExecuteChangeSet"] != wantExecutions || cloud.calls["CreateStack"] != 0 || cloud.applicationRelease != before {
+				t.Fatalf("same-release bootstrap was not completed through its native plan: %+v", cloud.calls)
+			}
+			if err = BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, false); err != nil || cloud.calls["ExecuteChangeSet"] != wantExecutions {
+				t.Fatalf("completed same-release setup repeated mutation: %v", err)
+			}
+			if err = BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true); err == nil || cloud.calls["ExecuteChangeSet"] != wantExecutions {
+				t.Fatal("full installation was downgraded to bootstrap")
+			}
+			if cloud.calls["PublicAuthorization"] != 0 || before != b.ID() {
+				t.Fatal("cached completion used public authorization or rewrote bundle")
+			}
+			for _, p := range NativeTargets {
+				if cloud.applicationParameters[digestParameter(p)] != b.PreparedImages[p] {
+					t.Fatalf("cached %s runtime digest mismatch", p)
+				}
+			}
+			ref, _ := name.NewDigest(b.Images["management"])
+			if cloud.applicationParameters["ManagementDigest"] != ref.DigestStr() {
+				t.Fatal("cached completion rewrote management")
+			}
+		})
 	}
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/codebuild"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -47,7 +48,7 @@ func runLateVerificationRetry(t *testing.T, controllerFix, prewriteFailure, unch
 	appStore, _ := localStore(t)
 	target := fixtureCandidate().Pinned()
 	target.Worker = ObjectRef{Key: "worker", SHA256: target.Compatibility.WorkerSHA}
-	source := SourceInventory{App: install.StackIdentity{ID: "app", Outputs: map[string]string{}, Resources: map[string]string{}}, Assets: install.StackIdentity{ID: "assets", Outputs: map[string]string{}, Resources: map[string]string{}}, Bucket: "history", Table: appStore.Table}
+	source := SourceInventory{App: install.StackIdentity{ID: "app", Tags: []cfntypes.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}, Outputs: map[string]string{"ReleaseID": target.Compatibility.BundleID}, Resources: map[string]string{}}, Assets: install.StackIdentity{ID: "assets", Tags: []cfntypes.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}, Outputs: map[string]string{"ReleaseID": target.Compatibility.BundleID}, Resources: map[string]string{}}, Bucket: "history", Table: appStore.Table}
 	var a *AWS
 	var controllers *fixControllerCloud
 	var chosen *preparationReviewFixture
@@ -231,7 +232,7 @@ func runLateVerificationRetry(t *testing.T, controllerFix, prewriteFailure, unch
 			id := r.Form.Get("StackName")
 			w.Header().Set("Content-Type", "text/xml")
 			if action == "DescribeStacks" {
-				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackId>%s</StackId><StackName>%s</StackName><CreationTime>2026-10-01T00:00:00Z</CreationTime><StackStatus>UPDATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, id, id, target.Compatibility.BundleID)
+				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackId>%s</StackId><StackName>%s</StackName><CreationTime>2026-10-01T00:00:00Z</CreationTime><StackStatus>UPDATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Outputs><member><OutputKey>ReleaseID</OutputKey><OutputValue>%s</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, id, id, target.Compatibility.BundleID, target.Compatibility.BundleID)
 				return
 			}
 			if action == "ListStackResources" {

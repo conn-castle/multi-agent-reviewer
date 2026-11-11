@@ -296,6 +296,7 @@ test("release parameters match the installer's required parameter set", () => {
   // Mirrors releaseParameters in internal/install/install_test.go;
   // install.DecodeBundle refuses a release template missing any of these.
   const installerParameters = [
+    "ReleaseID",
     "ArtifactsBucket",
     "ImageRepositoryName",
     "TrustedDigest",

@@ -59,7 +59,7 @@ export function bootstrapTemplate(application) {
   for (const resource of Object.values(template.Resources)) {
     if (resource.DependsOn) resource.DependsOn = resource.DependsOn.filter(id => keep.has(id));
   }
-  template.Outputs = { ManagementAuthTable: template.Outputs.ManagementAuthTable, ManagementUrl: template.Outputs.ManagementUrl, WebhookUrl: template.Outputs.WebhookUrl, InstallPhase: { Value: 'bootstrap' } };
+  template.Outputs = { ReleaseID: template.Outputs.ReleaseID, ManagementAuthTable: template.Outputs.ManagementAuthTable, ManagementUrl: template.Outputs.ManagementUrl, WebhookUrl: template.Outputs.WebhookUrl, InstallPhase: { Value: 'bootstrap' } };
   const visit = value => {
     if (!value || typeof value !== 'object') return;
     const id = value.Ref ?? value['Fn::GetAtt']?.[0];

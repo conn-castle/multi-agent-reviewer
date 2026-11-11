@@ -25,6 +25,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 )
 
 const (
@@ -599,7 +600,10 @@ func loadOwnedStack(ctx context.Context, c CloudFormation, bundleID string) (*cf
 	for _, tag := range stack.Tags {
 		tags[aws.ToString(tag.Key)] = aws.ToString(tag.Value)
 	}
-	if tags["mar:managed-by"] != "mar" || tags["mar:release-id"] != bundleID || (stack.StackStatus != cfntypes.StackStatusCreateComplete && stack.StackStatus != cfntypes.StackStatusUpdateComplete && stack.StackStatus != cfntypes.StackStatusUpdateRollbackComplete) {
+	// Setup connects GitHub on bootstrap; a retry can observe the completed
+	// same-release application. Both require native ownership and stable state.
+	marker, markerErr := releaseidentity.Read(stack.Parameters)
+	if tags["mar:managed-by"] != "mar" || markerErr != nil || marker != bundleID || (stack.StackStatus != cfntypes.StackStatusCreateComplete && stack.StackStatus != cfntypes.StackStatusUpdateComplete && stack.StackStatus != cfntypes.StackStatusUpdateRollbackComplete) {
 		return nil, fail("stack_not_owned", "MultiAgentReviewer is not a ready stack owned by this exact mar release", nil)
 	}
 	return stack, nil

@@ -68,7 +68,7 @@ func InspectIdentity(ctx context.Context, api GuardedAPI, id string) (StackIdent
 	if e = checkStack(stack, releaseID(stack)); e != nil {
 		return StackIdentity{}, e
 	}
-	if updating(stack) {
+	if updating(stack) || stack.StackStatus == types.StackStatusCreateInProgress {
 		return StackIdentity{}, fail("stack_busy", "stack has an unresolved update", nil)
 	}
 	identity := StackIdentity{ID: id, Release: releaseID(stack), Revision: StackRevision(stack), Outputs: map[string]string{}, Resources: map[string]string{}, Parameters: stack.Parameters, Tags: stack.Tags}
@@ -115,6 +115,9 @@ func guardFingerprint(p GuardedPlan) string {
 // PrepareGuarded creates BOTH unexecuted change sets using templates in the
 // independent lifecycle cache. It is a mutating planning operation.
 func PrepareGuarded(ctx context.Context, api GuardedAPI, b Bundle, operation string, expectedAssets, expectedApp StackIdentity, assetsURL, appURL string, roles ...string) (GuardedPlan, error) {
+	if err := b.validate(); err != nil {
+		return GuardedPlan{}, err
+	}
 	p := GuardedPlan{Release: b.ID(), Operation: operation, AssetsTemplate: assetsURL, AppTemplate: appURL}
 	if len(roles) == 1 {
 		p.Role = roles[0]
@@ -176,7 +179,7 @@ func PrepareGuarded(ctx context.Context, api GuardedAPI, b Bundle, operation str
 		name, url  string
 		parameters []types.Parameter
 	}{{p.Assets, p.AssetsChange, assetsURL, nil}, {p.App, p.AppChange, appURL, parameters}} {
-		request := &cloudformation.CreateChangeSetInput{StackName: aws.String(v.identity.ID), ChangeSetName: aws.String(v.name), ClientToken: aws.String(v.name), ChangeSetType: types.ChangeSetTypeUpdate, TemplateURL: aws.String(v.url), Parameters: updateParameters(v.identity.Parameters, v.parameters), Tags: updateTags(v.identity.Tags, b.ID()), Capabilities: []types.Capability{types.CapabilityCapabilityIam}}
+		request := &cloudformation.CreateChangeSetInput{StackName: aws.String(v.identity.ID), ChangeSetName: aws.String(v.name), ClientToken: aws.String(v.name), ChangeSetType: types.ChangeSetTypeUpdate, TemplateURL: aws.String(v.url), Parameters: updateParameters(v.identity.Parameters, append(v.parameters, releaseParameter(b.ID()))), Tags: v.identity.Tags, Capabilities: []types.Capability{types.CapabilityCapabilityIam}}
 		if p.Role != "" {
 			request.RoleARN = aws.String(p.Role)
 		}
@@ -213,13 +216,16 @@ func InspectGuarded(ctx context.Context, api GuardedAPI, p *GuardedPlan) (bool, 
 		var changes []types.Change
 		changeID := ""
 		noop := false
+		tokens := map[string]bool{}
+		var status types.ChangeSetStatus
+		var execution types.ExecutionStatus
 		in := &cloudformation.DescribeChangeSetInput{StackName: aws.String(v.identity.ID), ChangeSetName: aws.String(v.name)}
 		for {
 			page, e := api.DescribeChangeSet(ctx, in)
 			if e != nil {
 				return false, e
 			}
-			if page == nil || aws.ToString(page.StackId) != v.identity.ID || releaseID(&types.Stack{Tags: page.Tags}) != p.Release {
+			if page == nil || aws.ToString(page.StackId) != v.identity.ID || releaseID(&types.Stack{Parameters: page.Parameters}) != p.Release || !sameTags(page.Tags, v.identity.Tags) {
 				return false, errors.New("change set identity/release mismatch")
 			}
 			if aws.ToString(page.ChangeSetId) == "" {
@@ -228,11 +234,18 @@ func InspectGuarded(ctx context.Context, api GuardedAPI, p *GuardedPlan) (bool, 
 			if changeID != "" && changeID != aws.ToString(page.ChangeSetId) {
 				return false, errors.New("change set identity changed between pages")
 			}
+			if changeID != "" && (page.Status != status || page.ExecutionStatus != execution) {
+				return false, errors.New("change set state changed between pages")
+			}
+			status, execution = page.Status, page.ExecutionStatus
 			changeID = aws.ToString(page.ChangeSetId)
 			if page.Status == types.ChangeSetStatusCreatePending || page.Status == types.ChangeSetStatusCreateInProgress {
 				return false, nil
 			}
-			noop = page.Status == types.ChangeSetStatusFailed && noChanges(aws.ToString(page.StatusReason))
+			noop = page.Status == types.ChangeSetStatusFailed && page.ExecutionStatus == types.ExecutionStatusUnavailable && noChanges(aws.ToString(page.StatusReason))
+			if noop && (v.identity.Release != p.Release || len(page.Changes) != 0) {
+				return false, errors.New("failed no-change plan did not confirm the requested release")
+			}
 			if !noop && (page.Status != types.ChangeSetStatusCreateComplete || page.ExecutionStatus != types.ExecutionStatusAvailable) {
 				return false, errors.New("change set is not available; no stack will be executed")
 			}
@@ -240,6 +253,10 @@ func InspectGuarded(ctx context.Context, api GuardedAPI, p *GuardedPlan) (bool, 
 			if aws.ToString(page.NextToken) == "" {
 				break
 			}
+			if tokens[*page.NextToken] {
+				return false, errors.New("change set repeated a page token")
+			}
+			tokens[*page.NextToken] = true
 			in.NextToken = page.NextToken
 		}
 		if !noop {
@@ -278,7 +295,7 @@ func ExecuteGuarded(ctx context.Context, api GuardedAPI, p GuardedPlan, applicat
 		if e != nil {
 			return false, e
 		}
-		if (!p.AssetsNoop && actual.Release != p.Release) || !preservesMaps(p.Assets.Outputs, actual.Outputs) || !preservesProtected(p.Assets.Resources, actual.Resources) {
+		if actual.Release != p.Release || actual.Outputs["ReleaseID"] != actual.Release || !sameTags(actual.Tags, p.Assets.Tags) || !preservesMaps(p.Assets.Outputs, actual.Outputs) || !preservesProtected(p.Assets.Resources, actual.Resources) {
 			return false, errors.New("asset identity/output drift after partial update")
 		}
 	}
@@ -289,15 +306,41 @@ func ExecuteGuarded(ctx context.Context, api GuardedAPI, p GuardedPlan, applicat
 	if e != nil {
 		return false, e
 	}
-	if change == nil || aws.ToString(change.ChangeSetId) != nativeID || aws.ToString(change.StackId) != identity.ID || releaseID(&types.Stack{Tags: change.Tags}) != p.Release {
+	if change == nil || aws.ToString(change.ChangeSetId) != nativeID || aws.ToString(change.StackId) != identity.ID || releaseID(&types.Stack{Parameters: change.Parameters}) != p.Release || !sameTags(change.Tags, identity.Tags) {
 		return false, errors.New("executing change set does not match saved plan")
+	}
+	if (change.ExecutionStatus == types.ExecutionStatusExecuteInProgress || change.ExecutionStatus == types.ExecutionStatusExecuteComplete) && change.Status != types.ChangeSetStatusCreateComplete {
+		return false, errors.New("executing change set creation is not complete")
+	}
+	// Revalidate native target and immutable identity on every page at execution,
+	// including resume after an uncertain native response.
+	tokens := map[string]bool{}
+	// Track forward progress; an initially running plan retains next-poll reconciliation.
+	executionStatus := change.ExecutionStatus
+	for token := change.NextToken; aws.ToString(token) != ""; {
+		if tokens[*token] {
+			return false, errors.New("change set repeated a page token")
+		}
+		tokens[*token] = true
+		page, err := api.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: aws.String(identity.ID), ChangeSetName: aws.String(nativeID), NextToken: token})
+		if err != nil {
+			return false, err
+		}
+		if page == nil || aws.ToString(page.ChangeSetId) != nativeID || aws.ToString(page.StackId) != identity.ID || releaseID(&types.Stack{Parameters: page.Parameters}) != p.Release || !sameTags(page.Tags, identity.Tags) || page.Status != change.Status || executionObserved(page.ExecutionStatus) && page.Status != types.ChangeSetStatusCreateComplete || !executionProgresses(executionStatus, page.ExecutionStatus) {
+			return false, errors.New("executing change set page does not match saved plan")
+		}
+		executionStatus = page.ExecutionStatus
+		token = page.NextToken
+	}
+	if change.ExecutionStatus == types.ExecutionStatusAvailable {
+		change.ExecutionStatus = executionStatus
 	}
 	if noop {
 		current, err := InspectIdentity(ctx, api, identity.ID)
 		if err != nil {
 			return false, err
 		}
-		if !sameIdentity(current, identity) || change.Status != types.ChangeSetStatusFailed || !noChanges(aws.ToString(change.StatusReason)) {
+		if current.Release != p.Release || current.Outputs["ReleaseID"] != current.Release || !sameIdentity(current, identity) || change.Status != types.ChangeSetStatusFailed || change.ExecutionStatus != types.ExecutionStatusUnavailable || !noChanges(aws.ToString(change.StatusReason)) {
 			return false, errors.New("no-change plan or source identity changed")
 		}
 		return true, nil
@@ -310,7 +353,7 @@ func ExecuteGuarded(ctx context.Context, api GuardedAPI, p GuardedPlan, applicat
 		if e != nil {
 			return false, e
 		}
-		if current.Release != p.Release || !preservesMaps(identity.Outputs, current.Outputs) || !preservesProtected(identity.Resources, current.Resources) {
+		if current.Release != p.Release || current.Outputs["ReleaseID"] != current.Release || !sameTags(current.Tags, identity.Tags) || !preservesMaps(identity.Outputs, current.Outputs) || !preservesProtected(identity.Resources, current.Resources) {
 			return false, errors.New("completed stack changed protected bindings")
 		}
 		return true, nil
@@ -342,7 +385,7 @@ func ExecuteGuarded(ctx context.Context, api GuardedAPI, p GuardedPlan, applicat
 }
 func preservesMaps(before, after map[string]string) bool {
 	for key, value := range before {
-		if key == "LifecycleSchemaReceipt" {
+		if key == "LifecycleSchemaReceipt" || key == "ReleaseID" {
 			continue
 		}
 		if after[key] != value {
@@ -367,7 +410,7 @@ func preservesProtected(before, after map[string]string) bool {
 // PreservesIdentity permits additions while retaining every original protected
 // resource, output, and GitHub App/install parameter binding.
 func PreservesIdentity(before, after StackIdentity) bool {
-	if before.ID != after.ID || !preservesMaps(before.Outputs, after.Outputs) || !preservesProtected(before.Resources, after.Resources) {
+	if before.ID != after.ID || !sameTags(before.Tags, after.Tags) || !preservesMaps(before.Outputs, after.Outputs) || !preservesProtected(before.Resources, after.Resources) {
 		return false
 	}
 	for _, name := range []string{"GitHubAppId", "GitHubInstallationId", "ArtifactsBucket", "ImageRepositoryName"} {

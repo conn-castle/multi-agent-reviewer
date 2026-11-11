@@ -25,14 +25,17 @@ type guardedNative struct {
 
 func newGuardedNative() *guardedNative {
 	base := newUpdateCloud()
-	base.stack.Tags = updateTags(base.stack.Tags, "old")
+	base.stack.Parameters[0] = releaseParameter(testOld)
+	base.stack.Outputs = base.stack.Outputs[1:]
 	assets := *base.stack
 	assets.StackId = aws.String("assets")
 	assets.StackName = aws.String("MarAssets")
 	assets.Outputs = []types.Output{{OutputKey: aws.String("Bucket"), OutputValue: aws.String("bucket")}, {OutputKey: aws.String("RepositoryName"), OutputValue: aws.String("repo")}}
-	assets.Parameters = nil
+	assets.Parameters = []types.Parameter{releaseParameter(testOld)}
+	assets.Outputs = append(assets.Outputs, types.Output{OutputKey: aws.String("ReleaseID"), OutputValue: aws.String(testOld)})
 	app := *base.stack
 	app.StackId = aws.String("app")
+	app.Outputs = append(app.Outputs, types.Output{OutputKey: aws.String("ReleaseID"), OutputValue: aws.String(testOld)})
 	app.Parameters = append(append([]types.Parameter(nil), app.Parameters...), types.Parameter{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}, types.Parameter{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String("repo")})
 	return &guardedNative{updateCloud: base, stacks: map[string]*types.Stack{"assets": &assets, "app": &app}, plans: map[string]*cloudformation.CreateChangeSetInput{}, ids: map[string]string{}, pages: map[string][][]types.Change{}, complete: map[string]bool{}, noop: map[string]bool{}}
 }
@@ -71,12 +74,13 @@ func (n *guardedNative) DescribeChangeSet(_ context.Context, in *cloudformation.
 	if aws.ToString(in.NextToken) != "" {
 		page = 1
 	}
-	out := &cloudformation.DescribeChangeSetOutput{StackId: plan.StackName, ChangeSetId: aws.String(n.ids[name]), Tags: plan.Tags, Status: types.ChangeSetStatusCreateComplete, ExecutionStatus: types.ExecutionStatusAvailable, Changes: n.pages[name][page]}
+	out := &cloudformation.DescribeChangeSetOutput{StackId: plan.StackName, ChangeSetId: aws.String(n.ids[name]), Tags: plan.Tags, Parameters: []types.Parameter{plan.Parameters[findReleaseParameter(plan.Parameters)]}, Status: types.ChangeSetStatusCreateComplete, ExecutionStatus: types.ExecutionStatusAvailable, Changes: n.pages[name][page]}
 	if page == 0 && len(n.pages[name]) > 1 {
 		out.NextToken = aws.String("next")
 	}
 	if n.noop[name] {
 		out.Status = types.ChangeSetStatusFailed
+		out.ExecutionStatus = types.ExecutionStatusUnavailable
 		out.StatusReason = aws.String("The submitted information didn't contain changes.")
 		out.Changes = nil
 	}
@@ -90,7 +94,17 @@ func (n *guardedNative) ExecuteChangeSet(_ context.Context, in *cloudformation.E
 		if aws.ToString(in.ChangeSetName) == id {
 			n.executed = append(n.executed, key)
 			n.complete[key] = true
-			n.stacks[aws.ToString(in.StackName)].Tags = n.plans[key].Tags
+			stack := n.stacks[aws.ToString(in.StackName)]
+			stack.Tags = n.plans[key].Tags
+			stack.Parameters = append([]types.Parameter(nil), stack.Parameters...)
+			stack.Parameters[findReleaseParameter(stack.Parameters)] = n.plans[key].Parameters[findReleaseParameter(n.plans[key].Parameters)]
+			stack.Outputs = append([]types.Output(nil), stack.Outputs...)
+			for i, output := range stack.Outputs {
+				if aws.ToString(output.OutputKey) == "ReleaseID" {
+					stack.Outputs[i].OutputValue = stack.Parameters[findReleaseParameter(stack.Parameters)].ParameterValue
+				}
+			}
+			stack.LastUpdatedTime = aws.Time(time.Unix(200+int64(len(n.executed)), 0))
 			return &cloudformation.ExecuteChangeSetOutput{}, nil
 		}
 	}
@@ -238,6 +252,12 @@ func TestGuardedPreparationRejectsStaleReviewBeforeCreatingPlans(t *testing.T) {
 
 func TestGuardedUnchangedAssetsDoNotBlockApplicationUpdate(t *testing.T) {
 	n := newGuardedNative()
+	n.stacks["assets"].Parameters[0] = releaseParameter(testBundle().ID())
+	for i, o := range n.stacks["assets"].Outputs {
+		if aws.ToString(o.OutputKey) == "ReleaseID" {
+			n.stacks["assets"].Outputs[i].OutputValue = aws.String(testBundle().ID())
+		}
+	}
 	ctx := context.Background()
 	assets, e := InspectIdentity(ctx, n, "assets")
 	if e != nil {
@@ -324,4 +344,13 @@ func TestReprepareRejectsChangedAcceptedBodyBeforeNativeCalls(t *testing.T) {
 			}
 		})
 	}
+}
+
+func findReleaseParameter(parameters []types.Parameter) int {
+	for i, p := range parameters {
+		if aws.ToString(p.ParameterKey) == "ReleaseID" {
+			return i
+		}
+	}
+	panic("fixture missing ReleaseID")
 }

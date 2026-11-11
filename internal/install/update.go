@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 )
 
 var logicalSuffix = regexp.MustCompile(`^[A-F0-9]{8}$`)
@@ -30,13 +31,53 @@ type updateAPI interface {
 	DeleteChangeSet(context.Context, *cloudformation.DeleteChangeSetInput, ...func(*cloudformation.Options)) (*cloudformation.DeleteChangeSetOutput, error)
 }
 
-func releaseID(stack *types.Stack) string {
-	for _, tag := range stack.Tags {
-		if aws.ToString(tag.Key) == "mar:release-id" {
-			return aws.ToString(tag.Value)
-		}
+// readReleaseID reads the required native parameter. Tags never identify a release.
+func readReleaseID(parameters []types.Parameter) (string, error) {
+	id, err := releaseidentity.Read(parameters)
+	if err != nil {
+		return "", fail("release_identity_invalid", err.Error(), nil)
 	}
-	return ""
+	return id, nil
+}
+
+func releaseID(stack *types.Stack) string {
+	id, _ := readReleaseID(stack.Parameters)
+	return id
+}
+
+// executionProgresses allows native execution to advance while pages are read.
+func executionProgresses(before, after types.ExecutionStatus) bool {
+	return before == after || before == types.ExecutionStatusAvailable && (after == types.ExecutionStatusExecuteInProgress || after == types.ExecutionStatusExecuteComplete) || before == types.ExecutionStatusExecuteInProgress && after == types.ExecutionStatusExecuteComplete
+}
+func executionObserved(status types.ExecutionStatus) bool {
+	return status == types.ExecutionStatusExecuteInProgress || status == types.ExecutionStatusExecuteComplete
+}
+
+func sameTags(a, b []types.Tag) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	values := map[string]string{}
+	for _, tag := range a {
+		key := aws.ToString(tag.Key)
+		if _, exists := values[key]; exists {
+			return false
+		}
+		values[key] = aws.ToString(tag.Value)
+	}
+	for _, tag := range b {
+		key := aws.ToString(tag.Key)
+		value, exists := values[key]
+		if !exists || value != aws.ToString(tag.Value) {
+			return false
+		}
+		delete(values, key)
+	}
+	return len(values) == 0
+}
+
+func releaseParameter(id string) types.Parameter {
+	return types.Parameter{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(id)}
 }
 
 func updating(stack *types.Stack) bool {
@@ -44,7 +85,7 @@ func updating(stack *types.Stack) bool {
 }
 
 // The change set is the authoritative target while CloudFormation may still
-// expose the previous release's tags during an asynchronous update.
+// expose a requested parameter before it has applied during an asynchronous update.
 func checkPendingUpdate(ctx context.Context, api cloudFormationAPI, stack *types.Stack, id string) error {
 	if !updating(stack) {
 		return nil
@@ -54,13 +95,27 @@ func checkPendingUpdate(ctx context.Context, api cloudFormationAPI, stack *types
 	if !ok || aws.ToString(stack.ChangeSetId) == "" {
 		return fail("stack_update_unidentified", fmt.Sprintf("stack %s has an update in progress that this installer cannot identify; wait for it to finish", name), nil)
 	}
-	change, err := u.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: stack.ChangeSetId})
-	if err != nil {
-		return awsFailure(ctx, "change_set_inspect_failed", "inspect active update", "CloudFormation", "DescribeChangeSet", name, err)
+	in := &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: stack.ChangeSetId}
+	tokens := map[string]bool{}
+	for {
+		change, err := u.DescribeChangeSet(ctx, in)
+		if err != nil {
+			return awsFailure(ctx, "change_set_inspect_failed", "inspect active update", "CloudFormation", "DescribeChangeSet", name, err)
+		}
+		if change == nil || aws.ToString(change.ChangeSetId) != aws.ToString(stack.ChangeSetId) || aws.ToString(change.StackId) != aws.ToString(stack.StackId) || releaseID(&types.Stack{Parameters: change.Parameters}) != id || !sameTags(change.Tags, stack.Tags) {
+			return fail("stack_update_other_release", fmt.Sprintf("stack %s is updating to another release or changed tags; wait for that operation before installing", name), nil)
+		}
+		token := aws.ToString(change.NextToken)
+		if token == "" {
+			break
+		}
+		if tokens[token] {
+			return fail("change_set_invalid", "active update repeated a page token", nil)
+		}
+		tokens[token] = true
+		in.NextToken = change.NextToken
 	}
-	if change == nil || aws.ToString(change.StackId) != aws.ToString(stack.StackId) || releaseID(&types.Stack{Tags: change.Tags}) != id {
-		return fail("stack_update_other_release", fmt.Sprintf("stack %s is updating to another release; wait for that operation before installing", name), nil)
-	}
+
 	return nil
 }
 
@@ -84,20 +139,10 @@ func updateParameters(previous, desired []types.Parameter) []types.Parameter {
 	return result
 }
 
-func updateTags(previous []types.Tag, id string) []types.Tag {
-	tags := append([]types.Tag(nil), previous...)
-	for i := range tags {
-		if aws.ToString(tags[i].Key) == "mar:release-id" {
-			tags[i].Value = aws.String(id)
-		}
-	}
-	return tags
-}
-
+// safeChanges checks resource effects. Executable output-only plans have no
+// resource changes; their release and template contracts are checked separately.
+// FAILED no-change plans require independent confirmation of the target.
 func safeChanges(changes []types.Change) error {
-	if len(changes) == 0 {
-		return fail("change_set_empty_unconfirmed", "update plan contains no resource changes; no update executed", nil)
-	}
 	for _, change := range changes {
 		r := change.ResourceChange
 		if r == nil || !safeName(aws.ToString(r.ResourceType), 256) || !safeName(aws.ToString(r.LogicalResourceId), 256) || !safeName(string(r.Action), 64) {
@@ -182,7 +227,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		StackName: stack.StackId, ChangeSetName: aws.String(name), ChangeSetType: types.ChangeSetTypeUpdate,
 		Description:  aws.String("mar release " + id),
 		TemplateBody: input.TemplateBody, TemplateURL: input.TemplateURL, Capabilities: input.Capabilities,
-		Parameters: updateParameters(stack.Parameters, input.Parameters), Tags: updateTags(stack.Tags, id),
+		Parameters: updateParameters(stack.Parameters, append(append([]types.Parameter(nil), input.Parameters...), releaseParameter(id))), Tags: stack.Tags,
 	})
 	var exists *types.AlreadyExistsException
 	if err != nil && !errors.As(err, &exists) {
@@ -210,39 +255,20 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	if aws.ToString(change.ChangeSetId) == "" {
 		return planFailure(fail("change_set_invalid", "CloudFormation returned an update plan without an identity", nil))
 	}
-	if aws.ToString(change.StackId) != aws.ToString(stack.StackId) || releaseID(&types.Stack{Tags: change.Tags}) != id {
+	if aws.ToString(change.StackId) != aws.ToString(stack.StackId) {
 		return planFailure(fail("change_set_mismatch", "update plan does not match the requested stack/release", nil))
-	}
-	// Raw service reasons stay private. Use stack/change-set correlation to
-	// inspect the owning account's CloudFormation events.
-	reason := aws.ToString(change.StatusReason)
-	if change.Status == types.ChangeSetStatusFailed && change.ExecutionStatus == types.ExecutionStatusUnavailable {
-		// Delete only this unexecuted, identified failed plan. Never delete an
-		// executing change set or a stack. A future retry can recreate the plan.
-		if _, err := u.DeleteChangeSet(ctx, &cloudformation.DeleteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId}); err != nil {
-			return planFailure(awsFailure(ctx, "change_set_delete_failed", "failed update plan could not be cleared for retry", "CloudFormation", "DeleteChangeSet", name, err))
-		}
-		if strings.Contains(reason, "didn't contain changes") {
-			current, err := findStack(ctx, api, aws.ToString(stack.StackId))
-			if err != nil {
-				return planFailure(err)
-			}
-			if current != nil && releaseID(current) == id && (current.StackStatus == types.StackStatusCreateComplete || current.StackStatus == types.StackStatusUpdateComplete || current.StackStatus == types.StackStatusUpdateRollbackComplete) {
-				return nil
-			}
-			return planFailure(fail("change_set_empty_unconfirmed", "empty update plan did not confirm the requested release; plan cleared for retry, no update executed", nil))
-		}
-		return planFailure(fail("change_set_failed", "update plan failed and was cleared for retry; no update executed; inspect the change set's private CloudFormation events", nil))
-	}
-	if change.Status == types.ChangeSetStatusCreateComplete && (change.ExecutionStatus == types.ExecutionStatusExecuteInProgress || change.ExecutionStatus == types.ExecutionStatusExecuteComplete) {
-		return nil
-	}
-	if change.Status != types.ChangeSetStatusCreateComplete || change.ExecutionStatus != types.ExecutionStatusAvailable {
-		return planFailure(fail("change_set_not_executable", fmt.Sprintf("update plan is not executable (%s/%s); inspect the current stack operation", statusLabel(types.StackStatus(change.Status)), statusLabel(types.StackStatus(change.ExecutionStatus))), nil))
 	}
 	// A rejected executable plan must not remain available for a console/API
 	// execution that bypasses this installer's bootstrap admission checks.
+	// The first page is protected by its status below; retain later-page evidence.
+	executed := false
 	rejectPlan := func(reason error) error {
+		if executed {
+			return planFailure(reason)
+		}
+		if change.ExecutionStatus != types.ExecutionStatusAvailable && change.ExecutionStatus != types.ExecutionStatusUnavailable {
+			return planFailure(reason)
+		}
 		// Refusal must clear the executable plan even when the caller canceled
 		// bootstrap validation. Retain correlation values, with a separate short bound.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -253,17 +279,74 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		}
 		return planFailure(reason)
 	}
+	if releaseID(&types.Stack{Parameters: change.Parameters}) != id || !sameTags(change.Tags, stack.Tags) {
+		return rejectPlan(fail("change_set_mismatch", "update plan does not match the requested stack/release", nil))
+	}
 	changes := append([]types.Change(nil), change.Changes...)
+	tokens := map[string]bool{}
+	// Reconcile the latest valid observation, retaining any evidence of execution.
+	firstExecuting := executionObserved(change.ExecutionStatus)
+	executionStatus := change.ExecutionStatus
 	for token := change.NextToken; token != nil && *token != ""; {
+		if tokens[*token] {
+			return rejectPlan(fail("change_set_invalid", "update plan repeated a page token", nil))
+		}
+		tokens[*token] = true
 		page, err := u.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(name), NextToken: token})
 		if err != nil {
 			return rejectPlan(awsFailure(ctx, "change_set_inspect_failed", "could not read the complete update plan", "CloudFormation", "DescribeChangeSet", name, err))
 		}
-		if page == nil {
-			return rejectPlan(fail("change_set_invalid", "CloudFormation returned an empty update-plan page", nil))
+		if page != nil && aws.ToString(page.ChangeSetId) == aws.ToString(change.ChangeSetId) && aws.ToString(page.StackId) == aws.ToString(stack.StackId) && executionObserved(page.ExecutionStatus) {
+			executed = true
 		}
+		if page == nil || aws.ToString(page.ChangeSetId) != aws.ToString(change.ChangeSetId) || aws.ToString(page.StackId) != aws.ToString(stack.StackId) || releaseID(&types.Stack{Parameters: page.Parameters}) != id || !sameTags(page.Tags, stack.Tags) || page.Status != change.Status || !executionProgresses(executionStatus, page.ExecutionStatus) {
+			return rejectPlan(fail("change_set_invalid", "CloudFormation returned a mismatched update-plan page", nil))
+		}
+		executionStatus = page.ExecutionStatus
 		changes = append(changes, page.Changes...)
 		token = page.NextToken
+	}
+	change.ExecutionStatus = executionStatus
+	// Raw service reasons stay private. Use stack/change-set correlation to
+	// inspect the owning account's CloudFormation events.
+	reason := aws.ToString(change.StatusReason)
+	if change.Status == types.ChangeSetStatusFailed && change.ExecutionStatus == types.ExecutionStatusUnavailable {
+		// Delete only this unexecuted, identified failed plan. Never delete an
+		// executing change set or a stack. A future retry can recreate the plan.
+		if _, err := u.DeleteChangeSet(ctx, &cloudformation.DeleteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId}); err != nil {
+			return planFailure(awsFailure(ctx, "change_set_delete_failed", "failed update plan could not be cleared for retry", "CloudFormation", "DeleteChangeSet", name, err))
+		}
+		if noChanges(reason) && len(changes) == 0 {
+			current, err := findStack(ctx, api, aws.ToString(stack.StackId))
+			if err != nil {
+				return planFailure(err)
+			}
+			if releaseID(stack) == id && current != nil && sameTags(current.Tags, stack.Tags) && aws.ToString(current.StackId) == aws.ToString(stack.StackId) && !isBootstrap(current) && releaseID(current) == id && (current.StackStatus == types.StackStatusCreateComplete || current.StackStatus == types.StackStatusUpdateComplete || current.StackStatus == types.StackStatusUpdateRollbackComplete) {
+				return nil
+			}
+			return planFailure(fail("change_set_empty_unconfirmed", "empty update plan did not confirm the requested release; plan cleared for retry, no update executed", nil))
+		}
+		return planFailure(fail("change_set_failed", "update plan failed and was cleared for retry; no update executed; inspect the change set's private CloudFormation events", nil))
+	}
+	if change.Status == types.ChangeSetStatusCreateComplete && executionObserved(change.ExecutionStatus) {
+		if !firstExecuting {
+			if err := safeChanges(changes); err != nil {
+				return rejectPlan(err)
+			}
+			if aws.ToString(stack.StackName) == "MultiAgentReviewer" {
+				bootstrap, ok := api.(*bootstrapCloud)
+				if !ok {
+					return rejectPlan(fail("bootstrap_completion_unavailable", "application setup requires exact-release bootstrap validation", nil))
+				}
+				if err := bootstrap.validateCompletion(ctx, stack, id); err != nil {
+					return rejectPlan(err)
+				}
+			}
+		}
+		return nil
+	}
+	if change.Status != types.ChangeSetStatusCreateComplete || change.ExecutionStatus != types.ExecutionStatusAvailable {
+		return planFailure(fail("change_set_not_executable", fmt.Sprintf("update plan is not executable (%s/%s); inspect the current stack operation", statusLabel(types.StackStatus(change.Status)), statusLabel(types.StackStatus(change.ExecutionStatus))), nil))
 	}
 	if err = safeChanges(changes); err != nil {
 		return rejectPlan(err)
@@ -273,7 +356,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	if err != nil {
 		return rejectPlan(err)
 	}
-	if current == nil || aws.ToString(current.StackId) != aws.ToString(stack.StackId) || current.StackStatus != stack.StackStatus || !aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(current) != releaseID(stack) {
+	if current == nil || aws.ToString(current.StackId) != aws.ToString(stack.StackId) || current.StackStatus != stack.StackStatus || !aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(current) != releaseID(stack) || isBootstrap(current) != isBootstrap(stack) || !sameTags(current.Tags, stack.Tags) {
 		return rejectPlan(fail("stack_changed_during_plan", "stack changed while preparing its update; rerun to inspect current state", nil))
 	}
 	if aws.ToString(stack.StackName) == "MultiAgentReviewer" {
@@ -289,7 +372,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		if err != nil {
 			return rejectPlan(err)
 		}
-		if latest == nil || aws.ToString(latest.StackId) != aws.ToString(stack.StackId) || latest.StackStatus != stack.StackStatus || !aws.ToTime(latest.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(latest) != releaseID(stack) {
+		if latest == nil || aws.ToString(latest.StackId) != aws.ToString(stack.StackId) || latest.StackStatus != stack.StackStatus || !aws.ToTime(latest.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(latest) != releaseID(stack) || isBootstrap(latest) != isBootstrap(stack) || !sameTags(latest.Tags, stack.Tags) {
 			return rejectPlan(fail("stack_changed_during_validation", "stack changed while validating bootstrap inventory; no update executed, rerun to inspect", nil))
 		}
 	}

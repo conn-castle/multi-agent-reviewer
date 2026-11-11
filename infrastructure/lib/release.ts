@@ -71,7 +71,16 @@ export function releaseStacks(app: cdk.App): {
     // scripts/package-release.mjs passes no context, so releases omit it.
     resumeCanaryRepository: app.node.tryGetContext("resumeCanaryRepository"),
   });
-  new LifecycleStack(app, reviewer);
+  const lifecycle = new LifecycleStack(app, reviewer);
+  for (const stack of [assets, reviewer, lifecycle]) {
+    const release = new cdk.CfnParameter(stack, "ReleaseID", {
+      type: "String",
+      allowedPattern: "[a-f0-9]{64}",
+    });
+    new cdk.CfnOutput(stack, "DeployedReleaseID", {
+      value: release.valueAsString,
+    }).overrideLogicalId("ReleaseID");
+  }
   // Installer updates resubmit every previously deployed parameter name.
   // Removing a CfnParameter below makes CloudFormation reject the change set.
   for (const name of ["ArtifactsBucket", "ImageRepositoryName"]) {
