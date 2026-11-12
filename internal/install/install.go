@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
@@ -94,6 +95,10 @@ func prefixed(target string, err error) error {
 var accountPattern = regexp.MustCompile(`^[0-9]{12}$`)
 
 type Options struct {
+	// CatalogURL overrides the release catalog only when creating fresh stacks.
+	// Empty uses the template default. A partial setup's retained lifecycle catalog
+	// also governs its missing application; completion and updates retain values.
+	CatalogURL              string
 	LifecycleTemplateBucket string
 	Region, Account         string
 	NativeProgress          func(string) error
@@ -193,6 +198,25 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		if err = checkAssetBindings(assetsStack, existing); err != nil {
 			return err
 		}
+	}
+	var selectedTemplate struct{ Parameters map[string]json.RawMessage }
+	if err = json.Unmarshal(template, &selectedTemplate); err != nil {
+		return fail("release_invalid", "selected application template parameters could not be read", err)
+	}
+	_, supportsCatalog := selectedTemplate.Parameters["CatalogURL"]
+	lifecycleSupportsCatalog := false
+	if len(b.LifecycleTemplate) > 0 {
+		var lifecycleTemplate struct{ Parameters map[string]json.RawMessage }
+		if err = json.Unmarshal(b.LifecycleTemplate, &lifecycleTemplate); err != nil {
+			return fail("release_invalid", "lifecycle template parameters could not be read", err)
+		}
+		_, lifecycleSupportsCatalog = lifecycleTemplate.Parameters["CatalogURL"]
+		if supportsCatalog != lifecycleSupportsCatalog {
+			return fail("release_invalid", "selected application and lifecycle templates must declare CatalogURL together", nil)
+		}
+	}
+	if existing == nil && opts.CatalogURL != "" && len(b.LifecycleTemplate) == 0 && !supportsCatalog {
+		return fail("catalog_override_unsupported", "selected application template does not declare CatalogURL; no application stack created", nil)
 	}
 	if opts.ApplicationBaseline != nil {
 		baseline := opts.ApplicationBaseline
@@ -342,20 +366,66 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return err
 		}
 	}
-	if bootstrap && len(b.LifecycleTemplate) > 0 {
+	catalogURL := opts.CatalogURL
+	if len(b.LifecycleTemplate) > 0 && (bootstrap || existing == nil) {
 		existingLifecycle, inspectErr := findStack(ctx, cfn, "MultiAgentReviewerLifecycle")
 		if inspectErr != nil {
 			return inspectErr
 		}
+		if !bootstrap && existing == nil && existingLifecycle == nil {
+			return fail("lifecycle_catalog_unverified", "independent lifecycle controls are missing; resume the original bootstrap before creating the application", nil)
+		}
 		if existingLifecycle != nil && releaseID(existingLifecycle) != b.ID() {
 			return fail("lifecycle_exists", "independent lifecycle controls already exist for another release; preserve them and resume the original setup", nil)
 		}
-		templateURL, e := retainInitialTemplate(ctx, s3.NewFromConfig(cfg), opts.LifecycleTemplateBucket, opts.Account, opts.Region, b.ID(), b.LifecycleTemplate)
-		if e != nil {
-			return e
+		if bootstrap {
+			templateURL, e := retainInitialTemplate(ctx, s3.NewFromConfig(cfg), opts.LifecycleTemplateBucket, opts.Account, opts.Region, b.ID(), b.LifecycleTemplate)
+			if e != nil {
+				return e
+			}
+			parameters := []cfntypes.Parameter{{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])}, {ParameterKey: aws.String("ControllerDigest"), ParameterValue: aws.String(strings.Split(b.Images["management"], "@")[1])}}
+			if opts.CatalogURL != "" {
+				parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(opts.CatalogURL)})
+			}
+			if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID(), false); err != nil {
+				return err
+			}
 		}
-		if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: []cfntypes.Parameter{{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])}, {ParameterKey: aws.String("ControllerDigest"), ParameterValue: aws.String(strings.Split(b.Images["management"], "@")[1])}}, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID(), false); err != nil {
-			return err
+		if existing == nil && (bootstrap || existingLifecycle != nil) {
+			// Read the controls actually created or joined, including a same-release
+			// concurrent create after the initial lookup reported absence.
+			name := "MultiAgentReviewerLifecycle"
+			if existingLifecycle != nil {
+				name = aws.ToString(existingLifecycle.StackId)
+			}
+			retained, e := findStack(ctx, cfn, name)
+			if e != nil {
+				return e
+			}
+			if retained == nil || existingLifecycle != nil && aws.ToString(retained.StackId) != aws.ToString(existingLifecycle.StackId) || releaseID(retained) != b.ID() || stackOutputs(retained)["ReleaseID"] != b.ID() {
+				return fail("lifecycle_catalog_unverified", "retained lifecycle identity changed; preserve setup and inspect the original controls before creating the application", nil)
+			}
+			if e = checkStack(retained, b.ID()); e != nil {
+				return e
+			}
+			if updating(retained) || retained.StackStatus == cfntypes.StackStatusCreateInProgress {
+				return fail("lifecycle_catalog_unverified", "wait for the retained lifecycle stack to finish before creating the application", nil)
+			}
+			// Continuing controls without this parameter retains their original
+			// template behavior, regardless of a newer caller's optional override.
+			catalogURL = ""
+			if lifecycleSupportsCatalog {
+				count := 0
+				for _, p := range retained.Parameters {
+					if aws.ToString(p.ParameterKey) == "CatalogURL" {
+						count++
+						catalogURL = aws.ToString(p.ParameterValue)
+					}
+				}
+				if count != 1 || catalogURL == "" {
+					return fail("lifecycle_catalog_unverified", "retained lifecycle CatalogURL is missing or ambiguous; preserve setup and inspect its native parameters before creating the application", nil)
+				}
+			}
 		}
 	}
 	key := "releases/" + applicationID + "/application.json"
@@ -368,6 +438,9 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		return awsFailure(ctx, "template_upload_failed", "upload deployment template", "S3", "PutObject", key, err)
 	}
 	parameters := append(storageParameters, imageParameters(b)...)
+	if existing == nil && catalogURL != "" {
+		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(catalogURL)})
+	}
 	outputs, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{
 		StackName:   aws.String("MultiAgentReviewer"),
 		TemplateURL: aws.String(fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", assets["Bucket"], opts.Region, key)),

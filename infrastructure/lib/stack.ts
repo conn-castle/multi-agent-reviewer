@@ -182,6 +182,11 @@ function githubIdString(id: number): string {
 export class ReviewerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ReviewerStackProps) {
     super(scope, id, props);
+    const catalogURL = new cdk.CfnParameter(this, "CatalogURL", {
+      type: "String",
+      minLength: 1,
+      default: "https://multiagentreviewer.com/api/releases",
+    });
     requirePositiveInteger("githubAppId", props.githubAppId);
     requirePositiveInteger("githubInstallationId", props.githubInstallationId);
 
@@ -2799,10 +2804,7 @@ export class ReviewerStack extends cdk.Stack {
           );
           child.addEnvironment("MAR_LIFECYCLE_CACHE", lifecycleCache);
           child.addEnvironment("MAR_LIFECYCLE_KEY", lifecycleKey);
-          child.addEnvironment(
-            "MAR_CATALOG_URL",
-            "https://multiagentreviewer.com/api/releases",
-          );
+          child.addEnvironment("MAR_CATALOG_URL", catalogURL.valueAsString);
         }
         if (child === management || child === webhook)
           child.addEnvironment(

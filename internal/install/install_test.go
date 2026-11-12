@@ -44,6 +44,9 @@ func applicationTemplate(parameters []string) json.RawMessage {
 		declared[name] = map[string]string{"Type": "String"}
 	}
 	declared["ReleaseID"] = map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}
+	if _, ok := declared["CatalogURL"]; ok {
+		declared["CatalogURL"] = map[string]string{"Type": "String", "Default": "https://multiagentreviewer.com/api/releases"}
+	}
 	raw, _ := json.Marshal(map[string]any{"Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Parameters": declared, "Resources": map[string]any{"Task": map[string]string{"Type": "AWS::ECS::TaskDefinition"}}})
 	return raw
 }
@@ -358,22 +361,24 @@ func TestInstallSubmitsExactlyTheReleaseTemplateParameters(t *testing.T) {
 // makes, recording every call by action. The application stack is created
 // complete with its required outputs; putStatus makes the template upload fail.
 type fakeAWS struct {
-	t                   *testing.T
-	calls               map[string]int
-	assetOutputs        map[string]string
-	ecrToken            string
-	createdRelease      string
-	lifecycleRelease    string
-	lifecycleParameters map[string]string
-	putStatus           int
+	t                       *testing.T
+	calls                   map[string]int
+	assetOutputs            map[string]string
+	ecrToken                string
+	createdRelease          string
+	lifecycleRelease        string
+	lifecycleParameters     map[string]string
+	lifecycleCatalogDefault string
+	putStatus               int
 	// Recorded template upload and application stack submission.
-	putPath, putOwner         string
-	applicationRelease        string
-	applicationTemplateURL    string
-	applicationParameters     map[string]string
-	applicationParameterOrder []string
-	plannedTemplateURL        string
-	applicationUpdated        bool
+	putPath, putOwner             string
+	applicationRelease            string
+	applicationTemplateURL        string
+	applicationParameters         map[string]string
+	applicationPreviousParameters map[string]bool
+	applicationParameterOrder     []string
+	plannedTemplateURL            string
+	applicationUpdated            bool
 }
 
 func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -427,18 +432,33 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	describe := func(name, release string, outputs map[string]string) {
 		var rendered strings.Builder
+		fmt.Fprintf(&rendered, `<member><OutputKey>ReleaseID</OutputKey><OutputValue>%s</OutputValue></member>`, release)
 		for key, value := range outputs {
-			fmt.Fprintf(&rendered, `<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>`, key, value)
+			if key != "ReleaseID" {
+				fmt.Fprintf(&rendered, `<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>`, key, value)
+			}
 		}
 		status, stamp, parameters := "CREATE_COMPLETE", "", ""
 		if name == "MultiAgentReviewer" {
 			if f.applicationUpdated {
 				status, stamp = "UPDATE_COMPLETE", "<LastUpdatedTime>2026-09-23T00:00:00Z</LastUpdatedTime>"
 			}
-			for key, value := range f.applicationParameters {
-				if key != "ReleaseID" {
-					parameters += fmt.Sprintf("<member><ParameterKey>%s</ParameterKey><ParameterValue>%s</ParameterValue></member>", key, value)
-				}
+		}
+		var nativeParameters map[string]string
+		switch name {
+		case "MultiAgentReviewer":
+			nativeParameters = f.applicationParameters
+		case "MultiAgentReviewerLifecycle":
+			nativeParameters = f.lifecycleParameters
+		}
+		if name == "MultiAgentReviewerLifecycle" && f.lifecycleCatalogDefault != "" {
+			if _, present := nativeParameters["CatalogURL"]; !present {
+				parameters += fmt.Sprintf("<member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>%s</ParameterValue></member>", f.lifecycleCatalogDefault)
+			}
+		}
+		for key, value := range nativeParameters {
+			if key != "ReleaseID" {
+				parameters += fmt.Sprintf("<member><ParameterKey>%s</ParameterKey><ParameterValue>%s</ParameterValue></member>", key, value)
 			}
 		}
 		fmt.Fprintf(w, `<DescribeStacksResponse%s><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/1</StackId><StackStatus>%s</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime>%s<Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member>%s</Parameters><Outputs>%s</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, ns, name, name, status, stamp, release, parameters, rendered.String())
@@ -451,10 +471,16 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if release() != f.applicationRelease {
 			f.t.Error("bootstrap completion changed release identity")
 		}
+		previous := f.applicationParameters
 		f.applicationParameters = map[string]string{}
+		f.applicationPreviousParameters = map[string]bool{}
 		for i := 1; r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i)) != ""; i++ {
-			if r.Form.Get(fmt.Sprintf("Parameters.member.%d.UsePreviousValue", i)) != "true" {
-				f.applicationParameters[r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
+			key := r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))
+			if r.Form.Get(fmt.Sprintf("Parameters.member.%d.UsePreviousValue", i)) == "true" {
+				f.applicationPreviousParameters[key] = true
+				f.applicationParameters[key] = previous[key]
+			} else {
+				f.applicationParameters[key] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
 			}
 		}
 		fmt.Fprint(w, `<CreateChangeSetResponse><CreateChangeSetResult><Id>native-completion</Id></CreateChangeSetResult></CreateChangeSetResponse>`)
@@ -674,53 +700,343 @@ func TestStackFailuresCarryReasonAndAllowlistedServiceMetadata(t *testing.T) {
 var installedAssets = map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": ecrHost + "/images"}
 
 func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
+	for _, catalogURL := range []string{"", "https://fixture.example/releases"} {
+		label := "default"
+		if catalogURL != "" {
+			label = "explicit catalog"
+		}
+		t.Run(label, func(t *testing.T) {
+			b := localRelease(t)
+			b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
+			b.BootstrapTemplate = b.ApplicationTemplate
+			b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
+			routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+			seedPrivateProviders(t, &b)
+			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+			cloud.lifecycleCatalogDefault = "https://multiagentreviewer.com/api/releases"
+			useAWS(t, cloud)
+			originalID := b.ID()
+			opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: catalogURL}
+			if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
+				t.Fatalf("install: %v", err)
+			}
+			if cloud.lifecycleRelease != b.ID() || cloud.lifecycleParameters["ReleaseID"] != b.ID() || cloud.lifecycleParameters["ImageRepositoryName"] != "images" {
+				t.Fatalf("initial lifecycle stack did not receive native release identity: %+v", cloud.lifecycleParameters)
+			}
+			if value, present := cloud.lifecycleParameters["CatalogURL"]; value != catalogURL || present != (catalogURL != "") {
+				t.Fatalf("lifecycle create must omit an empty option: %v", cloud.lifecycleParameters)
+			}
+			retainedCatalog := catalogURL
+			if retainedCatalog == "" {
+				retainedCatalog = cloud.lifecycleCatalogDefault
+			}
+			if cloud.applicationParameters["CatalogURL"] != retainedCatalog {
+				t.Fatalf("application must use actual lifecycle catalog: %v", cloud.applicationParameters)
+			}
+			key := "releases/" + b.ID() + "/bootstrap.json"
+			if cloud.calls["PutObject"] != 2 || cloud.putPath != "/bucket/"+key || cloud.putOwner != "123456789012" {
+				t.Fatalf("template upload: calls=%v path=%s owner=%s", cloud.calls, cloud.putPath, cloud.putOwner)
+			}
+			if cloud.applicationTemplateURL != "https://bucket.s3.us-east-1.amazonaws.com/"+key || cloud.applicationRelease != b.ID() {
+				t.Fatalf("application stack: template %s release %s", cloud.applicationTemplateURL, cloud.applicationRelease)
+			}
+			var want []string
+			for _, name := range releaseParameters {
+				if name != "GitHubAppId" && name != "GitHubInstallationId" {
+					want = append(want, name)
+				}
+			}
+			want = append(want, "CatalogURL")
+			if !slices.Equal(slices.Sorted(slices.Values(cloud.applicationParameterOrder)), slices.Sorted(slices.Values(want))) {
+				t.Fatalf("application stack parameters %v, want exactly %v", cloud.applicationParameterOrder, want)
+			}
+			if cloud.applicationParameters["ArtifactsBucket"] != "bucket" || cloud.applicationParameters["ImageRepositoryName"] != "images" {
+				t.Fatalf("storage parameters: %v", cloud.applicationParameters)
+			}
+			if b.ID() != originalID {
+				t.Fatal("installation mutated original public inputs or Bundle ID")
+			}
+			for _, target := range NativeTargets {
+				if cloud.applicationParameters[digestParameter(target)] != b.PreparedImages[target] {
+					t.Fatalf("%s deployed its public base instead of prepared runtime", target)
+				}
+			}
+			management, _ := name.NewDigest(b.Images["management"])
+			if cloud.applicationParameters["ManagementDigest"] != management.DigestStr() {
+				t.Fatal("management base digest was rewritten")
+			}
+			ref, _ := name.NewDigest(b.Images["trusted"])
+			if cloud.applicationParameters["TrustedDigest"] != ref.DigestStr() {
+				t.Fatalf("image digest parameter: %v", cloud.applicationParameters)
+			}
+			// Completing bootstrap retains its catalog even if a caller supplies a
+			// different option; the lifecycle controllers keep their initial environment.
+			opts.CatalogURL = "https://other.example/releases"
+			if err := BrowserPhase(context.Background(), b, opts, false); err != nil {
+				t.Fatalf("complete: %v", err)
+			}
+			if value, present := cloud.applicationParameters["CatalogURL"]; value != retainedCatalog || !present || !cloud.applicationPreviousParameters["CatalogURL"] {
+				t.Fatalf("completion changed catalog configuration: %v previous=%v", cloud.applicationParameters, cloud.applicationPreviousParameters)
+			}
+			if cloud.calls["CreateStack"] != 3 || cloud.calls["ExecuteChangeSet"] != 1 {
+				t.Fatalf("completion recreated stacks or skipped the update: %v", cloud.calls)
+			}
+			// A full application can also be created from an existing prepared asset
+			// cache without an application stack. Exercise that public create boundary.
+			cloud.applicationRelease = ""
+			cloud.applicationUpdated = false
+
+			opts.CatalogURL = catalogURL
+			if err := BrowserPhase(context.Background(), b, opts, false); err != nil {
+				t.Fatalf("full create: %v", err)
+			}
+			if value := cloud.applicationParameters["CatalogURL"]; value != retainedCatalog {
+				t.Fatalf("full create did not retain lifecycle catalog: %v", cloud.applicationParameters)
+			}
+		})
+	}
+}
+
+func TestBrowserPhaseRejectsUnsupportedCatalogOverrideBeforePreparation(t *testing.T) {
+	for _, bootstrap := range []bool{true, false} {
+		for _, catalogURL := range []string{"", "https://custom.example/releases"} {
+			t.Run(fmt.Sprintf("bootstrap=%t/catalog=%q", bootstrap, catalogURL), func(t *testing.T) {
+				b := localRelease(t)
+				// Only the selected phase lacks the optional parameter. Checking
+				// the other phase instead would miss the unsupported override.
+				supported := applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
+				if bootstrap {
+					b.ApplicationTemplate = supported
+				} else {
+					b.BootstrapTemplate = supported
+				}
+				routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+				seedPrivateProviders(t, &b)
+				cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+				useAWS(t, cloud)
+				opts := Options{Account: "123456789012", Region: "us-east-1"}
+				if !bootstrap {
+					// Prepare the existing cache through the public setup path, then
+					// model the absent application for a direct full-template create.
+					if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
+						t.Fatalf("prepare asset cache: %v", err)
+					}
+					cloud.applicationRelease = ""
+					cloud.calls = map[string]int{}
+				}
+				opts.CatalogURL = catalogURL
+				err := BrowserPhase(context.Background(), b, opts, bootstrap)
+				if catalogURL == "" {
+					if err != nil || cloud.applicationRelease != b.ID() {
+						t.Fatalf("original template without override must install: %v", err)
+					}
+					if _, present := cloud.applicationParameters["CatalogURL"]; present {
+						t.Fatalf("original template received unsupported parameter: %v", cloud.applicationParameters)
+					}
+					return
+				}
+				var typed *Error
+				if !errors.As(err, &typed) || typed.Reason != "catalog_override_unsupported" {
+					t.Fatalf("unsupported selected-template override: want catalog_override_unsupported, got %v; calls=%v parameters=%v", err, cloud.calls, cloud.applicationParameters)
+				}
+				if cloud.calls["CreateStack"] != 0 || cloud.calls["GetAuthorizationToken"] != 0 || cloud.calls["PutObject"] != 0 {
+					t.Fatalf("unsupported override performed avoidable preparation: %v", cloud.calls)
+				}
+			})
+		}
+	}
+}
+
+func TestBrowserPhaseRejectsIncoherentCatalogTemplatesBeforePreparation(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		bootstrap        bool
+		lifecycleCatalog bool
+		catalogURL       string
+	}{
+		{"bootstrap lifecycle only default", true, true, ""},
+		{"bootstrap lifecycle only custom", true, true, "https://custom.example/releases"},
+		{"full lifecycle only default", false, true, ""},
+		{"full lifecycle only custom", false, true, "https://custom.example/releases"},
+		{"bootstrap application only default", true, false, ""},
+		{"full application only custom", false, false, "https://custom.example/releases"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := localRelease(t)
+			original := applicationTemplate(releaseParameters)
+			supported := applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
+			selected, coherent := supported, original
+			b.LifecycleTemplate = applicationTemplate(nil)
+			if tc.lifecycleCatalog {
+				selected, coherent = original, supported
+				b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
+			}
+			b.ApplicationTemplate, b.BootstrapTemplate = coherent, selected
+			if !tc.bootstrap {
+				b.ApplicationTemplate, b.BootstrapTemplate = selected, coherent
+			}
+			routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+			seedPrivateProviders(t, &b)
+			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+			if tc.lifecycleCatalog {
+				cloud.lifecycleCatalogDefault = "https://multiagentreviewer.com/api/releases"
+			}
+			useAWS(t, cloud)
+			opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
+			if !tc.bootstrap {
+				// Prepare through the coherent bootstrap of the same immutable bundle;
+				// the full selected template is already incoherent, never rewritten.
+				if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
+					t.Fatalf("prepare same-bundle asset cache: %v", err)
+				}
+				cloud.applicationRelease = ""
+				cloud.calls = map[string]int{}
+			}
+			opts.CatalogURL = tc.catalogURL
+			err := BrowserPhase(context.Background(), b, opts, tc.bootstrap)
+			var typed *Error
+			if !errors.As(err, &typed) || typed.Reason != "release_invalid" {
+				t.Errorf("incoherent selected/lifecycle CatalogURL declarations: want release_invalid, got %v", err)
+			}
+			if cloud.calls["GetAuthorizationToken"] != 0 || cloud.calls["PutObject"] != 0 || cloud.calls["CreateStack"] != 0 {
+				t.Errorf("incoherent templates performed avoidable preparation: %v", cloud.calls)
+			}
+		})
+	}
+}
+
+func TestBrowserPhaseFullCreateRequiresLifecycle(t *testing.T) {
 	b := localRelease(t)
-	b.LifecycleTemplate = applicationTemplate(nil)
+	b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
+	b.BootstrapTemplate = b.ApplicationTemplate
+	b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
 	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 	seedPrivateProviders(t, &b)
-	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password")), lifecycleCatalogDefault: "https://multiagentreviewer.com/api/releases"}
 	useAWS(t, cloud)
-	originalID := b.ID()
-	if err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}, true); err != nil {
-		t.Fatalf("install: %v", err)
+	opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
+	if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
+		t.Fatal(err)
 	}
-	if cloud.lifecycleRelease != b.ID() || cloud.lifecycleParameters["ReleaseID"] != b.ID() || cloud.lifecycleParameters["ImageRepositoryName"] != "images" {
-		t.Fatalf("initial lifecycle stack did not receive native release identity: %+v", cloud.lifecycleParameters)
+	cloud.applicationRelease = ""
+	cloud.lifecycleRelease = ""
+	cloud.calls = map[string]int{}
+	err := BrowserPhase(context.Background(), b, opts, false)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "lifecycle_catalog_unverified" || cloud.calls["CreateStack"] != 0 {
+		t.Fatalf("missing required controls did not block full create: err=%v calls=%v", err, cloud.calls)
 	}
-	key := "releases/" + b.ID() + "/bootstrap.json"
-	if cloud.calls["PutObject"] != 2 || cloud.putPath != "/bucket/"+key || cloud.putOwner != "123456789012" {
-		t.Fatalf("template upload: calls=%v path=%s owner=%s", cloud.calls, cloud.putPath, cloud.putOwner)
+}
+
+func TestBrowserPhaseConcurrentLifecycleRetainsCatalog(t *testing.T) {
+	const concurrentCatalog = "https://concurrent.example/releases"
+	for _, option := range []string{"https://caller.example/releases", ""} {
+		t.Run(fmt.Sprintf("option=%q", option), func(t *testing.T) {
+			b := localRelease(t)
+			b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
+			b.BootstrapTemplate = b.ApplicationTemplate
+			b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
+			routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+			seedPrivateProviders(t, &b)
+			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+			interleaved := false
+			useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				if !interleaved && r.Form.Get("Action") == "DescribeStacks" && r.Form.Get("StackName") == "MultiAgentReviewerLifecycle" {
+					// The first lookup sees absence. Another same-release installer
+					// creates the lifecycle before ensureStack performs its lookup.
+					interleaved = true
+					cloud.calls["DescribeStacks"]++
+					cloud.lifecycleRelease = b.ID()
+					cloud.lifecycleParameters = map[string]string{"ReleaseID": b.ID(), "CatalogURL": concurrentCatalog, "ImageRepositoryName": "images"}
+					w.Header().Set("Content-Type", "text/xml")
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
+					return
+				}
+				cloud.ServeHTTP(w, r)
+			}))
+			if err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: option}, true); err != nil {
+				t.Fatalf("concurrent lifecycle join: %v", err)
+			}
+			if !interleaved || cloud.applicationParameters["CatalogURL"] != concurrentCatalog {
+				t.Fatalf("joined lifecycle catalog %q but application received %q (caller %q)", concurrentCatalog, cloud.applicationParameters["CatalogURL"], option)
+			}
+			if cloud.lifecycleParameters["CatalogURL"] != concurrentCatalog || cloud.calls["CreateStack"] != 2 || cloud.calls["CreateChangeSet"] != 0 {
+				t.Fatalf("concurrent lifecycle was mutated or recreated: %v %v", cloud.lifecycleParameters, cloud.calls)
+			}
+		})
 	}
-	if cloud.applicationTemplateURL != "https://bucket.s3.us-east-1.amazonaws.com/"+key || cloud.applicationRelease != b.ID() {
-		t.Fatalf("application stack: template %s release %s", cloud.applicationTemplateURL, cloud.applicationRelease)
-	}
-	var want []string
-	for _, name := range releaseParameters {
-		if name != "GitHubAppId" && name != "GitHubInstallationId" {
-			want = append(want, name)
+}
+
+func TestBrowserPhaseRetryRetainsLifecycleCatalogBeforeApplicationCreation(t *testing.T) {
+	const retained = "https://retained.example/releases"
+	for _, bootstrap := range []bool{true, false} {
+		for _, tc := range []struct {
+			name, retryCatalog, nativeCatalog, wantCatalog, wantReason string
+			nativePresent, legacy                                      bool
+		}{
+			{name: "changed option", retryCatalog: "https://changed.example/releases", nativePresent: true, nativeCatalog: retained, wantCatalog: retained},
+			{name: "omitted option", nativePresent: true, nativeCatalog: retained, wantCatalog: retained},
+			{name: "missing native parameter", retryCatalog: retained, wantReason: "lifecycle_catalog_unverified"},
+			{name: "empty native parameter", retryCatalog: retained, nativePresent: true, wantReason: "lifecycle_catalog_unverified"},
+			{name: "older bundle without catalog parameter", legacy: true},
+			{name: "older bundle with nonempty retry option", legacy: true, retryCatalog: "https://changed.example/releases"},
+		} {
+			t.Run(fmt.Sprintf("bootstrap=%t/%s", bootstrap, tc.name), func(t *testing.T) {
+				b := localRelease(t)
+				b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
+				b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
+				initialCatalog := retained
+				if tc.legacy {
+					b.ApplicationTemplate = applicationTemplate(releaseParameters)
+					b.LifecycleTemplate = applicationTemplate(nil)
+					initialCatalog = ""
+				}
+				b.BootstrapTemplate = b.ApplicationTemplate
+				routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+				seedPrivateProviders(t, &b)
+				cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+				interrupted := false
+				useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !interrupted && r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/bootstrap.json") {
+						interrupted = true
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>interrupted before application create</Message></Error>`)
+						return
+					}
+					cloud.ServeHTTP(w, r)
+				}))
+				opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: initialCatalog}
+				err := BrowserPhase(context.Background(), b, opts, true)
+				var typed *Error
+				if !errors.As(err, &typed) || typed.Reason != "template_upload_failed" || !interrupted || cloud.applicationRelease != "" || cloud.lifecycleRelease != b.ID() || cloud.lifecycleParameters["CatalogURL"] != initialCatalog {
+					t.Fatalf("did not reach interrupted partial setup: err=%v application=%q lifecycle=%q parameters=%v", err, cloud.applicationRelease, cloud.lifecycleRelease, cloud.lifecycleParameters)
+				}
+				if tc.nativePresent {
+					cloud.lifecycleParameters["CatalogURL"] = tc.nativeCatalog
+				} else {
+					delete(cloud.lifecycleParameters, "CatalogURL")
+				}
+				opts.CatalogURL = tc.retryCatalog
+				err = BrowserPhase(context.Background(), b, opts, bootstrap)
+				if tc.wantReason != "" {
+					if !errors.As(err, &typed) || typed.Reason != tc.wantReason || cloud.applicationRelease != "" || cloud.calls["CreateStack"] != 2 {
+						t.Fatalf("unknown retained catalog did not block application creation: err=%v calls=%v", err, cloud.calls)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("retry: %v", err)
+				}
+				if got, present := cloud.applicationParameters["CatalogURL"]; got != tc.wantCatalog || present != (tc.wantCatalog != "") {
+					t.Fatalf("application CatalogURL = %q, want retained lifecycle CatalogURL %q (retry option %q)", got, tc.wantCatalog, tc.retryCatalog)
+				}
+				if cloud.lifecycleParameters["CatalogURL"] != tc.nativeCatalog || cloud.calls["CreateStack"] != 3 || cloud.calls["CreateChangeSet"] != 0 {
+					t.Fatalf("retry changed lifecycle or recreated existing resources: parameters=%v calls=%v", cloud.lifecycleParameters, cloud.calls)
+				}
+			})
 		}
-	}
-	if !slices.Equal(slices.Sorted(slices.Values(cloud.applicationParameterOrder)), slices.Sorted(slices.Values(want))) {
-		t.Fatalf("application stack parameters %v, want exactly %v", cloud.applicationParameterOrder, want)
-	}
-	if cloud.applicationParameters["ArtifactsBucket"] != "bucket" || cloud.applicationParameters["ImageRepositoryName"] != "images" {
-		t.Fatalf("storage parameters: %v", cloud.applicationParameters)
-	}
-	if b.ID() != originalID {
-		t.Fatal("installation mutated original public inputs or Bundle ID")
-	}
-	for _, target := range NativeTargets {
-		if cloud.applicationParameters[digestParameter(target)] != b.PreparedImages[target] {
-			t.Fatalf("%s deployed its public base instead of prepared runtime", target)
-		}
-	}
-	management, _ := name.NewDigest(b.Images["management"])
-	if cloud.applicationParameters["ManagementDigest"] != management.DigestStr() {
-		t.Fatal("management base digest was rewritten")
-	}
-	ref, _ := name.NewDigest(b.Images["trusted"])
-	if cloud.applicationParameters["TrustedDigest"] != ref.DigestStr() {
-		t.Fatalf("image digest parameter: %v", cloud.applicationParameters)
 	}
 }
 

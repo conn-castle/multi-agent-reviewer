@@ -27,6 +27,11 @@ export class LifecycleStack extends cdk.Stack {
       type: "String",
       allowedPattern: "sha256:[a-f0-9]{64}",
     });
+    const catalogURL = new cdk.CfnParameter(this, "CatalogURL", {
+      type: "String",
+      minLength: 1,
+      default: "https://multiagentreviewer.com/api/releases",
+    });
     const key = new kms.Key(this, "RecoveryKey", {
       enableKeyRotation: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
@@ -95,7 +100,7 @@ export class LifecycleStack extends cdk.Stack {
       MAR_LIFECYCLE_KEY: key.keyArn,
       MAR_LIFECYCLE_VAULT: vault.backupVaultName,
       MAR_AWS_ACCOUNT: this.account,
-      MAR_CATALOG_URL: "https://multiagentreviewer.com/api/releases",
+      MAR_CATALOG_URL: catalogURL.valueAsString,
     };
     const fn = (id: string, mode: string, seconds: number) => {
       const role = new iam.Role(this, `${id}Role`, {

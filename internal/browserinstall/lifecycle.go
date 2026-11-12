@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -16,6 +17,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 	"strconv"
 	"strings"
 )
@@ -182,6 +184,41 @@ func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameter
 	}
 	a.Cache.Account = st.Binding.Account
 	a.Catalog.Cache.Account = st.Binding.Account
+	native, e := cloudformation.NewFromConfig(cfg).DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewerLifecycle")})
+	if e != nil {
+		return fmt.Errorf("read independent lifecycle controls for setup reporting: %w", e)
+	}
+	if native == nil || len(native.Stacks) != 1 {
+		return errors.New("setup reporting lifecycle stack is missing or ambiguous")
+	}
+	retained := native.Stacks[0]
+	managed := false
+	for _, tag := range retained.Tags {
+		if aws.ToString(tag.Key) == "mar:managed-by" && aws.ToString(tag.Value) == "mar" {
+			managed = true
+		}
+	}
+	outputs := map[string]string{}
+	for _, output := range retained.Outputs {
+		outputs[aws.ToString(output.OutputKey)] = aws.ToString(output.OutputValue)
+	}
+	release, identityErr := releaseidentity.Read(retained.Parameters)
+	if identityErr != nil || !managed || !strings.HasPrefix(aws.ToString(retained.StackId), "arn:aws:cloudformation:"+cfg.Region+":"+st.Binding.Account+":stack/MultiAgentReviewerLifecycle/") || outputs["ReleaseID"] != release || outputs["LifecycleTable"] != controls.Table || outputs["LifecycleCache"] != controls.Cache || outputs["LifecycleKey"] != controls.Key {
+		return errors.New("setup reporting lifecycle identity differs from the retained controls")
+	}
+	if retained.StackStatus != "CREATE_COMPLETE" && retained.StackStatus != "UPDATE_COMPLETE" && retained.StackStatus != "UPDATE_ROLLBACK_COMPLETE" {
+		return errors.New("setup reporting lifecycle stack has not settled")
+	}
+	catalogs := 0
+	for _, parameter := range retained.Parameters {
+		if aws.ToString(parameter.ParameterKey) == "CatalogURL" {
+			catalogs++
+			if catalogs > 1 || aws.ToString(parameter.ParameterValue) == "" {
+				return errors.New("setup reporting lifecycle CatalogURL is empty or ambiguous")
+			}
+			a.Catalog.URL = aws.ToString(parameter.ParameterValue)
+		}
+	}
 	summary, e := a.Summary(ctx)
 	if e != nil {
 		return e

@@ -2,6 +2,7 @@ import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
 import { releaseStacks } from "../lib/release";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 
 const synthRelease = () => {
@@ -44,6 +45,55 @@ function deploymentStatements() {
   )!;
   return policiesFor(resources, role);
 }
+
+test("release catalog defaults stay in CloudFormation and every deployed consumer uses its parameter", () => {
+  const { application, lifecycle } = release();
+  for (const t of [application, lifecycle])
+    expect(t.Parameters.CatalogURL).toEqual({
+      Type: "String",
+      MinLength: 1,
+      Default: "https://multiagentreviewer.com/api/releases",
+    });
+  const controllers = Object.values(lifecycle.Resources).filter(
+    (r: any) => r.Type === "AWS::Lambda::Function",
+  ) as any[];
+  expect(controllers).toHaveLength(6);
+  for (const controller of controllers)
+    expect(controller.Properties.Environment.Variables.MAR_CATALOG_URL).toEqual(
+      {
+        Ref: "CatalogURL",
+      },
+    );
+  expect(
+    lifecycle.Resources.ApplyBuild.Properties.Environment.EnvironmentVariables,
+  ).toContainEqual({ Name: "MAR_CATALOG_URL", Value: { Ref: "CatalogURL" } });
+  const management = Object.entries(application.Resources).find(
+    ([id, r]: any) =>
+      id.startsWith("Management") && r.Type === "AWS::Lambda::Function",
+  )![1] as any;
+  expect(management.Properties.Environment.Variables.MAR_CATALOG_URL).toEqual({
+    Ref: "CatalogURL",
+  });
+  // Exercise the same transformation used by release packaging, so bootstrap
+  // accepts the override before completion starts using the management consumer.
+  const bootstrap = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { readFileSync } from "node:fs";
+const { bootstrapTemplate } = await import(process.argv[1]);
+process.stdout.write(JSON.stringify(bootstrapTemplate(JSON.parse(readFileSync(0, "utf8")))));`,
+        resolve(__dirname, "../../scripts/browser-bootstrap.mjs"),
+      ],
+      { input: JSON.stringify(application), encoding: "utf8", timeout: 30000 },
+    ),
+  );
+  expect(bootstrap.Parameters.CatalogURL).toEqual(
+    application.Parameters.CatalogURL,
+  );
+});
 
 test("independent recovery resources retain data and have no unconditional backup expiry", () => {
   const t = template();

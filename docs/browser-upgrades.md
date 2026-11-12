@@ -6,6 +6,8 @@ and retained recovery callbacks automatically. Existing installations are not
 adopted, reset or retrofitted by this feature. Initial enablement of an older
 installation is a separately authorized operation.
 
+Fresh deployments can set the application and lifecycle stacks’ `CatalogURL` parameter; both default to `https://multiagentreviewer.com/api/releases`.
+
 Release bundles require a `ReleaseID` parameter (a lowercase SHA-256 identity)
 and an output that references that parameter in each included application,
 assets, bootstrap and lifecycle template. Stable CloudFormation parameters

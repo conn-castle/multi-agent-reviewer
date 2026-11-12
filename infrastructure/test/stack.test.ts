@@ -292,7 +292,7 @@ test("auth timing preserves only scoped lifecycle metadata, never auth payloads"
   });
 });
 
-test("release parameters match the installer's required parameter set", () => {
+test("release parameters match required installer inputs and the optional catalog setting", () => {
   // Mirrors releaseParameters in internal/install/install_test.go;
   // install.DecodeBundle refuses a release template missing any of these.
   const installerParameters = [
@@ -319,7 +319,7 @@ test("release parameters match the installer's required parameter set", () => {
       .filter(([, p]: any) => !p.Type.startsWith("AWS::SSM::Parameter::Value"))
       .map(([k]) => k)
       .sort(),
-  ).toEqual(installerParameters);
+  ).toEqual([...installerParameters, "CatalogURL"].sort());
   const bindings = Object.values(template.Parameters).filter((p: any) =>
     p.Type.startsWith("AWS::SSM::Parameter::Value"),
   ) as any[];
