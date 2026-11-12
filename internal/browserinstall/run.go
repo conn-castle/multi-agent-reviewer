@@ -412,7 +412,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			return err
 		}
 		if len(bundle.LifecycleTemplate) > 0 {
-			if err = bindLifecycle(ctx, cfg, p, bundle, false); err != nil {
+			if err = BindLifecycle(ctx, cfg, p, bundle, false); err != nil {
 				return err
 			}
 		}
@@ -457,7 +457,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		return err
 	}
 	if len(bundle.LifecycleTemplate) > 0 {
-		if err = bindLifecycle(ctx, cfg, p, bundle, true); err != nil {
+		if err = BindLifecycle(ctx, cfg, p, bundle, true); err != nil {
 			return err
 		}
 	}

@@ -43,7 +43,14 @@ func readLifecycle(ctx context.Context, p management.Parameters) (lifecycleOutpu
 	}
 	return out, nil
 }
-func bindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters, b install.Bundle, ready bool) error {
+
+// BindLifecycle creates or validates the initial lifecycle binding for this release.
+// With ready false, it creates or verifies the binding and the
+// /multi-agent-reviewer/lifecycle/oauth SSM parameter without overwriting it.
+// A new binding has admission closed and writers open. With ready true, it
+// completes setup from the confirmed schema receipt and sets both gates open.
+// Completed bindings are only validated.
+func BindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters, b install.Bundle, ready bool) error {
 	controls, e := readLifecycle(ctx, p)
 	if e != nil {
 		return e
@@ -53,11 +60,19 @@ func bindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 		return e
 	}
 	cfn := cloudformation.NewFromConfig(cfg)
-	app, e := install.InspectIdentity(ctx, cfn, stackID(ctx, cfn, "MultiAgentReviewer"))
+	appStackID, e := stackID(ctx, cfn, "MultiAgentReviewer")
 	if e != nil {
 		return e
 	}
-	assets, e := install.InspectIdentity(ctx, cfn, stackID(ctx, cfn, "MarAssets"))
+	app, e := install.InspectIdentity(ctx, cfn, appStackID)
+	if e != nil {
+		return e
+	}
+	assetsStackID, e := stackID(ctx, cfn, "MarAssets")
+	if e != nil {
+		return e
+	}
+	assets, e := install.InspectIdentity(ctx, cfn, assetsStackID)
 	if e != nil {
 		return e
 	}
@@ -66,11 +81,17 @@ func bindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 	}
 	appID, installation := int64(0), int64(0)
 	for _, v := range app.Parameters {
-		switch aws.ToString(v.ParameterKey) {
+		name := aws.ToString(v.ParameterKey)
+		switch name {
 		case "GitHubAppId":
-			appID, _ = strconv.ParseInt(aws.ToString(v.ParameterValue), 10, 64)
+			appID, e = strconv.ParseInt(aws.ToString(v.ParameterValue), 10, 64)
 		case "GitHubInstallationId":
-			installation, _ = strconv.ParseInt(aws.ToString(v.ParameterValue), 10, 64)
+			installation, e = strconv.ParseInt(aws.ToString(v.ParameterValue), 10, 64)
+		default:
+			continue
+		}
+		if e != nil {
+			return fmt.Errorf("lifecycle %s parameter must be a valid 64-bit integer", name)
 		}
 	}
 	binding := lifecycle.Binding{OwnerLogin: oauth.Owner.Login, ControllerDigest: controls.ControllerDigest, RecoveryOrigin: strings.TrimRight(controls.RecoveryURL, "/"), Setup: !ready, ReplayFunction: controls.Replay, Account: strings.Split(app.ID, ":")[4], Region: cfg.Region, OwnerID: oauth.Owner.ID, AppID: appID, InstallationID: installation, AppStack: app.ID, AssetsStack: assets.ID, AppRevision: app.Revision, AssetsRevision: assets.Revision, Origin: strings.TrimRight(controls.URL, "/"), ManagementOrigin: strings.TrimRight(app.Outputs["ManagementUrl"], "/"), WebhookOrigin: strings.TrimRight(app.Outputs["WebhookUrl"], "/"), Installed: b.ID(), Version: b.Version, AppTable: app.Outputs["ManagementAuthTable"]}
@@ -150,12 +171,19 @@ func bindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 	}
 	return e
 }
-func stackID(ctx context.Context, cfn *cloudformation.Client, name string) string {
+func stackID(ctx context.Context, cfn *cloudformation.Client, name string) (string, error) {
 	out, e := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(name)})
-	if e != nil || out == nil || len(out.Stacks) != 1 {
-		return ""
+	if e != nil {
+		return "", &install.Error{Reason: "stack_inspect_failed", Message: fmt.Sprintf("describe lifecycle stack %s failed", name), Cause: e}
 	}
-	return aws.ToString(out.Stacks[0].StackId)
+	if out == nil || len(out.Stacks) != 1 {
+		return "", fmt.Errorf("expected one lifecycle stack for %s", name)
+	}
+	id := aws.ToString(out.Stacks[0].StackId)
+	if id == "" {
+		return "", fmt.Errorf("lifecycle stack %s has no native identity", name)
+	}
+	return id, nil
 }
 
 func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters, connection *management.LicenseConnection) error {

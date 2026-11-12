@@ -215,7 +215,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if err != nil {
 		return err
 	}
-	if err = updateConnection(ctx, clients.CFN, stack, result.ID, installationID); err != nil {
+	if err = UpdateConnection(ctx, clients.CFN, stack, result.ID, installationID); err != nil {
 		return err
 	}
 	if err = verifyConnection(ctx, clients.CFN, result.ID, installationID); err != nil {
@@ -842,7 +842,11 @@ func (a appAPI) verifyRepositories(ctx context.Context, jwt string, i installati
 	return nil
 }
 
-func updateConnection(ctx context.Context, c CloudFormation, stack *cfntypes.Stack, appID, installationID int64) error {
+// UpdateConnection updates the GitHub IDs, preserves the other parameters and
+// prior template, and waits for the stack update to finish. It does not authorize
+// access or verify ownership. The caller must verify an owned fresh setup stack,
+// both GitHub ID parameters, and positive appID and installationID values.
+func UpdateConnection(ctx context.Context, c CloudFormation, stack *cfntypes.Stack, appID, installationID int64) error {
 	params := make([]cfntypes.Parameter, 0, len(stack.Parameters))
 	for _, p := range stack.Parameters {
 		name := aws.ToString(p.ParameterKey)

@@ -23,12 +23,20 @@ type credentialFile struct {
 	SHA256, Link string
 }
 
-// credentialInventory reads raw provider files without loading provider CLIs or
-// logging values. The read-only mounts and IAM ClientMount (without ClientWrite)
-// prevent this trusted acceptance helper from changing credentials.
-func credentialInventory(ctx context.Context, root string) ([]credentialFile, error) {
+// CredentialInventory inventories file metadata and hashes without returning
+// credential contents or loading provider CLIs. Callers must enforce owned,
+// read-only mounts and access without IAM ClientWrite; restore qualification
+// must use a separate restored root.
+func CredentialInventory(ctx context.Context, root string) ([]credentialFile, error) {
+	info, e := os.Lstat(root)
+	if e != nil {
+		return nil, errors.New("credential inventory root could not be read")
+	}
+	if !info.IsDir() {
+		return nil, errors.New("credential inventory root must be a directory")
+	}
 	result := []credentialFile{}
-	e := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+	e = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return errors.New("credential filesystem inventory could not be read")
 		}
@@ -91,7 +99,7 @@ func RunEFS(ctx context.Context, a *AWS, getenv func(string) string) error {
 	if (mode != "efs-baseline" || o.Phase != "backup") && (mode != "efs-verify" || o.Phase != "verify") {
 		return errors.New("credential probe is outside its approved phase")
 	}
-	files, e := credentialInventory(ctx, "/var/lib/mar/lifecycle-credentials")
+	files, e := CredentialInventory(ctx, "/var/lib/mar/lifecycle-credentials")
 	if e != nil {
 		return e
 	}

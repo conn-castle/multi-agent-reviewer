@@ -160,7 +160,7 @@ func (f *fakeCloudFormation) UpdateStack(_ context.Context, in *cloudformation.U
 
 func TestConnectionUpdatePreservesEveryOtherParameter(t *testing.T) {
 	f := &fakeCloudFormation{stack: types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusUpdateComplete, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}}
-	if err := updateConnection(context.Background(), f, &f.stack, 123, 456); err != nil {
+	if err := UpdateConnection(context.Background(), f, &f.stack, 123, 456); err != nil {
 		t.Fatal(err)
 	}
 	if !aws.ToBool(f.update.UsePreviousTemplate) {
@@ -471,7 +471,7 @@ func TestUpdateConnectionFailureStatesAreNotSuccess(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			logs := captureLogs(t)
 			f := &fakeCloudFormation{stack: connectionStack("0", "0"), script: test.script, updateErr: test.updateErr, describeErr: test.describe}
-			err := updateConnection(context.Background(), f, &f.stack, 123, 456)
+			err := UpdateConnection(context.Background(), f, &f.stack, 123, 456)
 			if typed := wantReason(t, err, test.reason); !strings.Contains(typed.Message, test.message) {
 				t.Fatalf("message %q lacks %q", typed.Message, test.message)
 			}
@@ -489,7 +489,7 @@ func TestUpdateConnectionWithholdsUnrecognizedStackStatus(t *testing.T) {
 	useFastStackPoll(t)
 	logs := captureLogs(t)
 	f := &fakeCloudFormation{stack: connectionStack("0", "0"), script: []types.StackStatus{"UPDATE_FAILED: raw service text"}}
-	err := updateConnection(context.Background(), f, &f.stack, 123, 456)
+	err := UpdateConnection(context.Background(), f, &f.stack, 123, 456)
 	if typed := wantReason(t, err, "connection_update_failed_state"); typed.Message != "GitHub connection stack update ended in UNRECOGNIZED" {
 		t.Fatalf("message %q", typed.Message)
 	}
