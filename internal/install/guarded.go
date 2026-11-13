@@ -349,6 +349,14 @@ func ExecuteGuarded(ctx context.Context, api GuardedAPI, p GuardedPlan, applicat
 		return false, nil
 	}
 	if change.ExecutionStatus == types.ExecutionStatusExecuteComplete {
+		// CloudFormation completes this change set before deleting replaced resources.
+		stack, e := findStack(ctx, api, identity.ID)
+		if e != nil {
+			return false, e
+		}
+		if stack != nil && aws.ToString(stack.StackId) == identity.ID && stack.StackStatus == types.StackStatusUpdateCompleteCleanupInProgress && aws.ToString(stack.ChangeSetId) == nativeID {
+			return false, nil
+		}
 		current, e := InspectIdentity(ctx, api, identity.ID)
 		if e != nil {
 			return false, e

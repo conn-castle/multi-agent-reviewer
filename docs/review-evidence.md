@@ -176,17 +176,20 @@ requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 the native review's prose or outcome. The offline reader verifies evidence
 before exposing counters and per-model sums. Older indexes remain unavailable.
 
-**Pinned upstream limitation:** Muse 1.4.18-R8587.1 retains one per-call usage
-record for 13 controlled transport calls with native reminders; the completed
-workflow retains five per-call records (three main calls and two workflow-child
-calls). Its total transport count was ten locally and nine in hosted CI;
-native reminder evaluations are scheduled independently. MAR reports partial
+**Pinned upstream limitation:** The 2026-11-13 offline qualification of Muse
+1.4.20-R8619.1 observed 13 controlled headless transport calls with native
+reminders and one retained per-call usage record. Its completed workflow observed
+ten transport calls: three main calls, two workflow-child calls and five reminder
+evaluations. The five main/workflow-child calls have retained per-call records.
+Earlier local 1.4.18 qualification also observed ten workflow transport calls;
+its hosted qualification observed nine; native reminder evaluations are scheduled
+independently. MAR reports partial
 usage with `child_session_usage_missing`, withholding a full total.
 Reminder-free fixtures reconcile one of one and five of five calls. Native
 reminder defaults remain unchanged; these counts are observations, not guarantees.
 
-The 2026-11-13 investigation captured the native session log byte-for-byte, with
-unchanged snapshots through five seconds after a clean parent exit. Three linked
+The 2026-11-13 investigation of Muse 1.4.18 captured the native session log
+byte-for-byte, with unchanged snapshots through five seconds after a clean parent exit. Three linked
 reminder children have no per-call logs, but their owner-scoped provider token
 aggregates survive the supported offline `export`. Together with the main call,
 they reconcile all synthetic transport tokens. They lack child per-call counts
@@ -194,8 +197,9 @@ and model attribution. The per-call reader recognizes their child ownership
 without counting them as parent calls; genuinely unmatched parent calls still report `session_incomplete`.
 Aggregate reconciliation remains tracked in `muse-native-usage-unavailable`.
 
-The qualified raw binary SHA-256 is
-`57732db89e25a58196c923b3790aa3e2a85b8d1ad5094492384792260e65b538`.
+The qualified raw binary is 480,565,592 bytes, within the unchanged download
+and extracted-size caps of 536,870,912 bytes. Its SHA-256 is
+`3685b023d45a1a07c8c559da00088bdf59564920b13a85adad11e13ad6f4d181`.
 Reproduce the loopback qualification from the repository root with the verified
 native binary (no real account or model requests):
 

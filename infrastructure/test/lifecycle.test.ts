@@ -1021,6 +1021,22 @@ test.each([
   },
 );
 
+test("guarded deployment permits global deregistration and preserves scoped permanent deletion", () => {
+  const deployment = deploymentStatements();
+  expect(permits(deployment, "ecs:DeregisterTaskDefinition", "*")).toBe(true);
+  expect(permits(deployment, "ecs:DeleteTaskDefinitions", "*")).toBe(false);
+  const task =
+    "arn:aws:ecs:us-east-1:111122223333:task-definition/multi-agent-reviewer-worker:1";
+  expect(permits(deployment, "ecs:DeleteTaskDefinitions", task)).toBe(true);
+  expect(
+    permits(
+      deployment,
+      "ecs:DeleteTaskDefinitions",
+      task.replace("multi-agent-reviewer-", "other-application-"),
+    ),
+  ).toBe(false);
+});
+
 test("unscopable deployment reads use explicit read-only exceptions", () => {
   const { application } = release();
   expect(application.Resources.AntigravityAuthTask91139B77.Type).toBe(

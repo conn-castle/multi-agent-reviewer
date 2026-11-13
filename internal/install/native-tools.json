@@ -65,9 +65,9 @@
       "max_files": 1
     },
     "muse": {
-      "version": "1.4.18-R8587.1",
-      "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.18-R8587.1&file=muse-x86-linux",
-      "sha256": "57732db89e25a58196c923b3790aa3e2a85b8d1ad5094492384792260e65b538",
+      "version": "1.4.20-R8619.1",
+      "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.20-R8619.1&file=muse-x86-linux",
+      "sha256": "3685b023d45a1a07c8c559da00088bdf59564920b13a85adad11e13ad6f4d181",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/muse/muse",

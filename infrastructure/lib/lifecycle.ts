@@ -1080,6 +1080,7 @@ export class LifecycleStack extends cdk.Stack {
         "rds:Describe*",
         "ec2:Describe*",
         "ecs:RegisterTaskDefinition",
+        "ecs:DeregisterTaskDefinition",
         "ecs:List*",
         "events:List*",
         "logs:DescribeLogGroups",

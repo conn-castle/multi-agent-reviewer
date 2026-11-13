@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -395,9 +397,12 @@ sleep 60
 		t.Fatal(err)
 	}
 	var record struct {
-		State         string `json:"state"`
-		Stopped       bool   `json:"termination_confirmed"`
-		SupervisorPID int    `json:"supervisor_pid"`
+		State           string `json:"state"`
+		Stopped         bool   `json:"termination_confirmed"`
+		SupervisorPID   int    `json:"supervisor_pid"`
+		SupervisorStart string `json:"supervisor_start_identity"`
+		LauncherPID     int    `json:"launcher_pid"`
+		LauncherStart   string `json:"launcher_start_identity"`
 	}
 	if err := json.Unmarshal(body, &record); err != nil {
 		t.Fatal(err)
@@ -405,12 +410,10 @@ sleep 60
 	if record.State != "cancelled" || !record.Stopped {
 		t.Fatalf("detached worker not stopped: %+v", record)
 	}
-	// AL's native-provider stop proof can precede the supervisor's final
-	// session-file cleanup. Let that process exit before testing.TempDir
-	// removes its project. Production retains the invocation directory.
-	until := time.Now().Add(2 * time.Second)
-	for record.SupervisorPID > 0 && syscall.Kill(record.SupervisorPID, 0) == nil && time.Now().Before(until) {
-		time.Sleep(10 * time.Millisecond)
+	joinCtx, joinCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer joinCancel()
+	if err := waitDispatchPublishers(joinCtx, record.SupervisorPID, record.SupervisorStart, record.LauncherPID, record.LauncherStart); err != nil {
+		t.Fatal(err)
 	}
 	if !ref.Complete {
 		t.Fatalf("cancellation lost evidence: %+v", ref)
@@ -647,5 +650,131 @@ func TestMuseDispatchFailureUsesAttestedTerminalQuotaReason(t *testing.T) {
 		if tc.want == reviewer.UsageLimit && !strings.Contains(reviewer.FailureMessage(err), "Muse subscription quota was exhausted") {
 			t.Fatalf("terminal quota diagnostic did not identify Muse: %v", err)
 		}
+	}
+}
+
+// AL stop proof covers the provider, not its detached record publisher.
+// Wait only for the pinned record's exact process identities; never signal them.
+func waitDispatchPublishers(ctx context.Context, supervisor int, start string, launcher int, launcherStart string) error {
+	owners := []struct {
+		name  string
+		pid   int
+		start string
+	}{{"supervisor", supervisor, start}, {"launcher", launcher, launcherStart}}
+	for i, owner := range owners {
+		if i == 1 && owner.pid == 0 && owner.start == "" {
+			continue
+		}
+		stamp, err := strconv.ParseUint(strings.TrimPrefix(owner.start, "proc:"), 10, 64)
+		if owner.pid <= 0 || !strings.HasPrefix(owner.start, "proc:") || err != nil || stamp == 0 || owner.start != "proc:"+strconv.FormatUint(stamp, 10) {
+			return fmt.Errorf("invalid %s identity: pid=%d start=%q", owner.name, owner.pid, owner.start)
+		}
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("publisher join: %w", err)
+		}
+		live := false
+		for _, owner := range owners {
+			if owner.pid == 0 {
+				continue
+			}
+			raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", owner.pid))
+			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("inspect %s pid=%d start=%s: %w", owner.name, owner.pid, owner.start, err)
+			}
+			end := strings.LastIndexByte(string(raw), ')')
+			if end < 0 {
+				return fmt.Errorf("invalid %s stat for pid=%d", owner.name, owner.pid)
+			}
+			fields := strings.Fields(string(raw[end+1:]))
+			if len(fields) < 20 {
+				return fmt.Errorf("incomplete %s stat for pid=%d", owner.name, owner.pid)
+			}
+			stamp, err := strconv.ParseUint(fields[19], 10, 64)
+			if err != nil || stamp == 0 {
+				return fmt.Errorf("invalid %s start for pid=%d", owner.name, owner.pid)
+			}
+			if "proc:"+fields[19] != owner.start || fields[0] == "Z" || fields[0] == "X" {
+				continue
+			}
+			live = true
+		}
+		if !live {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("publisher join supervisor=%d/%s launcher=%d/%s: %w", supervisor, start, launcher, launcherStart, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestDispatchPublisherJoin(t *testing.T) {
+	root := t.TempDir()
+	// The owned publisher cannot publish its final record until stdin is released.
+	cmd := exec.Command("/bin/sh", "-c", `read release && printf final > "$1"`, "publisher", filepath.Join(root, "dispatch.json"))
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = input.Close(); _ = cmd.Wait() }()
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(string(raw[strings.LastIndexByte(string(raw), ')')+1:]))
+	start := "proc:" + fields[19]
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, tuple := range []struct{ name, start string }{{"missing", ""}, {"malformed", "proc:no"}, {"noncanonical", "proc:01"}} {
+		t.Run(tuple.name, func(t *testing.T) {
+			if err := waitDispatchPublishers(ctx, cmd.Process.Pid, tuple.start, 0, ""); err == nil {
+				t.Fatal("unknown publisher accepted")
+			}
+		})
+	}
+	// An unrelated live identity must not be joined; the owned process stays live.
+	reused := "proc:" + strconv.FormatUint(^uint64(0), 10)
+	if reused == start {
+		t.Fatal("unexpected synthetic start identity")
+	}
+	if err := waitDispatchPublishers(ctx, cmd.Process.Pid, reused, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	expired, expire := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer expire()
+	if err := waitDispatchPublishers(expired, cmd.Process.Pid, start, 0, ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("live publisher accepted: %v", err)
+	}
+	joined := make(chan error, 1)
+	go func() { joined <- waitDispatchPublishers(ctx, cmd.Process.Pid, start, 0, "") }()
+	select {
+	case err := <-joined:
+		t.Fatalf("join returned before final publication: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	if _, err := input.Write([]byte("release\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-joined; err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(root, "dispatch.json"))
+	if err != nil || string(body) != "final" {
+		t.Fatalf("final publication missing: %q %v", body, err)
+	}
+	// Reaped or zombie publishers have no remaining write lifetime.
+	if err := waitDispatchPublishers(ctx, cmd.Process.Pid, start, 0, ""); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -44,7 +44,7 @@ func pinnedMuseBinary(t *testing.T) string {
 		t.Skip("set MAR_MUSE_BINARY to the pinned raw Muse binary")
 	}
 	pin := install.EmbeddedNativeRecipe().Providers[Muse]
-	if pin.Version != "1.4.18-R8587.1" {
+	if pin.Version != "1.4.20-R8619.1" {
 		t.Fatal("requalify native reminder/workflow counts for the new Muse pin")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

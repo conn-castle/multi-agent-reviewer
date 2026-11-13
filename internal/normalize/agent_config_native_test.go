@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -256,7 +257,58 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 	t.Logf("verified %s %s executable SHA-256 %s", agent, pin.Version, expected)
 	for _, operation := range []Operation{OpExtract, OpGroup} {
 		t.Run(string(operation), func(t *testing.T) {
+			var cleanupRoot string
+			var normalizeFinished chan struct{}
+			identityErr := fmt.Errorf("dispatch identity not captured")
+			type publisherCleanupRecord struct {
+				ID                   string `json:"id"`
+				State                string `json:"state"`
+				Launch               bool   `json:"provider_launch_intent"`
+				PID                  int    `json:"pid"`
+				PGID                 int    `json:"process_group_id"`
+				Start                string `json:"process_start_identity"`
+				SupervisorPID        int    `json:"supervisor_pid"`
+				SupervisorStart      string `json:"supervisor_start_identity"`
+				LauncherPID          int    `json:"launcher_pid"`
+				LauncherStart        string `json:"launcher_start_identity"`
+				LaunchFenced         bool   `json:"launch_fenced"`
+				TerminationConfirmed bool   `json:"termination_confirmed"`
+				TerminationProof     string `json:"termination_proof"`
+			}
+			var cleanupRecord publisherCleanupRecord
+			// Registered first: TempDir cleanup runs before this failure-only snapshot.
+			t.Cleanup(func() { logNativeCleanupFailure(t, cleanupRoot, cleanupRecord, identityErr) })
 			cfg, req := correctionFixture(t, nil)
+			// Registered after TempDir: join its publishers before recursive deletion.
+			t.Cleanup(func() {
+				if normalizeFinished == nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				select {
+				case <-normalizeFinished:
+				case <-ctx.Done():
+					t.Fatal("normalizer did not return before fixture cleanup", ctx.Err())
+				}
+				records, err := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer/tmp/runs/*/dispatch.json"))
+				if err != nil || len(records) != 1 {
+					t.Fatalf("publisher cleanup requires one invocation record: count=%d err=%v", len(records), err)
+				}
+				body, err := os.ReadFile(records[0])
+				if err != nil {
+					t.Fatal("read publisher identity", err)
+				}
+				cleanupRecord = publisherCleanupRecord{}
+				identityErr = json.Unmarshal(body, &cleanupRecord)
+				if identityErr != nil || cleanupRecord.ID != filepath.Base(filepath.Dir(records[0])) || !cleanupRecord.Launch || !cleanupRecord.LaunchFenced || !cleanupRecord.TerminationConfirmed || cleanupRecord.TerminationProof == "" || cleanupRecord.PID <= 0 || cleanupRecord.PGID <= 0 || !regexp.MustCompile(`^proc:[1-9][0-9]*$`).MatchString(cleanupRecord.Start) || (cleanupRecord.State != "failed" && cleanupRecord.State != "cancelled") {
+					t.Fatalf("invalid terminal publisher record: invocation=%q err=%v", cleanupRecord.ID, identityErr)
+				}
+				if err := waitDispatchPublishers(ctx, cleanupRecord.SupervisorPID, cleanupRecord.SupervisorStart, cleanupRecord.LauncherPID, cleanupRecord.LauncherStart); err != nil {
+					t.Fatalf("invocation %s publisher cleanup: %v", cleanupRecord.ID, err)
+				}
+			})
+			cleanupRoot = filepath.Dir(cfg.Runtime)
 			cfg.Binary = ""
 			req.Agent, req.Model, req.Operation = agent, "fixture-model", operation
 			credentialEnv := "CODEX_HOME"
@@ -329,7 +381,11 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- NewDispatch(cfg).Normalize(ctx, req) }()
+			normalizeFinished = make(chan struct{})
+			go func() {
+				defer close(normalizeFinished)
+				done <- NewDispatch(cfg).Normalize(ctx, req)
+			}()
 			// Observe the real executable and projected environment, rather than
 			// accepting AL's launch intent as proof of a native process.
 			observed := false
@@ -414,6 +470,13 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 				t.Fatalf("expected one retained AL invocation, got %d", len(records))
 			}
 			record, err := os.ReadFile(records[0])
+			identityErr = err
+			if identityErr == nil {
+				identityErr = json.Unmarshal(record, &cleanupRecord)
+				if identityErr == nil && (cleanupRecord.PID <= 0 || cleanupRecord.PGID <= 0 || cleanupRecord.Start == "" || cleanupRecord.SupervisorPID <= 0 || cleanupRecord.SupervisorStart == "") {
+					identityErr = fmt.Errorf("required native/supervisor identity fields missing")
+				}
+			}
 			var retained struct {
 				Launch bool   `json:"provider_launch_intent"`
 				State  string `json:"state"`
@@ -486,4 +549,79 @@ func TestNativeFlagValueDiagnostic(t *testing.T) {
 			t.Errorf("diagnostic %q: rejected=%v, want %v", tc.body, got, tc.rejected)
 		}
 	}
+}
+
+// Snapshot failed tests with surviving fixture entries; never read payloads.
+func logNativeCleanupFailure(t *testing.T, root string, identity any, identityErr error) {
+	if !t.Failed() || root == "" {
+		return
+	}
+	if _, err := os.Lstat(root); os.IsNotExist(err) {
+		return
+	}
+	t.Logf("cleanup evidence at %s: identity_available=%t", time.Now().UTC().Format(time.RFC3339Nano), identityErr == nil)
+	if identityErr != nil {
+		t.Logf("cleanup AL identity unavailable: %v", identityErr)
+	} else {
+		t.Logf("cleanup last AL identity=%+v", identity)
+	}
+	deadline, remaining := time.Now().Add(time.Second), 64
+	entryCap, entryDeadline := false, false
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		entryCap, entryDeadline = remaining == 0, time.Now().After(deadline)
+		if entryCap || entryDeadline {
+			return fs.SkipAll
+		}
+		remaining--
+		if err != nil {
+			t.Logf("cleanup entry unavailable: %v", err)
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			t.Logf("cleanup entry metadata unavailable path=%q: %v", path, err)
+		} else {
+			t.Logf("cleanup entry path=%q type=%s size=%d", path, info.Mode().Type(), info.Size())
+		}
+		return nil
+	})
+	t.Logf("cleanup entry scan: entries=%d cap_hit=%t deadline_hit=%t error=%v", 64-remaining, entryCap, entryDeadline, err)
+	// Independent budget: directory metadata cannot consume process sampling time.
+	deadline = time.Now().Add(time.Second)
+	processes, procErr := filepath.Glob("/proc/[0-9]*")
+	pidsScanned, fdCaps, processDeadline := 0, 0, false
+	for _, proc := range processes[:min(len(processes), 256)] {
+		if time.Now().After(deadline) {
+			processDeadline = true
+			break
+		}
+		pidsScanned++
+		fds, _ := filepath.Glob(proc + "/fd/*")
+		if len(fds) > 64 {
+			fdCaps++
+		}
+		var matches []string
+		for _, link := range append([]string{proc + "/cwd"}, fds[:min(len(fds), 64)]...) {
+			target, _ := os.Readlink(link)
+			if strings.HasPrefix(target, root+string(os.PathSeparator)) || target == root {
+				matches = append(matches, link+" -> "+target)
+			}
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		// Read identity once per matching PID, regardless of matching FD count.
+		stat, statErr := os.ReadFile(proc + "/stat")
+		text := string(stat)
+		end := strings.LastIndexByte(text, ')')
+		fields := strings.Fields(text[end+1:])
+		if statErr != nil || end < 0 || len(fields) < 20 {
+			t.Logf("cleanup owner identity unavailable pid=%s links=%q error=%v", filepath.Base(proc), matches, statErr)
+			continue
+		}
+		comm := text[strings.IndexByte(text, '(')+1 : end]
+		// /proc's top-level PID is TGID; no environment, argv or unrelated paths.
+		t.Logf("cleanup owner pid/tgid=%s ppid=%s pgid=%s start=%s comm=%q links=%q", filepath.Base(proc), fields[1], fields[2], fields[19], comm, matches)
+	}
+	t.Logf("cleanup process scan: pids=%d discovered=%d pid_cap_hit=%t fd_cap_hits=%d deadline_hit=%t error=%v (limits: 256 PIDs, 64 FDs/PID, independent 1s)", pidsScanned, len(processes), len(processes) > 256, fdCaps, processDeadline, procErr)
 }
