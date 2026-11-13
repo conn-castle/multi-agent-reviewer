@@ -81,6 +81,7 @@ COPY fixture.txt /opt/providers/muse/muse
 CMD ["/unused"]
 FROM grok AS trusted
 FROM grok AS codex
+FROM grok AS claude
 FROM grok AS antigravity
 FROM grok AS muse
 `);
@@ -159,7 +160,7 @@ import {writeFileSync,readFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 if(process.argv[2]!=='local') throw Error('wrong qualification mode');
 if(!process.env.TMPDIR?.startsWith(process.cwd()+'/')) throw Error('scratch must stay in this checkout');
-for(const key of ['MAR_TRUSTED_IMAGE','MAR_NORMALIZATION_IMAGE','MAR_GROK_IMAGE','MAR_ANTIGRAVITY_IMAGE','MAR_MUSE_IMAGE']) {
+for(const key of ['MAR_TRUSTED_IMAGE','MAR_NORMALIZATION_IMAGE','MAR_CLAUDE_IMAGE','MAR_GROK_IMAGE','MAR_ANTIGRAVITY_IMAGE','MAR_MUSE_IMAGE']) {
   if(!process.env[key]?.startsWith('sha256:')) throw Error('missing candidate '+key);
 }
 const report=JSON.parse(readFileSync(process.env.MAR_QUALIFICATION_IMAGES_REPORT));
@@ -173,7 +174,7 @@ writeFileSync('qualified','done');
   assert.equal(result.status,0,result.stderr);
   const {report}=evidence(result);
   assert.ok(existsSync(join(f.repo,'qualified')));
-  assert.equal(report.images.length,5);
+  assert.equal(report.images.length,6);
   assert.equal(report.steps[0].name,'verify-rds-ca');
   assert.equal(report.steps[0].exit,0);
   assert.ok(existsSync(join(f.repo,'rds-checked')));
@@ -181,11 +182,11 @@ writeFileSync('qualified','done');
     assert.equal(build.args.some(arg=>arg==='--no-cache' || arg.startsWith('--no-cache=')),false,'never disable the whole build cache');
     assert.equal(build.args.includes('--no-cache-filter'),false,'all stages retain caching');
   }
-  assert.deepEqual(report.images.map(image=>image.target),['trusted','codex','grok','antigravity','muse']);
-  assert.equal(report.bases.length,4,'trusted uses the base-only path, not provider preparation');
+  assert.deepEqual(report.images.map(image=>image.target),['trusted','codex','claude','grok','antigravity','muse']);
+  assert.equal(report.bases.length,5,'trusted uses the base-only path, not provider preparation');
   assert.ok(report.bases.every(image=>image.target!=='trusted'));
   assert.equal(report.inputs.length,2);
-  assert.equal(report.cleanup.length,11);
+  assert.equal(report.cleanup.length,13);
   assert.ok(report.cleanup.every(item=>item.status==='removed'));
   assert.deepEqual(Object.keys(remaining(f).images),['unrelated:keep']);
   assert.deepEqual(remaining(f).containers,{});

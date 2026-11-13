@@ -67,6 +67,15 @@ Grok has no vendor-published checksum in this flow; its inventory SHA-256 is
 computed from the official download. Check archive layout and measured sizes
 against the existing download, extraction and file-count limits.
 
+Hosted `native-cloudstage` also assembles Claude's pinned payload onto the
+shared runtime base and runs the native setup-token long-paste fixture with
+networking disabled. Its offline normalization gate and `native-reviewer`'s Muse
+gate check canonical executable hashes/versions and actual Agent Layer launches
+for extraction and grouping as UID 65532, with synthetic credentials, bounded
+termination and bounded synthetic diagnostics. These checks establish observed
+native launch, credential projection and termination, not complete CLI argument
+compatibility or successful model-backed normalization.
+
 Keep native qualification tests bound to the upgraded versions. Grok helper
 fixtures require a real capture with matching binary and helper provenance; an
 existing capture can be reused when the official binary bytes are unchanged.

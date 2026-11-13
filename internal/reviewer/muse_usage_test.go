@@ -12,28 +12,45 @@ import (
 )
 
 const museUsageSession = "12345678-1234-1234-1234-123456789abc"
+const museUsageRunID = "32345678-1234-1234-1234-123456789abc"
 const museUsageChild = "22345678-1234-1234-1234-123456789abc"
 
 // Exercise accounting through the native process/evidence boundary, including
 // session discovery, record screening, final drain and persisted index totals.
 func TestMuseUsageEvidence(t *testing.T) {
-	for _, mode := range []string{"complete", "missing child", "missing usage", "missing counter", "unfinished call", "duplicate", "conflict", "overflow", "redacted", "capture gap", "workflow child", "missing workflow child", "missing lifecycle child", "redacted child link", "invalid child link", "unreconciled"} {
+	for _, mode := range []string{"complete", "missing child", "missing usage", "missing counter", "unfinished call", "duplicate", "conflict", "overflow", "redacted", "capture gap", "workflow child", "missing workflow child", "missing lifecycle child", "redacted child link", "invalid child link", "unreconciled", "child summary", "child summary before completion", "unfinished parent with child summary", "child summary with child records", "invalid summary owner", "same-session owner", "child owner parent session", "unknown per-call owner", "malformed main owner", "workflow child registration before", "workflow child registration after", "workflow child registration missing", "workflow child registration unrelated", "workflow owner parent stream"} {
 		t.Run(mode, func(t *testing.T) {
 			home, output := t.TempDir(), t.TempDir()
+			childSession := museUsageChild
+			if mode == "workflow child registration after" {
+				// This sibling session sorts before the parent, so usage is
+				// captured before registration even though both files exist.
+				childSession = "02345678-1234-1234-1234-123456789abc"
+			}
 			sequence := 0
 			record := func(session, run string, event map[string]any) string {
 				sequence++
 				body, _ := json.Marshal(map[string]any{"schema_version": 1, "id": fmt.Sprintf("32345678-1234-1234-1234-%012d", sequence), "stream": map[string]string{"kind": "session", "id": session}, "payload_type": "runtime.session", "payload": map[string]any{"kind": "run", "run_id": run, "source_run_record_id": fmt.Sprintf("42345678-1234-1234-1234-%012d", sequence), "event": event}})
 				return string(body) + "\n"
 			}
-			started := record(museUsageSession, museUsageSession, map[string]any{"kind": "started"})
-			created := record(museUsageSession, museUsageSession, map[string]any{"kind": "model_response_created"})
+			started := record(museUsageSession, museUsageRunID, map[string]any{"kind": "started"})
+			created := record(museUsageSession, museUsageRunID, map[string]any{"kind": "model_response_created"})
 			reported := mode != "missing usage"
 			attributed := 13
 			if mode == "unreconciled" {
 				attributed = 14 // Provider attribution disagrees with the call's native usage.
 			}
-			attribution := record(museUsageSession, museUsageSession, map[string]any{"kind": "goal_usage_attribution", "record": map[string]any{"usage_family": "provider", "quantity": map[string]any{"reported": reported, "unit": "tokens", "input_tokens": attributed, "cached_tokens": 3, "output_tokens": 7, "reasoning_tokens": 2}}})
+			attribution := record(museUsageSession, museUsageRunID, map[string]any{"kind": "goal_usage_attribution", "record": map[string]any{"usage_family": "provider", "quantity": map[string]any{"reported": reported, "unit": "tokens", "input_tokens": attributed, "cached_tokens": 3, "output_tokens": 7, "reasoning_tokens": 2}}})
+			if mode == "same-session owner" || mode == "unknown per-call owner" || mode == "malformed main owner" {
+				ownerType, ownerID := "main_root", "main-root"
+				if mode == "unknown per-call owner" {
+					ownerType = "future_owner"
+				}
+				if mode == "malformed main owner" {
+					ownerID = ""
+				}
+				attribution = record(museUsageSession, museUsageRunID, map[string]any{"kind": "goal_usage_attribution", "record": map[string]any{"usage_family": "provider", "owner": map[string]string{"owner_type": ownerType, "owner_id": ownerID, "requester_kind": "main", "run_id": museUsageRunID, "session_id": museUsageSession}, "quantity": map[string]any{"reported": true, "unit": "tokens", "input_tokens": 13, "cached_tokens": 3, "output_tokens": 7, "reasoning_tokens": 2}}})
+			}
 			usage := map[string]any{"input_tokens": int64(13), "cached_tokens": 3, "cache_read_tokens": 3, "cache_write_tokens": 0, "output_tokens": 7, "reasoning_tokens": 2}
 			if mode == "missing counter" {
 				delete(usage, "output_tokens")
@@ -45,14 +62,43 @@ func TestMuseUsageEvidence(t *testing.T) {
 			if mode == "redacted" {
 				model = "private-model-secret"
 			}
-			completed := record(museUsageSession, museUsageSession, map[string]any{"kind": "model_completed", "model": model, "usage": usage})
-			terminal := record(museUsageSession, museUsageSession, map[string]any{"kind": "terminal", "terminal": "completed"})
-			if mode == "unfinished call" {
+			completed := record(museUsageSession, museUsageRunID, map[string]any{"kind": "model_completed", "model": model, "usage": usage})
+			terminal := record(museUsageSession, museUsageRunID, map[string]any{"kind": "terminal", "terminal": "completed"})
+			if mode == "unfinished call" || mode == "unfinished parent with child summary" {
 				completed = ""
 			}
+			if mode == "workflow owner parent stream" {
+				attribution = record(museUsageSession, museUsageRunID, map[string]any{"kind": "goal_usage_attribution", "record": map[string]any{"usage_family": "provider", "owner": map[string]string{"owner_type": "workflow_child", "owner_id": childSession, "requester_kind": "workflow", "run_id": museUsageRunID, "session_id": museUsageSession}, "quantity": map[string]any{"reported": true, "unit": "tokens", "input_tokens": 13, "cached_tokens": 3, "output_tokens": 7, "reasoning_tokens": 2}}})
+			}
 			parent := started + created + attribution + completed + terminal
+			if mode == "workflow owner parent stream" {
+				parent += record(museUsageSession, museUsageRunID, map[string]any{"kind": "workflow_child_lifecycle", "session_stream": map[string]string{"kind": "session", "id": museUsageSession}})
+			}
+			// Sanitized 1.4.18 native shape: the summary names a reminder
+			// child as owner, while session_id/run_id name the enclosing run.
+			summary := ""
+			if strings.Contains(mode, "child summary") || mode == "invalid summary owner" || mode == "child owner parent session" {
+				ownerRun, ownerSession := museUsageRunID, museUsageRunID
+				if mode == "child owner parent session" {
+					ownerSession = museUsageSession
+				}
+				if mode == "invalid summary owner" {
+					ownerRun = childSession
+				}
+				summary = record(museUsageSession, museUsageRunID, map[string]any{"kind": "goal_usage_attribution", "record": map[string]any{
+					"schema_version": 1, "usage_id": "usage-synthetic-child", "usage_family": "provider",
+					"goal_attribution": map[string]string{"mode": "none"},
+					"owner":            map[string]string{"owner_type": "reminder_child", "owner_id": childSession, "requester_kind": "reminder", "run_id": ownerRun, "session_id": ownerSession},
+					"quantity":         map[string]any{"reported": true, "unit": "tokens", "input_tokens": 52, "cached_tokens": 12, "output_tokens": 28, "reasoning_tokens": 8, "main_llm_steps": 0},
+				}})
+				if mode == "child summary before completion" || mode == "child owner parent session" {
+					parent = started + created + attribution + summary + completed + terminal
+				} else {
+					parent += summary + summary // A replayed summary is not another call.
+				}
+			}
 			if mode == "missing child" {
-				parent += record(museUsageSession, museUsageSession, map[string]any{"kind": "memory_reminder_child_session_linked", "child_session_id": museUsageChild})
+				parent += record(museUsageSession, museUsageRunID, map[string]any{"kind": "memory_reminder_child_session_linked", "child_session_id": childSession})
 			}
 			if mode == "duplicate" || mode == "conflict" {
 				copy := created + attribution + completed
@@ -65,11 +111,14 @@ func TestMuseUsageEvidence(t *testing.T) {
 			// and parent lifecycle records; their usage lives in their own logs.
 			child := ""
 			switch mode {
-			case "workflow child", "missing workflow child", "missing lifecycle child", "redacted child link", "invalid child link":
-				if mode != "missing lifecycle child" {
-					id, subagent := museUsageChild, "62345678-1234-1234-1234-123456789abc"
+			case "workflow child registration before", "workflow child registration after", "workflow child registration missing", "workflow child registration unrelated", "workflow child", "missing workflow child", "missing lifecycle child", "redacted child link", "invalid child link", "child summary with child records":
+				if mode != "missing lifecycle child" && mode != "workflow child registration missing" {
+					id, subagent := childSession, "62345678-1234-1234-1234-123456789abc"
+					if mode == "workflow child registration unrelated" {
+						id = "82345678-1234-1234-1234-123456789abc"
+					}
 					if mode == "invalid child link" {
-						id = "../" + museUsageChild
+						id = "../" + childSession
 					}
 					if mode == "redacted child link" {
 						subagent = "private-model-secret"
@@ -78,11 +127,20 @@ func TestMuseUsageEvidence(t *testing.T) {
 					parent += string(bound) + "\n"
 				}
 				// The parent's lifecycle usage summary repeats the child's call.
-				parent += record(museUsageSession, museUsageSession, map[string]any{"kind": "workflow_child_lifecycle", "status": "usage", "session_stream": map[string]string{"kind": "session", "id": museUsageChild}, "usage": usage})
+				if mode != "workflow child registration missing" {
+					registered := childSession
+					if mode == "workflow child registration unrelated" {
+						registered = "82345678-1234-1234-1234-123456789abc"
+					}
+					parent += record(museUsageSession, museUsageRunID, map[string]any{"kind": "workflow_child_lifecycle", "status": "usage", "session_stream": map[string]string{"kind": "session", "id": registered}, "usage": usage})
+				}
 				if mode != "missing workflow child" && mode != "missing lifecycle child" {
 					run := "52345678-1234-1234-1234-123456789abc"
 					for _, event := range []map[string]any{{"kind": "started"}, {"kind": "model_response_created"}, {"kind": "goal_usage_attribution", "record": map[string]any{"usage_family": "provider", "quantity": map[string]any{"reported": true, "unit": "tokens", "input_tokens": 13, "cached_tokens": 3, "output_tokens": 7, "reasoning_tokens": 2}}}, {"kind": "model_completed", "model": model, "usage": usage}, {"kind": "terminal", "terminal": "completed"}} {
-						child += record(museUsageChild, run, event)
+						if (mode == "workflow child" || strings.HasPrefix(mode, "workflow child registration")) && event["kind"] == "goal_usage_attribution" {
+							event["record"].(map[string]any)["owner"] = map[string]string{"owner_type": "workflow_child", "owner_id": "62345678-1234-1234-1234-123456789abc", "requester_kind": "workflow", "run_id": run, "session_id": childSession}
+						}
+						child += record(childSession, run, event)
 					}
 				}
 			}
@@ -90,7 +148,11 @@ func TestMuseUsageEvidence(t *testing.T) {
 			path := filepath.Join(home, ".local/share/muse/sessions/2026/10/17", museUsageSession, "session.jsonl")
 			files := map[string]string{path: parent}
 			if child != "" {
-				files[filepath.Join(filepath.Dir(path), "subagent", museUsageChild, "session.jsonl")] = child
+				childPath := filepath.Join(filepath.Dir(path), "subagent", childSession, "session.jsonl")
+				if strings.HasPrefix(mode, "workflow child registration") {
+					childPath = filepath.Join(filepath.Dir(filepath.Dir(path)), childSession, "session.jsonl")
+				}
+				files[childPath] = child
 			}
 			for name, body := range files {
 				if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
@@ -108,7 +170,7 @@ func TestMuseUsageEvidence(t *testing.T) {
 			if mode == "capture gap" {
 				// The unsafe sibling sorts after the real session, so discovery
 				// admits that session before the gap disables further discovery.
-				if err := os.Symlink(filepath.Dir(path), filepath.Join(filepath.Dir(filepath.Dir(path)), museUsageChild)); err != nil {
+				if err := os.Symlink(filepath.Dir(path), filepath.Join(filepath.Dir(filepath.Dir(path)), childSession)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -124,15 +186,46 @@ func TestMuseUsageEvidence(t *testing.T) {
 			}
 			want := "complete"
 			switch mode {
-			case "missing child", "capture gap", "missing workflow child", "missing lifecycle child", "redacted child link":
+			case "missing child", "capture gap", "missing workflow child", "missing lifecycle child", "redacted child link", "child summary", "child summary before completion":
 				want = "partial"
-			case "missing usage", "redacted", "unfinished call", "unreconciled":
+			case "missing usage", "redacted", "unfinished call", "unreconciled", "unfinished parent with child summary":
 				want = "unavailable"
-			case "conflict", "overflow", "missing counter", "invalid child link":
+			case "workflow child registration missing", "workflow child registration unrelated", "workflow owner parent stream", "conflict", "overflow", "missing counter", "invalid child link", "invalid summary owner", "child owner parent session", "unknown per-call owner", "malformed main owner":
 				want = "invalid"
+			}
+			if (mode == "workflow child registration missing" || mode == "workflow child registration unrelated" || mode == "workflow owner parent stream") && !containsArg(u.Reasons, "invalid_usage_owner") {
+				t.Fatalf("unregistered or parent owner certified: %+v", u)
 			}
 			if u.Status != want || (u.Total != nil) != (want == "complete") {
 				t.Fatalf("usage=%+v; want %s", u, want)
+			}
+			if summary != "" && strings.Contains(mode, "child summary") {
+				unfinished := mode == "unfinished parent with child summary"
+				if containsArg(u.Reasons, "session_incomplete") != unfinished {
+					t.Fatalf("child summary corrupted parent completion: %+v", u)
+				}
+				count := 1
+				if unfinished {
+					count = 0
+				}
+				if child != "" {
+					count++
+				}
+				if u.RequestCount != count || (count > 0 && (u.Observed == nil || *u.Observed != (CodexTokenUsage{InputTokens: 13 * int64(count), CachedInputTokens: 3 * int64(count), OutputTokens: 7 * int64(count), ReasoningOutputTokens: 2 * int64(count), TotalTokens: 20 * int64(count)}))) {
+					t.Fatalf("child aggregate was counted or replaced parent usage: %+v", u)
+				}
+				if child == "" && (u.Total != nil || !containsArg(u.Reasons, "child_session_usage_missing")) {
+					t.Fatalf("missing child per-call records certified totals: %+v", u)
+				}
+			}
+			if (mode == "invalid summary owner" || mode == "child owner parent session" || mode == "unknown per-call owner" || mode == "malformed main owner") && !containsArg(u.Reasons, "invalid_usage_owner") {
+				t.Fatalf("invalid summary owner accepted: %+v", u)
+			}
+			if mode == "child owner parent session" && (u.RequestCount != 1 || u.Observed == nil || u.Observed.InputTokens != 13 || containsArg(u.Reasons, "provider_usage_unreconciled") || containsArg(u.Reasons, "session_incomplete")) {
+				t.Fatalf("malformed child owner corrupted valid parent attribution: %+v", u)
+			}
+			if (mode == "unknown per-call owner" || mode == "malformed main owner") && (u.RequestCount != 0 || u.Observed != nil || u.Total != nil) {
+				t.Fatalf("unsupported owned attribution certified a parent call: %+v", u)
 			}
 			// Each degraded mode must withhold the total for its own documented
 			// reason, not merely because some other check also failed.

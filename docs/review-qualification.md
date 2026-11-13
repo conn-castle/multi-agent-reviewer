@@ -202,13 +202,21 @@ job installs what its part needs (the checksum-pinned Agent Layer CLI for Go
 tests, infrastructure dependencies for packaging); the `scripts` job also lints
 the workflows with checksum-pinned actionlint v1.7.12. The `native-cloudstage`
 and `native-reviewer` jobs build the five images (`trusted` plus four provider
-bases) between them. Each loads only the provider bases its part runs
-(`native-cloudstage`: Codex, Grok and Antigravity; `native-reviewer`: Codex and
-Muse) and supplies them externally, without using `qualify-images.mjs` to retire
-those tags. `native-cloudstage` builds `trusted` cache-only, because no part
+bases) between them. Each loads the provider bases its part runs
+(`native-cloudstage`: Codex, Grok and Antigravity, with the identical Codex base
+also used to assemble Claude; `native-reviewer`: Codex and Muse) and supplies them externally, without using `qualify-images.mjs` to retire
+those tags. Hosted CI does not build the separate Dockerfile `claude` target:
+its current payload-free stage is identical to `codex`, so Claude is assembled
+from that shared base. A future Claude-specific Dockerfile stage change would
+need its own hosted target build. These five hosted target builds differ from
+the six targets of the default release wrapper below.
+`native-cloudstage` builds `trusted` cache-only, because no part
 runs it. Release validation runs the default
-`node scripts/qualify-images.mjs` wrapper, which builds the same five images and
-owns their temporary image lifetime. Both paths run the shared
+`node scripts/qualify-images.mjs` wrapper, which builds six images (trusted plus all five provider bases,
+including Claude) and owns their temporary image lifetime. The resulting
+`MAR_CLAUDE_IMAGE` enables the native Claude token fixture during release
+qualification. The additional offline native dispatch launches are explicit
+hosted-job steps, rather than part of the default release wrapper. Both paths run the shared
 `scripts/check-rds-ca.mjs` before building: it independently downloads the current
 mutable RDS bundle and checks the Dockerfile pin, with bounded transient retries
 and no stale fallback. All build caching remains enabled. This check is scoped

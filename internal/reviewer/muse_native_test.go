@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
 // This exercises the installed native binary against a loopback Meta transport
@@ -33,11 +35,29 @@ func (museAccountingFixtureRunner) Run(ctx context.Context, spec ProcessSpec) (P
 	return (NativeRunner{}).Run(ctx, spec)
 }
 
-func testMuseNativeHeadlessReview(t *testing.T, mode string) {
+// Counts below qualify this exact native release and its controlled tool
+// graph, not arbitrary reviews. A pin change requires rerunning the fixture.
+func pinnedMuseBinary(t *testing.T) string {
+	t.Helper()
 	binary := os.Getenv("MAR_MUSE_BINARY")
 	if binary == "" {
 		t.Skip("set MAR_MUSE_BINARY to the pinned raw Muse binary")
 	}
+	pin := install.EmbeddedNativeRecipe().Providers[Muse]
+	if pin.Version != "1.4.18-R8587.1" {
+		t.Fatal("requalify native reminder/workflow counts for the new Muse pin")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, binary, "--version").CombinedOutput()
+	if err != nil || !strings.Contains(string(output), "("+pin.Version+")") {
+		t.Fatalf("unexpected Muse version: %q %v", output, err)
+	}
+	return binary
+}
+
+func testMuseNativeHeadlessReview(t *testing.T, mode string) {
+	binary := pinnedMuseBinary(t)
 	const prose = "## Native Muse review\n\nPreserve `value`, spacing, and café.\n"
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +130,7 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	}
 	switch mode {
 	case "native reminders":
-		if usage.Status != "partial" || usage.Total != nil || usage.Observed == nil || usage.RequestCount >= int(calls.Load()) || !containsArg(usage.Reasons, "child_session_usage_missing") {
+		if usage.Status != "partial" || usage.Total != nil || usage.Observed == nil || calls.Load() != 13 || usage.RequestCount != 1 || len(usage.Reasons) != 1 || usage.Reasons[0] != "child_session_usage_missing" {
 			t.Fatalf("native usage=%+v; transport calls=%d", usage, calls.Load())
 		}
 	case "complete usage":
@@ -288,16 +308,13 @@ func (r *museNativeObservation) Run(ctx context.Context, spec ProcessSpec) (Proc
 // Controlled bundled-workflow execution through the real adapter. A hung
 // synthetic child proves retained diagnostics at deadline, not the hosted cause.
 func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
-	binary := os.Getenv("MAR_MUSE_BINARY")
-	if binary == "" {
-		t.Skip("set MAR_MUSE_BINARY to the pinned raw Muse binary")
-	}
-	// The reminder-free case reconciles every native workflow call apart from
-	// the pinned skill-reminder log gap; production reminder defaults remain.
+	binary := pinnedMuseBinary(t)
+	// The reminder-free case reconciles every native workflow call;
+	// production reminder defaults remain unchanged.
 	for _, tc := range []struct{ hung, reminders bool }{{false, true}, {true, true}, {false, false}} {
 		hung := tc.hung
 		t.Run(fmt.Sprintf("hung=%v/reminders=%v", hung, tc.reminders), func(t *testing.T) {
-			var calls, mainCalls atomic.Int32
+			var calls, mainCalls, childCalls, reminderCalls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "GET" {
 					w.Header().Set("Content-Type", "application/json")
@@ -339,7 +356,12 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 				}
 				number := calls.Add(1)
 				main := int32(0)
-				if !child && !reminder {
+				switch {
+				case reminder:
+					reminderCalls.Add(1)
+				case child:
+					childCalls.Add(1)
+				default:
 					main = mainCalls.Add(1)
 				}
 				target := ""
@@ -448,10 +470,25 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 			if !tc.reminders && (usage.Status != "complete" || usage.RequestCount != int(calls.Load()) || *usage.Total != (CodexTokenUsage{InputTokens: int64(usage.RequestCount), OutputTokens: int64(usage.RequestCount), TotalTokens: 2 * int64(usage.RequestCount)})) {
 				t.Fatalf("reminder-free workflow did not reconcile every call: usage=%+v transport calls=%d", usage, calls.Load())
 			}
-			if !hung && (usage.Observed == nil || usage.RequestCount <= int(mainCalls.Load())) {
-				t.Fatalf("workflow children missing: usage=%+v main_calls=%d", usage, mainCalls.Load())
+			if !hung {
+				// The fixture drives three main calls (read skill, workflow,
+				// final answer) and one submit_result call for each of two
+				// workflow children. Native reminder evaluations are scheduled
+				// independently; they are not a fixed number of transport calls.
+				main, children, reminders := mainCalls.Load(), childCalls.Load(), reminderCalls.Load()
+				if main != 3 || children != 2 || (reminders > 0) != tc.reminders {
+					t.Fatalf("unexpected workflow request graph: main=%d children=%d reminders=%d total=%d", main, children, reminders, calls.Load())
+				}
+				if usage.Observed == nil || usage.RequestCount != 5 {
+					t.Fatalf("workflow lost or duplicated per-call evidence: usage=%+v main=%d children=%d", usage, main, children)
+				}
 			}
-			t.Logf("workflow retained_calls=%d transport_calls=%d usage_status=%s reasons=%v", usage.RequestCount, calls.Load(), usage.Status, usage.Reasons)
+			if !hung && tc.reminders {
+				if usage.RequestCount != 5 || usage.Status != "partial" || usage.Total != nil || len(usage.Reasons) != 1 || usage.Reasons[0] != "child_session_usage_missing" || usage.Observed == nil || *usage.Observed != (CodexTokenUsage{InputTokens: 5, OutputTokens: 5, TotalTokens: 10}) {
+					t.Fatalf("pinned native workflow lost or duplicated per-call evidence: usage=%+v transport_calls=%d", usage, calls.Load())
+				}
+			}
+			t.Logf("workflow retained_calls=%d transport_calls=%d main_calls=%d child_calls=%d reminder_calls=%d usage_status=%s reasons=%v", usage.RequestCount, calls.Load(), mainCalls.Load(), childCalls.Load(), reminderCalls.Load(), usage.Status, usage.Reasons)
 			if !index.Complete || !ref.Complete || !strings.Contains(trace, `event="workflow.child.lifecycle"`) || !strings.Contains(trace, `state="started"`) {
 				t.Fatalf("native child trace missing; complete=%v gap=%q bytes=%d", index.Complete, index.Gap, len(trace))
 			}

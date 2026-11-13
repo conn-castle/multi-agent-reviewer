@@ -29,8 +29,8 @@ func TestCodexNativeReviewSessionAccounting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	version, err := exec.CommandContext(ctx, binary, "--version").Output()
-	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.167.2" {
-		t.Fatalf("requires pinned codex-cli 0.167.2: %q %v", version, err)
+	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.169.0" {
+		t.Fatalf("requires pinned codex-cli 0.169.0: %q %v", version, err)
 	}
 	req, root := testRequest(t)
 	req.BaseCommit = req.HeadCommit

@@ -2,9 +2,9 @@
   "schema": 1,
   "providers": {
     "codex": {
-      "version": "0.167.2",
-      "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.167.2-linux-x64.tgz",
-      "sha256": "637bf17e7a3082b62f8cbd11ed1936601014af4dedac7ce78f8e3614c6e4adf6",
+      "version": "0.169.0",
+      "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.169.0-linux-x64.tgz",
+      "sha256": "89801b4b97faba562eb80fe0a833159ac79399be674022f4b1a0ccab1d153faa",
       "format": "tar.gz",
       "member": "package/vendor/x86_64-unknown-linux-musl/",
       "destination": "/opt/providers/codex/vendor",
@@ -15,12 +15,12 @@
       "max_download_bytes": 234881024,
       "max_extracted_bytes": 671088640,
       "max_files": 256,
-      "payload_sha256": "a9672d0fa0dd8fcf8cad136fa0d056b914bc046f5ac3d78f4a5cf390655af56b"
+      "payload_sha256": "b452ca20f838a8855a88a41050ee4a694033fff4ea3ecdad5633e6e0e8d13f2b"
     },
     "claude": {
-      "version": "2.1.322",
-      "url": "https://downloads.claude.ai/claude-code-releases/2.1.322/linux-x64/claude",
-      "sha256": "bfb3703ad5380242328459bc62ada4bde8ae7ba57c6e1eeadb9c00e08874c478",
+      "version": "2.1.323",
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.323/linux-x64/claude",
+      "sha256": "604d29a6869409106b6a1110bdadcc8b72e8654a5a865d23258f938a696e348e",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/claude/claude",
@@ -33,9 +33,9 @@
       "max_files": 1
     },
     "antigravity": {
-      "version": "1.5.6-6212266538958848",
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.6-6212266538958848/linux-x64/cli_linux_x64.tar.gz",
-      "sha256": "408f902da6fce5a45ef777c246c182f6ef263eb155cc26548b910cdbc792dfd9",
+      "version": "1.5.8-4602374149505024",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.8-4602374149505024/linux-x64/cli_linux_x64.tar.gz",
+      "sha256": "905d4accfbd61bc00bee84bfaf24c59b85d334cabd786cf99237b66cfe06ab98",
       "format": "tar.gz",
       "member": "antigravity",
       "destination": "/opt/providers/antigravity/agy",
@@ -46,7 +46,7 @@
       "max_download_bytes": 134217728,
       "max_extracted_bytes": 402653184,
       "max_files": 64,
-      "payload_sha256": "7e5bbdcbf689354300500ba22d55c2ff1497e185ae18407325d480577a87db5d"
+      "payload_sha256": "9db59b6371107b939befa9c507c0a24989fda974e75d81d8529f3689ef7322e5"
     },
     "grok": {
       "version": "1.0.77",
@@ -65,9 +65,9 @@
       "max_files": 1
     },
     "muse": {
-      "version": "1.4.15-R8339.1",
-      "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.15-R8339.1&file=muse-x86-linux",
-      "sha256": "abe0a72878c62b570c6eed6c17c5fc3c520a990ecf040511741c00092312a3d5",
+      "version": "1.4.18-R8587.1",
+      "url": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.18-R8587.1&file=muse-x86-linux",
+      "sha256": "57732db89e25a58196c923b3790aa3e2a85b8d1ad5094492384792260e65b538",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/muse/muse",

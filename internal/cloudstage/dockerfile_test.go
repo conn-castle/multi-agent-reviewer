@@ -295,3 +295,32 @@ func TestAntigravityRuntimeOfflineDeadline(t *testing.T) {
 		t.Log(strings.TrimSpace(string(output)))
 	}
 }
+
+// Reuse the actual setup-token UI fixture in the assembled Claude runtime.
+// The synthetic mismatched OAuth state is rejected without a network exchange.
+func TestClaudeRuntimeNativeToken(t *testing.T) {
+	image := os.Getenv("MAR_CLAUDE_IMAGE")
+	if image == "" {
+		t.Skip("MAR_CLAUDE_IMAGE must name an assembled candidate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	binary := filepath.Join(t.TempDir(), "claude-native.test")
+	build := exec.CommandContext(ctx, "go", "test", "-c", "-o", binary, "./internal/cloudstage")
+	build.Dir = filepath.Dir(filepath.Dir(dockerfilePath(t)))
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build Claude native qualification: %v\n%s", err, output)
+	}
+	command := exec.CommandContext(ctx, "docker", "run", "--rm", "--network", "none", "--read-only", "--user", "65532:65532", "--security-opt", "no-new-privileges",
+		"--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777", "--env", "HOME=/tmp/home",
+		"--env", "MAR_TEST_CLAUDE_NATIVE_PATH=/opt/providers/claude/claude",
+		"--env", "DISABLE_AUTOUPDATER=1", "--env", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+		"--mount", "type=bind,source="+binary+",target=/opt/mar/claude-native.test,readonly",
+		"--entrypoint", "/opt/mar/claude-native.test", image, "-test.run", "^TestClaudeNativeLongPasteSubmits$", "-test.count=1", "-test.v", "-test.timeout=45s")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Claude native token qualification: %v\n%s", err, output)
+	}
+	t.Log(strings.TrimSpace(string(output)))
+}

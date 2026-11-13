@@ -56,7 +56,7 @@ function candidateHash() {
 // native coverage. `combine` proves the parts' reports cover local exactly.
 const localSteps=['services','go','dashboard-build','website','vet','diagnostics','management-browser'];
 const parts={
-  'native-cloudstage':{steps:['services','go'],go:['./internal/cloudstage'],env:['MAR_NORMALIZATION_IMAGE','MAR_GROK_IMAGE','MAR_ANTIGRAVITY_IMAGE']},
+  'native-cloudstage':{steps:['services','go'],go:['./internal/cloudstage'],env:['MAR_NORMALIZATION_IMAGE','MAR_CLAUDE_IMAGE','MAR_GROK_IMAGE','MAR_ANTIGRAVITY_IMAGE']},
   'native-reviewer':{steps:['services','go'],go:['./internal/reviewer'],env:['MAR_MUSE_BINARY','MAR_CODEX_REVIEW_NATIVE_BINARY']},
   'lifecycle-normalize':{steps:['services','go'],go:['./internal/lifecycle','./internal/normalize']},
   'go':{steps:['services','go','vet'],go:'remaining'},

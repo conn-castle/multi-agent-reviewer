@@ -176,36 +176,52 @@ requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 the native review's prose or outcome. The offline reader verifies evidence
 before exposing counters and per-model sums. Older indexes remain unavailable.
 
-**Pinned upstream limitation:** Muse 1.4.15-R8339.1, like 1.4.14-R7309.1, 1.4.13-R6996.1, 1.4.12-R6909.1, 1.4.11-R6667.1 and 1.4.10-R6427.1,
-links its skill-reminder child without retaining that child's session log. The earlier
-1.4.13-R6996.1 loopback fixture and the retained PR100 1.4.14-R7309.1 qualification
-observed 13 model calls but only nine usage records; a completed workflow
-fixture retained seven of ten calls. The 1.4.15-R8339.1 offline fixtures
-re-observed both counts. MAR therefore reports
-`child_session_usage_missing` and partial observed counters, withholding a full
-total. Fixtures that disable reminders only for testing reconcile all calls,
-including a completed workflow's five calls across its two child sessions; MAR
-preserves native reminder defaults. No supported CLI logging option was
-found that exposes those omitted calls. Historical PR73 usage cannot be
-recovered from its headless events/bootstrap traces. These counters carry no
-prices or subscription charges.
+**Pinned upstream limitation:** Muse 1.4.18-R8587.1 retains one per-call usage
+record for 13 controlled transport calls with native reminders; the completed
+workflow retains five per-call records (three main calls and two workflow-child
+calls). Its total transport count was ten locally and nine in hosted CI;
+native reminder evaluations are scheduled independently. MAR reports partial
+usage with `child_session_usage_missing`, withholding a full total.
+Reminder-free fixtures reconcile one of one and five of five calls. Native
+reminder defaults remain unchanged; these counts are observations, not guarantees.
 
-The 2026-11-10 offline qualification used the raw binary reporting
-`Muse Code 1.4.15 (1.4.15-R8339.1)`, SHA-256
-`abe0a72878c62b570c6eed6c17c5fc3c520a990ecf040511741c00092312a3d5`.
-The retained `native-muse.log` records a passing
-`TestMuseNativeHeadlessReview/native_reminders` with 13 transport calls and nine
-usage records. The successful separate `workflow.log` records
-`TestMuseNativeWorkflowDiagnostics/hung=false/reminders=true` with ten calls and
-seven records. These are observations, not exact-count assertions.
-The separate workflow command was
-`/opt/mar/reviewer.test -test.v -test.timeout=110s -test.run "^TestMuseNativeWorkflowDiagnostics$"`,
-with `MAR_MUSE_BINARY=/opt/providers/muse/muse`, synthetic credentials, loopback
-responses and `--network none`; `workflow-result.json` records exit 0.
-The [headless fixture](../internal/reviewer/muse_native_test.go) asserts partial
-status, `child_session_usage_missing` and no total with native reminders; the
-workflow fixture asserts no total with reminders and complete reconciliation
-without reminders.
+The 2026-11-13 investigation captured the native session log byte-for-byte, with
+unchanged snapshots through five seconds after a clean parent exit. Three linked
+reminder children have no per-call logs, but their owner-scoped provider token
+aggregates survive the supported offline `export`. Together with the main call,
+they reconcile all synthetic transport tokens. They lack child per-call counts
+and model attribution. The per-call reader recognizes their child ownership
+without counting them as parent calls; genuinely unmatched parent calls still report `session_incomplete`.
+Aggregate reconciliation remains tracked in `muse-native-usage-unavailable`.
+
+The qualified raw binary SHA-256 is
+`57732db89e25a58196c923b3790aa3e2a85b8d1ad5094492384792260e65b538`.
+Reproduce the loopback qualification from the repository root with the verified
+native binary (no real account or model requests):
+
+```sh
+sha256sum /absolute/path/to/muse
+MAR_MUSE_BINARY=/absolute/path/to/muse go test ./internal/reviewer \
+  -run '^TestMuseNative(HeadlessReview|WorkflowDiagnostics)$' -count=1 -v -timeout=3m
+```
+
+The tests bind to this pin and assert 13 transport calls/one retained call for
+the headless fixture. The completed workflow checks exactly three main and two
+workflow-child calls, five retained records and exact observed per-call tokens.
+Transport requests are partitioned by fixture semantics into main, workflow-child
+and reminder evaluations; reminder counts are observed, not fixed. Both fixtures
+require only `child_session_usage_missing` and no full total. Reminder-free cases
+reconcile every call; the hung-child case preserves failure and publishes no review. Required
+`native-reviewer` CI extracts the verified binary from its assembled candidate
+runtime and retains qualification reports/logs. The offline parser regressions
+(`go test ./internal/reviewer -run '^TestMuseUsageEvidence$' -count=1`) cover child
+summaries before/after completion, duplicate summaries, retained child calls,
+invalid owners and genuinely unfinished parent calls.
+
+Historical 1.4.13, PR100 1.4.14 and the 2026-11-10 1.4.15-R8339.1 qualifications
+observed 13 calls/nine records and workflow ten/seven. Those observations do not
+describe the current pin. Historical PR73 counters remain unrecoverable from its
+headless events/bootstrap traces. These counters carry no prices or charges.
 
 ## What timings mean
 

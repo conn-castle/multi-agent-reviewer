@@ -208,7 +208,7 @@ if [ "$1" = test ]; then
   for p in "$@"; do case "$p" in -*|test|"$OMIT") ;; *) printf '{"Action":"pass","Package":"%s"}\\n' "$p";; esac; done
 fi
 exit 0`;
-const nativeInputs={MAR_NORMALIZATION_IMAGE:'codex',MAR_GROK_IMAGE:'grok',MAR_ANTIGRAVITY_IMAGE:'antigravity',MAR_MUSE_BINARY:'/muse',MAR_CODEX_REVIEW_NATIVE_BINARY:'/codex'};
+const nativeInputs={MAR_NORMALIZATION_IMAGE:'codex',MAR_CLAUDE_IMAGE:'claude',MAR_GROK_IMAGE:'grok',MAR_ANTIGRAVITY_IMAGE:'antigravity',MAR_MUSE_BINARY:'/muse',MAR_CODEX_REVIEW_NATIVE_BINARY:'/codex'};
 const partNames=['native-cloudstage','native-reviewer','lifecycle-normalize','go','website','scripts','browser'];
 function partReports(prepare=()=>{}) {
   const repo=candidate({docker:'exit 0',node:'exit 0',npm:'exit 0',go:partGo});
@@ -306,11 +306,13 @@ test('combine rejects part reports after an edit to any planned input and accept
 });
 
 test('a hosted native part fails before services when its native inputs are missing',()=>{
-  const repo=candidate({docker:'exit 1',go:partGo});
-  const {result,report}=qualify(repo,['local','--part','native-reviewer'],{...nativeInputs,MAR_MUSE_BINARY:''});
-  assert.equal(result.status,1);
-  assert.deepEqual(report.steps,[]);
-  assert.deepEqual(report.failure,{reason:'missing_prerequisite',message:'Missing MAR_MUSE_BINARY'});
+  for(const [part,key] of [['native-reviewer','MAR_MUSE_BINARY'],['native-cloudstage','MAR_CLAUDE_IMAGE']]) {
+    const repo=candidate({docker:'exit 1',go:partGo});
+    const {result,report}=qualify(repo,['local','--part',part],{...nativeInputs,[key]:''});
+    assert.equal(result.status,1);
+    assert.deepEqual(report.steps,[]);
+    assert.deepEqual(report.failure,{reason:'missing_prerequisite',message:'Missing '+key});
+  }
 });
 
 test('a Go package without a terminal test event fails coverage even when go test exits zero',()=>{

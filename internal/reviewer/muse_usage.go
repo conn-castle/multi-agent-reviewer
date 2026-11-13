@@ -60,13 +60,14 @@ type museReviewCapture struct {
 	seen                             map[string]string
 	models                           map[string]*MuseModelUsage
 	children                         map[string]bool
+	workflowOwners                   map[string]bool
 	sessions                         map[string]bool
 	parent                           string
 	cleanEnds                        map[string]bool
 }
 
 func newMuseReviewCapture() *museReviewCapture {
-	return &museReviewCapture{reasons: map[string]bool{}, runs: map[string]*museUsageRun{}, seen: map[string]string{}, models: map[string]*MuseModelUsage{}, children: map[string]bool{}, sessions: map[string]bool{}, cleanEnds: map[string]bool{}}
+	return &museReviewCapture{reasons: map[string]bool{}, runs: map[string]*museUsageRun{}, seen: map[string]string{}, models: map[string]*MuseModelUsage{}, children: map[string]bool{}, workflowOwners: map[string]bool{}, sessions: map[string]bool{}, cleanEnds: map[string]bool{}}
 }
 func (c *museReviewCapture) problem(reason string, invalid bool) {
 	c.reasons[reason] = true
@@ -170,7 +171,14 @@ func (c *museReviewCapture) observe(stream string, raw []byte, redacted bool) {
 			Kind string `json:"kind"`
 		} `json:"session_stream"`
 		Record struct {
-			Family   string `json:"usage_family"`
+			Family string `json:"usage_family"`
+			Owner  *struct {
+				Type      string `json:"owner_type"`
+				ID        string `json:"owner_id"`
+				Requester string `json:"requester_kind"`
+				RunID     string `json:"run_id"`
+				SessionID string `json:"session_id"`
+			} `json:"owner"`
 			Quantity struct {
 				Reported  *bool  `json:"reported"`
 				Unit      string `json:"unit"`
@@ -238,6 +246,36 @@ func (c *museReviewCapture) observe(stream string, raw []byte, redacted bool) {
 		if event.Record.Family != "provider" {
 			return
 		}
+		// Native reminder summaries are carried by the parent run, but their
+		// owner is the linked child session. They cannot satisfy or replace a
+		// pending parent call. Count only the child's own per-call records.
+		if owner := event.Record.Owner; owner != nil {
+			switch owner.Type {
+			case "reminder_child":
+				if owner.Requester != "reminder" || owner.SessionID != r.Payload.RunID || owner.RunID != r.Payload.RunID || !codexThreadID.MatchString(owner.ID) || owner.ID == r.Stream.ID || owner.ID == r.Payload.RunID {
+					c.problem("invalid_usage_owner", true)
+					return
+				}
+				c.child(owner.ID)
+				return
+			case "workflow_child":
+				// Validate record-local identity now; registration and parent
+				// identity may arrive later from other capture streams.
+				if owner.Requester != "workflow" || !codexThreadID.MatchString(owner.ID) || owner.RunID != r.Payload.RunID || owner.SessionID != r.Stream.ID {
+					c.problem("invalid_usage_owner", true)
+					return
+				}
+				c.workflowOwners[r.Stream.ID] = true
+			case "main_root":
+				if owner.ID != "main-root" || owner.Requester != "main" || owner.RunID != r.Payload.RunID || owner.SessionID != r.Stream.ID {
+					c.problem("invalid_usage_owner", true)
+					return
+				}
+			default:
+				c.problem("invalid_usage_owner", true)
+				return
+			}
+		}
 		q := event.Record.Quantity
 		if q.Reported == nil || !*q.Reported || q.Unit != "tokens" || q.Input == nil || q.Cached == nil || q.Output == nil || q.Reasoning == nil {
 			c.problem("provider_usage_missing", false)
@@ -286,6 +324,13 @@ func (c *museReviewCapture) report(complete bool, result ProcessResult, err erro
 	}
 	if err != nil || result.ExitCode != 0 || result.Signal != "" || !c.outerComplete || !c.cleanEnds[c.parent] {
 		c.problem("native_execution_incomplete", false)
+	}
+	// Cross-stream registration order is not guaranteed. Certify workflow
+	// owners only against the final linked sessions and parent identity.
+	for session := range c.workflowOwners {
+		if !c.children[session] || session == c.parent {
+			c.problem("invalid_usage_owner", true)
+		}
 	}
 	for child := range c.children {
 		if !c.sessions[child] {

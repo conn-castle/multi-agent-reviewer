@@ -29,8 +29,9 @@ Chromium may also need its platform libraries; CI provisions them with Playwrigh
 and known limits. Formatting/build/infra checks are separate from `qualify local`.
 
 `qualify-images.mjs` owns the local image lifetime: it builds `trusted` plus the
-payload-free Codex, Grok, Antigravity and Muse provider bases with unique run
-references, prepares runnable provider images
+five payload-free Codex, Claude, Grok, Antigravity and Muse provider bases (six images total) with unique run
+references, sets `MAR_CLAUDE_IMAGE` alongside the other candidate image variables,
+and prepares runnable provider images
 through the exact compiled worker and shared Go assembler, verifies config/rootfs
 transport separately from registry manifest and Docker local IDs, then extracts the pinned Codex/Muse
 binaries, runs `qualify.mjs local`, and retires its verified temporary references

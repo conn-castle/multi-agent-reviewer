@@ -1,16 +1,23 @@
 package normalize
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -175,5 +182,308 @@ func TestAntigravityDispatchRejectsUnhonoredReasoningBeforeLaunch(t *testing.T) 
 				t.Fatalf("unhonored selection should fail before dispatch: %v", err)
 			}
 		})
+	}
+}
+
+// Match clap's explicit flag-value parse diagnostic, not generic model/auth
+// errors or structured provider events that happen to contain similar words.
+var nativeFlagValueDiagnostic = regexp.MustCompile(`(?m)^error: invalid value '[^'\r\n]*' for '--[a-z][a-z0-9-]*(?:[ =][^'\r\n]+)?'(?:[ \t:].*)?$`)
+
+// Run as the native UID inside an assembled candidate with --network none.
+// This qualifies the actual AL/provider launch contract for both consumers,
+// not successful model-backed extraction/grouping.
+func TestPinnedNativeDispatchOffline(t *testing.T) {
+	agent := os.Getenv("MAR_NATIVE_DISPATCH_AGENT")
+	if agent == "" {
+		t.Skip("requires an assembled candidate with MAR_NATIVE_DISPATCH_AGENT")
+	}
+	switch agent {
+	case reviewer.Codex, reviewer.Claude, reviewer.Antigravity, reviewer.Muse:
+	default:
+		t.Fatalf("unsupported native dispatch fixture agent %q; supported: codex, claude, antigravity, muse", agent)
+	}
+	if os.Getuid() != 65532 {
+		t.Fatal("run as native UID 65532")
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagLoopback == 0 {
+			t.Fatal("requires --network none")
+		}
+	}
+	pin, ok := install.EmbeddedNativeRecipe().Providers[agent]
+	if !ok {
+		t.Fatal("unknown native provider", agent)
+	}
+	if os.Getenv("MAR_NATIVE_VERSION") != agent+"-"+pin.Version {
+		t.Fatal("candidate native version disagrees with embedded pin")
+	}
+	name := agent
+	if agent == reviewer.Antigravity {
+		name = "agy"
+	}
+	binary, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.New()
+	_, err = io.Copy(hash, file)
+	_ = file.Close()
+	expected := pin.PayloadSHA256
+	if expected == "" {
+		expected = pin.SHA256
+	}
+	if err != nil || hex.EncodeToString(hash.Sum(nil)) != expected {
+		t.Fatal("native executable does not match canonical payload pin", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	version, err := exec.CommandContext(ctx, binary, "--version").CombinedOutput()
+	cancel()
+	reportedVersion := pin.Version
+	if agent == reviewer.Antigravity {
+		reportedVersion = strings.Split(pin.Version, "-")[0]
+	}
+	if err != nil || !strings.Contains(string(version), reportedVersion) {
+		t.Fatalf("native version=%q: %v", version, err)
+	}
+	t.Logf("verified %s %s executable SHA-256 %s", agent, pin.Version, expected)
+	for _, operation := range []Operation{OpExtract, OpGroup} {
+		t.Run(string(operation), func(t *testing.T) {
+			cfg, req := correctionFixture(t, nil)
+			cfg.Binary = ""
+			req.Agent, req.Model, req.Operation = agent, "fixture-model", operation
+			credentialEnv := "CODEX_HOME"
+			switch agent {
+			case reviewer.Codex:
+				writeFile(t, cfg.AuthSource, "auth.json", `{"auth_mode":"chatgpt","tokens":{"id_token":"synthetic-id","access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"synthetic-account"}}`)
+			case reviewer.Claude:
+				cfg.ClaudeOAuthToken = "sk-ant-oat01-synthetic_test_credential_only_1234567890"
+				credentialEnv = "CLAUDE_CODE_OAUTH_TOKEN"
+				req.Model = "claude-sonnet-4-6"
+			case reviewer.Antigravity:
+				writeFile(t, cfg.AuthSource, "antigravity-oauth-token", `{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}}`)
+				credentialEnv = "JETSKI_APP_DATA_DIR"
+				req.Model, req.Reasoning = "gemini-3.8-flash-high", "high"
+			case reviewer.Muse:
+				writeFile(t, cfg.AuthSource, "auth.json", `{"schema_version":1,"providers":{"meta":{"mechanism":"oauth","obtained_via":"device_code","access_token":"synthetic-access","api_key":"synthetic-minted-key","api_base_url":"http://127.0.0.1:1","expires_at":4102444800}}}`)
+				credentialEnv = "XDG_CONFIG_HOME"
+			}
+			logDiagnostic := func(label string, body []byte) {
+				for _, secret := range []string{cfg.ClaudeOAuthToken, "synthetic-access", "synthetic-refresh", "synthetic-minted-key"} {
+					if secret != "" {
+						body = bytes.ReplaceAll(body, []byte(secret), []byte("[synthetic credential]"))
+					}
+				}
+				if len(body) > 4096 {
+					body = body[len(body)-4096:]
+				}
+				t.Logf("%s (last at most 4096 bytes): %q", label, body)
+			}
+			defer func() {
+				paths, _ := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer", "tmp", "runs", "*", "provider.stderr"))
+				for _, path := range paths {
+					file, err := os.Open(path)
+					if err != nil {
+						t.Logf("provider stderr unavailable: %v", err)
+						continue
+					}
+					if info, err := file.Stat(); err == nil && info.Size() > 4096 {
+						_, _ = file.Seek(-4096, io.SeekEnd)
+					}
+					body, err := io.ReadAll(io.LimitReader(file, 4096))
+					_ = file.Close()
+					if err != nil {
+						t.Logf("provider stderr read failed: %v", err)
+					} else {
+						logDiagnostic("synthetic provider stderr", body)
+					}
+				}
+				turns, err := readTurnHistory(correctionHistoryPath(req.OutputPath))
+				if err != nil {
+					t.Logf("turn failure unavailable: %v", err)
+					return
+				}
+				for _, turn := range turns {
+					logDiagnostic("synthetic turn failure", []byte(turn.Failure))
+				}
+			}()
+			if operation == OpExtract {
+				req.InputPath = writeFile(t, filepath.Dir(req.OutputPath), "source.md", "First issue.")
+				req.SchemaPath = writeFile(t, filepath.Dir(req.OutputPath), "extract.json", extractionSchema)
+			}
+			evidence := filepath.Join(filepath.Dir(req.OutputPath), "evidence")
+			if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Provider: agent, Operation: string(operation), Directory: evidence, Prefix: "native"}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := reviewer.CredentialDigest(agent, cfg.AuthSource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- NewDispatch(cfg).Normalize(ctx, req) }()
+			// Observe the real executable and projected environment, rather than
+			// accepting AL's launch intent as proof of a native process.
+			observed := false
+			observedProcess := ""
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			var runErr error
+		wait:
+			for {
+				select {
+				case runErr = <-done:
+					break wait
+				case <-ticker.C:
+					if observed {
+						continue
+					}
+					processes, _ := filepath.Glob("/proc/[0-9]*/exe")
+					actual, _ := os.Stat(binary)
+					for _, process := range processes {
+						info, err := os.Stat(process)
+						if err != nil || !os.SameFile(actual, info) {
+							continue
+						}
+						env, _ := os.ReadFile(filepath.Join(filepath.Dir(process), "environ"))
+						args, _ := os.ReadFile(filepath.Join(filepath.Dir(process), "cmdline"))
+						projection := ""
+						for _, assignment := range strings.Split(string(env), "\x00") {
+							if value, ok := strings.CutPrefix(assignment, credentialEnv+"="); ok {
+								projection = value
+							}
+						}
+						if agent == reviewer.Claude {
+							if projection != cfg.ClaudeOAuthToken {
+								continue
+							}
+						} else {
+							if !strings.HasPrefix(projection, cfg.Runtime+string(os.PathSeparator)) {
+								continue
+							}
+							relative := "auth.json"
+							if agent == reviewer.Muse {
+								relative = filepath.Join("muse", "auth.json")
+							}
+							source := "auth.json"
+							if agent == reviewer.Antigravity {
+								relative, source = "antigravity-oauth-token", "antigravity-oauth-token"
+							}
+							projected, projectErr := os.ReadFile(filepath.Join(projection, relative))
+							original, sourceErr := os.ReadFile(filepath.Join(cfg.AuthSource, source))
+							if projectErr != nil || sourceErr != nil || !bytes.Equal(projected, original) {
+								continue
+							}
+						}
+						if !strings.Contains(string(args), req.Model) {
+							continue
+						}
+						observed = true
+						observedProcess = process
+					}
+				}
+			}
+			if !observed {
+				logDiagnostic("native launch error", []byte(fmt.Sprint(runErr)))
+				t.Fatal("actual native launch/credential projection not observed; see bounded diagnostics")
+			}
+			if runErr == nil {
+				t.Fatal("offline native invocation falsely succeeded")
+			}
+			if _, err := os.Stat(observedProcess); err == nil {
+				t.Fatal("native process survived dispatch termination")
+			}
+
+			if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+				t.Fatal("offline invocation published normalized output", err)
+			}
+			after, err := reviewer.CredentialDigest(agent, cfg.AuthSource)
+			if err != nil || before != after {
+				t.Fatal("offline native invocation mutated credentials", err)
+			}
+			records, _ := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer", "tmp", "runs", "*", "dispatch.json"))
+			if len(records) != 1 {
+				t.Fatalf("expected one retained AL invocation, got %d", len(records))
+			}
+			record, err := os.ReadFile(records[0])
+			var retained struct {
+				Launch bool   `json:"provider_launch_intent"`
+				State  string `json:"state"`
+			}
+			if err != nil || json.Unmarshal(record, &retained) != nil || !retained.Launch || (retained.State != "failed" && retained.State != "cancelled") {
+				t.Fatalf("missing terminal native launch evidence: %s %v", record, err)
+			}
+			for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
+				body, err := os.ReadFile(filepath.Join(filepath.Dir(records[0]), name))
+				if err != nil {
+					t.Fatal("missing retained provider evidence", name, err)
+				}
+				lower := strings.ToLower(string(body))
+				if strings.Contains(lower, "malformed auth file") {
+					logDiagnostic("native fixture rejection", body)
+					t.Fatal("native CLI rejected the synthetic credential fixture")
+				}
+				if nativeFlagValueDiagnostic.Match(body) {
+					logDiagnostic("native CLI rejection", body)
+					t.Fatalf("native CLI rejected a flag value in %s", name)
+				}
+				for _, rejection := range []string{"unknown option", "unknown argument", "unrecognized option", "unexpected argument", "unknown flag", "unknown shorthand flag", "unrecognized argument", "flag provided but not defined"} {
+					if strings.Contains(lower, rejection) {
+						logDiagnostic("native CLI rejection", body)
+						t.Fatalf("native CLI rejected AL arguments in %s: %s", name, rejection)
+					}
+				}
+			}
+			summary, _ := json.Marshal(retained)
+			t.Logf("retained AL terminal launch record: %s", summary)
+			turns := readTurns(t, req.OutputPath)
+			if len(turns) != 1 || turns[0].Classification == "success" {
+				t.Fatal("missing failed invocation history")
+			}
+			t.Logf("%s: actual pinned native executable, isolated synthetic credentials, terminal AL evidence and no normalized output (%s)", operation, retained.State)
+		})
+	}
+}
+
+// Check the opt-in public test boundary before any UID, image or provider setup.
+func TestPinnedNativeDispatchRejectsUnsupportedAgent(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "-test.run", "^TestPinnedNativeDispatchOffline$", "-test.count=1")
+	command.Env = append(os.Environ(), "MAR_NATIVE_DISPATCH_AGENT=grok")
+	body, err := command.CombinedOutput()
+	if err == nil || !strings.Contains(string(body), "unsupported native dispatch fixture agent") {
+		t.Fatalf("unsupported fixture agent was not rejected upfront: %s %v", body, err)
+	}
+}
+
+func TestNativeFlagValueDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		body     string
+		rejected bool
+	}{
+		{"error: invalid value 'x' for '--sandbox <MODE>'\n", true},
+		{"error: invalid value 'x' for '--sandbox <MODE>': expected a mode\n", true},
+		{"provider: invalid value for model fixture-model", false},
+		{"error: invalid value 'x' for model 'fixture-model'", false},
+		{`{"error":"error: invalid value 'x' for '--sandbox <MODE>'"}`, false},
+		{"remote server: error: invalid value 'x' for '--sandbox <MODE>'", false},
+		{"unknown command in provider response; invalid argument", false},
+	} {
+		if got := nativeFlagValueDiagnostic.MatchString(tc.body); got != tc.rejected {
+			t.Errorf("diagnostic %q: rejected=%v, want %v", tc.body, got, tc.rejected)
+		}
 	}
 }

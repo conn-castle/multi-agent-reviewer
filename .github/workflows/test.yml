@@ -24,6 +24,8 @@ jobs:
       actions: read
     env:
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
+      # Claude uses the identical runtime-base already built as codex.
+      MAR_CLAUDE_IMAGE: mar-normalization-qualification:ci
       MAR_GROK_IMAGE: mar-grok-qualification:ci
       MAR_ANTIGRAVITY_IMAGE: mar-antigravity-qualification:ci
     steps:
@@ -197,7 +199,7 @@ jobs:
       # receives its runtime reference.
       - name: Prepare customer-native qualification runtimes
         env:
-          NATIVE_TARGETS: codex:MAR_NORMALIZATION_IMAGE grok:MAR_GROK_IMAGE antigravity:MAR_ANTIGRAVITY_IMAGE
+          NATIVE_TARGETS: codex:MAR_NORMALIZATION_IMAGE claude:MAR_CLAUDE_IMAGE grok:MAR_GROK_IMAGE antigravity:MAR_ANTIGRAVITY_IMAGE
         run: &prepare-native-runtimes |
           mkdir -p .agent-layer/tmp/native-qualification
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o .agent-layer/tmp/native-qualification/worker ./cmd/browser-install
@@ -206,7 +208,7 @@ jobs:
             target="${pair%%:*}"
             variable="${pair#*:}"
             base="${!variable}"
-            .agent-layer/tmp/native-qualification/worker internal-native prepare-local --base "$base" --target "$target" --tag "$base-runtime" --out ".agent-layer/tmp/native-qualification/$target.json" > ".agent-layer/tmp/native-qualification/$target.log" 2>&1 &
+            .agent-layer/tmp/native-qualification/worker internal-native prepare-local --base "$base" --target "$target" --tag "$base-$target-runtime" --out ".agent-layer/tmp/native-qualification/$target.json" > ".agent-layer/tmp/native-qualification/$target.log" 2>&1 &
             pids+=("$!")
           done
           failed=0
@@ -222,7 +224,61 @@ jobs:
           fi
           for pair in $NATIVE_TARGETS; do
             variable="${pair#*:}"
-            echo "$variable=${!variable}-runtime" >> "$GITHUB_ENV"
+            echo "$variable=${!variable}-${pair%%:*}-runtime" >> "$GITHUB_ENV"
+          done
+      - name: Qualify native normalization commands offline
+        # 150s compile + 3*(120s run + 75s cleanup) + 75s retry + 60s reserve.
+        timeout-minutes: 15
+        env:
+          NATIVE_DISPATCH_TARGETS: codex:MAR_NORMALIZATION_IMAGE claude:MAR_CLAUDE_IMAGE antigravity:MAR_ANTIGRAVITY_IMAGE
+        run: &qualify-native-dispatch |
+          active_container=""
+          active_command_pid=""
+          run_native_command() {
+            "$@" &
+            active_command_pid=$!
+            command_status=0
+            wait "$active_command_pid" || command_status=$?
+            active_command_pid=""
+            return "$command_status"
+          }
+          cleanup_native_container() {
+            [ -n "$active_container" ] || return 0
+            # Exact generated name plus ownership label excludes other jobs.
+            id="$(timeout -k 5s 20s docker container ls --all --quiet --filter "name=^/$active_container$" --filter "label=mar.native-qualification=$active_container")" || return 1
+            if [ -n "$id" ]; then
+              timeout -k 5s 20s docker stop --time 10 "$id" || return 1
+              timeout -k 5s 20s docker container rm "$id" || return 1
+            fi
+            active_container=""
+          }
+          finish_native_dispatch() {
+            status=$?
+            trap - EXIT INT TERM
+            if [ -n "$active_command_pid" ]; then
+              kill -TERM "$active_command_pid" 2>/dev/null || true
+            fi
+            if ! cleanup_native_container; then
+              echo "::error::Native qualification container cleanup failed" >&2
+              status=1
+            fi
+            if [ -n "$active_command_pid" ]; then wait "$active_command_pid" || true; fi
+            exit "$status"
+          }
+          trap finish_native_dispatch EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          run_native_command timeout -k 30s 120s env CGO_ENABLED=0 go test -c -o .agent-layer/tmp/native-qualification/normalize.test ./internal/normalize
+          for pair in $NATIVE_DISPATCH_TARGETS; do
+            target="${pair%%:*}"
+            variable="${pair#*:}"
+            log=".agent-layer/tmp/native-qualification/dispatch-$target.log"
+            status=0
+            active_container="mar-native-dispatch-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-$target"
+            run_native_command timeout -k 30s 90s docker run --init --name "$active_container" --label "mar.native-qualification=$active_container" --network none --read-only --user 65532:65532 --security-opt no-new-privileges --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m,mode=1777 --env MAR_NATIVE_DISPATCH_AGENT="$target" --mount "type=bind,source=$PWD/.agent-layer/tmp/native-qualification/normalize.test,target=/opt/mar/normalize.test,readonly" --entrypoint /opt/mar/normalize.test "${!variable}" -test.run '^TestPinnedNativeDispatchOffline$' -test.count=1 -test.v -test.timeout=60s > "$log" 2>&1 || status=$?
+            cat "$log"
+            cleanup_native_container || { echo "::error::Native qualification container cleanup failed" >&2; exit 1; }
+            [ "$status" -eq 0 ] || exit "$status"
           done
       - &join-services
         name: Join qualification test image pulls
@@ -343,6 +399,12 @@ jobs:
         env:
           NATIVE_TARGETS: codex:MAR_NORMALIZATION_IMAGE muse:MAR_MUSE_IMAGE
         run: *prepare-native-runtimes
+      - name: Qualify native normalization commands offline
+        # 150s compile + 120s run + 75s cleanup + 75s retry + 60s reserve.
+        timeout-minutes: 8
+        env:
+          NATIVE_DISPATCH_TARGETS: muse:MAR_MUSE_IMAGE
+        run: *qualify-native-dispatch
       - *join-services
       - name: Local integration part (no cloud credentials)
         run: |
