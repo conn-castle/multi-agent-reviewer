@@ -350,38 +350,131 @@ func TestGuardedExecutionContinuesThroughNativeUpdateTransition(t *testing.T) {
 	}
 }
 
-func TestGuardedPendingExecutionRejectsPlanDrift(t *testing.T) {
-	for _, status := range []types.StackStatus{types.StackStatusUpdateInProgress, types.StackStatusUpdateCompleteCleanupInProgress} {
-		for _, defect := range []string{"tags", "release", "invalid release", "missing change set"} {
-			t.Run(string(status)+"/"+defect, func(t *testing.T) {
+// Native probe boundary-assets-0000/0001 (2026-11-14) observed a successful
+// ExecuteChangeSet followed by AVAILABLE/CREATE_COMPLETE while the exact stack
+// already had the accepted ChangeSetId, target ReleaseID and UPDATE_IN_PROGRESS.
+func TestGuardedExecutionReconcilesStaleAvailableAfterNativeStart(t *testing.T) {
+	for _, application := range []bool{false, true} {
+		for _, terminalExecution := range []types.ExecutionStatus{types.ExecutionStatusAvailable, types.ExecutionStatusExecuteComplete} {
+			t.Run(fmt.Sprintf("app=%t/terminal=%s", application, terminalExecution), func(t *testing.T) {
 				ctx := context.Background()
 				n := newGuardedNative()
 				p := prepareFixturePlan(t, n)
 				if ready, err := InspectGuarded(ctx, n, &p); err != nil || !ready {
 					t.Fatalf("inspect: ready=%v err=%v", ready, err)
 				}
-				if _, err := ExecuteGuarded(ctx, n, p, false); err != nil {
-					t.Fatal(err)
+				if application {
+					if _, err := ExecuteGuarded(ctx, n, p, false); err != nil {
+						t.Fatal(err)
+					}
 				}
-				stack := n.stacks["assets"]
-				stack.StackStatus = status
-				switch defect {
-				case "tags":
-					stack.Tags = append(append([]types.Tag(nil), stack.Tags...), types.Tag{Key: aws.String("foreign"), Value: aws.String("tag")})
-				case "release":
-					stack.Parameters = []types.Parameter{releaseParameter(testOther)}
-				case "invalid release":
-					stack.Parameters = nil
-				case "missing change set":
-					stack.ChangeSetId = nil
+				id, name, nativeID := "assets", p.AssetsChange, p.AssetsChangeID
+				identity := p.Assets
+				if application {
+					id, name, nativeID = "app", p.AppChange, p.AppChangeID
+					identity = p.App
 				}
-				if done, err := ExecuteGuarded(ctx, n, p, false); done || err == nil {
-					t.Fatalf("invalid pending stack accepted: done=%v err=%v", done, err)
+				// Poll 0: AVAILABLE and a stable source stack permit exactly one execution.
+				if done, err := ExecuteGuarded(ctx, n, p, application); err != nil || done {
+					t.Fatalf("start: done=%v err=%v", done, err)
 				}
-				if len(n.executed) != 1 {
-					t.Fatalf("invalid stack reexecuted: %v", n.executed)
+				if aws.ToString(n.stacks[id].ChangeSetId) != nativeID || releaseID(n.stacks[id]) != p.Release {
+					t.Fatal("fixture did not apply accepted immutable ID and target release")
+				}
+				targetParameters := n.stacks[id].Parameters
+				// Keep the change-set field stale independently of stack progression.
+				execution := types.ExecutionStatusAvailable
+				api := alteredGuarded{GuardedAPI: n, alter: func(_ *cloudformation.DescribeChangeSetInput, out *cloudformation.DescribeChangeSetOutput) {
+					out.ExecutionStatus = execution
+				}}
+				for poll, status := range []types.StackStatus{
+					types.StackStatusUpdateInProgress,
+					types.StackStatusUpdateCompleteCleanupInProgress,
+					types.StackStatusUpdateCompleteCleanupInProgress,
+					types.StackStatusUpdateCompleteCleanupInProgress,
+					types.StackStatusUpdateComplete,
+					types.StackStatusUpdateComplete,
+				} {
+					if terminalExecution == types.ExecutionStatusExecuteComplete {
+						if poll == 2 {
+							execution = types.ExecutionStatusExecuteInProgress
+						} else if poll >= 3 {
+							execution = terminalExecution
+						}
+					}
+					n.stacks[id].StackStatus = status
+					n.stacks[id].Parameters = targetParameters
+					if poll == 1 {
+						// A forward native stack may still expose source parameters.
+						n.stacks[id].Parameters = identity.Parameters
+					}
+					if done, err := ExecuteGuarded(ctx, api, p, application); err != nil || done != (poll >= 4) {
+						t.Fatalf("poll %d (%s/%s): done=%v err=%v", poll+1, execution, status, done, err)
+					}
+					count := 0
+					for _, executed := range n.executed {
+						if executed == name {
+							count++
+						}
+					}
+					if count != 1 {
+						t.Fatalf("expected one execution of accepted plan, got %d: %v", count, n.executed)
+					}
+				}
+				// Even an owned terminal native operation must retain protected outputs.
+				n.stacks[id].Outputs[0].OutputValue = aws.String("changed-protected-binding")
+				if done, err := ExecuteGuarded(ctx, api, p, application); done || err == nil {
+					t.Fatalf("terminal binding drift accepted: done=%v err=%v", done, err)
 				}
 			})
+		}
+	}
+}
+
+func TestGuardedPendingExecutionRejectsPlanDrift(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		for _, status := range []types.StackStatus{types.StackStatusUpdateInProgress, types.StackStatusUpdateCompleteCleanupInProgress} {
+			for _, defect := range []string{"tags", "release", "invalid release", "duplicate release", "missing change set", "foreign change set", "invalid creation"} {
+				t.Run(fmt.Sprintf("complete=%t/%s/%s", complete, status, defect), func(t *testing.T) {
+					ctx := context.Background()
+					n := newGuardedNative()
+					p := prepareFixturePlan(t, n)
+					if ready, err := InspectGuarded(ctx, n, &p); err != nil || !ready {
+						t.Fatalf("inspect: ready=%v err=%v", ready, err)
+					}
+					if _, err := ExecuteGuarded(ctx, n, p, false); err != nil {
+						t.Fatal(err)
+					}
+					n.complete[p.AssetsChange] = complete
+					stack := n.stacks["assets"]
+					stack.StackStatus = status
+					switch defect {
+					case "tags":
+						stack.Tags = append(append([]types.Tag(nil), stack.Tags...), types.Tag{Key: aws.String("foreign"), Value: aws.String("tag")})
+					case "release":
+						stack.Parameters = []types.Parameter{releaseParameter(testOther)}
+					case "invalid release":
+						stack.Parameters = nil
+					case "duplicate release":
+						stack.Parameters = append(append([]types.Parameter(nil), stack.Parameters...), releaseParameter(p.Release))
+					case "foreign change set":
+						stack.ChangeSetId = aws.String("foreign-change-set")
+					case "missing change set":
+						stack.ChangeSetId = nil
+					}
+					api := alteredGuarded{GuardedAPI: n, alter: func(_ *cloudformation.DescribeChangeSetInput, out *cloudformation.DescribeChangeSetOutput) {
+						if defect == "invalid creation" {
+							out.Status = types.ChangeSetStatusDeleteComplete
+						}
+					}}
+					if done, err := ExecuteGuarded(ctx, api, p, false); done || err == nil {
+						t.Fatalf("invalid pending stack accepted: done=%v err=%v", done, err)
+					}
+					if len(n.executed) != 1 {
+						t.Fatalf("invalid stack reexecuted: %v", n.executed)
+					}
+				})
+			}
 		}
 	}
 }
@@ -434,33 +527,36 @@ func TestGuardedCompletedExecutionPreservesErrors(t *testing.T) {
 			n.stackErr = errors.New("stack_busy: stack has an unresolved update")
 		}, "stack_inspect_failed"},
 	} {
-		for _, afterCleanup := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/after-cleanup=%t", tc.name, afterCleanup), func(t *testing.T) {
-				ctx := context.Background()
-				n := newGuardedNative()
-				p := prepareFixturePlan(t, n)
-				if ready, err := InspectGuarded(ctx, n, &p); err != nil || !ready {
-					t.Fatalf("inspect: ready=%v err=%v", ready, err)
-				}
-				if _, err := ExecuteGuarded(ctx, n, p, false); err != nil {
-					t.Fatal(err)
-				}
-				if afterCleanup {
-					n.stacks["assets"].StackStatus = types.StackStatusUpdateCompleteCleanupInProgress
-					if done, err := ExecuteGuarded(ctx, n, p, false); done || err != nil {
-						t.Fatalf("cleanup: done=%v err=%v", done, err)
+		for _, complete := range []bool{false, true} {
+			for _, afterCleanup := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/complete=%t/after-cleanup=%t", tc.name, complete, afterCleanup), func(t *testing.T) {
+					ctx := context.Background()
+					n := newGuardedNative()
+					p := prepareFixturePlan(t, n)
+					if ready, err := InspectGuarded(ctx, n, &p); err != nil || !ready {
+						t.Fatalf("inspect: ready=%v err=%v", ready, err)
 					}
-				}
-				n.stacks["assets"].StackStatus = types.StackStatusUpdateComplete
-				tc.alter(n)
-				var failure *Error
-				if done, err := ExecuteGuarded(ctx, n, p, false); done || !errors.As(err, &failure) || failure.Reason != tc.reason {
-					t.Fatalf("unsafe completion: done=%v err=%v", done, err)
-				}
-				if len(n.executed) != 1 {
-					t.Fatal("failed reconciliation executed another native mutation")
-				}
-			})
+					if _, err := ExecuteGuarded(ctx, n, p, false); err != nil {
+						t.Fatal(err)
+					}
+					n.complete[p.AssetsChange] = complete
+					if afterCleanup {
+						n.stacks["assets"].StackStatus = types.StackStatusUpdateCompleteCleanupInProgress
+						if done, err := ExecuteGuarded(ctx, n, p, false); done || err != nil {
+							t.Fatalf("cleanup: done=%v err=%v", done, err)
+						}
+					}
+					n.stacks["assets"].StackStatus = types.StackStatusUpdateComplete
+					tc.alter(n)
+					var failure *Error
+					if done, err := ExecuteGuarded(ctx, n, p, false); done || !errors.As(err, &failure) || failure.Reason != tc.reason {
+						t.Fatalf("unsafe completion: done=%v err=%v", done, err)
+					}
+					if len(n.executed) != 1 {
+						t.Fatal("failed reconciliation executed another native mutation")
+					}
+				})
+			}
 		}
 	}
 }

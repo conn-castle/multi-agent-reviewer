@@ -353,33 +353,31 @@ func ExecuteGuarded(ctx context.Context, api GuardedAPI, p GuardedPlan, applicat
 	if change.ExecutionStatus == types.ExecutionStatusExecuteInProgress {
 		return false, nil
 	}
-	if change.ExecutionStatus == types.ExecutionStatusExecuteComplete {
-		// Change-set completion can precede the stack's update/cleanup transition.
-		stack, e := findStack(ctx, api, identity.ID)
-		if e != nil {
+	stack, e := findStack(ctx, api, identity.ID)
+	if e != nil {
+		return false, e
+	}
+	// Stack progress can precede change-set execution status. Reconcile the exact
+	// accepted native operation before treating AVAILABLE as a new execution.
+	ownedExecution := change.Status == types.ChangeSetStatusCreateComplete && (change.ExecutionStatus == types.ExecutionStatusAvailable || change.ExecutionStatus == types.ExecutionStatusExecuteComplete) && stack != nil && aws.ToString(stack.StackId) == identity.ID && aws.ToString(stack.ChangeSetId) == nativeID
+	if ownedExecution && (stack.StackStatus == types.StackStatusUpdateInProgress || stack.StackStatus == types.StackStatusUpdateCompleteCleanupInProgress) {
+		if e := checkStack(stack, releaseID(stack)); e != nil {
 			return false, e
 		}
-		if stack != nil && aws.ToString(stack.StackId) == identity.ID && aws.ToString(stack.ChangeSetId) == nativeID && (stack.StackStatus == types.StackStatusUpdateInProgress || stack.StackStatus == types.StackStatusUpdateCompleteCleanupInProgress) {
-			if e := checkStack(stack, releaseID(stack)); e != nil {
-				return false, e
-			}
-			if !sameTags(stack.Tags, identity.Tags) || (releaseID(stack) != identity.Release && releaseID(stack) != p.Release) {
-				return false, errors.New("updating stack does not match saved plan")
-			}
-			return false, nil
+		if !sameTags(stack.Tags, identity.Tags) || (releaseID(stack) != identity.Release && releaseID(stack) != p.Release) {
+			return false, errors.New("updating stack does not match saved plan")
 		}
-		current, e := inspectStackIdentity(ctx, api, identity.ID, stack)
-		if e != nil {
-			return false, e
-		}
+		return false, nil
+	}
+	current, e := inspectStackIdentity(ctx, api, identity.ID, stack)
+	if e != nil {
+		return false, e
+	}
+	if change.ExecutionStatus == types.ExecutionStatusExecuteComplete || ownedExecution && stack.StackStatus == types.StackStatusUpdateComplete {
 		if current.Release != p.Release || current.Outputs["ReleaseID"] != current.Release || !sameTags(current.Tags, identity.Tags) || !preservesMaps(identity.Outputs, current.Outputs) || !preservesProtected(identity.Resources, current.Resources) {
 			return false, errors.New("completed stack changed protected bindings")
 		}
 		return true, nil
-	}
-	current, e := InspectIdentity(ctx, api, identity.ID)
-	if e != nil {
-		return false, e
 	}
 	if !sameIdentity(current, identity) {
 		return false, errors.New("stack changed before execution")

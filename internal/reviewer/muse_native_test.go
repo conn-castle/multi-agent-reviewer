@@ -35,8 +35,8 @@ func (museAccountingFixtureRunner) Run(ctx context.Context, spec ProcessSpec) (P
 	return (NativeRunner{}).Run(ctx, spec)
 }
 
-// Counts below qualify this exact native release and its controlled tool
-// graph, not arbitrary reviews. A pin change requires rerunning the fixture.
+// The controlled main/workflow calls below qualify this native release, not
+// arbitrary reviews. Native reminder evaluations are independently scheduled.
 func pinnedMuseBinary(t *testing.T) string {
 	t.Helper()
 	binary := os.Getenv("MAR_MUSE_BINARY")
@@ -59,7 +59,7 @@ func pinnedMuseBinary(t *testing.T) string {
 func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	binary := pinnedMuseBinary(t)
 	const prose = "## Native Muse review\n\nPreserve `value`, spacing, and café.\n"
-	var calls atomic.Int32
+	var calls, reminderCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == "GET" {
@@ -79,6 +79,10 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 			t.Errorf("native model selection = %v", request["model"])
 		}
 		calls.Add(1)
+		tools, _ := json.Marshal(request["tools"])
+		if strings.Contains(string(tools), `"name":"submit_reminder_decision"`) {
+			reminderCalls.Add(1)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		response := map[string]any{"id": "fixture-response", "object": "response", "model": "fixture-model", "status": "completed", "output": []any{}}
 		if mode != "missing provider usage" {
@@ -120,6 +124,8 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	if err := r.Review(ctx, req); err != nil {
 		t.Fatal(err)
 	}
+	// Join fixture handlers before comparing the independently scheduled calls.
+	server.Close()
 	output, err := os.ReadFile(req.OutputPath)
 	if err != nil || strings.TrimSpace(string(output)) != strings.TrimSpace(prose) || calls.Load() == 0 {
 		t.Fatalf("native review = %q, calls=%d, err=%v", output, calls.Load(), err)
@@ -130,7 +136,13 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	}
 	switch mode {
 	case "native reminders":
-		if usage.Status != "partial" || usage.Total != nil || usage.Observed == nil || calls.Load() != 13 || usage.RequestCount != 1 || len(usage.Reasons) != 1 || usage.Reasons[0] != "child_session_usage_missing" {
+		// The fixture makes one main call and directs no workflow. Classify
+		// reminder evaluations by their decision tool instead of pinning the
+		// number of independently scheduled reminder transport calls.
+		if reminderCalls.Load() == 0 || calls.Load()-reminderCalls.Load() != 1 {
+			t.Fatalf("unexpected native request graph: total=%d reminders=%d", calls.Load(), reminderCalls.Load())
+		}
+		if usage.Status != "partial" || usage.Total != nil || usage.Observed == nil || usage.RequestCount != 1 || len(usage.Models) != 1 || usage.Models[0].Model != "fixture-model" || len(usage.Reasons) != 1 || usage.Reasons[0] != "child_session_usage_missing" {
 			t.Fatalf("native usage=%+v; transport calls=%d", usage, calls.Load())
 		}
 	case "complete usage":
@@ -149,7 +161,7 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 			t.Fatalf("usage counters=%+v want=%+v", usage.Observed, want)
 		}
 	}
-	t.Logf("mode=%s transport_calls=%d retained_calls=%d status=%s", mode, calls.Load(), usage.RequestCount, usage.Status)
+	t.Logf("mode=%s transport_calls=%d reminder_calls=%d retained_calls=%d status=%s", mode, calls.Load(), reminderCalls.Load(), usage.RequestCount, usage.Status)
 }
 
 func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {

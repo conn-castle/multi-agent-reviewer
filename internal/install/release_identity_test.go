@@ -167,7 +167,7 @@ func (a alteredGuarded) DescribeChangeSet(ctx context.Context, in *cloudformatio
 }
 
 func TestGuardedEveryPagePinsParameterNativeIDAndUnchangedTags(t *testing.T) {
-	for _, boundary := range []string{"inspect", "execute", "pending"} {
+	for _, boundary := range []string{"inspect", "execute", "pending", "reconcile"} {
 		for _, defect := range []string{"missing", "wrong", "duplicate", "native ID", "tags", "loop"} {
 			t.Run(boundary+"/"+defect, func(t *testing.T) {
 				n := newGuardedNative()
@@ -177,6 +177,15 @@ func TestGuardedEveryPagePinsParameterNativeIDAndUnchangedTags(t *testing.T) {
 					if _, err := InspectGuarded(context.Background(), n, &p); err != nil {
 						t.Fatal(err)
 					}
+				}
+				executions := 0
+				if boundary == "reconcile" {
+					if _, err := ExecuteGuarded(context.Background(), n, p, false); err != nil {
+						t.Fatal(err)
+					}
+					n.complete[p.AssetsChange] = false
+					n.stacks["assets"].StackStatus = types.StackStatusUpdateInProgress
+					executions = 1
 				}
 				api := alteredGuarded{GuardedAPI: n, alter: func(in *cloudformation.DescribeChangeSetInput, out *cloudformation.DescribeChangeSetOutput) {
 					if aws.ToString(in.NextToken) == "" {
@@ -207,8 +216,8 @@ func TestGuardedEveryPagePinsParameterNativeIDAndUnchangedTags(t *testing.T) {
 				} else {
 					_, err = ExecuteGuarded(context.Background(), api, p, false)
 				}
-				if err == nil || len(n.executed) != 0 {
-					t.Fatal("mismatched later page reached execution")
+				if err == nil || len(n.executed) != executions {
+					t.Fatal("mismatched later page reached execution or reconciliation")
 				}
 			})
 		}
