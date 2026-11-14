@@ -62,10 +62,15 @@ func InspectIdentity(ctx context.Context, api GuardedAPI, id string) (StackIdent
 	if e != nil {
 		return StackIdentity{}, e
 	}
+	return inspectStackIdentity(ctx, api, id, stack)
+}
+
+// Use one native snapshot for status admission and identity inspection.
+func inspectStackIdentity(ctx context.Context, api GuardedAPI, id string, stack *types.Stack) (StackIdentity, error) {
 	if stack == nil || aws.ToString(stack.StackId) != id {
 		return StackIdentity{}, fail("stack_identity_changed", "exact installed stack is missing; no replacement will be created", nil)
 	}
-	if e = checkStack(stack, releaseID(stack)); e != nil {
+	if e := checkStack(stack, releaseID(stack)); e != nil {
 		return StackIdentity{}, e
 	}
 	if updating(stack) || stack.StackStatus == types.StackStatusCreateInProgress {
@@ -349,15 +354,21 @@ func ExecuteGuarded(ctx context.Context, api GuardedAPI, p GuardedPlan, applicat
 		return false, nil
 	}
 	if change.ExecutionStatus == types.ExecutionStatusExecuteComplete {
-		// CloudFormation completes this change set before deleting replaced resources.
+		// Change-set completion can precede the stack's update/cleanup transition.
 		stack, e := findStack(ctx, api, identity.ID)
 		if e != nil {
 			return false, e
 		}
-		if stack != nil && aws.ToString(stack.StackId) == identity.ID && stack.StackStatus == types.StackStatusUpdateCompleteCleanupInProgress && aws.ToString(stack.ChangeSetId) == nativeID {
+		if stack != nil && aws.ToString(stack.StackId) == identity.ID && aws.ToString(stack.ChangeSetId) == nativeID && (stack.StackStatus == types.StackStatusUpdateInProgress || stack.StackStatus == types.StackStatusUpdateCompleteCleanupInProgress) {
+			if e := checkStack(stack, releaseID(stack)); e != nil {
+				return false, e
+			}
+			if !sameTags(stack.Tags, identity.Tags) || (releaseID(stack) != identity.Release && releaseID(stack) != p.Release) {
+				return false, errors.New("updating stack does not match saved plan")
+			}
 			return false, nil
 		}
-		current, e := InspectIdentity(ctx, api, identity.ID)
+		current, e := inspectStackIdentity(ctx, api, identity.ID, stack)
 		if e != nil {
 			return false, e
 		}

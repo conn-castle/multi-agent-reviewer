@@ -33,9 +33,9 @@
       "max_files": 1
     },
     "antigravity": {
-      "version": "1.5.8-4602374149505024",
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.8-4602374149505024/linux-x64/cli_linux_x64.tar.gz",
-      "sha256": "905d4accfbd61bc00bee84bfaf24c59b85d334cabd786cf99237b66cfe06ab98",
+      "version": "1.5.9-4515810895593472",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.9-4515810895593472/linux-x64/cli_linux_x64.tar.gz",
+      "sha256": "8b1f5e56779f2434a0af36f1b715a8392a084de550f8c68bc79821f95fabf3fa",
       "format": "tar.gz",
       "member": "antigravity",
       "destination": "/opt/providers/antigravity/agy",
@@ -46,7 +46,7 @@
       "max_download_bytes": 134217728,
       "max_extracted_bytes": 402653184,
       "max_files": 64,
-      "payload_sha256": "9db59b6371107b939befa9c507c0a24989fda974e75d81d8529f3689ef7322e5"
+      "payload_sha256": "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43"
     },
     "grok": {
       "version": "1.0.77",

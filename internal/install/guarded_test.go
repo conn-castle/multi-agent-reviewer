@@ -282,6 +282,110 @@ func TestGuardedExecutionWaitsForNativeStackCompletion(t *testing.T) {
 	}
 }
 
+// Each read advances the native stack through the observed forward transition.
+// Change-set execution is already complete; stack completion is independent.
+type transitioningGuarded struct {
+	GuardedAPI
+	id               string
+	statuses         []types.StackStatus
+	reads            int
+	sourceParameters []types.Parameter
+}
+
+func (n *transitioningGuarded) DescribeStacks(ctx context.Context, in *cloudformation.DescribeStacksInput, opts ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {
+	out, err := n.GuardedAPI.DescribeStacks(ctx, in, opts...)
+	if err == nil && aws.ToString(in.StackName) == n.id {
+		if n.reads < len(n.statuses) {
+			out.Stacks[0].StackStatus = n.statuses[n.reads]
+			if out.Stacks[0].StackStatus == types.StackStatusUpdateInProgress {
+				out.Stacks[0].Parameters = n.sourceParameters
+			}
+		}
+		n.reads++
+	}
+	return out, err
+}
+
+func TestGuardedExecutionContinuesThroughNativeUpdateTransition(t *testing.T) {
+	for _, application := range []bool{false, true} {
+		t.Run(fmt.Sprintf("app=%t", application), func(t *testing.T) {
+			ctx := context.Background()
+			n := newGuardedNative()
+			p := prepareFixturePlan(t, n)
+			if ready, err := InspectGuarded(ctx, n, &p); err != nil || !ready {
+				t.Fatalf("inspect: ready=%v err=%v", ready, err)
+			}
+			if application {
+				if _, err := ExecuteGuarded(ctx, n, p, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := ExecuteGuarded(ctx, n, p, application); err != nil {
+				t.Fatal(err)
+			}
+			id := "assets"
+			if application {
+				id = "app"
+			}
+			identity := p.Assets
+			if application {
+				identity = p.App
+			}
+			api := &transitioningGuarded{GuardedAPI: n, id: id, sourceParameters: identity.Parameters, statuses: []types.StackStatus{
+				types.StackStatusUpdateInProgress,
+				types.StackStatusUpdateCompleteCleanupInProgress,
+				types.StackStatusUpdateComplete,
+			}}
+			executions := len(n.executed)
+			for poll := 0; poll < 3; poll++ {
+				done, err := ExecuteGuarded(ctx, api, p, application)
+				if err != nil || done != (poll == 2) {
+					t.Fatalf("poll %d: done=%v err=%v", poll, done, err)
+				}
+			}
+			if len(n.executed) != executions {
+				t.Fatalf("same plan executed again: %v", n.executed)
+			}
+		})
+	}
+}
+
+func TestGuardedPendingExecutionRejectsPlanDrift(t *testing.T) {
+	for _, status := range []types.StackStatus{types.StackStatusUpdateInProgress, types.StackStatusUpdateCompleteCleanupInProgress} {
+		for _, defect := range []string{"tags", "release", "invalid release", "missing change set"} {
+			t.Run(string(status)+"/"+defect, func(t *testing.T) {
+				ctx := context.Background()
+				n := newGuardedNative()
+				p := prepareFixturePlan(t, n)
+				if ready, err := InspectGuarded(ctx, n, &p); err != nil || !ready {
+					t.Fatalf("inspect: ready=%v err=%v", ready, err)
+				}
+				if _, err := ExecuteGuarded(ctx, n, p, false); err != nil {
+					t.Fatal(err)
+				}
+				stack := n.stacks["assets"]
+				stack.StackStatus = status
+				switch defect {
+				case "tags":
+					stack.Tags = append(append([]types.Tag(nil), stack.Tags...), types.Tag{Key: aws.String("foreign"), Value: aws.String("tag")})
+				case "release":
+					stack.Parameters = []types.Parameter{releaseParameter(testOther)}
+				case "invalid release":
+					stack.Parameters = nil
+				case "missing change set":
+					stack.ChangeSetId = nil
+				}
+				if done, err := ExecuteGuarded(ctx, n, p, false); done || err == nil {
+					t.Fatalf("invalid pending stack accepted: done=%v err=%v", done, err)
+				}
+				if len(n.executed) != 1 {
+					t.Fatalf("invalid stack reexecuted: %v", n.executed)
+				}
+			})
+		}
+	}
+}
+
 func TestGuardedCompletedExecutionPreservesErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -308,7 +412,24 @@ func TestGuardedCompletedExecutionPreservesErrors(t *testing.T) {
 			n.stacks["assets"].StackStatus = types.StackStatusUpdateCompleteCleanupInProgress
 			n.stacks["assets"].ChangeSetId = nil
 		}, "stack_busy"},
-		{"other update in progress", func(n *guardedNative) { n.stacks["assets"].StackStatus = types.StackStatusUpdateInProgress }, "stack_busy"},
+		{"other update in progress", func(n *guardedNative) {
+			n.stacks["assets"].StackStatus = types.StackStatusUpdateInProgress
+			n.stacks["assets"].ChangeSetId = aws.String("foreign-change-set")
+		}, "stack_busy"},
+		{"unowned update", func(n *guardedNative) {
+			n.stacks["assets"].StackStatus = types.StackStatusUpdateInProgress
+			n.stacks["assets"].Tags = nil
+		}, "stack_not_owned"},
+		{"unowned cleanup", func(n *guardedNative) {
+			n.stacks["assets"].StackStatus = types.StackStatusUpdateCompleteCleanupInProgress
+			n.stacks["assets"].Tags = nil
+		}, "stack_not_owned"},
+		{"rollback in progress", func(n *guardedNative) {
+			n.stacks["assets"].StackStatus = types.StackStatusUpdateRollbackInProgress
+		}, "stack_busy"},
+		{"rollback cleanup", func(n *guardedNative) {
+			n.stacks["assets"].StackStatus = types.StackStatusUpdateRollbackCompleteCleanupInProgress
+		}, "stack_busy"},
 		{"API error with busy text", func(n *guardedNative) {
 			n.stackErr = errors.New("stack_busy: stack has an unresolved update")
 		}, "stack_inspect_failed"},
