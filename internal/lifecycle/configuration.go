@@ -93,7 +93,11 @@ func CopyConfiguration(ctx context.Context, parameters ConfigurationAPI, secrets
 	if len(names) == 0 || len(arns) == 0 || !hashPattern.MatchString(operation) {
 		return "", errors.New("required configuration inventory is incomplete")
 	}
+	if cache.KeyARN == "" || cache.Account == "" || cache.Bucket == "" {
+		return "", errors.New("independent encrypted lifecycle cache is not configured")
+	}
 	copies := map[string]any{}
+	var secretVersions int64
 	for _, name := range names {
 		var versions []any
 		in := &ssm.GetParameterHistoryInput{Name: aws.String(name), WithDecryption: aws.Bool(true)}
@@ -132,6 +136,7 @@ func CopyConfiguration(ctx context.Context, parameters ConfigurationAPI, secrets
 					return "", errors.New("required secret version could not be copied")
 				}
 				versions = append(versions, map[string]any{"metadata": v, "value": value})
+				secretVersions++
 			}
 			if aws.ToString(out.NextToken) == "" {
 				break
@@ -147,5 +152,63 @@ func CopyConfiguration(ctx context.Context, parameters ConfigurationAPI, secrets
 	if len(keys) == 1 {
 		key = keys[0]
 	}
-	return cache.Write(ctx, key, copies)
+	current, e := json.Marshal(copies)
+	if e != nil {
+		return "", e
+	}
+	// A retained RFC3339 access date may be longer than today's null. Keep a
+	// generous minimum so small configuration differences reach comparison.
+	readLimit := max(int64(16<<20), int64(len(current))+64*secretVersions)
+	retained, e := cache.Read(ctx, key, readLimit)
+	if missingObject(e) {
+		_, writeError := cache.Write(ctx, key, json.RawMessage(current))
+		if writeError == nil {
+			return key, nil
+		}
+		// A concurrent or ambiguous write must pass the same configuration
+		// comparison as an existing snapshot, without changing Cache.Write.
+		retained, e = cache.Read(ctx, key, readLimit)
+		if e != nil {
+			e = errors.Join(writeError, e)
+		}
+	}
+	if e != nil {
+		return "", fmt.Errorf("configuration recovery snapshot could not be read: %w", e)
+	}
+	original, e := configurationForComparison(retained, arns)
+	if e != nil {
+		return "", fmt.Errorf("configuration recovery snapshot could not be compared: %w", e)
+	}
+	current, e = configurationForComparison(current, arns)
+	if e != nil {
+		return "", e
+	}
+	if !bytes.Equal(original, current) {
+		return "", errors.New("retained configuration differs from current configuration")
+	}
+	return key, nil
+}
+
+func configurationForComparison(body []byte, arns []string) ([]byte, error) {
+	var snapshot map[string][]map[string]json.RawMessage
+	if e := json.Unmarshal(body, &snapshot); e != nil {
+		return nil, e
+	}
+	for _, arn := range arns {
+		for _, version := range snapshot[arn] {
+			var metadata map[string]json.RawMessage
+			if e := json.Unmarshal(version["metadata"], &metadata); e != nil {
+				return nil, e
+			}
+			// Reading a version changes its access date, not its recoverable
+			// configuration. Ignore only this field in memory; retain raw backups.
+			delete(metadata, "LastAccessedDate")
+			body, e := json.Marshal(metadata)
+			if e != nil {
+				return nil, e
+			}
+			version["metadata"] = body
+		}
+	}
+	return json.Marshal(snapshot)
 }
