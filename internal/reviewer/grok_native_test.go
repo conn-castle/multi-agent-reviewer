@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -66,7 +67,7 @@ func TestGrokNativeRepositoryDiscovery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			runner := &grokDiscoveryRunner{url: server.URL, removeConfig: tc.removeConfig, nativeCwd: tc.nativeCwd}
+			runner := &grokDiscoveryRunner{logf: t.Logf, url: server.URL, removeConfig: tc.removeConfig, nativeCwd: tc.nativeCwd}
 			r := GrokReviewer{Config{Binary: "/opt/providers/grok/grok", AuthSource: auth,
 				Runtime: filepath.Join(root, tc.name), Credential: &syscall.Credential{Uid: 65532, Gid: 65532}, Runner: runner}}
 			req := ReviewRequest{CheckoutPath: checkout, BaseCommit: strings.Repeat("a", 40), HeadCommit: head,
@@ -94,6 +95,7 @@ func TestGrokNativeRepositoryDiscovery(t *testing.T) {
 }
 
 type grokDiscoveryRunner struct {
+	logf         func(string, ...any)
 	url          string
 	removeConfig bool
 	nativeCwd    string
@@ -104,7 +106,20 @@ type grokDiscoveryRunner struct {
 }
 
 func (r *grokDiscoveryRunner) Run(ctx context.Context, spec ProcessSpec) (result ProcessResult, returnedErr error) {
-	defer func() { r.err = returnedErr }()
+	started := time.Now()
+	stage := func(name string) {
+		r.logf("Grok init diagnostic: time=%s elapsed=%s stage=%s", time.Now().UTC().Format(time.RFC3339Nano), time.Since(started).Round(time.Millisecond), name)
+	}
+	var stderr bytes.Buffer
+	defer func() {
+		// Cleanup below joins the stderr copier before this buffer is read.
+		// This fixture supplies only synthetic credentials and offline services.
+		if returnedErr != nil && stderr.Len() != 0 {
+			returnedErr = fmt.Errorf("%w; native stderr:\n%s", returnedErr, stderr.String())
+		}
+		r.err = returnedErr
+		stage(fmt.Sprintf("returned failure=%t", returnedErr != nil))
+	}()
 	config := filepath.Join(envValue(spec, "HOME"), ".gitconfig")
 	if r.removeConfig {
 		// Reproduce the previous command-scoped environment with no home config.
@@ -129,7 +144,6 @@ func (r *grokDiscoveryRunner) Run(ctx context.Context, spec ProcessSpec) (result
 		"--cli-chat-proxy-base-url", r.url, "--xai-api-base-url", r.url, "stdio")
 	cmd.Dir, cmd.Env = spec.Dir, env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: spec.Credential}
-	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -139,16 +153,38 @@ func (r *grokDiscoveryRunner) Run(ctx context.Context, spec ProcessSpec) (result
 	if err != nil {
 		return ProcessResult{}, err
 	}
+	cancelProcess := cmd.Cancel
+	cmd.Cancel = func() error {
+		// Kill immediately; diagnostics must not postpone cancellation.
+		killErr := cancelProcess()
+		stage(fmt.Sprintf("context canceled: %v; original kill error=%v", ctx.Err(), killErr))
+		time.Sleep(time.Second)
+		grokDiscoveryProcessSnapshot(r.logf, "after-kill")
+		return killErr
+	}
+	stage("start")
 	if err := cmd.Start(); err != nil {
 		return ProcessResult{}, err
 	}
-	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	stage(fmt.Sprintf("started pid=%d", cmd.Process.Pid))
+	waited := false
+	defer func() {
+		if !waited {
+			stage("cleanup kill/wait")
+			killErr := cmd.Process.Kill()
+			waitErr := cmd.Wait()
+			stage(fmt.Sprintf("cleanup complete: kill=%v wait=%v", killErr, waitErr))
+		}
+	}()
+	// This baseline precedes protocol startup, not the later cancellation.
+	grokDiscoveryProcessSnapshot(r.logf, "before-kill-startup")
 	decoder, encoder := json.NewDecoder(stdout), json.NewEncoder(stdin)
 	requests := []any{
 		map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}}},
 		map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": r.nativeCwd, "mcpServers": []any{}, "_meta": map[string]any{"authMethodId": "xai.api_key"}}},
 	}
 	for i, request := range requests {
+		stage(fmt.Sprintf("request %d write", i+1))
 		if err := encoder.Encode(request); err != nil {
 			return ProcessResult{}, err
 		}
@@ -158,6 +194,7 @@ func (r *grokDiscoveryRunner) Run(ctx context.Context, spec ProcessSpec) (result
 				Result json.RawMessage `json:"result"`
 				Error  json.RawMessage `json:"error"`
 			}
+			stage(fmt.Sprintf("request %d decode", i+1))
 			if err := decoder.Decode(&reply); err != nil {
 				return ProcessResult{}, fmt.Errorf("native initialization response: %w", err)
 			}
@@ -183,11 +220,16 @@ func (r *grokDiscoveryRunner) Run(ctx context.Context, spec ProcessSpec) (result
 			break
 		}
 	}
+	stage("close stdin")
 	stdin.Close()
+	stage("drain stdout")
 	io.Copy(io.Discard, stdout)
+	stage("wait")
+	waited = true
 	if err := cmd.Wait(); err != nil {
 		return ProcessResult{}, fmt.Errorf("native initialization exit: %w", err)
 	}
+	stage("process complete; read debug log")
 	log, err := os.ReadFile(filepath.Join(spec.DiagnosticSources[0].Root, spec.DiagnosticSources[0].Path))
 	if err != nil {
 		return ProcessResult{}, err
@@ -195,4 +237,43 @@ func (r *grokDiscoveryRunner) Run(ctx context.Context, spec ProcessSpec) (result
 	r.ownerWarning = bytes.Contains(log, []byte("git repo discovery failed unexpectedly")) && bytes.Contains(log, []byte("not owned by current user"))
 	// Adapter completion is a fixture, not a model review result.
 	return ProcessResult{Stdout: []byte(`{"stopReason":"end_turn","text":"offline initialization fixture"}`)}, nil
+}
+
+// This fixture runs only in the isolated offline native container. Do not print
+// environments or protocol payloads, which could contain credentials.
+func grokDiscoveryProcessSnapshot(logf func(string, ...any), label string) {
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		logf("Grok init process snapshot: time=%s snapshot=%s error=%v", stamp, label, err)
+		return
+	}
+	for _, entry := range entries {
+		if _, err := strconv.Atoi(entry.Name()); err != nil {
+			continue
+		}
+		root := filepath.Join("/proc", entry.Name())
+		stat, err := os.ReadFile(filepath.Join(root, "stat"))
+		if err != nil {
+			continue
+		}
+		// comm is parenthesized and may itself contain spaces or parentheses.
+		text := string(stat)
+		open, close := strings.IndexByte(text, '('), strings.LastIndexByte(text, ')')
+		if open < 0 || close <= open {
+			logf("Grok init process snapshot: time=%s snapshot=%s pid=%s invalid stat", stamp, label, entry.Name())
+			continue
+		}
+		fields := strings.Fields(text[close+1:])
+		if len(fields) < 2 {
+			logf("Grok init process snapshot: time=%s snapshot=%s pid=%s incomplete stat", stamp, label, entry.Name())
+			continue
+		}
+		fds := make([]string, 0, 3)
+		for _, fd := range []string{"0", "1", "2"} {
+			target, err := os.Readlink(filepath.Join(root, "fd", fd))
+			fds = append(fds, fmt.Sprintf("fd%s=%q error=%v", fd, target, err))
+		}
+		logf("Grok init process snapshot: time=%s snapshot=%s pid=%s ppid=%s state=%s comm=%q %s", stamp, label, entry.Name(), fields[1], fields[0], text[open+1:close], strings.Join(fds, " "))
+	}
 }

@@ -118,25 +118,34 @@ func TestGrokRuntimeRepositoryDiscovery(t *testing.T) {
 	if image == "" {
 		t.Skip("MAR_GROK_IMAGE must name a built candidate Grok image")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+	buildCtx, cancelBuild := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancelBuild()
+	started := time.Now()
+	t.Log("Grok init diagnostic: build native qualification")
 	binary := filepath.Join(t.TempDir(), "grok-native.test")
-	build := exec.CommandContext(ctx, "go", "test", "-c", "-o", binary, "./internal/reviewer")
+	build := exec.CommandContext(buildCtx, "go", "test", "-c", "-o", binary, "./internal/reviewer")
 	build.Dir = filepath.Dir(filepath.Dir(dockerfilePath(t)))
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build native qualification: %v\n%s", err, output)
+		t.Fatalf("build native qualification after %s (context=%v): %v\n%s", time.Since(started), buildCtx.Err(), err, output)
 	}
+	cancelBuild()
+	t.Logf("Grok init diagnostic: build complete after %s; start offline container", time.Since(started))
+	// Compilation owns a separate budget so the fixture always gets its full
+	// 90-second inner timeout and 120-second runtime envelope.
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancelRun()
+	runStarted := time.Now()
 	// The root parent creates a trusted checkout and hands native startup to
 	// UID 65532, matching the production ownership split. No external network.
-	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--network", "none", "--read-only",
+	cmd := exec.CommandContext(runCtx, "docker", "run", "--rm", "--network", "none", "--read-only",
 		"--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
 		"--env", "MAR_GROK_NATIVE_TEST=1",
 		"--mount", "type=bind,source="+binary+",target=/opt/mar/grok-native.test,readonly",
 		"--entrypoint", "/opt/mar/grok-native.test", image,
 		"-test.run", "^TestGrokNativeRepositoryDiscovery$", "-test.v", "-test.timeout", "90s")
 	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Grok repository discovery qualification failed: %v\n%s", err, output)
+		t.Fatalf("Grok repository discovery qualification failed after %s (context=%v): %v\n%s", time.Since(runStarted), runCtx.Err(), err, output)
 	} else {
 		t.Log(strings.TrimSpace(string(output)))
 	}
