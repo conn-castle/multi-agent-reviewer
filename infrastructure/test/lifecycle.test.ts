@@ -144,6 +144,56 @@ test("independent recovery resources retain data and have no unconditional backu
     expect(permission.DependsOn?.length).toBeGreaterThan(0);
 });
 
+test("retained backup vault names are valid and distinct across same-name stack incarnations", () => {
+  const resources = template().Resources;
+  const vaults = Object.entries(resources).filter(
+    ([, r]: any) => r.Type === "AWS::Backup::BackupVault",
+  );
+  expect(vaults).toHaveLength(1);
+  const [id, vault] = vaults[0] as [string, any];
+  expect(id).toBe("PreUpdateVault08CD257C");
+  expect(vault.DeletionPolicy).toBe("Retain");
+  expect(vault.UpdateReplacePolicy).toBe("Retain");
+  const key = vault.Properties.EncryptionKeyArn["Fn::GetAtt"][0];
+  expect(resources[key].Type).toBe("AWS::KMS::Key");
+  expect(resources[key].DeletionPolicy).toBe("Retain");
+  expect(resources[key].UpdateReplacePolicy).toBe("Retain");
+
+  // Interpret the synthesized intrinsics with CFN semantics; do not reconstruct
+  // the naming algorithm in the assertion. These UUIDs share every early part.
+  const evaluate = (value: any, stackId: string): any => {
+    if (typeof value === "string" || typeof value === "number") return value;
+    if (value.Ref === "AWS::StackId") return stackId;
+    if (value["Fn::Join"]) {
+      const [delimiter, parts] = value["Fn::Join"];
+      return parts.map((part: any) => evaluate(part, stackId)).join(delimiter);
+    }
+    if (value["Fn::Split"]) {
+      const [delimiter, source] = value["Fn::Split"];
+      return evaluate(source, stackId).split(delimiter);
+    }
+    if (value["Fn::Select"]) {
+      const [index, source] = value["Fn::Select"];
+      return evaluate(source, stackId)[Number(index)];
+    }
+    throw Error(`Unsupported vault name expression: ${JSON.stringify(value)}`);
+  };
+  const names = [
+    "51af3dc0-c28b-11f0-b8e9-0affdf13ea79",
+    "51af3dc0-c28b-11f0-b8e9-0affdf13ea80",
+  ].map((uuid) =>
+    evaluate(
+      vault.Properties.BackupVaultName,
+      `arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/${uuid}`,
+    ),
+  );
+  for (const name of names) {
+    expect(name).toMatch(/^[a-zA-Z0-9_-]{2,50}$/);
+    expect(name.length).toBeLessThanOrEqual(50);
+  }
+  expect(names[0]).not.toBe(names[1]);
+});
+
 test("shipped lifecycle dependency graph is deployable and workflows retain legacy and immutable source routes", () => {
   const t = template();
   const resources = t.Resources as Record<string, any>;

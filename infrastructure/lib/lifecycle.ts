@@ -56,6 +56,12 @@ export class LifecycleStack extends cdk.Stack {
       objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
     });
     const vault = new backup.BackupVault(this, "PreUpdateVault", {
+      // Retained vaults must not collide when the same stack name is reinstalled.
+      // The full stack UUID plus this prefix fits Backup's 50-character limit.
+      backupVaultName: cdk.Fn.join("", [
+        "mar-preupdate-",
+        cdk.Fn.select(2, cdk.Fn.split("/", this.stackId)),
+      ]),
       encryptionKey: key,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
