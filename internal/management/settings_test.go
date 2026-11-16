@@ -10,10 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -204,18 +206,24 @@ func TestAntigravityConflictingEffortIsRejected(t *testing.T) {
 }
 
 type settingsMemory struct {
-	doc   reviewsettings.Document
-	saves int
-	err   error
+	doc reviewsettings.Document
+	// attempts counts every Save call; saves counts the ones that stored.
+	attempts, saves int
+	err             error
+	loadErr         error
 }
 
 func (s *settingsMemory) Load(context.Context) (reviewsettings.Document, error) {
+	if s.loadErr != nil {
+		return reviewsettings.Document{}, s.loadErr
+	}
 	raw, _ := json.Marshal(s.doc)
 	var d reviewsettings.Document
 	err := json.Unmarshal(raw, &d)
 	return d, err
 }
 func (s *settingsMemory) Save(_ context.Context, d reviewsettings.Document, revision int64) error {
+	s.attempts++
 	if s.err != nil {
 		return s.err
 	}
@@ -564,4 +572,210 @@ func TestSettingsSaveValidationFailureIsARejectedClientOutcome(t *testing.T) {
 	}
 	assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "WARN", "response_status": 400, "repository_id": 42, "field": "document", "detail": reviewsettings.ErrInvalid.Error()})
 	logs.none("management_operation_failed")
+}
+
+// hasOption reports whether the select with id offers value.
+func hasOption(page, id, value string) bool {
+	start := strings.Index(page, `id="`+id+`"`)
+	if start < 0 {
+		return false
+	}
+	end := strings.Index(page[start:], "</select>")
+	return end >= 0 && strings.Contains(page[start:start+end], `<option value="`+value+`"`)
+}
+
+// Requests the page cannot act on are refused with a logged reason, and the
+// stored settings stay exactly as they were.
+func TestSettingsRefusalsLeaveStoredSettingsUnchanged(t *testing.T) {
+	unresolvable := reviewsettings.Empty()
+	unresolvable.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
+	withOverride := reviewsettings.Empty()
+	withOverride.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"codex": {Enabled: false, Selection: reviewsettings.Selection{Model: "repo-model", Reasoning: "high"}}})}
+	invalidSave := failure.Wrap("automatic follow-ups must be a non-negative whole number", errors.Join(reviewsettings.ErrInvalid, errors.New("validation")))
+	for _, tc := range []struct {
+		name         string
+		doc          reviewsettings.Document
+		unconfigured bool
+		loadErr      error
+		saveErr      error
+		method, path string
+		// edit changes the default repository 42 form, which inherits every block.
+		edit       func(url.Values)
+		status     int
+		message    string
+		logMessage string
+		reason     string
+		level      string
+		fields     map[string]any
+	}{
+		{name: "duplicate field", edit: func(f url.Values) { f.Add("revision", "0") },
+			status: 400, message: "Settings form contains duplicate fields.", logMessage: "management_request_rejected", reason: "form_invalid", level: "WARN"},
+		{name: "unversioned form", edit: func(f url.Values) { f.Del("reviewer_list_version") },
+			status: 409, message: "Submit the settings form from this page.", logMessage: "management_request_rejected", reason: "settings_form_outdated", level: "WARN"},
+		{name: "older form version", edit: func(f url.Values) { f.Set("reviewer_list_version", "3") },
+			status: 409, message: "Submit the settings form from this page.", logMessage: "management_request_rejected", reason: "settings_form_outdated", level: "WARN"},
+		{name: "remove all flag not a checkbox", doc: withOverride, edit: func(f url.Values) { f.Set("remove_all", "yes") },
+			status: 400, message: "Invalid settings action.", logMessage: "management_request_rejected", reason: "form_invalid", level: "WARN"},
+		{name: "reset list flag not a checkbox", doc: withOverride, edit: func(f url.Values) { f.Del("reviewers_inherit"); f.Set("reset_list", "1") },
+			status: 400, message: "Invalid settings action.", logMessage: "management_request_rejected", reason: "form_invalid", level: "WARN"},
+		{name: "remove all without repository", doc: withOverride, edit: func(f url.Values) { f.Del("repository"); f.Set("remove_all", "on") },
+			status: 400, message: "Select a repository before removing its overrides.", logMessage: "management_request_rejected", reason: "repository_required", level: "WARN"},
+		{name: "settings storage unconfigured", unconfigured: true, method: "GET", path: "/settings",
+			status: 503, message: "Review settings are not configured for this installation.", logMessage: "management_operation_failed", reason: "settings_unconfigured", level: "ERROR"},
+		{name: "settings load failure", loadErr: errors.New("raw settings storage failure"), method: "GET", path: "/settings",
+			status: 503, message: "The operation could not be completed.", logMessage: "management_operation_failed", reason: "settings_load", level: "ERROR"},
+		{name: "edit of an unresolvable repository", doc: unresolvable, edit: func(url.Values) {},
+			status: 503, message: "The operation could not be completed.", logMessage: "management_operation_failed", reason: "settings_resolve", level: "ERROR", fields: map[string]any{"repository_id": 42}},
+		{name: "edit from a stale revision", edit: func(f url.Values) {
+			f.Set("revision", "9")
+			f.Set("automatic_followups", "1")
+			f.Del("followups_inherit")
+		},
+			status: 409, message: reviewsettings.ErrConflict.Error(), logMessage: "management_request_rejected", reason: "settings_revision_conflict", level: "WARN", fields: map[string]any{"repository_id": 42, "detail": reviewsettings.ErrConflict.Error()}},
+		{name: "concurrent save conflict", saveErr: reviewsettings.ErrConflict, edit: func(f url.Values) { f.Set("automatic_followups", "1"); f.Del("followups_inherit") },
+			status: 409, message: reviewsettings.ErrConflict.Error(), logMessage: "management_request_rejected", reason: "settings_revision_conflict", level: "WARN", fields: map[string]any{"repository_id": 42}},
+		{name: "removal refused by validation", doc: withOverride, saveErr: invalidSave, edit: func(f url.Values) { f.Set("remove_all", "on") },
+			status: 400, message: "Repository overrides were not removed: automatic follow-ups must be a non-negative whole number. No settings were changed. Fix this error in the identified saved scope.",
+			logMessage: "management_request_rejected", reason: "settings_invalid", level: "WARN", fields: map[string]any{"repository_id": "42", "field": "document", "detail": reviewsettings.ErrInvalid.Error()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			doc := tc.doc
+			if doc.Repositories == nil {
+				doc = reviewsettings.Empty()
+			}
+			store := &settingsMemory{doc: doc}
+			f.h.Settings = store
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+				return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+			}
+			cookie := f.login(t)
+			form := blockSettingsForm(csrf(t, f.request("GET", "/settings", nil, cookie)), 0, doc.Defaults)
+			before, _ := json.Marshal(store.doc)
+			store.err, store.loadErr = tc.saveErr, tc.loadErr
+			if tc.unconfigured {
+				f.h.Settings = nil
+			}
+			method, path := "POST", "/settings"
+			if tc.method != "" {
+				method, path, form = tc.method, tc.path, nil
+			} else {
+				tc.edit(form)
+			}
+
+			logs := captureLogs(t)
+			w := f.request(method, path, form, cookie)
+			body := html.UnescapeString(w.Body.String())
+			if w.Code != tc.status || !strings.Contains(body, tc.message) {
+				t.Fatalf("status %d, want %d with %q:\n%s", w.Code, tc.status, tc.message, body)
+			}
+			assertFields(t, logs.find(tc.logMessage, tc.reason), map[string]any{"level": tc.level, "response_status": tc.status})
+			assertFields(t, logs.find(tc.logMessage, tc.reason), tc.fields)
+			logs.excludes("raw settings storage failure")
+			if strings.Contains(body, "raw settings storage failure") {
+				t.Fatal("page shows raw storage text")
+			}
+			// Only a refusal reported by storage itself attempts a Save.
+			wantAttempts := 0
+			if tc.saveErr != nil {
+				wantAttempts = 1
+			}
+			after, _ := json.Marshal(store.doc)
+			if store.attempts != wantAttempts || store.saves != 0 || string(after) != string(before) {
+				t.Fatalf("refused request changed stored settings: attempts=%d saves=%d\n%s", store.attempts, store.saves, after)
+			}
+		})
+	}
+}
+
+// Malformed blocks of the current settings form are re-rendered with their
+// error and never saved.
+func TestSettingsMalformedBlocksAreNotSaved(t *testing.T) {
+	addReviewer := func(f url.Values, id, provider string) {
+		f.Add("reviewer_order", id)
+		f.Set(id+"_provider", provider)
+		f.Set(id+"_label", "Extra")
+		f.Set(id+"_model", "gpt-5.6-luna")
+		f.Set(id+"_reasoning", "low")
+	}
+	for _, tc := range []struct {
+		name    string
+		edit    func(url.Values)
+		message string
+		field   string
+	}{
+		{name: "inheritance outside a block", edit: func(f url.Values) { f.Set("codex_inherit", "on") }, message: "Choose inheritance for a complete settings block.", field: "document"},
+		{name: "checkbox with another value", edit: func(f url.Values) { f.Set("codex_enabled", "yes") }, message: "Settings form contains an invalid checkbox value.", field: "document"},
+		{name: "reset of an unknown block", edit: func(f url.Values) { f.Set("reset_field", "reviewers") }, message: "Invalid settings block reset.", field: "document"},
+		{name: "duplicate reviewer ID", edit: func(f url.Values) { f.Add("reviewer_order", "codex") }, message: "reviewer IDs must be unique lowercase identifiers", field: "document"},
+		{name: "invalid reviewer ID", edit: func(f url.Values) { addReviewer(f, "Bad ID", "codex") }, message: "reviewer IDs must be unique lowercase identifiers", field: "document"},
+		{name: "unknown provider", edit: func(f url.Values) { addReviewer(f, "extra", "unknown") }, message: "Reviewer provider does not match its saved identity or is unknown.", field: "document"},
+		{name: "saved reviewer changes provider", edit: func(f url.Values) { f.Set("grok_provider", "codex") }, message: "Reviewer provider does not match its saved identity or is unknown.", field: "document"},
+		{name: "Claude without review intensity", edit: func(f url.Values) { f.Del("claude_review_intensity") }, message: "Choose low, medium, or high review intensity.", field: "review_intensity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			store := &settingsMemory{doc: reviewsettings.Empty()}
+			f.h.Settings = store
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
+			cookie := f.login(t)
+			form := defaultSettingsForm(csrf(t, f.request("GET", "/settings", nil, cookie)), 0, store.doc.Defaults)
+			tc.edit(form)
+
+			logs := captureLogs(t)
+			w := f.request("POST", "/settings", form, cookie)
+			if w.Code != 400 || !strings.Contains(html.UnescapeString(w.Body.String()), tc.message) || store.saves != 0 {
+				t.Fatalf("status %d saves %d, want 400 with %q:\n%s", w.Code, store.saves, tc.message, w.Body.String())
+			}
+			assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "WARN", "response_status": 400, "repository_id": 0, "field": tc.field})
+		})
+	}
+}
+
+// Refreshed providers offer their discovered models, retained while the
+// catalog is unreadable; unrefreshed providers keep the packaged choices.
+func TestSettingsModelChoicesFollowTheCatalog(t *testing.T) {
+	packaged := reviewerOptionCatalog["codex"].Models[0]
+	for _, tc := range []struct {
+		name            string
+		images          error
+		offered, absent []string
+		logged          bool
+	}{
+		{name: "refreshed catalog", offered: []string{"codex-discovered", "gpt-5.6-luna"}, absent: []string{packaged}},
+		{name: "unreadable catalog", images: errors.New("images unavailable"), offered: []string{"codex-discovered", "gpt-5.6-luna"}, absent: []string{packaged}, logged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
+			rows := map[string]modelcatalog.Catalog{"codex": {Updated: 1, Choices: modelcatalog.Choices{Models: []string{"codex-discovered"}, Efforts: []string{"low"}}}}
+			f.h.Catalog = &ModelCatalog{Store: &catalogMemory{rows: rows}, Now: func() time.Time { return f.now }, Images: func(context.Context) (map[string]string, error) {
+				return map[string]string{}, tc.images
+			}}
+			cookie := f.login(t)
+
+			logs := captureLogs(t)
+			w := f.request("GET", "/settings", nil, cookie)
+			body := w.Body.String()
+			if w.Code != 200 || !hasOption(body, "claude_model", "opus") {
+				t.Fatalf("status %d or packaged Claude choices missing:\n%s", w.Code, body)
+			}
+			for _, model := range tc.offered {
+				if !hasOption(body, "codex_model", model) {
+					t.Fatalf("codex model %q not offered", model)
+				}
+			}
+			for _, model := range tc.absent {
+				if hasOption(body, "codex_model", model) {
+					t.Fatalf("codex model %q offered", model)
+				}
+			}
+			if tc.logged {
+				assertFields(t, logs.find("model_catalog_settings_unavailable", "catalog_unavailable"), map[string]any{"level": "ERROR"})
+			} else {
+				logs.none("model_catalog_settings_unavailable")
+			}
+		})
+	}
 }

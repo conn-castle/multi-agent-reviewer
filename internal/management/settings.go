@@ -102,24 +102,8 @@ type settingsView struct {
 
 func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, session Record) {
 	ctx := r.Context()
-	if r.Method == "POST" {
-		for key, values := range r.PostForm {
-			if key != "reviewer_order" && len(values) != 1 {
-				reject(ctx, w, 400, "form_invalid", "Settings form contains duplicate fields.")
-				return
-			}
-		}
-		version := r.PostForm.Get("reviewer_list_version")
-		if version != "4" {
-			reject(ctx, w, 409, "settings_form_outdated", "Submit the settings form from this page.")
-			return
-		}
-		for _, key := range []string{"remove_all", "reset_list"} {
-			if r.PostForm.Has(key) && r.PostForm.Get(key) != "on" {
-				reject(ctx, w, 400, "form_invalid", "Invalid settings action.")
-				return
-			}
-		}
+	if r.Method == "POST" && !checkSettingsPost(ctx, w, r) {
+		return
 	}
 	if h.Settings == nil {
 		operationFailed(ctx, 503, "settings_unconfigured", nil)
@@ -132,160 +116,234 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		return
 	}
 	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), MaxEnabledReviewers: reviewsettings.MaxEnabledReviewers, MaxListedRepositories: MaxListedRepositories, Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
-	optionCatalog := reviewerOptionCatalog
+	h.loadModelChoices(ctx, &v)
+	id, removeID := settingsTargets(r)
+	if !h.loadSettingsRepositories(ctx, w, r, doc, &v, id, removeID) {
+		return
+	}
+	if removeID != "" && !checkOverrideRemoval(ctx, w, doc, &v, removeID) {
+		return
+	}
+	if id != "" && !selectRepository(ctx, w, r, &v, id) {
+		return
+	}
+	effective, ok := resolveSettings(ctx, w, r, doc, &v)
+	if !ok {
+		return
+	}
+	fillSettingsRows(&v, doc, effective, id)
+	status := http.StatusOK
+	if v.ResolutionFailed {
+		status = http.StatusServiceUnavailable
+	}
+	if r.Method == "POST" {
+		if status, ok = h.postSettings(ctx, w, r, &doc, &v, id, removeID); !ok {
+			return
+		}
+	}
+	fillRowChoices(&v)
+	render(ctx, w, status, page{Title: "Review settings", User: session.User, Owner: c.Owner, CSRF: session.CSRF, Settings: &v})
+}
+
+func checkSettingsPost(ctx context.Context, w http.ResponseWriter, r *http.Request) bool {
+	for key, values := range r.PostForm {
+		if key != "reviewer_order" && len(values) != 1 {
+			reject(ctx, w, 400, "form_invalid", "Settings form contains duplicate fields.")
+			return false
+		}
+	}
+	version := r.PostForm.Get("reviewer_list_version")
+	if version != "4" {
+		reject(ctx, w, 409, "settings_form_outdated", "Submit the settings form from this page.")
+		return false
+	}
+	for _, key := range []string{"remove_all", "reset_list"} {
+		if r.PostForm.Has(key) && r.PostForm.Get(key) != "on" {
+			reject(ctx, w, 400, "form_invalid", "Invalid settings action.")
+			return false
+		}
+	}
+	return true
+}
+
+// loadModelChoices offers discovered model choices, or the packaged ones without a catalog.
+func (h Handler) loadModelChoices(ctx context.Context, v *settingsView) {
+	v.options = reviewerOptionCatalog
 	if h.Catalog != nil {
 		views, catalogErr := h.Catalog.Views(ctx, false, false)
 		if catalogErr != nil {
 			slog.ErrorContext(ctx, "model_catalog_settings_unavailable", "reason", "catalog_unavailable")
 		}
 		v.Catalog = views
-		optionCatalog = make(map[string]reviewerChoices)
+		v.options = make(map[string]reviewerChoices)
 		for _, view := range views {
 			choices := reviewerOptionCatalog[view.Provider]
 			if view.Updated > 0 {
 				choices = reviewerChoices{Models: view.Models, Efforts: view.Efforts}
 			}
-			optionCatalog[view.Provider] = choices
+			v.options[view.Provider] = choices
 		}
 	}
-	v.options = optionCatalog
 	for _, provider := range reviewsettings.Providers {
-		choices := optionCatalog[provider]
+		choices := v.options[provider]
 		v.ProviderChoices = append(v.ProviderChoices, providerChoiceSet{Provider: provider, Models: choices.Models, Efforts: choices.Efforts})
 	}
-	id := r.URL.Query().Get("repository")
-	removeID := ""
-	if r.Method == "POST" {
-		id = r.PostForm.Get("repository")
-		removeID = strings.TrimSpace(r.PostForm.Get("remove_inaccessible"))
-		if removeID != "" {
-			id = ""
-		}
+}
+
+// settingsTargets returns the repository to edit and the inaccessible override to remove.
+func settingsTargets(r *http.Request) (id, removeID string) {
+	if r.Method != "POST" {
+		return r.URL.Query().Get("repository"), ""
 	}
-	// installationSettings is the GitHub installation settings page the
-	// readiness check reported, even with a failure it names as the fix.
-	var installationSettings string
-	loadRepositories := func() error {
-		if h.Readiness == nil {
-			return fail("readiness_unconfigured", "GitHub repository access cannot be checked", nil)
-		}
-		installation, err := h.Readiness(ctx)
-		installationSettings = installation.SettingsURL
-		if err == nil {
-			v.Repositories = installation.Repositories
-			v.ListIncomplete, v.ListTruncated = installation.Incomplete, installation.Truncated
-		}
-		return err
+	removeID = strings.TrimSpace(r.PostForm.Get("remove_inaccessible"))
+	if removeID != "" {
+		return "", removeID
 	}
-	listUnavailable := func(err error) {
-		// Never the raw readiness text: it can carry GitHub or SDK text.
-		v.RepositoryError = readinessMessage("The GitHub repository list is unavailable", err) + " You can still edit installation defaults."
-		v.RepositorySettingsURL = installationSettings
-		readinessFailed(ctx, 200, "repository_list_unavailable", err)
+	return r.PostForm.Get("repository"), ""
+}
+
+// loadRepositories also returns the installation settings page a readiness failure can name as its fix.
+func (h Handler) loadRepositories(ctx context.Context, v *settingsView) (string, error) {
+	if h.Readiness == nil {
+		return "", fail("readiness_unconfigured", "GitHub repository access cannot be checked", nil)
 	}
+	installation, err := h.Readiness(ctx)
+	if err == nil {
+		v.Repositories = installation.Repositories
+		v.ListIncomplete, v.ListTruncated = installation.Incomplete, installation.Truncated
+	}
+	return installation.SettingsURL, err
+}
+
+func repositoryListUnavailable(ctx context.Context, v *settingsView, settingsURL string, err error) {
+	// Never the raw readiness text: it can carry GitHub or SDK text.
+	v.RepositoryError = readinessMessage("The GitHub repository list is unavailable", err) + " You can still edit installation defaults."
+	v.RepositorySettingsURL = settingsURL
+	readinessFailed(ctx, 200, "repository_list_unavailable", err)
+}
+
+// loadSettingsRepositories returns false after rendering a failure to verify repository access.
+func (h Handler) loadSettingsRepositories(ctx context.Context, w http.ResponseWriter, r *http.Request, doc reviewsettings.Document, v *settingsView, id, removeID string) bool {
 	// GitHub's current installation metadata is authoritative, not form names.
 	// Saving installation defaults needs no repository-specific GitHub authority.
-	listOK := false
-	if r.Method == "GET" || id != "" || removeID != "" {
-		if err := loadRepositories(); err != nil {
-			if id != "" || removeID != "" {
-				message := readinessMessage("GitHub repository access could not be verified", err)
-				if r.Method == "POST" {
-					message += " No settings were changed."
-				}
-				// A failed GitHub call is an upstream failure (502); anything
-				// else (such as unreadable App credentials or an installation
-				// the owner must fix in GitHub) leaves the service unable to
-				// verify access (503).
-				status := http.StatusServiceUnavailable
-				if _, _, _, githubCall := githubCallOf(err); githubCall {
-					status = http.StatusBadGateway
-				}
-				readinessFailed(ctx, status, "repository_access_unverified", err)
-				render(ctx, w, status, page{Title: "Unable to continue", Message: message, Installation: InstallationStatus{SettingsURL: installationSettings}})
-				return
-			}
-			listUnavailable(err)
-		} else {
-			listOK = true
+	if r.Method != "GET" && id == "" && removeID == "" {
+		return true
+	}
+	settingsURL, err := h.loadRepositories(ctx, v)
+	if err == nil {
+		if !v.ListIncomplete {
+			v.Inaccessible = inaccessibleOverrides(doc, v.Repositories)
+		}
+		return true
+	}
+	if id == "" && removeID == "" {
+		repositoryListUnavailable(ctx, v, settingsURL, err)
+		return true
+	}
+	message := readinessMessage("GitHub repository access could not be verified", err)
+	if r.Method == "POST" {
+		message += " No settings were changed."
+	}
+	// A failed GitHub call is an upstream failure (502); anything
+	// else (such as unreadable App credentials or an installation
+	// the owner must fix in GitHub) leaves the service unable to
+	// verify access (503).
+	status := http.StatusServiceUnavailable
+	if _, _, _, githubCall := githubCallOf(err); githubCall {
+		status = http.StatusBadGateway
+	}
+	readinessFailed(ctx, status, "repository_access_unverified", err)
+	render(ctx, w, status, page{Title: "Unable to continue", Message: message, Installation: InstallationStatus{SettingsURL: settingsURL}})
+	return false
+}
+
+// inaccessibleOverrides lists stored overrides of repositories missing from a complete list.
+func inaccessibleOverrides(doc reviewsettings.Document, repositories []Repository) []Repository {
+	var inaccessible []Repository
+	accessible := map[string]struct{}{}
+	for _, repo := range repositories {
+		if repo.ID > 0 {
+			accessible[strconv.FormatInt(repo.ID, 10)] = struct{}{}
 		}
 	}
-	if listOK && !v.ListIncomplete {
-		accessible := map[string]struct{}{}
-		for _, repo := range v.Repositories {
-			if repo.ID > 0 {
-				accessible[strconv.FormatInt(repo.ID, 10)] = struct{}{}
-			}
+	for storedID, override := range doc.Repositories {
+		if _, ok := accessible[storedID]; ok {
+			continue
 		}
-		for storedID, override := range doc.Repositories {
-			if _, ok := accessible[storedID]; ok {
-				continue
-			}
-			n, parseErr := strconv.ParseInt(storedID, 10, 64)
-			if parseErr != nil || n <= 0 {
-				continue
-			}
-			v.Inaccessible = append(v.Inaccessible, Repository{ID: n, Name: override.Name})
+		n, parseErr := strconv.ParseInt(storedID, 10, 64)
+		if parseErr != nil || n <= 0 {
+			continue
 		}
-		sort.Slice(v.Inaccessible, func(i, j int) bool {
-			if v.Inaccessible[i].Name != v.Inaccessible[j].Name {
-				return v.Inaccessible[i].Name < v.Inaccessible[j].Name
-			}
-			return v.Inaccessible[i].ID < v.Inaccessible[j].ID
-		})
+		inaccessible = append(inaccessible, Repository{ID: n, Name: override.Name})
 	}
-	if removeID != "" {
-		for _, repo := range v.Repositories {
-			if repo.ID > 0 && strconv.FormatInt(repo.ID, 10) == removeID {
-				reject(ctx, w, 403, "repository_accessible", "This repository is accessible to the installed GitHub App. Edit it from the repository list.", "repository_id", repo.ID)
-				return
-			}
+	sort.Slice(inaccessible, func(i, j int) bool {
+		if inaccessible[i].Name != inaccessible[j].Name {
+			return inaccessible[i].Name < inaccessible[j].Name
 		}
-		if v.ListIncomplete {
-			listIncomplete(ctx, w, v.ListTruncated, "remove_override", true)
-			return
-		}
-		if _, ok := doc.Repositories[removeID]; !ok {
-			reject(ctx, w, 403, "override_absent", "No stored override exists for that repository.")
-			return
+		return inaccessible[i].ID < inaccessible[j].ID
+	})
+	return inaccessible
+}
+
+func checkOverrideRemoval(ctx context.Context, w http.ResponseWriter, doc reviewsettings.Document, v *settingsView, removeID string) bool {
+	for _, repo := range v.Repositories {
+		if repo.ID > 0 && strconv.FormatInt(repo.ID, 10) == removeID {
+			reject(ctx, w, 403, "repository_accessible", "This repository is accessible to the installed GitHub App. Edit it from the repository list.", "repository_id", repo.ID)
+			return false
 		}
 	}
-	if id != "" {
-		for _, repo := range v.Repositories {
-			if repo.ID > 0 && strconv.FormatInt(repo.ID, 10) == id {
-				v.Repository = repo
-				break
-			}
-		}
-		if v.Repository.ID == 0 {
-			if v.ListIncomplete {
-				listIncomplete(ctx, w, v.ListTruncated, "load_repository", r.Method == "POST")
-				return
-			}
-			reject(ctx, w, 403, "repository_inaccessible", "This repository is not accessible to the installed GitHub App. Refresh the repository list.")
-			return
+	if v.ListIncomplete {
+		listIncomplete(ctx, w, v.ListTruncated, "remove_override", true)
+		return false
+	}
+	if _, ok := doc.Repositories[removeID]; !ok {
+		reject(ctx, w, 403, "override_absent", "No stored override exists for that repository.")
+		return false
+	}
+	return true
+}
+
+func selectRepository(ctx context.Context, w http.ResponseWriter, r *http.Request, v *settingsView, id string) bool {
+	for _, repo := range v.Repositories {
+		if repo.ID > 0 && strconv.FormatInt(repo.ID, 10) == id {
+			v.Repository = repo
+			return true
 		}
 	}
-	effective := doc.Defaults
-	if v.Repository.ID > 0 {
-		snapshot, resolveErr := doc.Resolve(v.Repository.ID)
-		if resolveErr != nil {
-			if r.Method != "GET" && r.PostForm.Get("remove_all") != "on" {
-				unavailable(ctx, w, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
-				return
-			}
-			if r.Method == "GET" {
-				operationFailed(ctx, http.StatusServiceUnavailable, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
-			}
-			v.ResolutionFailed = true
-			v.ReloadBeforeRetry = true
-			v.Saved = false
-			v.Error = "Stored repository overrides could not be resolved. Remove all repository overrides to inherit installation defaults, or restore the matching installation reviewer first."
-		}
-		if resolveErr == nil {
-			effective = snapshot.Settings
-		}
+	if v.ListIncomplete {
+		listIncomplete(ctx, w, v.ListTruncated, "load_repository", r.Method == "POST")
+		return false
 	}
+	reject(ctx, w, 403, "repository_inaccessible", "This repository is not accessible to the installed GitHub App. Refresh the repository list.")
+	return false
+}
+
+// resolveSettings returns the settings the page edits; false means it rendered a failure.
+func resolveSettings(ctx context.Context, w http.ResponseWriter, r *http.Request, doc reviewsettings.Document, v *settingsView) (reviewsettings.Settings, bool) {
+	if v.Repository.ID <= 0 {
+		return doc.Defaults, true
+	}
+	snapshot, err := doc.Resolve(v.Repository.ID)
+	if err == nil {
+		return snapshot.Settings, true
+	}
+	if r.Method != "GET" && r.PostForm.Get("remove_all") != "on" {
+		unavailable(ctx, w, "settings_resolve", err, "repository_id", v.Repository.ID)
+		return reviewsettings.Settings{}, false
+	}
+	if r.Method == "GET" {
+		operationFailed(ctx, http.StatusServiceUnavailable, "settings_resolve", err, "repository_id", v.Repository.ID)
+	}
+	v.ResolutionFailed = true
+	v.ReloadBeforeRetry = true
+	v.Saved = false
+	v.Error = "Stored repository overrides could not be resolved. Remove all repository overrides to inherit installation defaults, or restore the matching installation reviewer first."
+	return doc.Defaults, true
+}
+
+// fillSettingsRows builds the rows for id, the selected repository's stored
+// override key ("" for installation defaults).
+func fillSettingsRows(v *settingsView, doc reviewsettings.Document, effective reviewsettings.Settings, id string) {
 	override := doc.Repositories[id]
 	v.Followups = strconv.Itoa(effective.FollowupLimit())
 	v.DefaultFollowups = strconv.Itoa(doc.Defaults.FollowupLimit())
@@ -303,159 +361,184 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	for _, item := range doc.Defaults.ReviewerInstances() {
 		v.InstallationRows = append(v.InstallationRows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, DefaultLabel: item.Label, Enabled: item.Enabled, DefaultEnabled: item.Enabled, Model: item.Model, DefaultModel: item.Model, Reasoning: item.Reasoning, DefaultReasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), DefaultReviewIntensity: item.EffectiveReviewIntensity(), Repository: v.Repository.ID > 0, HasDefault: true, Fields: map[string]bool{"label": true, "enabled": true, "model": true, "reasoning": true, "review_intensity": true}})
 	}
-	status := http.StatusOK
-	if v.ResolutionFailed {
-		status = http.StatusServiceUnavailable
+}
+
+// postSettings applies a submitted form to doc, the loaded document it edits;
+// false means it already wrote the response.
+func (h Handler) postSettings(ctx context.Context, w http.ResponseWriter, r *http.Request, doc *reviewsettings.Document, v *settingsView, id, removeID string) (int, bool) {
+	revision, parseErr := strconv.ParseInt(r.PostForm.Get("revision"), 10, 64)
+	v.Revision = revision
+	if parseErr != nil || revision < 0 {
+		reject(ctx, w, 400, "settings_revision_invalid", "Invalid settings revision. Reload the page.")
+		return 0, false
+	}
+	if r.PostForm.Get("remove_all") == "on" {
+		if v.Repository.ID <= 0 {
+			reject(ctx, w, 400, "repository_required", "Select a repository before removing its overrides.")
+			return 0, false
+		}
+		removeID = id
 	}
 	// A POST re-rendered as a client outcome (conflict or invalid input) logs
 	// one rejection record before rendering; 503s log their own failure.
-	var rejection string
+	var status int
+	var rejection, rejectionField string
 	var rejectionErr error
-	var rejectionField string
+	var done bool
 	rejectionRepository := any(v.Repository.ID)
-	if r.Method == "POST" {
-		revision, parseErr := strconv.ParseInt(r.PostForm.Get("revision"), 10, 64)
-		v.Revision = revision
-		if parseErr != nil || revision < 0 {
-			reject(ctx, w, 400, "settings_revision_invalid", "Invalid settings revision. Reload the page.")
-			return
-		}
-		if r.PostForm.Get("remove_all") == "on" {
-			if v.Repository.ID <= 0 {
-				reject(ctx, w, 400, "repository_required", "Select a repository before removing its overrides.")
-				return
-			}
-			removeID = id
-		}
-		if removeID != "" {
-			v.ReloadBeforeRetry = true
-			// removeID names a stored override (checked above).
-			rejectionRepository = removeID
-			if revision != doc.Revision {
-				v.Error = reviewsettings.ErrConflict.Error()
-				status, rejection, rejectionErr = 409, "settings_revision_conflict", reviewsettings.ErrConflict
-			} else {
-				delete(doc.Repositories, removeID)
-				err = h.Settings.Save(ctx, doc, revision)
-				if errors.Is(err, reviewsettings.ErrConflict) {
-					v.Error = err.Error()
-					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
-				} else if rejected := saveRejection(err); rejected != "" {
-					// The removed override is gone, so a refusal concerns
-					// other saved settings.
-					v.Error = removalRejectionMessage(err)
-					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
-				} else if err != nil {
-					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", removeID)
-					v.Error = "Repository override removal could not be confirmed. Reload saved settings to check their current state before retrying."
-					status = http.StatusServiceUnavailable
-				} else {
-					event := "review_settings_inaccessible_override_removed"
-					if id != "" {
-						event = "review_settings_repository_overrides_removed"
-					}
-					slog.InfoContext(ctx, event, "repository_id", removeID, "revision", revision+1)
-					location := "/settings?saved=1"
-					if id != "" {
-						location += "&repository=" + id
-					}
-					http.Redirect(w, r, location, http.StatusSeeOther)
-					return
-				}
-			}
-		} else {
-			v.EditsSubmitted = true
-			updated := parseBlockSettings(r, doc, &v)
-			for _, row := range v.Rows {
-				if row.InvalidField != "" {
-					rejectionField = row.InvalidField
-					break
-				}
-			}
-
-			if v.Repository.ID == 0 {
-				doc.Defaults.Instances = updated.Instances
-				doc.Defaults.AutomaticFollowups = updated.AutomaticFollowups
-				if updated.NormalizationFields != nil {
-					f := updated.NormalizationFields
-					doc.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: *f.Agent, Selection: reviewsettings.Selection{Model: *f.Model, Reasoning: *f.Reasoning}}
-				}
-				if updated.CombinationFields != nil {
-					f := updated.CombinationFields
-					doc.Defaults.Combination = &reviewsettings.AgentSelection{Agent: *f.Agent, Selection: reviewsettings.Selection{Model: *f.Model, Reasoning: *f.Reasoning}}
-				}
-			}
-			if v.Repository.ID > 0 {
-				v.ReviewersInherited = !updated.ReviewersCustomized()
-				for i := range v.Rows {
-					row := &v.Rows[i]
-					row.Inherited = v.ReviewersInherited
-					if row.Synthesis {
-						row.Inherited = updated.ExplicitAgentSelection(strings.TrimPrefix(row.ID, "_")).Empty()
-					}
-				}
-			}
-			if v.Error == "" && revision != doc.Revision {
-				v.Error = reviewsettings.ErrConflict.Error()
-				status, rejection, rejectionErr = 409, "settings_revision_conflict", reviewsettings.ErrConflict
-			}
-			if v.Error == "" {
-				if v.Repository.ID > 0 {
-					if updated.Empty() {
-						delete(doc.Repositories, id)
-					} else {
-						doc.Repositories[id] = updated
-					}
-				}
-				err = h.Settings.Save(ctx, doc, revision)
-				if errors.Is(err, reviewsettings.ErrConflict) {
-					v.Error = err.Error()
-					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
-				} else if rejected := saveRejection(err); rejected != "" {
-					outsideEdit := errors.Is(err, reviewsettings.ErrTooManyReviewers) && rosterOutsideEdit(doc, v.Repository.ID)
-					v.ReloadBeforeRetry = outsideEdit
-					v.Error = saveRejectionMessage(err, outsideEdit)
-					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
-				} else if err != nil {
-					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", v.Repository.ID)
-					v.Error = "Settings could not be saved. Your edits are preserved below; try saving again."
-					status = http.StatusServiceUnavailable
-				} else {
-					slog.InfoContext(ctx, "review_settings_saved", "repository_id", v.Repository.ID, "revision", revision+1)
-					location := "/settings?saved=1"
-					if id != "" {
-						location += "&repository=" + id
-					}
-					http.Redirect(w, r, location, http.StatusSeeOther)
-					return
-				}
-			}
-		}
-		if status == 200 {
-			// Validation messages can quote submitted values, so the record
-			// carries only the reason, never v.Error.
-			status, rejection = 400, "settings_invalid"
-		}
-		if rejection != "" {
-			attrs := []any{"repository_id", rejectionRepository}
-			if rejection == "too_many_reviewers" {
-				attrs = append(attrs, "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
-			}
-			if rejection == "settings_invalid" {
-				if rejectionField == "" {
-					rejectionField = "document"
-				}
-				attrs = append(attrs, "field", rejectionField)
-			}
-			rejectedFailure(ctx, status, rejection, rejectionErr, attrs...)
-		}
-		if id == "" && removeID == "" {
-			if err := loadRepositories(); err != nil {
-				listUnavailable(err)
+	if removeID != "" {
+		// removeID names a stored override (checked above).
+		rejectionRepository = removeID
+		status, rejection, rejectionErr, done = h.removeOverride(ctx, w, r, doc, v, id, removeID, revision)
+	} else {
+		status, rejection, rejectionErr, done = h.saveEdits(ctx, w, r, doc, v, id, revision)
+		for _, row := range v.Rows {
+			if row.InvalidField != "" {
+				rejectionField = row.InvalidField
+				break
 			}
 		}
 	}
-	title := "Review settings"
+	if done {
+		return 0, false
+	}
+	if rejection != "" {
+		logSettingsRejection(ctx, status, rejection, rejectionErr, rejectionRepository, rejectionField)
+	}
+	if id == "" && removeID == "" {
+		if settingsURL, err := h.loadRepositories(ctx, v); err != nil {
+			repositoryListUnavailable(ctx, v, settingsURL, err)
+		}
+	}
+	return status, true
+}
+
+// removeOverride deletes removeID's stored override from doc and saves it;
+// done means it redirected.
+func (h Handler) removeOverride(ctx context.Context, w http.ResponseWriter, r *http.Request, doc *reviewsettings.Document, v *settingsView, id, removeID string, revision int64) (status int, rejection string, rejectionErr error, done bool) {
+	v.ReloadBeforeRetry = true
+	var err error
+	if revision != doc.Revision {
+		// A stale revision is refused as a conflict without saving.
+		err = reviewsettings.ErrConflict
+	} else {
+		delete(doc.Repositories, removeID)
+		if err = h.Settings.Save(ctx, *doc, revision); err == nil {
+			event := "review_settings_inaccessible_override_removed"
+			if id != "" {
+				event = "review_settings_repository_overrides_removed"
+			}
+			slog.InfoContext(ctx, event, "repository_id", removeID, "revision", revision+1)
+			http.Redirect(w, r, savedSettingsLocation(id), http.StatusSeeOther)
+			return 0, "", nil, true
+		}
+	}
+	// A stale revision never deleted the override. Otherwise Save refused a
+	// document without it, so a validation refusal concerns other saved
+	// settings, and doc keeps the unsaved deletion.
+	status, rejection, rejectionErr = settingsSaveFailed(ctx, v, err, removeID, removalRejectionMessage(err), true, "Repository override removal could not be confirmed. Reload saved settings to check their current state before retrying.")
+	return status, rejection, rejectionErr, false
+}
+
+// saveEdits applies the submitted settings blocks to doc and saves it; done
+// means it redirected.
+func (h Handler) saveEdits(ctx context.Context, w http.ResponseWriter, r *http.Request, doc *reviewsettings.Document, v *settingsView, id string, revision int64) (status int, rejection string, rejectionErr error, done bool) {
+	v.EditsSubmitted = true
+	updated := parseBlockSettings(r, *doc, v)
+	if v.Repository.ID > 0 {
+		v.ReviewersInherited = !updated.ReviewersCustomized()
+		for i := range v.Rows {
+			row := &v.Rows[i]
+			row.Inherited = v.ReviewersInherited
+			if row.Synthesis {
+				row.Inherited = updated.ExplicitAgentSelection(strings.TrimPrefix(row.ID, "_")).Empty()
+			}
+		}
+	}
+	if v.Error != "" {
+		// Validation messages can quote submitted values, so the record
+		// carries only the reason, never v.Error.
+		return http.StatusBadRequest, "settings_invalid", nil, false
+	}
+	var err error
+	if revision != doc.Revision {
+		// A stale revision is refused as a conflict without saving.
+		err = reviewsettings.ErrConflict
+	} else {
+		// doc changes only for a Save attempt; rosterOutsideEdit reads the
+		// attempted document if Save refuses it.
+		if v.Repository.ID > 0 {
+			if updated.Empty() {
+				delete(doc.Repositories, id)
+			} else {
+				doc.Repositories[id] = updated
+			}
+		} else {
+			doc.Defaults.Instances = updated.Instances
+			doc.Defaults.AutomaticFollowups = updated.AutomaticFollowups
+			if updated.NormalizationFields != nil {
+				f := updated.NormalizationFields
+				doc.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: *f.Agent, Selection: reviewsettings.Selection{Model: *f.Model, Reasoning: *f.Reasoning}}
+			}
+			if updated.CombinationFields != nil {
+				f := updated.CombinationFields
+				doc.Defaults.Combination = &reviewsettings.AgentSelection{Agent: *f.Agent, Selection: reviewsettings.Selection{Model: *f.Model, Reasoning: *f.Reasoning}}
+			}
+		}
+		if err = h.Settings.Save(ctx, *doc, revision); err == nil {
+			slog.InfoContext(ctx, "review_settings_saved", "repository_id", v.Repository.ID, "revision", revision+1)
+			http.Redirect(w, r, savedSettingsLocation(id), http.StatusSeeOther)
+			return 0, "", nil, true
+		}
+	}
+	outsideEdit := errors.Is(err, reviewsettings.ErrTooManyReviewers) && rosterOutsideEdit(*doc, v.Repository.ID)
+	// A validation refusal asks for a reload only when the roster limit
+	// refused saved settings other than the ones shown.
+	status, rejection, rejectionErr = settingsSaveFailed(ctx, v, err, v.Repository.ID, saveRejectionMessage(err, outsideEdit), outsideEdit, "Settings could not be saved. Your edits are preserved below; try saving again.")
+	return status, rejection, rejectionErr, false
+}
+
+func savedSettingsLocation(id string) string {
+	location := "/settings?saved=1"
+	if id != "" {
+		location += "&repository=" + id
+	}
+	return location
+}
+
+// settingsSaveFailed shows a refused or failed Save and returns its status and
+// the rejection to log. A validation refusal shows rejectionMessage and sets
+// ReloadBeforeRetry to reloadOnRejection.
+func settingsSaveFailed(ctx context.Context, v *settingsView, err error, repositoryID any, rejectionMessage string, reloadOnRejection bool, failureMessage string) (int, string, error) {
+	if errors.Is(err, reviewsettings.ErrConflict) {
+		v.Error = err.Error()
+		return 409, "settings_revision_conflict", err
+	}
+	if rejected := saveRejection(err); rejected != "" {
+		v.Error = rejectionMessage
+		v.ReloadBeforeRetry = reloadOnRejection
+		return 400, rejected, saveRejectionCause(err)
+	}
+	operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", repositoryID)
+	v.Error = failureMessage
+	return http.StatusServiceUnavailable, "", nil
+}
+
+func logSettingsRejection(ctx context.Context, status int, rejection string, err error, repositoryID any, field string) {
+	attrs := []any{"repository_id", repositoryID}
+	if rejection == "too_many_reviewers" {
+		attrs = append(attrs, "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
+	}
+	if rejection == "settings_invalid" {
+		if field == "" {
+			field = "document"
+		}
+		attrs = append(attrs, "field", field)
+	}
+	rejectedFailure(ctx, status, rejection, err, attrs...)
+}
+
+func fillRowChoices(v *settingsView) {
 	for i := range len(v.Rows) + len(v.InstallationRows) {
 		var row *settingsRow
 		if i < len(v.Rows) {
@@ -474,7 +557,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		// conflict stays visible so saving cannot replace it unnoticed.
 		row.EffortFixed = fixedEffort != "" && row.Reasoning == fixedEffort && row.InvalidField != "reasoning"
 		provider := row.Provider
-		choices := optionCatalog[provider]
+		choices := v.options[provider]
 		selectedModel, selectedEffort := row.Model, row.Reasoning
 		if row.InvalidField == "model" {
 			selectedModel = ""
@@ -493,7 +576,6 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			v.EnabledCount++
 		}
 	}
-	render(ctx, w, status, page{Title: title, User: session.User, Owner: c.Owner, CSRF: session.CSRF, Settings: &v})
 }
 
 func submittedChoice(r *http.Request, name string) string {
