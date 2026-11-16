@@ -44,7 +44,7 @@ func main() {
 		err = extraction(os.Stdin, os.Stdout)
 	case len(os.Args) == 3 && os.Args[1] == "provider":
 		err = provider(os.Stdin, os.Stdout, os.Args[2])
-	case len(os.Args) == 2 && os.Args[1] == "normalization":
+	case len(os.Args) == 2 && (os.Args[1] == "normalization" || os.Args[1] == "finalization"):
 		err = normalization(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "join":
 		err = join(os.Stdin, os.Stdout)

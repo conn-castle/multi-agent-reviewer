@@ -66,6 +66,8 @@ type Event struct {
 	Extraction *ExtractionReport `json:"extraction,omitempty"`
 	// Normalization probes aggregate startup without writing a Check.
 	Normalization *NormalizationRetryProbe `json:"normalization,omitempty"`
+	// Finalization only proves startup safety; it never reports publication.
+	Finalization *FinalizationRetryProbe `json:"finalization,omitempty"`
 	// ProviderBranch names the branch whose native review this Check update
 	// follows; the result then also carries that branch's verified native
 	// outcome, so the workflow need not launch extraction to skip a failure.
@@ -103,6 +105,7 @@ type Result struct {
 	Branch             *BranchResult  `json:"branch,omitempty"`
 	ExtractionRetry    *bool          `json:"extraction_retry,omitempty"`
 	NormalizationRetry *bool          `json:"normalization_retry,omitempty"`
+	FinalizationRetry  *bool          `json:"finalization_retry,omitempty"`
 	Native             *NativeOutcome `json:"native,omitempty"`
 }
 
@@ -168,8 +171,8 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 		logUnretainedJoin(ctx, arn, event.Join, "invalid_input")
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "review execution input is invalid"}
 	}
-	if event.Normalization != nil && (event.Extraction != nil || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "") {
-		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "normalization retry probe cannot be combined with a Check update or branch report"}
+	if (event.Normalization != nil || event.Finalization != nil) && (event.Normalization != nil && event.Finalization != nil || event.Extraction != nil || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "") {
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "aggregate retry probe cannot be combined with a Check update or branch report"}
 	}
 	if event.ProviderBranch != nil {
 		branch, found := branchOf(req, *event.ProviderBranch)
@@ -186,7 +189,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 	// Extraction/join evidence stays with its own generation. Superseded
 	// executions cannot create Checks or overwrite the latest attempt.
 	knownCheckID := int64(0)
-	if event.Extraction == nil && event.Normalization == nil && r.Recovery != nil {
+	if event.Extraction == nil && event.Normalization == nil && event.Finalization == nil && r.Recovery != nil {
 		latest, e := r.Recovery(ctx, req.RunID)
 		if e != nil {
 			return e
@@ -261,6 +264,9 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 				}
 			}()
 		}
+	}
+	if event.Finalization != nil {
+		return r.finalizationRetry(ctx, req, *event.Finalization, result)
 	}
 	if event.Normalization != nil {
 		return r.normalizationRetry(ctx, req, *event.Normalization, result)
@@ -1009,9 +1015,11 @@ func stageName(name string) string {
 	if strings.HasSuffix(name, "PrepareCapacityFallback") {
 		return "Prepare"
 	}
-	for _, suffix := range []string{"NormalizeRetry2", "NormalizeRetry3", "NormalizeRetryWait1", "NormalizeRetryWait2"} {
-		if strings.HasSuffix(name, suffix) {
-			return "Normalize"
+	for _, stage := range []string{"Normalize", "Finalize"} {
+		for _, suffix := range []string{"Retry2", "Retry3", "RetryWait1", "RetryWait2"} {
+			if strings.HasSuffix(name, stage+suffix) {
+				return stage
+			}
 		}
 	}
 	for _, stage := range []string{"Admission", "Prepare", "Normalize", "Finalize"} {

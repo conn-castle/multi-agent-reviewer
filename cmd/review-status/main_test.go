@@ -172,12 +172,19 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 		detail,
 	}
 	normalization := &reviewstatus.NormalizationRetryProbe{TaskFailure: branch.TaskFailure, Task: *branch.RetryProbe}
-	for _, event := range events[1:] {
+	mixedEvents := events[1:]
+	for _, event := range mixedEvents {
 		event.Extraction = nil
 		event.Normalization = normalization
 		events = append(events, event)
 	}
-	events = append(events, reviewstatus.Event{ExecutionARN: arn, Extraction: branch, Normalization: normalization})
+	finalization := &reviewstatus.FinalizationRetryProbe{TaskFailure: branch.TaskFailure, Task: *branch.RetryProbe}
+	for _, event := range mixedEvents {
+		event.Extraction = nil
+		event.Finalization = finalization
+		events = append(events, event)
+	}
+	events = append(events, reviewstatus.Event{ExecutionARN: arn, Extraction: branch, Normalization: normalization}, reviewstatus.Event{ExecutionARN: arn, Extraction: branch, Finalization: finalization}, reviewstatus.Event{ExecutionARN: arn, Normalization: normalization, Finalization: finalization})
 	for _, event := range events {
 		ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "extraction-rejection-request"})
 		if _, err := report(ctx, event); invokeError(t, err).Type != "ReportFailed.invalid_request" {
@@ -208,6 +215,10 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 		t.Fatalf("normalization probe = %+v, %v", result, err)
 	}
 
+	result, err = probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Finalization: finalization})
+	if err != nil || result.FinalizationRetry == nil || *result.FinalizationRetry || result.Branch != nil {
+		t.Fatalf("finalization probe = %+v, %v", result, err)
+	}
 }
 
 func TestNewHandlerRejectsInvalidGitHubIdentity(t *testing.T) {

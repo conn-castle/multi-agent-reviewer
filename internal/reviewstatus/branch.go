@@ -62,20 +62,45 @@ func (r Reporter) normalizationRetry(ctx context.Context, req cloudstage.Prepare
 	raw, retry := launchreconcile.PrestartPullRequest(probe.TaskFailure.Error, probe.TaskFailure.Cause, launchreconcile.PullTaskIdentity{ClusterARN: probe.Task.ClusterARN, TaskDefinitionARN: probe.Task.TaskDefinitionARN, Image: probe.Task.Image})
 	if retry {
 		request, err := cloudstage.DecodeNormalize(raw)
-		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.NormalizationAttemptID == req.NormalizationAttemptID && request.Fixture == probe.Fixture && request.SkipGitHub == probe.SkipGitHub && request.StoredInputPath == req.StoredInputPath && request.Recovery == nil
-		if req.StoredInput != nil {
-			retry = retry && reflect.DeepEqual(request.StoredInput, req.StoredInput) && len(request.Providers) == 0
-		} else {
-			// Only fixture aggregates carry the full roster instead of a verified
-			// immutable execution-input descriptor. Compare all instance identities.
-			retry = retry && probe.Fixture && request.StoredInput == nil && reflect.DeepEqual(request.Providers, req.Providers)
-		}
+		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.NormalizationAttemptID == req.NormalizationAttemptID && request.Fixture == probe.Fixture && request.SkipGitHub == probe.SkipGitHub && request.Recovery == nil
+		retry = retry && aggregateInputMatches(req, request.StoredInputPath, request.StoredInput, request.Providers, probe.Fixture)
 	}
 	if retry {
 		slog.WarnContext(ctx, "normalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
 	}
 	*result = Result{RunID: req.RunID, NormalizationRetry: &retry}
 	return nil
+}
+
+// FinalizationRetryProbe uses the same frozen task and fixture identity as normalization.
+type FinalizationRetryProbe = NormalizationRetryProbe
+
+func (r Reporter) finalizationRetry(ctx context.Context, req cloudstage.PrepareRequest, probe FinalizationRetryProbe, result *Result) error {
+	if probe.TaskFailure == nil {
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "finalization retry probe requires a task failure"}
+	}
+	raw, retry := launchreconcile.PrestartPullRequest(probe.TaskFailure.Error, probe.TaskFailure.Cause, launchreconcile.PullTaskIdentity{ClusterARN: probe.Task.ClusterARN, TaskDefinitionARN: probe.Task.TaskDefinitionARN, Image: probe.Task.Image})
+	if retry {
+		request, err := cloudstage.DecodeFinalize(raw)
+		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.NormalizationAttemptID == req.NormalizationAttemptID && request.Fixture == probe.Fixture && request.SkipGitHub == probe.SkipGitHub && request.Recovery == nil && aggregateInputMatches(req, request.StoredInputPath, request.StoredInput, request.Providers, probe.Fixture)
+	}
+	if retry {
+		slog.WarnContext(ctx, "finalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
+	}
+	*result = Result{RunID: req.RunID, FinalizationRetry: &retry}
+	return nil
+}
+
+// aggregateInputMatches binds the recovery generation's immutable stored object,
+// or every fixture instance identity, without loading mutable artifact state.
+func aggregateInputMatches(req cloudstage.PrepareRequest, path string, stored *manifests.FixedObjectIdentity, providers []cloudstage.ProviderWork, fixture bool) bool {
+	if path != req.StoredInputPath {
+		return false
+	}
+	if req.StoredInput != nil {
+		return reflect.DeepEqual(stored, req.StoredInput) && len(providers) == 0
+	}
+	return fixture && stored == nil && reflect.DeepEqual(providers, req.Providers)
 }
 
 // TaskFailure is a caught Step Functions task error name and cause.

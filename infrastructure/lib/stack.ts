@@ -614,6 +614,9 @@ export class ReviewerStack extends cdk.Stack {
       databaseSecret: aurora.secret,
     });
     for (const task of [finalizeTask, fixtureFinalizeTask]) {
+      task.expectedImage = repository.repositoryUriForDigest(
+        props.imageDigests.trusted,
+      );
       grantExactListing(
         bucket,
         task.definition.taskRole,
@@ -3497,20 +3500,9 @@ function reviewDefinition(
       '{% $merge([$states.input, {"provider_results": $states.result}]) %}',
   });
   map.itemProcessor(branch(scope, id, opts));
-  const preserve: sfn.CatchProps = { outputs: "{% $states.input %}" };
   const caughtStage = (stage: "admission" | "prepare"): sfn.CatchProps => ({
     outputs: `{% $merge([$states.input, {"workflow_failure": {"stage": "${stage}", "error": $states.errorOutput.Error}}]) %}`,
   });
-  const finalize = ecsTask(
-    scope,
-    `${id}Finalize`,
-    opts.cluster,
-    opts.vpc,
-    opts.finalize,
-    opts.finalizerSg,
-    5 * 60,
-    aggregateRequest(injectsOutcomes(opts), opts.fixture),
-  );
   const failed = new sfn.Fail(scope, `${id}Failed`, {
     error: "finalizer_failed",
   });
@@ -3534,14 +3526,22 @@ function reviewDefinition(
     false,
     true,
   );
+  const finalize = guardedPullFlow(
+    scope,
+    id,
+    opts,
+    "Finalize",
+    opts.finalize,
+    aggregateRequest(injectsOutcomes(opts), opts.fixture),
+    reportComplete,
+    reportFailure,
+  );
   const reportNormalized = reportThen(
     scope,
     `${id}ReportNormalized`,
     opts.reporting,
     finalize,
   );
-  finalize.addCatch(reportFailure, preserve);
-  finalize.next(reportComplete);
   const normalize = agentStageFlow(
     scope,
     id,
@@ -4017,14 +4017,20 @@ function guardedPullFlow(
   scope: Construct,
   id: string,
   opts: MachineOpts,
-  stage: "Extract" | "Normalize",
+  stage: "Extract" | "Normalize" | "Finalize",
   task: StageTask,
   request: string,
   next: sfn.IChainable,
+  failureDestination?: sfn.IChainable,
 ): sfn.CustomState {
   if (!task.expectedImage)
     throw new Error(`${id} ${stage} is missing its pinned image identity`);
-  const prefix = stage === "Extract" ? "extraction" : "normalization";
+  const prefix =
+    stage === "Extract"
+      ? "extraction"
+      : stage === "Normalize"
+        ? "normalization"
+        : "finalization";
   const failure = `${prefix}_failure`;
   const retry = `${prefix}_retry`;
   // Aggregate reporting derives failures from durable completion artifacts.
@@ -4038,6 +4044,15 @@ function guardedPullFlow(
       : undefined;
   completed?.next(next);
   const exit = completed ?? next;
+  const failedInput =
+    stage === "Finalize" && failureDestination
+      ? new sfn.Pass(scope, `${id}${stage}FailedInput`, {
+          queryLanguage: sfn.QueryLanguage.JSONATA,
+          outputs: `{% $sift($states.input, function($v, $k) {$k != "${failure}" and $k != "${retry}"}) %}`,
+        })
+      : undefined;
+  failedInput?.next(failureDestination!);
+  const failed = failedInput ?? failureDestination ?? exit;
   let first!: sfn.CustomState;
   let previousRetryInput: sfn.Pass | undefined;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -4047,9 +4062,10 @@ function guardedPullFlow(
       opts.cluster,
       opts.vpc,
       task,
-      opts.modelSg,
-      45 * 60,
+      stage === "Finalize" ? opts.finalizerSg : opts.modelSg,
+      stage === "Finalize" ? 5 * 60 : 45 * 60,
       request,
+      stage !== "Finalize",
     );
     if (attempt === 0) first = launch;
     if (previousRetryInput) previousRetryInput.next(launch);
@@ -4059,8 +4075,10 @@ function guardedPullFlow(
     };
     if (attempt === 2) {
       launch.addCatch(
-        exit,
-        stage === "Normalize" ? { outputs: "{% $states.input %}" } : caught,
+        failed,
+        stage === "Normalize" || stage === "Finalize"
+          ? { outputs: "{% $states.input %}" }
+          : caught,
       );
       break;
     }
@@ -4086,8 +4104,8 @@ function guardedPullFlow(
       sfn.Condition.jsonata(`{% $states.input.${retry} = true %}`),
       wait,
     );
-    decision.otherwise(exit);
-    (probe.endStates[0] as sfn.CustomState).addCatch(exit, {
+    decision.otherwise(failed);
+    (probe.endStates[0] as sfn.CustomState).addCatch(failed, {
       outputs: "{% $states.input %}",
     });
     const retryInput = new sfn.Pass(
@@ -4108,10 +4126,15 @@ function stageRetryProbe(
   scope: Construct,
   id: string,
   opts: MachineOpts,
-  stage: "Extract" | "Normalize",
+  stage: "Extract" | "Normalize" | "Finalize",
   task: StageTask,
 ): sfn.Chain {
-  const prefix = stage === "Extract" ? "extraction" : "normalization";
+  const prefix =
+    stage === "Extract"
+      ? "extraction"
+      : stage === "Normalize"
+        ? "normalization"
+        : "finalization";
   const taskFailure = {
     error: `{% $states.input.${prefix}_failure.Error %}`,
     cause: `{% $exists($states.input.${prefix}_failure.Cause) ? $states.input.${prefix}_failure.Cause : '' %}`,
@@ -4133,7 +4156,7 @@ function stageRetryProbe(
           },
         }
       : {
-          normalization: {
+          [prefix]: {
             task_failure: taskFailure,
             task: identity,
             fixture: injectsOutcomes(opts),
@@ -4154,7 +4177,10 @@ function stageRetryProbe(
           ...payload,
         },
       },
-      Output: `{% $merge([$states.input, {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`,
+      Output:
+        stage === "Finalize"
+          ? `{% $merge([$sift($states.input, function($v, $k) {$k != "${prefix}_failure"}), {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`
+          : `{% $merge([$states.input, {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`,
       TimeoutSeconds: lambdaRemaining(id, 90, 10),
       // Share the least-privileged serialized host probe and invocation budget.
       Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],

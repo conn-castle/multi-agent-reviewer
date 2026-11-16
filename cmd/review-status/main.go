@@ -247,9 +247,15 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		return func(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
 			// This function has no GitHub credentials or Check permissions. Refuse
 			// mixed events before reading any execution or artifact state.
-			if (event.Extraction == nil) == (event.Normalization == nil) || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "" {
+			modes := 0
+			for _, active := range []bool{event.Extraction != nil, event.Normalization != nil, event.Finalization != nil} {
+				if active {
+					modes++
+				}
+			}
+			if modes != 1 || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "" {
 				slog.ErrorContext(withInvocation(ctx), "review_extraction_request_rejected", "handler_mode", "extraction", "classification", string(reviewer.InvalidRequest), "reason", "mixed_or_missing_extraction")
-				return reviewstatus.Result{}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "extraction handler accepts only an extraction report or normalization retry probe"}
+				return reviewstatus.Result{}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "extraction handler accepts only an extraction report or aggregate retry probe"}
 			}
 			return handler.handle(ctx, event)
 		}, nil

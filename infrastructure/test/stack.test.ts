@@ -1571,11 +1571,15 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         ]);
         continue;
       }
-      if (/ExtractRetryProbe|NormalizeRetryProbe/.test(name)) {
+      if (
+        /ExtractRetryProbe|NormalizeRetryProbe|FinalizeRetryProbe/.test(name)
+      ) {
         expect(state.Output).toContain(
           name.includes("Extract")
             ? '"extraction_retry"'
-            : '"normalization_retry"',
+            : name.includes("Normalize")
+              ? '"normalization_retry"'
+              : '"finalization_retry"',
         );
         expect(state.Catch).toEqual([
           expect.objectContaining({
@@ -1710,10 +1714,10 @@ test("extraction reports use independent capacity without Check authority", () =
       const uses = parts.flatMap((part: unknown, index: number) =>
         JSON.stringify(part).includes(extractionId) ? [index] : [],
       );
-      expect(uses).toHaveLength(name.startsWith("ReviewMachine") ? 21 : 5);
+      expect(uses).toHaveLength(name.startsWith("ReviewMachine") ? 23 : 7);
       for (const index of uses) {
         expect(parts[index - 1]).toMatch(
-          /ReportExtraction|ExtractRetryProbe|NormalizeRetryProbe/,
+          /ReportExtraction|ExtractRetryProbe|NormalizeRetryProbe|FinalizeRetryProbe/,
         );
       }
     }
@@ -1957,6 +1961,7 @@ interface BranchCall {
   // Zero-based count of earlier calls of the same kind in this branch.
   index: number;
   args: any;
+  input: any;
 }
 
 const EXECUTION = "arn:aws:states:us-east-1:333344445555:execution:m:e1";
@@ -2135,7 +2140,7 @@ async function runStateGraph(
         state.Resource === "arn:aws:states:::sqs:sendMessage.waitForTaskToken";
       if (queued) args.Payload = args.MessageBody.event;
       const index = calls.filter((call) => call.kind === kind).length;
-      const call = { state: name, kind, index, args };
+      const call = { state: name, kind, index, args, input: plain(input) };
       calls.push(call);
       const outcome = respond(call);
       if ("error" in outcome) {
@@ -2765,6 +2770,235 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
     }
   }
 }, 60000);
+
+test("Finalize retries only proven pre-start pulls and preserves publication routing", async () => {
+  const template = synthCanary("acme/canary", completionTestImages);
+  const machines = {
+    ...boundMachines(template),
+    canary: canaryMachine(template),
+  };
+  const taskDefinitions = template.findResources("AWS::ECS::TaskDefinition");
+  for (const [machine, definition] of Object.entries(machines)) {
+    const fixture = machine !== "live";
+    const skipGitHub = machine === "fixture";
+    const states = definition.States as Record<string, any>;
+    const start = Object.keys(states).find((name) =>
+      name.endsWith("Finalize"),
+    )!;
+    const prefix = start.slice(0, -"Finalize".length);
+    const probe = states[`${prefix}FinalizeRetryProbe1`];
+    const expectedImage = probe.Arguments.Payload.finalization.task.image;
+    const taskDefinition = Object.entries(taskDefinitions).find(([id]) =>
+      id.startsWith(skipGitHub ? "FixtureFinalizeTask" : "FinalizeTask"),
+    )![1];
+    expect(expectedImage).toBe(
+      binding(taskDefinition.Properties.ContainerDefinitions[0].Image),
+    );
+    expect(probe.Arguments.Payload.finalization.task.task_definition_arn).toBe(
+      states[start].Arguments.TaskDefinition,
+    );
+    // Role and network are those of the actual finalizer, never a model task.
+    expect(JSON.stringify(taskDefinition.Properties.TaskRoleArn)).toContain(
+      skipGitHub ? "FixtureFinalizeTask" : "FinalizeTask",
+    );
+    for (const scenario of [
+      "success",
+      "recovers",
+      "third succeeds",
+      "exhausts",
+      "started",
+      "probe unavailable",
+      "invalid verdict",
+      "foreign request",
+      "application failure",
+      "ambiguous ECS unknown",
+      "ambiguous ECS server",
+    ]) {
+      const execution = {
+        run_id: "r000000000000001",
+        bucket: "mar-artifacts",
+        repository: "acme/canary",
+        pull_number: 7,
+        normalization_attempt_id: "n000000000000001",
+        providers: [
+          {
+            provider: "claude",
+            reviewer_id: "claude-low",
+            provider_attempt_id: "a000000000000001",
+            ...(fixture ? { product_outcome: "success" } : {}),
+          },
+        ],
+        ...(fixture
+          ? {}
+          : {
+              stored_input: { size_bytes: 100, sha256: "a".repeat(64) },
+              stored_input_path: "recovery/1/execution-input.json",
+            }),
+      };
+      let launched = 0;
+      let published = false;
+      let failureCause = "";
+      const { result, calls, visited } = await runStateGraph(
+        { ...definition, StartAt: start },
+        { Execution: { Id: EXECUTION }, State: { RetryCount: 0 } },
+        execution,
+        (call) => {
+          if (call.kind === "finalize") {
+            launched++;
+            expect(JSON.stringify(call.args)).not.toMatch(
+              /finalization_failure|finalization_retry|CannotPullContainerError/,
+            );
+            if (
+              scenario === "success" ||
+              (scenario === "recovers" && launched === 2) ||
+              (scenario === "third succeeds" && launched === 3)
+            ) {
+              published = true;
+              return { result: {} };
+            }
+            const overrides = structuredClone(call.args.Overrides);
+            if (scenario === "foreign request") {
+              const env = overrides.ContainerOverrides[0].Environment.find(
+                (e: any) => e.Name === "MAR_CLOUD_REQUEST",
+              );
+              env.Value = JSON.stringify({
+                ...JSON.parse(env.Value),
+                normalization_attempt_id: "foreignnorm00001",
+              });
+            }
+            failureCause = JSON.stringify({
+              TaskArn:
+                "arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef",
+              ClusterArn: call.args.Cluster,
+              TaskDefinitionArn: call.args.TaskDefinition,
+              CreatedAt: 1789184759913,
+              StoppedAt: 1789184824142,
+              StopCode:
+                scenario === "application failure"
+                  ? "EssentialContainerExited"
+                  : "TaskFailedToStart",
+              StoppedReason: "CannotPullContainerError: manifest unavailable",
+              ...(scenario === "started" ? { StartedAt: 1789184801158 } : {}),
+              Containers: [
+                { Name: "host", Image: expectedImage, LastStatus: "STOPPED" },
+              ],
+              Overrides: overrides,
+            });
+            return {
+              error: {
+                Error:
+                  scenario === "ambiguous ECS unknown"
+                    ? "AmazonECS.Unknown"
+                    : scenario === "ambiguous ECS server"
+                      ? "ECS.ServerException"
+                      : "States.TaskFailed",
+                Cause: failureCause,
+              },
+            };
+          }
+          if (call.kind === "reporting" && call.args.Payload.finalization) {
+            const decoded = reportContract(["finalization"], {
+              event: call.args.Payload,
+              execution,
+            }) as any;
+            expect(decoded.event.finalization.task_failure.cause).toBe(
+              failureCause,
+            );
+            expect(decoded.event.finalization.fixture).toBe(fixture);
+            expect(decoded.event.finalization.skip_github).toBe(skipGitHub);
+            expect(decoded.result.status).toBeUndefined();
+            expect(published).toBe(false);
+            if (scenario === "probe unavailable")
+              return { error: { Error: "Lambda.ServiceException" } };
+            return {
+              result: {
+                Payload: {
+                  finalization_retry:
+                    scenario === "invalid verdict"
+                      ? "true"
+                      : decoded.result.finalization_retry,
+                },
+              },
+            };
+          }
+          expect(call.kind).toBe("reporting");
+          expect(call.args.Payload.failed === true).toBe(!published);
+          expect(call.input).not.toHaveProperty("finalization_failure");
+          expect(call.input).not.toHaveProperty("finalization_retry");
+          return { result: { Payload: {} } };
+        },
+      );
+      const recovered = ["success", "recovers", "third succeeds"].includes(
+        scenario,
+      );
+      const launches = calls.filter((call) => call.kind === "finalize");
+      expect(launches).toHaveLength(
+        scenario === "recovers"
+          ? 2
+          : ["exhausts", "third succeeds"].includes(scenario)
+            ? 3
+            : 1,
+      );
+      expect(
+        visited
+          .filter((name) => /FinalizeRetryWait\d$/.test(name))
+          .map((name) => states[name].Seconds),
+      ).toEqual(
+        launches.length === 3 ? [15, 30] : launches.length === 2 ? [15] : [],
+      );
+      if (machine !== "fixture")
+        expect(visited.some((name) => name.endsWith("ReportComplete"))).toBe(
+          recovered,
+        );
+      // A previously committed normalization manifest cannot make any failed
+      // finalizer route through ReportComplete or publish success.
+      if (machine !== "fixture")
+        expect(visited.some((name) => name.endsWith("ReportFailure"))).toBe(
+          !recovered,
+        );
+      expect(result.orchestration).toBe(recovered ? "completed" : "failed");
+      for (const launch of launches) {
+        expect(cloudRequest(launch.args)).toEqual(
+          cloudRequest(launches[0].args),
+        );
+        expect(cloudRequest(launch.args)).toEqual({
+          run_id: execution.run_id,
+          bucket: execution.bucket,
+          repository: execution.repository,
+          pull_number: 7,
+          normalization_attempt_id: execution.normalization_attempt_id,
+          stored_input: fixture ? null : execution.stored_input,
+          stored_input_path: fixture ? "" : execution.stored_input_path,
+          providers: fixture ? execution.providers : null,
+          fixture,
+          skip_github: skipGitHub,
+        });
+        expect(launch.args.TaskDefinition).toBe(
+          launches[0].args.TaskDefinition,
+        );
+        expect(states[launch.state].TimeoutSeconds).toBe(300);
+        expect(
+          launch.args.NetworkConfiguration.AwsvpcConfiguration.SecurityGroups,
+        ).toEqual(
+          states[start].Arguments.NetworkConfiguration.AwsvpcConfiguration
+            .SecurityGroups,
+        );
+        expect(JSON.stringify(launch.args.NetworkConfiguration)).toContain(
+          "FinalizerSg",
+        );
+        expect(
+          launch.args.Overrides.ContainerOverrides[0].Environment.find(
+            (e: any) => e.Name === "MAR_EXECUTION_DEADLINE",
+          ).Value,
+        ).toBe("2026-10-11T12:00:00.000Z");
+        expect(states[launch.state].Retry).toBeUndefined();
+      }
+      expect(
+        calls.some((c) => ["review", "extract", "normalize"].includes(c.kind)),
+      ).toBe(false);
+    }
+  }
+}, 90000);
 
 test("a proven pre-start extraction pull retries without retaining the old failure", async () => {
   const identity = {
@@ -5373,7 +5607,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
     const parsed = parseDefinition(def);
     let ecsTasks = 0;
     let mapSelectors = 0;
-    walkStates(parsed, (_name, state) => {
+    walkStates(parsed, (name, state) => {
       if (state.Type === "Map") {
         mapSelectors += 1;
         const selector = JSON.stringify(
@@ -5420,7 +5654,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
         const isLaunchReconcile = catches.some((caught) =>
           caught.Output?.includes("launch_failure"),
         );
-        if (isLaunchReconcile) {
+        if (isLaunchReconcile || name.includes("Finalize")) {
           expect(state.Retry).toBeUndefined();
         } else {
           expect(errors).toContain("ECS.AmazonECSException");
@@ -5433,6 +5667,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
             caught.Output?.includes("launch_failure") ||
             caught.Output?.includes("extraction_failure") ||
             caught.Output?.includes("normalization_failure") ||
+            caught.Output?.includes("finalization_failure") ||
             caught.Output?.includes("workflow_failure")
           ) {
             expect(caught.Output).toContain("$states.errorOutput");

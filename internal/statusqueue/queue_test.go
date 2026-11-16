@@ -225,6 +225,30 @@ func TestPoisonAndDirectEventsAreAcknowledgedWithoutEffects(t *testing.T) {
 		t.Fatal("poison caused report")
 	}
 }
+func TestFinalizationProbeCannotEnterReportingQueue(t *testing.T) {
+	for _, kind := range []string{"workflow", "refresh"} {
+		t.Run(kind, func(t *testing.T) {
+			w, store, cb, calls := setup()
+			e := envelope()
+			e.Event.Finalization = &reviewstatus.FinalizationRetryProbe{}
+			if kind == "refresh" {
+				e.Kind = "refresh"
+				e.TaskToken = ""
+				e.EventID = "refresh-1"
+			}
+			if err := w.Handle(context.Background(), message(e)); err != nil {
+				t.Fatal(err)
+			}
+			wantFailure := 0
+			if kind == "workflow" {
+				wantFailure = 1 // Reject the waiting token through the normal poison callback.
+			}
+			if *calls != 0 || cb.success != 0 || cb.failure != wantFailure || len(store.objects) != 0 {
+				t.Fatalf("%s probe reached report or callback: calls=%d callbacks=%d/%d evidence=%d", kind, *calls, cb.success, cb.failure, len(store.objects))
+			}
+		})
+	}
+}
 func TestResumeControllerPrecedesClaimAndCanReenter(t *testing.T) {
 	w, store, _, calls := setup()
 	attempts := 0
