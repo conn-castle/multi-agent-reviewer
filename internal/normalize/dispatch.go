@@ -18,7 +18,7 @@ import (
 // agentLayerVersion is the only release the offline normalizer may run.
 // AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
 // CI installer, and generated dispatch project must carry this same release.
-const agentLayerVersion = "1.2.1"
+const agentLayerVersion = "1.3.0"
 
 // dispatchConversation uses Agent Layer's released CLI protocol. Agent Layer,
 // not MAR, owns the vendor session identifier and continuation command.
