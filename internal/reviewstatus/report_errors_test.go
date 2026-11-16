@@ -370,3 +370,20 @@ func (p *progressTable) TransactWriteItems(context.Context, *dynamodb.TransactWr
 func unavailableProgress() reviewprogress.Store {
 	return reviewprogress.DynamoStore{API: &progressTable{getErr: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_SDK_TEXT"}}, Table: "progress"}
 }
+
+func TestUnreadableRunManifestFailsBeforeAnyCheck(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	read := h.r.Read
+	h.r.Read = func(ctx context.Context, key string) ([]byte, error) {
+		if key == "runs/"+runID+"/run-manifest.json" {
+			return nil, fmt.Errorf("read timed out: %w", context.DeadlineExceeded)
+		}
+		return read(ctx, key)
+	}
+	_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: true})
+	assertClassified(t, err, reviewer.ArtifactTransfer, "evidence", "reporting artifact runs/"+runID+"/run-manifest.json could not be read")
+	if h.requests != 0 {
+		t.Fatalf("unreadable run manifest reached GitHub: requests=%d", h.requests)
+	}
+}

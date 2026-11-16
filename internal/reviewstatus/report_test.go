@@ -1044,3 +1044,24 @@ func TestDelayedStatusRefreshUsesCurrentCanonicalTerminalState(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidNormalizationRecordIsAnExplicitStageFailure(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.objects[manifests.NormalizationAttemptPath(normID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
+	h.execution.description.Status = types.ExecutionStatusFailed
+	c := h.report(t)
+	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "- **Normalization:** invalid completion record") || strings.Contains(c.Output.Summary, "private text") {
+		t.Fatalf("check=%+v", c)
+	}
+}
+
+func TestCheckIsReportedWithoutAnEvidenceStore(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.r.Evidence = nil
+	c := h.report(t)
+	if c.Status != "in_progress" || strings.Contains(c.Output.Summary, "Diagnostics incomplete") {
+		t.Fatalf("check=%+v", c)
+	}
+}
