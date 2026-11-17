@@ -176,8 +176,8 @@ requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 the native review's prose or outcome. The offline reader verifies evidence
 before exposing counters and per-model sums. Older indexes remain unavailable.
 
-**Pinned upstream limitation:** The 2026-11-13 offline qualification of Muse
-1.4.20-R8619.1 observed 13 controlled headless transport calls with native
+**Pinned upstream limitation:** The 2026-11-17 offline qualification of Muse
+1.4.23-R8977.1 observed 13 controlled headless transport calls with native
 reminders and one retained per-call usage record. Its completed workflow observed
 ten transport calls: three main calls, two workflow-child calls and five reminder
 evaluations. The five main/workflow-child calls have retained per-call records.
@@ -197,9 +197,9 @@ and model attribution. The per-call reader recognizes their child ownership
 without counting them as parent calls; genuinely unmatched parent calls still report `session_incomplete`.
 Aggregate reconciliation remains tracked in `muse-native-usage-unavailable`.
 
-The qualified raw binary is 480,565,592 bytes, within the unchanged download
+The qualified raw binary is 466,999,640 bytes, within the unchanged download
 and extracted-size caps of 536,870,912 bytes. Its SHA-256 is
-`3685b023d45a1a07c8c559da00088bdf59564920b13a85adad11e13ad6f4d181`.
+`7ca9e16659f759eab3ae6c4b61c6f1e70f5f3fea1ca961ebd49044a1146956f4`.
 Reproduce the loopback qualification from the repository root with the verified
 native binary (no real account or model requests):
 
