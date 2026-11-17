@@ -173,9 +173,9 @@ Requests received during maintenance must be acknowledged only after durable
 customer-AWS acceptance, coalesced per PR and automatically rechecked against
 current PR state, permissions and settings when reopening. Active reviews finish;
 the standard update never force-stops them. A failure keeps maintenance and recovery
-holds until the owner chooses the phase-specific retry or safe pre-apply cancel.
+holds until the owner chooses the phase-specific retry or a qualified newer fix.
 
-Cancellation ends at the first release mutation, including images and assets.
+The update page runs one automatic sequence without a Cancel action.
 After apply starts, resume reconciles the same exact operation/release. Verification
 retry runs checks only. These controls must never imply an automatic rollback.
 

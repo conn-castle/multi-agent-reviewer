@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,10 +18,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sf "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	. "github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -80,7 +86,20 @@ func TestLifecycleBrowserServer(t *testing.T) {
 		return nil
 	}}
 	target := fixtureCandidate()
-	page := HTTP{Controller: controller, Target: func(context.Context) (Candidate, error) { return target, nil }}
+	target.Compatibility.Notes = "Synthetic fixture release notes."
+	slowStart, unconfirmed, unavailable := false, false, false
+	statusStall := ""
+	page := HTTP{Controller: controller, Reconcile: func(context.Context) error {
+		if unconfirmed {
+			return errors.New("synthetic observation unavailable")
+		}
+		return nil
+	}, Target: func(context.Context) (Candidate, error) {
+		if unavailable {
+			return Candidate{}, errors.New("no qualified release available")
+		}
+		return target, nil
+	}}
 	auth := management.DynamoStore{API: api, Table: store.Table}
 	config := management.Config{ClientID: "fixture-client", ClientSecret: "synthetic-client-secret", Origin: "https://lifecycle.test", Owner: management.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("g", 43)}
 	for _, id := range []int64{1, 9} {
@@ -112,6 +131,23 @@ func TestLifecycleBrowserServer(t *testing.T) {
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
+		if r.URL.Path == "/api/status" && statusStall != "" {
+			mode := statusStall
+			statusStall = ""
+			mu.Unlock() // A stalled response must not block stop or later polls.
+			if mode == "body" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"native_confirmed":`))
+				w.(http.Flusher).Flush()
+			}
+			// Never finish headers/body on its own; the client deadline or
+			// owned fixture shutdown must release this real HTTP request.
+			select {
+			case <-r.Context().Done():
+			case <-stop:
+			}
+			return
+		}
 		defer mu.Unlock()
 		if strings.HasPrefix(r.URL.Path, "/__fixture__/") {
 			switch strings.TrimPrefix(r.URL.Path, "/__fixture__/") {
@@ -125,7 +161,93 @@ func TestLifecycleBrowserServer(t *testing.T) {
 				}
 				http.SetCookie(w, &http.Cookie{Name: "__Host-mar-session", Value: strings.Repeat(id, 43), Path: "/", Secure: true, HttpOnly: true})
 				http.Redirect(w, r, "/", 303)
+			case "stall-status-headers", "stall-status-body":
+				statusStall = strings.TrimPrefix(r.URL.Path, "/__fixture__/stall-status-")
+				w.WriteHeader(204)
+			case "slow-start":
+				slowStart = true
+				w.WriteHeader(204)
+			case "unconfirmed":
+				unconfirmed = true
+				w.WriteHeader(204)
+			case "unavailable":
+				unavailable = true
+				w.WriteHeader(204)
+			case "progress", "download-retry":
+				st := mustRead(t, store)
+				if st.Operation == nil || st.Operation.Phase != "prepare" {
+					http.Error(w, "not preparing", 409)
+					return
+				}
+				st.Operation.Native["prepare-index"] = "1"
+				if strings.HasSuffix(r.URL.Path, "download-retry") {
+					st.Operation.Subphase = "Download interrupted. Retrying automatically."
+				}
+				if e := store.Save(ctx, mustRead(t, store), st); e != nil {
+					t.Fatal(e)
+				}
+				w.WriteHeader(204)
+
+			case "backup-history", "backup-credentials", "backup-inventory", "backup-settings", "backup-copies", "backup-copy-ready", "verify-progress", "verify-health":
+				st := mustRead(t, store)
+				stage := strings.TrimPrefix(r.URL.Path, "/__fixture__/")
+				phase := "backup"
+				if strings.HasPrefix(stage, "verify-") {
+					phase = "verify"
+				}
+				if st.Operation == nil || st.Operation.Phase != phase {
+					http.Error(w, "wrong progress phase", 409)
+					return
+				}
+				o := st.Operation
+				switch stage {
+				case "backup-history":
+					m := NewBackup(*o, []BackupResource{
+						{Kind: "aurora", Source: "cluster", Copy: "snapshot", Status: "COPYING"},
+						{Kind: "dynamodb", Source: "table", Copy: "table-copy", Status: "COPYING"},
+						{Kind: "efs", Source: "filesystem", Copy: "filesystem-copy", Status: "COPYING"},
+						{Kind: "s3", Source: "bucket", Copy: "bucket-copy", Status: "COPYING"},
+						{Kind: "s3", Source: "old-bucket", Copy: "old-copy", Status: "COMPLETED", Superseded: true},
+					}, time.Now().UTC())
+					m.SourceKey, m.QueueWatermark = "fixture-source", "fixture-queue"
+					o.Backup = &m
+				case "backup-credentials":
+					o.BaselineKey, o.Backup.BaselineKey = "fixture-history", "fixture-history"
+				case "backup-inventory":
+					o.Native["efs-baseline"], o.Backup.CredentialKey = "fixture-efs", "fixture-efs"
+				case "backup-settings":
+					o.Backup.InventoryKey = "fixture-inventory"
+				case "backup-copies":
+					o.Backup.ConfigurationKey = "fixture-settings"
+					o.Backup.Resources[0].Status = "available"
+				case "backup-copy-ready":
+					o.Backup.Resources[1].Status = "AVAILABLE"
+				case "verify-progress":
+					o.Native["verified-sql"], o.Native["verified-efs"] = "fixture-history-check", "fixture-efs-check"
+					o.Native["verified-configuration"], o.Native["verified-unrelated"] = "false", "true"
+				case "verify-health":
+					o.Native["verified-storage"], o.Native["verified-fixture"] = "fixture-storage-check", "fixture-review-check"
+					o.Native["verified-configuration"] = "true"
+				}
+				raw, err := json.Marshal(st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Deliberately leave phase, revision and admission attributes
+				// unchanged: the browser must react to actual projected facts.
+				_, err = api.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+					TableName: aws.String(store.Table), Key: maintenance.Key(maintenance.Control),
+					UpdateExpression: aws.String("SET #data = :data"), ConditionExpression: aws.String("revision = :revision"),
+					ExpressionAttributeNames:  map[string]string{"#data": "data"},
+					ExpressionAttributeValues: map[string]dtypes.AttributeValue{":data": maintenance.S(string(raw)), ":revision": maintenance.N(st.Revision)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.WriteHeader(204)
 			case "reset":
+				slowStart, unconfirmed, unavailable = false, false, false
+				statusStall = ""
 				st, e := store.Read(ctx)
 				if e != nil {
 					t.Fatal(e)
@@ -174,6 +296,10 @@ func TestLifecycleBrowserServer(t *testing.T) {
 		}
 		if r.Header.Get("Origin") == server.URL {
 			r.Header.Set("Origin", config.Origin)
+		}
+		if slowStart && r.Method == "POST" && r.URL.Path == "/actions/start" {
+			slowStart = false
+			time.Sleep(3 * time.Second)
 		}
 		handler.ServeHTTP(w, r)
 	}))

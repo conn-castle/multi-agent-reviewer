@@ -97,9 +97,6 @@ func (w Worker) Tick(ctx context.Context, in Tick) (TickResult, error) {
 		guidance := "preparation authority changed; keep reviews paused and preserve the original recovery copies. Inspect the original held backup, baseline, accepted-plan evidence and closed review gates before arranging separately authorized recovery"
 		if !o.ApplyStarted || o.heldFix() {
 			guidance = "preparation authority changed; verify the original held backup, baseline and closed review gates before retrying preparation"
-			if !o.ApplyStarted {
-				guidance += ", or cancel safely"
-			}
 		}
 		e = errors.New(guidance)
 	}

@@ -75,12 +75,12 @@ func TestIndependentHTTPRetainsRecoveryDetailsWhenNativeInspectionFails(t *testi
 		if code != 200 {
 			t.Fatalf("retained recovery %s unavailable: %d", path, code)
 		}
-		for _, text := range []string{saved.Operation.ID, "retained-execution", "retained-snapshot-copy", "retained-helper", "Held while this operation or recovery is unresolved", "Native update status is unconfirmed.", "Last reported status.", "data-confirmed=\"false\"", "data-automatic=\"false\"", "Needs attention"} {
+		for _, text := range []string{saved.Operation.ID, "retained-execution", "retained-snapshot-copy", "Held while this operation or recovery is unresolved", "Native update status is unconfirmed.", "Last reported status.", "data-confirmed=\"false\"", "data-automatic=\"false\"", "Needs attention"} {
 			if !strings.Contains(body, text) {
 				t.Errorf("%s lost retained recovery/stale evidence %q", path, text)
 			}
 		}
-		if strings.Contains(body, "action=\"/actions/") || strings.Contains(body, "SENSITIVE_SYNTHETIC") || strings.Contains(body, "Updates automatically.") {
+		if strings.Contains(body, "action=\"/actions/") || strings.Contains(body, "SENSITIVE_SYNTHETIC") || strings.Contains(body, "retained-helper") || strings.Contains(body, "sql-arn/verify") || strings.Contains(body, "Updates automatically.") {
 			t.Error("stale page exposed mutation, sensitive diagnostics or automatic freshness")
 		}
 	}

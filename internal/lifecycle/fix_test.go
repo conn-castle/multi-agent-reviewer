@@ -208,12 +208,12 @@ func TestForwardFixPreparationGuardFailureIsSavedAndActionable(t *testing.T) {
 			page := httptest.NewRecorder()
 			HTTP{Controller: f.c}.Serve(page, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
 			body := page.Body.String()
-			for _, want := range []string{"/actions/retry-prepare", "/actions/cancel", "preparation authority changed"} {
+			for _, want := range []string{"/actions/retry-prepare", "preparation authority changed"} {
 				if !strings.Contains(body, want) {
 					t.Fatalf("saved failure missing %q: %s", want, body)
 				}
 			}
-			if strings.Contains(body, "Your current version is still running") {
+			if strings.Contains(body, "Your current version is still running") || strings.Contains(failed.Operation.Failure, "cancel safely") {
 				t.Fatal("held guard failure rendered ordinary preparation guidance")
 			}
 		})
@@ -486,7 +486,7 @@ func TestForwardFixHeldPreparationFailureRetryAndCancellation(t *testing.T) {
 			}
 			page := httptest.NewRecorder()
 			HTTP{Controller: f.c}.Serve(page, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
-			if !strings.Contains(page.Body.String(), "original recovery copies stay held") || !strings.Contains(page.Body.String(), "/actions/retry-prepare") || !strings.Contains(page.Body.String(), "/actions/cancel") {
+			if !strings.Contains(page.Body.String(), "original recovery copies stay held") || !strings.Contains(page.Body.String(), "/actions/retry-prepare") || strings.Contains(page.Body.String(), "/actions/cancel") {
 				t.Fatal("held failure is not actionable")
 			}
 			f.native.executions[failed.Operation.Execution].Status = "FAILED"

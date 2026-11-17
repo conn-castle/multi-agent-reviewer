@@ -23,13 +23,13 @@ last received from customer AWS and has one **Open update** link. The customer
 review dashboard reports current update status and links to that same persistent
 page. Central account sign-in does not authorize customer AWS changes. On the
 independent page, sign in with GitHub. Only the saved numeric installation owner
-can start, cancel or retry; current dashboard administrators can view status.
+can start or retry updates; current dashboard administrators can view status.
 Sessions and browser tabs can close without losing the operation.
 
 ## Start and automatic work
 
-Review the immutable release, notes, charges, maintenance impact, backup scope
-and cancellation boundary, then choose **Start update** once. The shared
+Review the update summary and expand the backup or release details as needed,
+then choose **Start update** once. The page confirms submission immediately. The shared
 installation Journey presents **Prepare update**, **Update MAR**, and **Verify
 and reopen**, with the next automatic work and any required owner action.
 
@@ -105,7 +105,7 @@ endpoints must survive; safe additions are permitted. All images are prepared be
 transition. Plan, apply and recovery retries use cached release/worker bytes
 and private images without vendor downloads or public-registry access.
 
-- Before the first application release mutation, **Cancel update** stops only
+- An already-requested cancellation before the first release mutation stops only
   registered, owned preparation builds and proves native termination. An
   unregistered request is durably fenced rather than reported as a stopped job;
   a late helper cannot access provider or base images or publish results without
@@ -113,22 +113,23 @@ and private images without vendor downloads or public-registry access.
   Before the maintenance
   handoff it leaves gates untouched; afterward it restores the previous admission
   state and processes waiting requests.
-  The page remains **Canceling** until reopening is confirmed. Cancellation
-  schedules no later update; retained copies follow their ordinary expiry.
+  The page remains **Canceling** until reopening is confirmed. The automatic
+  update page does not offer new cancellation requests; retained copies follow
+  their ordinary expiry.
 - **Try backup again** stays within the operation, reconciles earlier work and
   reuses completed recovery copies and inventory checkpoints. Unusable components
   receive new native attempts; earlier incomplete copies remain held and labelled.
-  Backup failure stays paused; the owner can retry or cancel before apply.
+  Backup failure stays paused until the owner retries.
 - **Try preparation again** during tool acquisition rechecks existing private
   pins and automatically prepares missing images for the same release. Reviews
   keep running. After maintenance, this same existing control retries a failed
-  plan using the saved backup; that later failure remains paused and cancelable.
+  plan using the saved backup; that later failure remains paused until retried.
 - **Resume update** reconciles the same target and native work. Supported automatic
   CloudFormation rollbacks receive fresh inspected plans bound to the current
   revisions and original protected identities. Unsupported states, such as
   `UPDATE_ROLLBACK_FAILED`, show the exact recovery blocker and keep maintenance
   and backups held. Before the first release mutation, the page explicitly says
-  no release changes have begun and still offers cancellation. Do not delete or
+  no release changes have begun. Do not delete or
   manually update stacks as a shortcut.
 - **Run checks again** reruns acceptance against the original baseline. It does
   not reapply the release. Every preservation check runs again; only new SQL
@@ -235,15 +236,14 @@ The review shows both targets and the proposed release notes. Only the owner's
 explicit confirmation changes the selected target; refreshing does not. Reviews
 stay paused, the complete original backup and preservation baselines stay held,
 and the new attempt prepares its own tools and release plan. Preparation failures
-can be retried; cancellation is available only if release changes have never
-begun. The original apply-started flag stays true after mutation. Ordinary same-target retry remains available
+can be retried. The original apply-started flag stays true after mutation.
+Ordinary same-target retry remains available
 when no qualified fix is published or the catalog is unavailable.
 
 Choosing a fix uses retained controller evidence that previous native work has
 finished, was rejected before launch, or has an explicit inert preparation fence.
 If that evidence is missing, retry the current release's stage to let its worker
-reconcile the saved native requests, then reload. Before release changes begin,
-safe cancellation is also available. Selecting a
+reconcile the saved native requests, then reload. Selecting a
 fix does not poll or change backup jobs from the browser controller. Trusted
 terminal execution receipts remain usable after AWS expires execution history.
 

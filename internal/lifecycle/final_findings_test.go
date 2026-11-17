@@ -379,13 +379,13 @@ func TestApplyFailureBeforeMutationExplainsUnchangedReleaseAndKeepsApprovedActio
 	recorder := httptest.NewRecorder()
 	page.Serve(recorder, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
 	body := recorder.Body.String()
-	for _, want := range []string{"No release changes have begun.", "Resume update", "Cancel update", "Prepare update", "Update MAR", "Verify and reopen"} {
+	for _, want := range []string{"No release changes have begun.", "Resume update", "Prepare update", "Update MAR", "Verify and reopen"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("pre-mutation failure omits %q", want)
 		}
 	}
-	if recorder.Code != 200 {
-		t.Fatal(recorder.Code)
+	if recorder.Code != 200 || strings.Contains(body, "Cancel update") {
+		t.Fatal("failed update must offer resume without Cancel UI", recorder.Code)
 	}
 }
 

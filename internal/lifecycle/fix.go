@@ -226,9 +226,6 @@ func (c Controller) AcceptFix(ctx context.Context, owner int64, revision int64, 
 		}
 	}
 	reconcile := "retry this release's current stage to reconcile it"
-	if !o.ApplyStarted {
-		reconcile += ", or cancel safely"
-	}
 	ready, err := c.CheckFixNative(ctx, &o)
 	if err != nil {
 		diagnostic := SafeDiagnostic(err)

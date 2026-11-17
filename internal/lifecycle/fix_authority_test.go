@@ -208,7 +208,7 @@ func TestForwardFixHTTPAuthorityRefusesUnknownEffectsWithoutMutation(t *testing.
 			if w.Code != 409 || denied.Load() != 0 {
 				t.Fatalf("unknown effect accepted or privileged poll attempted: %d denied=%d %s", w.Code, denied.Load(), w.Body.String())
 			}
-			if scenario != "backup incomplete" && (!strings.Contains(w.Body.String(), "retry this release") || !strings.Contains(w.Body.String(), "cancel safely")) {
+			if scenario != "backup incomplete" && !strings.Contains(w.Body.String(), "retry this release") {
 				t.Fatalf("missing actionable worker reconciliation path: %s", w.Body.String())
 			}
 			after, _ := f.store.Read(context.Background())
@@ -217,7 +217,7 @@ func TestForwardFixHTTPAuthorityRefusesUnknownEffectsWithoutMutation(t *testing.
 			}
 			page := httptest.NewRecorder()
 			HTTP{Controller: c}.Serve(page, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
-			if !strings.Contains(page.Body.String(), "/actions/retry-plan") || !strings.Contains(page.Body.String(), "/actions/cancel") {
+			if !strings.Contains(page.Body.String(), "/actions/retry-plan") || strings.Contains(page.Body.String(), "/actions/cancel") {
 				t.Fatal("reconciliation actions disappeared")
 			}
 		})
@@ -383,12 +383,12 @@ func TestForwardFixHTTPNativeEvidenceErrorsRetainSafeReconciliationGuidance(t *t
 			if w.Code != http.StatusConflict || denied.Load() != 0 {
 				t.Fatalf("evidence failure accepted or privileged poll attempted: %d denied=%d %s", w.Code, denied.Load(), body)
 			}
-			for _, want := range []string{"native evidence cannot be confirmed", "retry this release's current stage to reconcile it", "cancel safely", diagnostic} {
+			for _, want := range []string{"native evidence cannot be confirmed", "retry this release's current stage to reconcile it", diagnostic} {
 				if strings.Count(body, want) != 1 {
 					t.Fatalf("safe reconciliation detail must appear once %q: %s", want, body)
 				}
 			}
-			if strings.Contains(body, secret) || strings.Contains(body, "*fmt.") {
+			if strings.Contains(body, secret) || strings.Contains(body, "*fmt.") || strings.Contains(body, "cancel safely") {
 				t.Fatal("raw retained input, dependency secret or Go type exposed in HTTP response")
 			}
 			if cause != nil {
