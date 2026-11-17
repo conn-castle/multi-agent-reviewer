@@ -388,3 +388,16 @@ func TestExhaustedTimingBudgetLeavesStageLabelsIntact(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthResourceCorrelationUsesValidatedAttempt(t *testing.T) {
+	attrs := StageLogAttrs([]byte(`{"provider":"codex","attempt_id":"codexattempt0001"}`))
+	var attempt any
+	for i := 0; i < len(attrs); i += 2 {
+		if attrs[i] == "attempt_id" {
+			attempt = attrs[i+1]
+		}
+	}
+	if attempt != "codexattempt0001" {
+		t.Fatalf("auth attempt missing: %v", attrs)
+	}
+}

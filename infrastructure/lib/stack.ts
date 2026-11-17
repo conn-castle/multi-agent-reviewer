@@ -3063,7 +3063,7 @@ function trustedStage(
     removalPolicy: cdk.RemovalPolicy.DESTROY,
   });
   const secrets: Record<string, ecs.Secret> = {};
-  const environment: Record<string, string> = {};
+  const environment: Record<string, string> = { MAR_TASK_TYPE: id };
   if (opts.githubKey && opts.githubAppId && opts.githubInstallationId) {
     secrets.MAR_GITHUB_APP_PRIVATE_KEY = ecs.Secret.fromSsmParameter(
       opts.githubKey,
@@ -3180,9 +3180,10 @@ function providerStage(
   const container = task.addContainer("host", {
     image: opts.image,
     command: opts.command,
-    environment: opts.stageAgent
-      ? { MAR_STAGE_AGENT: opts.stageAgent }
-      : undefined,
+    environment: {
+      MAR_TASK_TYPE: id,
+      ...(opts.stageAgent ? { MAR_STAGE_AGENT: opts.stageAgent } : {}),
+    },
     logging: ecs.LogDrivers.awsLogs({
       logGroup,
       streamPrefix: id.toLowerCase(),

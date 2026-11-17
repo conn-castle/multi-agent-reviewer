@@ -3651,6 +3651,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
     expect(container(prefix).Environment).toEqual(
       prefix === "ExtractTask"
         ? [
+            { Name: "MAR_TASK_TYPE", Value: prefix },
             { Name: "MAR_STAGE_AGENT", Value: "codex" },
             {
               Name: "MAR_LIFECYCLE_TABLE",
@@ -3658,6 +3659,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
             },
           ]
         : [
+            { Name: "MAR_TASK_TYPE", Value: prefix },
             {
               Name: "MAR_LIFECYCLE_TABLE",
               Value: "MultiAgentReviewerLifecycle",
@@ -4105,6 +4107,11 @@ test("every task definition is read-only, init-managed, x86_64 with task-local s
     }
     const [container] = props.ContainerDefinitions;
     expect(props.ContainerDefinitions).toHaveLength(1);
+    // Stable task identity lets resource logs aggregate across revisions.
+    expect(container.Environment).toContainEqual({
+      Name: "MAR_TASK_TYPE",
+      Value: id.slice(0, -8),
+    });
     expect({
       id,
       readonly: container.ReadonlyRootFilesystem,

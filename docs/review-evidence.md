@@ -325,6 +325,98 @@ publication; repeated finalization must reconcile it rather than post another.
 Detailed event/field contracts are maintained in the boundary implementations,
 [finalizer](../internal/finalize/), and [status sources](../infrastructure/lib/stack.ts).
 
+## Fargate CPU and memory usage
+
+Select the stack's task log groups in CloudWatch Logs Insights (PrepareTask,
+provider ReviewTask/ExtractTask/NormalizeTask, FinalizeTask, and optionally auth,
+catalog and lifecycle helpers). Each workload container, including its native
+child processes, samples ECS metadata v4 `/stats` every 10 seconds, starting
+one second after sampler startup, plus a best-effort exit sample. MAR's task
+definitions have one workload container; these measurements exclude Fargate's
+internal infrastructure. Preparation normally runs in Lambda; the Fargate
+preparation fallback is measured here. Lambda usage is outside this dataset.
+
+`task_resource_usage` is a cumulative structured log record every five minutes
+and at normal, failed or gracefully cancelled exit (`summary_type="final"`).
+Startup reads run asynchronously, HTTP reads are capped at 500ms, and exit cancels an in-flight
+read before allowing at most 100ms for the last read. The sampler cannot fail a
+stage. `task_resource_usage_unavailable` is logged once (INFO for absent/local
+metadata, WARN for read/format failures); unavailable measurements are omitted,
+never replaced by zero. `sample_error_count` counts failed reads. Repeated cached
+samples are ignored; CPU counter resets establish a new baseline.
+
+CPU fractions use the difference in cumulative Linux `cpu_usage.total_usage`
+(nanoseconds) divided by successive metadata `read` timestamps and allocated
+vCPU from `/task` `Limits.CPU`. Thus 1.0 means all allocated CPU, including for
+0.25/0.5-vCPU tasks. The average is weighted by elapsed time; p95 is the nearest
+rank of observed interval fractions, and peak is the maximum interval fraction.
+These are interval measurements, so sub-interval CPU bursts are smoothed. Memory
+is the largest raw `memory_stats.usage` or `max_usage` observed, in bytes, including
+cache (no Docker CLI cache subtraction); `memory_peak_fraction` divides this by
+the task memory allocation. When `max_usage` is absent (cgroup v2), memory peak
+covers sampled usage only. Raw usage includes reclaimable cache and can therefore
+exaggerate the memory needed after downsizing. `memory_working_set_peak_bytes`
+and `memory_working_set_peak_fraction` additionally record the sampled peak after
+subtracting `total_inactive_file` (cgroup v1) or `inactive_file` (v2), as in the
+[current Docker CLI](https://docs.docker.com/reference/cli/docker/container/stats/).
+These working-set fields are absent when cache counters are unavailable;
+`memory_working_set_sample_count` identifies their coverage. Assess both raw and
+working-set peaks, allowing headroom for unsampled bursts. See [AWS's v4 endpoint contract](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate.html),
+[task limits](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-response.html),
+[example stats](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-examples.html)
+and [Docker's CPU/time and memory definitions](https://docs.docker.com/reference/api/engine/version/v1.51.yaml).
+
+Records carry `task_type`, `stage`, `stage_agent` for extraction/grouping,
+`run_id`, `provider`, reviewer/attempt and normalization attempt when applicable,
+plus task ARN, definition family/revision, allocated vCPU/MiB, `sample_count`,
+`cpu_sample_count`, `sampled_seconds` (valid CPU intervals), and
+`duration_seconds` (sampler lifetime). `provider` on extraction identifies the
+review being extracted; `stage_agent` identifies the executing agent.
+Very short tasks may have no valid CPU interval; a missing field means unknown.
+OOM/SIGKILL and the completion broker's hard-deadline `os.Exit` cannot run exit
+hooks: inspect the latest non-final cumulative record for that task ARN separately, without mixing it into complete-task aggregates.
+The first five minutes and the final sampling gap can be lost on a hard kill.
+
+Across reviews, summarize complete tasks without double counting intermediate
+records (CPU and memory outputs below are percentages):
+
+```sql
+filter msg = "task_resource_usage" and summary_type = "final"
+| stats count(*) as tasks,
+    count(cpu_average_fraction) as tasks_with_cpu,
+    count(memory_peak_bytes) as tasks_with_memory,
+    avg(cpu_average_fraction * 100) as mean_task_cpu_pct,
+    pct(cpu_p95_fraction * 100, 95) as p95_task_cpu_p95_pct,
+    max(cpu_peak_fraction * 100) as peak_cpu_pct,
+    pct(memory_peak_fraction * 100, 95) as p95_task_memory_peak_pct,
+    max(memory_peak_bytes / 1048576) as peak_memory_mib,
+    max(memory_working_set_peak_bytes / 1048576) as peak_working_set_mib,
+    sum(sample_count) as samples,
+    sum(cpu_sample_count) as cpu_intervals,
+    sum(sampled_seconds) as sampled_seconds,
+    sum(sample_error_count) as sample_errors
+  by task_type, allocated_vcpu, allocated_memory_mib
+| sort task_type asc
+```
+
+Add `filter run_id = "<run-id>"` for one review, or inspect records with
+`fields @timestamp, task_arn, run_id, stage, provider, attempt_id,
+normalization_attempt_id, task_definition_family, task_definition_revision`.
+The cross-task mean weights each task equally; the p95 column is the percentile
+of task p95s, not a pooled percentile of all underlying samples. Task counts
+include attempts with unavailable measurements; the `tasks_with_cpu`/
+`tasks_with_memory` columns show measured coverage. Check sample
+counts, durations and errors before deciding on sizing.
+
+No S3 objects, custom metrics, Container Insights, new AWS resources or task size
+changes are introduced. At 1,000 reviews/month × six tasks × seven records per
+30-minute task × a conservative 2 KiB/record, ingestion is about 0.086 GB/month.
+At the [current CloudWatch Logs example rate](https://aws.amazon.com/cloudwatch/pricing/)
+of $0.50/GB (US East, checked 2026-11-16), this is about $0.043/month before free
+tier, with negligible two-week retention storage. Even doubling this volume
+stays well under $0.25/month. Metadata polling stays inside the task; there are
+no metric API calls. Query scan costs depend on the selected groups/time range.
+
 ## Antigravity stalls
 
 The native stall detector requires two minutes without stdout progress plus

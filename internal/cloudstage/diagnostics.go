@@ -147,6 +147,7 @@ func stageIdentity(raw []byte) stageCorrelation {
 		Provider               string `json:"provider"`
 		ReviewerID             string `json:"reviewer_id"`
 		ProviderAttemptID      string `json:"provider_attempt_id"`
+		AttemptID              string `json:"attempt_id"`
 		NormalizationAttemptID string `json:"normalization_attempt_id"`
 	}
 	var out stageCorrelation
@@ -160,6 +161,9 @@ func stageIdentity(raw []byte) stageCorrelation {
 		return ""
 	}
 	out.RunID, out.ProviderAttemptID, out.NormalizationAttemptID = valid(request.RunID), valid(request.ProviderAttemptID), valid(request.NormalizationAttemptID)
+	if out.ProviderAttemptID == "" {
+		out.ProviderAttemptID = valid(request.AttemptID)
+	}
 	if manifests.ValidReviewerKey(request.Provider, request.ReviewerID) {
 		out.Provider = request.Provider
 		out.ReviewerKey = request.ReviewerID

@@ -40,7 +40,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-func main() {
+func main() { os.Exit(runMain()) }
+
+func runMain() int {
 	if len(os.Args) < 2 || (os.Args[1] != "findings" && os.Args[1] != "groups") {
 		// Structured diagnostics go to stderr; stdout stays reserved for
 		// machine or human output. The submission tools' stderr is read by the
@@ -48,11 +50,14 @@ func main() {
 		slog.SetDefault(logctx.NewJSONLogger(os.Stderr))
 	}
 	if len(os.Args) < 2 {
-		os.Exit(commandInvalid("", usageFailure("missing_command", "a command is required; run 'reviewer help' for usage")))
+		return commandInvalid("", usageFailure("missing_command", "a command is required; run 'reviewer help' for usage"))
 	}
 	switch os.Args[1] {
 	case "lifecycle-sql", "lifecycle-efs":
-		ctx, cancel := lifecycle.SQLDeadline(context.Background())
+		defer telemetry.StartTaskResources(os.Args[1])()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		ctx, cancel := lifecycle.SQLDeadline(ctx)
 		defer cancel()
 		cfg, e := awsbody.LoadConfig(ctx)
 		if e == nil {
@@ -64,38 +69,39 @@ func main() {
 		}
 		if e != nil {
 			slog.Error("lifecycle_sql_failed", "reason", lifecycle.SafeDiagnostic(e))
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 
 	case "findings":
-		os.Exit(normalize.RunFindingTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
+		return normalize.RunFindingTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
 	case "groups":
-		os.Exit(normalize.RunGroupTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
+		return normalize.RunGroupTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
 	case "demo-native":
-		os.Exit(runDemo(os.Args[2:]))
+		return runDemo(os.Args[2:])
 	case "review-pr":
-		os.Exit(runReviewPR(os.Args[2:]))
+		return runReviewPR(os.Args[2:])
 	case "review":
-		os.Exit(runReview(os.Args[2:]))
+		return runReview(os.Args[2:])
 	case "normalize":
-		os.Exit(runNormalize(os.Args[2:]))
+		return runNormalize(os.Args[2:])
 	case "finalize":
-		os.Exit(runFinalize(os.Args[2:]))
+		return runFinalize(os.Args[2:])
 	case "cloud-stage":
-		os.Exit(runCloudStage(os.Args[2:]))
+		return runCloudStage(os.Args[2:])
 	case "hosted-start":
-		os.Exit(runHostedStart(os.Args[2:]))
+		return runHostedStart(os.Args[2:])
 	case "hosted-auth":
-		os.Exit(runHostedAuth(os.Args[2:]))
+		return runHostedAuth(os.Args[2:])
 	case "hosted-fixture":
-		os.Exit(runHostedFixture(os.Args[2:]))
+		return runHostedFixture(os.Args[2:])
 	case "-h", "--help", "help":
 		usage(os.Stdout)
 	default:
 		// The operator's text is not echoed; the detail names the fix.
-		os.Exit(commandInvalid("", usageFailure("unknown_command", "the command is not recognized; run 'reviewer help' for usage")))
+		return commandInvalid("", usageFailure("unknown_command", "the command is not recognized; run 'reviewer help' for usage"))
 	}
+	return 0
 }
 
 func usage(w io.Writer) {
@@ -604,6 +610,7 @@ func runCloudStage(args []string) int {
 		return 2
 	}
 	raw, err := cloudstage.RequestFromEnv()
+	defer telemetry.StartTaskResources(args[0], cloudstage.StageLogAttrs(raw)...)()
 	if err != nil {
 		slog.Error("stage_request_invalid", append([]any{"stage", args[0]}, failureAttrs(err)...)...)
 		return 2
