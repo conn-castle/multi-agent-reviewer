@@ -238,6 +238,8 @@ test("packages browser metadata and matching checksums without public CLI archiv
   assert.equal(bundle.version, "v1.2.3");
   assert.deepEqual(bundle.images, valid);
   assert.ok(bundle.assets_template.Resources, "assets template");
+  const schema = fs.readFileSync(fileURLToPath(new URL("../internal/postgres/schema.sql", import.meta.url)));
+  assert.equal(bundle.schema, createHash("sha256").update(schema).digest("hex"), "release declares its history schema");
   for (const name of ["assets_template", "application_template", "bootstrap_template", "lifecycle_template"]) {
     const template = bundle[name];
     assert.deepEqual(template.Parameters.ReleaseID, {Type: "String", AllowedPattern: "[a-f0-9]{64}"}, name);
@@ -299,7 +301,7 @@ test("packages browser metadata and matching checksums without public CLI archiv
   const browserOut = path.join(result.outDir, "browser");
   const browser = spawnSync("timeout", ["-k", "30s", "180s", "go", "run", "./cmd/package-browser-release", "--worker",result.worker, "--release", path.join(result.outDir, "release.json"), "--out", browserOut], { encoding: "utf8", timeout: 220_000 });
   assert.equal(browser.status, 0, browser.stderr);
-  assert.deepEqual(fs.readdirSync(browserOut).sort(), ["compatibility.json", "manifest.json", "release.json", "worker"]);
+  assert.deepEqual(fs.readdirSync(browserOut).sort(), ["manifest.json", "release.json", "worker"]);
   assert.deepEqual(fs.readFileSync(path.join(browserOut, "release.json")), fs.readFileSync(path.join(result.outDir, "release.json")));
   const distribution = JSON.parse(fs.readFileSync(path.join(browserOut,"manifest.json"),"utf8"));
   assert.equal(distribution.installer_interface,5);
@@ -378,7 +380,7 @@ test("installer can create, use and clean up the asset notification role within 
 
 for(const [description,roles,actions] of [
  ["creates and cleans up truncated lifecycle roles",[
-  "MultiAgentReviewerLifecyc-ConfigurationCopyRole00DD-LF2Eh6PoJ8TP",
+  "MultiAgentReviewerLifecyc-PhaseWorkerRole8D1F0A2B-LF2Eh6PoJ8TP",
   "MultiAgentReviewerLifecyc-BackupServiceRole3CD57978-2sIyyrCd2lnG",
   "MultiAgentReviewerLifecycle-ReplayRoleD94AFF0C-geaw4UOSxNE6",
   "MultiAgentReviewerLifecycle-WorkflowRole21EC4257-fgHFbVVHkGlW",
@@ -386,7 +388,7 @@ for(const [description,roles,actions] of [
   "iam:AttachRolePolicy","iam:DetachRolePolicy","iam:ListAttachedRolePolicies",
   "iam:PutRolePolicy","iam:GetRolePolicy","iam:ListRolePolicies","iam:DeleteRolePolicy","iam:DeleteRole"]],
  ["updates lifecycle role settings",[
-  "MultiAgentReviewerLifecyc-ConfigurationCopyRole00DD-LF2Eh6PoJ8TP",
+  "MultiAgentReviewerLifecyc-PhaseWorkerRole8D1F0A2B-LF2Eh6PoJ8TP",
   "MultiAgentReviewerLifecyc-BackupServiceRole3CD57978-2sIyyrCd2lnG",
   "MultiAgentReviewerLifecycle-ReplayRoleD94AFF0C-geaw4UOSxNE6",
   "MultiAgentReviewerLifecycle-WorkflowRole21EC4257-fgHFbVVHkGlW",

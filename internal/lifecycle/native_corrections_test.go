@@ -13,8 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,17 +21,13 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/codebuild"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
-	"github.com/aws/aws-sdk-go-v2/service/rds"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go/middleware"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
-	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -71,85 +65,6 @@ func TestAsyncLambdaRetryHasIndependentWriterLifetime(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatal("retry did not reach durable work")
-	}
-}
-
-func TestReconcileVerificationUsesExactRetainedTargetLaunch(t *testing.T) {
-	for _, kind := range []string{"verify", "efs-verify"} {
-		t.Run(kind, func(t *testing.T) {
-			store, _ := localStore(t)
-			ctx := context.Background()
-			a := &AWS{Store: store, Config: syntheticConfig(""), Cache: memoryRecovery()}
-			cluster := "MultiAgentReviewer-fixture"
-			definition := "arn:aws:ecs:us-east-1:111122223333:task-definition/target-" + kind + ":2"
-			token := strings.Repeat("c", 64)
-			arn := "arn:aws:ecs:us-east-1:111122223333:task/" + cluster + "/target"
-			receipt := NativeReceipt{ARN: arn, Cluster: clusterARN("us-east-1", a.Cache.Account, cluster), Definition: definition, StartedBy: token[:36], Status: "STOPPED", Succeeded: true}
-			if err := a.retainNative(ctx, receipt); err != nil {
-				t.Fatal(err)
-			}
-			key := kind + "/1"
-			request := &ecs.RunTaskInput{Cluster: aws.String(cluster), TaskDefinition: aws.String(definition), ClientToken: aws.String(token)}
-			o := &Operation{ID: strings.Repeat("e", 64), Native: map[string]string{"sql-request/" + key: token, "sql-input/" + key: string(mustJSON(request))}}
-			oldTask := SQLTask{Cluster: cluster, Definition: strings.TrimSuffix(definition, ":2") + ":1"}
-			if _, err := a.Cache.Write(ctx, sourceKey(o), SourceInventory{SQL: oldTask, EFS: oldTask}); err != nil {
-				t.Fatal(err)
-			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"taskArns":[]}`) }))
-			defer server.Close()
-			a.ECS = ecs.NewFromConfig(syntheticConfig(server.URL))
-			// Source inventory retains revision1, but Verify launched revision2.
-			// Only that exact target launch can find the retained terminal receipt.
-			if done, err := a.Reconcile(ctx, o); err != nil || !done {
-				t.Fatalf("target task was not reconciled: %v %v", done, err)
-			}
-			if o.Native["sql-arn/"+key] != arn || o.Native["sql-ended/"+key] != "true" {
-				t.Fatalf("missing exact terminal binding: %+v", o.Native)
-			}
-			o.Native["sql-request/"+key] = strings.Repeat("d", 64)
-			delete(o.Native, "sql-arn/"+key)
-			if _, err := a.Reconcile(ctx, o); err == nil {
-				t.Fatal("mismatched retained client token accepted")
-			}
-		})
-	}
-}
-func memoryRecovery() Cache {
-	return Cache{API: &encryptedCache{objects: map[string]encryptedObject{}}, Bucket: "recovery", Account: "111122223333", KeyARN: "fixture-key"}
-}
-
-func TestSQLReentryFindsRetainedTargetInsteadOfChangedCaller(t *testing.T) {
-	for _, mode := range []string{"verify", "efs-verify"} {
-		t.Run(mode, func(t *testing.T) {
-			store, _ := localStore(t)
-			ctx := context.Background()
-			a := &AWS{Store: store, Cache: memoryRecovery(), Config: syntheticConfig("")}
-			cluster := "MultiAgentReviewer-fixture"
-			definition := "arn:aws:ecs:us-east-1:111122223333:task-definition/target:2"
-			token := strings.Repeat("c", 64)
-			arn := "arn:aws:ecs:us-east-1:111122223333:task/" + cluster + "/target"
-			if err := a.retainNative(ctx, NativeReceipt{ARN: arn, Cluster: clusterARN("us-east-1", a.Cache.Account, cluster), Definition: definition, StartedBy: token[:36], Status: "STOPPED", Succeeded: true}); err != nil {
-				t.Fatal(err)
-			}
-			before, _ := store.Read(ctx)
-			next := before
-			key := mode + "/1"
-			next.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "owned", Phase: "verify", Attempt: 1, Native: map[string]string{"sql-request/" + key: token, "sql-input/" + key: string(mustJSON(&ecs.RunTaskInput{Cluster: aws.String(cluster), TaskDefinition: aws.String(definition), ClientToken: aws.String(token)}))}}
-			if err := store.Save(ctx, before, next); err != nil {
-				t.Fatal(err)
-			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"taskArns":[]}`) }))
-			defer server.Close()
-			a.ECS = ecs.NewFromConfig(syntheticConfig(server.URL))
-			current, _ := store.Read(ctx)
-			if _, _, err := a.sql(ctx, current.Operation, SQLTask{Cluster: cluster, Definition: strings.TrimSuffix(definition, ":2") + ":1"}, mode); err != nil {
-				t.Fatal(err)
-			}
-			saved, _ := store.Read(ctx)
-			if saved.Operation.Native["sql-arn/"+key] != arn {
-				t.Fatal("SQL re-entry lost exact target receipt")
-			}
-		})
 	}
 }
 
@@ -193,42 +108,6 @@ func TestSummaryRespectsCallerBudgetAndKeepsBackgroundCatalogBudget(t *testing.T
 	}
 }
 
-func TestNativeAuroraSnapshotUsesLegalIdentityAndPreservesFullOperation(t *testing.T) {
-	var created string
-	operation := strings.Repeat("a", 64)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		switch r.Form.Get("Action") {
-		case "DescribeDBClusterSnapshots":
-			w.WriteHeader(404)
-			fmt.Fprint(w, `<ErrorResponse><Error><Type>Sender</Type><Code>DBClusterSnapshotNotFoundFault</Code><Message>synthetic missing snapshot</Message></Error><RequestId>test</RequestId></ErrorResponse>`)
-		case "CreateDBClusterSnapshot":
-			created = r.Form.Get("DBClusterSnapshotIdentifier")
-			if len(created) > 63 || !regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9-]*$`).MatchString(created) {
-				t.Errorf("RDS rejected production identifier %q", created)
-				w.WriteHeader(400)
-				return
-			}
-			if r.Form.Get("Tags.Tag.2.Value") != operation {
-				t.Errorf("full operation tag missing: %v", r.Form)
-			}
-			fmt.Fprint(w, `<CreateDBClusterSnapshotResponse><CreateDBClusterSnapshotResult><DBClusterSnapshot/></CreateDBClusterSnapshotResult></CreateDBClusterSnapshotResponse>`)
-		default:
-			t.Errorf("unexpected RDS action %q", r.Form.Get("Action"))
-			w.WriteHeader(400)
-		}
-	}))
-	defer server.Close()
-	m := Backup{ID: strings.Repeat("b", 64), Operation: operation, Resources: []BackupResource{{Kind: "aurora", Name: "history-cluster"}}}
-	b := Backups{RDS: rds.NewFromConfig(syntheticConfig(server.URL))}
-	if done, e := b.Step(context.Background(), &m, 0); e != nil || done {
-		t.Fatalf("snapshot launch %v %v", done, e)
-	}
-	if created == "" || m.Resources[0].Job != created {
-		t.Fatal("native snapshot identity not retained for resume/expiry")
-	}
-}
-
 func TestNativeDrainUsesRetainedTaskAndExecutionReceiptsAfterNativeRetention(t *testing.T) {
 	store, _ := localStore(t)
 	ctx := context.Background()
@@ -250,7 +129,7 @@ func TestNativeDrainUsesRetainedTaskAndExecutionReceiptsAfterNativeRetention(t *
 	}))
 	defer server.Close()
 	cfg := syntheticConfig(server.URL)
-	a := &AWS{Config: cfg, Store: store, Cache: memoryRecovery(), ECS: ecs.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg)}
+	a := &AWS{Config: cfg, Store: store, Cache: Cache{Account: "111122223333"}, ECS: ecs.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg)}
 	token := strings.Repeat("d", 64)
 	cluster := "arn:aws:ecs:us-east-1:111122223333:cluster/fixture"
 	definition := "arn:aws:ecs:us-east-1:111122223333:task-definition/auth:1"
@@ -277,8 +156,7 @@ func TestNativeDrainUsesRetainedTaskAndExecutionReceiptsAfterNativeRetention(t *
 		t.Fatal(e)
 	}
 	t.Setenv("MAR_LIFECYCLE_CLUSTER", cluster)
-	st, _ := store.Read(ctx)
-	if done, e := a.Drain(ctx, st); e != nil || !done {
+	if done, e := a.Drain(ctx); e != nil || !done {
 		t.Fatalf("durable drain %v %v", done, e)
 	}
 	if calls.Load() != 0 {
@@ -294,7 +172,7 @@ func TestNativeDrainUsesRetainedTaskAndExecutionReceiptsAfterNativeRetention(t *
 	}
 	calls.Store(0)
 	missing.Store(true)
-	if done, e := a.Drain(ctx, st); e == nil || done {
+	if done, e := a.Drain(ctx); e == nil || done {
 		t.Fatal("missing native work without receipt authorized drain")
 	}
 }
@@ -335,124 +213,6 @@ func TestReplayPendingAndPoisonRequestsDoNotStarveOtherPRsAndManualSurvives(t *t
 	// Repeated automatic delivery still matches its original immutable identity.
 	if e = store.Accept(ctx, Intent{RepositoryID: 3, Repository: "owner/repo", Pull: 1, InstallationID: 3, SenderID: 88, Delivery: "automatic-latest", Kind: "automatic"}); e != nil {
 		t.Fatal(e)
-	}
-}
-
-func TestNativeInventoryProcessesLargeCorpusInOneBoundedHelperAndResumesCheckpoint(t *testing.T) {
-	store, _ := localStore(t)
-	const count = 23050
-	var listings, objects atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Has("versions") {
-			listings.Add(1)
-			start, _ := strconv.Atoi(r.URL.Query().Get("key-marker"))
-			end := min(start+1000, count)
-			w.Header().Set("Content-Type", "application/xml")
-			fmt.Fprintf(w, `<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>%t</IsTruncated>`, end < count)
-			if end < count {
-				fmt.Fprintf(w, "<NextKeyMarker>%d</NextKeyMarker><NextVersionIdMarker>next</NextVersionIdMarker>", end)
-			}
-			for i := start; i < end; i++ {
-				fmt.Fprintf(w, `<Version><Key>object-%05d</Key><VersionId>version-%05d</VersionId><LastModified>2026-10-01T00:00:00Z</LastModified><ETag>etag</ETag><Size>1</Size></Version>`, i, i)
-			}
-			fmt.Fprint(w, "</ListVersionsResult>")
-			return
-		}
-		objects.Add(1)
-		fmt.Fprint(w, "x")
-	}))
-	defer server.Close()
-	cfg := syntheticConfig(server.URL)
-	a := &AWS{Store: store, Cache: memoryRecovery(), S3: s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true })}
-	o := &Operation{ID: strings.Repeat("e", 64), Backup: &Backup{ID: strings.Repeat("f", 64)}}
-	proof, e := a.inventoryBatch(context.Background(), "history", InventoryPage{}, o)
-	if e != nil || !proof.Finished || proof.Page != 23 || objects.Load() != count {
-		t.Fatalf("large inventory incomplete: page=%d objects=%d error=%v", proof.Page, objects.Load(), e)
-	}
-	before := listings.Load()
-	proof, e = a.inventoryBatch(context.Background(), "history", InventoryPage{}, o)
-	if e != nil || !proof.Finished || listings.Load() != before {
-		t.Fatalf("retry discarded completed backup pages: %v listings=%d", e, listings.Load())
-	}
-}
-
-func TestPlanningCompletionAndVendorFailureRemainCancelableUntilNativeMutation(t *testing.T) {
-	store, _ := localStore(t)
-	ctx := context.Background()
-	before, _ := store.Read(ctx)
-	after := before
-	after.AdmissionOpen = false
-	after.WritersOpen = false
-	after.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "owned-execution", Phase: "plan", Native: map[string]string{}, Hold: true, PreviousAdmission: true, PreviousWriters: true}
-	if e := store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
-	native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}}
-	c := Controller{Store: store, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
-	tasks := boundedTasks{plan: func(ctx context.Context, o *Operation) (bool, error) { o.PlanHash = "inspected"; return true, nil }}
-	if _, e := (Worker{Controller: c, Tasks: tasks}).Tick(ctx, Tick{Operation: after.Operation.ID, Execution: after.Operation.Execution}); e != nil {
-		t.Fatal(e)
-	}
-	saved, _ := store.Read(ctx)
-	if saved.Operation.Phase != "apply" || saved.Operation.ApplyStarted {
-		t.Fatal("planning closed cancellation before native effects")
-	}
-	// Real native Apply checks catalog before it can submit a build. No catalog
-	// exists in this fixture; failure must not commit the first release mutation.
-	a := &AWS{Store: store}
-	if _, e := a.Apply(ctx, saved.Operation); e == nil || saved.Operation.ApplyStarted {
-		t.Fatalf("pre-mutation catalog refusal committed apply: %v", e)
-	}
-	if e := c.Action(ctx, 1, saved.Revision, "cancel"); e != nil {
-		t.Fatalf("safe cancellation was refused: %v", e)
-	}
-	// The same before-effect save rejects a stale task after cancel wins.
-	saved.Operation.ApplyStarted = true
-	if e := a.saveEffect(ctx, saved.Operation); !errors.Is(e, ErrStale) {
-		t.Fatalf("stale mutator defeated cancellation: %v", e)
-	}
-}
-
-func TestPlanRetryReinspectsFreshPlansAndBackupRetryKeepsCompletedCopies(t *testing.T) {
-	for _, phase := range []string{"plan_failed", "backup_failed"} {
-		t.Run(phase, func(t *testing.T) {
-			store, _ := localStore(t)
-			ctx := context.Background()
-			before, _ := store.Read(ctx)
-			native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}}
-			c := Controller{Store: store, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
-			target := fixtureCandidate()
-			id := strings.Repeat("e", 64)
-			if e := c.Start(ctx, 1, Readiness(before, target), target, id); e != nil {
-				t.Fatal(e)
-			}
-			before, _ = store.Read(ctx)
-			after := before
-			after.Operation.Phase = phase
-			after.Operation.Backup = &Backup{ID: "same-backup", Resources: []BackupResource{{Kind: "s3", Status: "COMPLETED", Copy: "same-copy"}}}
-			after.Operation.Native["plan-prepared"] = "failed-plan"
-			after.Operation.Native["plan-inspected"] = "failed-inspection"
-			after.Operation.PlanHash = "failed-hash"
-			if e := store.Save(ctx, before, after); e != nil {
-				t.Fatal(e)
-			}
-			native.executions[after.Operation.Execution].Status = "SUCCEEDED"
-			before, _ = store.Read(ctx)
-			action := "retry-plan"
-			if phase == "backup_failed" {
-				action = "retry-backup"
-			}
-			if e := c.Action(ctx, 1, before.Revision, action); e != nil {
-				t.Fatal(e)
-			}
-			saved, _ := store.Read(ctx)
-			if saved.Operation.Backup == nil || saved.Operation.Backup.ID != "same-backup" || saved.Operation.Backup.Resources[0].Copy != "same-copy" {
-				t.Fatal("retry discarded completed independent copies")
-			}
-			if phase == "plan_failed" && (saved.Operation.Phase != "plan" || saved.Operation.Native["plan-prepared"] != "" || saved.Operation.Native["plan-inspected"] != "" || saved.Operation.PlanHash != "") {
-				t.Fatal("preparation retry reused consumed or failed plans")
-			}
-		})
 	}
 }
 
@@ -524,33 +284,6 @@ func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(
 	}
 }
 
-func TestNativePartialApplyUsesPinnedTargetWithoutVendorCatalog(t *testing.T) {
-	store, _ := localStore(t)
-	ctx := context.Background()
-	before, _ := store.Read(ctx)
-	after := before
-	after.AdmissionOpen = false
-	after.WritersOpen = false
-	key := "image-" + install.Targets[0] + "/1"
-	after.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "owned", Phase: "apply", Attempt: 1, ApplyStarted: true, Hold: true, Native: map[string]string{"build-id/" + key: "existing-native-build"}}
-	if e := store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.Header.Get("X-Amz-Target"), "BatchGetBuilds") {
-			t.Errorf("unexpected native call %s", r.Header.Get("X-Amz-Target"))
-		}
-		calls.Add(1)
-		fmt.Fprint(w, `{"builds":[{"id":"existing-native-build","buildComplete":false}]}`)
-	}))
-	defer server.Close()
-	a := &AWS{Store: store, Cache: memoryRecovery(), Build: codebuild.NewFromConfig(syntheticConfig(server.URL))}
-	if done, e := a.Apply(ctx, after.Operation); e != nil || done || calls.Load() != 1 {
-		t.Fatalf("partial apply consulted vendor or lost native continuation: %v %v calls=%d", done, e, calls.Load())
-	}
-}
-
 func TestHostedPreparationFailureDoesNotRegisterAnExecutionThatNeverLaunched(t *testing.T) {
 	store, api := localStore(t)
 	var calls atomic.Int32
@@ -586,46 +319,6 @@ func TestReplayResumesAfterTheLastAttemptWhenAnInvocationIsInterrupted(t *testin
 	e = store.Replay(context.Background(), func(_ context.Context, i Intent) error { visited = append(visited, i.RepositoryID); return nil })
 	if e != nil || len(visited) != 3 || visited[0] != 2 {
 		t.Fatalf("an interrupted first request starved later requests across invocations: %v %v", visited, e)
-	}
-}
-
-func TestObservedBuildTerminationSurvivesNativeRetentionButPayloadAloneDoesNot(t *testing.T) {
-	store, _ := localStore(t)
-	ctx := context.Background()
-	before, _ := store.Read(ctx)
-	after := before
-	after.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "owned", Phase: "backup", Attempt: 1, Native: map[string]string{"build-id/inventory-0/1": "retained-build"}}
-	if e := store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
-	cache := memoryRecovery()
-	key := "operations/" + after.Operation.ID + "/build/inventory-0/1.json"
-	if _, e := cache.Write(ctx, key, map[string]bool{"finished": true}); e != nil {
-		t.Fatal(e)
-	}
-	var calls atomic.Int32
-	var running atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		fmt.Fprintf(w, `{"builds":[{"id":"retained-build","buildComplete":%t,"buildStatus":"SUCCEEDED"}]}`, !running.Load())
-	}))
-	defer server.Close()
-	a := &AWS{Store: store, Cache: cache, Build: codebuild.NewFromConfig(syntheticConfig(server.URL))}
-	if done, _, e := a.build(ctx, after.Operation, "inventory-0"); e != nil || !done {
-		t.Fatalf("native terminal receipt failed: %v %v", done, e)
-	}
-	if e := a.saveEffect(ctx, after.Operation); e != nil {
-		t.Fatal(e)
-	}
-	saved, _ := store.Read(ctx)
-	count := calls.Load()
-	if done, _, e := a.build(ctx, saved.Operation, "inventory-0"); e != nil || !done || calls.Load() != count {
-		t.Fatal("durably observed successful termination required old native build history")
-	}
-	delete(saved.Operation.Native, "build-status/inventory-0/1")
-	running.Store(true)
-	if done, _, e := a.build(ctx, saved.Operation, "inventory-0"); e != nil || done || calls.Load() != count+1 {
-		t.Fatal("a helper payload alone was treated as native shutdown proof")
 	}
 }
 

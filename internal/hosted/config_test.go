@@ -3,7 +3,6 @@ package hosted
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 
@@ -78,7 +77,7 @@ func TestLoadOutputsValid(t *testing.T) {
 	if outputs.StateMachineArn != "arn:sm" || outputs.FixtureStateMachineArn != "arn:fix" || outputs.Bucket != "test-bucket" {
 		t.Fatalf("unexpected outputs: %+v", outputs)
 	}
-	if outputs.LifecycleTable != "" || outputs.LifecycleFixtureDefinitions != nil {
+	if outputs.LifecycleTable != "" {
 		t.Fatalf("unexpected optional lifecycle configuration: %+v", outputs)
 	}
 }
@@ -90,11 +89,7 @@ func TestLoadOutputsRetainsLifecycleConfiguration(t *testing.T) {
 		"bucket":"mar-artifacts-123456789012",
 		"githubAppId":4697897,
 		"githubInstallationId":"156094796",
-		"lifecycleTable":"mar-lifecycle",
-		"lifecycleFixtureDefinitions":[
-			"arn:aws:ecs:us-east-1:123456789012:task-definition:mar-fixture-head:12",
-			"arn:aws:ecs:us-east-1:123456789012:task-definition:mar-fixture-base:9"
-		]
+		"lifecycleTable":"mar-lifecycle"
 	}`
 	outputs, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(jsonVal)})
 	if err != nil {
@@ -102,13 +97,6 @@ func TestLoadOutputsRetainsLifecycleConfiguration(t *testing.T) {
 	}
 	if outputs.LifecycleTable != "mar-lifecycle" {
 		t.Errorf("LifecycleTable = %q, want mar-lifecycle", outputs.LifecycleTable)
-	}
-	wantDefinitions := []string{
-		"arn:aws:ecs:us-east-1:123456789012:task-definition:mar-fixture-head:12",
-		"arn:aws:ecs:us-east-1:123456789012:task-definition:mar-fixture-base:9",
-	}
-	if !slices.Equal(outputs.LifecycleFixtureDefinitions, wantDefinitions) {
-		t.Errorf("LifecycleFixtureDefinitions = %v, want %v", outputs.LifecycleFixtureDefinitions, wantDefinitions)
 	}
 }
 

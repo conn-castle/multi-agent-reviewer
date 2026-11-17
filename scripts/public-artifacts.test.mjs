@@ -21,10 +21,6 @@ fs.mkdirSync(scratchRoot, { recursive: true });
 const scratch = fs.mkdtempSync(
   path.join(scratchRoot, "public-artifacts-test-"),
 );
-const helper = process.env.MAR_PUBLIC_ARTIFACT_HELPER;
-const helperSkip = helper
-  ? false
-  : "Extra operator binding requires explicit MAR_PUBLIC_ARTIFACT_HELPER; tracked product coverage executes normally";
 const env = {
   ...process.env,
   TAG: "v1.2.3",
@@ -35,9 +31,7 @@ const env = {
   GITHUB_RUN_ATTEMPT: "1",
 };
 const digest = "sha256:" + "a".repeat(64),
-  bundle = "b".repeat(64),
-  schema = "9".repeat(64),
-  components = ["aurora", "dynamodb", "efs", "s3", "configuration"];
+  bundle = "b".repeat(64);
 const pin = (raw) => ({ sha256: sha256(raw), bytes: raw.length });
 const encode = (v) => Buffer.from(JSON.stringify(v, null, 2) + "\n");
 function stack() {
@@ -91,20 +85,6 @@ function fixture() {
       ),
       images: { management: "public.ecr.aws/fixture/mar/management@" + digest },
     });
-  const side = {
-    protocol: "mar-lifecycle/1",
-    bundle_id: bundle,
-    release_sha256: sha256(release),
-    worker_sha256: sha256(worker),
-    controller_digest: digest,
-    sources: null,
-    source_schema: schema,
-    target_schema: schema,
-    additive_only: true,
-    restore: null,
-    withdrawn: false,
-    notes: "No qualification supplied.",
-  };
   const manifest = {
     version: env.TAG,
     release_id: bundle,
@@ -118,7 +98,6 @@ function fixture() {
     worker,
     "release.json": release,
     "manifest.json": encode(manifest),
-    "compatibility.json": encode(side),
   }))
     fs.writeFileSync(path.join(browser, n), raw);
   const checksums = path.join(directory, "checksums.txt");
@@ -137,7 +116,6 @@ function fixture() {
     pkg,
     worker,
     release,
-    side,
     manifest,
     options: {
       mode: "release",
@@ -230,14 +208,13 @@ function transport(mode = "create") {
       ContentRange: `bytes 0-${raw.length - 1}/${raw.length}`,
     };
   };
-  const read = async (url, ref, { captureLimit = 0 } = {}) => {
+  const read = async (url, ref) => {
     publicCalls.push(url);
     assert.ok(url.startsWith("https://d123fixture.cloudfront.net/"));
     assert.deepEqual(pin(objects.get(new URL(url).pathname.slice(1))), {
       sha256: ref.sha256,
       bytes: ref.bytes,
     });
-    if (captureLimit) return objects.get(new URL(url).pathname.slice(1));
   };
   return { aws, read, sleep: async () => {}, objects, calls, publicCalls };
 }
@@ -435,8 +412,8 @@ test("actual publisher verifies conditional creation, exact reuse, races and com
       io = transport(mode),
       result = await publishArtifacts(f.options, io);
     assert.equal(result.receipt.status, "complete");
-    assert.equal(io.objects.size, 10);
-    assert.equal(io.publicCalls.length, 10);
+    assert.equal(io.objects.size, 9);
+    assert.equal(io.publicCalls.length, 9);
     assert.equal(io.calls[0].args[0], "sts");
     assert.equal(io.calls[1].args[0], "cloudformation");
     assert.deepEqual(result.receipt.published.worker, {
@@ -466,7 +443,7 @@ test("actual publisher verifies conditional creation, exact reuse, races and com
       ),
     );
     const puts = io.calls.filter((c) => c.args[1] === "put-object");
-    assert.equal(puts.length, mode === "lost" ? 20 : mode === "409" ? 11 : 10);
+    assert.equal(puts.length, mode === "lost" ? 18 : mode === "409" ? 10 : 9);
     if (mode === "reuse" || mode === "lost")
       assert.ok(
         result.receipt.objects.every((o) =>
@@ -549,246 +526,6 @@ test("source/mode/hash/size/path failures precede data AWS and wrong account/rol
       io = transport(mode);
     await assert.rejects(publishArtifacts(f.options, io));
     assert.equal(io.calls.filter((c) => c.args[0] === "s3api").length, 0);
-  }
-});
-function summary(f) {
-  return {
-    schema: "mar-qualification-public-summary/1",
-    classification: "public-qualification-summary",
-    protocol: "mar-lifecycle/1",
-    component: "aurora",
-    source_bundle_id: "d".repeat(64),
-    bundle_id: bundle,
-    release_sha256: sha256(f.release),
-    worker_sha256: sha256(f.worker),
-    source_schema: schema,
-    completed: "2026-10-31T12:00:00Z",
-    counts: { native_resources: 1, private_artifacts: 1, restored_records: 2 },
-    checks: Object.fromEntries(
-      [
-        "native_identity_and_completion",
-        "independent_encrypted_copy",
-        "actual_content_reconciled",
-        "canonical_canaries_reconciled",
-        "exact_release_worker_source_schema",
-      ].map((k) => [k, true]),
-    ),
-    private_evidence_commitments: [{ sha256: "e".repeat(64), bytes: 42 }],
-  };
-}
-function classified(f, value, classification) {
-  const raw = encode(value),
-    file = path.join(f.directory, "projected.json");
-  fs.writeFileSync(file, raw, { mode: 0o600 });
-  const entry = {
-    classification,
-    artifact: "projected.json",
-    ...pin(raw),
-    url: null,
-  };
-  const manifest = path.join(f.directory, "publication.json");
-  fs.writeFileSync(
-    manifest,
-    encode({ schema: "mar-qualification-publication/1", artifacts: [entry] }),
-    { mode: 0o600 },
-  );
-  return {
-    ...f.options,
-    mode: "qualification",
-    profile: "multi-agent-reviewer-prod-sso",
-    root: f.directory,
-    manifest,
-  };
-}
-// Pins are derived from the exact preceding public bytes, like the actual
-// helper's three-stage publication. No fake 42-byte links can qualify a sidecar.
-function qualificationChain(
-  f,
-  {
-    summaryChange = () => {},
-    evidenceChange = () => {},
-    sideChange = () => {},
-  } = {},
-) {
-  const objects = new Map(),
-    summaries = [],
-    evidence = [];
-  const ref = (value, name) => {
-    const raw = encode(value),
-      p = pin(raw),
-      key = `qualification/${bundle}/${p.sha256}/${name}`;
-    objects.set(key, raw);
-    return { url: `https://d123fixture.cloudfront.net/${key}`, ...p };
-  };
-  const restore = components.map((component) => {
-    const value = { ...summary(f), component };
-    summaryChange(value);
-    summaries.push(value);
-    const e = {
-      protocol: "mar-lifecycle/1",
-      component,
-      bundle_id: bundle,
-      release_sha256: sha256(f.release),
-      worker_sha256: sha256(f.worker),
-      source_schema: schema,
-      real_aws: true,
-      all_versions: component === "s3",
-      failed_objects: 0,
-      fixture_reads: true,
-      completed: value.completed,
-      artifacts: [ref(value, component + "-summary.json")],
-    };
-    evidenceChange(e);
-    evidence.push(e);
-    const r = ref(e, component + "-evidence.json");
-    return {
-      component,
-      protocol: "mar-lifecycle/1",
-      schema,
-      evidence_sha256: r.sha256,
-      evidence_bytes: r.bytes,
-      evidence_url: r.url,
-      qualified_at: "2026-10-31T12:00:00Z",
-      real_aws: true,
-      all_versions: component === "s3",
-      failed_objects: 0,
-      fixture_reads: true,
-    };
-  });
-  const side = {
-    ...f.side,
-    sources: ["d".repeat(64)],
-    notes: "Synthetic test fixture only.",
-    restore,
-  };
-  sideChange(side);
-  return { objects, summaries, evidence, side };
-}
-test("classified summary publication keeps private provenance out of integration maps", async (t) => {
-  const f = fixture(),
-    value = summary(f),
-    options = classified(f, value, "public-qualification-summary");
-  const io = transport("sso"),
-    result = await publishArtifacts(options, io);
-  assert.equal(io.objects.size, 1);
-  assert.ok([...io.objects.keys()][0].startsWith(`qualification/${bundle}/`));
-  const map = JSON.parse(
-    fs.readFileSync(path.join(result.directory, "publications.json")),
-  );
-  assert.deepEqual(Object.keys(map), [sha256(encode(value))]);
-  assert.deepEqual(Object.keys(map[sha256(encode(value))]).sort(), [
-    "bytes",
-    "sha256",
-    "url",
-  ]);
-  assert.doesNotMatch(
-    fs.readFileSync(path.join(result.directory, "publications.json"), "utf8"),
-    /555566667777|VersionId|stack|fixture-artifact-bucket/,
-  );
-  await t.test(
-    "actual local qualification helper validates original and hydrated classification interface",
-    {
-      skip: helperSkip,
-    },
-    () => {
-      const python = spawnSync(
-        "timeout",
-        [
-          "-k",
-          "5s",
-          "20s",
-          "python3",
-          "-B",
-          "-c",
-          "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); import public_projection as p; import json; p.validate(json.load(open(sys.argv[2]))); print(p.checked_publications(sys.argv[3],Path(sys.argv[4])))",
-          helper,
-          path.join(f.directory, "projected.json"),
-          options.manifest,
-          f.directory,
-        ],
-        {
-          encoding: "utf8",
-          timeout: 26000,
-          env: {
-            ...process.env,
-            PYTHONDONTWRITEBYTECODE: "1",
-            PYTHONPYCACHEPREFIX: path.join(scratch, "python-cache"),
-          },
-        },
-      );
-      assert.equal(python.status, 0, python.stderr);
-      const hydrated = path.join(
-        result.directory,
-        "classified-publications.json",
-      );
-      const checked = spawnSync(
-        "timeout",
-        [
-          "-k",
-          "5s",
-          "20s",
-          "python3",
-          "-B",
-          "-c",
-          "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); import public_projection as p; p.checked_publications(sys.argv[2],Path(sys.argv[3]))",
-          helper,
-          hydrated,
-          f.directory,
-        ],
-        {
-          encoding: "utf8",
-          timeout: 26000,
-          env: {
-            ...process.env,
-            PYTHONDONTWRITEBYTECODE: "1",
-            PYTHONPYCACHEPREFIX: path.join(scratch, "python-cache"),
-          },
-        },
-      );
-      assert.equal(checked.status, 0, checked.stderr);
-    },
-  );
-});
-test("qualification rejects raw/private fields, malformed references, unclassified paths and wrong profile before data calls", async () => {
-  for (const change of [
-    (f, v) => (v.account = "333344445555"),
-    (f, v) => (v.counts.password_sha256 = "a".repeat(64)),
-    (f, v) => (v.checks.actual_content_reconciled = false),
-    (f, v) =>
-      (v.private_evidence_commitments[0].secret_sha256 = "a".repeat(64)),
-    (f, v) => (v.component = "unknown"),
-  ]) {
-    const f = fixture(),
-      v = summary(f);
-    change(f, v);
-    const options = classified(f, v, "public-qualification-summary"),
-      io = transport("sso");
-    await assert.rejects(publishArtifacts(options, io));
-    assert.equal(io.calls.length, 0);
-  }
-  for (const change of [
-    (f, o) => (o.profile = "multi-agent-reviewer-dev-sso"),
-    (f, o) => (o.profile = "conn-castle-mar"),
-    (f, o) => (o.manifest = f.directory),
-    (f, o) => {
-      const m = JSON.parse(fs.readFileSync(o.manifest));
-      m.artifacts[0].artifact = "../outside.json";
-      fs.writeFileSync(o.manifest, encode(m));
-    },
-    (f, o) => {
-      fs.unlinkSync(path.join(f.directory, "projected.json"));
-      fs.symlinkSync(
-        path.join(f.directory, "browser/manifest.json"),
-        path.join(f.directory, "projected.json"),
-      );
-    },
-  ]) {
-    const f = fixture(),
-      o = classified(f, summary(f), "public-qualification-summary"),
-      io = transport("sso");
-    change(f, o);
-    await assert.rejects(publishArtifacts(o, io));
-    assert.equal(io.calls.length, 0);
   }
 });
 async function publicHTTPS(prefix, handler) {
@@ -1069,90 +806,6 @@ test("workflow isolates the environment reader session and preserves immutable a
       .uses.endsWith("@8e892652a41b1e9ca2f311aa8742dfd36271f739"),
   );
 });
-test("staged component evidence and later distinct sidecar preserve original worker/release and actual helper wire types", async (t) => {
-  const f = fixture();
-  const io = transport("sso");
-  const outputs = [];
-  const { summaries, evidence, side } = qualificationChain(f);
-  for (const value of summaries)
-    await publishArtifacts(
-      classified(f, value, "public-qualification-summary"),
-      io,
-    );
-  for (const [value, classification] of [
-    ...evidence.map((value) => [value, "public-evidence-manifest"]),
-    [side, "public-compatibility"],
-  ]) {
-    const options = classified(f, value, classification);
-    const result = await publishArtifacts(options, io);
-    outputs.push(result);
-    assert.equal(result.receipt.status, "complete");
-    assert.deepEqual(result.receipt.published, {});
-    assert.equal(
-      fs.readFileSync(path.join(f.pkg, "worker")).equals(f.worker),
-      true,
-    );
-    assert.equal(
-      fs.readFileSync(path.join(f.pkg, "release.json")).equals(f.release),
-      true,
-    );
-    await t.test(
-      "actual helper wire validation " + classification,
-      {
-        skip: helperSkip,
-      },
-      () => {
-        const checked = spawnSync(
-          "timeout",
-          [
-            "-k",
-            "5s",
-            "20s",
-            "python3",
-            "-B",
-            "-c",
-            "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); import public_projection as p; p.checked_publications(sys.argv[2],Path(sys.argv[3]))",
-            helper,
-            path.join(result.directory, "classified-publications.json"),
-            f.directory,
-          ],
-          {
-            encoding: "utf8",
-            timeout: 26000,
-            env: {
-              ...process.env,
-              PYTHONDONTWRITEBYTECODE: "1",
-              PYTHONPYCACHEPREFIX: path.join(scratch, "python-cache"),
-            },
-          },
-        );
-        assert.equal(checked.status, 0, checked.stderr);
-      },
-    );
-  }
-  assert.notEqual(
-    Object.values(outputs.at(-1).receipt.files)[0].sha256,
-    sha256(fs.readFileSync(path.join(f.pkg, "compatibility.json"))),
-  );
-  for (const change of [
-    (v) => v.restore.pop(),
-    (v) => (v.restore[0].real_aws = false),
-    (v) =>
-      (v.restore[0].evidence_url = "https://example.com/raw-account-history"),
-    (v) => v.sources.push("e".repeat(64)),
-    (v) => (v.notes = "secret token"),
-    (v) => (v.target_schema = "other"),
-    (v) => (v.worker_sha256 = "0".repeat(64)),
-  ]) {
-    const value = structuredClone(side);
-    change(value);
-    const calls = io.calls.length;
-    await assert.rejects(
-      publishArtifacts(classified(f, value, "public-compatibility"), io),
-    );
-    assert.equal(io.calls.length, calls);
-  }
-});
 test("public propagation retries are bounded, preserve S3 proof on failure and never repeat writes after public failure", async () => {
   for (const succeed of [true, false]) {
     const f = fixture(),
@@ -1166,10 +819,10 @@ test("public propagation retries are bounded, preserve S3 proof on failure and n
     if (succeed) {
       const result = await publishArtifacts(f.options, { ...io, read });
       assert.equal(result.receipt.status, "complete");
-      assert.equal(attempts, 13);
+      assert.equal(attempts, 12);
       assert.equal(
         io.calls.filter((c) => c.args[1] === "put-object").length,
-        10,
+        9,
       );
     } else {
       let failed;
@@ -1191,26 +844,6 @@ test("public propagation retries are bounded, preserve S3 proof on failure and n
       assert.equal(Object.keys(receipt.files).length, 0);
     }
   }
-});
-test("duplicate or shadowed JSON and wrong qualified source pins cannot smuggle private bytes", async () => {
-  const f = fixture(),
-    io = transport("sso"),
-    value = summary(f),
-    o = classified(f, value, "public-qualification-summary");
-  const raw = Buffer.from(
-    encode(value)
-      .toString()
-      .replace(
-        '"component": "aurora"',
-        '"component":"secret-private-text","component":"aurora"',
-      ),
-  );
-  fs.writeFileSync(path.join(f.directory, "projected.json"), raw);
-  const manifest = JSON.parse(fs.readFileSync(o.manifest));
-  Object.assign(manifest.artifacts[0], pin(raw));
-  fs.writeFileSync(o.manifest, encode(manifest));
-  await assert.rejects(publishArtifacts(o, io), /duplicate/);
-  assert.equal(io.calls.length, 0);
 });
 test("CLI parser refuses caller keys or arbitrary input directories before invoking an AWS executable", () => {
   const result = spawnSync(
@@ -1362,11 +995,11 @@ else if(a[0]==='s3api'&&a[1]==='put-object'){
       } else {
         assert.equal(
           puts.length,
-          mode === "reuse" ? 10 : mode === "put-exhaust" ? 30 : 20,
+          mode === "reuse" ? 9 : mode === "put-exhaust" ? 27 : 18,
         );
         assert.equal(
           gets.length,
-          ["get-drop", "get-503", "numeric-503"].includes(mode) ? 20 : 10,
+          ["get-drop", "get-503", "numeric-503"].includes(mode) ? 18 : 9,
         );
       }
       const outputs = gets.map((a) => a[a.indexOf("--region") - 1]);
@@ -1420,326 +1053,6 @@ test("original version cohort cannot be silently repinned by a later source even
     1,
   );
 });
-test("classified identity fields reject string coercion and trailing-newline pins before AWS", async () => {
-  for (const change of [
-    (v) => (v.source_bundle_id = [v.source_bundle_id]),
-    (v) => (v.source_bundle_id += "\n"),
-    (v) => (v.private_evidence_commitments[0].sha256 += "\n"),
-    (v) => (v.source_schema += "\n"),
-  ]) {
-    const f = fixture(),
-      v = summary(f),
-      io = transport("sso");
-    change(v);
-    await assert.rejects(
-      publishArtifacts(classified(f, v, "public-qualification-summary"), io),
-    );
-    assert.equal(io.calls.length, 0);
-  }
-  const f = fixture(),
-    io = transport();
-  await assert.rejects(
-    publishArtifacts(
-      {
-        ...f.options,
-        env: { ...env, TAG: env.TAG + "\n", GITHUB_REF: env.GITHUB_REF + "\n" },
-      },
-      io,
-    ),
-  );
-  assert.equal(io.calls.length, 0);
-});
-
-test("qualified sidecar uses actual HTTPS evidence/summary bytes and refuses wrong source, pins, privacy or transport before PUT", async (t) => {
-  let objects, requests, mode;
-  const { get, close } = await publicHTTPS(
-    "source-chain-https-",
-    (req, res) => {
-      requests.push(req.url);
-      assert.equal(req.headers["accept-encoding"], "identity");
-      assert.equal(req.headers.authorization, undefined);
-      assert.equal(req.headers.cookie, undefined);
-      const raw = objects.get(req.url.slice(1));
-      if (mode === "drop") {
-        req.socket.destroy();
-        return;
-      }
-      if (mode === "503" || !raw) {
-        res.writeHead(503);
-        res.end();
-        return;
-      }
-      if (mode === "redirect") {
-        res.writeHead(302, { Location: "https://example.com/private" });
-        res.end();
-        return;
-      }
-      res.setHeader("Content-Length", raw.length);
-      if (mode === "encoding") res.setHeader("Content-Encoding", "gzip");
-      res.end(mode === "corrupt" ? Buffer.alloc(raw.length, 42) : raw);
-    },
-  );
-  const changes = {
-    good: {},
-    "wrong synthetic source": {
-      summaryChange: (v) => {
-        if (v.component === "configuration")
-          v.source_bundle_id = "8".repeat(64);
-      },
-    },
-    "sidecar names unproven source": {
-      sideChange: (v) => (v.sources = ["8".repeat(64)]),
-    },
-    "missing summary source": {
-      summaryChange: (v) => {
-        delete v.source_bundle_id;
-      },
-    },
-    "wrong summary component": {
-      summaryChange: (v) => {
-        if (v.component === "s3") v.component = "efs";
-      },
-    },
-    "wrong summary target": {
-      summaryChange: (v) => (v.bundle_id = "8".repeat(64)),
-    },
-    "wrong summary release": {
-      summaryChange: (v) => (v.release_sha256 = "8".repeat(64)),
-    },
-    "wrong summary worker": {
-      summaryChange: (v) => (v.worker_sha256 = "8".repeat(64)),
-    },
-    "wrong summary schema": {
-      summaryChange: (v) => (v.source_schema = "8".repeat(64)),
-    },
-    "wrong evidence component": {
-      evidenceChange: (v) => {
-        if (v.component === "aurora") v.component = "efs";
-      },
-    },
-    "wrong evidence release": {
-      evidenceChange: (v) => (v.release_sha256 = "8".repeat(64)),
-    },
-    "wrong evidence target": {
-      evidenceChange: (v) => (v.bundle_id = "8".repeat(64)),
-    },
-    "wrong evidence worker": {
-      evidenceChange: (v) => (v.worker_sha256 = "8".repeat(64)),
-    },
-    "wrong evidence schema": {
-      evidenceChange: (v) => (v.source_schema = "8".repeat(64)),
-    },
-    "wrong completion": {
-      evidenceChange: (v) => (v.completed = "2026-10-31T12:00:01Z"),
-    },
-    "nested private counts": {
-      summaryChange: (v) => (v.counts.account_id = "333344445555"),
-    },
-    "nested private commitment": {
-      summaryChange: (v) =>
-        (v.private_evidence_commitments[0].password_sha256 = "8".repeat(64)),
-    },
-    "aliased checks": {
-      summaryChange: (v) =>
-        (v.checks = { [Object.keys(v.checks).sort().join(",")]: true }),
-    },
-    "summary URL normalization": {
-      evidenceChange: (v) =>
-        (v.artifacts[0].url = v.artifacts[0].url.replaceAll("/", "\\")),
-    },
-    "summary outside distribution": {
-      evidenceChange: (v) =>
-        (v.artifacts[0].url = v.artifacts[0].url.replace(
-          "d123fixture",
-          "dotherfixture",
-        )),
-    },
-    "summary outside target": {
-      evidenceChange: (v) =>
-        (v.artifacts[0].url = v.artifacts[0].url.replace(
-          bundle,
-          "8".repeat(64),
-        )),
-    },
-    "summary SHA mismatch": {
-      evidenceChange: (v) => (v.artifacts[0].sha256 = "8".repeat(64)),
-    },
-    "summary length mismatch": {
-      evidenceChange: (v) => v.artifacts[0].bytes++,
-    },
-    "summary over limit": {
-      evidenceChange: (v) => (v.artifacts[0].bytes = (8 << 20) + 1),
-    },
-    "evidence over limit": {
-      sideChange: (v) => (v.restore[0].evidence_bytes = (4 << 20) + 1),
-    },
-    "evidence raw URL alias": {
-      sideChange: (v) =>
-        (v.restore[0].evidence_url = v.restore[0].evidence_url
-          .replace("https://", "https:\\\\")
-          .replaceAll("/qualification/", "\\qualification\\")),
-    },
-    "evidence raw path normalization": {
-      sideChange: (v) =>
-        (v.restore[0].evidence_url = v.restore[0].evidence_url.replace(
-          "/qualification/",
-          "/ignored/../qualification/",
-        )),
-    },
-    "evidence outside distribution": {
-      sideChange: (v) =>
-        (v.restore[4].evidence_url = v.restore[4].evidence_url.replace(
-          "d123fixture",
-          "dotherfixture",
-        )),
-    },
-    "evidence outside target": {
-      sideChange: (v) =>
-        (v.restore[4].evidence_url = v.restore[4].evidence_url.replace(
-          bundle,
-          "8".repeat(64),
-        )),
-    },
-    "missing summary": {},
-    "missing evidence": {},
-    503: {},
-    drop: {},
-    redirect: {},
-    encoding: {},
-    corrupt: {},
-    "duplicate JSON": {},
-  };
-  try {
-    for (const [name, change] of Object.entries(changes))
-      await t.test(name, async () => {
-        const f = fixture(),
-          io = transport("sso"),
-          chain = qualificationChain(f, change);
-        objects = io.objects;
-        for (const [key, raw] of chain.objects) objects.set(key, raw);
-        if (name === "missing summary")
-          objects.delete(
-            [...objects.keys()].find((k) =>
-              k.endsWith("configuration-summary.json"),
-            ),
-          );
-        if (name === "missing evidence")
-          objects.delete(
-            [...objects.keys()].find((k) =>
-              k.endsWith("configuration-evidence.json"),
-            ),
-          );
-        if (name === "duplicate JSON") {
-          // Hash-valid raw JSON with shadowed nested privacy fields still fails strict parsing.
-          const r = chain.side.restore[0],
-            old = new URL(r.evidence_url).pathname.slice(1);
-          const raw = Buffer.from(
-            objects
-              .get(old)
-              .toString()
-              .replace(
-                '"artifacts":',
-                '"artifacts":[{"private":"account"}],"artifacts":',
-              ),
-          );
-          const p = pin(raw),
-            key = `qualification/${bundle}/${p.sha256}/aurora-evidence.json`;
-          objects.set(key, raw);
-          Object.assign(r, {
-            evidence_url: `https://d123fixture.cloudfront.net/${key}`,
-            evidence_sha256: p.sha256,
-            evidence_bytes: p.bytes,
-          });
-        }
-        requests = [];
-        mode = name;
-        const read = (url, ref, opts = {}) =>
-          readPublic(url, ref, { ...opts, get });
-        const options = classified(f, chain.side, "public-compatibility");
-        if (name === "good") {
-          const result = await publishArtifacts(options, { ...io, read });
-          assert.equal(result.receipt.status, "complete");
-          assert.equal(requests.length, 11);
-          assert.equal(
-            io.calls.filter((c) => c.args[1] === "put-object").length,
-            1,
-          );
-          assert.equal(Object.keys(result.receipt.files).length, 1);
-        } else {
-          let failure;
-          await assert.rejects(
-            publishArtifacts(options, { ...io, read }),
-            (e) => {
-              failure = e;
-              return true;
-            },
-          );
-          assert.equal(
-            io.calls.filter((c) => c.args[0] === "s3api").length,
-            0,
-            "No qualified sidecar write before every source binding is proven",
-          );
-          const receipt = JSON.parse(
-            fs.readFileSync(
-              path.join(failure.receiptDirectory, "receipt.json"),
-            ),
-          );
-          assert.equal(receipt.status, "failed");
-          assert.equal(Object.keys(receipt.files).length, 0);
-          if (name.startsWith("evidence "))
-            assert.equal(
-              requests.length,
-              0,
-              "All direct refs preflight before any network fetch",
-            );
-          if (
-            [
-              "summary outside distribution",
-              "summary outside target",
-              "summary URL normalization",
-              "summary over limit",
-              "summary SHA mismatch",
-            ].includes(name)
-          )
-            assert.equal(
-              requests.length,
-              1,
-              "Refuse nested URL before fetching it",
-            );
-        }
-      });
-  } finally {
-    await close();
-  }
-});
-
-test("exact nested check keys and hash schema refuse aliases before any AWS call", async () => {
-  for (const change of [
-    (v) => (v.checks = { [Object.keys(v.checks).sort().join(",")]: true }),
-    (v) =>
-      (v.checks = {
-        ...v.checks,
-        private: { password: "fixture-private-value" },
-      }),
-    (v) =>
-      (v.private_evidence_commitments[0] = {
-        ...v.private_evidence_commitments[0],
-        private: { account: "333344445555" },
-      }),
-    (v) => (v.counts.private = { history: "fixture-private-value" }),
-    (v) => (v.source_schema = "schema"),
-  ]) {
-    const f = fixture(),
-      io = transport("sso"),
-      v = summary(f);
-    change(v);
-    await assert.rejects(
-      publishArtifacts(classified(f, v, "public-qualification-summary"), io),
-    );
-    assert.equal(io.calls.length, 0);
-  }
-});
-
 test("authoritative GET integrity, encryption and version failures remain permanent with no public proof", async () => {
   for (const change of [
     (got) => got.ContentLength++,

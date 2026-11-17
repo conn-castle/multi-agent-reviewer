@@ -1,318 +1,235 @@
-package lifecycle_test
+package lifecycle
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	dtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	. "github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
-func TestIndependentPageUsesSharedOwnerSessionOriginAndCSRFBoundary(t *testing.T) {
-	store, api := localStore(t)
-	ctx := context.Background()
-	native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}}
-	c := Controller{Store: store, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
-	target := fixtureCandidate()
-	target.Compatibility.Notes = "Release notes from the qualified catalog."
-	page := HTTP{Controller: c, Target: func(context.Context) (Candidate, error) { return target, nil }}
-	authStore := management.DynamoStore{API: api, Table: store.Table}
-	config := management.Config{ClientID: "client", ClientSecret: "secret", Origin: "https://lifecycle.test", Owner: management.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("g", 43)}
-	handler := management.Handler{Store: authStore, GitHub: management.NewGitHub(), Config: func(context.Context) (management.Config, error) { return config, nil }, PrivatePage: func(w http.ResponseWriter, r *http.Request, _ management.Config, s management.Record) {
-		page.Serve(w, r, Actor{ID: s.User.ID, Login: s.User.Login, CSRF: s.CSRF})
-	}}
-	createSession := func(id int64, token string) {
-		t.Helper()
-		user := management.User{ID: id, Login: "owner", Type: "User"}
-		grant := "owner"
-		if id != 1 {
-			user.Login = "admin"
-			grant = strings.Repeat("x", 43)
-			if e := authStore.Create(ctx, "grants:"+config.Generation, strconv.FormatInt(id, 10), management.Record{User: user, Grant: grant}); e != nil {
+func (h *harness) page(target error) HTTP {
+	return HTTP{
+		Controller: h.controller(),
+		Pending:    func(context.Context) (int, error) { return 2, nil },
+		Target: func(context.Context) (Candidate, error) {
+			if target != nil {
+				return Candidate{}, target
+			}
+			return h.target, nil
+		},
+	}
+}
+
+func (h *harness) get(t *testing.T, page HTTP, path string) string {
+	t.Helper()
+	w := httptest.NewRecorder()
+	page.Serve(w, httptest.NewRequest("GET", path, nil), Actor{ID: 1, Login: "owner", CSRF: "csrf"})
+	if w.Code != 200 {
+		t.Fatalf("GET %s: %d %s", path, w.Code, w.Body.String())
+	}
+	return w.Body.String()
+}
+
+func (h *harness) post(t *testing.T, page HTTP, action string, actor int64) *httptest.ResponseRecorder {
+	t.Helper()
+	st := h.state()
+	form := url.Values{"csrf": {"csrf"}, "revision": {strconv.FormatInt(st.Revision, 10)}, "readiness": {Readiness(st, h.target)}}
+	r := httptest.NewRequest("POST", "/actions/"+action, strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	_ = r.ParseForm()
+	w := httptest.NewRecorder()
+	page.Serve(w, r, Actor{ID: actor, Login: "owner", CSRF: "csrf"})
+	return w
+}
+
+func TestUpdatePageShowsSixStepsAndCurrentStep(t *testing.T) {
+	h := newHarness(t)
+	page := h.page(nil)
+	body := h.get(t, page, "/")
+	for _, label := range StepLabels {
+		if !strings.Contains(body, label) {
+			t.Fatalf("page lacks step %q", label)
+		}
+	}
+	if !strings.Contains(body, "Start update") || !strings.Contains(body, h.target.Version) {
+		t.Fatal("page does not offer the newest release")
+	}
+	if w := h.post(t, page, "start", 2); w.Code != 403 || len(h.sfn.inputs) != 0 {
+		t.Fatalf("administrator started an update: %d", w.Code)
+	}
+	if w := h.post(t, page, "start", 1); w.Code != 303 || len(h.sfn.inputs) != 1 {
+		t.Fatalf("owner start failed: %d %s", w.Code, w.Body.String())
+	}
+	h.through(t, "prepare", "pause")
+	if _, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil {
+		t.Fatal(e)
+	}
+	body = h.get(t, page, "/")
+	if !strings.Contains(body, "<h2 id=\"current-title\">Back up.</h2>") || !strings.Contains(body, "Backups finished: 0 of 2.") || !strings.Contains(body, "New reviews are paused.") || strings.Contains(body, "Start update") {
+		t.Fatalf("running update page is wrong: %s", body)
+	}
+	var status struct{ Step, Progress string }
+	if json.Unmarshal([]byte(h.get(t, page, "/api/status")), &status) != nil || status.Step != "backup" {
+		t.Fatalf("status API lacks the current step: %+v", status)
+	}
+}
+
+func TestUpdatePageOffersRunChecksAgainAfterCheckFailure(t *testing.T) {
+	h := newHarness(t)
+	page := h.page(nil)
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup", "apply")
+	h.cloud.unhealthy = "https://webhook.test"
+	_, cause := h.step("check")
+	if cause == nil {
+		t.Fatal("unhealthy endpoint passed the check")
+	}
+	if _, e := h.fail(cause); e != nil {
+		t.Fatal(e)
+	}
+	body := h.get(t, page, "/")
+	if !strings.Contains(body, "Run checks again") || !strings.Contains(body, "https://webhook.test/health did not respond") || strings.Contains(body, "Start update") {
+		t.Fatalf("check failure page is wrong: %s", body)
+	}
+	h.cloud.unhealthy = ""
+	if w := h.post(t, page, "retry-checks", 1); w.Code != 303 {
+		t.Fatalf("retry checks failed: %d %s", w.Code, w.Body.String())
+	}
+	h.through(t, "check", "resume")
+	body = h.get(t, page, "/")
+	if !strings.Contains(body, "is installed.") {
+		t.Fatal("completed update not confirmed")
+	}
+}
+
+func TestUpdatePageExplainsWhyNoUpdateIsAvailable(t *testing.T) {
+	h := newHarness(t)
+	if body := h.get(t, h.page(ErrUpToDate), "/"); !strings.Contains(body, "MAR is up to date.") || strings.Contains(body, "Start update") {
+		t.Fatal("up-to-date installation offered an update")
+	}
+	refused := h.target.Compatible("schema0")
+	body := h.get(t, h.page(refused), "/")
+	if !strings.Contains(body, "changes the database schema") || strings.Contains(body, "Start update") {
+		t.Fatal("schema refusal not shown")
+	}
+	if w := h.post(t, h.page(refused), "start", 1); w.Code != 409 || len(h.sfn.inputs) != 0 {
+		t.Fatalf("refused release started: %d", w.Code)
+	}
+}
+
+// An open page learns from its status poll that the update's status cannot be
+// read, and again when it can.
+func TestStatusPollReportsUnreadableUpdateStatus(t *testing.T) {
+	h := newHarness(t)
+	page := h.page(nil)
+	h.start(t)
+	h.through(t, "prepare", "pause")
+	h.clock = h.clock.Add(2 * time.Minute)
+	before := h.get(t, page, "/api/status")
+	h.sfn.err = errors.New("simulated DescribeExecution failure")
+	during := h.get(t, page, "/api/status")
+	h.sfn.err = nil
+	if before == during || h.get(t, page, "/api/status") != before {
+		t.Fatalf("poll does not track unreadable status: %s / %s", before, during)
+	}
+	if !strings.Contains(during, `"unreadable":true`) || !strings.Contains(h.get(t, page, "/assets/update.js"), "unreadable") {
+		t.Fatalf("poll or script ignores unreadable status: %s", during)
+	}
+}
+
+// legacyState is a control record as the earlier update system stored it (git
+// show 4366935:internal/lifecycle/store.go and release.go): old phase names,
+// no step, a hold, fixture and backup fields, and reviews left paused.
+func legacyState(t *testing.T, h *harness, phase string) State {
+	t.Helper()
+	var st State
+	if e := json.Unmarshal(legacyRecord(h.state().Binding, phase), &st); e != nil {
+		t.Fatal(e)
+	}
+	return st
+}
+
+// legacyRecord is the raw JSON of legacyState for binding b.
+func legacyRecord(b Binding, phase string) []byte {
+	hash := strings.Repeat("a", 64)
+	ref := func(name string) map[string]any {
+		return map[string]any{"key": "releases/v0.9.0/" + name, "sha256": hash, "bytes": 2048}
+	}
+	binding := map[string]any{}
+	raw, _ := json.Marshal(b)
+	_ = json.Unmarshal(raw, &binding)
+	binding["recovery_origin"] = "https://recovery.test"
+	record := map[string]any{
+		"admission_epoch": 7, "revision": 12, "binding": binding, "admission_open": false, "writers_open": false,
+		"operation": map[string]any{
+			"id": hash,
+			"target": map[string]any{
+				"native_recipe": "recipe", "prepared_images": map[string]string{"codex": "sha256:" + hash}, "version": "v0.9.0",
+				"images":  map[string]string{"management": "111122223333.dkr.ecr.us-east-1.amazonaws.com/mar@sha256:" + hash},
+				"release": ref("release.json"), "worker": ref("worker"), "sidecar": ref("compatibility.json"),
+				"compatibility": map[string]any{"protocol": "mar-lifecycle/1", "bundle_id": hash, "release_sha256": hash, "worker_sha256": hash, "controller_digest": "sha256:" + hash, "sources": []string{hash}, "source_schema": "schema1", "target_schema": "schema1", "additive_only": true, "restore": []any{}, "withdrawn": false, "notes": ""},
+			},
+			"source": binding, "readiness": hash, "created": "2026-11-01T10:00:00Z", "updated": "2026-11-01T10:40:00Z",
+			"phase": phase, "subphase": "", "previous_admission": true, "previous_writers": true, "cancel": false, "apply_started": true, "hold": true,
+			"attempt": 2, "execution": "arn:aws:states:us-east-1:111122223333:execution:MultiAgentReviewerLifecycle:legacy-2",
+			"native": map[string]string{"fixture-execution": "legacy"}, "plan_hash": hash,
+			"backup":       map[string]any{"id": "b1", "operation": hash, "account": "111122223333", "region": "us-east-1", "created": "2026-11-01T10:10:00Z", "expires": "2026-12-01T10:10:00Z", "hold": true, "complete": true, "resources": []any{}},
+			"baseline_key": "baseline", "verification_key": "verification", "failure": "Verification failed; use the recovery page.",
+		},
+	}
+	raw, _ = json.Marshal(record)
+	return raw
+}
+
+// After the manual switch, an operation stored by the earlier update system
+// neither breaks the page nor blocks updates: starting an update finishes with
+// reviews open.
+func TestUpdatePageAndStartAcceptAnOperationFromTheEarlierUpdateSystem(t *testing.T) {
+	for _, phase := range []string{"checks_failed", "apply_failed", "verify", "canceled"} {
+		t.Run(phase, func(t *testing.T) {
+			h := newHarness(t)
+			h.store.state = legacyState(t, h, phase)
+			page := h.page(nil)
+			body := h.get(t, page, "/")
+			if !strings.Contains(body, "Start update") || !strings.Contains(body, "New reviews are paused.") || strings.Contains(body, "Run checks again") {
+				t.Fatalf("earlier-system %s page is wrong: %s", phase, body)
+			}
+			if w := h.post(t, page, "retry-checks", 1); w.Code != 409 {
+				t.Fatalf("checks ran for an earlier-system operation: %d", w.Code)
+			}
+			if w := h.post(t, page, "start", 1); w.Code != 303 {
+				t.Fatalf("start after earlier-system %s: %d %s", phase, w.Code, w.Body.String())
+			}
+			h.through(t, "prepare", "pause", "backup", "apply", "check", "resume")
+			if st := h.state(); st.Operation.Phase != "complete" || !st.AdmissionOpen || !st.WritersOpen {
+				t.Fatalf("update after earlier-system %s: open=%v %+v", phase, st.AdmissionOpen, st.Operation)
+			}
+		})
+	}
+}
+
+// Launched and Interrupted never act on an operation from the earlier update
+// system. That system never wrote the phase "running"; a step-less record with
+// it is covered too.
+func TestEarlierSystemOperationIsNotRecordedAsInterrupted(t *testing.T) {
+	for _, phase := range []string{"apply", "verify", "running"} {
+		t.Run(phase, func(t *testing.T) {
+			h := newHarness(t)
+			h.store.state = legacyState(t, h, phase)
+			h.clock = time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+			before := h.state()
+			h.get(t, h.page(nil), "/")
+			if e := h.updater.Interrupted(context.Background(), before.Operation.Execution, "TIMED_OUT"); e != nil {
 				t.Fatal(e)
 			}
-		}
-		sum := sha256.Sum256([]byte(token))
-		if e := authStore.Create(ctx, "session:"+base64.RawURLEncoding.EncodeToString(sum[:]), "value", management.Record{User: user, Generation: config.Generation, Grant: grant, CSRF: strings.Repeat("s", 43), Expires: time.Now().Add(time.Hour).Unix()}); e != nil {
-			t.Fatal(e)
-		}
-	}
-	ownerToken, adminToken := strings.Repeat("o", 43), strings.Repeat("a", 43)
-	createSession(1, ownerToken)
-	createSession(9, adminToken)
-	request := func(method, path, token, origin string, form url.Values) *httptest.ResponseRecorder {
-		t.Helper()
-		req := httptest.NewRequest(method, "https://lifecycle.test"+path, strings.NewReader(form.Encode()))
-		if method == "POST" {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("Origin", origin)
-		}
-		if token != "" {
-			req.AddCookie(&http.Cookie{Name: "__Host-mar-session", Value: token})
-		}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
-		return w
-	}
-	if w := request("GET", "/", "", "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "Sign in with GitHub") || strings.Contains(w.Body.String(), "Start update") {
-		t.Fatalf("independent sign-in=%d %s", w.Code, w.Body.String())
-	}
-	if w := request("GET", "/", ownerToken, "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "Start update") || !strings.Contains(w.Body.String(), "Prepare update") || strings.Count(w.Body.String(), `class="milestones"`) != 1 || !strings.Contains(w.Body.String(), target.Compatibility.Notes) {
-		t.Fatalf("owner page=%d %s", w.Code, w.Body.String())
-	}
-	if native.starts != 0 {
-		t.Fatal("reading status started an update")
-	}
-	if w := request("GET", "/", adminToken, "", nil); w.Code != 200 || strings.Contains(w.Body.String(), ">Start update</button>") || !strings.Contains(w.Body.String(), "read-only update status") && !strings.Contains(w.Body.String(), "Administrator access permits viewing status") {
-		t.Fatalf("admin page=%d %s", w.Code, w.Body.String())
-	}
-	st, _ := store.Read(ctx)
-	form := url.Values{"csrf": {strings.Repeat("s", 43)}, "revision": {strconv.FormatInt(st.Revision, 10)}, "readiness": {Readiness(st, target)}}
-	for _, test := range []struct{ token, origin, csrf string }{{ownerToken, "https://other.test", strings.Repeat("s", 43)}, {ownerToken, config.Origin, "bad"}, {adminToken, config.Origin, strings.Repeat("s", 43)}} {
-		form.Set("csrf", test.csrf)
-		if w := request("POST", "/actions/start", test.token, test.origin, form); w.Code != 403 {
-			t.Fatalf("unauthorized action=%d %s", w.Code, w.Body.String())
-		}
-	}
-	if native.starts != 0 {
-		t.Fatal("unauthorized action started AWS work")
-	}
-	form.Set("csrf", strings.Repeat("s", 43))
-	form.Set("readiness", "stale")
-	if w := request("POST", "/actions/start", ownerToken, config.Origin, form); w.Code != 409 {
-		t.Fatalf("stale start=%d", w.Code)
-	}
-	form.Set("readiness", Readiness(st, target))
-	if w := request("POST", "/actions/start", ownerToken, config.Origin, form); w.Code != 303 {
-		t.Fatalf("owner start=%d %s", w.Code, w.Body.String())
-	}
-	if native.starts != 1 {
-		t.Fatal("explicit start did not start exactly one execution")
-	}
-}
-
-func TestUnresolvedRecoveryPagesNeverFetchCatalogAndCompletedStatusIsConsistent(t *testing.T) {
-	store, _ := localStore(t)
-	ctx := context.Background()
-	before, _ := store.Read(ctx)
-	after := before
-	after.AdmissionOpen = false
-	after.WritersOpen = false
-	after.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "owned", Phase: "apply_failed", ApplyStarted: true, Hold: true, Target: fixtureCandidate().Pinned()}
-	if e := store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
-	calls := 0
-	page := HTTP{Controller: Controller{Store: store}, Target: func(context.Context) (Candidate, error) {
-		calls++
-		return Candidate{}, errors.New("synthetic catalog outage")
-	}}
-	for _, path := range []string{"/", "/guide", "/api/status"} {
-		w := httptest.NewRecorder()
-		page.Serve(w, httptest.NewRequest("GET", "https://lifecycle.test"+path, nil), Actor{ID: 1})
-		if w.Code != 200 {
-			t.Fatalf("recovery path %s failed during vendor outage: %d", path, w.Code)
-		}
-	}
-	if calls != 0 {
-		t.Fatal("unresolved recovery depends on vendor availability")
-	}
-	before, _ = store.Read(ctx)
-	after = before
-	after.Operation.Phase = "complete"
-	after.Operation.Hold = false
-	after.AdmissionOpen = true
-	after.WritersOpen = true
-	if e := store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
-	w := httptest.NewRecorder()
-	page.Serve(w, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Update complete.") || strings.Contains(w.Body.String(), "Update unavailable:") {
-		t.Fatal("completed status contradicts its verified operation")
-	}
-}
-
-func TestIndependentHTTPProjectsSafeProgressAndKeepsHistoricalCancellationReadable(t *testing.T) {
-	store, api := localStore(t)
-	ctx := context.Background()
-	page := HTTP{Controller: Controller{Store: store}, Target: func(context.Context) (Candidate, error) { return fixtureCandidate(), nil }}
-	read := func(path string) string {
-		t.Helper()
-		w := httptest.NewRecorder()
-		page.Serve(w, httptest.NewRequest("GET", "https://lifecycle.test"+path, nil), Actor{ID: 1})
-		if w.Code != 200 {
-			t.Fatalf("%s: %d", path, w.Code)
-		}
-		return w.Body.String()
-	}
-	before, _ := store.Read(ctx)
-	after := before
-	after.Operation = &Operation{ID: strings.Repeat("e", 64), Phase: "prepare", Target: fixtureCandidate().Pinned(), Native: map[string]string{"prepare-index": "1", "sql-input/verify": "SENSITIVE_CONFIG"}, Subphase: "SENSITIVE_SUBPHASE"}
-	if err := store.Save(ctx, before, after); err != nil {
-		t.Fatal(err)
-	}
-	// This fixture changes only retained progress data, deliberately leaving
-	// phase and revision alone to exercise the public status projection.
-	writeProgress := func(st State) {
-		t.Helper()
-		raw, err := json.Marshal(st)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = api.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-			TableName: aws.String(store.Table), Key: maintenance.Key(maintenance.Control),
-			UpdateExpression: aws.String("SET #data = :data"), ConditionExpression: aws.String("revision = :revision"),
-			ExpressionAttributeNames:  map[string]string{"#data": "data"},
-			ExpressionAttributeValues: map[string]dtypes.AttributeValue{":data": maintenance.S(string(raw)), ":revision": maintenance.N(st.Revision)},
+			if after := h.state(); after.Revision != before.Revision || after.AdmissionOpen || after.Operation.Phase != phase {
+				t.Fatalf("earlier-system %s operation was rewritten: open=%v %+v", phase, after.AdmissionOpen, after.Operation)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	checkProgress := func(st State, want string) {
-		t.Helper()
-		writeProgress(st)
-		raw := read("/api/status")
-		var status struct {
-			Revision        int64 `json:"revision"`
-			Phase, Progress string
-		}
-		if err := json.Unmarshal([]byte(raw), &status); err != nil {
-			t.Fatal(err)
-		}
-		if status.Revision != st.Revision || status.Phase != st.Operation.Phase || !strings.Contains(status.Progress, want) {
-			t.Fatalf("progress changed phase/revision or lost %q: %s", want, raw)
-		}
-		body := read("/")
-		if !strings.Contains(body, status.Progress) || strings.Contains(body, "SENSITIVE_") || strings.Contains(raw, "SENSITIVE_") || strings.Contains(raw, "sql-input") {
-			t.Fatal("page/status lost safe progress or exposed retained inputs")
-		}
-	}
-	st, _ := store.Read(ctx)
-	for _, count := range []string{"1", "2"} {
-		st.Operation.Native["prepare-index"] = count
-		checkProgress(st, "Review tools prepared: "+count+" of ")
-	}
-	st.Operation.Phase, st.Operation.Hold = "backup", true
-	st.Operation.Source = st.Binding
-	st.AdmissionOpen, st.WritersOpen = false, false
-	if err := store.Save(ctx, st, st); err != nil {
-		t.Fatal(err)
-	}
-	st, _ = store.Read(ctx)
-	checkProgress(st, "Recording the installation before backup.")
-	m := NewBackup(*st.Operation, []BackupResource{
-		{Kind: "aurora", Status: "available", Source: "cluster", Copy: "snapshot"},
-		{Kind: "dynamodb", Status: "AVAILABLE", Source: "table", Copy: "table-copy"},
-		{Kind: "efs", Status: "COMPLETED", Source: "filesystem", Copy: "filesystem-copy"},
-		{Kind: "s3", Status: "COPYING", Source: "bucket", Copy: "bucket-copy"},
-		{Kind: "s3", Status: "COMPLETED", Source: "old-bucket", Copy: "old-copy", Superseded: true},
-	}, time.Now().UTC())
-	st.Operation.Backup = &m
-	m.SourceKey = "SENSITIVE_SOURCE_RECEIPT"
-	checkProgress(st, "Recording review history before backup.")
-	st.Operation.BaselineKey, m.BaselineKey = "SENSITIVE_HISTORY_RECEIPT", "SENSITIVE_HISTORY_RECEIPT"
-	checkProgress(st, "Recording saved credentials before backup.")
-	st.Operation.Native["efs-baseline"], m.CredentialKey = "SENSITIVE_EFS_RECEIPT", "SENSITIVE_EFS_RECEIPT"
-	checkProgress(st, "Recording stored artifacts before backup.")
-	st.Operation.Native["inventory-page"] = "1"
-	checkProgress(st, "Recording stored artifacts. Batches recorded: 1.")
-	st.Operation.Native["inventory-page"] = "2"
-	checkProgress(st, "Recording stored artifacts. Batches recorded: 2.")
-	m.InventoryKey = "SENSITIVE_INVENTORY_RECEIPT"
-	checkProgress(st, "Saving encrypted settings.")
-	m.ConfigurationKey = "SENSITIVE_SETTINGS_RECEIPT"
-	checkProgress(st, "Backup copies ready: 3 of 4.")
-	m.Resources[3].Status = "COMPLETED"
-	checkProgress(st, "Backup copies ready: 4 of 4. Checking backup coverage.")
-	m.Complete = true // Missing queue provenance still makes the full backup unusable.
-	if m.Usable() == nil {
-		t.Fatal("copy completion bypassed backup provenance")
-	}
-	checkProgress(st, "Backup copies ready: 4 of 4. Checking backup coverage.")
-	m.QueueWatermark = "SENSITIVE_QUEUE_RECEIPT"
-	if err := m.Usable(); err != nil {
-		t.Fatal(err)
-	}
-	checkProgress(st, "Backup verified. Preparing the update plan.")
-	m.Resources[2].Status = "available" // EFS needs COMPLETED, not another provider's spelling.
-	checkProgress(st, "Backup copies ready: 3 of 4.")
-	m.Resources[2].Status = "COMPLETED"
-	m.Resources[1].Deleted = true
-	checkProgress(st, "Backup copies ready: 3 of 4.")
-	m.Resources[1].Deleted = false
-	st.Operation.Phase = "verify"
-	if err := store.Save(ctx, st, st); err != nil {
-		t.Fatal(err)
-	}
-	st, _ = store.Read(ctx)
-	st.Operation.Native["verified-unrelated"] = "true"
-	st.Operation.Native["verified-configuration"] = "false"
-	checkProgress(st, "Preservation checks passed: 0 of 5. Checking review history.")
-	for i, check := range []struct{ key, work string }{
-		{"verified-sql", "Checking saved credentials."},
-		{"verified-efs", "Checking stored artifacts."},
-		{"verified-storage", "Checking encrypted settings."},
-		{"verified-configuration", "Checking a test review."},
-		{"verified-fixture", "Checking installation health."},
-	} {
-		value := "SENSITIVE_VERIFICATION_RECEIPT"
-		if check.key == "verified-configuration" {
-			value = "true"
-		}
-		st.Operation.Native[check.key] = value
-		checkProgress(st, fmt.Sprintf("Preservation checks passed: %d of 5. %s", i+1, check.work))
-	}
-	if body := read("/"); strings.Contains(body, "<h2 id=\"current-title\">Update complete.") || !strings.Contains(body, "Verifying before reopening.") {
-		t.Fatal("five preservation receipts bypassed final native health checks")
-	}
-	retained, err := store.Read(ctx)
-	if err != nil || retained.AdmissionOpen || retained.WritersOpen || !retained.Operation.Hold || retained.Operation.VerificationKey != "" {
-		t.Fatal("displaying preservation receipts changed native completion gates", err)
-	}
-
-	next := regexp.MustCompile(`<dt>Next</dt><dd>.*?<span>([^<]+)</span>`)
-	for _, phase := range []string{"prepare", "prepare_failed", "drain", "backup", "plan", "plan_failed", "backup_failed", "apply", "apply_failed", "verify", "checks_failed", "canceled"} {
-		before, _ = store.Read(ctx)
-		after = before
-		after.Operation.Phase = phase
-		after.AdmissionOpen = phase == "prepare" || phase == "prepare_failed" || phase == "canceled"
-		if err := store.Save(ctx, before, after); err != nil {
-			t.Fatal(err)
-		}
-		body := read("/")
-		if !next.MatchString(body) || strings.Contains(body, "/actions/cancel") || strings.Contains(body, "cancel the update") {
-			t.Fatalf("%s lost Next or offers cancellation", phase)
-		}
-		if phase == "canceled" && !strings.Contains(body, "Update canceled. No release changes were applied.") {
-			t.Fatal("historical cancellation lost its explanation")
-		}
-	}
-	before, _ = store.Read(ctx)
-	after = before
-	after.Operation.Phase, after.Operation.Cancel = "drain", true
-	if err := store.Save(ctx, before, after); err != nil {
-		t.Fatal(err)
-	}
-	if body := read("/"); !strings.Contains(body, "Canceling update.") || !next.MatchString(body) {
-		t.Fatal("pending cancellation lost readable status")
 	}
 }

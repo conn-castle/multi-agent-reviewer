@@ -102,7 +102,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 			}
 		})
 		store = lifecycle.Store{API: api, Table: table}
-		controls, _ := json.Marshal(lifecycleOutput{URL: "https://lifecycle.example", RecoveryURL: "https://recovery.example", Table: table, Cache: "cache", Key: "key", ControllerDigest: strings.Repeat("c", 64), Replay: "replay"})
+		controls, _ := json.Marshal(lifecycleOutput{URL: "https://lifecycle.example", Table: table, Cache: "cache", Key: "key", ControllerDigest: strings.Repeat("c", 64), Replay: "replay"})
 		values["/multi-agent-reviewer/lifecycle/outputs"] = string(controls)
 		values[management.ConfigParameter] = `{"client_id":"client","client_secret":"synthetic","owner":{"id":77,"login":"approved-admin","type":"User"},"generation":"` + strings.Repeat("g", 43) + `"}`
 		values[management.OutputsParameter] = `{"url":"https://dashboard.example"}`
@@ -311,11 +311,11 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 				t.Fatal(e)
 			}
 			next := prior
-			next.Operation = &lifecycle.Operation{ID: "retained-operation", Phase: "complete", Source: prior.Binding, Native: map[string]string{"evidence": "retained"}}
+			next.Operation = &lifecycle.Operation{ID: "retained-operation", Phase: "complete", Step: "resume"}
 			if nextPhase == "held" {
 				next.Operation.ID = "active-operation"
-				next.Operation.Phase = "apply_failed"
-				next.Operation.Hold = true
+				next.Operation.Phase = "checks_failed"
+				next.Operation.Step = "check"
 				next.AdmissionOpen = false
 				next.WritersOpen = false
 				next.AdmissionEpoch = 7

@@ -6,27 +6,24 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sort"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // SchemaSourceID is a source identity, separate from the installed catalog
-// fingerprint. Changing SQL requires an explicitly qualified additive migration.
+// fingerprint. Updates only install releases with the installed schema; the
+// release bundle publishes this value as its schema.
 func SchemaSourceID() string {
 	sum := sha256.Sum256([]byte(schemaSQL))
 	return hex.EncodeToString(sum[:])
 }
 
-type PreservationBaseline struct {
-	Schema  string                   `json:"schema"`
-	Catalog string                   `json:"catalog"`
-	Tables  map[string]TableBaseline `json:"tables"`
-}
-type TableBaseline struct {
-	Rows   int64  `json:"rows"`
-	SHA256 string `json:"sha256"`
+// InstalledSchema is the schema ledger's source identity and the installed
+// catalog fingerprint.
+type InstalledSchema struct {
+	Schema  string `json:"schema"`
+	Catalog string `json:"catalog"`
 }
 
 const catalogSQL = `SELECT part FROM (
@@ -87,40 +84,24 @@ func recordSchema(ctx context.Context, tx pgx.Tx) error {
 	return e
 }
 
-// ReadPreservationBaseline opens a readonly repeatable-read transaction directly;
-// it deliberately never calls Open, OpenWithResume or initializeSchema.
-func ReadPreservationBaseline(ctx context.Context, databaseURL string) (PreservationBaseline, error) {
-	return readLifecycleBaseline(ctx, databaseURL, true, nil)
-}
-
-// ReadPreservationExcludingFixtures is used only after the lifecycle helper has
-// authenticated its immutable operation launch evidence. Only the two run-owned
-// history tables permit additions; filtering an original row still breaks its
-// unchanged baseline count/hash and fails verification.
-func ReadPreservationExcludingFixtures(ctx context.Context, databaseURL string, runs []string) (PreservationBaseline, error) {
-	return readLifecycleBaseline(ctx, databaseURL, true, runs)
-}
-
-// ReadLifecycleSchema reads only the ledger/catalog for bounded CFN provisioning.
-func ReadLifecycleSchema(ctx context.Context, databaseURL string) (PreservationBaseline, error) {
-	return readLifecycleBaseline(ctx, databaseURL, false, nil)
-}
-func readLifecycleBaseline(ctx context.Context, databaseURL string, content bool, fixtureRuns []string) (PreservationBaseline, error) {
+// ReadLifecycleSchema reads only the ledger and catalog in a readonly
+// transaction; it never calls Open, OpenWithResume or initializeSchema.
+func ReadLifecycleSchema(ctx context.Context, databaseURL string) (InstalledSchema, error) {
 	cfg, e := parseConfig(databaseURL)
 	if e != nil {
-		return PreservationBaseline{}, e
+		return InstalledSchema{}, e
 	}
 	pool, e := pgxpool.NewWithConfig(ctx, cfg)
 	if e != nil {
-		return PreservationBaseline{}, connectionError(e)
+		return InstalledSchema{}, connectionError(e)
 	}
 	defer pool.Close()
 	tx, e := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if e != nil {
-		return PreservationBaseline{}, e
+		return InstalledSchema{}, e
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	b := PreservationBaseline{Tables: map[string]TableBaseline{}}
+	var b InstalledSchema
 	var recorded string
 	if e = tx.QueryRow(ctx, `SELECT source_sha256,catalog_sha256 FROM mar_schema_ledger WHERE version=1`).Scan(&b.Schema, &recorded); e != nil {
 		return b, errors.New("known schema ledger is missing; readonly probe did not apply DDL")
@@ -129,77 +110,13 @@ func readLifecycleBaseline(ctx context.Context, databaseURL string, content bool
 	if e != nil {
 		return b, e
 	}
-	if b.Schema != SchemaSourceID() || b.Catalog != recorded {
+	if b.Schema != SchemaSourceID() {
+		return b, errors.New("the database schema differs from this release's schema; MAR updates never change the database schema, so install a release with the installed schema")
+	}
+	if b.Catalog != recorded {
 		return b, errors.New("installed schema is unknown or has drifted from its ledger")
 	}
-	if !content {
-		return b, tx.Commit(ctx)
-	}
-	tables, e := tx.Query(ctx, `SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename<>'mar_schema_ledger' ORDER BY tablename`)
-	if e != nil {
-		return b, e
-	}
-	var names []string
-	for tables.Next() {
-		var name string
-		if e = tables.Scan(&name); e != nil {
-			tables.Close()
-			return b, e
-		}
-		names = append(names, name)
-	}
-	tables.Close()
-	if tables.Err() != nil {
-		return b, tables.Err()
-	}
-	for _, name := range names {
-		// Sorting canonical JSON makes fingerprints independent of physical row
-		// order and covers every column, including artifact hashes/provenance.
-		q := `SELECT to_jsonb(t)::text FROM ` + pgx.Identifier{"public", name}.Sanitize() + ` t`
-		var args []any
-		if len(fixtureRuns) > 0 && (name == "review_runs" || name == "stage_attempts") {
-			q += ` WHERE NOT (run_id = ANY($1::text[]))`
-			args = append(args, fixtureRuns)
-		}
-		q += ` ORDER BY to_jsonb(t)::text`
-		rows, e := tx.Query(ctx, q, args...)
-		if e != nil {
-			return b, e
-		}
-		h := sha256.New()
-		var count int64
-		for rows.Next() {
-			var row string
-			if e = rows.Scan(&row); e != nil {
-				rows.Close()
-				return b, e
-			}
-			fmt.Fprintln(h, row)
-			count++
-		}
-		rows.Close()
-		if rows.Err() != nil {
-			return b, rows.Err()
-		}
-		b.Tables[name] = TableBaseline{Rows: count, SHA256: hex.EncodeToString(h.Sum(nil))}
-	}
-	if e = tx.Commit(ctx); e != nil {
-		return b, e
-	}
-	return b, nil
-}
-func VerifyPreservation(before, after PreservationBaseline) error {
-	names := make([]string, 0, len(before.Tables))
-	for name := range before.Tables {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if after.Tables[name] != before.Tables[name] {
-			return fmt.Errorf("historical content changed in %s; maintenance remains closed", name)
-		}
-	}
-	return nil
+	return b, tx.Commit(ctx)
 }
 
 // InitializeLifecycleSchema is the explicit fresh-install/maintenance boundary.

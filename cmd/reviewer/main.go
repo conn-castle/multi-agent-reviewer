@@ -53,7 +53,7 @@ func runMain() int {
 		return commandInvalid("", usageFailure("missing_command", "a command is required; run 'reviewer help' for usage"))
 	}
 	switch os.Args[1] {
-	case "lifecycle-sql", "lifecycle-efs":
+	case "lifecycle-sql":
 		defer telemetry.StartTaskResources(os.Args[1])()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -61,11 +61,7 @@ func runMain() int {
 		defer cancel()
 		cfg, e := awsbody.LoadConfig(ctx)
 		if e == nil {
-			if os.Args[1] == "lifecycle-efs" {
-				e = lifecycle.RunEFS(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
-			} else {
-				e = lifecycle.RunSQL(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
-			}
+			e = lifecycle.RunSQL(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
 		}
 		if e != nil {
 			slog.Error("lifecycle_sql_failed", "reason", lifecycle.SafeDiagnostic(e))

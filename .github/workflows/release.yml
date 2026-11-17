@@ -230,7 +230,7 @@ jobs:
         run: |
           gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes \
             .agent-layer/tmp/release/checksums.txt .agent-layer/tmp/release/release.json \
-            .agent-layer/tmp/browser-release/worker .agent-layer/tmp/browser-release/manifest.json .agent-layer/tmp/browser-release/compatibility.json
+            .agent-layer/tmp/browser-release/worker .agent-layer/tmp/browser-release/manifest.json
   publish-artifacts:
     needs: package
     runs-on: ubuntu-latest

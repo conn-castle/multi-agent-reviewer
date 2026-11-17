@@ -12,8 +12,8 @@ import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 
-// Independent of setup/application deletion and application image updates. There
-// is deliberately no lifecycle/TTL expiry on backups, objects or control records.
+// The update system: the update page, the six-step workflow and the pre-update
+// backup vault. Updates change this stack last, with the same change-set rules.
 export class LifecycleStack extends cdk.Stack {
   constructor(app: cdk.App, application: cdk.Stack) {
     super(app, "MultiAgentReviewerLifecycle", {
@@ -86,9 +86,11 @@ export class LifecycleStack extends cdk.Stack {
     const executionArns = machineNames.map((name) =>
       arn("states", `execution:${name}:*`),
     );
-    const stackArns = ["MarAssets", "MultiAgentReviewer"].map((name) =>
-      arn("cloudformation", `stack/${name}/*`),
-    );
+    const stackArns = [
+      "MarAssets",
+      "MultiAgentReviewer",
+      "MultiAgentReviewerLifecycle",
+    ].map((name) => arn("cloudformation", `stack/${name}/*`));
     const applicationStackArn = arn(
       "cloudformation",
       `stack/${application.stackName}/*`,
@@ -97,6 +99,20 @@ export class LifecycleStack extends cdk.Stack {
       "dynamodb",
       "table/MultiAgentReviewer-ManagementAuth*",
     );
+    // Generated secret names can truncate their logical ID. CloudFormation's
+    // immutable ownership tags identify the resources without guessing names.
+    const secretIds = (match: (path: string) => boolean) =>
+      application.node
+        .findAll()
+        .filter(
+          (node) =>
+            node instanceof cdk.CfnResource &&
+            node.cfnResourceType === "AWS::SecretsManager::Secret" &&
+            match(node.node.path),
+        )
+        .map((node) =>
+          application.resolve((node as cdk.CfnResource).logicalId),
+        );
     const parameter = (path: string) =>
       arn("ssm", `parameter/multi-agent-reviewer/${path}`);
     const image = `${this.account}.dkr.ecr.${this.region}.amazonaws.com/${repository.valueAsString}@${digest.valueAsString}`;
@@ -134,9 +150,11 @@ export class LifecycleStack extends cdk.Stack {
       table.grantReadWriteData(role);
       key.grantEncryptDecrypt(role);
       f.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
+      // The digest in the description publishes a new version whenever an
+      // update changes the controller image, and the alias then moves to it.
       const version = new lambda.CfnVersion(this, `${id}InitialVersion`, {
         functionName: f.ref,
-        description: "Initial verified lifecycle controller",
+        description: `Lifecycle controller ${digest.valueAsString}`,
       });
       version.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
       const active = new lambda.CfnAlias(this, `${id}Active`, {
@@ -144,200 +162,278 @@ export class LifecycleStack extends cdk.Stack {
         functionVersion: version.attrVersion,
         name: "active",
       });
-      const recovery = new lambda.CfnAlias(this, `${id}Recovery`, {
-        functionName: f.ref,
-        functionVersion: version.attrVersion,
-        name: "recovery",
-      });
       active.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
-      recovery.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
-      return { f, role, active, recovery, arn: `${f.attrArn}:active` };
+      return { f, role, active, arn: `${f.attrArn}:active` };
     };
     const http = fn("ControlHTTP", "lifecycle-http", 30),
       worker = fn("PhaseWorker", "lifecycle-worker", 840),
       failure = fn("Failure", "lifecycle-failure", 840),
-      expiry = fn("Expiry", "lifecycle-expiry", 300),
-      replay = fn("Replay", "lifecycle-replay", 300),
-      config = fn("ConfigurationCopy", "lifecycle-configuration", 840);
-    http.f.addPropertyOverride(
-      "Environment.Variables.MAR_LIFECYCLE_EXECUTION_ROUTING",
-      "v1",
+      replay = fn("Replay", "lifecycle-replay", 300);
+    const machineArn = arn(
+      "states",
+      "stateMachine:MultiAgentReviewerLifecycle",
     );
-    const machineRole = new iam.Role(this, "WorkflowRole", {
-      assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
-    });
-    for (const f of [worker, failure])
-      machineRole.addToPolicy(
-        new iam.PolicyStatement({
-          actions: ["lambda:InvokeFunction"],
-          resources: [`${f.f.attrArn}:*`],
-        }),
+    for (const f of [http, failure])
+      f.f.addPropertyOverride(
+        "Environment.Variables.MAR_LIFECYCLE_MACHINE",
+        machineArn,
       );
+
+    // Image preparation runs the target release's worker, verified against the
+    // SHA-256 in the release catalog, with the first-install image loop.
+    const buildRole = new iam.Role(this, "ApplyBuildRole", {
+      assumedBy: new iam.ServicePrincipal("codebuild.amazonaws.com"),
+    });
+    buildRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "ecr:GetAuthorizationToken",
+          "ecr-public:GetAuthorizationToken",
+          "sts:GetServiceBearerToken",
+        ],
+        resources: ["*"],
+      }),
+    );
+    buildRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "ecr:BatchGetImage",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:PutImage",
+        ],
+        resources: [arn("ecr", `repository/${repository.valueAsString}`)],
+      }),
+    );
+    buildRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "logs:CreateLogGroup",
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+        ],
+        resources: [
+          arn("logs", "log-group:/aws/codebuild/MultiAgentReviewerLifecycle:*"),
+        ],
+      }),
+    );
+    const build = new codebuild.CfnProject(this, "ApplyBuild", {
+      name: "MultiAgentReviewerLifecycle",
+      serviceRole: buildRole.roleArn,
+      // Prepare stops 15 minutes after the update starts (update.go waitLimit).
+      timeoutInMinutes: 15,
+      // CodeBuild's minimum; Pause then enforces the 15-minute limit.
+      queuedTimeoutInMinutes: 5,
+      concurrentBuildLimit: 1,
+      artifacts: { type: "NO_ARTIFACTS" },
+      environment: {
+        type: "LINUX_CONTAINER",
+        computeType: "BUILD_GENERAL1_SMALL",
+        image: "aws/codebuild/standard:7.0",
+        privilegedMode: false,
+      },
+      source: {
+        type: "NO_SOURCE",
+        buildSpec: JSON.stringify({
+          version: "0.2",
+          phases: {
+            build: {
+              commands: [
+                'curl --fail --silent --show-error --location --proto "=https" --max-filesize "$MAR_WORKER_BYTES" --output /tmp/mar-worker "$MAR_WORKER_URL"',
+                "printf '%s  /tmp/mar-worker\\n' \"$MAR_WORKER_SHA256\" | sha256sum --check --status",
+                "chmod 500 /tmp/mar-worker",
+                "MAR_BROWSER_PHASE=lifecycle /tmp/mar-worker",
+              ],
+            },
+          },
+        }),
+      },
+    });
+
+    // Six steps. Each step's Lambda call returns done=false while it waits on
+    // AWS; the workflow then polls again after 10 seconds. Any error runs the
+    // fail step, which reopens or keeps reviews paused depending on the step.
+    const step = (name: string) => ({
+      Type: "Task",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Parameters: {
+        FunctionName: worker.arn,
+        Payload: {
+          "operation.$": "$$.Execution.Input.operation",
+          "execution.$": "$$.Execution.Id",
+          step: name,
+        },
+      },
+      Retry: [
+        {
+          ErrorEquals: [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
+          ],
+          IntervalSeconds: 2,
+          MaxAttempts: 6,
+          BackoffRate: 2,
+        },
+      ],
+    });
+    const caught = {
+      Catch: [
+        { ErrorEquals: ["States.ALL"], ResultPath: "$.error", Next: "Fail" },
+      ],
+    };
+    const polled = (state: string, name: string, next: string) => ({
+      [state]: {
+        ...step(name),
+        ...caught,
+        ResultSelector: { "done.$": "$.Payload.done" },
+        ResultPath: "$.result",
+        Next: `${state}Done`,
+      },
+      [`${state}Done`]: {
+        Type: "Choice",
+        Choices: [
+          { Variable: "$.result.done", BooleanEquals: true, Next: next },
+        ],
+        Default: `${state}Wait`,
+      },
+      [`${state}Wait`]: { Type: "Wait", Seconds: 10, Next: state },
+    });
     const definition = {
+      // So an update cannot stay running forever. 4 hours is far beyond a
+      // normal update; if it fires, even during Apply, the outcome is recorded
+      // from the stacks with a message telling the owner what to do.
+      TimeoutSeconds: 14400,
       StartAt: "Route",
-      TimeoutSeconds: 86400,
       States: {
         Route: {
           Type: "Choice",
           Choices: [
             {
               And: [
-                { Variable: "$$.Execution.Input.worker", IsPresent: false },
-                { Variable: "$$.Execution.Input.failure", IsPresent: false },
+                { Variable: "$.checks", IsPresent: true },
+                { Variable: "$.checks", BooleanEquals: true },
               ],
-              Next: "Tick",
-            },
-            {
-              And: [
-                { Variable: "$$.Execution.Input.worker", IsPresent: true },
-                { Variable: "$$.Execution.Input.failure", IsPresent: true },
-              ],
-              Next: "PinnedTick",
+              Next: "Check",
             },
           ],
-          Default: "InvalidRouting",
+          Default: "Prepare",
         },
-        InvalidRouting: { Type: "Fail", Error: "InvalidExecutionRouting" },
-        Tick: {
+        Prepare: {
+          ...step("prepare"),
+          ...caught,
+          ResultSelector: { "build.$": "$.Payload.build" },
+          ResultPath: "$.prepare",
+          Next: "PrepareImages",
+        },
+        PrepareImages: {
           Type: "Task",
-          Resource: "arn:aws:states:::lambda:invoke",
+          Resource: "arn:aws:states:::codebuild:startBuild.sync",
+          Parameters: {
+            ProjectName: build.ref,
+            "EnvironmentVariablesOverride.$": "$.prepare.build",
+          },
+          ResultPath: null,
+          ...caught,
+          Next: "Pause",
+        },
+        ...polled("Pause", "pause", "Backup"),
+        ...polled("Backup", "backup", "Apply"),
+        ...polled("Apply", "apply", "Check"),
+        ...polled("Check", "check", "Resume"),
+        ...polled("Resume", "resume", "Updated"),
+        Updated: { Type: "Succeed" },
+        Fail: {
+          ...step("fail"),
           Parameters: {
             FunctionName: worker.arn,
             Payload: {
-              "operation.$": "$.operation",
+              "operation.$": "$$.Execution.Input.operation",
               "execution.$": "$$.Execution.Id",
+              step: "fail",
+              "error.$": "$.error",
             },
           },
-          ResultSelector: {
-            "operation.$": "$.Payload.operation",
-            "done.$": "$.Payload.done",
-            "failed.$": "$.Payload.failed",
-          },
-          ResultPath: "$",
-          Next: "Outcome",
-          Catch: [
-            {
-              ErrorEquals: ["States.ALL"],
-              ResultPath: "$.failure",
-              Next: "RecordFailure",
-            },
-          ],
+          ResultSelector: { "done.$": "$.Payload.done" },
+          ResultPath: "$.result",
+          Next: "FailDone",
         },
-        PinnedTick: {
-          Type: "Task",
-          Resource: "arn:aws:states:::lambda:invoke",
-          Parameters: {
-            "FunctionName.$": "$$.Execution.Input.worker",
-            Payload: {
-              "operation.$": "$.operation",
-              "execution.$": "$$.Execution.Id",
-            },
-          },
-          ResultSelector: {
-            "operation.$": "$.Payload.operation",
-            "done.$": "$.Payload.done",
-            "failed.$": "$.Payload.failed",
-          },
-          ResultPath: "$",
-          Next: "Outcome",
-          Catch: [
-            {
-              ErrorEquals: ["States.ALL"],
-              ResultPath: "$.failure",
-              Next: "PinnedRecordFailure",
-            },
-          ],
-        },
-        Outcome: {
+        FailDone: {
           Type: "Choice",
           Choices: [
-            { Variable: "$.done", BooleanEquals: true, Next: "Finished" },
-            { Variable: "$.failed", BooleanEquals: true, Next: "Finished" },
+            { Variable: "$.result.done", BooleanEquals: true, Next: "Failed" },
           ],
-          Default: "Wait",
+          Default: "FailWait",
         },
-        Wait: { Type: "Wait", Seconds: 60, Next: "Route" },
-        RecordFailure: {
-          Type: "Task",
-          Resource: "arn:aws:states:::lambda:invoke",
-          Parameters: {
-            FunctionName: failure.arn,
-            Payload: {
-              "operation.$": "$.operation",
-              "execution.$": "$$.Execution.Id",
-            },
-          },
-          Next: "Finished",
-        },
-        PinnedRecordFailure: {
-          Type: "Task",
-          Resource: "arn:aws:states:::lambda:invoke",
-          Parameters: {
-            "FunctionName.$": "$$.Execution.Input.failure",
-            Payload: {
-              "operation.$": "$.operation",
-              "execution.$": "$$.Execution.Id",
-            },
-          },
-          Next: "Finished",
-        },
-        Finished: { Type: "Succeed" },
+        FailWait: { Type: "Wait", Seconds: 10, Next: "Fail" },
+        Failed: { Type: "Fail", Error: "UpdateFailed" },
       },
     };
+    const machineRole = new iam.Role(this, "WorkflowRole", {
+      assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
+    });
+    machineRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["lambda:InvokeFunction"],
+        resources: [`${worker.f.attrArn}:*`],
+      }),
+    );
+    machineRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "codebuild:StartBuild",
+          "codebuild:StopBuild",
+          "codebuild:BatchGetBuilds",
+          "codebuild:BatchGetReports",
+        ],
+        resources: [build.attrArn],
+      }),
+    );
+    machineRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["events:PutTargets", "events:PutRule", "events:DescribeRule"],
+        resources: [
+          arn("events", "rule/StepFunctionsGetEventForCodeBuildStartBuildRule"),
+        ],
+      }),
+    );
     const machine = new sfn.CfnStateMachine(this, "Workflow", {
       stateMachineName: "MultiAgentReviewerLifecycle",
       stateMachineType: "STANDARD",
       roleArn: machineRole.roleArn,
       definition,
     });
-    const controllerResources = [
-      http,
-      worker,
-      failure,
-      expiry,
-      replay,
-      config,
-    ].flatMap((f) => [f.f.attrArn, `${f.f.attrArn}:*`]);
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: [
-          "lambda:GetFunction",
-          "lambda:GetFunctionConfiguration",
-          "lambda:UpdateFunctionCode",
-          "lambda:PublishVersion",
-          "lambda:ListVersionsByFunction",
-          "lambda:GetAlias",
-          "lambda:UpdateAlias",
-          "lambda:InvokeFunction",
-        ],
-        resources: controllerResources,
-      }),
-    );
-    const executions = arn("states", "execution:MultiAgentReviewerLifecycle:*");
+    machine.node.addDependency(machineRole);
     http.role.addToPolicy(
       new iam.PolicyStatement({
-        actions: ["lambda:GetAlias", "lambda:GetFunction"],
-        resources: controllerResources,
+        actions: ["states:StartExecution"],
+        resources: [machine.attrArn],
       }),
     );
-    for (const f of [http, worker, replay, expiry, failure]) {
-      f.role.addToPolicy(
-        new iam.PolicyStatement({
-          actions: ["states:StartExecution"],
-          resources: [machine.attrArn],
-        }),
-      );
+    // The page records an update whose execution never started.
+    http.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["states:DescribeExecution"],
+        resources: [arn("states", "execution:MultiAgentReviewerLifecycle:*")],
+      }),
+    );
+    for (const f of [worker, failure])
       f.role.addToPolicy(
         new iam.PolicyStatement({
           actions: ["states:DescribeExecution", "states:GetExecutionHistory"],
-          resources: [executions, ...executionArns],
+          resources: [
+            arn("states", "execution:MultiAgentReviewerLifecycle:*"),
+            ...executionArns,
+          ],
         }),
       );
-      f.f.addPropertyOverride(
-        "Environment.Variables.MAR_LIFECYCLE_MACHINE",
-        arn("states", "stateMachine:MultiAgentReviewerLifecycle"),
-      );
-    }
+
+    // Ended review workflows and tasks, and update executions that end without
+    // running their fail step, are reported to the Failure function.
     for (const [id, source, detailType, detail] of [
       [
         "NativeTaskReceipts",
@@ -381,21 +477,8 @@ export class LifecycleStack extends cdk.Stack {
         )
           child.addResourceDependency(failure.active);
     }
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["states:StartExecution"],
-        resources: [
-          ...appMachines
-            .filter((node) => node.node.path.includes("/FixtureMachine/"))
-            .map((node) =>
-              arn(
-                "states",
-                `stateMachine:${application.resolve(node.stateMachineName) || `${application.resolve(node.logicalId)}-*`}`,
-              ),
-            ),
-        ],
-      }),
-    );
+
+    // Draining reads review workflows, tasks and their stop proofs.
     worker.role.addToPolicy(
       new iam.PolicyStatement({
         actions: ["s3:GetObject", "s3:GetObjectVersion"],
@@ -415,50 +498,51 @@ export class LifecycleStack extends cdk.Stack {
         conditions: { StringLike: { "s3:prefix": "ecs-stopped/*.json" } },
       }),
     );
-    const endpoint = (
-      name: string,
-      qualifier: string,
-      alias: lambda.CfnAlias,
-    ) => {
-      const url = new lambda.CfnUrl(this, name, {
-        targetFunctionArn: http.f.attrArn,
-        qualifier,
-        authType: "NONE",
-      });
-      url.addResourceDependency(alias);
-      const urlPermission = new lambda.CfnPermission(
-        this,
-        `${name}URLPermission`,
-        {
-          action: "lambda:InvokeFunctionUrl",
-          principal: "*",
-          functionName: `${http.f.attrArn}:${qualifier}`,
-          functionUrlAuthType: "NONE",
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:ListTasks"],
+        resources: ["*"],
+        conditions: {
+          ArnLike: {
+            "ecs:cluster": arn("ecs", "cluster/MultiAgentReviewer-*"),
+          },
         },
-      );
-      const invokePermission = new lambda.CfnPermission(
-        this,
-        `${name}InvokePermission`,
-        {
-          action: "lambda:InvokeFunction",
-          principal: "*",
-          functionName: `${http.f.attrArn}:${qualifier}`,
-          invokedViaFunctionUrl: true,
-        },
-      );
-      urlPermission.addResourceDependency(alias);
-      invokePermission.addResourceDependency(alias);
-      return url;
-    };
-    const url = endpoint("ControlURL", "active", http.active);
-    const recoveryURL = endpoint("RecoveryURL", "recovery", http.recovery);
+      }),
+    );
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:DescribeTasks"],
+        resources: [arn("ecs", "task/*/*")],
+      }),
+    );
+
+    const url = new lambda.CfnUrl(this, "ControlURL", {
+      targetFunctionArn: http.f.attrArn,
+      qualifier: "active",
+      authType: "NONE",
+    });
+    url.addResourceDependency(http.active);
+    for (const [suffix, extra] of [
+      [
+        "URLPermission",
+        { action: "lambda:InvokeFunctionUrl", functionUrlAuthType: "NONE" },
+      ],
+      [
+        "InvokePermission",
+        { action: "lambda:InvokeFunction", invokedViaFunctionUrl: true },
+      ],
+    ] as const)
+      new lambda.CfnPermission(this, `ControlURL${suffix}`, {
+        principal: "*",
+        functionName: `${http.f.attrArn}:active`,
+        ...extra,
+      }).addResourceDependency(http.active);
     http.role.addToPolicy(
       new iam.PolicyStatement({
         actions: ["ssm:GetParameter"],
         resources: [
           parameter("lifecycle/oauth"),
           parameter("management/oauth"),
-          parameter("lifecycle/outputs"),
         ],
       }),
     );
@@ -471,43 +555,20 @@ export class LifecycleStack extends cdk.Stack {
         },
       }),
     );
-    cache.grantReadWrite(http.role, "releases/*");
-    // Held-source proof reads these canonical objects and their inline metadata
-    // with GetObject; it needs no operation writes, listing or version reads.
-    http.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetObject"],
-        resources: [
-          "operations/*/plan-*-inspected.json",
-          "operations/*/resume-plan-*-inspected.json",
-          "operations/*/source.json",
-        ].map((key) => cache.arnForObjects(key)),
-      }),
-    );
-    for (const f of [http, worker])
-      f.role.addToPolicy(
-        new iam.PolicyStatement({
-          actions: [
-            "cloudformation:DescribeStacks",
-            "cloudformation:ListStackResources",
-            "cloudformation:GetTemplate",
-          ],
-          resources: stackArns,
-        }),
-      );
-    const backupRole = new iam.Role(this, "BackupServiceRole", {
+
+    // Pre-update backups: AWS Backup copies review history and settings into
+    // the retained vault and deletes each recovery point after 30 days.
+    // AWS Backup requires AWSBackup in the name of a non-default role. The
+    // generated name (stack, logical ID, suffix) fits IAM's 64 characters
+    // unshortened, and an explicit name would need CAPABILITY_NAMED_IAM.
+    const backupRole = new iam.Role(this, "AWSBackupRole", {
       assumedBy: new iam.ServicePrincipal("backup.amazonaws.com"),
       managedPolicies: [
         iam.ManagedPolicy.fromAwsManagedPolicyName(
           "service-role/AWSBackupServiceRolePolicyForBackup",
         ),
-        iam.ManagedPolicy.fromAwsManagedPolicyName(
-          "AWSBackupServiceRolePolicyForS3Backup",
-        ),
       ],
     });
-    // AWS Backup's service policies require discovery/Create wildcards; service
-    // role cannot be assumed by the public controller and is passed only to Backup.
     key.grantEncryptDecrypt(backupRole);
     backupRole.addToPolicy(
       new iam.PolicyStatement({
@@ -529,288 +590,80 @@ export class LifecycleStack extends cdk.Stack {
         },
       }),
     );
-    for (const f of [worker, expiry]) {
-      cache.grantReadWrite(f.role, "operations/*");
-      cache.grantRead(f.role, "releases/*");
-      f.role.addToPolicy(
-        new iam.PolicyStatement({
-          actions: [
-            "backup:StartBackupJob",
-            "backup:DescribeBackupJob",
-            "backup:DescribeRecoveryPoint",
-            "backup:ListTags",
-            "backup:DeleteRecoveryPoint",
-          ],
-          resources: [
-            vault.backupVaultArn,
-            arn("backup", "recovery-point:*"),
-            arn("elasticfilesystem", "file-system/*"),
-            "arn:aws:s3:::marassets-*",
-          ],
-          conditions: { StringEquals: { "aws:RequestedRegion": this.region } },
-        }),
-      );
-      // DescribeBackupJob has no resource-level authorization.
-      f.role.addToPolicy(
-        new iam.PolicyStatement({
-          actions: ["backup:DescribeBackupJob"],
-          resources: ["*"],
-        }),
-      );
-      f.role.addToPolicy(
-        new iam.PolicyStatement({
-          actions: [
-            "rds:CreateDBClusterSnapshot",
-            "rds:DescribeDBClusterSnapshots",
-            "rds:ListTagsForResource",
-            "rds:AddTagsToResource",
-            "rds:DeleteDBClusterSnapshot",
-          ],
-          resources: [
-            arn("rds", "cluster:multiagentreviewer-*"),
-            arn("rds", "cluster-snapshot:mar-*"),
-          ],
-        }),
-      );
-      f.role.addToPolicy(
-        new iam.PolicyStatement({
-          actions: [
-            "dynamodb:CreateBackup",
-            "dynamodb:ListBackups",
-            "dynamodb:DescribeBackup",
-            "dynamodb:DeleteBackup",
-          ],
-          resources: [appTables, `${appTables}/backup/*`],
-        }),
-      );
-    }
-    expiry.role.addToPolicy(
+    worker.role.addToPolicy(
       new iam.PolicyStatement({
-        actions: ["s3:ListBucketVersions"],
-        resources: [cache.bucketArn],
-        conditions: { StringLike: { "s3:prefix": "operations/*/backups/*/" } },
+        actions: ["backup:StartBackupJob"],
+        resources: [vault.backupVaultArn],
       }),
     );
-    expiry.role.addToPolicy(
+    // DescribeBackupJob has no resource-level authorization.
+    worker.role.addToPolicy(
       new iam.PolicyStatement({
-        actions: ["s3:DeleteObjectVersion"],
-        resources: [cache.arnForObjects("operations/*/backups/*/*")],
+        actions: ["backup:DescribeBackupJob"],
+        resources: ["*"],
       }),
     );
-    const buildRole = new iam.Role(this, "ApplyBuildRole", {
-      assumedBy: new iam.ServicePrincipal("codebuild.amazonaws.com"),
-    });
-    cache.grantRead(buildRole, "releases/*");
-    cache.grantRead(buildRole, "operations/*");
-    buildRole.addToPolicy(
+
+    // The pause and check steps count saved reviews with the read-only login.
+    worker.role.addToPolicy(
       new iam.PolicyStatement({
-        actions: ["s3:PutObject"],
-        resources: [
-          cache.arnForObjects("operations/*/build/*"),
-          cache.arnForObjects("operations/*/backups/*/inventory/*"),
-          cache.arnForObjects("operations/*/backups/*/durable-dynamodb.json"),
-        ],
-        // Cache.Write already uses IfNoneMatch: "*"; enforce immutability here too.
-        conditions: { Null: { "s3:if-none-match": "false" } },
+        actions: ["rds-data:ExecuteStatement"],
+        resources: [arn("rds", "cluster:multiagentreviewer-*")],
       }),
     );
-    key.grantEncryptDecrypt(buildRole);
-    table.grantReadData(buildRole);
-    buildRole.addToPolicy(
+    worker.role.addToPolicy(
       new iam.PolicyStatement({
-        actions: [
-          "cloudformation:DescribeStacks",
-          "cloudformation:ListStackResources",
-        ],
-        resources: stackArns,
-      }),
-    );
-    buildRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"],
-        resources: [table.tableArn],
+        actions: ["secretsmanager:GetSecretValue"],
+        resources: [arn("secretsmanager", "secret:*")],
         conditions: {
-          "ForAllValues:StringEquals": {
-            "dynamodb:LeadingKeys": ["lifecycle-inventory"],
+          StringEquals: {
+            "aws:ResourceTag/aws:cloudformation:logical-id": secretIds((path) =>
+              path.includes("/HistoryReaderSecret/"),
+            ),
+          },
+          StringLike: {
+            "aws:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
           },
         },
       }),
     );
-    buildRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: [
-          "ecr:GetAuthorizationToken",
-          "ecr-public:GetAuthorizationToken",
-          "sts:GetServiceBearerToken",
-        ],
-        resources: ["*"],
-      }),
-    );
-    buildRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: [
-          "ecr:BatchGetImage",
-          "ecr:GetDownloadUrlForLayer",
-          "ecr:BatchCheckLayerAvailability",
-          "ecr:InitiateLayerUpload",
-          "ecr:UploadLayerPart",
-          "ecr:CompleteLayerUpload",
-          "ecr:PutImage",
-        ],
-        resources: [arn("ecr", `repository/${repository.valueAsString}`)],
-      }),
-    );
-    const build = new codebuild.CfnProject(this, "ApplyBuild", {
-      name: "MultiAgentReviewerLifecycle",
-      serviceRole: buildRole.roleArn,
-      timeoutInMinutes: 30,
-      queuedTimeoutInMinutes: 30,
-      concurrentBuildLimit: 1,
-      artifacts: { type: "NO_ARTIFACTS" },
-      environment: {
-        type: "LINUX_CONTAINER",
-        computeType: "BUILD_GENERAL1_SMALL",
-        image: "aws/codebuild/standard:7.0",
-        privilegedMode: false,
-        environmentVariables: Object.entries(env).map(([name, value]) => ({
-          name,
-          value,
-        })),
-      },
-      source: {
-        type: "NO_SOURCE",
-        buildSpec: JSON.stringify({
-          version: "0.2",
-          phases: {
-            build: {
-              commands: [
-                'aws s3api get-object --bucket "$MAR_LIFECYCLE_CACHE" --key "$MAR_WORKER_KEY" /tmp/mar-worker >/dev/null',
-                "printf '%s  /tmp/mar-worker\\n' \"$MAR_WORKER_SHA256\" | sha256sum --check --status",
-                "chmod 500 /tmp/mar-worker",
-                "MAR_BROWSER_PHASE=lifecycle /tmp/mar-worker",
-              ],
-            },
-          },
+
+    // Every path that ends a failed update decides it from the stacks.
+    for (const f of [worker, failure, http])
+      f.role.addToPolicy(
+        new iam.PolicyStatement({
+          actions: ["cloudformation:DescribeStacks"],
+          resources: stackArns,
         }),
-      },
-    });
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: [
-          "codebuild:StartBuild",
-          "codebuild:StopBuild",
-          "codebuild:BatchGetBuilds",
-          "codebuild:ListBuildsForProject",
-        ],
-        resources: [build.attrArn],
-      }),
-    );
-    worker.f.addPropertyOverride(
-      "Environment.Variables.MAR_LIFECYCLE_BUILD",
-      build.ref,
-    );
+      );
+    const changeSets = [
+      ...stackArns,
+      arn("cloudformation", "changeSet/mar-*/*"),
+    ];
     worker.role.addToPolicy(
       new iam.PolicyStatement({
         actions: [
           "cloudformation:CreateChangeSet",
           "cloudformation:DescribeChangeSet",
-          "cloudformation:DeleteChangeSet",
           "cloudformation:ExecuteChangeSet",
         ],
-        resources: [...stackArns, arn("cloudformation", "changeSet/mar-*/*")],
+        resources: changeSets,
       }),
     );
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["ecs:ListTasks"],
-        resources: ["*"],
-        conditions: {
-          ArnLike: {
-            "ecs:cluster": arn("ecs", "cluster/MultiAgentReviewer-*"),
-          },
-        },
-      }),
-    );
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: [
-          "ecs:RunTask",
-          "ecs:DescribeTasks",
-          "ecs:DescribeTaskDefinition",
-        ],
-        resources: [
-          arn("ecs", "task-definition/multi-agent-reviewer-lifecycle-sql:*"),
-          arn("ecs", "task-definition/multi-agent-reviewer-lifecycle-efs:*"),
-          arn("ecs", "task/*/*"),
-          arn("ecs", "cluster/MultiAgentReviewer-*"),
-        ],
-      }),
-    );
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["iam:PassRole"],
-        resources: [
-          arn("iam", "role/MultiAgentReviewer-LifecycleSQL*"),
-          arn("iam", "role/MultiAgentReviewer-LifecycleEFS*"),
-        ],
-        conditions: {
-          StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" },
-        },
-      }),
-    );
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["lambda:InvokeFunction"],
-        resources: [config.arn],
-      }),
-    );
-    worker.f.addPropertyOverride(
-      "Environment.Variables.MAR_CONFIGURATION_FUNCTION",
-      config.arn,
-    );
-    config.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["ssm:GetParameterHistory"],
-        resources: [
-          parameter("github-app/*"),
-          parameter("management/oauth"),
-          parameter("license/*"),
-          parameter("auth/*"),
-          parameter("claude/*"),
-          parameter("codex/*"),
-          parameter("antigravity/*"),
-          parameter("grok/*"),
-          parameter("muse/*"),
-          parameter("model-catalog/*"),
-        ],
-      }),
-    );
-    // Existing generated application secrets grant this exact role access with
-    // resource policies in the app template. No name assumption/replacement.
-    config.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["kms:Decrypt"],
-        resources: [arn("kms", "key/*")],
-        conditions: {
-          StringEquals: {
-            "kms:CallerAccount": this.account,
-            "kms:ViaService": [`ssm.${this.region}.amazonaws.com`],
-          },
-          StringLike: { "kms:EncryptionContext:PARAMETER_ARN": parameter("*") },
-        },
-      }),
-    );
-    cache.grantRead(config.role, "operations/*/source.json");
-    cache.grantReadWrite(config.role, "operations/*/configuration.json");
+    // Every path that ends a failed update deletes its change sets.
+    for (const f of [worker, failure, http])
+      f.role.addToPolicy(
+        new iam.PolicyStatement({
+          actions: ["cloudformation:DeleteChangeSet"],
+          resources: changeSets,
+        }),
+      );
+    cache.grantPut(worker.role, "operations/*/templates/*");
     for (const f of [worker, replay])
       f.role.addToPolicy(
         new iam.PolicyStatement({
-          actions: ["ssm:GetParameter", "ssm:DescribeParameters"],
-          resources: [
-            parameter("hosted/*"),
-            parameter("management/outputs"),
-            parameter("lifecycle/outputs"),
-          ],
+          actions: ["ssm:GetParameter"],
+          resources: [parameter("hosted/*"), parameter("management/outputs")],
         }),
       );
     replay.role.addToPolicy(
@@ -822,70 +675,16 @@ export class LifecycleStack extends cdk.Stack {
         ],
       }),
     );
-    // Discovery APIs below have no resource-level authorization. Reads of
-    // values stay separate in the configuration-copy role.
-    worker.role.addToPolicy(
+    replay.role.addToPolicy(
       new iam.PolicyStatement({
-        actions: [
-          "ssm:DescribeParameters",
-          "rds:DescribeDBClusterSnapshots",
-          "dynamodb:ListBackups",
-        ],
-        resources: ["*"],
+        actions: ["dynamodb:GetItem", "dynamodb:Scan"],
+        resources: [appTables],
       }),
     );
-    for (const role of [worker.role, config.role])
-      role.addToPolicy(
-        new iam.PolicyStatement({
-          actions: ["ssm:GetParameter"],
-          resources: [parameter("hosted/*")],
-        }),
-      );
-    cache.grantReadWrite(worker.role, "releases/*");
-    for (const role of [buildRole, replay.role])
-      role.addToPolicy(
-        new iam.PolicyStatement({
-          actions: ["dynamodb:GetItem", "dynamodb:Scan"],
-          resources: [appTables],
-        }),
-      );
-    buildRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:ListBucketVersions", "s3:GetBucketVersioning"],
-        resources: ["arn:aws:s3:::marassets-*"],
-      }),
-    );
-    buildRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetObjectVersion", "s3:GetObject"],
-        resources: ["arn:aws:s3:::marassets-*/*"],
-      }),
-    );
-    buildRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: [
-          "logs:CreateLogGroup",
-          "logs:CreateLogStream",
-          "logs:PutLogEvents",
-        ],
-        resources: [
-          arn("logs", "log-group:/aws/codebuild/MultiAgentReviewerLifecycle:*"),
-        ],
-      }),
-    );
-    // The application/build/controller never reads encrypted credential copies.
-    for (const role of [worker.role, buildRole, http.role, replay.role])
-      role.addToPolicy(
-        new iam.PolicyStatement({
-          effect: iam.Effect.DENY,
-          actions: ["s3:GetObject", "s3:GetObjectVersion"],
-          resources: [cache.arnForObjects("operations/*/configuration.json")],
-        }),
-      );
     const deploymentRole = new iam.Role(this, "DeploymentRole", {
       assumedBy: new iam.ServicePrincipal("cloudformation.amazonaws.com"),
       description:
-        "Recurring guarded updates of the existing MAR application and assets only",
+        "MAR updates of the existing assets, application and lifecycle stacks",
     });
     cache.grantRead(deploymentRole, "operations/*/templates/*");
     const allow = (actions: string[], resources: string[]) =>
@@ -912,6 +711,9 @@ export class LifecycleStack extends cdk.Stack {
       ],
       [
         arn("iam", "role/MultiAgentReviewer-*"),
+        arn("iam", "role/MultiAgentReviewerLifecycle-*"),
+        // CloudFormation shortens the prefix of long lifecycle role names.
+        arn("iam", "role/MultiAgentReviewerLifecyc-*"),
         arn("iam", "role/MarAssets-BucketNotificationsHandler*"),
       ],
     );
@@ -940,17 +742,21 @@ export class LifecycleStack extends cdk.Stack {
       [
         parameter("hosted/*"),
         parameter("management/outputs"),
+        parameter("lifecycle/outputs"),
         parameter("lifecycle/cache"),
         parameter("lifecycle/key"),
         parameter("lifecycle/url"),
         parameter("lifecycle/replay"),
+        parameter("lifecycle/configuration-role"),
       ],
     );
     allow(
-      ["ssm:GetParameter", "ssm:GetParameters"],
-      [parameter("lifecycle/configuration-role")],
+      ["lambda:*"],
+      [
+        arn("lambda", "function:MultiAgentReviewer-*"),
+        arn("lambda", "function:MultiAgentReviewerLifecycle-*"),
+      ],
     );
-    allow(["lambda:*"], [arn("lambda", "function:MultiAgentReviewer-*")]);
     // Stack-tag updates also read/tag the assets notification handler.
     allow(
       [
@@ -1001,7 +807,11 @@ export class LifecycleStack extends cdk.Stack {
         },
       }),
     );
-    allow(["states:*"], [...machineArns, ...executionArns]);
+    allow(["states:*"], [...machineArns, ...executionArns, machineArn]);
+    allow(
+      ["codebuild:BatchGetProjects", "codebuild:UpdateProject"],
+      [arn("codebuild", "project/MultiAgentReviewerLifecycle")],
+    );
     allow(
       ["ecs:*"],
       [
@@ -1012,6 +822,27 @@ export class LifecycleStack extends cdk.Stack {
       ],
     );
     allow(["sqs:*"], [arn("sqs", "MultiAgentReviewer-*")]);
+    // The application's daily credentials backup plan and its vault.
+    allow(
+      [
+        "backup:GetBackupPlan",
+        "backup:CreateBackupPlan",
+        "backup:UpdateBackupPlan",
+        "backup:DeleteBackupPlan",
+        "backup:GetBackupSelection",
+        "backup:CreateBackupSelection",
+        "backup:DeleteBackupSelection",
+        "backup:DescribeBackupVault",
+        "backup:CreateBackupVault",
+        "backup:TagResource",
+        "backup:UntagResource",
+        "backup:ListTags",
+      ],
+      [
+        arn("backup", "backup-plan:*"),
+        arn("backup", "backup-vault:mar-auth-*"),
+      ],
+    );
     allow(
       [
         "scheduler:GetSchedule",
@@ -1021,13 +852,20 @@ export class LifecycleStack extends cdk.Stack {
       ],
       [arn("scheduler", "schedule/default/MultiAgentReviewer-*")],
     );
-    allow(["events:*"], [arn("events", "rule/MultiAgentReviewer-*")]);
+    allow(
+      ["events:*"],
+      [
+        arn("events", "rule/MultiAgentReviewer-*"),
+        arn("events", "rule/MultiAgentReviewerLifecycle-*"),
+      ],
+    );
     allow(
       ["logs:*"],
       [
         arn("logs", "log-group:/aws/lambda/MultiAgentReviewer-*"),
         arn("logs", "log-group:/aws/ecs/MultiAgentReviewer-*"),
         arn("logs", "log-group:MultiAgentReviewer-*"),
+        arn("logs", "log-group:MultiAgentReviewerLifecycle-*"),
       ],
     );
     allow(
@@ -1051,7 +889,7 @@ export class LifecycleStack extends cdk.Stack {
         "s3:PutEncryptionConfiguration",
         "s3:PutBucketNotification",
       ],
-      ["arn:aws:s3:::marassets-*"],
+      ["arn:aws:s3:::marassets-*", cache.bucketArn],
     );
     allow(
       [
@@ -1079,7 +917,7 @@ export class LifecycleStack extends cdk.Stack {
         "dynamodb:TagResource",
         "dynamodb:UntagResource",
       ],
-      [appTables],
+      [appTables, table.tableArn],
     );
     allow(
       [
@@ -1184,21 +1022,12 @@ export class LifecycleStack extends cdk.Stack {
           "secretsmanager:TagResource",
           "secretsmanager:UntagResource",
         ],
-        // Generated secret names can truncate their logical ID. CloudFormation's
-        // immutable ownership tags identify the resources without guessing names.
         resources: [arn("secretsmanager", "secret:*")],
         conditions: {
           StringEquals: {
-            "aws:ResourceTag/aws:cloudformation:logical-id": application.node
-              .findAll()
-              .filter(
-                (node) =>
-                  node instanceof cdk.CfnResource &&
-                  node.cfnResourceType === "AWS::SecretsManager::Secret",
-              )
-              .map((node) =>
-                application.resolve((node as cdk.CfnResource).logicalId),
-              ),
+            "aws:ResourceTag/aws:cloudformation:logical-id": secretIds(
+              () => true,
+            ),
           },
           StringLike: {
             "aws:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
@@ -1221,33 +1050,28 @@ export class LifecycleStack extends cdk.Stack {
       "Environment.Variables.MAR_DEPLOYMENT_ROLE",
       deploymentRole.roleArn,
     );
-    for (const [id, f, minutes] of [
-      ["ReplaySchedule", replay, 1],
-      ["ExpirySchedule", expiry, 60],
-    ] as const) {
-      const rule = new events.Rule(this, id, {
-        schedule: events.Schedule.rate(cdk.Duration.minutes(minutes)),
-      });
-      const imported = lambda.Function.fromFunctionAttributes(
-        this,
-        `${id}Target`,
-        { functionArn: f.arn, sameEnvironment: true },
-      );
-      rule.addTarget(new targets.LambdaFunction(imported));
-      for (const child of this.node.findAll())
-        if (child instanceof lambda.CfnPermission)
-          if (
-            child.principal === "events.amazonaws.com" &&
-            child.node.path.includes(id)
-          )
-            child.addResourceDependency(f.active);
-    }
+    const rule = new events.Rule(this, "ReplaySchedule", {
+      schedule: events.Schedule.rate(cdk.Duration.minutes(1)),
+    });
+    rule.addTarget(
+      new targets.LambdaFunction(
+        lambda.Function.fromFunctionAttributes(this, "ReplayScheduleTarget", {
+          functionArn: replay.arn,
+          sameEnvironment: true,
+        }),
+      ),
+    );
+    for (const child of this.node.findAll())
+      if (
+        child instanceof lambda.CfnPermission &&
+        child.node.path.includes("ReplaySchedule")
+      )
+        child.addResourceDependency(replay.active);
     for (const [name, value] of Object.entries({
       cache: cache.bucketName,
       key: key.keyArn,
       url: url.attrFunctionUrl,
       replay: replay.arn,
-      "configuration-role": config.role.roleArn,
     }))
       new ssm.StringParameter(this, `Output${name}`, {
         parameterName: `/multi-agent-reviewer/lifecycle/${name}`,
@@ -1263,13 +1087,6 @@ export class LifecycleStack extends cdk.Stack {
         vault: vault.backupVaultName,
         machine: machine.attrArn,
         controllerDigest: digest.valueAsString,
-        recoveryURL: recoveryURL.attrFunctionUrl,
-        controllers: Object.fromEntries(
-          [http, worker, failure, expiry, replay, config].map((f) => [
-            f.f.node.id,
-            f.f.attrArn,
-          ]),
-        ),
         replay: replay.arn,
       }),
     });

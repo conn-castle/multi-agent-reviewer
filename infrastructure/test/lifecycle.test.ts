@@ -57,16 +57,13 @@ test("release catalog defaults stay in CloudFormation and every deployed consume
   const controllers = Object.values(lifecycle.Resources).filter(
     (r: any) => r.Type === "AWS::Lambda::Function",
   ) as any[];
-  expect(controllers).toHaveLength(6);
+  expect(controllers).toHaveLength(4);
   for (const controller of controllers)
     expect(controller.Properties.Environment.Variables.MAR_CATALOG_URL).toEqual(
       {
         Ref: "CatalogURL",
       },
     );
-  expect(
-    lifecycle.Resources.ApplyBuild.Properties.Environment.EnvironmentVariables,
-  ).toContainEqual({ Name: "MAR_CATALOG_URL", Value: { Ref: "CatalogURL" } });
   const management = Object.entries(application.Resources).find(
     ([id, r]: any) =>
       id.startsWith("Management") && r.Type === "AWS::Lambda::Function",
@@ -95,7 +92,7 @@ process.stdout.write(JSON.stringify(bootstrapTemplate(JSON.parse(readFileSync(0,
   );
 });
 
-test("independent recovery resources retain data and have no unconditional backup expiry", () => {
+test("update resources retain data and the update page has one URL", () => {
   const t = template();
   for (const r of Object.values(t.Resources) as any[]) {
     if (
@@ -120,24 +117,21 @@ test("independent recovery resources retain data and have no unconditional backu
   const functions = Object.entries(t.Resources).filter(
     ([, r]: any) => r.Type === "AWS::Lambda::Function",
   );
-  expect(functions).toHaveLength(6);
+  expect(functions).toHaveLength(4);
   expect(
     Object.values(t.Resources).filter(
       (r: any) => r.Type === "AWS::Lambda::Version",
     ),
-  ).toHaveLength(6);
+  ).toHaveLength(4);
   expect(
     Object.values(t.Resources).filter(
       (r: any) => r.Type === "AWS::Lambda::Alias",
     ),
-  ).toHaveLength(12);
+  ).toHaveLength(4);
   const urls = Object.values(t.Resources).filter(
     (r: any) => r.Type === "AWS::Lambda::Url",
   ) as any[];
-  expect(urls.map((r) => r.Properties.Qualifier).sort()).toEqual([
-    "active",
-    "recovery",
-  ]);
+  expect(urls.map((r) => r.Properties.Qualifier)).toEqual(["active"]);
   for (const permission of Object.values(t.Resources).filter(
     (r: any) => r.Type === "AWS::Lambda::Permission",
   ) as any[])
@@ -194,7 +188,7 @@ test("retained backup vault names are valid and distinct across same-name stack 
   expect(names[0]).not.toBe(names[1]);
 });
 
-test("shipped lifecycle dependency graph is deployable and workflows retain legacy and immutable source routes", () => {
+test("update stack dependency graph is deployable and every event target uses the active alias", () => {
   const t = template();
   const resources = t.Resources as Record<string, any>;
   const dependencies = (value: any): string[] => {
@@ -226,23 +220,22 @@ test("shipped lifecycle dependency graph is deployable and workflows retain lega
     (r: any) => r.Type === "AWS::StepFunctions::StateMachine",
   ) as any;
   expect(JSON.stringify(workflow.Properties)).toContain(":active");
-  const worker = resources.PhaseWorker;
-  expect(
-    JSON.stringify(
-      worker.Properties.Environment.Variables.MAR_LIFECYCLE_MACHINE,
-    ),
-  ).not.toContain('"Ref":"Workflow"');
+  for (const fn of ["ControlHTTP", "Failure"])
+    expect(
+      JSON.stringify(
+        resources[fn].Properties.Environment.Variables.MAR_LIFECYCLE_MACHINE,
+      ),
+    ).not.toContain('"Ref":"Workflow"');
   const eventsPermissions = Object.values(resources).filter(
     (r: any) =>
       r.Type === "AWS::Lambda::Permission" &&
       r.Properties.Principal === "events.amazonaws.com",
   );
-  expect(eventsPermissions).toHaveLength(4);
+  expect(eventsPermissions).toHaveLength(3);
   for (const [ruleName, functionName] of [
     ["NativeTaskReceipts", "Failure"],
     ["NativeExecutionReceipts", "Failure"],
     ["ReplaySchedule", "Replay"],
-    ["ExpirySchedule", "Expiry"],
   ]) {
     const [ruleId, rule] = Object.entries(resources).find(
       ([id, r]) => id.startsWith(ruleName) && r.Type === "AWS::Events::Rule",
@@ -264,126 +257,7 @@ test("shipped lifecycle dependency graph is deployable and workflows retain lega
   }
 });
 
-test("controller code rollout is versioned and credential-copy access stays separated", () => {
-  const t = template(),
-    r = t.Resources;
-  const workerRole = r.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
-    httpRole = r.ControlHTTP.Properties.Role["Fn::GetAtt"][0];
-  const worker = policiesFor(r, workerRole),
-    http = policiesFor(r, httpRole);
-  for (const action of [
-    "lambda:PublishVersion",
-    "lambda:UpdateFunctionCode",
-    "lambda:UpdateAlias",
-    "lambda:InvokeFunction",
-  ])
-    expect(worker.some((s) => actions(s).includes(action))).toBe(true);
-  expect(worker.flatMap(actions)).not.toContain(
-    "lambda:UpdateFunctionConfiguration",
-  );
-  for (const statements of [worker, http]) {
-    expect(statements.flatMap(actions)).not.toContain(
-      "ssm:GetParameterHistory",
-    );
-    expect(
-      statements.some(
-        (s) =>
-          s.Effect === "Deny" &&
-          actions(s).includes("s3:GetObject") &&
-          JSON.stringify(s.Resource).includes("configuration.json"),
-      ),
-    ).toBe(true);
-  }
-  const getParameters = worker.filter((s) =>
-    actions(s).includes("ssm:GetParameter"),
-  );
-  expect(JSON.stringify(getParameters)).not.toContain("github-app/");
-  expect(
-    worker.some(
-      (s) =>
-        actions(s).includes("iam:PassRole") &&
-        JSON.stringify(s.Condition).includes("cloudformation.amazonaws.com"),
-    ),
-  ).toBe(true);
-  const role = Object.keys(r).find(
-    (id) => id.startsWith("DeploymentRole") && r[id].Type === "AWS::IAM::Role",
-  )!;
-  const deployment = policiesFor(r, role);
-  expect(
-    deployment.some(
-      (s) =>
-        actions(s).some((a) => ["s3:GetObject", "s3:GetObject*"].includes(a)) &&
-        JSON.stringify(s.Resource).includes("templates/*"),
-    ),
-  ).toBe(true);
-  expect(deployment.flatMap(actions)).not.toContain("AdministratorAccess");
-});
-
-test("HTTP held-fix proof has only exact controller and outputs reads", () => {
-  const r = template().Resources;
-  const role = r.ControlHTTP.Properties.Role["Fn::GetAtt"][0];
-  const statements = policiesFor(r, role);
-  const reads = statements.filter((s) =>
-    actions(s).some((a) =>
-      ["lambda:GetAlias", "lambda:GetFunction"].includes(a),
-    ),
-  );
-  expect(reads).toHaveLength(1);
-  expect(reads[0].Action).toEqual(["lambda:GetAlias", "lambda:GetFunction"]);
-  expect(reads[0].Resource).toHaveLength(12);
-  expect(reads[0].Resource).toEqual(
-    expect.arrayContaining(
-      [
-        "ControlHTTP",
-        "PhaseWorker",
-        "Failure",
-        "Expiry",
-        "Replay",
-        "ConfigurationCopy",
-      ].flatMap((id) => [
-        { "Fn::GetAtt": [id, "Arn"] },
-        { "Fn::Join": ["", [{ "Fn::GetAtt": [id, "Arn"] }, ":*"]] },
-      ]),
-    ),
-  );
-  const outputs = statements.filter(
-    (s) =>
-      actions(s).includes("ssm:GetParameter") &&
-      JSON.stringify(s.Resource).includes("lifecycle/outputs"),
-  );
-  expect(outputs).toHaveLength(1);
-  expect(JSON.stringify(outputs[0].Resource)).toContain(
-    "parameter/multi-agent-reviewer/lifecycle/outputs",
-  );
-  expect(JSON.stringify(outputs[0].Resource)).not.toContain("*");
-  for (const action of [
-    "lambda:UpdateFunctionCode",
-    "lambda:UpdateAlias",
-    "lambda:PublishVersion",
-    "lambda:InvokeFunction",
-    "cloudformation:CreateChangeSet",
-    "cloudformation:ExecuteChangeSet",
-    "cloudformation:UpdateStack",
-    "backup:DescribeBackupJob",
-    "codebuild:StartBuild",
-    "codebuild:BatchGetBuilds",
-    "ecs:RunTask",
-    "ecs:DescribeTasks",
-    "rds:DescribeDBClusterSnapshots",
-  ])
-    expect(statements.flatMap(actions)).not.toContain(action);
-  const builder = Object.keys(r).find(
-    (id) => id.startsWith("ApplyBuildRole") && r[id].Type === "AWS::IAM::Role",
-  )!;
-  expect(policiesFor(r, builder).flatMap(actions)).not.toContain(
-    "lambda:GetFunction",
-  );
-  expect(policiesFor(r, builder).flatMap(actions)).not.toContain(
-    "lambda:GetAlias",
-  );
-});
-
-test("native terminal receipts use private EventBridge targets and helper cannot mutate control", () => {
+test("ended review work and stopped update executions are reported to the Failure function", () => {
   const resources = template().Resources;
   const rules = Object.values(resources).filter(
     (r: any) =>
@@ -397,32 +271,19 @@ test("native terminal receipts use private EventBridge targets and helper cannot
     expect(JSON.stringify(rule.Properties.Targets)).toContain("Failure");
     expect(JSON.stringify(rule.Properties.Targets)).toContain(":active");
   }
-  const role = Object.keys(resources).find(
-    (id) =>
-      id.startsWith("ApplyBuildRole") &&
-      resources[id].Type === "AWS::IAM::Role",
-  )!;
-  const writes = policiesFor(resources, role).filter((s: any) =>
-    actions(s).some((a: string) =>
-      [
-        "dynamodb:PutItem",
-        "dynamodb:UpdateItem",
-        "dynamodb:DeleteItem",
-      ].includes(a),
-    ),
+  const executions = rules.find((r) =>
+    r.Properties.EventPattern.source.includes("aws.states"),
   );
-  expect(writes).toHaveLength(1);
-  expect(writes[0].Condition).toEqual({
-    "ForAllValues:StringEquals": {
-      "dynamodb:LeadingKeys": ["lifecycle-inventory"],
-    },
-  });
-  const workflow = Object.values(resources).find(
-    (r: any) => r.Type === "AWS::StepFunctions::StateMachine",
-  ) as any;
-  expect(workflow.Properties.Definition.States.Wait.Seconds).toBe(60);
-  // At most 1,440 polls/day, well below SFN's 25,000-event history ceiling.
-  expect(workflow.Properties.Definition.TimeoutSeconds).toBe(86400);
+  expect(
+    executions.Properties.EventPattern.detail.stateMachineArn,
+  ).toContainEqual({ "Fn::GetAtt": ["Workflow", "Arn"] });
+  expect(
+    literal(
+      resources.Failure.Properties.Environment.Variables.MAR_LIFECYCLE_MACHINE,
+    ),
+  ).toBe(
+    "arn:aws:states:us-east-1:111122223333:stateMachine:MultiAgentReviewerLifecycle",
+  );
 });
 
 // Evaluate the shipped templates, rather than inventing a machine namespace.
@@ -490,191 +351,7 @@ const permits = (
   );
 };
 
-test("HTTP held-fix proof reads accepted plans and original inventory without operation writes or recovery-copy access", () => {
-  const resources = template().Resources;
-  const statements = policiesFor(
-    resources,
-    resources.ControlHTTP.Properties.Role["Fn::GetAtt"][0],
-  );
-  const env = resources.ControlHTTP.Properties.Environment.Variables;
-  const bucket = literal({
-    "Fn::GetAtt": [env.MAR_LIFECYCLE_CACHE.Ref, "Arn"],
-  });
-  const operation = "a".repeat(64);
-  const object = (key: string) => `${bucket}/${key}`;
-  // Real Cache.Read inputs: accepted initial/resume plans and sourceKey's
-  // canonical original inventory. Metadata is returned by the same GetObject.
-  const needed = [
-    `operations/${operation}/plan-1-inspected.json`,
-    `operations/${operation}/plan-12-inspected.json`,
-    `operations/${operation}/resume-plan-3-inspected.json`,
-    `operations/${operation}/resume-plan-42-inspected.json`,
-    `operations/${operation}/source.json`,
-    `operations/${"b".repeat(64)}/source.json`,
-  ];
-  for (const key of needed)
-    expect({
-      key,
-      allowed: permits(statements, "s3:GetObject", object(key)),
-    }).toEqual({ key, allowed: true });
-  const unrelated = [
-    `operations/${operation}/plan-1-prepared.json`,
-    `operations/${operation}/resume-plan-3-prepared.json`,
-    `operations/${operation}/source-replacement.json`,
-    `operations/${operation}/configuration.json`,
-    `operations/${operation}/backups/backup.json`,
-    `operations/${operation}/backups/backup/configuration.json`,
-    `operations/${operation}/backups/backup/inventory/0.json`,
-    `operations/${operation}/build/prepare-trusted/1/1.json`,
-    `operations/${operation}/sql/baseline/1.json`,
-    `operations/${operation}/templates/plan-1-app.json`,
-    `operations/${operation}/verification-1.json`,
-    "unrelated/source.json",
-  ];
-  for (const key of unrelated)
-    expect({
-      key,
-      allowed: permits(statements, "s3:GetObject", object(key)),
-    }).toEqual({ key, allowed: false });
-  for (const key of [...needed, ...unrelated])
-    for (const action of [
-      "s3:PutObject",
-      "s3:DeleteObject",
-      "s3:DeleteObjectVersion",
-      "s3:PutObjectAcl",
-      "s3:PutObjectTagging",
-      "s3:PutObjectRetention",
-      "s3:PutObjectLegalHold",
-    ])
-      expect({
-        key,
-        action,
-        allowed: permits(statements, action, object(key)),
-      }).toEqual({ key, action, allowed: false });
-  expect(
-    statements.some(
-      (s) =>
-        s.Effect === "Deny" &&
-        actions(s).includes("s3:GetObject") &&
-        [s.Resource]
-          .flat()
-          .some((resource) =>
-            matches(
-              literal(resource),
-              object(`operations/${operation}/configuration.json`),
-            ),
-          ),
-    ),
-  ).toBe(true);
-});
-
-test("build helpers can write their outputs but cannot overwrite other lifecycle producers", () => {
-  const resources = template().Resources;
-  const project = Object.values(resources).find(
-    (r: any) => r.Type === "AWS::CodeBuild::Project",
-  ) as any;
-  const statements = policiesFor(
-    resources,
-    project.Properties.ServiceRole["Fn::GetAtt"][0],
-  );
-  const env = resources.PhaseWorker.Properties.Environment.Variables;
-  const bucket = literal({
-    "Fn::GetAtt": [env.MAR_LIFECYCLE_CACHE.Ref, "Arn"],
-  });
-  const object = (key: string) => `${bucket}/${key}`;
-  // Paths produced by RunBuild, runPrepare and inventoryBatch.
-  const outputs = [
-    "operations/op/build/image-management/1.json",
-    "operations/op/build/prepare-management/1/1.json",
-    "operations/op/build/prepare-management/1/1/failure.json",
-    "operations/op/build/prepare-management/1/1/resumed.json",
-    "operations/op/build/verify-storage-/1.json",
-    "operations/op/build/verify-storage-1/1.json",
-    "operations/op/build/inventory-0/1.json",
-    "operations/op/backups/backup/durable-dynamodb.json",
-    "operations/op/backups/backup/inventory/0.json",
-  ];
-  const conditionalPut = { "s3:if-none-match": "*" };
-  for (const key of outputs) {
-    expect({
-      key,
-      allowed: permits(statements, "s3:PutObject", object(key), conditionalPut),
-    }).toEqual({ key, allowed: true });
-    expect({
-      key,
-      allowedWithoutHeader: permits(statements, "s3:PutObject", object(key)),
-    }).toEqual({ key, allowedWithoutHeader: false });
-  }
-  const protectedObjects = [
-    "operations/op/sql/baseline/1.json",
-    "operations/op/source.json",
-    "operations/op/plan-1-prepared.json",
-    "operations/op/resume-plan-1-inspected.json",
-    "operations/op/templates/resume-1-app.json",
-    "operations/op/configuration.json",
-    "operations/op/backups/backup.json",
-    "operations/op/backups/backup/configuration.json",
-    "operations/op/verification-1.json",
-    "releases/release/worker",
-  ];
-  expect(
-    protectedObjects.map((key) => ({
-      key,
-      allowed: permits(statements, "s3:PutObject", object(key), conditionalPut),
-      allowedWithoutHeader: permits(statements, "s3:PutObject", object(key)),
-    })),
-  ).toEqual(
-    protectedObjects.map((key) => ({
-      key,
-      allowed: false,
-      allowedWithoutHeader: false,
-    })),
-  );
-  for (const key of [...outputs, ...protectedObjects])
-    for (const action of [
-      "s3:DeleteObject",
-      "s3:DeleteObjectVersion",
-      "s3:PutObjectTagging",
-      "s3:PutObjectVersionTagging",
-      "s3:PutObjectRetention",
-      "s3:PutObjectLegalHold",
-      "s3:PutObjectAcl",
-      "s3:AbortMultipartUpload",
-    ])
-      expect({
-        key,
-        action,
-        allowed: permits(statements, action, object(key), conditionalPut),
-      }).toEqual({ key, action, allowed: false });
-  for (const key of [
-    ...outputs,
-    "operations/op/source.json",
-    "releases/release/worker",
-  ])
-    for (const action of ["s3:GetObject", "s3:GetObjectVersion"])
-      expect(permits(statements, action, object(key))).toBe(true);
-  for (const key of [
-    "operations/op/configuration.json",
-    "operations/op/backups/backup/configuration.json",
-  ])
-    for (const action of ["s3:GetObject", "s3:GetObjectVersion"])
-      expect(permits(statements, action, object(key))).toBe(false);
-  expect(permits(statements, "s3:ListBucket", bucket)).toBe(true);
-  for (const action of ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"])
-    expect(permits(statements, action, literal(env.MAR_LIFECYCLE_KEY))).toBe(
-      true,
-    );
-  const stack =
-    "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/native";
-  for (const action of [
-    "cloudformation:DescribeStacks",
-    "cloudformation:ListStackResources",
-  ])
-    expect(permits(statements, action, stack)).toBe(true);
-  expect(permits(statements, "cloudformation:UpdateStack", stack)).toBe(false);
-});
-
-test("phase worker verifies recovery points using its configured backup role and vault recovery key", () => {
+test("backups run with the configured backup role into the retained update vault", () => {
   const resources = template().Resources;
   const worker = resources.PhaseWorker.Properties;
   const env = worker.Environment.Variables;
@@ -682,7 +359,7 @@ test("phase worker verifies recovery points using its configured backup role and
     Object.keys(resources).find(
       (id) => id.startsWith(prefix) && resources[id].Type === type,
     )!;
-  const backupRole = resourceID("BackupServiceRole", "AWS::IAM::Role");
+  const backupRole = resourceID("AWSBackupRole", "AWS::IAM::Role");
   const key = resourceID("RecoveryKey", "AWS::KMS::Key");
   const vault = resourceID("PreUpdateVault", "AWS::Backup::BackupVault");
   expect(backupRole).toBeDefined();
@@ -691,6 +368,23 @@ test("phase worker verifies recovery points using its configured backup role and
   expect(env.MAR_BACKUP_ROLE).toEqual({
     "Fn::GetAtt": [backupRole, "Arn"],
   });
+  // AWS Backup: roles other than the default must have AWSBackup in the name.
+  // CloudFormation names a role <stack>-<logical ID>-<12 characters> and only
+  // shortens it beyond IAM's 64 characters.
+  const named = (stack: string, id: string, role: any) => {
+    expect(role.Properties.RoleName).toBeUndefined();
+    expect(id).toMatch(/^AWSBackup/);
+    expect(stack.length + id.length + 14).toBeLessThanOrEqual(64);
+  };
+  named("MultiAgentReviewerLifecycle", backupRole, resources[backupRole]);
+  const app = release().application.Resources;
+  const selections = Object.values(app).filter(
+    (r: any) => r.Type === "AWS::Backup::BackupSelection",
+  ) as any[];
+  expect(selections).toHaveLength(1);
+  const role =
+    selections[0].Properties.BackupSelection.IamRoleArn["Fn::GetAtt"][0];
+  named("MultiAgentReviewer", role, app[role]);
   expect(env.MAR_LIFECYCLE_KEY).toEqual({ "Fn::GetAtt": [key, "Arn"] });
   expect(env.MAR_LIFECYCLE_VAULT).toEqual({
     "Fn::GetAtt": [vault, "BackupVaultName"],
@@ -700,13 +394,34 @@ test("phase worker verifies recovery points using its configured backup role and
   );
   const statements = policiesFor(resources, worker.Role["Fn::GetAtt"][0]);
   expect(
-    permits(
-      statements,
-      "backup:DescribeRecoveryPoint",
-      "arn:aws:backup:us-east-1:111122223333:recovery-point:copy",
-      { "aws:RequestedRegion": "us-east-1" },
+    statements.find((s: any) => actions(s).includes("backup:StartBackupJob"))
+      .Resource,
+  ).toEqual({ "Fn::GetAtt": [vault, "BackupVaultArn"] });
+  const pass = statements.find(
+    (s: any) =>
+      actions(s).includes("iam:PassRole") &&
+      JSON.stringify(s.Resource).includes(backupRole),
+  );
+  expect(pass.Condition).toEqual({
+    StringEquals: { "iam:PassedToService": "backup.amazonaws.com" },
+  });
+  // AWS Backup deletes recovery points after 30 days; nothing else can.
+  const recoveryPoint =
+    "arn:aws:backup:us-east-1:111122223333:recovery-point:copy";
+  for (const action of [
+    "backup:DeleteRecoveryPoint",
+    "rds:DeleteDBClusterSnapshot",
+    "dynamodb:DeleteBackup",
+  ])
+    expect(permits(statements, action, recoveryPoint)).toBe(false);
+  // The only schedule left is replay of held review requests.
+  expect(
+    Object.keys(resources).filter(
+      (id) =>
+        resources[id].Type === "AWS::Events::Rule" &&
+        resources[id].Properties.ScheduleExpression,
     ),
-  ).toBe(true);
+  ).toEqual([expect.stringMatching(/^ReplaySchedule/)]);
 });
 
 test("guarded deployment covers the notification role and application IAM namespace", () => {
@@ -785,9 +500,31 @@ test("guarded deployment covers the notification role and application IAM namesp
       "arn:aws:iam::111122223333:role/OtherApplication-generated",
       "arn:aws:iam::111122223333:role/MarAssets-OtherResource-generated",
       "arn:aws:iam::111122223333:role/MarAssetsUnrelated-generated",
-      "arn:aws:iam::111122223333:role/MultiAgentReviewerLifecycle-generated",
     ])
       expect(permits(deployment, action, other)).toBe(false);
+    // Updates change the lifecycle stack itself, last. CloudFormation
+    // shortens the stack prefix of its longest role names (observed names).
+    for (const lifecycleRole of [
+      "MultiAgentReviewerLifecycle-PhaseWorkerRole-generated",
+      "MultiAgentReviewerLifecyc-PhaseWorkerRole8D1F0A2B-LF2Eh6PoJ8TP",
+      "MultiAgentReviewerLifecyc-BackupServiceRole3CD57978-2sIyyrCd2lnG",
+      "MultiAgentReviewerLifecycle-ReplayRoleD94AFF0C-geaw4UOSxNE6",
+    ])
+      expect({
+        lifecycleRole,
+        allowed: permits(
+          deployment,
+          action,
+          `arn:aws:iam::111122223333:role/${lifecycleRole}`,
+        ),
+      }).toEqual({ lifecycleRole, allowed: true });
+    expect(
+      permits(
+        deployment,
+        action,
+        "arn:aws:iam::111122223333:role/MultiAgentReviewerLifecycOther-Role",
+      ),
+    ).toBe(false);
   }
 });
 
@@ -1146,13 +883,7 @@ test("every actual application machine is covered by native observers, receipt e
     const name = `${id}-native`,
       machine = `arn:aws:states:us-east-1:111122223333:stateMachine:${name}`,
       execution = `arn:aws:states:us-east-1:111122223333:execution:${name}:run`;
-    for (const fn of [
-      "ControlHTTP",
-      "PhaseWorker",
-      "Failure",
-      "Replay",
-      "Expiry",
-    ]) {
+    for (const fn of ["PhaseWorker", "Failure"]) {
       const role = resources[fn].Properties.Role["Fn::GetAtt"][0];
       for (const action of [
         "states:DescribeExecution",
@@ -1172,9 +903,7 @@ test("every actual application machine is covered by native observers, receipt e
       resources,
       resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
     );
-    expect(permits(worker, "states:StartExecution", machine)).toBe(
-      id.startsWith("FixtureMachine"),
-    );
+    expect(permits(worker, "states:StartExecution", machine)).toBe(false);
   }
   expect(
     permits(
@@ -1355,110 +1084,6 @@ test("helper response-loss discovery authorizes ListTasks only for bound applica
   }
 });
 
-test("workflow routes from original execution context with exact two-function IAM", () => {
-  const r = template().Resources;
-  const workflow = Object.values(r).find(
-    (v: any) => v.Type === "AWS::StepFunctions::StateMachine",
-  ) as any;
-  const d = workflow.Properties.Definition,
-    s = d.States;
-  expect(d.StartAt).toBe("Route");
-  expect(s.Route).toEqual({
-    Type: "Choice",
-    Choices: [
-      {
-        And: [
-          { Variable: "$$.Execution.Input.worker", IsPresent: false },
-          { Variable: "$$.Execution.Input.failure", IsPresent: false },
-        ],
-        Next: "Tick",
-      },
-      {
-        And: [
-          { Variable: "$$.Execution.Input.worker", IsPresent: true },
-          { Variable: "$$.Execution.Input.failure", IsPresent: true },
-        ],
-        Next: "PinnedTick",
-      },
-    ],
-    Default: "InvalidRouting",
-  });
-  expect(s.InvalidRouting.Type).toBe("Fail");
-  expect(s.Wait.Next).toBe("Route");
-  for (const [tick, failure, pinned] of [
-    ["Tick", "RecordFailure", false],
-    ["PinnedTick", "PinnedRecordFailure", true],
-  ] as const) {
-    expect(s[tick].Catch).toEqual([
-      { ErrorEquals: ["States.ALL"], ResultPath: "$.failure", Next: failure },
-    ]);
-    expect(s[tick].ResultPath).toBe("$");
-    expect(s[tick].Next).toBe("Outcome");
-    expect(s[tick].ResultSelector).toEqual({
-      "operation.$": "$.Payload.operation",
-      "done.$": "$.Payload.done",
-      "failed.$": "$.Payload.failed",
-    });
-    for (const [state, fn, field] of [
-      [tick, "PhaseWorker", "worker"],
-      [failure, "Failure", "failure"],
-    ]) {
-      expect(s[state].Parameters.Payload).toEqual({
-        "operation.$": "$.operation",
-        "execution.$": "$$.Execution.Id",
-      });
-      if (pinned)
-        expect(s[state].Parameters).toEqual({
-          "FunctionName.$": `$$.Execution.Input.${field}`,
-          Payload: s[state].Parameters.Payload,
-        });
-      else
-        expect(s[state].Parameters.FunctionName).toEqual({
-          "Fn::Join": ["", [{ "Fn::GetAtt": [fn, "Arn"] }, ":active"]],
-        });
-    }
-  }
-  const role = workflow.Properties.RoleArn["Fn::GetAtt"][0];
-  const invokes = policiesFor(r, role).filter((s) =>
-    actions(s).includes("lambda:InvokeFunction"),
-  );
-  expect(invokes).toHaveLength(1);
-  expect([invokes[0].Resource].flat()).toHaveLength(2);
-  expect([invokes[0].Resource].flat()).toEqual(
-    expect.arrayContaining(
-      ["Failure", "PhaseWorker"].map((fn) => ({
-        "Fn::Join": ["", [{ "Fn::GetAtt": [fn, "Arn"] }, ":*"]],
-      })),
-    ),
-  );
-  expect(
-    r.ControlHTTP.Properties.Environment.Variables
-      .MAR_LIFECYCLE_EXECUTION_ROUTING,
-  ).toBe("v1");
-  for (const fn of ["Replay", "Expiry"]) {
-    const role = r[fn].Properties.Role["Fn::GetAtt"][0];
-    expect(policiesFor(r, role).flatMap(actions)).not.toContain(
-      "lambda:GetFunction",
-    );
-    expect(
-      r[fn].Properties.Environment.Variables.MAR_LIFECYCLE_EXECUTION_ROUTING,
-    ).toBeUndefined();
-  }
-  // Every existing background target and its invoke permission remains active.
-  for (const resource of Object.values(r) as any[]) {
-    if (resource.Type === "AWS::Events::Rule")
-      for (const target of resource.Properties.Targets ?? [])
-        expect(JSON.stringify(target.Arn)).toContain(":active");
-    if (
-      resource.Type === "AWS::Lambda::Permission" &&
-      resource.Properties.Principal === "events.amazonaws.com"
-    )
-      expect(JSON.stringify(resource.Properties.FunctionName)).toContain(
-        ":active",
-      );
-  }
-});
-
 test("workflow drain can read protected stop proof without granting writes or unrelated listing", () => {
   const resources = template().Resources as Record<string, any>;
   const worker = Object.values(resources).find(
@@ -1491,4 +1116,394 @@ test("workflow drain can read protected stop proof without granting writes or un
   expect(listing[0].Condition).toEqual({
     StringLike: { "s3:prefix": "ecs-stopped/*.json" },
   });
+});
+
+const workflow = () =>
+  (
+    Object.values(template().Resources).find(
+      (r: any) => r.Type === "AWS::StepFunctions::StateMachine",
+    ) as any
+  ).Properties;
+
+test("the update workflow runs the six steps in order and polls every 10 seconds", () => {
+  const d = workflow().Definition,
+    states = d.States;
+  expect(d.StartAt).toBe("Route");
+  // Waiting steps stop 15 minutes after the update starts; Prepare's job too.
+  // A 4-hour deadline keeps an update from staying running forever.
+  expect(d.TimeoutSeconds).toBe(14400);
+  expect(template().Resources.ApplyBuild.Properties.TimeoutInMinutes).toBe(15);
+  expect(
+    template().Resources.ApplyBuild.Properties.QueuedTimeoutInMinutes,
+  ).toBe(5);
+  expect(states.Route.Default).toBe("Prepare");
+  // Run checks again starts at Check.
+  expect(states.Route.Choices[0].Next).toBe("Check");
+  const order: string[] = [];
+  let name = "Prepare";
+  while (states[name].Type !== "Succeed") {
+    const state = states[name];
+    if (state.Type === "Task")
+      order.push(state.Parameters.Payload?.step ?? state.Resource);
+    name =
+      state.Type === "Choice" ? state.Choices[0].Next : (state.Next as string);
+  }
+  expect(order).toEqual([
+    "prepare",
+    "arn:aws:states:::codebuild:startBuild.sync",
+    "pause",
+    "backup",
+    "apply",
+    "check",
+    "resume",
+  ]);
+  for (const [id, state] of Object.entries(states) as [string, any][]) {
+    if (state.Type === "Wait")
+      expect({ id, seconds: state.Seconds }).toEqual({ id, seconds: 10 });
+    if (state.Type === "Task" && id !== "Fail")
+      expect(state.Catch).toEqual([
+        { ErrorEquals: ["States.ALL"], ResultPath: "$.error", Next: "Fail" },
+      ]);
+    if (state.Type === "Task" && state.Parameters.Payload)
+      expect(state.Parameters.FunctionName).toEqual({
+        "Fn::Join": ["", [{ "Fn::GetAtt": ["PhaseWorker", "Arn"] }, ":active"]],
+      });
+  }
+  expect(states.Fail.Parameters.Payload).toEqual({
+    "operation.$": "$$.Execution.Input.operation",
+    "execution.$": "$$.Execution.Id",
+    step: "fail",
+    "error.$": "$.error",
+  });
+  expect(states.Failed.Type).toBe("Fail");
+  expect(states.PrepareImages.Parameters).toEqual({
+    ProjectName: { Ref: "ApplyBuild" },
+    "EnvironmentVariablesOverride.$": "$.prepare.build",
+  });
+});
+
+test("the workflow can run the image preparation job and call only the step function", () => {
+  const resources = template().Resources;
+  const statements = policiesFor(
+    resources,
+    workflow().RoleArn["Fn::GetAtt"][0],
+  );
+  const project =
+    "arn:aws:codebuild:us-east-1:111122223333:project/MultiAgentReviewerLifecycle";
+  const literalProject = (s: any) =>
+    [s.Resource]
+      .flat()
+      .some((r: any) => JSON.stringify(r).includes("ApplyBuild"));
+  for (const action of [
+    "codebuild:StartBuild",
+    "codebuild:StopBuild",
+    "codebuild:BatchGetBuilds",
+  ])
+    expect(
+      statements.some(
+        (s: any) => actions(s).includes(action) && literalProject(s),
+      ),
+    ).toBe(true);
+  for (const action of [
+    "events:PutTargets",
+    "events:PutRule",
+    "events:DescribeRule",
+  ])
+    expect(
+      permits(
+        statements,
+        action,
+        "arn:aws:events:us-east-1:111122223333:rule/StepFunctionsGetEventForCodeBuildStartBuildRule",
+      ),
+    ).toBe(true);
+  const invokes = statements.filter((s: any) =>
+    actions(s).includes("lambda:InvokeFunction"),
+  );
+  expect(invokes.map((s: any) => s.Resource)).toEqual([
+    { "Fn::Join": ["", [{ "Fn::GetAtt": ["PhaseWorker", "Arn"] }, ":*"]] },
+  ]);
+  expect(
+    permits(
+      statements,
+      "codebuild:StartBuild",
+      project.replace("MultiAgentReviewerLifecycle", "Other"),
+    ),
+  ).toBe(false);
+});
+
+test("the update page can tell whether its update execution exists", () => {
+  const resources = template().Resources;
+  const page = policiesFor(
+    resources,
+    resources.ControlHTTP.Properties.Role["Fn::GetAtt"][0],
+  );
+  const execution =
+    "arn:aws:states:us-east-1:111122223333:execution:MultiAgentReviewerLifecycle:run";
+  expect(permits(page, "states:DescribeExecution", execution)).toBe(true);
+  // Failure handling on the page and in the failure function reads the stacks.
+  for (const fn of ["ControlHTTP", "Failure", "PhaseWorker"])
+    for (const stack of [
+      "MarAssets",
+      "MultiAgentReviewer",
+      "MultiAgentReviewerLifecycle",
+    ])
+      expect(
+        permits(
+          policiesFor(
+            resources,
+            resources[fn].Properties.Role["Fn::GetAtt"][0],
+          ),
+          "cloudformation:DescribeStacks",
+          `arn:aws:cloudformation:us-east-1:111122223333:stack/${stack}/id`,
+        ),
+      ).toBe(true);
+  // A failed update deletes its change sets wherever it is recorded.
+  for (const fn of ["ControlHTTP", "Failure"]) {
+    const role = policiesFor(
+      resources,
+      resources[fn].Properties.Role["Fn::GetAtt"][0],
+    );
+    for (const target of [
+      "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/id",
+      "arn:aws:cloudformation:us-east-1:111122223333:changeSet/mar-0123456789abcdef-1/id",
+    ])
+      expect(permits(role, "cloudformation:DeleteChangeSet", target)).toBe(
+        true,
+      );
+    expect(
+      permits(
+        role,
+        "cloudformation:DeleteChangeSet",
+        "arn:aws:cloudformation:us-east-1:111122223333:stack/Other/id",
+      ),
+    ).toBe(false);
+  }
+  expect(
+    permits(
+      page,
+      "states:DescribeExecution",
+      execution.replace("MultiAgentReviewerLifecycle", "Other"),
+    ),
+  ).toBe(false);
+});
+
+test("image preparation runs the release worker only after checking its SHA-256", () => {
+  const resources = template().Resources;
+  const build = resources.ApplyBuild.Properties;
+  const commands = JSON.parse(build.Source.BuildSpec).phases.build.commands;
+  const check = commands.findIndex((c: string) =>
+    c.includes("sha256sum --check"),
+  );
+  const run = commands.findIndex((c: string) =>
+    c.includes("MAR_BROWSER_PHASE=lifecycle"),
+  );
+  expect(commands[0]).toContain('"$MAR_WORKER_URL"');
+  expect(commands[0]).toContain('--proto "=https"');
+  expect(check).toBeGreaterThan(0);
+  expect(run).toBeGreaterThan(check);
+  const statements = policiesFor(resources, build.ServiceRole["Fn::GetAtt"][0]);
+  const repository =
+    "arn:aws:ecr:us-east-1:111122223333:repository/ImageRepositoryName-native";
+  for (const action of [
+    "ecr:PutImage",
+    "ecr:CompleteLayerUpload",
+    "ecr:BatchGetImage",
+  ])
+    expect(permits(statements, action, repository)).toBe(true);
+  expect(
+    permits(
+      statements,
+      "ecr:PutImage",
+      repository.replace("ImageRepositoryName-native", "other"),
+    ),
+  ).toBe(false);
+  expect(
+    statements
+      .flatMap(actions)
+      .filter((a: string) => /^(s3|dynamodb|cloudformation):/.test(a)),
+  ).toEqual([]);
+});
+
+test("each controller image publishes a new version and moves the active alias to it", () => {
+  const resources = template().Resources;
+  for (const fn of ["ControlHTTP", "PhaseWorker", "Failure", "Replay"]) {
+    const version = resources[`${fn}InitialVersion`];
+    expect(JSON.stringify(version.Properties.Description)).toContain(
+      '{"Ref":"ControllerDigest"}',
+    );
+    expect(resources[`${fn}Active`].Properties.FunctionVersion).toEqual({
+      "Fn::GetAtt": [`${fn}InitialVersion`, "Version"],
+    });
+    expect(JSON.stringify(resources[fn].Properties.Code)).toContain(
+      "ControllerDigest",
+    );
+  }
+});
+
+test("an update changes every stack, including the lifecycle stack itself", () => {
+  const resources = template().Resources;
+  const worker = policiesFor(
+    resources,
+    resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
+  );
+  for (const stack of [
+    "MarAssets",
+    "MultiAgentReviewer",
+    "MultiAgentReviewerLifecycle",
+  ]) {
+    const arn = `arn:aws:cloudformation:us-east-1:111122223333:stack/${stack}/id`;
+    for (const action of [
+      "cloudformation:DescribeStacks",
+      "cloudformation:CreateChangeSet",
+      "cloudformation:ExecuteChangeSet",
+    ])
+      expect(permits(worker, action, arn)).toBe(true);
+  }
+  expect(
+    permits(
+      worker,
+      "cloudformation:CreateChangeSet",
+      "arn:aws:cloudformation:us-east-1:111122223333:stack/Other/id",
+    ),
+  ).toBe(false);
+  const deployment = deploymentStatements();
+  for (const [action, arn] of [
+    [
+      "states:UpdateStateMachine",
+      "arn:aws:states:us-east-1:111122223333:stateMachine:MultiAgentReviewerLifecycle",
+    ],
+    [
+      "lambda:UpdateFunctionCode",
+      "arn:aws:lambda:us-east-1:111122223333:function:MultiAgentReviewerLifecycle-PhaseWorker-abc",
+    ],
+    [
+      "lambda:PublishVersion",
+      "arn:aws:lambda:us-east-1:111122223333:function:MultiAgentReviewerLifecycle-PhaseWorker-abc",
+    ],
+    [
+      "lambda:UpdateAlias",
+      "arn:aws:lambda:us-east-1:111122223333:function:MultiAgentReviewerLifecycle-PhaseWorker-abc:active",
+    ],
+    [
+      "codebuild:UpdateProject",
+      "arn:aws:codebuild:us-east-1:111122223333:project/MultiAgentReviewerLifecycle",
+    ],
+    [
+      "iam:PutRolePolicy",
+      "arn:aws:iam::111122223333:role/MultiAgentReviewerLifecycle-WorkflowRole-abc",
+    ],
+    [
+      "ssm:PutParameter",
+      "arn:aws:ssm:us-east-1:111122223333:parameter/multi-agent-reviewer/lifecycle/outputs",
+    ],
+    [
+      "events:PutRule",
+      "arn:aws:events:us-east-1:111122223333:rule/MultiAgentReviewerLifecycle-ReplaySchedule-abc",
+    ],
+  ])
+    expect({ action, allowed: permits(deployment, action, arn) }).toEqual({
+      action,
+      allowed: true,
+    });
+  // The update never reads the sign-in secrets kept beside its outputs.
+  expect(
+    permits(
+      deployment,
+      "ssm:GetParameter",
+      "arn:aws:ssm:us-east-1:111122223333:parameter/multi-agent-reviewer/lifecycle/oauth",
+    ),
+  ).toBe(false);
+});
+
+test("the pause and check steps count reviews with the read-only history login", () => {
+  const { application } = release();
+  const resources = template().Resources;
+  const worker = policiesFor(
+    resources,
+    resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
+  );
+  expect(
+    permits(
+      worker,
+      "rds-data:ExecuteStatement",
+      "arn:aws:rds:us-east-1:111122223333:cluster:multiagentreviewer-historyabc",
+    ),
+  ).toBe(true);
+  const reader = Object.keys(application.Resources).find(
+    (id) =>
+      id.startsWith("HistoryReaderSecret") &&
+      application.Resources[id].Type === "AWS::SecretsManager::Secret",
+  )!;
+  const secret =
+    "arn:aws:secretsmanager:us-east-1:111122223333:secret:HistoryReaderSecret-abc";
+  const stack =
+    "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/id";
+  expect(
+    permits(worker, "secretsmanager:GetSecretValue", secret, {
+      "aws:cloudformation:logical-id": reader,
+      "aws:cloudformation:stack-id": stack,
+    }),
+  ).toBe(true);
+  for (const other of Object.keys(application.Resources).filter(
+    (id) =>
+      id !== reader &&
+      application.Resources[id].Type === "AWS::SecretsManager::Secret",
+  ))
+    expect(
+      permits(worker, "secretsmanager:GetSecretValue", secret, {
+        "aws:cloudformation:logical-id": other,
+        "aws:cloudformation:stack-id": stack,
+      }),
+    ).toBe(false);
+  const outputs = Object.values(application.Resources).find(
+    (r: any) =>
+      r.Type === "AWS::SSM::Parameter" &&
+      r.Properties.Name === "/multi-agent-reviewer/hosted/outputs",
+  ) as any;
+  const value = JSON.stringify(outputs.Properties.Value);
+  expect(value).toContain("historyCluster");
+  expect(value).toContain("historyReaderSecret");
+  expect(value).not.toContain("lifecycleEFS");
+  expect(value).not.toContain("lifecycleFixtureDefinitions");
+});
+
+test("settings have point-in-time recovery and saved CLI credentials are backed up daily for 30 days", () => {
+  const { application } = release();
+  const resources = application.Resources;
+  const auth = Object.entries(resources).find(
+    ([id, r]: any) =>
+      id.startsWith("ManagementAuth") && r.Type === "AWS::DynamoDB::Table",
+  )![1] as any;
+  expect(auth.Properties.PointInTimeRecoverySpecification).toEqual({
+    PointInTimeRecoveryEnabled: true,
+  });
+  const plans = Object.values(resources).filter(
+    (r: any) => r.Type === "AWS::Backup::BackupPlan",
+  ) as any[];
+  expect(plans).toHaveLength(1);
+  const rules = plans[0].Properties.BackupPlan.BackupPlanRule;
+  expect(rules).toHaveLength(1);
+  expect(rules[0].Lifecycle).toEqual({ DeleteAfterDays: 30 });
+  expect(rules[0].ScheduleExpression).toBe("cron(0 5 * * ? *)");
+  const vault = resources[rules[0].TargetBackupVault["Fn::GetAtt"][0]];
+  expect(vault.DeletionPolicy).toBe("Retain");
+  const selection = Object.values(resources).find(
+    (r: any) => r.Type === "AWS::Backup::BackupSelection",
+  ) as any;
+  const fs = Object.keys(resources).find(
+    (id) =>
+      id.startsWith("AuthFs") && resources[id].Type === "AWS::EFS::FileSystem",
+  )!;
+  expect(
+    JSON.stringify(selection.Properties.BackupSelection.Resources),
+  ).toContain(fs);
+  expect(
+    Object.values(resources).some(
+      (r: any) =>
+        r.Type === "AWS::ECS::TaskDefinition" &&
+        JSON.stringify(r.Properties.ContainerDefinitions).includes(
+          "lifecycle-efs",
+        ),
+    ),
+  ).toBe(false);
 });

@@ -120,10 +120,6 @@ func nativeError(code string, transient bool) error {
 	return &NativeDownloadError{Code: code, Transient: transient}
 }
 func NativeTransient(err error) bool {
-	var preparation *ImagePreparationError
-	if errors.As(err, &preparation) {
-		return preparation.Retryable(NativeTransient)
-	}
 	var e *NativeDownloadError
 	return errors.As(err, &e) && e.Transient
 }

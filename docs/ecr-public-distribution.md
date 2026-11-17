@@ -237,36 +237,21 @@ downloads are restarted; byte-range resumption is not promised.
 
 Fresh setup provisions the private repository, prepares all nine final images,
 then deploys them. Cached GitHub/completion phases read private expected runtime
-pins. Upgrades first cache the exact target worker and prepare all nine private
-images while the current version continues serving reviews. Owned CodeBuild
-jobs retry transient failures automatically within bounded budgets. Cancellation
-stops only registered preparation builds and proves termination. A final
-private-pin/source/withdrawal check precedes the atomic handoff to maintenance:
-admission closes once; writers stay open until admitted reviews drain. Existing
-independent encrypted backup, plan, apply, verification and replay follow. Image
-apply steps verify prepared private pins without external vendor/public reads.
-MAR release metadata is still revalidated before planning and committing apply
-ownership, preserving the existing withdrawn-release guard. This does not
-repeat provider downloads or public image pulls.
-No preparation receipt store replaces authoritative ECR pins.
+pins. Updates run the same preparation loop in one CodeBuild job, using the
+target release's worker, while the current version keeps serving reviews; see
+[browser updates](browser-upgrades.md). No preparation receipt store replaces
+authoritative ECR pins.
 
-Installer interface 5 and lifecycle protocol `mar-lifecycle/1` retain their outer
-contracts. New bundles require complete acquisition metadata; old workers drop
-these fields when hashing, so they cannot match the new catalog Bundle ID.
-Original saved worker/release bytes remain independently pinned. Ordinary
-account listing, status, renewal and disconnect remain provenance independent.
-
-Source qualification cannot replace real customer-AWS acquisition and upgrade
-qualification. Two post-cutover releases A and B, with immutable worker/base/
-runtime identities and compatible source metadata, must qualify A→B in separate
-synthetic fixtures before a production pointer update. Existing recovered history,
-backup evidence and installations are preserved. This implementation makes no
-claim that an older controller can automatically adopt the new release contract.
+Installer interface 5 retains its outer contract. New bundles require complete
+acquisition metadata; old workers drop these fields when hashing, so they cannot
+match the new catalog Bundle ID. Original saved worker/release bytes remain
+independently pinned. Ordinary account listing, status, renewal and disconnect
+remain provenance independent.
 
 ## Public original release artifacts
 
 The private GitHub repository's release assets are not an anonymous transport.
-Original interface5 worker/metadata, sidecars and notices instead use the retained
+Original interface5 worker/metadata and notices instead use the retained
 private versioned S3 bucket and CloudFront OAC resources in the vendor publisher
 template. This additive template change still requires an actual stack update;
 local fixture tests establish no deployed bucket, CDN, OIDC or publication proof.
@@ -275,7 +260,8 @@ OIDC provider or physical `MarECRPublicPublisher` role may be removed or replace
 Their trust and original ECR policy remain unchanged. All new origin resources
 and the role have retain policies. S3 uses AES256, BucketOwnerEnforced and all
 four public-access blocks. Only the exact distribution can anonymously serve
-`releases/*` and `qualification/*` through OAC; the bucket stays private.
+`releases/*` (and `qualification/*` objects published by earlier releases)
+through OAC; the bucket stays private.
 
 CloudFront uses its managed `cloudfront.net` domain, HTTPS-only GET/HEAD, a
 regional REST origin, SigV4-always OAC, `Compress: false` and the managed
@@ -297,17 +283,17 @@ list, delete, policy or distribution mutation permissions.
 The package job obtains only the dedicated reader session described above for
 native-pin computation. After native preparation and the canonical Go packager,
 the offline `--prepare` operation
-copies exactly these nine original files into a new package:
+copies exactly these eight original files into a new package:
 
-- `worker`, `release.json`, `manifest.json`, `compatibility.json`, `checksums.txt`;
+- `worker`, `release.json`, `manifest.json`, `checksums.txt`;
 - `third-party/README.md`, `third-party/agent-layer-LICENSE.txt`,
   `third-party/gh-LICENSE.txt`, `third-party/go-dependencies.txt`.
 
 It also records `cohort.json`: original repository/revision/version/run lineage,
 the Go-established Bundle ID and every allowlisted file's byte hash/length. The
-worker/release are verified against the ORIGINAL packager manifest, native worker
-hash and sidecar pins, without rebuilding or serializing a second Bundle ID.
-Worker maximum is 128 MiB, release/sidecar/manifest/notices 2 MiB and checksums
+worker/release are verified against the ORIGINAL packager manifest and native
+worker hash, without rebuilding or serializing a second Bundle ID.
+Worker maximum is 128 MiB, release/manifest/notices 2 MiB and checksums
 64 KiB. Native provider payloads, logs and private configuration are not inputs.
 
 Package uploads this immutable Actions artifact before creating the existing
@@ -324,8 +310,7 @@ Release keys are computed, never caller supplied:
 A single `releases/<version>/cohort.json` is also conditional-create-only: it binds
 the entire original cohort/source to the version and rejects a later silent repin.
 Same original bytes reuse; a different cohort or object never clobbers existing
-bytes. A new qualified sidecar has its own hash/key, leaving original release and
-worker references intact.
+bytes.
 
 Every write uses a bounded single `s3api put-object`, `IfNoneMatch=*`, expected
 owner 555566667777, AES256 and a base64-encoded full SHA256 checksum (manifest
@@ -346,64 +331,22 @@ raw SHA256/length match and no redirect. It sends `Accept-Encoding: identity`,
 ignores proxy environment and carries no AWS/GitHub credentials. Four bounded
 public attempts cover propagation; they never issue another write.
 
-## Later qualification projection publication
+Public integration files are mode 0600: `publications.json` maps each file SHA
+to `{url,sha256,bytes}`; `release-refs.json` contains `artifact_hosts` and
+`published.{release,worker}`. `receipt.json` separately retains private STS,
+stack, S3 keys/version IDs, original cohort, attempts and partial status. None of
+that private provenance goes in public bytes. Partial verified maps survive
+failure too.
 
-Only the existing vendor operator SSO profile `multi-agent-reviewer-prod-sso` may
-use `--mode qualification --profile multi-agent-reviewer-prod-sso`; STS must
-identify an AWSReservedSSO session in vendor account 555566667777. This does not
-assume the tagged role or widen trust. It cannot upload release-prefix objects. The explicit `--package`
-is the retained ORIGINAL package above; `--root` is the owned new fixture run and
-`--manifest` is the helper's mode 0600 `mar-qualification-publication/1` classified
-file list. There is no recursive upload or caller-controlled key. Files must be
-nonsymlink regular files, mode 0600, inside that root with exact hashes/lengths.
+## Publishing the update catalog
 
-The boundary accepts the actual qualification helper's strict public summary,
-EvidenceManifest and Compatibility wire fields, not raw observations. Summaries
-contain only component/time/result/counts, exact source/release/schema pins and
-commitments to ENTIRE private evidence. Raw account/resource identifiers, native
-URLs, history/configuration and direct secret-value hashes have no fields in
-that projection. Public evidence manifests point only at the same distribution's
-content-addressed component summary; restore qualifications point at component
-evidence manifests. Evidence manifests are limited to 4 MiB, projected artifacts
-to 8 MiB and sidecars to 2 MiB. Before publishing a qualified sidecar, the publisher reads all five referenced
-public evidence manifests and their summaries through the same unsigned bounded
-HTTPS transport. Exact target/release/worker/schema/component pins, completion
-times, SHA/lengths and the one synthetic source ID must agree across the entire
-chain. Every reference must use the actual distribution and content-addressed
-target namespace before it is fetched. Only the separately validated actual
-observation helper can establish native success.
-No current A/B artifact or actual restore success is asserted by local fixtures.
-
-Keys are `qualification/<TARGET_BUNDLE_ID>/<FILE_SHA256>/<component>-summary.json`,
-`<component>-evidence.json` or `compatibility.json`. Public integration files are
-mode 0600: `publications.json` maps each file SHA to `{url,sha256,bytes}`;
-`release-refs.json` contains `artifact_hosts` and `published.{release,worker}` for
-the release invocation. Qualification produces `classified-publications.json`,
-the original explicit manifest with verified URLs filled in, directly consumable
-by the helper's `checked_publications`/`proofs.py --publications` interface.
-`receipt.json` separately retains private STS, stack, S3 keys/version IDs, original
-cohort, attempts and partial status. None of that private provenance goes in
-public proof bytes. Partial verified maps survive failure too.
-
-Root first retains encrypted private observations, obtains real five-component
-content/restore proofs on new synthetic fixtures, publishes/readbacks projected
-summaries, builds/publishes component evidence, then builds/publishes a SECOND
-qualified sidecar. The original placeholder remains unqualified and immutable.
-Before setting the qualified catalog, first deploy the current merged APPROVED
-website source to the existing production branch through the history-preserving
-deployment flow. The old October 28 production commit predates `/api/releases`;
-rebuilding it cannot provide the endpoint. Keep the catalog empty during this
-deployment and read back the anonymous `/api/releases` JSON with an empty
-`entries` array through the production coming-soon gate.
-
-After that readback and full actual qualification, construct the actual
-`mar-lifecycle/1` CatalogDocument with exact CDN release/worker/qualified-sidecar
-refs, original Bundle ID and synthetic source A's ID only. Root sets compact
+Before setting the catalog, deploy the current approved website source to the
+production branch through the history-preserving deployment flow, keep the
+catalog empty, and read back the anonymous `/api/releases` JSON with an empty
+`entries` array. Then construct the `mar-lifecycle/2` CatalogDocument with the
+exact CDN release and worker refs and Bundle ID, newest first. Root sets compact
 `MAR_UPGRADE_CATALOG` through the existing Amplify environment mechanism, rebuilds
-the same current approved commit (the value is copied at build time), verifies
-the exact intended `/api/releases` JSON readback and verifies normal Catalog.Load
-and Ready. Installer `MAR_INSTALLATION_RELEASE_PARAMETER` remains unchanged;
-existing customer source IDs remain excluded. Existing controllers still see an
-unavailable state; its existing reason may change from no-release to incompatible
-release. Full real A-to-B/recovery/data-preservation qualification precedes final
-GitHub draft publication or customer cutover. No new UI or approval step is added.
+the same commit (the value is copied at build time) and verifies the exact
+`/api/releases` readback. Installer `MAR_INSTALLATION_RELEASE_PARAMETER` remains
+unchanged. Installations with an older update page need the one-time switch in
+[browser updates](browser-upgrades.md#switching-an-older-installation-to-this-update-system).

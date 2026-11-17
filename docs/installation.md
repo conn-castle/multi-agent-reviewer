@@ -157,46 +157,32 @@ already claimed head. See the [hosted canary](review-qualification.md#hosted-res
 
 ## Updates
 
-The approved standard upgrade is customer-owned: review an immutable release,
-explicitly start it, pause admission, drain running work, create an independent
-backup, inspect both stack changes, apply, verify preservation and health, then
-restore the prior admission state. Live availability must remain blocked until
-the release, source schema and real AWS component restore evidence are qualified.
-Local orchestration checks do not qualify a live installation or prove recovery.
+Updates are customer-owned and run from the update page, linked from both
+dashboards. The numeric installation owner alone starts an update; dashboard
+administrators can view status. Choose **Start update** once: MAR prepares the
+newest release with the installed database schema, pauses reviews and lets
+running reviews finish, backs up review history and settings, updates the three
+stacks with CloudFormation, checks the result, and reopens reviews. Requests
+that arrive while paused are stored durably and replayed afterward.
 
-The persistent customer lifecycle page is the control and recovery entry
-from both dashboards. Numeric installation owners alone control updates; dashboard
-administrators have read-only update status. Signing in or reading status cannot
-start work. Sessions may expire without losing an operation.
+A failure before the stack update reopens reviews; start again. A failed stack
+update rolls back automatically and reopens reviews if the installation is
+healthy. A failed check keeps reviews paused until **Run checks again** passes.
+There is no automatic rollback or restore. See [browser updates](browser-upgrades.md).
 
-Requests received during maintenance must be acknowledged only after durable
-customer-AWS acceptance, coalesced per PR and automatically rechecked against
-current PR state, permissions and settings when reopening. Active reviews finish;
-the standard update never force-stops them. A failure keeps maintenance and recovery
-holds until the owner chooses the phase-specific retry or a qualified newer fix.
+## Backups
 
-The update page runs one automatic sequence without a Cancel action.
-After apply starts, resume reconciles the same exact operation/release. Verification
-retry runs checks only. These controls must never imply an automatic rollback.
+Each update backs up the Aurora history cluster and the settings table with AWS
+Backup before changing anything; AWS Backup deletes these recovery points after
+30 days. The settings table also has point-in-time recovery, and saved CLI
+credentials on EFS are backed up daily and kept 30 days. AWS backup and storage
+charges apply.
 
-See [Browser upgrades and independent recovery](browser-upgrades.md) for the
-implemented flow, waiting-request semantics, native retry states and release gates.
-
-## Recovery and backup retention
-
-Managed pre-update copies expire 60 days after creation. Copies required by an
-unresolved operation or recovery stay held through controller outages and browser
-closure. Expiry verifies exact product ownership and operation linkage; it never
-expires existing backups or live data. Partial copies are labelled incomplete and
-cannot authorize an update. AWS compute, requests, backup and storage charges apply.
-
-Recovery means separate restored resources plus verified history, artifact,
-configuration and provenance reads, with an explicit plan for newer live data.
-Never restore an older lifecycle snapshot over current requests/control state,
-reactivate expired sessions or revoked permissions, or overwrite live storage.
-Same-account backups are not cross-account disaster recovery or a full cloned app.
-Live component restore qualification and any actual recovery require their own
-controlled authorization. No cloud restore is implied by local tests.
+Recovery means restoring into separate resources and verifying history,
+artifacts and settings, with an explicit plan for newer live data. Never restore
+an older snapshot over current lifecycle control state, reactivate expired
+sessions or revoked permissions, or overwrite live storage. Same-account backups
+are not cross-account disaster recovery.
 
 ## Data retention and removal
 

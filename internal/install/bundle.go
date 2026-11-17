@@ -31,6 +31,9 @@ type Bundle struct {
 	ApplicationTemplate json.RawMessage   `json:"application_template"`
 	BootstrapTemplate   json.RawMessage   `json:"bootstrap_template,omitempty"`
 	LifecycleTemplate   json.RawMessage   `json:"lifecycle_template,omitempty"`
+	// Schema is the SHA-256 of the release's history database schema. Updates
+	// only install releases whose schema equals the installed one.
+	Schema string `json:"schema,omitempty"`
 }
 
 // DecodeBundle validates release image pins and stack parameter contracts before
@@ -178,7 +181,8 @@ func applicationParameterKeys() []string {
 	return keys
 }
 
-func imageParameters(b Bundle) []cfntypes.Parameter {
+// ImageParameters are the application stack image digest parameters.
+func ImageParameters(b Bundle) []cfntypes.Parameter {
 	parameters := make([]cfntypes.Parameter, 0, len(Targets))
 	for _, target := range Targets {
 		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String(digestParameter(target)), ParameterValue: aws.String(b.DeploymentDigest(target))})

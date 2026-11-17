@@ -14,12 +14,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/smithy-go/middleware"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 func TestFreshDashboardOAuthStillWritesEphemeralStateDuringClosedMaintenance(t *testing.T) {
-	store, _ := localStore(t)
+	store, _ := lifecycle.LocalStore(t)
 	ctx := context.Background()
 	before, _ := store.Read(ctx)
 	after := before

@@ -62,7 +62,6 @@ const parts={
   'go':{steps:['services','go','vet'],go:'remaining'},
   'website':{steps:['services','dashboard-build','website']},
   'scripts':{steps:['diagnostics']},
-  // The lifecycle browser fixture uses the LocalStack DynamoDB endpoint.
   'browser':{steps:['services','management-browser']},
 };
 // Branch CI runs only the parts a change can affect; main and releases run

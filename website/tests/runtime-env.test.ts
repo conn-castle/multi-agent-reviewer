@@ -135,14 +135,13 @@ test("published catalog survives the production Next loader and releases route",
     bytes: 1,
   });
   const catalog = {
-    protocol: "mar-lifecycle/1",
+    protocol: "mar-lifecycle/2",
     entries: [
       {
         version: "v1.2.3",
         bundle_id: bundle,
         release: artifact("release.json"),
         worker: artifact("worker"),
-        sidecar: artifact("compatibility.json"),
         withdrawn: false,
       },
     ],

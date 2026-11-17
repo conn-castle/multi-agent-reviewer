@@ -136,7 +136,7 @@ func (s *countedLifecycleRead) Query(ctx context.Context, _ *dynamodb.QueryInput
 }
 func TestWorkspaceUsesOneBoundedLifecycleSummary(t *testing.T) {
 	f, _, _, _, _, _ := liveStartFixture(t)
-	api := &countedLifecycleRead{t: t, lifecycleRead: lifecycleRead{state: lifecycle.State{AdmissionOpen: false, Binding: lifecycle.Binding{Version: "v1.0.0", Origin: "https://syntheticupdate.lambda-url.us-east-1.on.aws"}, Operation: &lifecycle.Operation{Phase: "backup", Hold: true}}}}
+	api := &countedLifecycleRead{t: t, lifecycleRead: lifecycleRead{state: lifecycle.State{AdmissionOpen: false, Binding: lifecycle.Binding{Version: "v1.0.0", Origin: "https://syntheticupdate.lambda-url.us-east-1.on.aws"}, Operation: &lifecycle.Operation{Phase: "running", Step: "backup"}}}}
 	f.h.Lifecycle = &lifecycle.AWS{Store: lifecycle.Store{API: api, Table: "fixture"}}
 	f.h.Licensing.Client = licensing.NewClient()
 	response := f.request("GET", "/api/workspace", nil, f.login(t))

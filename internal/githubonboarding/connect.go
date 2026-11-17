@@ -38,7 +38,6 @@ const (
 type ConnectOptions struct {
 	Owner, OwnerType, Admin, BundleID string
 	LifecycleURL                      string
-	RecoveryURL                       string
 	AdminID                           int64
 	OwnerID                           int64
 	Now                               func() time.Time
@@ -324,7 +323,7 @@ func newRequest(opts ConnectOptions, managementURL, webhookURL string, now time.
 		ownerLabel = ownerLabel[:30]
 	}
 	name := "MAR " + ownerLabel
-	return Request{RecoveryURL: strings.TrimRight(opts.RecoveryURL, "/"), LifecycleURL: strings.TrimRight(opts.LifecycleURL, "/"), State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, OwnerID: opts.OwnerID, Admin: opts.Admin, AdminID: opts.AdminID, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}, nil
+	return Request{LifecycleURL: strings.TrimRight(opts.LifecycleURL, "/"), State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, OwnerID: opts.OwnerID, Admin: opts.Admin, AdminID: opts.AdminID, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}, nil
 }
 
 // storedAttempt is one onboarding state's parameters as found in SSM.

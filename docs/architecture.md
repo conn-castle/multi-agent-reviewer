@@ -258,12 +258,13 @@ new generation. It requires verified predecessor evidence and stopped work;
 missing termination proof prevents a successor. Each recovery attempt has its
 own truthful GitHub Check. See [Resume review](installation.md#recover-an-eligible-usage-limit-failure).
 
-Browser updates use independent owner-only lifecycle controls to pause new
-admission and let active work finish without force-stopping it. They retain and
-coalesce incoming requests, verify independent backups, and guard both stack
-plans before applying either. Reopening admission replays the latest eligible
-PR work. See [updates](browser-upgrades.md) for cancellation, same-target
-resume, verification retries and backup retention.
+Browser updates run six steps from the owner's update page in the lifecycle
+stack: prepare the release's images while reviews run, pause admission and let
+active work finish without force-stopping it, back up review history and
+settings with AWS Backup, apply CloudFormation change sets to the assets,
+application and lifecycle stacks (refusing any that remove or replace a data
+store), check the result, then reopen and replay held requests. See
+[updates](browser-upgrades.md).
 
 ## Trust and credentials
 
@@ -338,10 +339,13 @@ existing review admission workflow. Aurora can pause after inactivity; storage,
 backups, EFS, S3, and ECR remain billable.
 
 Verified browser release bundles contain account-independent templates and
-digest-pinned image references. The assets
-stack precedes the application stack; updates across the two are not atomic.
+digest-pinned image references. The assets stack precedes the application
+stack, and the lifecycle stack is updated last; updates across stacks are not
+atomic.
 Persistent resources are retained on removal/replacement, and Aurora has deletion
-protection and seven-day point-in-time backups. Retention across stack lifecycles
+protection and seven-day point-in-time backups. The settings table has
+point-in-time recovery, and saved CLI credentials on EFS have daily AWS Backup
+recovery points kept 30 days. Retention across stack lifecycles
 is distinct from the backup window. Removing the application stack also removes
 its S3 deletion-deny policy; it does not erase the retained bucket.
 

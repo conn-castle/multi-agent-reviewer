@@ -396,16 +396,14 @@ func Run(ctx context.Context, opts Options) (result error) {
 		defer cancel()
 		failureReason = "github_connection_failed"
 		lifecycleURL := ""
-		recoveryURL := ""
 		if len(bundle.LifecycleTemplate) > 0 {
 			controls, e := readLifecycle(ctx, p)
 			if e != nil {
 				return e
 			}
 			lifecycleURL = controls.URL
-			recoveryURL = controls.RecoveryURL
 		}
-		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{RecoveryURL: recoveryURL, LifecycleURL: lifecycleURL, Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID(), OnRequest: func(req githubonboarding.Request) error {
+		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{LifecycleURL: lifecycleURL, Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID(), OnRequest: func(req githubonboarding.Request) error {
 			return githubonboarding.WriteSetup(ctx, p, "onboarding", req.State, true)
 		}}, githubonboarding.ConnectClients{SSM: p, CFN: cfn})
 		if err != nil {

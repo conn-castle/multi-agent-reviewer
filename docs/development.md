@@ -260,11 +260,11 @@ only with authorization and after required checks; compare per-step/per-reviewer
 run timings in the retrospective. Focus follow-up work on reliability and UX,
 not custom review-quality tuning.
 
-Use browser setup for installation and the independent browser lifecycle for
-updates. Updates pause new admission, drain active work without force-stopping
-it, verify backups and inspect both stack plans before applying changes. Do not
-bypass persistent-resource protections with direct stack updates. See
-[browser updates](browser-upgrades.md) for recovery and qualification limits.
+Use browser setup for installation and the update page for updates. Updates
+pause new admission, let active work finish without force-stopping it, back up
+with AWS Backup and refuse change sets that remove or replace a data store. Do
+not bypass persistent-resource protections with direct stack updates, except
+the documented one-time switch. See [browser updates](browser-upgrades.md).
 
 ### Producing a release
 
@@ -301,7 +301,7 @@ the same workflow run. It synthesizes both templates from TypeScript CDK,
 prepares the small interface5 browser worker
 and original release metadata. Image payloads remain in the registry;
 packaging never rebuilds or transfers them. The GitHub release remains a **draft**
-for human inspection. Packaging retains the original worker, release, sidecar,
+for human inspection. Packaging retains the original worker, release,
 manifest and notices by immutable Actions artifact ID. The original worker's
 actual `native-pins.json` computation record is retained separately in
 `release-package-provenance-<run_attempt>`. Download it from the same workflow run

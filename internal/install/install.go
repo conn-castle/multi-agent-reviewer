@@ -344,21 +344,19 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		}
 		return sourceAuth, nil
 	}
-	for _, target := range Targets {
-		if bootstrap {
-			err = prepareImage(prepareCtx, b, target, expectedURI, source, destinationAuth, nil, opts.NativeProgress)
-		} else {
-			var ready bool
-			ready, err = inspectPrepared(ctx, expectedURI+":"+b.Version+"-"+target, b.DeploymentDigest(target), destinationAuth)
+	if bootstrap {
+		if err = prepareTargets(prepareCtx, b, expectedURI, source, destinationAuth, opts.NativeProgress); err != nil {
+			return err
+		}
+	} else {
+		for _, target := range Targets {
+			ready, err := inspectPrepared(ctx, expectedURI+":"+b.Version+"-"+target, b.DeploymentDigest(target), destinationAuth)
 			if err == nil && !ready {
 				err = fail("image_cache_missing", "prepared private image is missing", nil)
 			}
-		}
-		if err != nil {
-			if bootstrap {
-				err = preparationFailure(err)
+			if err != nil {
+				return prefixed(target, err)
 			}
-			return prefixed(target, err)
 		}
 	}
 	if bootstrap && opts.NativeProgress != nil {
@@ -437,7 +435,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if err != nil {
 		return awsFailure(ctx, "template_upload_failed", "upload deployment template", "S3", "PutObject", key, err)
 	}
-	parameters := append(storageParameters, imageParameters(b)...)
+	parameters := append(storageParameters, ImageParameters(b)...)
 	if existing == nil && catalogURL != "" {
 		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(catalogURL)})
 	}

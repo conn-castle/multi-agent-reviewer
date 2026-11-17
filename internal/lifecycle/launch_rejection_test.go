@@ -44,7 +44,7 @@ func readWriter(t *testing.T, store Store, id string) map[string]string {
 
 // The explicit hosted path runs with ordinary operator SDK clients; no lifecycle
 // environment middleware is necessary to retain and resolve its launch request.
-func TestHostedDefinitiveStartRejectionDoesNotBlockDrainOrCancellation(t *testing.T) {
+func TestHostedDefinitiveStartRejectionDoesNotBlockDrain(t *testing.T) {
 	for _, code := range []string{"AccessDeniedException", "InvalidExecutionInput"} {
 		t.Run(code, func(t *testing.T) {
 			store, api := localStore(t)
@@ -77,20 +77,13 @@ func TestHostedDefinitiveStartRejectionDoesNotBlockDrainOrCancellation(t *testin
 			after := before
 			after.AdmissionOpen = false
 			after.WritersOpen = false
-			after.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "update-execution", Phase: "drain", Cancel: true, Hold: true, PreviousAdmission: true, PreviousWriters: true, Native: map[string]string{}}
+			after.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "update-execution", Phase: "running", Step: "pause"}
 			if e = store.Save(context.Background(), before, after); e != nil {
 				t.Fatal(e)
 			}
 			native := &AWS{Store: store}
-			if done, e := native.Drain(context.Background(), after); e != nil || !done {
+			if done, e := native.Drain(context.Background()); e != nil || !done {
 				t.Fatalf("rejected launch blocked drain: %v %v", done, e)
-			}
-			if result, e := (Worker{Controller: Controller{Store: store}, Tasks: native}).Tick(context.Background(), Tick{Operation: after.Operation.ID, Execution: after.Operation.Execution}); e != nil || !result.Done {
-				t.Fatalf("rejected launch trapped safe cancellation: %+v %v", result, e)
-			}
-			current, _ := store.Read(context.Background())
-			if !current.AdmissionOpen || current.Operation.Hold || current.Operation.Phase != "canceled" {
-				t.Fatal("safe cancellation did not restore admission")
 			}
 			if calls.Load() != 1 {
 				t.Fatal("no-launch proof depended on missing-execution lookup")
@@ -231,53 +224,6 @@ func TestConfiguredECSLaunchPersistsDefinitiveNoTaskRejectionAndKeepsPartialLaun
 	}
 }
 
-func TestPrivateSQLRejectionSurvivesConcurrentCancelAndAllowsSafeReopen(t *testing.T) {
-	store, _ := localStore(t)
-	ctx := context.Background()
-	before, _ := store.Read(ctx)
-	after := before
-	after.AdmissionOpen = false
-	after.WritersOpen = false
-	after.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "owned", Phase: "backup", Attempt: 1, Hold: true, PreviousAdmission: true, PreviousWriters: true, Source: before.Binding, Native: map[string]string{}}
-	if e := store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		if !strings.HasSuffix(r.Header.Get("X-Amz-Target"), "RunTask") {
-			t.Error("no-launch reconciliation tried native listing/description")
-		}
-		current, e := store.Read(ctx)
-		if e != nil {
-			t.Error(e)
-		}
-		next := current
-		next.Operation.Cancel = true
-		if e = store.Save(ctx, current, next); e != nil {
-			t.Error(e)
-		}
-		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-		w.WriteHeader(400)
-		fmt.Fprint(w, `{"__type":"AccessDeniedException","message":"synthetic rejected SQL launch"}`)
-	}))
-	defer server.Close()
-	a := &AWS{Store: store, ECS: ecs.NewFromConfig(syntheticConfig(server.URL))}
-	if _, _, e := a.sql(ctx, after.Operation, SQLTask{Cluster: "cluster", Definition: "sql:1", Subnets: []string{"subnet"}, SecurityGroups: []string{"sg"}}, "baseline"); e == nil {
-		t.Fatal("SQL launch rejection claimed success")
-	}
-	current, _ := store.Read(ctx)
-	if !current.Operation.Cancel || current.Operation.Native["sql-input/baseline/1"] == "" {
-		t.Fatal("concurrent cancel lost exact helper request")
-	}
-	if result, e := (Worker{Controller: Controller{Store: store}, Tasks: a}).Tick(ctx, Tick{Operation: current.Operation.ID, Execution: current.Operation.Execution}); e != nil || !result.Done {
-		t.Fatalf("rejected SQL helper trapped cancellation: %+v %v", result, e)
-	}
-	current, _ = store.Read(ctx)
-	if current.Operation.Hold || !current.AdmissionOpen || current.Operation.Phase != "canceled" || calls.Load() != 1 {
-		t.Fatal("safe rejection did not reopen without absence inference")
-	}
-}
 func TestSchemaLaunchRejectionIsRetainedWithoutLookingForANeverStartedTask(t *testing.T) {
 	store, _ := localStore(t)
 	ctx := context.Background()
@@ -307,8 +253,8 @@ func TestSchemaLaunchRejectionIsRetainedWithoutLookingForANeverStartedTask(t *te
 	if e := store.get(ctx, "provision/"+fingerprint(event.StackID+event.RequestID), &receipt); e != nil || receipt.Rejection != "InvalidParameterException" || receipt.LaunchInput == "" {
 		t.Fatalf("schema rejection proof missing: %+v %v", receipt, e)
 	}
-	if done, e := a.Reconcile(ctx, &Operation{Source: before.Binding, Native: map[string]string{}}); e != nil || !done || calls.Load() != 1 {
-		t.Fatalf("schema no-launch record trapped reconciliation: %v %v calls=%d", done, e, calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("schema rejection made %d native calls", calls.Load())
 	}
 }
 
@@ -351,8 +297,7 @@ func TestAdmissionClosureFencesPreparedLaunchWithoutLeaseOrNativeListing(t *test
 	if _, e := barrier.StartExecution(ctx, sfn.NewFromConfig(syntheticConfig(server.URL)), request); e == nil {
 		t.Fatal("admission closure failed to fence launch")
 	}
-	state, _ := store.Read(ctx)
-	if done, e := (&AWS{Store: store}).Drain(ctx, state); e != nil || !done {
+	if done, e := (&AWS{Store: store}).Drain(ctx); e != nil || !done {
 		t.Fatalf("unlaunched prepared registration trapped drain: %v %v", done, e)
 	}
 	writers, e := store.Barrier().Writers(ctx)

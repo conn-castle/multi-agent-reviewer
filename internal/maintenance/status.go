@@ -39,29 +39,6 @@ func (s Store) DeferStatus(ctx context.Context, raw []byte) (bool, error) {
 	return true, e
 }
 
-// InvocationParent is used only on private internal writer handlers. It cannot
-// select a bypass unless the retained controller authorized that exact execution.
-func InvocationParent(raw []byte) string {
-	var event struct {
-		ExecutionARN string `json:"execution_arn"`
-	}
-	if json.Unmarshal(raw, &event) == nil && event.ExecutionARN != "" {
-		return event.ExecutionARN
-	}
-	var batch events.SQSEvent
-	if json.Unmarshal(raw, &batch) == nil && len(batch.Records) == 1 && batch.Records[0].EventSource == "aws:sqs" {
-		var env struct {
-			Event struct {
-				ExecutionARN string `json:"execution_arn"`
-			} `json:"event"`
-		}
-		if json.Unmarshal([]byte(batch.Records[0].Body), &env) == nil {
-			return env.Event.ExecutionARN
-		}
-	}
-	return ""
-}
-
 var ErrStatusUnavailable = errors.New("queued status could not be retained; delivery remains unacknowledged")
 
 func statusDLQ(raw []byte) bool {

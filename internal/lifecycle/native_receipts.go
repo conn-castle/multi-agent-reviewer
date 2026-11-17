@@ -8,7 +8,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -262,38 +261,6 @@ func (a *AWS) reapNativeWriters(ctx context.Context) error {
 // authoritative rejection receipt is independent of control revision so a
 // concurrent Cancel cannot lose a no-launch response.
 type taskRejection struct{ Request, Code string }
-
-func (a *AWS) retainTaskRejection(ctx context.Context, request, code string) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	record := taskRejection{Request: request, Code: code}
-	e := a.Store.Record(cleanup, "native-rejection/"+fingerprint(request), record, nil)
-	if !errors.Is(e, ErrStale) {
-		return e
-	}
-	var old taskRejection
-	if e = a.Store.get(cleanup, "native-rejection/"+fingerprint(request), &old); e != nil {
-		return e
-	}
-	if old != record {
-		return errors.New("native rejection receipt differs from retained request")
-	}
-	return nil
-}
-func (a *AWS) taskLaunchRejected(ctx context.Context, request string) (bool, error) {
-	var record taskRejection
-	e := a.Store.get(ctx, "native-rejection/"+fingerprint(request), &record)
-	if errors.Is(e, ErrMissing) {
-		return false, nil
-	}
-	if e != nil {
-		return false, e
-	}
-	if record.Request != request || record.Code == "" {
-		return false, errors.New("native rejection receipt identity is invalid")
-	}
-	return true, nil
-}
 
 // NativeAttempt preserves the upper bound and provenance of each ECS API attempt.
 // A missing/truncated payload is never interpreted as a no-task response.

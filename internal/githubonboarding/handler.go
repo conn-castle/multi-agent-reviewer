@@ -63,7 +63,6 @@ type Request struct {
 	AppName       string    `json:"app_name"`
 	ManagementURL string    `json:"management_url"`
 	LifecycleURL  string    `json:"lifecycle_url,omitempty"`
-	RecoveryURL   string    `json:"recovery_url,omitempty"`
 	WebhookURL    string    `json:"webhook_url"`
 	ExpiresAt     time.Time `json:"expires_at"`
 }
@@ -613,9 +612,6 @@ func (r Request) manifest() map[string]any {
 	callbacks := []string{strings.TrimRight(r.ManagementURL, "/") + "/auth/callback"}
 	if r.LifecycleURL != "" {
 		callbacks = append(callbacks, strings.TrimRight(r.LifecycleURL, "/")+"/auth/callback")
-	}
-	if r.RecoveryURL != "" {
-		callbacks = append(callbacks, strings.TrimRight(r.RecoveryURL, "/")+"/auth/callback")
 	}
 	return map[string]any{
 		"name": r.AppName, "url": r.ManagementURL, "hook_attributes": map[string]any{"url": r.WebhookURL, "active": true},

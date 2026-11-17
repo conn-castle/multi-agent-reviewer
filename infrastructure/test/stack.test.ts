@@ -324,7 +324,7 @@ test("release parameters match required installer inputs and the optional catalo
     p.Type.startsWith("AWS::SSM::Parameter::Value"),
   ) as any[];
   expect(bindings.map((p) => p.Default).sort()).toEqual(
-    ["cache", "configuration-role", "key", "replay", "url"].map(
+    ["cache", "key", "replay", "url"].map(
       (k) => "/multi-agent-reviewer/lifecycle/" + k,
     ),
   );
@@ -5349,7 +5349,10 @@ function deployedValue(
         return resource.Properties.Name;
       case "AWS::DynamoDB::Table":
       case "AWS::ECS::Cluster":
+      case "AWS::RDS::DBCluster":
         return id;
+      case "AWS::SecretsManager::Secret":
+        return `arn:aws:secretsmanager:us-east-1:333344445555:secret:${id}-abcdef`;
       case "AWS::EC2::Subnet":
         return `subnet-${id.toLowerCase()}`;
       default:
@@ -5434,6 +5437,16 @@ test("deployed HostedOutputs decode through hosted.LoadOutputs", () => {
     claudeSetupTokenParameter: "/multi-agent-reviewer/claude/setup-token",
     authHandoffPrefix: "/multi-agent-reviewer/auth-handoff",
   });
+  // The update's pause and check steps read these from the same parameter.
+  const history = JSON.parse(
+    releaseParameterValue("/multi-agent-reviewer/hosted/outputs"),
+  );
+  expect(history.historyCluster).toMatch(
+    /^arn:aws:rds:us-east-1:333344445555:cluster:History/,
+  );
+  expect(history.historyReaderSecret).toMatch(
+    /^arn:aws:secretsmanager:.*:secret:HistoryReaderSecret/,
+  );
   expect(Object.keys(decoded.auth).sort()).toEqual([
     "antigravity",
     "claude",
@@ -5504,8 +5517,8 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "fixtureStateMachineArn",
     "githubAppId",
     "githubInstallationId",
-    "lifecycleEFS",
-    "lifecycleFixtureDefinitions",
+    "historyCluster",
+    "historyReaderSecret",
     "lifecycleReplayFunction",
     "lifecycleSQL",
     "lifecycleStatusFunction",
@@ -7264,7 +7277,7 @@ test("short Lambda retries consume their original stage and hour budgets", async
   expect(checked).toBeGreaterThan(10);
 });
 
-test("application lifecycle writes cannot change control or backup holds and configuration reads use actual secrets", () => {
+test("application lifecycle writes cannot change update control and no secret has a resource policy", () => {
   const template = synth();
   const resources = template.toJSON().Resources;
   for (const resource of Object.values(resources) as any[]) {
@@ -7313,17 +7326,7 @@ test("application lifecycle writes cannot change control or backup holds and con
   const secretPolicies = Object.values(resources).filter(
     (r: any) => r.Type === "AWS::SecretsManager::ResourcePolicy",
   ) as any[];
-  expect(secretPolicies).toHaveLength(2);
-  for (const policy of secretPolicies) {
-    const statements = policy.Properties.ResourcePolicy.Statement.filter(
-      (s: any) => actionsOf(s).includes("secretsmanager:GetSecretValue"),
-    );
-    expect(statements).toHaveLength(1);
-    expect(JSON.stringify(statements[0].Principal)).toContain(
-      "SsmParameterValuemultiagentreviewerlifecycleconfigurationrole",
-    );
-    expect(statements[0].Resource).toEqual(policy.Properties.SecretId);
-  }
+  expect(secretPolicies).toHaveLength(0);
   const provisioner = Object.values(resources).find(
     (r: any) =>
       r.Type === "AWS::Lambda::Function" &&

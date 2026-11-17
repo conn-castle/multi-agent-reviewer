@@ -2,8 +2,6 @@ package lifecycle
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
-func fixtureCandidate() Candidate {
+func fixtureBundle() install.Bundle {
 	params := map[string]any{}
 	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
 		params[key] = map[string]string{"Type": "String"}
@@ -46,38 +44,14 @@ func fixtureCandidate() Candidate {
 	for _, p := range install.NativeTargets {
 		b.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
 	}
-	p := Compatibility{Protocol: Protocol, BundleID: b.ID(), ReleaseSHA: fingerprint(b), WorkerSHA: strings.Repeat("b", 64), ControllerDigest: "sha256:" + strings.Repeat("a", 64), Sources: []string{strings.Repeat("c", 64)}, SourceSchema: "schema1", TargetSchema: "schema1", AdditiveOnly: true}
-	for _, component := range []string{"aurora", "dynamodb", "efs", "s3", "configuration"} {
-		p.Restore = append(p.Restore, RestoreQualification{Component: component, Protocol: Protocol, Schema: "schema1", EvidenceSHA: strings.Repeat("d", 64), EvidenceURL: "https://example.test/test-evidence", QualifiedAt: time.Date(2026, 10, 28, 0, 0, 0, 0, time.UTC), RealAWS: true, AllVersions: true, FixtureReads: true})
-	}
-	return Candidate{Bundle: b, Compatibility: p, ReleaseBytes: mustJSON(b), EvidenceVerified: true}
+	b.LifecycleTemplate = json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"},"ControllerDigest":{"Type":"String"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Table":{"Type":"AWS::DynamoDB::Table"}}}`)
+	b.Schema = "schema1"
+	return b
 }
 
-func TestPendingCancellationRejectsEveryRetryAndResume(t *testing.T) {
-	for action, phase := range map[string]string{"retry-backup": "backup_failed", "retry-plan": "plan_failed", "resume": "apply_failed", "retry-checks": "checks_failed"} {
-		t.Run(action, func(t *testing.T) {
-			s, _ := localStore(t)
-			ctx := context.Background()
-			st, _ := s.Read(ctx)
-			next := st
-			next.AdmissionOpen = false
-			next.WritersOpen = false
-			next.Operation = &Operation{ID: strings.Repeat("e", 64), Phase: phase, Cancel: true, Hold: true, Execution: "pending-cancel", Native: map[string]string{"verified-history": "original"}}
-			if err := s.Save(ctx, st, next); err != nil {
-				t.Fatal(err)
-			}
-			before, _ := s.Read(ctx)
-			native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{"pending-cancel": {Status: stypes.ExecutionStatusFailed}}}
-			controller := Controller{Store: s, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
-			if err := controller.Action(ctx, before.Binding.OwnerID, before.Revision, action); err == nil || !strings.Contains(err.Error(), "cancellation is pending") {
-				t.Fatalf("retry overrode cancellation: %v", err)
-			}
-			after, _ := s.Read(ctx)
-			if fingerprint(before) != fingerprint(after) {
-				t.Fatal("rejected retry changed operation or gates")
-			}
-		})
-	}
+func fixtureCandidate() Candidate {
+	b := fixtureBundle()
+	return Candidate{Version: b.Version, BundleID: b.ID(), Schema: b.Schema, Images: b.Images, Release: ObjectRef{URL: "https://releases.test/release.json", SHA256: strings.Repeat("e", 64), Bytes: 100}, Worker: ObjectRef{URL: "https://releases.test/worker", SHA256: b.NativeWorkerSHA, Bytes: 100}}
 }
 
 func TestSummaryCountsMalformedWaitingRowsWithoutBreakingReplayValidation(t *testing.T) {
@@ -115,23 +89,6 @@ func TestWaitingCountObservesJustAcceptedIntentWithStaleReplica(t *testing.T) {
 	s.API = staleCountReplica{s.API}
 	if count, err := s.PendingCount(ctx); err != nil || count != 1 {
 		t.Fatalf("just-accepted request missing from count: %d %v", count, err)
-	}
-}
-func TestUnqualifiedReleaseCannotBeOffered(t *testing.T) {
-	c := fixtureCandidate()
-	source := strings.Repeat("c", 64)
-	if e := c.Ready(source, "schema1"); e != nil {
-		t.Fatal(e)
-	}
-	for _, mutate := range []func(*Candidate){func(c *Candidate) { c.Compatibility.Restore = nil }, func(c *Candidate) { c.Compatibility.Restore[0].RealAWS = false }, func(c *Candidate) { c.Compatibility.Restore[3].AllVersions = false }, func(c *Candidate) { c.Compatibility.Restore[0].FailedObjects = 1 }, func(c *Candidate) { c.Compatibility.Withdrawn = true }, func(c *Candidate) { c.Compatibility.WorkerSHA = "unpinned" }, func(c *Candidate) { c.Compatibility.Sources = nil }} {
-		c = fixtureCandidate()
-		mutate(&c)
-		if c.Ready(source, "schema1") == nil {
-			t.Fatal("unsafe release was offered")
-		}
-	}
-	if fixtureCandidate().Ready("unknown", "schema1") == nil {
-		t.Fatal("unknown source accepted")
 	}
 }
 
@@ -194,47 +151,13 @@ func (n *nativeExecutions) StartExecution(_ context.Context, in *sfn.StartExecut
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.starts++
-	arn := replaceMachine(aws.ToString(in.StateMachineArn)) + ":" + aws.ToString(in.Name)
+	arn := strings.Replace(aws.ToString(in.StateMachineArn), ":stateMachine:", ":execution:", 1) + ":" + aws.ToString(in.Name)
 	n.executions[arn] = &sfn.DescribeExecutionOutput{ExecutionArn: aws.String(arn), Input: in.Input, Status: stypes.ExecutionStatusRunning}
 	if n.lost {
 		n.lost = false
 		return nil, errors.New("lost native response")
 	}
 	return &sfn.StartExecutionOutput{ExecutionArn: aws.String(arn)}, nil
-}
-func TestCompetingStartAndLostResponseRetainOneOwner(t *testing.T) {
-	s, _ := localStore(t)
-	ctx := context.Background()
-	st, _ := s.Read(ctx)
-	target := fixtureCandidate()
-	native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}, lost: true}
-	c := Controller{Store: s, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
-	if e := c.Start(ctx, 99, Readiness(st, target), target, strings.Repeat("e", 64)); e == nil {
-		t.Fatal("admin started update")
-	}
-	if e := c.Start(ctx, 1, "stale", target, strings.Repeat("e", 64)); !errors.Is(e, ErrStale) {
-		t.Fatalf("stale=%v", e)
-	}
-	startErr := c.Start(ctx, 1, Readiness(st, target), target, strings.Repeat("e", 64))
-	if startErr == nil {
-		t.Fatal("lost start response reported success")
-	}
-	saved, e := s.Read(ctx)
-	if e != nil || !saved.AdmissionOpen || !saved.WritersOpen || saved.AdmissionEpoch != st.AdmissionEpoch || saved.Operation == nil || saved.Operation.Hold || saved.Operation.Phase != "prepare" {
-		t.Fatalf("lost response changed service gates or lost preparation ownership: %+v %v", saved, e)
-	}
-	if e = c.EnsureExecution(ctx, saved.Operation.ID); e != nil {
-		t.Fatal(e)
-	}
-	if native.starts != 1 {
-		t.Fatal("unknown response started a second attempt")
-	}
-	if e = c.Start(ctx, 1, Readiness(saved, target), target, strings.Repeat("f", 64)); e == nil {
-		t.Fatal("competing operation admitted")
-	}
-	if e = c.Action(ctx, 99, saved.Revision, "cancel"); e == nil {
-		t.Fatal("admin canceled update")
-	}
 }
 func TestWaitingRequestCoalescesWithoutErasingConcurrentArrival(t *testing.T) {
 	s, _ := localStore(t)
@@ -313,106 +236,20 @@ func TestMaintenanceParticipatesInActualReviewClaimTransaction(t *testing.T) {
 	}
 }
 
-type boundedTasks struct {
-	PhaseTasks
-	plan func(context.Context, *Operation) (bool, error)
-}
-
-func (t boundedTasks) Plan(ctx context.Context, o *Operation) (bool, error) { return t.plan(ctx, o) }
-func (t boundedTasks) Reconcile(context.Context, *Operation) (bool, error)  { return true, nil }
-func TestCancellationWinsBeforeFirstReleaseMutation(t *testing.T) {
-	s, _ := localStore(t)
-	ctx := context.Background()
-	st, _ := s.Read(ctx)
-	native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}}
-	c := Controller{Store: s, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
-	target := fixtureCandidate()
-	id := strings.Repeat("e", 64)
-	if e := c.Start(ctx, 1, Readiness(st, target), target, id); e != nil {
-		t.Fatal(e)
-	}
-	st, _ = s.Read(ctx)
-	planState := st
-	planState.Operation.Phase = "plan"
-	if e := s.Save(ctx, st, planState); e != nil {
-		t.Fatal(e)
-	}
-	entered, release := make(chan struct{}), make(chan struct{})
-	tasks := boundedTasks{plan: func(_ context.Context, o *Operation) (bool, error) {
-		close(entered)
-		<-release
-		o.PlanHash = "planned"
-		return true, nil
-	}}
-	w := Worker{Controller: c, Tasks: tasks}
-	done := make(chan error, 1)
-	go func() { _, e := w.Tick(ctx, Tick{Operation: id, Execution: planState.Operation.Execution}); done <- e }()
-	<-entered
-	st, _ = s.Read(ctx)
-	if e := c.Action(ctx, 1, st.Revision, "cancel"); e != nil {
-		t.Fatal(e)
-	}
-	close(release)
-	if e := <-done; !errors.Is(e, ErrStale) {
-		t.Fatalf("apply transition defeated saved cancellation: %v", e)
-	}
-	st, _ = s.Read(ctx)
-	if st.Operation.ApplyStarted || !st.Operation.Cancel {
-		t.Fatal("release mutation authorized after cancel")
-	}
-	result, e := w.Tick(ctx, Tick{Operation: id, Execution: st.Operation.Execution})
-	if e != nil || !result.Done {
-		t.Fatalf("cancel reopen: %+v %v", result, e)
-	}
-	st, _ = s.Read(ctx)
-	if !st.AdmissionOpen || !st.WritersOpen || st.Operation.Hold || st.Operation.Phase != "canceled" {
-		t.Fatalf("cancel did not restore prior state: %+v", st)
-	}
-}
-func TestCancellationAfterFailureUsesTerminatedPredecessor(t *testing.T) {
-	s, _ := localStore(t)
-	ctx := context.Background()
-	st, _ := s.Read(ctx)
-	native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}}
-	c := Controller{Store: s, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
-	target := fixtureCandidate()
-	id := strings.Repeat("e", 64)
-	if e := c.Start(ctx, 1, Readiness(st, target), target, id); e != nil {
-		t.Fatal(e)
-	}
-	st, _ = s.Read(ctx)
-	next := st
-	next.Operation.Phase = "backup_failed"
-	if e := s.Save(ctx, st, next); e != nil {
-		t.Fatal(e)
-	}
-	st, _ = s.Read(ctx)
-	if e := c.Action(ctx, 1, st.Revision, "cancel"); e == nil {
-		t.Fatal("continuation started while predecessor running")
-	}
-	old := st.Operation.Execution
-	native.executions[old].Status = stypes.ExecutionStatusSucceeded
-	if e := c.Action(ctx, 1, st.Revision, "cancel"); e != nil {
-		t.Fatal(e)
-	}
-	st, _ = s.Read(ctx)
-	if st.Operation.ID != id || st.Operation.Attempt != 2 || st.Operation.Execution == old || st.Operation.Predecessor != old || !st.Operation.Cancel {
-		t.Fatalf("invalid continuation: %+v", st.Operation)
-	}
-}
-
 func TestSimultaneousOwnerStartsCannotCreateTwoOperations(t *testing.T) {
 	s, _ := localStore(t)
 	ctx := context.Background()
 	st, _ := s.Read(ctx)
 	native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}}
-	c := Controller{Store: s, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
+	stacks := newFakeCloud(st.Binding.Installed)
+	stacks.stacks["MarAssets"].StackName, stacks.stacks["MultiAgentReviewer"].StackName = aws.String(st.Binding.AssetsStack), aws.String(st.Binding.AppStack)
+	c := Controller{Store: s, SFN: native, Stacks: stacks, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
 	target := fixtureCandidate()
 	ready := Readiness(st, target)
 	start := make(chan struct{})
 	results := make(chan error, 2)
-	for _, id := range []string{strings.Repeat("e", 64), strings.Repeat("f", 64)} {
-		go func(id string) { <-start; results <- c.Start(ctx, 1, ready, target, id) }(id)
+	for range 2 {
+		go func() { <-start; results <- c.Start(ctx, 1, ready, target) }()
 	}
 	close(start)
 	successes := 0
@@ -466,55 +303,6 @@ func TestDelayedUnadmittedRunCannotCrossReopenedEpoch(t *testing.T) {
 	if _, e := progress.Admit(ctx, delayed); e != nil {
 		t.Fatalf("latest eligible attempt rejected: %v", e)
 	}
-}
-
-func TestProductionSizedStartPersistsOnlyImmutableReleaseReferences(t *testing.T) {
-	s, _ := localStore(t)
-	ctx := context.Background()
-	st, _ := s.Read(ctx)
-	target := fixtureCandidate()
-	if file := os.Getenv("MAR_LIFECYCLE_TEST_RELEASE"); file != "" {
-		raw, e := os.ReadFile(file)
-		if e != nil {
-			t.Fatal(e)
-		}
-		b, e := install.DecodeBundle(raw)
-		if e != nil {
-			t.Fatal(e)
-		}
-		target.Bundle = b
-		target.ReleaseBytes = raw
-	} else {
-		var app map[string]any
-		if e := json.Unmarshal(target.Bundle.ApplicationTemplate, &app); e != nil {
-			t.Fatal(e)
-		}
-		app["Metadata"] = map[string]string{"production-sized-contract": strings.Repeat("x", 600000)}
-		target.Bundle.ApplicationTemplate = mustJSON(app)
-		target.ReleaseBytes = mustJSON(target.Bundle)
-	}
-	if len(target.ReleaseBytes) < 350000 {
-		t.Fatal("test does not cover production-sized release templates")
-	}
-	hash := sha256.Sum256(target.ReleaseBytes)
-	target.Compatibility.ReleaseSHA = hex.EncodeToString(hash[:])
-	target.Compatibility.BundleID = target.Bundle.ID()
-	target.Compatibility.ControllerDigest = strings.Split(target.Bundle.Images["management"], "@")[1]
-	target.Release = ObjectRef{Key: "releases/accepted/release.json", SHA256: target.Compatibility.ReleaseSHA, Bytes: int64(len(target.ReleaseBytes))}
-	native := &nativeExecutions{executions: map[string]*sfn.DescribeExecutionOutput{}}
-	controller := Controller{Store: s, SFN: native, Machine: "arn:aws:states:us-east-1:111122223333:stateMachine:Lifecycle"}
-	if e := controller.Start(ctx, 1, Readiness(st, target), target, strings.Repeat("e", 64)); e != nil {
-		t.Fatal(e)
-	}
-	saved, e := s.Read(ctx)
-	if e != nil {
-		t.Fatal(e)
-	}
-	raw, _ := json.Marshal(saved)
-	if len(raw) > 60000 || len(saved.Operation.Target.Bundle.ApplicationTemplate) != 0 || saved.Operation.Target.Release.SHA256 != target.Compatibility.ReleaseSHA {
-		t.Fatalf("operation embeds templates or lost immutable pins: bytes=%d", len(raw))
-	}
-	t.Logf("real release bytes=%d durable control bytes=%d", len(target.ReleaseBytes), len(raw))
 }
 
 func TestInitializedZeroEpochCannotAdmitAfterFirstMaintenance(t *testing.T) {

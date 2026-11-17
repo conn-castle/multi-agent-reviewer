@@ -14,7 +14,7 @@ the current software; proposed behavior is labeled separately.
 | Restore a limited provider and resume a review             | [Recovery](installation.md#recover-an-eligible-usage-limit-failure) |
 | Understand a failed or slow run                            | [Diagnostics](review-evidence.md)                                   |
 
-- [Browser upgrades and independent recovery](browser-upgrades.md) — owner actions, retained control, backup, retry and qualification contracts.
+- [Browser updates](browser-upgrades.md) — the six update steps, failure handling, backups and the one-time switch for older installations.
 
 ## Understand and develop MAR
 

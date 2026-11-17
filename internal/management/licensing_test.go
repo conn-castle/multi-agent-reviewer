@@ -806,7 +806,7 @@ func TestReportLifecycleUsesItsSummaryAdmissionObservation(t *testing.T) {
 	paused := before
 	paused.AdmissionOpen = false
 	paused.AdmissionEpoch++
-	paused.Operation = &lifecycle.Operation{Phase: "backup", Hold: true, Target: lifecycle.Candidate{Version: "v2.0.0"}}
+	paused.Operation = &lifecycle.Operation{Phase: "running", Step: "backup", Target: lifecycle.Candidate{Version: "v2.0.0"}}
 	api := &pauseAfterLifecycleRead{API: original.API, after: func() {
 		if err := original.Save(context.Background(), before, paused); err != nil {
 			t.Fatal(err)

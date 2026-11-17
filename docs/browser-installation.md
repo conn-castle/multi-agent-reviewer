@@ -653,10 +653,9 @@ unchanged. A fresh setup receives a new installation ID after deliberate cleanup
 
 ## Independent upgrades after setup
 
-Normal new installations also provision retained lifecycle controls and register
-their active and recovery callbacks in the same GitHub App. After the original
+Normal new installations also provision the retained update stack and register
+its update-page callback in the same GitHub App. After the original
 account link is established, the MAR account receives the installed version and
 persistent update address. Both dashboards open the same customer-owned flow;
-only the numeric installation owner controls it. See [Browser upgrades and
-independent recovery](browser-upgrades.md). No legacy account is automatically
+only the numeric installation owner controls it. See [browser updates](browser-upgrades.md). No legacy account is automatically
 adopted or retrofitted.

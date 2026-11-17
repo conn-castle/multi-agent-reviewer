@@ -433,17 +433,17 @@ func TestFunctionURLAllowsOnlyProvenStableFunctionDependency(t *testing.T) {
 	function.ResourceChange.PhysicalResourceId = aws.String("stable-function")
 	url := resourceChange("URL", "AWS::Lambda::Url", types.ChangeActionModify, types.ReplacementConditional)
 	url.ResourceChange.Details = []types.ResourceChangeDetail{{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeProperties, Name: aws.String("TargetFunctionArn"), RequiresRecreation: types.RequiresRecreationAlways}, Evaluation: types.EvaluationTypeDynamic, ChangeSource: types.ChangeSourceResourceAttribute, CausingEntity: aws.String("Function.Arn")}}
-	if err := safeChanges([]types.Change{url, function}); err != nil {
+	if err := safeSetupChanges([]types.Change{url, function}, false); err != nil {
 		t.Fatal(err)
 	}
 	function.ResourceChange.Replacement = types.ReplacementTrue
-	if err := safeChanges([]types.Change{url, function}); err == nil {
+	if err := safeSetupChanges([]types.Change{url, function}, false); err == nil {
 		t.Fatal("replaced function allowed to change URL")
 	}
 	function.ResourceChange.Replacement = types.ReplacementFalse
 	url.ResourceChange.Replacement = types.ReplacementFalse
 	url.ResourceChange.Details[0].Target.Name = aws.String("AuthType")
-	if err := safeChanges([]types.Change{url, function}); err == nil {
+	if err := safeSetupChanges([]types.Change{url, function}, false); err == nil {
 		t.Fatal("in-place URL configuration change allowed")
 	}
 }

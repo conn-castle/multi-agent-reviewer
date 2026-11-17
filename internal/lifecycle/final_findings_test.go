@@ -83,7 +83,7 @@ func TestNativeAttemptCoverageRequiresStopsIncludingSucceeded(t *testing.T) {
 			}))
 			defer server.Close()
 			cfg := syntheticConfig(server.URL)
-			a := &AWS{Store: store, Config: cfg, Cache: memoryRecovery(), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg)}
+			a := &AWS{Store: store, Config: cfg, Cache: Cache{Account: "111122223333"}, SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg)}
 			id := "sfn-" + fingerprint(execution)
 			if e := store.Barrier().Register(ctx, maintenance.Writer{ID: id, Kind: "sfn", Native: execution}, true); e != nil {
 				t.Fatal(e)
@@ -96,8 +96,7 @@ func TestNativeAttemptCoverageRequiresStopsIncludingSucceeded(t *testing.T) {
 			if e := a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.states", Detail: detail}); e != nil {
 				t.Fatal(e)
 			}
-			st, _ := store.Read(ctx)
-			done, e := a.Drain(ctx, st)
+			done, e := a.Drain(ctx)
 			if scenario == "failed-submit-capacity" {
 				if e != nil || !done {
 					t.Fatalf("definitive no-task attempt blocked drain: %v %v", done, e)
@@ -122,7 +121,7 @@ func TestNativeAttemptCoverageRequiresStopsIncludingSucceeded(t *testing.T) {
 				t.Fatal(e)
 			}
 			expired.Store(true)
-			done, e = a.Drain(ctx, st)
+			done, e = a.Drain(ctx)
 			if e != nil || !done {
 				t.Fatalf("retained complete attempt/task coverage failed after retention: %v %v", done, e)
 			}
@@ -169,7 +168,7 @@ func TestNativeReplayAttemptsIntentStatusAndMetadataIndependently(t *testing.T) 
 			defer server.Close()
 			cfg := syntheticConfig(server.URL)
 			a := &AWS{Store: store, Dynamo: api, SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg)}
-			e := a.Replay(ctx, "")
+			e := a.Replay(ctx)
 			if e == nil || !strings.Contains(e.Error(), "eligibility/start failed") {
 				t.Fatalf("intent failure omitted: %v", e)
 			}
@@ -364,31 +363,6 @@ func TestUnknownLaunchDoesNotResubmitAfterNativeIdempotencyWindow(t *testing.T) 
 	}
 }
 
-func TestApplyFailureBeforeMutationExplainsUnchangedReleaseAndKeepsApprovedActions(t *testing.T) {
-	store, _ := localStore(t)
-	ctx := context.Background()
-	before, _ := store.Read(ctx)
-	after := before
-	after.AdmissionOpen = false
-	after.WritersOpen = false
-	after.Operation = &Operation{ID: strings.Repeat("e", 64), Execution: "saved-execution", Phase: "apply_failed", Hold: true, Target: fixtureCandidate().Pinned()}
-	if e := store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
-	page := HTTP{Controller: Controller{Store: store}}
-	recorder := httptest.NewRecorder()
-	page.Serve(recorder, httptest.NewRequest("GET", "https://lifecycle.test/", nil), Actor{ID: 1})
-	body := recorder.Body.String()
-	for _, want := range []string{"No release changes have begun.", "Resume update", "Prepare update", "Update MAR", "Verify and reopen"} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("pre-mutation failure omits %q", want)
-		}
-	}
-	if recorder.Code != 200 || strings.Contains(body, "Cancel update") {
-		t.Fatal("failed update must offer resume without Cancel UI", recorder.Code)
-	}
-}
-
 func TestDocumentedNativeThrottleRejectionsRequireEverySDKAttempt(t *testing.T) {
 	for _, code := range []string{"ThrottlingException", "ExecutionLimitExceeded", "UnknownLimitFailure"} {
 		for _, mixed := range []bool{false, true} {
@@ -524,7 +498,7 @@ func TestLostResponseReentryUsesAuthoritativeTerminalReceiptWithoutResubmission(
 					t.Fatal("lost response accepted")
 				}
 			}
-			a := &AWS{Store: store, SFN: sfnClient, Config: cfg, Cache: memoryRecovery()}
+			a := &AWS{Store: store, SFN: sfnClient, Config: cfg, Cache: Cache{Account: "111122223333"}}
 			if kind == "sfn" {
 				if e := a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.states", Detail: mustJSON(map[string]string{"executionArn": executionARNForTest(machine, "terminal"), "status": "SUCCEEDED"})}); e != nil {
 					t.Fatal(e)
@@ -644,11 +618,7 @@ func TestNativeSubmittedAPIPayloadStaysHeldDespiteStoppedGroupReceipts(t *testin
 			if e := a.NativeEvent(ctx, terminal); e == nil {
 				t.Fatal("incomplete submitted API payload accepted")
 			}
-			state, e := store.Read(ctx)
-			if e != nil {
-				t.Fatal(e)
-			}
-			if done, e := a.Drain(ctx, state); e == nil || done {
+			if done, e := a.Drain(ctx); e == nil || done {
 				t.Fatalf("stopped group receipts resolved unknown API identities: done=%v error=%v", done, e)
 			}
 			writers, e := store.Barrier().Writers(ctx)

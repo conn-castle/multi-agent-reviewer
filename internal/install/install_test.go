@@ -338,7 +338,7 @@ func TestInstallSubmitsExactlyTheReleaseTemplateParameters(t *testing.T) {
 		t.Fatal(err)
 	}
 	submitted := map[string]string{}
-	for _, p := range append(append(storage, imageParameters(b)...), releaseParameter(b.ID())) {
+	for _, p := range append(append(storage, ImageParameters(b)...), releaseParameter(b.ID())) {
 		submitted[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
 	}
 	for _, name := range releaseParameters {

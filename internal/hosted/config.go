@@ -33,7 +33,6 @@ type AuthTask struct {
 // exists only in a deployment synthesized with the resumeCanaryRepository
 // context, and serves only that repository.
 type Outputs struct {
-	LifecycleFixtureDefinitions []string            `json:"lifecycleFixtureDefinitions,omitempty"`
 	LifecycleTable              string              `json:"lifecycleTable,omitempty"`
 	DeploymentParameter         string              `json:"deploymentParameter"`
 	SettingsTable               string              `json:"settingsTable"`
@@ -109,7 +108,6 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		return Outputs{}, failure.New("hosted operational configuration could not be read")
 	}
 	var decoded struct {
-		LifecycleFixtureDefinitions []string            `json:"lifecycleFixtureDefinitions,omitempty"`
 		LifecycleTable              string              `json:"lifecycleTable,omitempty"`
 		DeploymentParameter         string              `json:"deploymentParameter"`
 		SettingsTable               string              `json:"settingsTable"`
@@ -134,7 +132,6 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
 	return Outputs{
-		LifecycleFixtureDefinitions: decoded.LifecycleFixtureDefinitions,
 		LifecycleTable:              decoded.LifecycleTable,
 		DeploymentParameter:         decoded.DeploymentParameter,
 		SettingsTable:               decoded.SettingsTable,

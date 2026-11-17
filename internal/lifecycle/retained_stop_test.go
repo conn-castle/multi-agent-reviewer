@@ -184,7 +184,7 @@ func TestDrainWorkflowRetainedStopEvidence(t *testing.T) {
 			}))
 			defer server.Close()
 			cfg := syntheticConfig(server.URL)
-			a := &AWS{Config: cfg, Store: store, Cache: memoryRecovery(), ECS: ecs.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg), S3: s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true })}
+			a := &AWS{Config: cfg, Store: store, Cache: Cache{Account: "111122223333"}, ECS: ecs.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg), S3: s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true })}
 			status := "SUCCEEDED"
 			if strings.HasPrefix(scenario, "failed-") {
 				status = "FAILED"
@@ -217,11 +217,7 @@ func TestDrainWorkflowRetainedStopEvidence(t *testing.T) {
 			if err := store.Barrier().Register(ctx, writer, true); err != nil {
 				t.Fatal(err)
 			}
-			state, err := store.Read(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			done, err := a.Drain(ctx, state)
+			done, err := a.Drain(ctx)
 			want := s3Only || scenario == "hosted-retry" || scenario == "cluster-name" || scenario == "unretained-mixed" || scenario == "legacy-mixed" || scenario == "mixed" || scenario == "history-only" || scenario == "failed-mixed" || scenario == "aborted-mixed"
 			if done != want || (err == nil) != (want || scenario == "running") {
 				t.Fatalf("Drain=%v,%v; success wanted %v", done, err, want)

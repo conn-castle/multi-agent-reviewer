@@ -2,6 +2,7 @@ import * as cdk from "aws-cdk-lib";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as efs from "aws-cdk-lib/aws-efs";
+import * as backup from "aws-cdk-lib/aws-backup";
 import * as ecr from "aws-cdk-lib/aws-ecr";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as iam from "aws-cdk-lib/aws-iam";
@@ -268,6 +269,38 @@ export class ReviewerStack extends cdk.Stack {
       // clients, so every mount needs the access-point-scoped ClientMount.
       allowAnonymousAccess: false,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+    // Daily backups of saved CLI credentials, kept for 30 days. The vault is
+    // retained so recovery points outlive the stack.
+    const authFsBackups = new backup.BackupPlan(this, "AuthFsBackups", {
+      backupVault: new backup.BackupVault(this, "AuthFsBackupVault", {
+        // Retained vault names must not collide when the stack is reinstalled.
+        backupVaultName: cdk.Fn.join("", [
+          "mar-auth-",
+          cdk.Fn.select(2, cdk.Fn.split("/", this.stackId)),
+        ]),
+        removalPolicy: cdk.RemovalPolicy.RETAIN,
+      }),
+      backupPlanRules: [
+        new backup.BackupPlanRule({
+          ruleName: "Daily",
+          scheduleExpression: events.Schedule.cron({ minute: "0", hour: "5" }),
+          deleteAfter: cdk.Duration.days(30),
+        }),
+      ],
+    });
+    authFsBackups.addSelection("AuthFs", {
+      resources: [backup.BackupResource.fromEfsFileSystem(authFs)],
+      // AWS Backup requires AWSBackup in the name of a non-default role; the
+      // generated name keeps the logical ID (see the lifecycle backup role).
+      role: new iam.Role(this, "AWSBackupRole", {
+        assumedBy: new iam.ServicePrincipal("backup.amazonaws.com"),
+        managedPolicies: [
+          iam.ManagedPolicy.fromAwsManagedPolicyName(
+            "service-role/AWSBackupServiceRolePolicyForBackup",
+          ),
+        ],
+      }),
     });
     const accessPoints = {
       codex: accessPoint(authFs, "Codex", "/codex"),
@@ -1650,6 +1683,7 @@ export class ReviewerStack extends cdk.Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       timeToLiveAttribute: "expires",
       encryption: dynamodb.TableEncryption.AWS_MANAGED,
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
     webhook.addEnvironment("MAR_AUTH_TABLE", authTable.tableName);
@@ -1788,22 +1822,6 @@ export class ReviewerStack extends cdk.Stack {
         removalPolicy: cdk.RemovalPolicy.RETAIN,
       },
     );
-    const configurationRoleArn = ssm.StringParameter.valueForStringParameter(
-      this,
-      "/multi-agent-reviewer/lifecycle/configuration-role",
-    );
-    for (const secret of [aurora.secret!, historyReaderSecret]) {
-      secret.addToResourcePolicy(
-        new iam.PolicyStatement({
-          principals: [new iam.ArnPrincipal(configurationRoleArn)],
-          actions: [
-            "secretsmanager:GetSecretValue",
-            "secretsmanager:ListSecretVersionIds",
-          ],
-          resources: [secret.secretArn],
-        }),
-      );
-    }
     const lifecycleTable = "MultiAgentReviewerLifecycle";
     const lifecycleCache = ssm.StringParameter.valueForStringParameter(
       this,
@@ -1872,72 +1890,6 @@ export class ReviewerStack extends cdk.Stack {
       Definition: lifecycleSQL.definition.taskDefinitionArn,
       Subnets: vpc.publicSubnets.map((subnet) => subnet.subnetId),
       SecurityGroups: [finalizerSg.securityGroupId],
-    };
-    const lifecycleEFS = trustedStage(this, "LifecycleEFS", {
-      image: trustedImage,
-      cpu: 256,
-      memory: 512,
-      securityGroup: modelSg,
-      command: ["lifecycle-efs"],
-    });
-    (
-      lifecycleEFS.definition.node.defaultChild as ecs.CfnTaskDefinition
-    ).family = "multi-agent-reviewer-lifecycle-efs";
-    for (const [provider, point] of Object.entries(accessPoints)) {
-      lifecycleEFS.definition.addVolume({
-        name: provider,
-        efsVolumeConfiguration: {
-          fileSystemId: authFs.fileSystemId,
-          transitEncryption: "ENABLED",
-          authorizationConfig: {
-            accessPointId: point.accessPointId,
-            iam: "ENABLED",
-          },
-        },
-      });
-      lifecycleEFS.definition.defaultContainer!.addMountPoints({
-        containerPath: `/var/lib/mar/lifecycle-credentials/${provider}`,
-        sourceVolume: provider,
-        readOnly: true,
-      });
-      lifecycleEFS.definition.taskRole.addToPrincipalPolicy(
-        new iam.PolicyStatement({
-          actions: ["elasticfilesystem:ClientMount"],
-          resources: [authFs.fileSystemArn],
-          conditions: {
-            StringEquals: {
-              "elasticfilesystem:AccessPointArn": point.accessPointArn,
-            },
-          },
-        }),
-      );
-    }
-    for (const [name, value] of Object.entries({
-      MAR_LIFECYCLE_TABLE: lifecycleTable,
-      MAR_LIFECYCLE_CACHE: lifecycleCache,
-      MAR_LIFECYCLE_KEY: lifecycleKey,
-      MAR_AWS_ACCOUNT: this.account,
-    }))
-      lifecycleEFS.definition.defaultContainer!.addEnvironment(name, value);
-    lifecycleEFS.definition.taskRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetObject", "s3:PutObject"],
-        resources: [
-          `arn:${this.partition}:s3:::${lifecycleCache}/operations/*`,
-        ],
-      }),
-    );
-    lifecycleEFS.definition.taskRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"],
-        resources: [lifecycleKey],
-      }),
-    );
-    const lifecycleEFSBinding = {
-      Cluster: cluster.clusterArn,
-      Definition: lifecycleEFS.definition.taskDefinitionArn,
-      Subnets: vpc.publicSubnets.map((s) => s.subnetId),
-      SecurityGroups: [modelSg.securityGroupId],
     };
     const historyReaderProvisioner = new lambda.DockerImageFunction(
       this,
@@ -2725,14 +2677,14 @@ export class ReviewerStack extends cdk.Stack {
       grantReadOnly(bucket, task.definition.taskRole, ["deployments/*.json"]);
     }
 
-    const lifecycleFixtureTasks = [
+    const fixtureTasks = [
       fixturePrepareTask,
       fixtureReviewTask,
       fixtureExtractTask,
       fixtureNormalizeTask,
       fixtureFinalizeTask,
     ];
-    for (const task of lifecycleFixtureTasks)
+    for (const task of fixtureTasks)
       task.definition.taskRole.addToPrincipalPolicy(
         new iam.PolicyStatement({
           actions: ["ecs:DescribeTasks"],
@@ -2748,10 +2700,8 @@ export class ReviewerStack extends cdk.Stack {
       );
     const outputs = {
       lifecycleSQL: lifecycleSQLBinding,
-      lifecycleEFS: lifecycleEFSBinding,
-      lifecycleFixtureDefinitions: lifecycleFixtureTasks.map(
-        (task) => task.definition.taskDefinitionArn,
-      ),
+      historyCluster: aurora.clusterArn,
+      historyReaderSecret: historyReaderSecret.secretArn,
       lifecycleReplayFunction: management.functionArn,
       lifecycleTable,
       deploymentParameter: deploymentParameter.parameterName,

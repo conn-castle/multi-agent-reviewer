@@ -23,7 +23,6 @@ import (
 )
 
 type lifecycleOutput struct {
-	RecoveryURL      string `json:"recoveryURL"`
 	ControllerDigest string `json:"controllerDigest"`
 	URL              string `json:"url"`
 	Table            string `json:"table"`
@@ -94,7 +93,7 @@ func BindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 			return fmt.Errorf("lifecycle %s parameter must be a valid 64-bit integer", name)
 		}
 	}
-	binding := lifecycle.Binding{OwnerLogin: oauth.Owner.Login, ControllerDigest: controls.ControllerDigest, RecoveryOrigin: strings.TrimRight(controls.RecoveryURL, "/"), Setup: !ready, ReplayFunction: controls.Replay, Account: strings.Split(app.ID, ":")[4], Region: cfg.Region, OwnerID: oauth.Owner.ID, AppID: appID, InstallationID: installation, AppStack: app.ID, AssetsStack: assets.ID, AppRevision: app.Revision, AssetsRevision: assets.Revision, Origin: strings.TrimRight(controls.URL, "/"), ManagementOrigin: strings.TrimRight(app.Outputs["ManagementUrl"], "/"), WebhookOrigin: strings.TrimRight(app.Outputs["WebhookUrl"], "/"), Installed: b.ID(), Version: b.Version, AppTable: app.Outputs["ManagementAuthTable"]}
+	binding := lifecycle.Binding{OwnerLogin: oauth.Owner.Login, ControllerDigest: controls.ControllerDigest, Setup: !ready, ReplayFunction: controls.Replay, Account: strings.Split(app.ID, ":")[4], Region: cfg.Region, OwnerID: oauth.Owner.ID, AppID: appID, InstallationID: installation, AppStack: app.ID, AssetsStack: assets.ID, AppRevision: app.Revision, AssetsRevision: assets.Revision, Origin: strings.TrimRight(controls.URL, "/"), ManagementOrigin: strings.TrimRight(app.Outputs["ManagementUrl"], "/"), WebhookOrigin: strings.TrimRight(app.Outputs["WebhookUrl"], "/"), Installed: b.ID(), Version: b.Version, AppTable: app.Outputs["ManagementAuthTable"]}
 	store := lifecycle.Store{API: dynamodb.NewFromConfig(cfg), Table: controls.Table}
 	if ready {
 		prior, e := store.Read(ctx)
@@ -211,7 +210,6 @@ func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameter
 		return e
 	}
 	a.Cache.Account = st.Binding.Account
-	a.Catalog.Cache.Account = st.Binding.Account
 	native, e := cloudformation.NewFromConfig(cfg).DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewerLifecycle")})
 	if e != nil {
 		return fmt.Errorf("read independent lifecycle controls for setup reporting: %w", e)

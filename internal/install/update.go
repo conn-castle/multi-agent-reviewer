@@ -139,13 +139,6 @@ func updateParameters(previous, desired []types.Parameter) []types.Parameter {
 	return result
 }
 
-// safeChanges checks resource effects. Executable output-only plans have no
-// resource changes; their release and template contracts are checked separately.
-// FAILED no-change plans require independent confirmation of the target.
-func safeChanges(changes []types.Change) error {
-	return safeSetupChanges(changes, false)
-}
-
 // Initial attachment Adds are allowed only on the endpoint-only bootstrap path,
 // whose exact-release inventory admission must still pass. Rotation is refused.
 func safeSetupChanges(changes []types.Change, bootstrapCompletion bool) error {

@@ -5,7 +5,7 @@
 - [Product overview](README.md)
 - [Documentation guide](docs/README.md)
 - [Installation and updates](docs/installation.md)
-- [Browser upgrades and independent recovery](docs/browser-upgrades.md)
+- [Browser updates](docs/browser-upgrades.md)
 - [Architecture](docs/architecture.md)
 - [Development and releases](docs/development.md)
 - [Diagnostics](docs/review-evidence.md)

@@ -475,14 +475,13 @@ test("public release catalog passes coming-soon proxy without preview or Clerk w
       bytes: 1,
     });
     const configured = {
-      protocol: "mar-lifecycle/1",
+      protocol: "mar-lifecycle/2",
       entries: [
         {
           version: "v1.2.3",
           bundle_id: "b".repeat(64),
           release: pin("release.json"),
           worker: pin("worker"),
-          sidecar: pin("compatibility.json"),
           withdrawn: false,
         },
       ],
@@ -510,13 +509,13 @@ test("public release catalog passes coming-soon proxy without preview or Clerk w
         assert.equal(response.headers.get("cache-control"), "no-store");
         assert.equal(
           await response.text(),
-          raw ?? JSON.stringify({ protocol: "mar-lifecycle/1", entries: [] }),
+          raw ?? JSON.stringify({ protocol: "mar-lifecycle/2", entries: [] }),
         );
       }
       for (const raw of [
         "invalid JSON",
         JSON.stringify({ protocol: "wrong", entries: [] }),
-        JSON.stringify({ protocol: "mar-lifecycle/1", entries: {} }),
+        JSON.stringify({ protocol: "mar-lifecycle/2", entries: {} }),
       ]) {
         process.env.MAR_UPGRADE_CATALOG = raw;
         const forwarded = await proxy.default(

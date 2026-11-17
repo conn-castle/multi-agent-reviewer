@@ -25,7 +25,6 @@ func run() error {
 	existingWorker := flag.String("worker", "", "exact worker used to compute native pins")
 	input := flag.String("release", "", "packaged release.json")
 	out := flag.String("out", "", "new output directory")
-	compatibility := flag.String("compatibility", "", "qualified compatibility JSON (omitted produces an unavailable sidecar)")
 	flag.Parse()
 	if *input == "" || *out == "" || *existingWorker == "" || flag.NArg() != 0 {
 		return fmt.Errorf("use --worker <exact-native-preparation-binary> --release <release.json> --out <new-directory>")
@@ -78,9 +77,6 @@ func run() error {
 			return err
 		}
 		manifest["artifacts"].(map[string]any)[kind] = map[string]any{"sha256": hex.EncodeToString(hash.Sum(nil)), "bytes": size, "file": fileName}
-	}
-	if err = writeCompatibility(*out, *compatibility, bundle, manifest); err != nil {
-		return err
 	}
 	result, _ := json.MarshalIndent(manifest, "", "  ")
 	return os.WriteFile(filepath.Join(*out, "manifest.json"), append(result, '\n'), 0600)

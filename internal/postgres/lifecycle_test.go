@@ -11,7 +11,7 @@ import (
 func TestLifecycleSchemaProbeNeverInitializesUnknownDatabase(t *testing.T) {
 	url, owner, _ := readerDatabase(t, false)
 	ctx := context.Background()
-	if _, e := ReadPreservationBaseline(ctx, url); e == nil {
+	if _, e := ReadLifecycleSchema(ctx, url); e == nil {
 		t.Fatal("unknown schema was accepted")
 	}
 	var count int
@@ -21,38 +21,14 @@ func TestLifecycleSchemaProbeNeverInitializesUnknownDatabase(t *testing.T) {
 	if e := InitializeLifecycleSchema(ctx, url, "", ""); e != nil {
 		t.Fatal(e)
 	}
-	_, e := owner.Exec(ctx, `INSERT INTO review_runs(run_id,repository_owner,repository_name,repository_id,pull_request,base_commit,head_commit,merge_base_commit,selected_reviewers,prepared_at,run_manifest_path,run_manifest_size_bytes,run_manifest_sha256) VALUES('aaaaaaaaaaaaaaaa','owner','repo',1,1,$1,$2,$1,ARRAY['codex'],now(),'run-manifest.json',1,$3)`, strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 64))
-	if e != nil {
-		t.Fatal(e)
-	}
-	before, e := ReadPreservationBaseline(ctx, url)
-	if e != nil {
-		t.Fatal(e)
-	}
-	after, e := ReadPreservationBaseline(ctx, url)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = VerifyPreservation(before, after); e != nil {
-		t.Fatal(e)
-	}
-	if before.Tables["review_runs"].Rows != 1 {
-		t.Fatal("fixture history was not read")
-	}
-	if _, e = owner.Exec(ctx, `UPDATE review_runs SET run_manifest_sha256=$1`, strings.Repeat("d", 64)); e != nil {
-		t.Fatal(e)
-	}
-	after, e = ReadPreservationBaseline(ctx, url)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if VerifyPreservation(before, after) == nil {
-		t.Fatal("changed artifact provenance was accepted")
+	installed, e := ReadLifecycleSchema(ctx, url)
+	if e != nil || installed.Schema != SchemaSourceID() {
+		t.Fatalf("initialized schema not recognized: %+v %v", installed, e)
 	}
 	if _, e = owner.Exec(ctx, `ALTER TABLE review_runs ADD COLUMN unexpected text`); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = ReadPreservationBaseline(ctx, url); e == nil {
+	if _, e = ReadLifecycleSchema(ctx, url); e == nil {
 		t.Fatal("unknown schema drift was accepted")
 	}
 }
@@ -106,10 +82,23 @@ func TestLifecycleProvisionMetadataDoesNotRequireHistoricalRowReadPermissions(t 
 	metadata, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	schema, e := ReadLifecycleSchema(metadata, cfg.String())
-	if e != nil || schema.Schema == "" || len(schema.Tables) != 0 {
+	if e != nil || schema.Schema == "" {
 		t.Fatalf("bounded schema provision required history reads: %+v %v", schema, e)
 	}
-	if _, e = ReadPreservationBaseline(ctx, cfg.String()); e == nil {
-		t.Fatal("full preservation verification stopped reading historical content")
+}
+
+// A database installed with another release's schema is reported as such, so
+// the operator knows to install a release with the installed schema.
+func TestLifecycleSchemaProbeNamesAnotherReleasesSchema(t *testing.T) {
+	url, owner, _ := readerDatabase(t, false)
+	ctx := context.Background()
+	if e := InitializeLifecycleSchema(ctx, url, "", ""); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := owner.Exec(ctx, `UPDATE mar_schema_ledger SET source_sha256=repeat('f',64) WHERE version=1`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := ReadLifecycleSchema(ctx, url); e == nil || !strings.Contains(e.Error(), "install a release with the installed schema") {
+		t.Fatalf("another release's schema was not named: %v", e)
 	}
 }

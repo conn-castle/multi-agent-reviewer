@@ -17,28 +17,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 )
 
-// ImagePreparationError retains an unsuccessful transfer and its failed
-// ownership recheck. Ordinary error inspection follows the transfer; ownership
-// remains an explicit safety condition rather than an unrelated joined branch.
-type ImagePreparationError struct {
-	Transfer  error
-	Ownership error
-}
-
-func (e *ImagePreparationError) Error() string {
-	return "prepared image transfer failed and ownership could not be confirmed"
-}
-func (e *ImagePreparationError) Unwrap() error { return e.Transfer }
-func (e *ImagePreparationError) Is(target error) bool {
-	return errors.Is(e.Ownership, target)
-}
-
-// Retryable requires recovery of both the transfer and the ownership read.
-// Both operations must be retryable under the caller's existing typed classifier.
-func (e *ImagePreparationError) Retryable(classify func(error) bool) bool {
-	return classify(e.Transfer) && classify(e.Ownership)
-}
-
 // inspectPrepared is deliberately called before any public/vendor access.
 func inspectPrepared(ctx context.Context, destination, want string, auth authn.Authenticator) (bool, error) {
 	ref, err := name.NewTag(destination, name.StrictValidation)
@@ -60,15 +38,10 @@ func inspectPrepared(ctx context.Context, destination, want string, auth authn.A
 }
 
 // prepareImage does no provider execution and checks the expected digest before
-// any write. A live ownership fence is required by lifecycle callers.
-func prepareImage(ctx context.Context, b Bundle, target, repository string, source func() (authn.Authenticator, error), destination authn.Authenticator, fence func() error, progress func(string) error) error {
+// any write.
+func prepareImage(ctx context.Context, b Bundle, target, repository string, source func() (authn.Authenticator, error), destination authn.Authenticator, progress func(string) error) error {
 	if !slices.Contains(Targets, target) || !digestPattern.MatchString(b.DeploymentDigest(target)) {
 		return fail("image_reference_invalid", "invalid prepared image target/pin", nil)
-	}
-	if fence != nil {
-		if err := fence(); err != nil {
-			return err
-		}
 	}
 	tag := repository + ":" + b.Version + "-" + target
 	ready, err := inspectPrepared(ctx, tag, b.DeploymentDigest(target), destination)
@@ -95,9 +68,9 @@ func prepareImage(ctx context.Context, b Bundle, target, repository string, sour
 			return fail("native_tool_preparation_failed", "Couldn’t prepare review tools. Your setup progress is saved.", err)
 		}
 	}
-	return writePreparedImage(ctx, image, b.DeploymentDigest(target), tag, destination, fence)
+	return writePreparedImage(ctx, image, b.DeploymentDigest(target), tag, destination)
 }
-func writePreparedImage(ctx context.Context, image v1.Image, want, tag string, destination authn.Authenticator, fence func() error) error {
+func writePreparedImage(ctx context.Context, image v1.Image, want, tag string, destination authn.Authenticator) error {
 	digest, err := image.Digest()
 	if err != nil {
 		return err
@@ -105,25 +78,9 @@ func writePreparedImage(ctx context.Context, image v1.Image, want, tag string, d
 	if digest.String() != want {
 		return fail("native_runtime_mismatch", "prepared runtime differs from the immutable release pin", nil)
 	}
-	if fence != nil {
-		if err = fence(); err != nil {
-			return err
-		}
-	}
-	if err = copyImageGuarded(ctx, image, tag, destination, fence); err != nil {
-		var refused *imageFenceError
-		if errors.As(err, &refused) {
-			return refused.Unwrap()
-		}
-		if fence != nil {
-			if rejected := fence(); rejected != nil {
-				// Unknown ownership cannot authorize a HEAD or success, even if
-				// the registry may have committed the transfer.
-				return &ImagePreparationError{Transfer: err, Ownership: rejected}
-			}
-		}
-		// The registry may have committed despite a lost response. Its immutable pin
-		// is authoritative, including on process restart.
+	if err = copyImage(ctx, image, tag, destination); err != nil {
+		// The registry may have committed despite a lost response. Its immutable
+		// pin is authoritative, including on process restart.
 		ready, check := inspectPrepared(ctx, tag, want, destination)
 		if check == nil && ready {
 			return nil
@@ -132,6 +89,18 @@ func writePreparedImage(ctx context.Context, image v1.Image, want, tag string, d
 	}
 	return nil
 }
+
+// prepareTargets prepares every release image in the private repository. First
+// installation and updates use this same loop.
+func prepareTargets(ctx context.Context, b Bundle, repository string, source func() (authn.Authenticator, error), destination authn.Authenticator, progress func(string) error) error {
+	for _, target := range Targets {
+		if err := prepareImage(ctx, b, target, repository, source, destination, progress); err != nil {
+			return prefixed(target, preparationFailure(err))
+		}
+	}
+	return nil
+}
+
 func privateAuth(ctx context.Context, cfg aws.Config, repository string) (authn.Authenticator, error) {
 	prefix := fmt.Sprintf("%s.dkr.ecr.%s.amazonaws.com/", strings.Split(repository, ".")[0], cfg.Region)
 	if !strings.HasPrefix(repository, prefix) || repository == prefix || !accountPattern.MatchString(strings.Split(repository, ".")[0]) {
@@ -143,26 +112,24 @@ func privateAuth(ctx context.Context, cfg aws.Config, repository string) (authn.
 	}
 	return ecrAuthenticator(token)
 }
-func PreparePinnedImage(ctx context.Context, cfg aws.Config, b Bundle, target, repository string, fence func() error, progress func(string) error) error {
-	auth, err := privateAuth(ctx, cfg, repository)
-	if err != nil {
-		return err
-	}
-	return prepareImage(ctx, b, target, repository, func() (authn.Authenticator, error) { return publicECRAuthenticator(ctx, cfg) }, auth, fence, progress)
-}
 
-// VerifyPinnedImage is private-only and is the existing committed image apply
-// step. It retains the ApplyStarted boundary without reading external sources.
-func VerifyPinnedImage(ctx context.Context, cfg aws.Config, b Bundle, target, repository string) error {
-	auth, err := privateAuth(ctx, cfg, repository)
+// PrepareImages prepares all release images in repository, the installation's
+// private ECR repository. Update image preparation runs it in CodeBuild.
+func PrepareImages(ctx context.Context, cfg aws.Config, b Bundle, repository string, progress func(string) error) error {
+	destination, err := privateAuth(ctx, cfg, repository)
 	if err != nil {
-		return err
+		return preparationFailure(err)
 	}
-	ready, err := inspectPrepared(ctx, repository+":"+b.Version+"-"+target, b.DeploymentDigest(target), auth)
-	if err == nil && !ready {
-		return fail("prepared_image_missing", "prepared private runtime is missing", nil)
-	}
-	return err
+	var sourceAuth authn.Authenticator
+	return prepareTargets(ctx, b, repository, func() (authn.Authenticator, error) {
+		if sourceAuth == nil {
+			var e error
+			if sourceAuth, e = publicECRAuthenticator(ctx, cfg); e != nil {
+				return nil, e
+			}
+		}
+		return sourceAuth, nil
+	}, destination, progress)
 }
 
 // NativeFailureCode is safe diagnostic metadata; it never contains URLs,

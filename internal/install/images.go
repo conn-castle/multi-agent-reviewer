@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -51,30 +50,6 @@ func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1
 }
 
 func copyImage(ctx context.Context, img v1.Image, destination string, auth authn.Authenticator) error {
-	return copyImageGuarded(ctx, img, destination, auth, nil)
-}
-
-// imageFenceError identifies a publication refusal before the manifest request
-// reaches the registry. Its cause remains available without another store read.
-type imageFenceError struct{ cause error }
-
-func (e *imageFenceError) Error() string { return "image publication ownership check failed" }
-func (e *imageFenceError) Unwrap() error { return e.cause }
-
-type fencedRegistryTransport struct {
-	base  http.RoundTripper
-	fence func() error
-}
-
-func (t fencedRegistryTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if t.fence != nil && r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/") {
-		if err := t.fence(); err != nil {
-			return nil, &imageFenceError{cause: err}
-		}
-	}
-	return t.base.RoundTrip(r)
-}
-func copyImageGuarded(ctx context.Context, img v1.Image, destination string, auth authn.Authenticator, fence func() error) error {
 	ref, err := name.NewTag(destination, name.StrictValidation)
 	if err != nil {
 		return fail("image_reference_invalid", "invalid destination image reference", nil)
@@ -83,7 +58,7 @@ func copyImageGuarded(ctx context.Context, img v1.Image, destination string, aut
 	if err != nil {
 		return fail("image_digest_unavailable", "cannot calculate source image digest", err)
 	}
-	opts := []remote.Option{remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(fencedRegistryTransport{base: registryTransport, fence: fence})}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(registryTransport)}
 	existing, err := remote.Head(ref, opts...)
 	if err == nil {
 		if existing.Digest != want {

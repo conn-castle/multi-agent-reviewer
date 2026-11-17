@@ -26,14 +26,15 @@ func main() {
 	}
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
 	if os.Getenv("MAR_BROWSER_PHASE") == "lifecycle" {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		// Ends inside the update's 15-minute CodeBuild timeout with its own error.
+		ctx, cancel := context.WithTimeout(context.Background(), 14*time.Minute)
 		defer cancel()
 		cfg, e := awsbody.LoadConfig(ctx)
 		if e == nil {
-			e = lifecycle.RunBuild(ctx, lifecycle.NewAWS(cfg, os.Getenv), os.Getenv)
+			e = lifecycle.RunPrepare(ctx, cfg, os.Getenv)
 		}
 		if e != nil {
-			slog.Error("lifecycle_helper_failed", "error_type", fmt.Sprintf("%T", e), "reason", lifecycle.SafeDiagnostic(e))
+			slog.Error("lifecycle_prepare_failed", "error_type", fmt.Sprintf("%T", e), "reason", lifecycle.SafeDiagnostic(e))
 			os.Exit(1)
 		}
 		return

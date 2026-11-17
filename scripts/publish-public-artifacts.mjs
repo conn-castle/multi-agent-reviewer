@@ -12,16 +12,13 @@ import { pathToFileURL } from "node:url";
 export const account = "555566667777",
   region = "us-east-1",
   stackName = "mar-ecr-public-publisher";
-const repository = "conn-castle/multi-agent-reviewer",
-  protocol = "mar-lifecycle/1";
+const repository = "conn-castle/multi-agent-reviewer";
 const hashPattern = /^[a-f0-9]{64}$/,
   versionPattern = /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/;
-const components = ["aurora", "dynamodb", "efs", "s3", "configuration"];
 export const releaseFiles = Object.freeze({
   worker: 128 << 20,
   "release.json": 2 << 20,
   "manifest.json": 2 << 20,
-  "compatibility.json": 2 << 20,
   "checksums.txt": 64 << 10,
   ...Object.fromEntries(
     [
@@ -75,7 +72,7 @@ function json(raw) {
 function pin(v, raw) {
   return v && v.sha256 === sha256(raw) && v.bytes === raw.length;
 }
-function regular(file, limit, privateInput = false) {
+function regular(file, limit) {
   // Check every path component, not just the final entry. No symlink traversal.
   const absolute = path.resolve(file);
   let current = path.parse(absolute).root;
@@ -96,10 +93,6 @@ function regular(file, limit, privateInput = false) {
       s.isFile() && s.size > 0 && s.size <= limit,
       "Artifact is not a bounded regular file",
     );
-    need(
-      !privateInput || (s.mode & 0o777) === 0o600,
-      "Private classified inputs require mode 0600",
-    );
     const raw = Buffer.alloc(s.size);
     let offset = 0;
     while (offset < raw.length) {
@@ -116,17 +109,6 @@ function regular(file, limit, privateInput = false) {
   } finally {
     fs.closeSync(fd);
   }
-}
-function safeLocal(root, relative) {
-  need(
-    typeof relative === "string" &&
-      relative.length > 0 &&
-      !relative.includes("\\") &&
-      !path.isAbsolute(relative) &&
-      relative.split("/").every((p) => p && p !== "." && p !== ".."),
-    "Invalid explicit artifact path",
-  );
-  return path.join(root, relative);
 }
 function privateWrite(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -261,40 +243,20 @@ export function awsCLI(args, { profile } = {}) {
   }
 }
 export function artifactPreflight(mode, env, profile, aws = awsCLI) {
-  need(
-    mode === "release" || mode === "qualification",
-    "Unknown publication mode",
-  );
-  if (mode === "release") {
-    releaseContext(env);
-    need(!profile, "Tagged release must not select a profile");
-  } else
-    need(
-      profile === "multi-agent-reviewer-prod-sso",
-      "Qualification requires the explicit existing vendor SSO profile",
-    );
+  need(mode === "release", "Unknown publication mode");
+  releaseContext(env);
+  need(!profile, "Tagged release must not select a profile");
   // An explicit region on every command wins over local AWS configuration.
   const identity = aws(["sts", "get-caller-identity"], { profile });
   need(
     identity.Account === account,
     "Publication requires vendor account 555566667777",
   );
-  if (mode === "release")
-    need(
-      identity.Arn ===
-        `arn:aws:sts::${account}:assumed-role/MarECRPublicPublisher/mar-release-${env.GITHUB_RUN_ID}`,
-      "Publication requires the exact tagged publisher role session",
-    );
-  else
-    need(
-      matches(
-        new RegExp(
-          `^arn:aws:sts::${account}:assumed-role/AWSReservedSSO_[A-Za-z0-9_]+/[^/]+$`,
-        ),
-        identity.Arn ?? "",
-      ),
-      "Qualification requires the existing vendor SSO session, not the tagged publisher role",
-    );
+  need(
+    identity.Arn ===
+      `arn:aws:sts::${account}:assumed-role/MarECRPublicPublisher/mar-release-${env.GITHUB_RUN_ID}`,
+    "Publication requires the exact tagged publisher role session",
+  );
   const destination = validateArtifactDestination(
     aws(["cloudformation", "describe-stacks", "--stack-name", stackName], {
       profile,
@@ -304,8 +266,7 @@ export function artifactPreflight(mode, env, profile, aws = awsCLI) {
 }
 function validateRelease(files) {
   const manifest = json(files["manifest.json"]),
-    release = json(files["release.json"]),
-    side = json(files["compatibility.json"]);
+    release = json(files["release.json"]);
   need(
     exact(manifest, [
       "version",
@@ -354,20 +315,11 @@ function validateRelease(files) {
     "Original native preparation pins invalid",
   );
   need(
-    side.protocol === protocol &&
-      side.bundle_id === manifest.release_id &&
-      side.release_sha256 === sha256(files["release.json"]) &&
-      side.worker_sha256 === sha256(files.worker) &&
-      matches(/^sha256:[a-f0-9]{64}$/, side.controller_digest ?? "") &&
-      release.images?.management?.endsWith("@" + side.controller_digest),
-    "Original sidecar pins differ",
-  );
-  need(
     files["checksums.txt"].toString("utf8") ===
       `${sha256(files["release.json"])}  release.json\n`,
     "Original release checksum differs",
   );
-  return { manifest, release, side };
+  return { manifest, release };
 }
 // Runs OFFLINE in the package job after the Go packager. Preserve original bytes
 // plus a cohort binding the entire allowlist to this source/run. This is not a
@@ -418,14 +370,14 @@ export function prepareArtifactPackage({
   });
   return cohort;
 }
-function loadPackage(directory, env, mode) {
+function loadPackage(directory, env) {
   const files = Object.fromEntries(
     Object.entries(releaseFiles).map(([name, limit]) => [
       name,
       regular(path.join(directory, name), limit),
     ]),
   );
-  const { manifest, release, side } = validateRelease(files),
+  const { manifest, release } = validateRelease(files),
     cohortRaw = regular(path.join(directory, "cohort.json"), 2 << 20),
     cohort = json(cohortRaw);
   need(
@@ -455,344 +407,23 @@ function loadPackage(directory, env, mode) {
         pin(cohort.files[name], raw),
       "Original package cohort file pin differs",
     );
-  if (mode === "release") {
-    const c = releaseContext(env);
-    for (const k of ["repository", "version", "revision", "run_id"])
-      need(
-        cohort[k] === c[k],
-        "Original package source differs from tagged workflow",
-      );
-  }
+  const c = releaseContext(env);
+  for (const k of ["repository", "version", "revision", "run_id"])
+    need(
+      cohort[k] === c[k],
+      "Original package source differs from tagged workflow",
+    );
   return {
     files,
     manifest,
     release,
-    side,
     cohort,
     cohortRaw,
   };
 }
-const schemaToken = (v) => matches(hashPattern, v);
-const timestamp = (v) =>
-  typeof v === "string" &&
-  matches(/^[0-9TZ:.+\-]{20,40}$/, v) &&
-  /(?:Z|[+\-]\d\d:\d\d)$/.test(v) &&
-  Number.isFinite(Date.parse(v));
-function boundRef(v, limit) {
-  need(
-    exact(v, ["url", "sha256", "bytes"]) &&
-      matches(hashPattern, v.sha256 ?? "") &&
-      Number.isSafeInteger(v.bytes) &&
-      v.bytes > 0 &&
-      v.bytes <= limit,
-    "Public evidence byte reference invalid",
-  );
-  let u;
-  try {
-    u = new URL(v.url);
-  } catch {
-    throw new Error("Public evidence URL invalid");
-  }
-  need(
-    u.href === v.url &&
-      u.protocol === "https:" &&
-      matches(/^[a-z0-9]+\.cloudfront\.net$/, u.hostname) &&
-      !u.port &&
-      !u.username &&
-      !u.password &&
-      !u.search &&
-      !u.hash &&
-      matches(
-        /^\/qualification\/[a-f0-9]{64}\/[a-f0-9]{64}\/(?:(?:aurora|dynamodb|efs|s3|configuration)-(?:summary|evidence)|compatibility)\.json$/,
-        u.pathname,
-      ) &&
-      u.pathname.split("/")[3] === v.sha256,
-    "Public evidence URL must name exact content-addressed CDN bytes",
-  );
-  return u.hostname;
-}
-const restoreRef = (r) => ({
-  url: r.evidence_url,
-  sha256: r.evidence_sha256,
-  bytes: r.evidence_bytes,
-});
-function validateProjection(value, classification, pkg) {
-  const common = [
-    "protocol",
-    "component",
-    "bundle_id",
-    "release_sha256",
-    "worker_sha256",
-    "source_schema",
-  ];
-  need(
-    value?.protocol === protocol &&
-      value.bundle_id === pkg.manifest.release_id &&
-      value.release_sha256 === sha256(pkg.files["release.json"]) &&
-      value.worker_sha256 === sha256(pkg.files.worker) &&
-      schemaToken(value.source_schema) &&
-      value.source_schema === pkg.side.target_schema,
-    "Public projection differs from original target/source schema",
-  );
-  if (classification === "public-qualification-summary") {
-    need(
-      exact(value, [
-        ...common,
-        "schema",
-        "classification",
-        "source_bundle_id",
-        "completed",
-        "counts",
-        "checks",
-        "private_evidence_commitments",
-      ]) &&
-        value.schema === "mar-qualification-public-summary/1" &&
-        value.classification === classification &&
-        matches(hashPattern, value.source_bundle_id ?? "") &&
-        components.includes(value.component) &&
-        timestamp(value.completed),
-      "Unknown public summary fields",
-    );
-    const counts = [
-      "native_resources",
-      "private_artifacts",
-      "source_records",
-      "restored_records",
-      "ssm_versions",
-      "secret_versions",
-    ];
-    need(
-      value.counts &&
-        typeof value.counts === "object" &&
-        !Array.isArray(value.counts) &&
-        Object.entries(value.counts).every(
-          ([k, v]) =>
-            counts.includes(k) && Number.isInteger(v) && v >= 0 && v <= 1e9,
-        ),
-      "Public aggregate counts invalid",
-    );
-    const checks = [
-      "native_identity_and_completion",
-      "independent_encrypted_copy",
-      "actual_content_reconciled",
-      "canonical_canaries_reconciled",
-      "exact_release_worker_source_schema",
-    ];
-    need(
-      exact(value.checks, checks) &&
-        Object.values(value.checks).every((v) => v === true),
-      "Public summary checks incomplete",
-    );
-    need(
-      Array.isArray(value.private_evidence_commitments) &&
-        value.private_evidence_commitments.length > 0 &&
-        value.private_evidence_commitments.every(
-          (c) =>
-            exact(c, ["sha256", "bytes"]) &&
-            matches(hashPattern, c.sha256 ?? "") &&
-            Number.isSafeInteger(c.bytes) &&
-            c.bytes > 0,
-        ) &&
-        new Set(value.private_evidence_commitments.map((c) => c.sha256))
-          .size === value.private_evidence_commitments.length,
-      "Only entire private-evidence commitments may be public",
-    );
-    return `${value.component}-summary.json`;
-  }
-  if (classification === "public-evidence-manifest") {
-    need(
-      exact(value, [
-        ...common,
-        "real_aws",
-        "all_versions",
-        "failed_objects",
-        "fixture_reads",
-        "completed",
-        "artifacts",
-      ]) &&
-        components.includes(value.component) &&
-        value.real_aws === true &&
-        value.all_versions === (value.component === "s3") &&
-        value.failed_objects === 0 &&
-        value.fixture_reads === true &&
-        timestamp(value.completed) &&
-        Array.isArray(value.artifacts) &&
-        value.artifacts.length === 1,
-      "Public evidence manifest fields invalid",
-    );
-    boundRef(value.artifacts[0], 8 << 20);
-    need(
-      new URL(value.artifacts[0].url).pathname.endsWith(
-        `/${value.component}-summary.json`,
-      ),
-      "Evidence must reference its component summary",
-    );
-    return `${value.component}-evidence.json`;
-  }
-  need(
-    classification === "public-compatibility" &&
-      exact(value, [
-        "protocol",
-        "bundle_id",
-        "release_sha256",
-        "worker_sha256",
-        "controller_digest",
-        "sources",
-        "source_schema",
-        "target_schema",
-        "additive_only",
-        "restore",
-        "withdrawn",
-        "notes",
-      ]) &&
-      value.controller_digest === pkg.side.controller_digest &&
-      Array.isArray(value.sources) &&
-      value.sources.length === 1 &&
-      matches(hashPattern, value.sources[0] ?? "") &&
-      value.source_schema === value.target_schema &&
-      value.additive_only === true &&
-      value.withdrawn === false &&
-      typeof value.notes === "string" &&
-      value.notes.length <= 65536 &&
-      !/(?:arn:|https?:|secret|token|password|\b\d{12}\b)/i.test(value.notes),
-    "Public compatibility fields invalid",
-  );
-  need(
-    Array.isArray(value.restore) &&
-      value.restore.length === 5 &&
-      new Set(value.restore.map((r) => r.component)).size === 5,
-    "Public compatibility requires all five components",
-  );
-  for (const r of value.restore) {
-    need(
-      exact(r, [
-        "component",
-        "protocol",
-        "schema",
-        "evidence_sha256",
-        "evidence_bytes",
-        "evidence_url",
-        "qualified_at",
-        "real_aws",
-        "all_versions",
-        "failed_objects",
-        "fixture_reads",
-      ]) &&
-        components.includes(r.component) &&
-        r.protocol === protocol &&
-        r.schema === value.source_schema &&
-        timestamp(r.qualified_at) &&
-        r.real_aws === true &&
-        r.all_versions === (r.component === "s3") &&
-        r.failed_objects === 0 &&
-        r.fixture_reads === true,
-      "Public restore qualification invalid",
-    );
-    boundRef(restoreRef(r), 4 << 20);
-    need(
-      new URL(r.evidence_url).pathname.endsWith(
-        `/${r.component}-evidence.json`,
-      ),
-      "Restore must reference its component evidence",
-    );
-  }
-  return "compatibility.json";
-}
-function qualificationFiles(root, manifestFile, pkg) {
-  const doc = json(regular(manifestFile, 2 << 20, true));
-  need(
-    exact(doc, ["schema", "artifacts"]) &&
-      doc.schema === "mar-qualification-publication/1" &&
-      Array.isArray(doc.artifacts) &&
-      doc.artifacts.length > 0 &&
-      doc.artifacts.length <= 11,
-    "Expected classified explicit publication manifest",
-  );
-  const result = [],
-    seen = new Set();
-  for (const e of doc.artifacts) {
-    need(
-      exact(e, ["classification", "artifact", "sha256", "bytes", "url"]) &&
-        e.url === null,
-      "Expected unpublished classified artifact entry",
-    );
-    const limit =
-      e.classification === "public-evidence-manifest"
-        ? 4 << 20
-        : e.classification === "public-compatibility"
-          ? 2 << 20
-          : 8 << 20;
-    const raw = regular(safeLocal(root, e.artifact), limit, true);
-    need(pin(e, raw), "Classified artifact bytes changed");
-    const value = json(raw),
-      name = validateProjection(value, e.classification, pkg);
-    need(!seen.has(e.sha256), "Duplicate classified artifact");
-    seen.add(e.sha256);
-    result.push({ name, raw, classification: e.classification, value });
-  }
-  return { doc, result };
-}
-function destinationRef(ref, destination, pkg, limit) {
-  boundRef(ref, limit);
-  const u = new URL(ref.url);
-  need(
-    u.hostname === destination.domain &&
-      u.pathname.startsWith(`/qualification/${pkg.manifest.release_id}/`),
-    "Evidence ref differs from actual publisher destination",
-  );
-}
-async function verifyCompatibilitySources(side, pkg, destination, read) {
-  const fetch = async (ref, classification, limit) => {
-    destinationRef(ref, destination, pkg, limit);
-    const raw = await read(ref.url, ref, { captureLimit: limit });
-    need(
-      Buffer.isBuffer(raw) && pin(ref, raw),
-      "Public evidence capture differs from pinned bytes",
-    );
-    const value = json(raw);
-    validateProjection(value, classification, pkg);
-    return value;
-  };
-  for (const r of side.restore) {
-    const evidence = await fetch(
-      restoreRef(r),
-      "public-evidence-manifest",
-      4 << 20,
-    );
-    need(
-      evidence.component === r.component &&
-        evidence.completed === r.qualified_at,
-      "Public evidence differs from restore qualification",
-    );
-    const summary = await fetch(
-      evidence.artifacts[0],
-      "public-qualification-summary",
-      8 << 20,
-    );
-    need(
-      summary.component === r.component &&
-        summary.completed === evidence.completed &&
-        summary.source_bundle_id === side.sources[0],
-      "Public summary differs from qualified synthetic source/component",
-    );
-  }
-}
 // Native https ignores proxy environment, sends no credentials, never follows
 // redirects and hashes raw bytes. An absolute total deadline covers slow bodies.
-export function readPublic(
-  url,
-  expected,
-  { get = https.get, captureLimit = 0 } = {},
-) {
-  // JSON capture is opt-in and bounded; large worker readbacks remain streaming.
-  need(
-    !captureLimit ||
-      (Number.isSafeInteger(expected.bytes) &&
-        expected.bytes > 0 &&
-        expected.bytes <= captureLimit &&
-        captureLimit <= 8 << 20),
-    "Public JSON capture exceeds byte bound",
-  );
+export function readPublic(url, expected, { get = https.get } = {}) {
   return new Promise((resolve, reject) => {
     const req = get(
       url,
@@ -811,17 +442,13 @@ export function readPublic(
           );
           return;
         }
-        const hash = createHash("sha256"),
-          chunks = [];
+        const hash = createHash("sha256");
         let bytes = 0;
         res.on("data", (chunk) => {
           bytes += chunk.length;
           if (bytes > expected.bytes)
             res.destroy(new Error("Public readback exceeded byte bound"));
-          else {
-            hash.update(chunk);
-            if (captureLimit) chunks.push(chunk);
-          }
+          else hash.update(chunk);
         });
         res.on("error", reject);
         res.on("end", () => {
@@ -831,7 +458,7 @@ export function readPublic(
                 hash.digest("hex") === expected.sha256,
               "Public raw hash or length differs",
             );
-            resolve(captureLimit ? Buffer.concat(chunks, bytes) : undefined);
+            resolve();
           } catch (e) {
             reject(e);
           }
@@ -1011,16 +638,11 @@ export async function publishArtifacts(
   const {
     mode,
     package: directory,
-    manifest,
-    root,
     profile,
     receipts,
     env = process.env,
   } = options;
-  need(
-    mode === "release" || mode === "qualification",
-    "Unknown publication mode",
-  );
+  need(mode === "release", "Unknown publication mode");
   need(
     typeof receipts === "string" && receipts.length > 0,
     "Private receipt directory is mandatory",
@@ -1032,15 +654,12 @@ export async function publishArtifacts(
     schema: "mar-publication-receipt/1",
     mode,
     status: "failed",
-    invocation:
-      mode === "release"
-        ? {
-            ref: env.GITHUB_REF,
-            revision: env.GITHUB_SHA,
-            run_id: env.GITHUB_RUN_ID,
-            run_attempt: env.GITHUB_RUN_ATTEMPT,
-          }
-        : { profile },
+    invocation: {
+      ref: env.GITHUB_REF,
+      revision: env.GITHUB_SHA,
+      run_id: env.GITHUB_RUN_ID,
+      run_attempt: env.GITHUB_RUN_ATTEMPT,
+    },
     artifact_hosts: [],
     files: {},
     published: {},
@@ -1058,20 +677,9 @@ export async function publishArtifacts(
   try {
     // All local byte/schema/source checks precede STS/DescribeStacks; all
     // identity/output checks precede any object call.
-    if (mode === "release") {
-      releaseContext(env);
-      need(
-        !manifest && !root && !profile,
-        "Release does not accept qualification inputs",
-      );
-    } else
-      need(
-        profile === "multi-agent-reviewer-prod-sso" && manifest && root,
-        "Qualification requires explicit vendor profile/root/classified manifest",
-      );
-    const pkg = loadPackage(directory, env, mode);
-    const qualification =
-      mode === "qualification" ? qualificationFiles(root, manifest, pkg) : null;
+    releaseContext(env);
+    need(!profile, "Tagged release does not select a profile");
+    const pkg = loadPackage(directory, env);
     const { identity, destination } = artifactPreflight(
       mode,
       env,
@@ -1086,45 +694,18 @@ export async function publishArtifacts(
     const work = path.join(attempt, "bytes");
     fs.mkdirSync(work, { mode: 0o700 });
     const context = { aws, profile, work, receipt, save, read, sleep };
-    let items;
-    if (mode === "release")
-      items = [
-        {
-          name: "cohort.json",
-          raw: pkg.cohortRaw,
-          key: `releases/${pkg.manifest.version}/cohort.json`,
-        },
-        ...Object.entries(pkg.files).map(([name, raw]) => ({
-          name,
-          raw,
-          key: `releases/${pkg.manifest.version}/${pkg.manifest.release_id}/${sha256(raw)}/${name}`,
-        })),
-      ];
-    else {
-      // Existing evidence refs must point to this actual output domain/target,
-      // never an arbitrary external host or another bundle's qualification.
-      for (const { value } of qualification.result) {
-        const refs = value.artifacts ?? value.restore?.map(restoreRef) ?? [];
-        for (const ref of refs) {
-          destinationRef(
-            ref,
-            destination,
-            pkg,
-            value.artifacts ? 8 << 20 : 4 << 20,
-          );
-        }
-      }
-      // All five published evidence/summary chains must bind the one synthetic
-      // source before any qualified sidecar (or other input in this batch) is put.
-      for (const { value, classification } of qualification.result)
-        if (classification === "public-compatibility")
-          await verifyCompatibilitySources(value, pkg, destination, read);
-      items = qualification.result.map(({ name, raw }) => ({
+    const items = [
+      {
+        name: "cohort.json",
+        raw: pkg.cohortRaw,
+        key: `releases/${pkg.manifest.version}/cohort.json`,
+      },
+      ...Object.entries(pkg.files).map(([name, raw]) => ({
         name,
         raw,
-        key: `qualification/${pkg.manifest.release_id}/${sha256(raw)}/${name}`,
-      }));
-    }
+        key: `releases/${pkg.manifest.version}/${pkg.manifest.release_id}/${sha256(raw)}/${name}`,
+      })),
+    ];
     for (const item of items) {
       const ref = await publishOne(item, destination, context);
       if (item.name === "release.json") receipt.published.release = ref;
@@ -1133,14 +714,6 @@ export async function publishArtifacts(
     }
     receipt.status = "complete";
     save();
-    if (qualification)
-      privateWrite(path.join(attempt, "classified-publications.json"), {
-        ...qualification.doc,
-        artifacts: qualification.doc.artifacts.map((e) => ({
-          ...e,
-          url: receipt.files[e.sha256].url,
-        })),
-      });
     return { directory: attempt, receipt };
   } catch (error) {
     receipt.error = error.message;
@@ -1158,8 +731,6 @@ async function main() {
       checksums: { type: "string" },
       notices: { type: "string" },
       out: { type: "string" },
-      manifest: { type: "string" },
-      root: { type: "string" },
       profile: { type: "string" },
       receipts: { type: "string" },
     },
@@ -1168,8 +739,6 @@ async function main() {
     need(
       !values.mode &&
         !values.package &&
-        !values.manifest &&
-        !values.root &&
         !values.profile &&
         !values.receipts &&
         values.browser &&
@@ -1186,7 +755,7 @@ async function main() {
         !values.notices &&
         !values.out &&
         values.package,
-      "Use --mode release|qualification --package --receipts (qualification: --profile --root --manifest)",
+      "Use --mode release --package --receipts",
     );
     await publishArtifacts(values);
   }

@@ -25,7 +25,6 @@ type Store struct {
 type Binding struct {
 	OwnerLogin       string `json:"owner_login"`
 	ControllerDigest string `json:"controller_digest"`
-	RecoveryOrigin   string `json:"recovery_origin"`
 	AppTable         string `json:"app_table"`
 	Setup            bool   `json:"setup,omitempty"`
 	ReplayFunction   string `json:"replay_function,omitempty"`
@@ -53,35 +52,52 @@ type State struct {
 	WritersOpen    bool       `json:"writers_open"`
 	Operation      *Operation `json:"operation,omitempty"`
 }
+
+// Operation is one update. Phase is running, checks_failed, complete or failed
+// (canceled is a terminal phase of earlier releases). Step is the current or
+// failed step: prepare, pause, backup, apply, check or resume. An operation
+// without a step was stored by the earlier update system; UnmarshalJSON keeps
+// it unchanged in earlier, and its workflow no longer exists, so it is finished.
 type Operation struct {
-	RecoveryRequired  bool              `json:"recovery_required,omitempty"`
-	PersistedRevision int64             `json:"-"`
-	ID                string            `json:"id"`
-	Target            Candidate         `json:"target"`
-	Source            Binding           `json:"source"`
-	Readiness         string            `json:"readiness"`
-	Created           time.Time         `json:"created"`
-	Updated           time.Time         `json:"updated"`
-	Phase             string            `json:"phase"`
-	Subphase          string            `json:"subphase"`
-	PreviousAdmission bool              `json:"previous_admission"`
-	PreviousWriters   bool              `json:"previous_writers"`
-	Cancel            bool              `json:"cancel"`
-	ApplyStarted      bool              `json:"apply_started"`
-	Hold              bool              `json:"hold"`
-	Attempt           int               `json:"attempt"`
-	Execution         string            `json:"execution"`
-	Predecessor       string            `json:"predecessor,omitempty"`
-	Native            map[string]string `json:"native"`
-	FixtureKeys       []string          `json:"fixture_keys,omitempty"`
-	PlanHash          string            `json:"plan_hash"`
-	Backup            *Backup           `json:"backup,omitempty"`
-	BaselineKey       string            `json:"baseline_key"`
-	VerificationKey   string            `json:"verification_key"`
-	Failure           string            `json:"failure,omitempty"`
+	ID            string               `json:"id"`
+	Target        Candidate            `json:"target"`
+	Created       time.Time            `json:"created"`
+	Updated       time.Time            `json:"updated"`
+	Phase         string               `json:"phase"`
+	Step          string               `json:"step,omitempty"`
+	Attempt       int                  `json:"attempt"`
+	Execution     string               `json:"execution"`
+	Reviews       *int64               `json:"reviews,omitempty"`
+	Backups       map[string]BackupJob `json:"backups,omitempty"`
+	Changes       []StackChange        `json:"changes,omitempty"`
+	SchemaReceipt string               `json:"schema_receipt,omitempty"`
+	Checked       bool                 `json:"checked,omitempty"`
+	Failure       string               `json:"failure,omitempty"`
+	earlier       json.RawMessage
 }
 
-func (o Operation) Terminal() bool { return o.Phase == "complete" || o.Phase == "canceled" }
+func (o *Operation) UnmarshalJSON(raw []byte) error {
+	type plain Operation
+	if e := json.Unmarshal(raw, (*plain)(o)); e != nil {
+		return e
+	}
+	if o.Step == "" {
+		o.earlier = append(json.RawMessage(nil), raw...)
+	}
+	return nil
+}
+
+// StackChange is one stack's change set during apply. State is planning, noop,
+// ready, executing or updated.
+type StackChange struct {
+	Stack     string `json:"stack"`
+	ChangeSet string `json:"change_set"`
+	State     string `json:"state"`
+}
+
+func (o Operation) Terminal() bool {
+	return o.Phase == "complete" || o.Phase == "failed" || o.Phase == "canceled" || o.earlier != nil
+}
 func (s Store) Read(ctx context.Context) (State, error) {
 	var st State
 	err := s.get(ctx, maintenance.Control, &st)
@@ -111,8 +127,8 @@ func (s Store) get(ctx context.Context, key string, v any) error {
 	return nil
 }
 
-// Save atomically changes phase, cancellation ownership and both admission
-// gates. Cancellation and the first apply compete on the same revision.
+// Save atomically changes the operation and both admission gates, conditioned
+// on the revision that was read.
 func (s Store) Save(ctx context.Context, before, after State) error {
 	after.Revision = before.Revision + 1
 	raw, e := json.Marshal(after)
@@ -128,34 +144,24 @@ func (s Store) Save(ctx context.Context, before, after State) error {
 	item["admission_epoch"] = maintenance.N(after.AdmissionEpoch)
 	item["admission_open"] = &types.AttributeValueMemberBOOL{Value: after.AdmissionOpen}
 	item["writers_open"] = &types.AttributeValueMemberBOOL{Value: after.WritersOpen}
-	if after.Operation != nil && (after.Operation.Phase == "verify" || after.Operation.Phase == "checks_failed") && !after.Operation.Cancel && after.Operation.Hold {
-		item["fixture_execution"] = maintenance.S(after.Operation.Native["fixture-execution"])
-		item["fixture_definitions"] = maintenance.S(after.Operation.Native["fixture-definitions"])
-	}
 	p := &types.Put{TableName: aws.String(s.Table), Item: item, ConditionExpression: aws.String("revision = :revision"), ExpressionAttributeValues: map[string]types.AttributeValue{":revision": maintenance.N(before.Revision)}}
 	if before.Revision == 0 {
 		p.ConditionExpression = aws.String("attribute_not_exists(pk)")
 		p.ExpressionAttributeValues = nil
 	}
 	items := []types.TransactWriteItem{{Put: p}}
-	backup := (*Backup)(nil)
-	if after.Operation != nil {
-		backup = after.Operation.Backup
-	}
-	if backup != nil {
-		backupID := backup.ID
-		if backupID == "" {
-			backupID = backup.Operation
-		}
-		row := maintenance.Key("backup/" + backupID)
-		row["data"] = maintenance.S(string(mustJSON(backup)))
-		items = append(items, types.TransactWriteItem{Put: &types.Put{TableName: aws.String(s.Table), Item: row}})
-	}
-
+	// Each finished update keeps a permanent record.
 	if after.Operation != nil && after.Operation.Terminal() && (before.Operation == nil || !before.Operation.Terminal()) {
 		history := maintenance.Key("operation/" + after.Operation.ID)
 		history["data"] = maintenance.S(string(mustJSON(after.Operation)))
 		items = append(items, types.TransactWriteItem{Put: &types.Put{TableName: aws.String(s.Table), Item: history, ConditionExpression: aws.String("attribute_not_exists(pk)")}})
+	}
+	// An earlier-system operation is kept unchanged, unconditionally, under a
+	// key that system never used, so it cannot overwrite or collide with history.
+	if old := before.Operation; old != nil && old.earlier != nil {
+		earlier := maintenance.Key("earlier-operation/" + old.ID)
+		earlier["data"] = maintenance.S(string(old.earlier))
+		items = append(items, types.TransactWriteItem{Put: &types.Put{TableName: aws.String(s.Table), Item: earlier}})
 	}
 	_, e = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
 	if maintenance.Conflict(e) {
@@ -182,6 +188,23 @@ func (s Store) Initialize(ctx context.Context, b Binding) error {
 		return e
 	}
 	return s.Save(ctx, State{}, State{Binding: b, AdmissionOpen: !b.Setup, WritersOpen: true})
+}
+
+// Record writes one auxiliary record, conditioned on its previous value.
+func (s Store) Record(ctx context.Context, key string, value any, before any) error {
+	item := maintenance.Key(key)
+	item["data"] = maintenance.S(string(mustJSON(value)))
+	p := &types.Put{TableName: aws.String(s.Table), Item: item, ConditionExpression: aws.String("attribute_not_exists(pk)")}
+	if before != nil {
+		p.ConditionExpression = aws.String("#data=:before")
+		p.ExpressionAttributeNames = map[string]string{"#data": "data"}
+		p.ExpressionAttributeValues = map[string]types.AttributeValue{":before": maintenance.S(string(mustJSON(before)))}
+	}
+	_, e := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Put: p}}})
+	if maintenance.Conflict(e) {
+		return ErrStale
+	}
+	return e
 }
 func (s Store) query(ctx context.Context, prefix string) ([]map[string]types.AttributeValue, error) {
 	in := &dynamodb.QueryInput{TableName: aws.String(s.Table), ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("pk = :pk AND begins_with(sk, :prefix)"), ExpressionAttributeValues: map[string]types.AttributeValue{":pk": maintenance.S(maintenance.PartitionFor(prefix)), ":prefix": maintenance.S(prefix)}}

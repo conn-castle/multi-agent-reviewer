@@ -11,7 +11,6 @@ import (
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/smithy-go/middleware"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"strings"
 	"time"
 )
 
@@ -37,40 +36,20 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 	if st.Binding.AppStack != event.StackID {
 		return physical, nil, errors.New("schema custom resource is outside the bound application stack")
 	}
-	if !st.Binding.Setup && (st.Operation == nil || st.Operation.Phase != "apply" || !st.Operation.ApplyStarted) {
-		return physical, nil, errors.New("schema initialization requires fresh setup or the held apply operation")
+	if e = schemaWindow(st); e != nil {
+		return physical, nil, e
 	}
 	prop := func(key string) string { v, _ := event.ResourceProperties[key].(string); return v }
 	var task SQLTask
 	if json.Unmarshal([]byte(prop("SQLTask")), &task) != nil || task.Definition == "" {
 		return physical, nil, errors.New("schema task binding is invalid")
 	}
-	digest := prop("ManagementImage")
-	if !st.Binding.Setup && !strings.HasSuffix(st.Operation.Target.Images["management"], "@"+digest) {
-		source, e := a.inventory(ctx, st.Operation)
-		if e != nil {
-			return physical, nil, e
-		}
-		for _, parameter := range source.App.Parameters {
-			if aws.ToString(parameter.ParameterKey) == "ManagementDigest" && aws.ToString(parameter.ParameterValue) == digest {
-				// CFN may roll back application code after a failed apply. Never reverse
-				// an additive schema or mutate history; maintenance remains closed until
-				// the target resumes and passes verification.
-				receipt := source.App.Outputs["LifecycleSchemaReceipt"]
-				if receipt == "" {
-					return physical, nil, errors.New("rollback has no retained source schema receipt")
-				}
-				return physical, map[string]interface{}{"SchemaReceipt": receipt}, nil
-			}
-		}
-		return physical, nil, errors.New("schema custom resource pin is neither target nor the exact source rollback")
-	}
 	key := "provision/" + fingerprint(event.StackID+event.RequestID)
 	var pending provisionTask
 	e = a.Store.get(ctx, key, &pending)
 	if errors.Is(e, ErrMissing) {
 		pending = provisionTask{Request: event.RequestID, Stack: event.StackID, Token: fingerprint(event.StackID + event.RequestID), Task: task, Receipt: "initialization/" + fingerprint(event.StackID+event.RequestID) + ".json"}
-		env := []et.KeyValuePair{{Name: aws.String("MAR_SQL_MODE"), Value: aws.String("initialize")}, {Name: aws.String("MAR_SQL_RECEIPT"), Value: aws.String(pending.Receipt)}, {Name: aws.String("MAR_LIFECYCLE_OPERATION"), Value: aws.String(pending.Token)}, {Name: aws.String("MAR_INIT_STACK_ARN"), Value: aws.String(event.StackID)}, {Name: aws.String("MAR_EXPECTED_MANAGEMENT_DIGEST"), Value: aws.String(digest)}}
+		env := []et.KeyValuePair{{Name: aws.String("MAR_SQL_MODE"), Value: aws.String("initialize")}, {Name: aws.String("MAR_SQL_RECEIPT"), Value: aws.String(pending.Receipt)}, {Name: aws.String("MAR_LIFECYCLE_OPERATION"), Value: aws.String(pending.Token)}, {Name: aws.String("MAR_INIT_STACK_ARN"), Value: aws.String(event.StackID)}}
 		request := &ecs.RunTaskInput{Cluster: aws.String(task.Cluster), TaskDefinition: aws.String(task.Definition), ClientToken: aws.String(pending.Token), StartedBy: aws.String(pending.Token[:36]), Group: aws.String(event.StackID), LaunchType: et.LaunchTypeFargate, NetworkConfiguration: &et.NetworkConfiguration{AwsvpcConfiguration: &et.AwsVpcConfiguration{Subnets: task.Subnets, SecurityGroups: task.SecurityGroups, AssignPublicIp: et.AssignPublicIpEnabled}}, Overrides: &et.TaskOverride{ContainerOverrides: []et.ContainerOverride{{Name: aws.String("host"), Environment: env}}}}
 		pending.LaunchInput = string(mustJSON(request))
 		if e = a.Store.Record(ctx, key, pending, nil); e != nil {
@@ -105,7 +84,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 		return physical, nil, e
 	}
 	if pending.Rejection != "" {
-		return physical, nil, errors.New("schema helper launch was rejected (" + pending.Rejection + "); inspect the retained launch input before retrying the guarded update")
+		return physical, nil, errors.New("schema helper launch was rejected (" + pending.Rejection + "); inspect the retained launch input before retrying")
 	}
 	if pending.Terminated {
 		if !pending.Succeeded {

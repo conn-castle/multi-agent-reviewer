@@ -83,28 +83,19 @@ func wrap(handler any, cfg aws.Config, table string, eager bool) lambda.Handler 
 			return nil, nil
 		}
 		if eager {
-			parent := InvocationParent(payload)
-			fixture, e := store.FixtureParent(ctx, parent)
-			if e != nil {
+			if e := store.Register(ctx, LambdaWriter(sc.id, time.Now()), false); e != nil {
+				if errors.Is(e, ErrPaused) {
+					saved, saveErr := store.DeferStatus(ctx, payload)
+					if saved {
+						if saveErr != nil {
+							return nil, errors.Join(ErrStatusUnavailable, saveErr)
+						}
+						return nil, nil
+					}
+				}
 				return nil, e
 			}
-			if fixture {
-				ctx = WithParent(ctx, parent)
-			} else {
-				if e = store.Register(ctx, LambdaWriter(sc.id, time.Now()), false); e != nil {
-					if errors.Is(e, ErrPaused) {
-						saved, saveErr := store.DeferStatus(ctx, payload)
-						if saved {
-							if saveErr != nil {
-								return nil, errors.Join(ErrStatusUnavailable, saveErr)
-							}
-							return nil, nil
-						}
-					}
-					return nil, e
-				}
-				sc.registered = true
-			}
+			sc.registered = true
 		}
 		defer func() {
 			if sc.registered {
@@ -166,19 +157,6 @@ func before(ctx context.Context, store Store, input any) error {
 			return nil
 		}
 	}
-	parent, _ := ctx.Value(parentKey{}).(string)
-	if parent == "" {
-		parent = os.Getenv("MAR_LIFECYCLE_PARENT")
-	}
-	if parent != "" {
-		fixture, e := store.FixtureParent(ctx, parent)
-		if e != nil {
-			return e
-		}
-		if fixture {
-			return nil
-		}
-	}
 	if ephemeralAuth(input) {
 		return nil
 	}
@@ -198,7 +176,7 @@ func before(ctx context.Context, store Store, input any) error {
 	}
 	// ECS writes are owned by the exact native parent execution registered before
 	// admission. Its terminal state and every task are reconciled before backup.
-	parent, _ = ctx.Value(parentKey{}).(string)
+	parent, _ := ctx.Value(parentKey{}).(string)
 	if parent == "" {
 		parent = os.Getenv("MAR_LIFECYCLE_PARENT")
 	}
@@ -306,46 +284,6 @@ type TaskAPI interface {
 // native provider. A direct launch must match the retained request and ECS's
 // authoritative task metadata; workflow launches retain their registered parent.
 func (s Store) AuthorizeTask(ctx context.Context, api TaskAPI, parent, id, arn string) error {
-	fixture, e := s.FixtureParent(ctx, parent)
-	if e != nil {
-		return e
-	}
-	if fixture {
-		parts := strings.SplitN(arn, ":task/", 2)
-		if len(parts) != 2 || !strings.Contains(parts[1], "/") {
-			return errors.New("fixture native task identity is invalid")
-		}
-		cluster := strings.SplitN(parts[1], "/", 2)[0]
-		native, e := api.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(cluster), Tasks: []string{arn}})
-		if e != nil {
-			return e
-		}
-		if native == nil || len(native.Tasks) != 1 || len(native.Failures) != 0 {
-			return errors.New("fixture native task cannot be verified")
-		}
-		task := native.Tasks[0]
-		if aws.ToString(task.TaskArn) != arn || aws.ToString(task.Group) != parent || aws.ToString(task.LastStatus) == "STOPPED" {
-			return errors.New("fixture native task belongs to another execution")
-		}
-		out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key(Control), ConsistentRead: aws.Bool(true)})
-		if e != nil {
-			return e
-		}
-		if out == nil {
-			return errors.New("fixture definitions unavailable")
-		}
-		value, ok := out.Item["fixture_definitions"].(*types.AttributeValueMemberS)
-		var definitions []string
-		if !ok || json.Unmarshal([]byte(value.Value), &definitions) != nil {
-			return errors.New("fixture definitions are invalid")
-		}
-		for _, definition := range definitions {
-			if aws.ToString(task.TaskDefinitionArn) == definition {
-				return nil
-			}
-		}
-		return errors.New("task definition is outside the operation's credential-free fixture")
-	}
 	open, e := s.Open(ctx, "writers_open")
 	if e != nil {
 		return e
@@ -507,23 +445,7 @@ func ephemeralAuth(input any) bool {
 	return false
 }
 
-// Only the retained controller writes fixture_execution. Ordinary application
-// writer registrations cannot grant this narrow verification exception.
-func (s Store) FixtureParent(ctx context.Context, parent string) (bool, error) {
-	if parent == "" {
-		return false, nil
-	}
-	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key(Control), ConsistentRead: aws.Bool(true)})
-	if e != nil {
-		return false, e
-	}
-	if out == nil {
-		return false, errors.New("fixture authority is unavailable")
-	}
-	v, ok := out.Item["fixture_execution"].(*types.AttributeValueMemberS)
-	return ok && v.Value != "" && v.Value == parent, nil
-}
-
+// TaskLaunched records the native task ARN of a registered direct launch.
 func (s Store) TaskLaunched(ctx context.Context, id, arn string) error {
 	if id == "" || arn == "" {
 		return errors.New("native launch identity is missing")

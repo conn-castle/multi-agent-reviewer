@@ -5,118 +5,98 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aws/aws-lambda-go/lambdacontext"
+	"log/slog"
+	"net/http"
+	"sort"
+	"time"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	sf "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
+	"github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"log/slog"
-	"sort"
-	"strings"
-	"time"
 )
 
-type taskOwner struct {
-	Execution string `json:"execution"`
-	NotBefore int64  `json:"not_before"`
+// Updater wires the update steps to AWS.
+func (a *AWS) Updater() Updater {
+	return Updater{
+		Store: a.Store, Stacks: a.CFN, Backups: a.Backup, Drain: a.Drain,
+		Writers: func(ctx context.Context) (int, error) {
+			writers, e := a.Store.Barrier().Writers(ctx)
+			return len(writers), e
+		},
+		Reviews: a.reviews,
+		History: func(ctx context.Context) (string, error) {
+			h, e := a.history(ctx)
+			return h.Cluster, e
+		},
+		Release: a.Catalog.Bundle,
+		Template: func(ctx context.Context, key string, raw []byte) (string, error) {
+			return a.Cache.PutTemplate(ctx, a.Config.Region, key, raw)
+		},
+		Health: health,
+		Vault:  a.Vault, BackupRole: a.BackupRole, DeploymentRole: a.DeploymentRole,
+	}
 }
 
-func (a *AWS) Tick(ctx context.Context, in Tick, machine string) (TickResult, error) {
-	invocation, ok := lambdacontext.FromContext(ctx)
+// Controller starts update executions of machine.
+func (a *AWS) Controller(machine string) Controller {
+	return Controller{Store: a.Store, SFN: a.SFN, Stacks: a.CFN, Machine: machine}
+}
+
+type historyOutputs struct {
+	Cluster string `json:"historyCluster"`
+	Secret  string `json:"historyReaderSecret"`
+}
+
+func (a *AWS) history(ctx context.Context) (historyOutputs, error) {
+	var h historyOutputs
+	if e := a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &h); e != nil {
+		return h, e
+	}
+	if h.Cluster == "" || h.Secret == "" {
+		return h, errors.New("the application stack does not publish its review history database")
+	}
+	return h, nil
+}
+
+// reviews counts saved reviews through the RDS Data API with the read-only
+// history login.
+func (a *AWS) reviews(ctx context.Context) (int64, error) {
+	h, e := a.history(ctx)
+	if e != nil {
+		return 0, e
+	}
+	out, e := a.RDSData.ExecuteStatement(ctx, &rdsdata.ExecuteStatementInput{ResourceArn: aws.String(h.Cluster), SecretArn: aws.String(h.Secret), Database: aws.String("mar"), Sql: aws.String("SELECT count(*) FROM review_runs")})
+	if e != nil {
+		return 0, e
+	}
+	if out == nil || len(out.Records) != 1 || len(out.Records[0]) != 1 {
+		return 0, errors.New("review count query returned no row")
+	}
+	count, ok := out.Records[0][0].(*types.FieldMemberLongValue)
 	if !ok {
-		return TickResult{}, errors.New("lifecycle worker requires bounded Lambda identity")
+		return 0, errors.New("review count query returned a non-integer")
 	}
-	key := "task/" + invocation.AwsRequestID
-	owner := taskOwner{Execution: in.Execution, NotBefore: time.Now().Add(16 * time.Minute).Unix()}
-	if e := a.Store.Record(ctx, key, owner, nil); e != nil && !errors.Is(e, ErrStale) {
-		return TickResult{}, e
-	}
-	defer func() {
-		if e := a.Store.DeleteRecord(context.WithoutCancel(ctx), key); e != nil {
-			slog.ErrorContext(ctx, "lifecycle_task_finish_failed", "task", key, "reason", SafeDiagnostic(e))
-		}
-	}()
-	result, e := (Worker{Controller: a.Controller(machine), Tasks: a}).Tick(ctx, in)
-	if errors.Is(e, ErrStale) {
-		return TickResult{Operation: in.Operation}, nil
-	}
-	return result, e
-}
-func (a *AWS) Failure(ctx context.Context, in Tick) error {
-	st, e := a.Store.Read(ctx)
-	if e != nil {
-		return e
-	}
-	if st.Operation == nil || st.Operation.ID != in.Operation || st.Operation.Execution != in.Execution || st.Operation.Terminal() {
-		return ErrStale
-	}
-	next := st
-	o := *st.Operation
-	next.Operation = &o
-	switch o.Phase {
-	case "prepare", "prepare_failed":
-		o.Phase = "prepare_failed"
-		o.Subphase = ""
-	case "apply":
-		o.Phase = "apply_failed"
-	case "plan":
-		o.Phase = "plan_failed"
-	case "verify":
-		o.Phase = "checks_failed"
-	default:
-		o.Phase = "backup_failed"
-	}
-	o.Failure = "AWS could not confirm this phase. Review the saved execution, task and build diagnostics before retrying."
-	o.Updated = time.Now().UTC()
-	return a.Store.Save(ctx, st, next)
+	return count.Value, nil
 }
 
-// ReconcileControl repairs an unconfirmed initial start and records unexpected
-// native terminal failures without clearing maintenance or recovery holds.
-func (a *AWS) ReconcileControl(ctx context.Context, machine string) error {
-	st, e := a.Store.Read(ctx)
+func health(ctx context.Context, url string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	r, e := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if e != nil {
 		return e
 	}
-	o := st.Operation
-	if o == nil || o.Terminal() {
-		return nil
-	}
-	out, e := a.Controller(machine).describe(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
-	var missing *sf.ExecutionDoesNotExist
-	if errors.As(e, &missing) {
-		return a.Controller(machine).EnsureExecution(ctx, o.ID)
-	}
+	out, e := http.DefaultClient.Do(r)
 	if e != nil {
-		return e
+		return errors.New("no response")
 	}
-	if out == nil {
-		return errors.New("lifecycle execution reconciliation is empty")
-	}
-	if out.Status == sf.ExecutionStatusRunning || out.Status == sf.ExecutionStatusPendingRedrive {
-		return nil
-	}
-	if !strings.HasSuffix(o.Phase, "_failed") {
-		if e = a.Failure(ctx, Tick{Operation: o.ID, Execution: o.Execution}); e != nil {
-			return e
-		}
-		st, e = a.Store.Read(ctx)
-		if e != nil {
-			return e
-		}
-		o = st.Operation
-	}
-	if o.Cancel && !o.ApplyStarted {
-		if e = a.Store.taskFree(ctx, o.Execution); errors.Is(e, ErrTaskPending) {
-			return nil
-		} else if e != nil {
-			return fmt.Errorf("reconcile cancellation task ownership: %w", e)
-		}
-		return a.Controller(machine).Action(ctx, st.Binding.OwnerID, st.Revision, "cancel")
+	defer out.Body.Close()
+	if out.StatusCode != 200 {
+		return fmt.Errorf("HTTP %d", out.StatusCode)
 	}
 	return nil
 }
@@ -128,10 +108,9 @@ type ReplayResult struct {
 	Pull         int    `json:"pull"`
 }
 
-func (a *AWS) Replay(ctx context.Context, machine string) error {
-	if e := a.ReconcileControl(ctx, machine); e != nil {
-		return e
-	}
+// Replay runs requests that arrived while reviews were paused, retained
+// status updates and installation version reporting.
+func (a *AWS) Replay(ctx context.Context) error {
 	st, e := a.Store.Read(ctx)
 	if e != nil {
 		return e
@@ -201,75 +180,6 @@ func (a *AWS) Replay(ctx context.Context, machine string) error {
 
 var ErrReplayPending = errors.New("review admission is pending; waiting request remains durable")
 
-func (a *AWS) Expire(ctx context.Context) error {
-	rows, e := a.Store.query(ctx, "backup/")
-	if e != nil {
-		return e
-	}
-	var failures []error
-	for _, row := range rows {
-		if e := a.expireRow(ctx, row); e != nil {
-			label := "invalid ownership record"
-			if key, ok := row["sk"].(*dt.AttributeValueMemberS); ok && strings.HasPrefix(key.Value, "backup/") && hashPattern.MatchString(strings.TrimPrefix(key.Value, "backup/")) {
-				label = key.Value
-			}
-			failures = append(failures, fmt.Errorf("managed backup expiry (%s): %w", label, e))
-		}
-	}
-	return errors.Join(failures...)
-}
-
-func (a *AWS) expireRow(ctx context.Context, row map[string]dt.AttributeValue) error {
-	raw, ok := row["data"].(*dt.AttributeValueMemberS)
-	if !ok {
-		return errors.New("managed backup ownership record is invalid")
-	}
-	var m Backup
-	if json.Unmarshal([]byte(raw.Value), &m) != nil {
-		return errors.New("managed backup manifest is invalid")
-	}
-	if time.Now().Before(m.Expires) {
-		return nil
-	}
-	st, e := a.Store.Read(ctx)
-	if e != nil {
-		return e
-	}
-	var operation Operation
-	if st.Operation != nil && st.Operation.ID == m.Operation {
-		operation = *st.Operation
-	} else if e = a.Store.get(ctx, "operation/"+m.Operation, &operation); e != nil {
-		return e
-	}
-	if !operation.Terminal() || operation.Hold {
-		return nil
-	}
-	before := m
-	before.Resources = append([]BackupResource(nil), m.Resources...)
-	m.Hold = false
-	b := a.Backups
-	b.BeforeDelete = func(ctx context.Context, current *Backup, index int) error {
-		current.Resources[index].DeleteAuthorized = true
-		if e := a.Store.Record(ctx, "backup/"+current.ID, *current, before); e != nil {
-			return e
-		}
-		before = *current
-		before.Resources = append([]BackupResource(nil), current.Resources...)
-		return nil
-	}
-	expired := b.Expire(ctx, &m, time.Now().UTC(), false)
-	if expired == nil && !m.CacheExpired {
-		expired = a.expireCache(ctx, m)
-		if expired == nil {
-			m.CacheExpired = true
-		}
-	}
-	save := a.Store.Record(ctx, "backup/"+m.ID, m, before)
-	if expired != nil || save != nil {
-		return errors.Join(expired, save)
-	}
-	return nil
-}
 func (a *AWS) Summary(ctx context.Context) (Summary, error) {
 	// Bound background observations too, leaving room for the independent
 	// five-second catalog phase and its terminal cache write. HTTP callers can
@@ -287,13 +197,14 @@ func (a *AWS) Summary(ctx context.Context) (Summary, error) {
 	}
 	summary.Pending = pending
 	if st.Operation != nil && !st.Operation.Terminal() {
+		// Phase is the running step, or checks_failed.
 		summary.Phase = st.Operation.Phase
-		if st.Operation.Hold {
-			summary.Installed += " (last verified)"
+		if summary.Phase == "running" {
+			summary.Phase = st.Operation.Step
 		}
-		summary.Available = st.Operation.Target.DisplayVersion()
+		summary.Available = st.Operation.Target.Version
 		summary.Action = "View update progress"
-		if strings.HasSuffix(summary.Phase, "_failed") {
+		if summary.Phase == "checks_failed" {
 			summary.Action = "View update status"
 		}
 		return summary, nil
@@ -313,7 +224,9 @@ func (a *AWS) Summary(ctx context.Context) (Summary, error) {
 	defer cancel()
 	target, read := a.Catalog.Latest(lookup, st.Binding)
 	next := availability{Checked: time.Now().Unix()}
-	if read != nil {
+	if errors.Is(read, ErrUpToDate) {
+		next.Version = ""
+	} else if read != nil {
 		next.Blocker = SafeDiagnostic(read)
 		slog.ErrorContext(ctx, "lifecycle_availability_refresh_failed", "error_type", fmt.Sprintf("%T", read))
 		// The HTTP edge can end its observation before a background caller's
@@ -324,7 +237,7 @@ func (a *AWS) Summary(ctx context.Context) (Summary, error) {
 			return summary, nil
 		}
 	} else {
-		next.Version = target.DisplayVersion()
+		next.Version = target.Version
 	}
 	var old any
 	if e == nil {
@@ -354,43 +267,6 @@ type Summary struct {
 	Blocker       string `json:"blocker"`
 	Checked       string `json:"checked"`
 	Ready         bool   `json:"ready"`
-}
-
-// Versioned recovery objects have no provider TTL. Delete only the exact newly
-// managed backup namespace after the same authoritative operation hold check.
-func (a *AWS) expireCache(ctx context.Context, m Backup) error {
-	if !hashPattern.MatchString(m.ID) || !hashPattern.MatchString(m.Operation) || m.Account != a.Cache.Account {
-		return errors.New("recovery object expiry ownership is invalid")
-	}
-	prefix := "operations/" + m.Operation + "/backups/" + m.ID + "/"
-	for {
-		out, e := a.S3.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(a.Cache.Bucket), ExpectedBucketOwner: aws.String(m.Account), Prefix: aws.String(prefix), MaxKeys: aws.Int32(100)})
-		if e != nil {
-			return e
-		}
-		if out == nil {
-			return errors.New("recovery object expiry returned no inventory")
-		}
-		if len(out.Versions) == 0 && len(out.DeleteMarkers) == 0 {
-			return nil
-		}
-		for _, v := range out.Versions {
-			if !strings.HasPrefix(aws.ToString(v.Key), prefix) || aws.ToString(v.VersionId) == "" {
-				return errors.New("recovery object expiry escaped owned namespace")
-			}
-			if _, e = a.S3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(a.Cache.Bucket), ExpectedBucketOwner: aws.String(m.Account), Key: v.Key, VersionId: v.VersionId}); e != nil {
-				return e
-			}
-		}
-		for _, v := range out.DeleteMarkers {
-			if !strings.HasPrefix(aws.ToString(v.Key), prefix) || aws.ToString(v.VersionId) == "" {
-				return errors.New("recovery marker expiry escaped owned namespace")
-			}
-			if _, e = a.S3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(a.Cache.Bucket), ExpectedBucketOwner: aws.String(m.Account), Key: v.Key, VersionId: v.VersionId}); e != nil {
-				return e
-			}
-		}
-	}
 }
 
 func (a *AWS) replayStatus(ctx context.Context) error {

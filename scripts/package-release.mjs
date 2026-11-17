@@ -135,6 +135,8 @@ function main(args) {
   checkImageParameters(bundle.application_template);
   bundle.bootstrap_template = bootstrapTemplate(bundle.application_template);
   bundle.lifecycle_template = JSON.parse(fs.readFileSync(path.join(assembly,"MultiAgentReviewerLifecycle.template.json"),"utf8"));
+  // Updates only install releases whose history schema equals the installed one.
+  bundle.schema = createHash("sha256").update(fs.readFileSync(path.join(root, "internal/postgres/schema.sql"))).digest("hex");
   const raw = JSON.stringify(bundle);
   fs.writeFileSync(path.join(out, "release.json"), raw);
   fs.writeFileSync(path.join(out, "checksums.txt"), `${createHash("sha256").update(raw).digest("hex")}  release.json\n`);

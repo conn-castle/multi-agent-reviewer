@@ -357,7 +357,7 @@ func TestPreparedPinReusePrecedesExternalAccessAndWrongPinNeverWrites(t *testing
 		t.Fatal("completed provider touched external source")
 		return nil, nil
 	}
-	if err := prepareImage(context.Background(), b, "codex", repository, source, authn.Anonymous, nil, nil); err != nil {
+	if err := prepareImage(context.Background(), b, "codex", repository, source, authn.Anonymous, nil); err != nil {
 		t.Fatal(err)
 	}
 	ref, _ := name.NewTag(repository + ":source")
@@ -367,7 +367,7 @@ func TestPreparedPinReusePrecedesExternalAccessAndWrongPinNeverWrites(t *testing
 	b.Images["trusted"] = ref.Context().Digest(digest.String()).Name()
 	// Wrong expected pin for an ordinary image uses the same pre-write guard.
 	b.Images["trusted"] = ref.Context().Digest("sha256:" + strings.Repeat("b", 64)).Name()
-	err := prepareImage(context.Background(), b, "trusted", repository, func() (authn.Authenticator, error) { return authn.Anonymous, nil }, authn.Anonymous, nil, nil)
+	err := prepareImage(context.Background(), b, "trusted", repository, func() (authn.Authenticator, error) { return authn.Anonymous, nil }, authn.Anonymous, nil)
 	if err == nil {
 		t.Fatal("wrong expected pin accepted")
 	}
@@ -419,33 +419,16 @@ func TestPreparedRuntimeRejectsWrongPinAndReconcilesCommittedLostResponse(t *tes
 	defer server.Close()
 	repository := strings.TrimPrefix(server.URL, "http://") + "/runtime"
 	tag := repository + ":final"
-	err := writePreparedImage(context.Background(), image, "sha256:"+strings.Repeat("a", 64), tag, authn.Anonymous, nil)
+	err := writePreparedImage(context.Background(), image, "sha256:"+strings.Repeat("a", 64), tag, authn.Anonymous)
 	if err == nil || writes != 0 {
 		t.Fatalf("wrong expected pin wrote: %v writes=%d", err, writes)
 	}
-	if err = writePreparedImage(context.Background(), image, digest.String(), tag, authn.Anonymous, nil); err != nil || writes != 1 {
+	if err = writePreparedImage(context.Background(), image, digest.String(), tag, authn.Anonymous); err != nil || writes != 1 {
 		t.Fatalf("committed lost response was not reconciled: %v writes=%d", err, writes)
 	}
 	// A fresh process uses only the authoritative immutable final tag.
 	ready, err := inspectPrepared(context.Background(), tag, digest.String(), authn.Anonymous)
 	if err != nil || !ready || writes != 1 {
 		t.Fatalf("restart lost completion: %v %v", ready, err)
-	}
-	lost = false
-	rejected := errors.New("canceled owner")
-	if err = writePreparedImage(context.Background(), image, digest.String(), repository+":canceled", authn.Anonymous, func() error { return rejected }); !errors.Is(err, rejected) || writes != 1 {
-		t.Fatalf("canceled owner wrote manifest: %v writes=%d", err, writes)
-	}
-	// A cancellation AFTER upload starts is fenced again at the manifest request.
-	calls := 0
-	err = writePreparedImage(context.Background(), image, digest.String(), repository+":late-cancel", authn.Anonymous, func() error {
-		calls++
-		if calls > 1 {
-			return rejected
-		}
-		return nil
-	})
-	if err == nil || calls < 2 || writes != 1 {
-		t.Fatalf("manifest publication lacked live fence: %v calls=%d writes=%d", err, calls, writes)
 	}
 }

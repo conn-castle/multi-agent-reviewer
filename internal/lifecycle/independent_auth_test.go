@@ -24,18 +24,14 @@ import (
 
 // Exercise the real registered Lambda adapter, independent OAuth config and
 // durable session store. No dashboard, GitHub token exchange or customer AWS.
-func TestIndependentRuntimeSignInUsesEachRetainedOriginWithSameApp(t *testing.T) {
-	store, _ := localStore(t)
+func TestIndependentRuntimeSignInUsesRetainedOriginWithSameApp(t *testing.T) {
+	store, _ := LocalStore(t)
 	ctx := context.Background()
 	before, err := store.Read(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	after := before
-	after.Binding.RecoveryOrigin = "https://recovery.test"
-	if err := store.Save(ctx, before, after); err != nil {
-		t.Fatal(err)
-	}
 	current := management.Config{ClientID: "same-app-client", ClientSecret: "rotated-synthetic-only", Owner: management.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("b", 43)}
 	oauth := lifecycleruntime.OAuth{ConfigParameter: management.ConfigParameter, Origin: after.Binding.Origin + "/", Generation: strings.Repeat("a", 43), Config: management.Config{Owner: current.Owner}}
 	endpoint, _ := url.Parse(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))
@@ -83,26 +79,9 @@ func TestIndependentRuntimeSignInUsesEachRetainedOriginWithSameApp(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	native := h.(lambda.Handler)
-	// Legacy native URLs may retain a trailing slash. HTTP sign-in below and
-	// private held-controller verification must use the same origin boundary.
-	state, _ := store.Read(ctx)
-	held := state
-	held.AdmissionOpen, held.WritersOpen = false, false
-	held.Operation = &Operation{ID: strings.Repeat("e", 64), Phase: "apply", Hold: true, ApplyStarted: true}
-	if err := store.Save(ctx, state, held); err != nil {
-		t.Fatal(err)
-	}
-	probe, _ := json.Marshal(map[string]string{"operation": "controller-probe", "id": held.Operation.ID})
-	if _, err := native.Invoke(ctx, probe); err != nil {
-		t.Fatalf("trailing-slash sign-in config rejected by private probe: %v", err)
-	}
-	oauth.Origin = "https://foreign.test/"
-	if _, err := native.Invoke(ctx, probe); err == nil {
-		t.Fatal("foreign OAuth origin passed private probe")
-	}
-	oauth.Origin = after.Binding.Origin + "/"
-	for index, origin := range []string{after.Binding.Origin, after.Binding.RecoveryOrigin} {
+	native := lambda.NewHandler(h)
+	// Legacy native URLs may retain a trailing slash in the OAuth record.
+	for index, origin := range []string{after.Binding.Origin} {
 		event := events.LambdaFunctionURLRequest{RawPath: "/auth/login", Headers: map[string]string{"origin": origin, "host": "spoofed.example", "content-type": "application/x-www-form-urlencoded"}, RequestContext: events.LambdaFunctionURLRequestContext{DomainName: strings.TrimPrefix(origin, "https://"), HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST", SourceIP: []string{"192.0.2.1", "192.0.2.2"}[index]}}}
 		raw, _ := json.Marshal(event)
 		result, err := native.Invoke(ctx, raw)
