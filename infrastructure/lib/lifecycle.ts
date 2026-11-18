@@ -337,7 +337,10 @@ export class LifecycleStack extends cdk.Stack {
             ProjectName: build.ref,
             "EnvironmentVariablesOverride.$": "$.prepare.build",
           },
-          ResultPath: null,
+          // CloudFormation refuses a template that contains null, so the
+          // build result cannot be discarded with ResultPath: null.
+          ResultSelector: { "id.$": "$.Build.Id" },
+          ResultPath: "$.build",
           ...caught,
           Next: "Pause",
         },

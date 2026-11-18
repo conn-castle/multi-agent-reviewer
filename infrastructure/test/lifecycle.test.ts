@@ -46,6 +46,19 @@ function deploymentStatements() {
   return policiesFor(resources, role);
 }
 
+test("no release template contains null, which CloudFormation refuses", () => {
+  const nulls = (value: any, path: string): string[] =>
+    value === null
+      ? [path]
+      : typeof value === "object"
+        ? Object.entries(value).flatMap(([key, child]) =>
+            nulls(child, `${path}/${key}`),
+          )
+        : [];
+  for (const [name, template] of Object.entries(release()))
+    expect({ name, nulls: nulls(template, "") }).toEqual({ name, nulls: [] });
+});
+
 test("release catalog defaults stay in CloudFormation and every deployed consumer uses its parameter", () => {
   const { application, lifecycle } = release();
   for (const t of [application, lifecycle])
@@ -1180,6 +1193,9 @@ test("the update workflow runs the six steps in order and polls every 10 seconds
     ProjectName: { Ref: "ApplyBuild" },
     "EnvironmentVariablesOverride.$": "$.prepare.build",
   });
+  // Only the build ID is kept, beside the earlier state rather than over it.
+  expect(states.PrepareImages.ResultSelector).toEqual({ "id.$": "$.Build.Id" });
+  expect(states.PrepareImages.ResultPath).toBe("$.build");
 });
 
 test("the workflow can run the image preparation job and call only the step function", () => {
