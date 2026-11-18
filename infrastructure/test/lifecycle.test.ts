@@ -1467,6 +1467,85 @@ test("the pause and check steps count reviews with the read-only history login",
   expect(value).not.toContain("lifecycleFixtureDefinitions");
 });
 
+test("the deployment role can create the application's credentials backup vault", () => {
+  // The permissions CloudFormation publishes for creating and reading an
+  // AWS::Backup::BackupVault. The policy, notification and lock settings it
+  // can also write are left out: this vault sets none of them.
+  const deployment = deploymentStatements();
+  const vaults = "arn:aws:backup:us-east-1:111122223333:backup-vault:";
+  for (const action of [
+    "backup:CreateBackupVault",
+    "backup:DescribeBackupVault",
+    "backup:GetBackupVaultAccessPolicy",
+    "backup:GetBackupVaultNotifications",
+    "backup:TagResource",
+    "backup:ListTags",
+  ]) {
+    expect({
+      action,
+      allowed: permits(
+        deployment,
+        action,
+        `${vaults}mar-auth-0a1b2c3d-1111-2222-3333-444455556666`,
+      ),
+    }).toEqual({ action, allowed: true });
+    expect(permits(deployment, action, `${vaults}other`)).toBe(false);
+  }
+  for (const action of ["backup-storage:Mount", "backup-storage:MountCapsule"])
+    expect({ action, allowed: permits(deployment, action, "*") }).toEqual({
+      action,
+      allowed: true,
+    });
+  const key =
+    "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555";
+  expect(permits(deployment, "kms:DescribeKey", key)).toBe(true);
+  for (const action of [
+    "kms:CreateGrant",
+    "kms:GenerateDataKey",
+    "kms:Decrypt",
+    "kms:RetireGrant",
+  ]) {
+    const via = (service?: string) =>
+      permits(
+        deployment,
+        action,
+        key,
+        service ? { "kms:ViaService": service } : {},
+      );
+    expect({ action, allowed: via("backup.us-east-1.amazonaws.com") }).toEqual({
+      action,
+      allowed: true,
+    });
+    expect(via("s3.us-east-1.amazonaws.com")).toBe(false);
+    expect(via()).toBe(false);
+  }
+});
+
+test("the deployment role can read every setting CloudFormation reads when it updates the login table", () => {
+  // The read permissions CloudFormation publishes for AWS::DynamoDB::Table.
+  const deployment = deploymentStatements();
+  const tables = "arn:aws:dynamodb:us-east-1:111122223333:table/";
+  for (const action of [
+    "dynamodb:DescribeTable",
+    "dynamodb:DescribeContinuousBackups",
+    "dynamodb:DescribeTimeToLive",
+    "dynamodb:DescribeContributorInsights",
+    "dynamodb:DescribeKinesisStreamingDestination",
+    "dynamodb:GetResourcePolicy",
+    "dynamodb:ListTagsOfResource",
+  ]) {
+    expect({
+      action,
+      allowed: permits(
+        deployment,
+        action,
+        `${tables}MultiAgentReviewer-ManagementAuth4C693EE5-H8FQ91XKZDDU`,
+      ),
+    }).toEqual({ action, allowed: true });
+    expect(permits(deployment, action, `${tables}Other`)).toBe(false);
+  }
+});
+
 test("settings have point-in-time recovery and saved CLI credentials are backed up daily for 30 days", () => {
   const { application } = release();
   const resources = application.Resources;

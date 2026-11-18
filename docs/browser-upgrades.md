@@ -85,6 +85,13 @@ digest publishes a new Lambda version and moves each function's `active` alias
 to it; the workflow and event rules call `active`, so the following steps run the
 new code. The Check step confirms the lifecycle stack reached the release too.
 
+Every change set runs under the lifecycle stack's deployment role, and because
+that stack is updated last, the assets and application stacks change under the
+role as the installed release defined it. A release whose assets or application
+template needs a new deployment-role permission therefore fails in Update and
+rolls back. Ship the permission in one release and the template change that
+uses it in a later one.
+
 ## When something fails
 
 Reviews reopen in one way only: once a review count has been recorded, the
@@ -173,13 +180,31 @@ SSM parameter, which only named a role the new system no longer has.
    buildspec override.
 4. Write `assets_template`, `application_template` and `lifecycle_template` from
    `release.json` to files, upload them to an S3 bucket in the account, and update
-   `MarAssets`, then `MultiAgentReviewer`, then `MultiAgentReviewerLifecycle`
-   with `--capabilities CAPABILITY_IAM`. Set `ReleaseID` to the catalog bundle
+   `MultiAgentReviewerLifecycle` first, then `MarAssets`, then
+   `MultiAgentReviewer`, with `--capabilities CAPABILITY_IAM`. The lifecycle
+   stack goes first here, unlike in an update, because of its deployment role.
+   On an installation that has been updated from its update page, the other two
+   stacks have that role attached and change under it, and the earlier role
+   lacks permissions this release's application template needs. Do not pass
+   `--role-arn`: a stack with no role attached updates with the operator's
+   credentials, and the order then makes no difference. Set `ReleaseID` to the catalog bundle
    ID; set each application `*Digest` parameter to `prepared_images.<target>`
    for review-tool images and to the digest after `@` in `images.<target>` for
    the others; set the lifecycle `ControllerDigest` to the management digest;
    keep every other parameter's previous value. Do not continue if a change set
    removes or replaces a data store.
+   Finish all three updates before using the update page: until the
+   application stack is at this release, the new page cannot count reviews or
+   back up. If the application update fails, CloudFormation rolls it back and
+   the installation keeps running its earlier release; correct the cause and
+   update that stack again. If the stack ends `UPDATE_ROLLBACK_FAILED`, finish
+   the rollback with CloudFormation's `continue-update-rollback` first. The
+   rollback keeps the new, empty backup vault if it had been created, and the
+   next attempt cannot create a vault of the same name. The vault is
+   `mar-auth-` followed by the last part of the application stack's ID. Delete
+   it first, with the operator's credentials, using
+   `aws backup delete-backup-vault`, which AWS refuses for a vault that holds
+   recovery points.
 5. Open the update page. It may offer the release just installed; starting it
    runs no-op change sets and records it as installed. An update the earlier
    update page left unfinished (any of its phases, with reviews possibly still

@@ -833,6 +833,8 @@ export class LifecycleStack extends cdk.Stack {
         "backup:CreateBackupSelection",
         "backup:DeleteBackupSelection",
         "backup:DescribeBackupVault",
+        "backup:GetBackupVaultAccessPolicy",
+        "backup:GetBackupVaultNotifications",
         "backup:CreateBackupVault",
         "backup:TagResource",
         "backup:UntagResource",
@@ -842,6 +844,28 @@ export class LifecycleStack extends cdk.Stack {
         arn("backup", "backup-plan:*"),
         arn("backup", "backup-vault:mar-auth-*"),
       ],
+    );
+    // CloudFormation's AWS::Backup::BackupVault handlers also need these.
+    // backup-storage actions have no resource-level form. Key use is allowed
+    // only through AWS Backup; reading key metadata is not conditioned, as in
+    // AWS's own AWSBackupFullAccess policy.
+    allow(["backup-storage:Mount", "backup-storage:MountCapsule"], ["*"]);
+    allow(["kms:DescribeKey"], [arn("kms", "key/*")]);
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "kms:CreateGrant",
+          "kms:GenerateDataKey",
+          "kms:Decrypt",
+          "kms:RetireGrant",
+        ],
+        resources: [arn("kms", "key/*")],
+        conditions: {
+          StringEquals: {
+            "kms:ViaService": `backup.${this.region}.amazonaws.com`,
+          },
+        },
+      }),
     );
     allow(
       [
@@ -911,6 +935,10 @@ export class LifecycleStack extends cdk.Stack {
         "dynamodb:UpdateTable",
         "dynamodb:DescribeContinuousBackups",
         "dynamodb:UpdateContinuousBackups",
+        // Read by CloudFormation's AWS::DynamoDB::Table handler.
+        "dynamodb:DescribeContributorInsights",
+        "dynamodb:DescribeKinesisStreamingDestination",
+        "dynamodb:GetResourcePolicy",
         "dynamodb:DescribeTimeToLive",
         "dynamodb:UpdateTimeToLive",
         "dynamodb:ListTagsOfResource",
