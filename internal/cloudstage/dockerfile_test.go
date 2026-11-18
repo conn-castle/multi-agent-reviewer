@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
 // Exercises the installed Python helper and the CLI's actual help example in
@@ -58,9 +60,13 @@ func TestGrokRuntimeHelpers(t *testing.T) {
 	if image == "" {
 		t.Skip("MAR_GROK_IMAGE must name a built candidate Grok image")
 	}
-	helper, err := filepath.Abs("testdata/grok-1.0.88/host.py")
+	pin := install.EmbeddedNativeRecipe().Providers["grok"]
+	helper, err := filepath.Abs(filepath.Join("testdata", "grok-"+pin.Version, "host.py"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(helper); err != nil {
+		t.Fatalf("recapture the vendor helper for Grok %s: %v", pin.Version, err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -68,12 +74,12 @@ func TestGrokRuntimeHelpers(t *testing.T) {
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65532:65532",
 		"--tmpfs", "/tmp:rw,nosuid,nodev,size=16m,mode=1777", "--env", "HOME=/tmp/home",
 		"--mount", "type=bind,source="+helper+",target=/opt/mar/grok-host.py,readonly",
-		"--entrypoint", "python3", image, "-")
-	cmd.Stdin = strings.NewReader(`import errno, json, os, pathlib, re, stat, subprocess
+		"--entrypoint", "python3", image, "-", pin.Version)
+	cmd.Stdin = strings.NewReader(`import errno, json, os, pathlib, re, stat, subprocess, sys
 assert os.getuid() == 65532
-assert os.environ['MAR_NATIVE_VERSION'] == 'grok-1.0.88', 'Recapture the vendor helper when upgrading Grok'
+assert os.environ['MAR_NATIVE_VERSION'] == 'grok-' + sys.argv[1], 'Image version does not match the pinned Grok fixture'
 version = subprocess.check_output(['grok', '--version'], text=True).strip()
-assert re.search(r'\b1\.0\.88\b', version), version
+assert version.split()[:2] == ['grok', sys.argv[1]], version
 assert not os.environ.get('USER') and not os.environ.get('USERNAME')
 try:
     pathlib.Path('/opt/mar/root-write-probe').write_text('must fail')

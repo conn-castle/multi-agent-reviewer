@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
 // Run inside the pinned image with networking disabled. This qualifies the
@@ -19,7 +21,8 @@ func TestAntigravityNativeOfflineDeadline(t *testing.T) {
 	if os.Getenv("MAR_ANTIGRAVITY_NATIVE_TEST") != "1" {
 		t.Skip("run in the pinned Antigravity image with networking disabled")
 	}
-	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "antigravity-1.5.10-5253791805734912" {
+	pin := install.EmbeddedNativeRecipe().Providers[Antigravity]
+	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "antigravity-"+pin.Version {
 		t.Fatal("requires pinned Antigravity image and trusted root parent")
 	}
 	interfaces, err := net.Interfaces()
@@ -32,8 +35,9 @@ func TestAntigravityNativeOfflineDeadline(t *testing.T) {
 		}
 	}
 	binary := "/opt/providers/antigravity/agy"
+	semanticVersion, _, _ := strings.Cut(pin.Version, "-")
 	version, err := exec.Command(binary, "--version").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(version)) != "1.5.10" {
+	if err != nil || strings.TrimSpace(string(version)) != semanticVersion {
 		t.Fatalf("unexpected pinned binary version: %q %v", version, err)
 	}
 	for _, layout := range []string{"flat", "nested"} {

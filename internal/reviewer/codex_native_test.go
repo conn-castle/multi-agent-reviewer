@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
 // This qualification uses the pinned CLI, its actual review --base harness and
@@ -28,9 +30,10 @@ func TestCodexNativeReviewSessionAccounting(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	wantVersion := "codex-cli " + install.EmbeddedNativeRecipe().Providers[Codex].Version
 	version, err := exec.CommandContext(ctx, binary, "--version").Output()
-	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.169.0" {
-		t.Fatalf("requires pinned codex-cli 0.169.0: %q %v", version, err)
+	if err != nil || strings.TrimSpace(string(version)) != wantVersion {
+		t.Fatalf("requires pinned %s: %q %v", wantVersion, version, err)
 	}
 	req, root := testRequest(t)
 	req.BaseCommit = req.HeadCommit

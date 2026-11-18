@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
 // Run inside the candidate Grok image. Only local protocol initialization is
@@ -25,7 +27,8 @@ func TestGrokNativeRepositoryDiscovery(t *testing.T) {
 	if os.Getenv("MAR_GROK_NATIVE_TEST") != "1" {
 		t.Skip("run in a built Grok image with MAR_GROK_NATIVE_TEST=1")
 	}
-	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "grok-1.0.88" {
+	pin := install.EmbeddedNativeRecipe().Providers[Grok]
+	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "grok-"+pin.Version {
 		t.Fatal("requires the pinned Grok image's trusted root parent")
 	}
 	root := t.TempDir()
