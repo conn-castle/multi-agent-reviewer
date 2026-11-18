@@ -245,6 +245,26 @@ func TestRuntimeTargetsContainReviewerEntrypoint(t *testing.T) {
 	}
 }
 
+// Hosted qualification and releases run the Claude fixture against the Codex
+// base instead of building the claude target. That is sound only while the two
+// stages are the same image.
+func TestClaudeStageIsTheCodexBase(t *testing.T) {
+	data, err := os.ReadFile(dockerfilePath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stages := map[string]string{}
+	for _, stage := range strings.Split("\n"+string(data), "\nFROM ")[1:] {
+		head, body, _ := strings.Cut(stage, "\n")
+		if from, name, ok := strings.Cut(head, " AS "); ok {
+			stages[strings.TrimSpace(name)] = from + "\n" + strings.TrimSpace(body)
+		}
+	}
+	if stages["codex"] == "" || stages["claude"] != stages["codex"] {
+		t.Fatalf("the claude stage no longer equals the codex stage (codex %q, claude %q): build and load the claude target in .github/workflows/test.yml and point MAR_CLAUDE_IMAGE at it", stages["codex"], stages["claude"])
+	}
+}
+
 func TestDockerignoreExcludesInfrastructureBuildAssets(t *testing.T) {
 	data, err := os.ReadFile(dockerignorePath(t))
 	if err != nil {

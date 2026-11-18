@@ -55,9 +55,10 @@ fast-forward protection.
 
 Checks run before publishing any
 release image. No installer or upstream executable runs during freshness checks.
-The release workflow then runs the same `node scripts/qualify.mjs local` gate
-that the required checks run as parallel parts, without skipping any part, and retains its reports and logs as the
-`release-qualification` workflow artifact.
+The release workflow also calls the required checks' workflow itself, which
+runs `node scripts/qualify.mjs local` as parallel parts without skipping any
+part, and retains its reports and logs as the `qualification-*` and
+`local-qualification` workflow artifacts.
 
 Pins and checksums remain explicit in `docker/Dockerfile` and `internal/install/native-tools.json`; runtime auto-updates
 stay disabled. Verify vendor-published integrity where available (Codex npm

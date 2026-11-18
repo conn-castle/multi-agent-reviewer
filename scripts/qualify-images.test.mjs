@@ -606,10 +606,35 @@ CMD ["/unused"]
     for(const run of f.runs) assert.equal(docker(['image','ls','--quiet','--filter','label='+ownerLabel+'='+run.report.owner]),'','fixture images must not accumulate');
   });
 
+// The same workflow gates branches, main and release tags. Only a branch other
+// than main may be narrowed to the parts its changes can affect.
+test('the plan step runs every part for main, release tags and unknown refs and narrows only other branches',()=>{
+  const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
+  const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
+  const plan=workflow.jobs.changes.steps.find(step=>step.id==='plan').run;
+  mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
+  const directory=mkdtempSync(join(root,'.agent-layer/tmp/plan-step-'));
+  const bin=join(directory,'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin,'node'),'#!/bin/sh\necho "$*" >> "$PLAN_CALLS"\necho \'{"parts":["go"]}\'\n',{mode:0o755});
+  const planned=ref=>{
+    const calls=join(directory,'calls');
+    writeFileSync(calls,'');
+    const result=spawnSync('bash',['-euo','pipefail','-c',plan],{encoding:'utf8',timeout:30000,
+      env:{PATH:bin+':'+process.env.PATH,GITHUB_REF:ref,GITHUB_OUTPUT:join(directory,'output'),PLAN_CALLS:calls}});
+    assert.equal(result.status,0,result.stderr);
+    return readFileSync(calls,'utf8').trim();
+  };
+  for(const ref of ['refs/heads/main','refs/tags/v0.1.0-alpha.45','refs/tags/main','refs/pull/7/merge',''])
+    assert.equal(planned(ref),'scripts/qualify.mjs plan',ref);
+  for(const ref of ['refs/heads/fix/a-change','refs/heads/mainline','refs/heads/release/v1'])
+    assert.equal(planned(ref),'scripts/qualify.mjs plan --base origin/main',ref);
+});
+
 // Hosted CI supplies externally built images to qualify.mjs parts instead of
 // using the wrapper. Every image job verifies the RDS pin before its builds;
 // trusted builds cache-only in native-cloudstage: no local part runs it, and
-// release qualification loads and verifies it.
+// a release's publishing job builds it for real.
 test('hosted image jobs verify RDS first, retire build cache after their builds, export each cache scope once and build trusted without loading it',()=>{
   const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
   const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
@@ -689,7 +714,6 @@ test('hosted local-integration requires the plan and every planned qualification
     assert.equal(workflow.jobs[name].if,"contains(fromJSON(needs.changes.outputs.parts), '"+part+"')",'a part job runs exactly when planned');
   }
   const plan=workflow.jobs.changes.steps.find(step=>step.id==='plan');
-  assert.match(plan.run,/refs\/heads\/main[\s\S]*qualify\.mjs plan\)[\s\S]*qualify\.mjs plan --base origin\/main\)/,'main plans every part and branches plan against main');
   assert.equal(workflow.jobs.changes.outputs.parts,'${{ steps.plan.outputs.parts }}');
   assert.ok(workflow.jobs.changes.steps[0].with['fetch-depth']===0,'planning needs the merge base');
   const required=workflow.jobs['local-integration'];
@@ -698,7 +722,8 @@ test('hosted local-integration requires the plan and every planned qualification
   const combine=required.steps.find(step=>step.run?.includes('node scripts/qualify.mjs combine'));
   assert.equal(combine.env.BASE,'${{ needs.changes.outputs.base }}','combine recomputes the plan from the same base');
   assert.ok(required.steps.find(step=>step.uses?.startsWith('actions/checkout@')).with['fetch-depth']===0);
-  assert.deepEqual(Object.keys(workflow.on),['push'],'one run per pushed head');
+  assert.deepEqual(Object.keys(workflow.on),['push','workflow_call'],'one run per pushed head, and the release workflow calls it for a tag');
+  assert.deepEqual(workflow.on.push,{branches:['**']},'a tag push starts only the release workflow');
 });
 
 // Runs the real gate step with the needs context GitHub would supply.

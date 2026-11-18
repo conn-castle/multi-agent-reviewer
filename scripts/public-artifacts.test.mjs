@@ -698,10 +698,20 @@ test("workflow isolates the environment reader session and preserves immutable a
   const w = yaml.load(fs.readFileSync(".github/workflows/release.yml", "utf8"));
   assert.deepEqual(Object.keys(w.jobs), [
     "validate",
+    "qualify",
     "publish",
     "package",
     "publish-artifacts",
   ]);
+  // A release is qualified by calling the workflow that gates main, never by
+  // a second copy of its commands, and nothing publishes before it passes.
+  assert.equal(w.jobs.qualify.uses, "./.github/workflows/test.yml");
+  assert.deepEqual(w.jobs.publish.needs, ["validate", "qualify"]);
+  assert.ok("workflow_call" in yaml.load(fs.readFileSync(".github/workflows/test.yml", "utf8")).on);
+  for (const [name, job] of Object.entries(w.jobs))
+    for (const step of job.steps ?? [])
+      assert.doesNotMatch(step.run ?? "", /scripts\/qualify(-images)?\.mjs/, name + " must not run qualification itself");
+  assert.equal(w.jobs.qualify.needs, "validate");
   assert.equal(w.jobs.package.permissions["id-token"], "write");
   assert.equal(w.jobs.package.environment, "release-package-reader");
   // Only the two publisher jobs can mint a tag-form subject. Environment jobs

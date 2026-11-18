@@ -197,7 +197,9 @@ job fails unless the plan and every planned part job succeeded, unplanned jobs
 were skipped, and `node scripts/qualify.mjs combine --base <merge base>`
 recomputes the plan and proves the reports qualified this candidate, ran exactly
 the planned parts and, when Go parts ran, every Go package exactly once. Plain
-`local` and release validation still run every part. Each
+`local`, `main` and a release tag still run every part: the release workflow calls
+this same workflow for the tag, so a release is qualified by these jobs, not by
+a second copy of them. Each
 job installs what its part needs (the checksum-pinned Agent Layer CLI for Go
 tests, infrastructure dependencies for packaging); the `scripts` job also lints
 the workflows with checksum-pinned actionlint v1.7.12. The `native-cloudstage`
@@ -209,14 +211,15 @@ those tags. Hosted CI does not build the separate Dockerfile `claude` target:
 its current payload-free stage is identical to `codex`, so Claude is assembled
 from that shared base. A future Claude-specific Dockerfile stage change would
 need its own hosted target build. These five hosted target builds differ from
-the six targets of the default release wrapper below.
+the six targets of the default local wrapper below.
 `native-cloudstage` builds `trusted` cache-only, because no part
-runs it. Release validation runs the default
-`node scripts/qualify-images.mjs` wrapper, which builds six images (trusted plus all five provider bases,
-including Claude) and owns their temporary image lifetime. The resulting
-`MAR_CLAUDE_IMAGE` enables the native Claude token fixture during release
-qualification. The additional offline native dispatch launches are explicit
-hosted-job steps, rather than part of the default release wrapper. Both paths run the shared
+runs it; a release's publishing job then builds all nine production images.
+On a developer machine the default
+`node scripts/qualify-images.mjs` wrapper builds six images (trusted plus all five provider bases,
+including Claude) and owns their temporary image lifetime. Its
+`MAR_CLAUDE_IMAGE` enables the native Claude token fixture, which hosted jobs
+run against the shared Codex base. The additional offline native dispatch launches are explicit
+hosted-job steps, rather than part of the default local wrapper. Both paths run the shared
 `scripts/check-rds-ca.mjs` before building: it independently downloads the current
 mutable RDS bundle and checks the Dockerfile pin, with bounded transient retries
 and no stale fallback. All build caching remains enabled. This check is scoped

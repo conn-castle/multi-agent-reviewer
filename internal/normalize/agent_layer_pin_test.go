@@ -17,16 +17,18 @@ func TestAgentLayerPinMatchesInstallers(t *testing.T) {
 	imageSum := matchOne(t, dockerfile, "--checksum=sha256:([0-9a-f]{64}) \\\\\n\\s+--chmod=0555 \\\\\n\\s+"+regexp.QuoteMeta(url), "Dockerfile")
 	workflowDownload := `gh release download v([0-9]+\.[0-9]+\.[0-9]+) --repo conn-castle/agent-layer --pattern al-linux-amd64 --output "\$RUNNER_TEMP/al"`
 	workflowPin := `echo "([0-9a-f]{64})  \$RUNNER_TEMP/al" \| sha256sum --check`
-	for _, name := range []string{"test.yml", "release.yml"} {
-		workflow := readRepoFile(t, filepath.Join(root, ".github", "workflows", name))
-		workflowVersion := matchOne(t, workflow, workflowDownload, name+" download")
-		if workflowVersion != agentLayerVersion {
-			t.Fatalf("Agent Layer version drift: runtime %s, %s %s", agentLayerVersion, name, workflowVersion)
-		}
-		workflowSum := matchOne(t, workflow, workflowPin, name)
-		if imageSum != workflowSum {
-			t.Fatalf("Agent Layer checksum drift: dockerfile %s, %s %s", imageSum, name, workflowSum)
-		}
+	// test.yml is the only workflow that installs Agent Layer: the release
+	// workflow calls it rather than repeating its steps.
+	workflow := readRepoFile(t, filepath.Join(root, ".github", "workflows", "test.yml"))
+	workflowVersion := matchOne(t, workflow, workflowDownload, "test.yml download")
+	if workflowVersion != agentLayerVersion {
+		t.Fatalf("Agent Layer version drift: runtime %s, test.yml %s", agentLayerVersion, workflowVersion)
+	}
+	if workflowSum := matchOne(t, workflow, workflowPin, "test.yml"); imageSum != workflowSum {
+		t.Fatalf("Agent Layer checksum drift: dockerfile %s, test.yml %s", imageSum, workflowSum)
+	}
+	if release := readRepoFile(t, filepath.Join(root, ".github", "workflows", "release.yml")); strings.Contains(release, "conn-castle/agent-layer") {
+		t.Fatal("release.yml must call test.yml instead of installing Agent Layer itself")
 	}
 	codex := readRepoFile(t, filepath.Join(root, "internal", "normalize", "codex.go"))
 	dispatch := readRepoFile(t, filepath.Join(root, "internal", "normalize", "dispatch.go"))

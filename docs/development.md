@@ -287,12 +287,14 @@ serializes publication, but GitHub retains only one pending run: another tag can
 cancel an older pending tag even with `cancel-in-progress: false`.
 
 The release workflow runs when an authorized version tag is pushed. Its validation
-job has no OIDC permission and first runs
-the [CLI freshness gate](cli-upgrades.md) and the same
-`node scripts/qualify.mjs local` qualification that the required checks run as
-parallel parts, without skipping parts a change cannot affect, and retains
-the qualification reports and logs as the `release-qualification` workflow
-artifact. A separate image publishing job depends on validation and receives
+job has no OIDC permission and runs
+the [CLI freshness gate](cli-upgrades.md). Its qualification job calls
+`.github/workflows/test.yml`, the workflow that gates `main`, so a release runs
+the same parallel part jobs and the same `local-integration` proof rather than a
+second copy of them. A tag runs every part; none is skipped as unaffected. The
+reports and logs are retained as that workflow's `qualification-*` and
+`local-qualification` artifacts on the release run. A separate image publishing
+job depends on validation and qualification and receives
 `id-token: write`; it runs no npm installs, Playwright or qualification commands.
 Its dependency-free publisher builds and publishes the nine digest-pinned ECR
 Public images using vendor AWS OIDC. A third job without OIDC permission consumes
