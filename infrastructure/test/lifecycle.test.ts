@@ -1483,6 +1483,43 @@ test("the pause and check steps count reviews with the read-only history login",
   expect(value).not.toContain("lifecycleFixtureDefinitions");
 });
 
+test("the update worker can read the templates it uploads for CloudFormation", () => {
+  // CreateChangeSet fetches its versioned TemplateURL as the caller.
+  const resources = template().Resources;
+  const worker = policiesFor(
+    resources,
+    resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
+  );
+  const cache = Object.keys(resources).find(
+    (id) =>
+      id.startsWith("RecoveryCache") &&
+      resources[id].Type === "AWS::S3::Bucket",
+  )!;
+  const uploaded = `reference:${cache}:Arn/operations/0a1b2c3d/templates/assets.json`;
+  for (const action of ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion"])
+    expect({ action, allowed: permits(worker, action, uploaded) }).toEqual({
+      action,
+      allowed: true,
+    });
+  const key =
+    resources[cache].Properties.BucketEncryption
+      .ServerSideEncryptionConfiguration[0].ServerSideEncryptionByDefault
+      .KMSMasterKeyID["Fn::GetAtt"][0];
+  expect(permits(worker, "kms:Decrypt", `reference:${key}:Arn`)).toBe(true);
+  expect(
+    permits(
+      worker,
+      "s3:GetObject",
+      `reference:${cache}:Arn/operations/0a1b2c3d/other.json`,
+    ),
+  ).toBe(false);
+  for (const action of ["s3:ListBucket", "s3:ListBucketVersions"])
+    expect({
+      action,
+      allowed: permits(worker, action, `reference:${cache}:Arn`),
+    }).toEqual({ action, allowed: false });
+});
+
 test("the deployment role can create the application's credentials backup vault", () => {
   // The permissions CloudFormation publishes for creating and reading an
   // AWS::Backup::BackupVault. The policy, notification and lock settings it

@@ -662,6 +662,15 @@ export class LifecycleStack extends cdk.Stack {
         }),
       );
     cache.grantPut(worker.role, "operations/*/templates/*");
+    // CreateChangeSet fetches its versioned TemplateURL with the caller's own
+    // permissions, so the worker must be able to read back what it uploads.
+    // Objects only: the worker cannot list the cache.
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject", "s3:GetObjectVersion"],
+        resources: [cache.arnForObjects("operations/*/templates/*")],
+      }),
+    );
     for (const f of [worker, replay])
       f.role.addToPolicy(
         new iam.PolicyStatement({
