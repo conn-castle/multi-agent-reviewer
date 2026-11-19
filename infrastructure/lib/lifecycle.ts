@@ -699,6 +699,12 @@ export class LifecycleStack extends cdk.Stack {
         "MAR updates of the existing assets, application and lifecycle stacks",
     });
     cache.grantRead(deploymentRole, "operations/*/templates/*");
+    // Generated names start with the stack name, which CloudFormation shortens
+    // when the name would be too long.
+    const lifecycleNames = (service: string, kind: string) => [
+      arn(service, `${kind}MultiAgentReviewerLifecycle-*`),
+      arn(service, `${kind}MultiAgentReviewerLifecyc-*`),
+    ];
     const allow = (actions: string[], resources: string[]) =>
       deploymentRole.addToPolicy(
         new iam.PolicyStatement({ actions, resources }),
@@ -719,13 +725,13 @@ export class LifecycleStack extends cdk.Stack {
         "iam:DetachRolePolicy",
         "iam:TagRole",
         "iam:UntagRole",
+        "iam:UpdateRole",
+        "iam:UpdateRoleDescription",
         "iam:PassRole",
       ],
       [
         arn("iam", "role/MultiAgentReviewer-*"),
-        arn("iam", "role/MultiAgentReviewerLifecycle-*"),
-        // CloudFormation shortens the prefix of long lifecycle role names.
-        arn("iam", "role/MultiAgentReviewerLifecyc-*"),
+        ...lifecycleNames("iam", "role/"),
         arn("iam", "role/MarAssets-BucketNotificationsHandler*"),
       ],
     );
@@ -740,7 +746,14 @@ export class LifecycleStack extends cdk.Stack {
         "iam:DeletePolicyVersion",
         "iam:ListEntitiesForPolicy",
       ],
-      [arn("iam", "policy/MultiAgentReviewer-*")],
+      [
+        arn("iam", "policy/MultiAgentReviewer-*"),
+        // This role's own overflow policies, so a release can change the role.
+        arn(
+          "iam",
+          "policy/MultiAgentReviewerLifecycle-DeploymentRoleOverflowPolicy*",
+        ),
+      ],
     );
     allow(
       [
@@ -750,6 +763,7 @@ export class LifecycleStack extends cdk.Stack {
         "ssm:DeleteParameter",
         "ssm:AddTagsToResource",
         "ssm:RemoveTagsFromResource",
+        "ssm:ListTagsForResource",
       ],
       [
         parameter("hosted/*"),
@@ -766,7 +780,7 @@ export class LifecycleStack extends cdk.Stack {
       ["lambda:*"],
       [
         arn("lambda", "function:MultiAgentReviewer-*"),
-        arn("lambda", "function:MultiAgentReviewerLifecycle-*"),
+        ...lifecycleNames("lambda", "function:"),
       ],
     );
     // Stack-tag updates also read/tag the assets notification handler.
@@ -819,6 +833,34 @@ export class LifecycleStack extends cdk.Stack {
         },
       }),
     );
+    // The tag actions do not support the FunctionArn condition. CloudFormation
+    // tags each mapping with its stack, which scopes them to the application's.
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "lambda:ListTags",
+          "lambda:TagResource",
+          "lambda:UntagResource",
+        ],
+        resources: [arn("lambda", "event-source-mapping:*")],
+        conditions: {
+          StringLike: {
+            "aws:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
+          },
+        },
+      }),
+    );
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["lambda:TagResource"],
+        resources: [arn("lambda", "event-source-mapping:*")],
+        conditions: {
+          StringLike: {
+            "aws:RequestTag/aws:cloudformation:stack-id": applicationStackArn,
+          },
+        },
+      }),
+    );
     allow(["states:*"], [...machineArns, ...executionArns, machineArn]);
     allow(
       ["codebuild:BatchGetProjects", "codebuild:UpdateProject"],
@@ -834,6 +876,15 @@ export class LifecycleStack extends cdk.Stack {
       ],
     );
     allow(["sqs:*"], [arn("sqs", "MultiAgentReviewer-*")]);
+    // What CloudFormation needs to read and tag a vault that already exists.
+    const vaultAccess = [
+      "backup:DescribeBackupVault",
+      "backup:GetBackupVaultAccessPolicy",
+      "backup:GetBackupVaultNotifications",
+      "backup:ListTags",
+      "backup:TagResource",
+      "backup:UntagResource",
+    ];
     // The application's daily credentials backup plan and its vault.
     allow(
       [
@@ -844,19 +895,17 @@ export class LifecycleStack extends cdk.Stack {
         "backup:GetBackupSelection",
         "backup:CreateBackupSelection",
         "backup:DeleteBackupSelection",
-        "backup:DescribeBackupVault",
-        "backup:GetBackupVaultAccessPolicy",
-        "backup:GetBackupVaultNotifications",
         "backup:CreateBackupVault",
-        "backup:TagResource",
-        "backup:UntagResource",
-        "backup:ListTags",
+        ...vaultAccess,
       ],
       [
         arn("backup", "backup-plan:*"),
         arn("backup", "backup-vault:mar-auth-*"),
       ],
     );
+    // This stack's pre-update vault: the update functions use its name, which
+    // CloudFormation reads from the vault whenever it updates them.
+    allow(vaultAccess, [vault.backupVaultArn]);
     // CloudFormation's AWS::Backup::BackupVault handlers also need these.
     // backup-storage actions have no resource-level form. Key use is allowed
     // only through AWS Backup; reading key metadata is not conditioned, as in
@@ -892,7 +941,7 @@ export class LifecycleStack extends cdk.Stack {
       ["events:*"],
       [
         arn("events", "rule/MultiAgentReviewer-*"),
-        arn("events", "rule/MultiAgentReviewerLifecycle-*"),
+        ...lifecycleNames("events", "rule/"),
       ],
     );
     allow(
@@ -901,7 +950,7 @@ export class LifecycleStack extends cdk.Stack {
         arn("logs", "log-group:/aws/lambda/MultiAgentReviewer-*"),
         arn("logs", "log-group:/aws/ecs/MultiAgentReviewer-*"),
         arn("logs", "log-group:MultiAgentReviewer-*"),
-        arn("logs", "log-group:MultiAgentReviewerLifecycle-*"),
+        ...lifecycleNames("logs", "log-group:"),
       ],
     );
     allow(
@@ -921,6 +970,8 @@ export class LifecycleStack extends cdk.Stack {
         "s3:PutBucketPolicy",
         "s3:DeleteBucketPolicy",
         "s3:PutBucketTagging",
+        "s3:TagResource",
+        "s3:UntagResource",
         "s3:PutBucketVersioning",
         "s3:PutEncryptionConfiguration",
         "s3:PutBucketNotification",
@@ -987,10 +1038,39 @@ export class LifecycleStack extends cdk.Stack {
       ],
       [arn("ec2", "security-group/*"), arn("ec2", "vpc/*")],
     );
+    // Stack-tag updates also reach the rest of the application network, and
+    // rule descriptions can change. Only resources CloudFormation already
+    // tagged with the application stack match; security groups and the VPC
+    // keep the unconditioned CreateTags above.
+    const network = [
+      arn("ec2", "subnet/*"),
+      arn("ec2", "route-table/*"),
+      arn("ec2", "internet-gateway/*"),
+      arn("ec2", "vpc-endpoint/*"),
+    ];
     deploymentRole.addToPolicy(
       new iam.PolicyStatement({
-        actions: ["ec2:DeleteTags"],
-        resources: [arn("ec2", "security-group/*"), arn("ec2", "vpc/*")],
+        actions: ["ec2:CreateTags"],
+        resources: network,
+        conditions: {
+          StringLike: {
+            "ec2:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
+          },
+        },
+      }),
+    );
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "ec2:DeleteTags",
+          "ec2:UpdateSecurityGroupRuleDescriptionsIngress",
+          "ec2:UpdateSecurityGroupRuleDescriptionsEgress",
+        ],
+        resources: [
+          arn("ec2", "security-group/*"),
+          arn("ec2", "vpc/*"),
+          ...network,
+        ],
         conditions: {
           StringLike: {
             "ec2:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
@@ -1004,11 +1084,21 @@ export class LifecycleStack extends cdk.Stack {
         "rds:ModifyDBInstance",
         "rds:AddTagsToResource",
         "rds:RemoveTagsFromResource",
+        "rds:ListTagsForResource",
       ],
       [
         arn("rds", "cluster:multiagentreviewer-*"),
         arn("rds", "db:multiagentreviewer-*"),
       ],
+    );
+    // The database's subnet group is only read and tagged.
+    allow(
+      [
+        "rds:AddTagsToResource",
+        "rds:RemoveTagsFromResource",
+        "rds:ListTagsForResource",
+      ],
+      [arn("rds", "subgrp:multiagentreviewer-*")],
     );
     allow(
       [
@@ -1074,6 +1164,12 @@ export class LifecycleStack extends cdk.Stack {
           },
         },
       }),
+    );
+    // CloudFormation's AWS::KMS::Key handler reads these. The role cannot
+    // change the key's policy, tags or state.
+    allow(
+      ["kms:GetKeyPolicy", "kms:GetKeyRotationStatus", "kms:ListResourceTags"],
+      [key.keyArn],
     );
     worker.role.addToPolicy(
       new iam.PolicyStatement({

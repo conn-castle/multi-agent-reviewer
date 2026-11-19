@@ -576,6 +576,8 @@ test.each([
       "s3:GetBucketDefaultStorageClass",
       "s3:ListBucket",
       "s3:PutBucketTagging",
+      "s3:TagResource",
+      "s3:UntagResource",
     ],
     forbidden: [
       "s3:PutLifecycleConfiguration",
@@ -1597,6 +1599,214 @@ test("the deployment role can read every setting CloudFormation reads when it up
     }).toEqual({ action, allowed: true });
     expect(permits(deployment, action, `${tables}Other`)).toBe(false);
   }
+});
+
+test("the deployment role reaches resources under the names CloudFormation gives them", () => {
+  // Names observed in an installation. Reading each through the role, as
+  // CloudFormation does to resolve an attribute, was refused before these
+  // grants: the update functions read the pre-update vault's name, and the
+  // stack name is shortened in long generated names.
+  const deployment = deploymentStatements();
+  const resources = template().Resources;
+  const only = (type: string) => {
+    const ids = Object.keys(resources).filter(
+      (id) => resources[id].Type === type,
+    );
+    expect({ type, count: ids.length }).toEqual({ type, count: 1 });
+    return ids[0];
+  };
+  const region = "us-east-1:111122223333";
+  const cases: { arn: string; actions: string[]; unrelated: string }[] = [
+    {
+      // This stack's own vault, and no other pre-update vault.
+      arn: `reference:${only("AWS::Backup::BackupVault")}:BackupVaultArn`,
+      actions: [
+        "backup:DescribeBackupVault",
+        "backup:GetBackupVaultAccessPolicy",
+        "backup:GetBackupVaultNotifications",
+        "backup:ListTags",
+        "backup:TagResource",
+        "backup:UntagResource",
+      ],
+      unrelated: `arn:aws:backup:${region}:backup-vault:mar-preupdate-4bdb3220-e0a8-11f1-aec3-0e928ef0d7c3`,
+    },
+    {
+      arn: `arn:aws:events:${region}:rule/MultiAgentReviewerLifecyc-NativeExecutionReceipts01-82udJAIEvDBE`,
+      actions: [
+        "events:DescribeRule",
+        "events:PutRule",
+        "events:PutTargets",
+        "events:RemoveTargets",
+        "events:TagResource",
+        "events:UntagResource",
+      ],
+      unrelated: `arn:aws:events:${region}:rule/MultiAgentReviewerLifecycOther-Rule`,
+    },
+    {
+      // The role's own overflow policy: a release must be able to change it.
+      arn: "arn:aws:iam::111122223333:policy/MultiAgentReviewerLifecycle-DeploymentRoleOverflowPolicy1939BF90E-qtke8Sk2QkFx",
+      actions: [
+        "iam:GetPolicy",
+        "iam:GetPolicyVersion",
+        "iam:ListPolicyVersions",
+        "iam:ListEntitiesForPolicy",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicyVersion",
+      ],
+      // Only this role's overflow policies, not every policy of the stack.
+      unrelated:
+        "arn:aws:iam::111122223333:policy/MultiAgentReviewerLifecycle-OtherPolicy1A2B3C4D-AbCdEfGhIjKl",
+    },
+    {
+      arn: `arn:aws:ssm:${region}:parameter/multi-agent-reviewer/lifecycle/cache`,
+      actions: ["ssm:ListTagsForResource"],
+      unrelated: `arn:aws:ssm:${region}:parameter/other/cache`,
+    },
+    {
+      arn: `arn:aws:rds:${region}:subgrp:multiagentreviewer-historysubnetsd7de45d5-uo9ofrso9dvr`,
+      actions: [
+        "rds:ListTagsForResource",
+        "rds:AddTagsToResource",
+        "rds:RemoveTagsFromResource",
+      ],
+      unrelated: `arn:aws:rds:${region}:subgrp:other`,
+    },
+    {
+      arn: `arn:aws:lambda:${region}:function:MultiAgentReviewerLifecyc-PhaseWorker0A1B2C3D-AbCdEfGhIjKl`,
+      actions: ["lambda:GetFunction", "lambda:UpdateFunctionCode"],
+      unrelated: `arn:aws:lambda:${region}:function:MultiAgentReviewerLifecycOther-Worker`,
+    },
+    {
+      arn: `arn:aws:logs:${region}:log-group:MultiAgentReviewerLifecyc-BuildLogs0A1B2C3D-AbCdEfGhIjKl`,
+      actions: ["logs:PutRetentionPolicy"],
+      unrelated: `arn:aws:logs:${region}:log-group:MultiAgentReviewerLifecycOther-Logs`,
+    },
+    {
+      arn: "arn:aws:iam::111122223333:role/MultiAgentReviewerLifecyc-PhaseWorkerRole8D1F0A2B-LF2Eh6PoJ8TP",
+      actions: ["iam:UpdateRole", "iam:UpdateRoleDescription"],
+      unrelated: "arn:aws:iam::111122223333:role/OtherApplication-Role",
+    },
+  ];
+  for (const { arn, actions: required, unrelated } of cases)
+    for (const action of required) {
+      expect({ action, allowed: permits(deployment, action, arn) }).toEqual({
+        action,
+        allowed: true,
+      });
+      expect({
+        action,
+        unrelated,
+        allowed: permits(deployment, action, unrelated),
+      }).toEqual({ action, unrelated, allowed: false });
+    }
+  for (const action of ["backup:DeleteBackupVault", "backup:CreateBackupVault"])
+    expect(permits(deployment, action, cases[0].arn)).toBe(false);
+  const subnets = cases.find(({ arn }) => arn.includes(":subgrp:"))!.arn;
+  for (const action of [
+    "rds:DeleteDBSubnetGroup",
+    "rds:ModifyDBSubnetGroup",
+    "rds:ModifyDBCluster",
+    "rds:ModifyDBInstance",
+  ])
+    expect(permits(deployment, action, subnets)).toBe(false);
+
+  // The installation key is read in place, never changed.
+  const key = `reference:${only("AWS::KMS::Key")}:Arn`;
+  for (const action of [
+    "kms:GetKeyPolicy",
+    "kms:GetKeyRotationStatus",
+    "kms:ListResourceTags",
+  ])
+    expect({ action, allowed: permits(deployment, action, key) }).toEqual({
+      action,
+      allowed: true,
+    });
+  for (const action of [
+    "kms:PutKeyPolicy",
+    "kms:TagResource",
+    "kms:UntagResource",
+    "kms:DisableKey",
+    "kms:ScheduleKeyDeletion",
+  ])
+    expect(permits(deployment, action, key)).toBe(false);
+
+  // Stack-tag updates reach the rest of the application network and its
+  // event source mappings, and only resources tagged with the application.
+  const owned = {
+    "aws:cloudformation:stack-id":
+      "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/99e44ec0-e0a8-11f1-9348-0affce9b68d1",
+  };
+  const foreign = {
+    "aws:cloudformation:stack-id": owned["aws:cloudformation:stack-id"].replace(
+      "MultiAgentReviewer/",
+      "OtherApplication/",
+    ),
+  };
+  for (const part of [
+    "subnet/subnet-02231dde277d1b8ae",
+    "route-table/rtb-0068b740ab0907ddb",
+    "internet-gateway/igw-031d8cdc1b14df10c",
+    "vpc-endpoint/vpce-0d387f302308d5ded",
+  ]) {
+    const arn = `arn:aws:ec2:${region}:${part}`;
+    for (const action of ["ec2:CreateTags", "ec2:DeleteTags"]) {
+      expect({
+        part,
+        action,
+        allowed: permits(deployment, action, arn, owned),
+      }).toEqual({ part, action, allowed: true });
+      expect(permits(deployment, action, arn)).toBe(false);
+      expect(permits(deployment, action, arn, foreign)).toBe(false);
+    }
+  }
+  expect(
+    permits(
+      deployment,
+      "ec2:DeleteSubnet",
+      `arn:aws:ec2:${region}:subnet/subnet-02231dde277d1b8ae`,
+      owned,
+    ),
+  ).toBe(false);
+  const group = `arn:aws:ec2:${region}:security-group/sg-04177bddb9b82ac35`;
+  for (const action of [
+    "ec2:UpdateSecurityGroupRuleDescriptionsIngress",
+    "ec2:UpdateSecurityGroupRuleDescriptionsEgress",
+  ]) {
+    expect({
+      action,
+      allowed: permits(deployment, action, group, owned),
+    }).toEqual({ action, allowed: true });
+    expect(permits(deployment, action, group)).toBe(false);
+    expect(permits(deployment, action, group, foreign)).toBe(false);
+  }
+  const mapping = `arn:aws:lambda:${region}:event-source-mapping:5089ebd8-9b1d-401d-8d45-e32eb708c976`;
+  for (const action of [
+    "lambda:ListTags",
+    "lambda:TagResource",
+    "lambda:UntagResource",
+  ]) {
+    expect({
+      action,
+      allowed: permits(deployment, action, mapping, owned),
+    }).toEqual({ action, allowed: true });
+    expect(permits(deployment, action, mapping)).toBe(false);
+    expect(permits(deployment, action, mapping, foreign)).toBe(false);
+  }
+  // A new mapping is tagged as it is created, before it carries any tag.
+  const requested = "aws:RequestTag/aws:cloudformation:stack-id";
+  expect(
+    permits(deployment, "lambda:TagResource", mapping, {
+      [requested]: owned["aws:cloudformation:stack-id"],
+    }),
+  ).toBe(true);
+  expect(
+    permits(deployment, "lambda:TagResource", mapping, {
+      [requested]: foreign["aws:cloudformation:stack-id"],
+    }),
+  ).toBe(false);
+  // No resource-level form exists for these, so they stay withheld.
+  for (const action of ["logs:PutResourcePolicy", "logs:DeleteResourcePolicy"])
+    expect(permits(deployment, action, "*")).toBe(false);
 });
 
 test("settings have point-in-time recovery and saved CLI credentials are backed up daily for 30 days", () => {
