@@ -176,12 +176,14 @@ requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 the native review's prose or outcome. The offline reader verifies evidence
 before exposing counters and per-model sums. Older indexes remain unavailable.
 
-**Pinned upstream limitation:** The 2026-11-17 offline qualification of Muse
-1.4.23-R8977.1 observed 13 controlled headless transport calls with native
-reminders and one retained per-call usage record. Its completed workflow observed
-ten transport calls: three main calls, two workflow-child calls and five reminder
-evaluations. The five main/workflow-child calls have retained per-call records.
-Earlier local 1.4.18 qualification also observed ten workflow transport calls;
+**Pinned upstream limitation:** The 2026-11-19 offline qualification of Muse
+1.4.24-R9131.1 observed five controlled headless transport calls with native
+reminders (four reminder evaluations) and one retained per-call usage record. Its
+completed workflow observed six transport calls: three main calls, two
+workflow-child calls and one reminder evaluation. The five main/workflow-child
+calls have retained per-call records. The 2026-11-17 qualification of
+1.4.23-R8977.1 observed 13 headless and ten workflow transport calls, and the
+earlier local 1.4.18 qualification also observed ten workflow transport calls;
 its hosted qualification observed nine; native reminder evaluations are scheduled
 independently. MAR reports partial
 usage with `child_session_usage_missing`, withholding a full total.
@@ -197,9 +199,9 @@ and model attribution. The per-call reader recognizes their child ownership
 without counting them as parent calls; genuinely unmatched parent calls still report `session_incomplete`.
 Aggregate reconciliation remains tracked in `muse-native-usage-unavailable`.
 
-The qualified raw binary is 466,999,640 bytes, within the unchanged download
+The qualified raw binary is 471,370,072 bytes, within the unchanged download
 and extracted-size caps of 536,870,912 bytes. Its SHA-256 is
-`7ca9e16659f759eab3ae6c4b61c6f1e70f5f3fea1ca961ebd49044a1146956f4`.
+`d752c45dce079ee29e118804b091d81ac2b1b89b67f317b4a162fa1af1206465`.
 Reproduce the loopback qualification from the repository root with the verified
 native binary (no real account or model requests):
 
@@ -209,13 +211,18 @@ MAR_MUSE_BINARY=/absolute/path/to/muse go test ./internal/reviewer \
   -run '^TestMuseNative(HeadlessReview|WorkflowDiagnostics)$' -count=1 -v -timeout=3m
 ```
 
-The tests bind to this pin and assert 13 transport calls/one retained call for
-the headless fixture. The completed workflow checks exactly three main and two
+The tests bind to this pin. With native reminders, the headless fixture requires
+exactly one non-reminder transport call, at least one reminder evaluation and
+one retained call. The completed workflow checks exactly three main and two
 workflow-child calls, five retained records and exact observed per-call tokens.
-Transport requests are partitioned by fixture semantics into main, workflow-child
-and reminder evaluations; reminder counts are observed, not fixed. Both fixtures
-require only `child_session_usage_missing` and no full total. Reminder-free cases
-reconcile every call; the hung-child case preserves failure and publishes no review. Required
+Transport requests are partitioned by fixture semantics into main,
+workflow-child and reminder evaluations; reminder counts are observed, not
+fixed. With native reminders, the headless and completed-workflow fixtures
+require only `child_session_usage_missing` and no full total. Reminder-free
+cases with provider usage reconcile every call with complete usage and a full
+total; the reminder-free headless case without provider usage reports
+`unavailable` with no counters; the hung-child case preserves failure, has no
+full total and publishes no review. Required
 `native-reviewer` CI extracts the verified binary from its assembled candidate
 runtime and retains qualification reports/logs. The offline parser regressions
 (`go test ./internal/reviewer -run '^TestMuseUsageEvidence$' -count=1`) cover child
