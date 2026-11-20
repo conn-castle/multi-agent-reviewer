@@ -1,0 +1,20 @@
+{
+ "version": "0",
+ "id": "3f1c2a90-6c7e-4c64-9a35-0d2f4f1e8b01",
+ "detail-type": "CloudFormation Stack Status Change",
+ "source": "aws.cloudformation",
+ "account": "111122223333",
+ "time": "2026-11-19T14:04:12Z",
+ "region": "us-east-1",
+ "resources": [
+  "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerSetup/a79b0230-e0a7-11f1-a5b6-12fff0c6a953"
+ ],
+ "detail": {
+  "stack-id": "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerSetup/a79b0230-e0a7-11f1-a5b6-12fff0c6a953",
+  "status-details": {
+   "status": "UPDATE_COMPLETE",
+   "status-reason": ""
+  },
+  "client-request-token": "mar-update-1"
+ }
+}

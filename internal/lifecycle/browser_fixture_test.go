@@ -47,11 +47,22 @@ func TestLifecycleBrowserServer(t *testing.T) {
 			if finished(*o, step) {
 				step = Steps[slices.Index(Steps, step)+1]
 			}
+			// The workflow starts Prepare and Pause together; Prepare plans
+			// the stack updates, and its image job ends during Back up.
+			if o.Step == "prepare" {
+				if _, cause := h.step("prepare"); cause != nil {
+					_, e := h.fail(cause)
+					return e
+				}
+			}
 			if step == "backup" {
 				if _, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil {
 					return e
 				}
 				h.cloud.complete()
+				if _, e := h.updater.Worker(context.Background(), h.input("prepared")); e != nil {
+					return e
+				}
 			}
 			if _, cause := h.step(step); cause != nil {
 				_, e := h.fail(cause)

@@ -96,7 +96,7 @@ func TestNativeAttemptCoverageRequiresStopsIncludingSucceeded(t *testing.T) {
 			if e := a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.states", Detail: detail}); e != nil {
 				t.Fatal(e)
 			}
-			done, e := a.Drain(ctx)
+			done, _, e := a.Drain(ctx)
 			if scenario == "failed-submit-capacity" {
 				if e != nil || !done {
 					t.Fatalf("definitive no-task attempt blocked drain: %v %v", done, e)
@@ -121,7 +121,7 @@ func TestNativeAttemptCoverageRequiresStopsIncludingSucceeded(t *testing.T) {
 				t.Fatal(e)
 			}
 			expired.Store(true)
-			done, e = a.Drain(ctx)
+			done, _, e = a.Drain(ctx)
 			if e != nil || !done {
 				t.Fatalf("retained complete attempt/task coverage failed after retention: %v %v", done, e)
 			}
@@ -618,7 +618,7 @@ func TestNativeSubmittedAPIPayloadStaysHeldDespiteStoppedGroupReceipts(t *testin
 			if e := a.NativeEvent(ctx, terminal); e == nil {
 				t.Fatal("incomplete submitted API payload accepted")
 			}
-			if done, e := a.Drain(ctx); e == nil || done {
+			if done, _, e := a.Drain(ctx); e == nil || done {
 				t.Fatalf("stopped group receipts resolved unknown API identities: done=%v error=%v", done, e)
 			}
 			writers, e := store.Barrier().Writers(ctx)

@@ -86,11 +86,14 @@ export class LifecycleStack extends cdk.Stack {
     const executionArns = machineNames.map((name) =>
       arn("states", `execution:${name}:*`),
     );
-    const stackArns = [
+    const stackNames = [
       "MarAssets",
       "MultiAgentReviewer",
       "MultiAgentReviewerLifecycle",
-    ].map((name) => arn("cloudformation", `stack/${name}/*`));
+    ];
+    const stackArns = stackNames.map((name) =>
+      arn("cloudformation", `stack/${name}/*`),
+    );
     const applicationStackArn = arn(
       "cloudformation",
       `stack/${application.stackName}/*`,
@@ -253,44 +256,64 @@ export class LifecycleStack extends cdk.Stack {
       },
     });
 
-    // Six steps. Each step's Lambda call returns done=false while it waits on
-    // AWS; the workflow then polls again after 10 seconds. Any error runs the
-    // fail step, which reopens or keeps reviews paused depending on the step.
-    const step = (name: string) => ({
+    // Six steps; Prepare runs beside Pause and Back up. A step's Lambda call
+    // returns done=false while it waits on AWS. The workflow then parks a task
+    // token (step "wait") until the Failure function, which receives the AWS
+    // events below, ends the wait (Waiter in internal/lifecycle/signals.go).
+    // Each wait also ends after the step's own safety re-check interval
+    // (TimeoutSecondsPath), for an event that is lost or late. Any error runs
+    // the fail step, which reopens or keeps reviews paused depending on the
+    // step.
+    const lambdaRetry = [
+      {
+        ErrorEquals: [
+          "Lambda.ServiceException",
+          "Lambda.AWSLambdaException",
+          "Lambda.SdkClientException",
+          "Lambda.TooManyRequestsException",
+        ],
+        IntervalSeconds: 2,
+        MaxAttempts: 6,
+        BackoffRate: 2,
+      },
+    ];
+    const call = (name: string, extra: Record<string, string> = {}) => ({
+      FunctionName: worker.arn,
+      Payload: {
+        "operation.$": "$$.Execution.Input.operation",
+        "execution.$": "$$.Execution.Id",
+        step: name,
+        ...extra,
+      },
+    });
+    const step = (name: string, extra: Record<string, string> = {}) => ({
       Type: "Task",
       Resource: "arn:aws:states:::lambda:invoke",
-      Parameters: {
-        FunctionName: worker.arn,
-        Payload: {
-          "operation.$": "$$.Execution.Input.operation",
-          "execution.$": "$$.Execution.Id",
-          step: name,
-        },
-      },
-      Retry: [
-        {
-          ErrorEquals: [
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-            "Lambda.TooManyRequestsException",
-          ],
-          IntervalSeconds: 2,
-          MaxAttempts: 6,
-          BackoffRate: 2,
-        },
-      ],
+      Parameters: call(name, extra),
+      Retry: lambdaRetry,
     });
     const caught = {
       Catch: [
         { ErrorEquals: ["States.ALL"], ResultPath: "$.error", Next: "Fail" },
       ],
     };
-    const polled = (state: string, name: string, next: string) => ({
+    // Inside the parallel start, errors fail the Parallel state, which runs
+    // the fail step; a branch cannot catch to a state outside it.
+    const waited = (
+      state: string,
+      name: string,
+      next: string,
+      onError: { Catch?: object[] } = caught,
+      extra: Record<string, string> = {},
+    ) => ({
       [state]: {
-        ...step(name),
-        ...caught,
-        ResultSelector: { "done.$": "$.Payload.done" },
+        ...step(name, extra),
+        ...onError,
+        ResultSelector: {
+          "done.$": "$.Payload.done",
+          "wait.$": "$.Payload.wait",
+          "seq.$": "$.Payload.seq",
+        },
         ResultPath: "$.result",
         Next: `${state}Done`,
       },
@@ -301,7 +324,27 @@ export class LifecycleStack extends cdk.Stack {
         ],
         Default: `${state}Wait`,
       },
-      [`${state}Wait`]: { Type: "Wait", Seconds: 10, Next: state },
+      [`${state}Wait`]: {
+        Type: "Task",
+        Resource: "arn:aws:states:::lambda:invoke.waitForTaskToken",
+        Parameters: call("wait", {
+          "token.$": "$$.Task.Token",
+          "seq.$": "$.result.seq",
+        }),
+        TimeoutSecondsPath: "$.result.wait",
+        Retry: lambdaRetry,
+        Catch: [
+          // The safety re-check: look at AWS again, then wait again.
+          {
+            ErrorEquals: ["States.Timeout"],
+            ResultPath: "$.recheck",
+            Next: state,
+          },
+          ...(onError.Catch ?? []),
+        ],
+        ResultPath: "$.woken",
+        Next: state,
+      },
     });
     const definition = {
       // So an update cannot stay running forever. 4 hours is far beyond a
@@ -321,58 +364,67 @@ export class LifecycleStack extends cdk.Stack {
               Next: "Check",
             },
           ],
-          Default: "Prepare",
+          Default: "Start",
         },
-        Prepare: {
-          ...step("prepare"),
-          ...caught,
-          ResultSelector: { "build.$": "$.Payload.build" },
-          ResultPath: "$.prepare",
-          Next: "PrepareImages",
-        },
-        PrepareImages: {
-          Type: "Task",
-          Resource: "arn:aws:states:::codebuild:startBuild.sync",
-          Parameters: {
-            ProjectName: build.ref,
-            "EnvironmentVariablesOverride.$": "$.prepare.build",
-          },
-          // CloudFormation refuses a template that contains null, so the
-          // build result cannot be discarded with ResultPath: null.
-          ResultSelector: { "id.$": "$.Build.Id" },
-          ResultPath: "$.build",
-          ...caught,
-          Next: "Pause",
-        },
-        ...polled("Pause", "pause", "Backup"),
-        ...polled("Backup", "backup", "Apply"),
-        ...polled("Apply", "apply", "Check"),
-        ...polled("Check", "check", "Resume"),
-        ...polled("Resume", "resume", "Updated"),
-        Updated: { Type: "Succeed" },
-        Fail: {
-          ...step("fail"),
-          Parameters: {
-            FunctionName: worker.arn,
-            Payload: {
-              "operation.$": "$$.Execution.Input.operation",
-              "execution.$": "$$.Execution.Id",
-              step: "fail",
-              "error.$": "$.error",
+        // Prepare changes nothing in use, so it runs beside Pause and Back up.
+        // Update starts only after both branches finish: the images are
+        // prepared and both backups are complete.
+        Start: {
+          Type: "Parallel",
+          Branches: [
+            {
+              StartAt: "Prepare",
+              States: {
+                Prepare: {
+                  ...step("prepare"),
+                  ResultSelector: { "build.$": "$.Payload.build" },
+                  ResultPath: "$.prepare",
+                  Next: "PrepareImages",
+                },
+                PrepareImages: {
+                  Type: "Task",
+                  Resource: "arn:aws:states:::codebuild:startBuild.sync",
+                  Parameters: {
+                    ProjectName: build.ref,
+                    "EnvironmentVariablesOverride.$": "$.prepare.build",
+                  },
+                  // CloudFormation refuses a template that contains null, so
+                  // the build result cannot be discarded with ResultPath: null.
+                  ResultSelector: { "id.$": "$.Build.Id" },
+                  ResultPath: "$.build",
+                  Next: "Prepared",
+                },
+                Prepared: {
+                  ...step("prepared"),
+                  ResultSelector: { "done.$": "$.Payload.done" },
+                  ResultPath: "$.result",
+                  End: true,
+                },
+              },
             },
-          },
-          ResultSelector: { "done.$": "$.Payload.done" },
-          ResultPath: "$.result",
-          Next: "FailDone",
-        },
-        FailDone: {
-          Type: "Choice",
-          Choices: [
-            { Variable: "$.result.done", BooleanEquals: true, Next: "Failed" },
+            {
+              StartAt: "Pause",
+              States: {
+                ...waited("Pause", "pause", "Backup", {}),
+                ...waited("Backup", "backup", "Images", {}),
+                // Reviews are paused, so the image job counts against the
+                // 15-minute limit. Past it this step fails, which fails the
+                // Parallel state; Step Functions then stops the job.
+                ...waited("Images", "images", "BackedUp", {}),
+                BackedUp: { Type: "Succeed" },
+              },
+            },
           ],
-          Default: "FailWait",
+          ResultSelector: { "build.$": "$[0].build.id" },
+          ResultPath: "$.start",
+          ...caught,
+          Next: "Apply",
         },
-        FailWait: { Type: "Wait", Seconds: 10, Next: "Fail" },
+        ...waited("Apply", "apply", "Check"),
+        ...waited("Check", "check", "Resume"),
+        ...waited("Resume", "resume", "Updated"),
+        Updated: { Type: "Succeed" },
+        ...waited("Fail", "fail", "Failed", {}, { "error.$": "$.error" }),
         Failed: { Type: "Fail", Error: "UpdateFailed" },
       },
     };
@@ -436,12 +488,16 @@ export class LifecycleStack extends cdk.Stack {
       );
 
     // Ended review workflows and tasks, and update executions that end without
-    // running their fail step, are reported to the Failure function.
+    // running their fail step, are reported to the Failure function. It also
+    // ends the update workflow's current wait on these and on the events of
+    // what the update waits for: its three stacks, its backup jobs and the
+    // review history database resuming. Every wait has a safety re-check, so
+    // a lost event only delays the update.
     for (const [id, source, detailType, detail] of [
       [
         "NativeTaskReceipts",
         "aws.ecs",
-        "ECS Task State Change",
+        ["ECS Task State Change"],
         {
           lastStatus: ["STOPPED"],
           clusterArn: [{ prefix: arn("ecs", "cluster/MultiAgentReviewer-") }],
@@ -450,7 +506,7 @@ export class LifecycleStack extends cdk.Stack {
       [
         "NativeExecutionReceipts",
         "aws.states",
-        "Step Functions Execution Status Change",
+        ["Step Functions Execution Status Change"],
         {
           status: ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"],
           stateMachineArn: [
@@ -462,9 +518,35 @@ export class LifecycleStack extends cdk.Stack {
           ],
         },
       ],
+      [
+        "UpdateStackEvents",
+        "aws.cloudformation",
+        ["CloudFormation Stack Status Change"],
+        {
+          "stack-id": stackNames.map((name) => ({
+            prefix: arn("cloudformation", `stack/${name}/`),
+          })),
+        },
+      ],
+      [
+        "UpdateBackupEvents",
+        "aws.backup",
+        ["Backup Job State Change"],
+        { backupVaultName: [vault.backupVaultName] },
+      ],
+      [
+        "UpdateHistoryEvents",
+        "aws.rds",
+        ["RDS DB Cluster Event", "RDS DB Instance Event"],
+        { SourceIdentifier: [{ prefix: "multiagentreviewer-" }] },
+      ],
     ] as const) {
       new events.Rule(this, id, {
-        eventPattern: { source: [source], detailType: [detailType], detail },
+        eventPattern: {
+          source: [source],
+          detailType: [...detailType],
+          detail: detail as Record<string, unknown>,
+        },
       }).addTarget(
         new targets.LambdaFunction(
           lambda.Function.fromFunctionAttributes(this, id + "Target", {
@@ -480,6 +562,17 @@ export class LifecycleStack extends cdk.Stack {
         )
           child.addResourceDependency(failure.active);
     }
+
+    // The step that waits, and the Failure function on an event, end the
+    // update workflow's wait. Task-token actions have no resource type; the
+    // token itself names the waiting execution.
+    for (const f of [worker, failure])
+      f.role.addToPolicy(
+        new iam.PolicyStatement({
+          actions: ["states:SendTaskSuccess"],
+          resources: ["*"],
+        }),
+      );
 
     // Draining reads review workflows, tasks and their stop proofs.
     worker.role.addToPolicy(
@@ -653,6 +746,16 @@ export class LifecycleStack extends cdk.Stack {
         resources: changeSets,
       }),
     );
+    // When an update's execution ends, the Failure function and the update
+    // page do not finish the update while its change sets are still being
+    // created; once created, they delete them.
+    for (const f of [failure, http])
+      f.role.addToPolicy(
+        new iam.PolicyStatement({
+          actions: ["cloudformation:DescribeChangeSet"],
+          resources: changeSets,
+        }),
+      );
     // Every path that ends a failed update deletes its change sets.
     for (const f of [worker, failure, http])
       f.role.addToPolicy(

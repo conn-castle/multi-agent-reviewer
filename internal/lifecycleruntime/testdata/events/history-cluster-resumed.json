@@ -1,0 +1,23 @@
+{
+ "version": "0",
+ "id": "12a345b6-78c9-01d2-34e5-123f4ghi5j6k",
+ "detail-type": "RDS DB Cluster Event",
+ "source": "aws.rds",
+ "account": "111122223333",
+ "time": "2026-11-19T14:01:59Z",
+ "region": "us-east-1",
+ "resources": [
+  "arn:aws:rds:us-east-1:111122223333:cluster:multiagentreviewer-historyc127576e-v24rrw8bqw9m"
+ ],
+ "detail": {
+  "EventCategories": [
+   "notification"
+  ],
+  "SourceType": "CLUSTER",
+  "SourceArn": "arn:aws:rds:us-east-1:111122223333:cluster:multiagentreviewer-historyc127576e-v24rrw8bqw9m",
+  "Date": "2026-11-19T14:01:59.950Z",
+  "Message": "Successfully resumed the DB instance: multiagentreviewer-historywritera744d89c-qun6nb4fgy96",
+  "SourceIdentifier": "multiagentreviewer-historyc127576e-v24rrw8bqw9m",
+  "EventID": "RDS-EVENT-0374"
+ }
+}

@@ -59,15 +59,23 @@ type State struct {
 // without a step was stored by the earlier update system; UnmarshalJSON keeps
 // it unchanged in earlier, and its workflow no longer exists, so it is finished.
 type Operation struct {
-	ID            string               `json:"id"`
-	Target        Candidate            `json:"target"`
-	Created       time.Time            `json:"created"`
-	Updated       time.Time            `json:"updated"`
-	Phase         string               `json:"phase"`
-	Step          string               `json:"step,omitempty"`
-	Attempt       int                  `json:"attempt"`
-	Execution     string               `json:"execution"`
-	Reviews       *int64               `json:"reviews,omitempty"`
+	ID        string    `json:"id"`
+	Target    Candidate `json:"target"`
+	Created   time.Time `json:"created"`
+	Updated   time.Time `json:"updated"`
+	Phase     string    `json:"phase"`
+	Step      string    `json:"step,omitempty"`
+	Attempt   int       `json:"attempt"`
+	Execution string    `json:"execution"`
+	Reviews   *int64    `json:"reviews,omitempty"`
+	// Quiesced: Pause finished (no review running, both gates closed).
+	// Prepared: Prepare's image job succeeded. Prepare runs beside Pause.
+	Quiesced bool `json:"quiesced,omitempty"`
+	Prepared bool `json:"prepared,omitempty"`
+	// Cleanup: when failure handling first found one of this attempt's
+	// change sets still being created or unreadable; it waits from then on
+	// for at most cleanupLimit before finishing anyway.
+	Cleanup       time.Time            `json:"cleanup,omitzero"`
 	Backups       map[string]BackupJob `json:"backups,omitempty"`
 	Changes       []StackChange        `json:"changes,omitempty"`
 	SchemaReceipt string               `json:"schema_receipt,omitempty"`

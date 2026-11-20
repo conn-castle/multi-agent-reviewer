@@ -1,0 +1,24 @@
+{
+ "version": "0",
+ "id": "710b0398-d48e-f3c3-afca-cfeb2fdaa656",
+ "detail-type": "Backup Job State Change",
+ "source": "aws.backup",
+ "account": "111122223333",
+ "time": "2026-11-19T13:58:41Z",
+ "region": "us-east-1",
+ "resources": [],
+ "detail": {
+  "backupJobId": "8566e1aa-7719-4d79-b3da-418cb6b0494b",
+  "backupVaultArn": "arn:aws:backup:us-east-1:111122223333:backup-vault:mar-preupdate-4bdb3220-e0a8-11f1-aec3-0e928ef0d7c3",
+  "backupVaultName": "mar-preupdate-4bdb3220-e0a8-11f1-aec3-0e928ef0d7c3",
+  "bytesTransferred": "0",
+  "creationDate": "2026-11-19T13:50:37.998Z",
+  "completionDate": "2026-11-19T13:58:40.893Z",
+  "iamRoleArn": "arn:aws:iam::111122223333:role/MultiAgentReviewerLifecycle-BackupRole",
+  "resourceArn": "arn:aws:dynamodb:us-east-1:111122223333:table/MultiAgentReviewer-ManagementAuth4C693EE5-H8FQ91XKZDDU",
+  "resourceType": "DynamoDB",
+  "state": "FAILED",
+  "startBy": "2026-11-19T21:50:37.998Z",
+  "percentDone": 100
+ }
+}

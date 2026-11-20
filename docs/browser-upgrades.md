@@ -38,34 +38,53 @@ migration and no fallback to an older release.
 ## The six steps
 
 Choose **Start update** once. The page shows six steps and updates itself while
-they run. A Step Functions workflow (`MultiAgentReviewerLifecycle`) runs them
-and checks progress every 10 seconds.
+they run. A Step Functions workflow (`MultiAgentReviewerLifecycle`) runs them.
+Prepare changes nothing in use, so it runs beside Pause reviews and Back up;
+Update starts only after the images are prepared and both backups are
+complete. See [How the update waits](#how-the-update-waits).
 
-1. **Prepare.** One CodeBuild job downloads the release worker, checks its
-   SHA-256 and runs it. The worker verifies the release metadata, then copies
-   all nine images into the private `MarAssets` repository with the same loop as
-   first installation, including checksum-pinned review tools from their
-   official sources. Reviews keep running.
+1. **Prepare.** MAR creates a CloudFormation change set for each stack:
+   `MarAssets`, `MultiAgentReviewer` and `MultiAgentReviewerLifecycle`.
+   Creating one changes nothing. Then one CodeBuild job downloads the release
+   worker, checks its SHA-256 and runs it. The worker verifies the release
+   metadata, then copies all nine images into the private `MarAssets`
+   repository with the same loop as first installation, including
+   checksum-pinned review tools from their official sources. Reviews keep
+   running until Pause reviews closes admission.
 2. **Pause reviews.** Review admission closes. Reviews already running finish on
    their own; nothing is stopped. Then the writer gate closes and MAR records the
-   number of saved reviews. If reviews are still paused from an update that
-   ended without reopening them, MAR keeps the count recorded then, so a later
-   check still compares against it. New requests that arrive while paused are
-   stored and replayed later.
+   number of saved reviews. If the review history database is still resuming,
+   the count is recorded during Back up instead, and Back up does not finish
+   without it. If reviews are still paused from an update that ended without
+   reopening them, MAR keeps the count recorded then, so a later check still
+   compares against it. New requests that arrive while paused are stored and
+   replayed later.
 3. **Back up.** AWS Backup starts on-demand backups of the Aurora review history
    cluster and the `ManagementAuth` settings table together, into the lifecycle
    stack's retained `mar-preupdate-*` vault. Each recovery point is deleted by
-   AWS Backup after 30 days. Both must complete before anything changes.
-4. **Update.** MAR creates a CloudFormation change set for each stack, in order:
-   `MarAssets`, `MultiAgentReviewer`, then `MultiAgentReviewerLifecycle`. It
-   refuses the update if any change set would remove or replace a data store:
-   an Aurora cluster, DynamoDB table, S3 bucket, EFS file system, KMS key,
-   backup vault, Secrets Manager secret or the ECR image repository. Change sets then run one at a time
-   with CloudFormation's automatic rollback.
+   AWS Backup after 30 days. Both must complete before any change set runs.
+   While they run, MAR checks each change set as CloudFormation finishes it and
+   refuses the update if one would remove or replace a data store: an Aurora
+   cluster, DynamoDB table, S3 bucket, EFS file system, KMS key, backup vault,
+   Secrets Manager secret or the ECR image repository. Back up finishes only
+   once Prepare has recorded all three change sets, CloudFormation has
+   finished each and all three passed this check, so a refusal comes before
+   or during Back up, before any stack changes. Then, because reviews are
+   already paused, Back up waits for the image job if it is still running,
+   and fails the update at the 15-minute limit. Step Functions then tries to
+   stop the job, which AWS documents as best effort, and the CodeBuild project
+   runs one build at a time: before starting the update again, check in
+   CodeBuild that the latest build of project `MultiAgentReviewerLifecycle`
+   has ended, and stop it there if it has not.
+4. **Update.** Once the images are prepared and both backups are complete, the
+   change sets run one at a time (MAR also refuses to start one unless the
+   image job is recorded as done), in order: `MarAssets`, `MultiAgentReviewer`,
+   then `MultiAgentReviewerLifecycle`, with CloudFormation's automatic
+   rollback. MAR records each stack update as started before it starts it.
 5. **Check.** The update page, review dashboard and webhook must respond, and
    the saved review count must equal the count recorded after pausing. While
    the review history database is resuming or unavailable, which resolves on
-   its own, Pause, Check, Resume and the failure step wait for it; other
+   its own, Back up, Check, Resume and the failure step wait for it; other
    database errors, such as a statement timeout, fail the step. So that an
    update cannot stay running forever, the workflow stops after 4 hours, far
    longer than a normal update. That deadline can stop any step, including
@@ -74,7 +93,52 @@ and checks progress every 10 seconds.
 6. **Resume.** Reviews reopen by the rule in
    [When something fails](#when-something-fails). The binding records the new
    release only when all three stacks report its `ReleaseID`, and stored
-   requests are replayed.
+   requests are replayed. A stack that had nothing to change keeps its unused
+   change set until the update ends; MAR then deletes it.
+
+### How the update waits
+
+A step that waits on AWS does not poll on a fixed interval. It parks the
+workflow on a Step Functions task token, and the lifecycle stack's Failure
+function, which receives these EventBridge events, ends the wait:
+
+- CloudFormation stack status changes of the three stacks (Update, and the
+  failure step waiting for a stack to settle);
+- AWS Backup job state changes in the `mar-preupdate-*` vault (Back up);
+- RDS events of the review history database, such as its resume from
+  auto-pause (Pause reviews, Back up, Check, Resume and the failure step);
+- the image job's success, recorded by the workflow (Back up waiting for the
+  images);
+- ended review tasks and review workflows (Pause reviews): ECS task stops in
+  the application's cluster and Step Functions execution ends of the
+  application's state machines, the same events that already record their
+  receipts.
+
+The image job uses Step Functions' CodeBuild integration, which waits for the
+build itself. An event can be lost or arrive before the workflow waits, so
+each event and each step, before it looks at AWS, increments a counter in the
+lifecycle table, and a wait parks only if the counter is still its step's. An
+event since the step looked therefore ends the wait at once, and a wait whose
+step was overtaken, such as one still in flight from a stopped branch, cannot
+displace the current wait. Each wait also has a safety re-check after 2
+minutes: the step looks at AWS again and waits again. AWS documents AWS
+Backup's, RDS's and Step Functions' events as best effort, so a late event can
+delay a step by up to that re-check. Two things send no event and are
+re-checked sooner: a change set still being planned (every 30 seconds) and a
+review's Lambda invocation still saving (every 15 seconds). Lambda reports no
+invocation end to EventBridge; the writer record's deletion could reach the
+Failure function through a DynamoDB stream, but the installed deployment role
+may create event source mappings only for application functions. Before
+Update starts a stack, a re-check never comes later than the 15-minute limit.
+If DynamoDB or Step Functions fails while a step updates the counter, while a
+wait parks or while an event ends it, MAR logs the error and the wait ends at
+its safety re-check instead of failing the update; the step itself, including
+the failure step, still runs.
+
+While a stack updates, MAR also starts resuming an auto-paused review history
+database. Starting the resume early usually spares the application stack's
+history reader and Check that wait; if the database is still resuming, Check
+waits for it as described above.
 
 ### How the update stack updates itself
 
@@ -83,7 +147,10 @@ lifecycle template. Its Lambda functions run the release's management image
 from the private repository, selected by the `ControllerDigest` parameter. A new
 digest publishes a new Lambda version and moves each function's `active` alias
 to it; the workflow and event rules call `active`, so the following steps run the
-new code. The Check step confirms the lifecycle stack reached the release too.
+new code. A running workflow keeps the definition it started with, so the new
+code must also serve the installed release's workflow: its steps, their
+inputs and outputs, and the waiter record in the lifecycle table stay
+compatible. The Check step confirms the lifecycle stack reached the release too.
 
 Every change set runs under the lifecycle stack's deployment role, and because
 that stack is updated last, the assets and application stacks change under the
@@ -100,14 +167,55 @@ count must still equal it. Otherwise reviews stay paused, the page names the
 failed check and offers **Run checks again**, which reopens reviews when the
 checks pass and records the new release only if every stack is at it.
 
-- **Before Update** (Prepare, Pause reviews or Back up): the page shows what
-  failed, reviews reopen by that rule, and **Start update** tries again. If 15
-  minutes have passed since the update started at any point before Update
-  plans its change sets (for example, a review is still running), the update
+- **Before Update** (Prepare, Pause reviews or Back up, including a refused
+  change set): the page shows what failed, reviews reopen by that rule, and
+  **Start update** tries again. Failure handling finds this attempt's change
+  sets on all three stacks by name, recorded or not, and deletes them.
+  CloudFormation cannot delete a change set while creating it and sends no
+  event when it finishes. So while any of them is still being created, or its
+  status cannot be read, no part of MAR finishes the failed update, and
+  reviews stay paused; a change set that does not exist counts as finished.
+  The workflow's failure step checks again every 30 seconds. When the
+  update's execution ends, however it ended, the lifecycle stack's Failure
+  function, run by the execution's Step Functions status event, checks every
+  5 seconds until it can finish or the 5-minute limit below has passed; if
+  it still cannot finish, it returns an error so that Lambda runs it again,
+  at most twice (about 1 and 2 minutes later). Each load of the update page
+  also checks once, from a minute after failure handling first found such a
+  change set. Meanwhile the
+  page says the update is waiting for CloudFormation. Once every change set
+  is created or gone, MAR deletes them and finishes the update by the rule
+  above. This keeps reviews paused at most about 5 minutes longer:
+  CloudFormation created all three change sets in about 83 seconds in a
+  measured update, and 5 minutes after failure handling first finds such a
+  change set, it finishes the update anyway, by the same rule, and the page
+  names the change set to delete by hand from any of the three stacks where
+  it remains. A change set left this way is not run by MAR: each attempt
+  uses new change set names. If the Failure function's runs all fail for
+  another reason, such as DynamoDB being unavailable, and the update page
+  still shows the update as running, the next load of the page continues the
+  handling. Once the page shows the update as failed, loading it does not look
+  for change sets again; delete any `mar-*` change set left on a MAR stack by
+  hand. While failure handling waits, no other step of the failed update
+  runs. If 15 minutes
+  have passed since the update started at any point before Update starts the
+  first stack update (for example, a review is still running), the update
   stops this way, and the page names what it was waiting for. Pause does not
-  close admission and Back up does not start backups after that point; backups
-  already started expire on their own after 30 days. The CodeBuild job may
-  wait at most 5 minutes in CodeBuild's queue and run at most 15 minutes.
+  close admission, Back up does not start backups and Update does not start a
+  stack after that point; backups already started expire on their own after
+  30 days. AWS Backup runs one backup or copy job per resource at a time, so
+  an attempt started while the previous attempt's backups still run has to
+  wait for them. AWS documents that such a job can fail with "Backup job failed
+  because there was a running job for the same resource" or wait to start; it
+  does not say which applies to Aurora or DynamoDB. In either case the page
+  says so, and the update can be started again once the earlier backups
+  finish (the AWS Backup console lists them under Jobs). The CodeBuild job
+  may wait at most 5 minutes in CodeBuild's queue and run at most 15 minutes;
+  because reviews are paused while it runs, the update also fails if the
+  images are not ready 15 minutes after it started. Stopping the job then is
+  best effort (see Back up above). A Prepare that finishes planning after its
+  update ended and was started again deletes its own change sets once
+  CloudFormation has created them, checking for at most 5 minutes.
   **Start update** refuses while any stack is still changing from an earlier
   update, saying so; start it again once CloudFormation finishes.
 - **During Update**: a stack whose change set MAR runs is updated only when
@@ -118,7 +226,9 @@ checks pass and records the new release only if every stack is at it.
   failure handling, Check and Resume use this. When Update refuses or fails,
   MAR deletes this attempt's change sets from all three stacks by name at
   once and again after every stack settles, then decides from the stacks
-  themselves, not from its saved progress. A change set it cannot delete is
+  themselves, not from its saved progress. As before Update, a change set
+  still being created or whose status cannot be read delays the outcome, by
+  at most about 5 minutes. A change set it cannot delete is
   logged and does not delay the outcome; it takes effect only if someone runs
   it by hand in CloudFormation, so delete any `mar-*` change set left on a MAR
   stack after a failed update. If all three are at the new version, it is
@@ -128,15 +238,21 @@ checks pass and records the new release only if every stack is at it.
   and the page says so. Starting again finishes the remaining stacks. Update has
   no time limit of its own; only the 4-hour workflow deadline can stop it, and
   if a stack is still changing then, reviews stay paused and the page says to
-  start again once the stacks finish.
+  start again once the stacks finish. Until Update records its first stack
+  update as starting, an error reading or starting a change set fails the
+  update with nothing changed. After that, a temporary CloudFormation error,
+  such as throttling, makes Update look again at its next re-check instead of
+  failing a stack update that is still running.
 - **Check**: reviews stay paused and the page names the failed check. Fix the
   problem, then choose **Run checks again**. There is no automatic rollback.
 - If the workflow stops without reaching its failure step (for example, it is
-  stopped in the AWS console), an event rule
-  records it the same way, except that the review count is compared only by the
-  workflow: with a count recorded, reviews stay paused until **Run checks
-  again** passes. When the update page loads, it also records an update whose
-  workflow never started or already ended. If the page cannot read the
+  stopped in the AWS console), an event rule records it the same way, except
+  that the review count is compared only by the workflow: with a count
+  recorded, reviews stay paused until **Run checks again** passes. The same
+  rule's function, and the update page, finish it only once CloudFormation
+  has finished creating the attempt's change sets, as described under Before
+  Update, then delete them. When the update page loads, it also records an
+  update whose workflow never started or already ended. If the page cannot read the
   workflow's status, it says so and names the execution; reviews stay as they
   are until the status can be read.
 
@@ -223,6 +339,12 @@ at public CloudFront HTTPS artifact URLs; see
 `cmd/package-browser-release` copies the exact worker used to compute the
 prepared image pins and writes its manifest. Installer interface 5 is unchanged.
 
-Local tests cover the step order, failure handling, data-store refusal, catalog
-checks, the update page and the synthesized templates. Only an update in AWS
-confirms CloudFormation, CodeBuild and AWS Backup behavior.
+Local tests cover the step order, the parallel start, the event waits and
+their re-checks, failure handling, data-store refusal, catalog checks, the
+update page and the synthesized templates. Documented sample events in
+`internal/lifecycleruntime/testdata/events` are routed by the Failure
+function's tests and matched against the synthesized rules by the CDK tests,
+including other stacks', vaults', databases', workflows' and clusters' events
+that no rule may deliver. Only an update in AWS confirms
+CloudFormation, CodeBuild, AWS Backup and EventBridge behavior, including how
+late AWS delivers each event.

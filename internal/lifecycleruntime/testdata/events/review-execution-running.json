@@ -1,0 +1,28 @@
+{
+ "version": "0",
+ "id": "315c1398-40ff-a850-213b-158f73e60175",
+ "detail-type": "Step Functions Execution Status Change",
+ "source": "aws.states",
+ "account": "111122223333",
+ "time": "2026-11-16T22:14:27Z",
+ "region": "us-east-1",
+ "resources": [
+  "arn:aws:states:us-east-1:111122223333:execution:ReviewMachine49B6703C-KWqtZWDlHY0m:q9r8s7t6"
+ ],
+ "detail": {
+  "executionArn": "arn:aws:states:us-east-1:111122223333:execution:ReviewMachine49B6703C-KWqtZWDlHY0m:q9r8s7t6",
+  "stateMachineArn": "arn:aws:states:us-east-1:111122223333:stateMachine:ReviewMachine49B6703C-KWqtZWDlHY0m",
+  "name": "q9r8s7t6",
+  "status": "RUNNING",
+  "startDate": 1763331014754,
+  "stopDate": 1763331267382,
+  "input": "{}",
+  "inputDetails": {
+   "included": true
+  },
+  "output": null,
+  "outputDetails": null,
+  "redriveCount": 0,
+  "redriveStatus": "NOT_REDRIVABLE"
+ }
+}

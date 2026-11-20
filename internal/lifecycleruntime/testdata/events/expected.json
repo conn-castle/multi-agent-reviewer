@@ -1,0 +1,78 @@
+{
+ "stack-application-updated": {
+  "rule": "UpdateStackEvents",
+  "action": "wake"
+ },
+ "stack-assets-rolled-back": {
+  "rule": "UpdateStackEvents",
+  "action": "wake"
+ },
+ "stack-lifecycle-updating": {
+  "rule": "UpdateStackEvents",
+  "action": "wake"
+ },
+ "backup-history-completed": {
+  "rule": "UpdateBackupEvents",
+  "action": "wake"
+ },
+ "backup-settings-failed": {
+  "rule": "UpdateBackupEvents",
+  "action": "wake"
+ },
+ "history-cluster-resumed": {
+  "rule": "UpdateHistoryEvents",
+  "action": "wake"
+ },
+ "history-writer-resumed": {
+  "rule": "UpdateHistoryEvents",
+  "action": "wake"
+ },
+ "review-execution-succeeded": {
+  "rule": "NativeExecutionReceipts",
+  "action": "native+wake"
+ },
+ "connection-execution-failed": {
+  "rule": "NativeExecutionReceipts",
+  "action": "native+wake"
+ },
+ "review-task-stopped": {
+  "rule": "NativeTaskReceipts",
+  "action": "native+wake"
+ },
+ "update-execution-aborted": {
+  "rule": "NativeExecutionReceipts",
+  "action": "interrupted"
+ },
+ "stack-setup-updated": {
+  "rule": null,
+  "action": null
+ },
+ "stack-other-updated": {
+  "rule": null,
+  "action": null
+ },
+ "backup-other-vault-completed": {
+  "rule": null,
+  "action": null
+ },
+ "restore-instance-deleted": {
+  "rule": null,
+  "action": null
+ },
+ "review-execution-running": {
+  "rule": null,
+  "action": null
+ },
+ "other-execution-succeeded": {
+  "rule": null,
+  "action": null
+ },
+ "review-task-running": {
+  "rule": null,
+  "action": null
+ },
+ "other-cluster-task-stopped": {
+  "rule": null,
+  "action": null
+ }
+}

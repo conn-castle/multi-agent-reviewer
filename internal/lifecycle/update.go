@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/backup"
 	bt "github.com/aws/aws-sdk-go-v2/service/backup/types"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
@@ -44,6 +46,22 @@ const (
 	// launchGrace is longer than the page Lambda's 30-second timeout, so a
 	// launch still in flight is never taken for one that never started.
 	launchGrace = time.Minute
+	// Waits end on AWS events (see Waiter). recheck is each wait's safety
+	// re-check, for an event that is lost or arrives late; it is not how
+	// progress is normally noticed.
+	recheck = 2 * time.Minute
+	// CloudFormation sends no event when it finishes planning a change set,
+	// and a Lambda writer sends none when its invocation ends, so those two
+	// waits re-check sooner. Both normally last seconds to a minute or two.
+	// (Lambda reports no invocation end to EventBridge. The writer row's
+	// deletion could reach the Failure function through a DynamoDB stream,
+	// but the installed deployment role may create event source mappings
+	// only for application functions.)
+	planRecheck   = 30 * time.Second
+	writerRecheck = 15 * time.Second
+	// Prepare runs beside Pause and Back up, so a step's save can lose to the
+	// other's; the step then runs again from the saved state.
+	staleRetries = 5
 )
 
 type controlStore interface {
@@ -70,9 +88,10 @@ type Updater struct {
 	Store   controlStore
 	Stacks  StackAPI
 	Backups BackupAPI
-	// Drain reports whether every admitted review has ended; Writers counts
-	// registered writers after the writer gate closes.
-	Drain   func(context.Context) (bool, error)
+	// Drain reports whether every admitted review has ended and, if not,
+	// whether one it waits for is a Lambda writer, whose end sends no event.
+	// Writers counts registered writers after the writer gate closes.
+	Drain   func(context.Context) (done, untracked bool, err error)
 	Writers func(context.Context) (int, error)
 	// Reviews counts review_runs rows; History returns the Aurora cluster ARN.
 	Reviews                           func(context.Context) (int64, error)
@@ -82,13 +101,21 @@ type Updater struct {
 	Health                            func(ctx context.Context, url string) error
 	Now                               func() time.Time
 	Vault, BackupRole, DeploymentRole string
+	// Signals and Tasks connect AWS events to the workflow's waits.
+	Signals Waiter
+	Tasks   TaskAPI
 }
 
+// StepInput is one call from the update workflow. Step "wait" parks Token
+// until the next AWS event (see Waiter); Seq is the event counter the step
+// before it read.
 type StepInput struct {
 	Operation string     `json:"operation"`
 	Execution string     `json:"execution"`
 	Step      string     `json:"step"`
 	Error     *StepError `json:"error,omitempty"`
+	Token     string     `json:"token,omitempty"`
+	Seq       int64      `json:"seq,omitempty"`
 }
 
 // StepError is the Step Functions Catch output for a failed state.
@@ -97,8 +124,14 @@ type StepError struct {
 	Cause string `json:"Cause"`
 }
 
+// StepOutput tells the workflow whether the step finished. If not, the
+// workflow waits for the next AWS event, or at most Wait seconds; Seq is the
+// event counter read before the step looked at AWS. Workflows of earlier
+// releases read only Done and call the step again after 10 seconds.
 type StepOutput struct {
 	Done  bool            `json:"done"`
+	Wait  int64           `json:"wait"`
+	Seq   int64           `json:"seq"`
 	Build []BuildVariable `json:"build,omitempty"`
 }
 
@@ -119,6 +152,10 @@ func (u Updater) now() time.Time {
 // Worker is the step Lambda's handler. Step Functions shows its error text on
 // the update page, so only SafeDiagnostic text leaves it.
 func (u Updater) Worker(ctx context.Context, in StepInput) (StepOutput, error) {
+	if in.Step == "wait" {
+		// A wait's own failure is authored text; its output is not used.
+		return StepOutput{}, u.wait(ctx, in)
+	}
 	out, e := u.Step(ctx, in)
 	if e != nil {
 		return out, errors.New(SafeDiagnostic(e))
@@ -126,68 +163,144 @@ func (u Updater) Worker(ctx context.Context, in StepInput) (StepOutput, error) {
 	return out, nil
 }
 
-// Step runs one invocation of one step. Done false means "poll again".
+// Step runs one invocation of one step. Done false means "wait, then call
+// again": for the next AWS event, or at most out.Wait seconds.
 func (u Updater) Step(ctx context.Context, in StepInput) (StepOutput, error) {
+	// Counted before looking at AWS, so an event during this call ends the
+	// wait that follows (see Waiter). If the count cannot be updated, the step
+	// still runs, including the failure step, which has no error handling of
+	// its own; seq stays 0, so its wait ends only at its safety re-check.
+	var seq int64
+	if u.Signals != nil {
+		var e error
+		if seq, e = u.Signals.Look(ctx); e != nil {
+			slog.ErrorContext(ctx, "lifecycle_look_failed", "operation", in.Operation, "step", in.Step, "reason", "could not read the update's events: "+SafeDiagnostic(e))
+			seq = 0
+		}
+	}
+	var out StepOutput
+	var e error
+	for range staleRetries {
+		if out, e = u.step(ctx, in); !errors.Is(e, ErrStale) {
+			break
+		}
+	}
+	if errors.Is(e, ErrStale) {
+		e = errors.New(e.Error()) // authored text for the page
+	}
+	if e != nil {
+		if in.Step == "prepare" || in.Step == "prepared" || in.Step == "images" {
+			e = fmt.Errorf("%s failed: %s", StepLabels[0], SafeDiagnostic(e))
+		}
+		return out, e
+	}
+	out.Seq = seq
+	if !out.Done && out.Wait <= 0 {
+		out.Wait = int64(recheck / time.Second)
+	}
+	return out, nil
+}
+
+func (u Updater) step(ctx context.Context, in StepInput) (StepOutput, error) {
 	st, e := u.Store.Read(ctx)
 	if e != nil {
 		return StepOutput{}, fmt.Errorf("could not read the update's progress: %s", SafeDiagnostic(e))
 	}
 	if st.Operation == nil || st.Operation.ID != in.Operation || st.Operation.Execution != in.Execution {
+		if in.Step == "prepare" {
+			// Prepare may have planned after its update ended and another
+			// attempt or update replaced it. No other step or failure handling
+			// knows that attempt any more, so Prepare deletes its change sets.
+			if gone, ok := executionOperation(in); ok && (st.Operation == nil || st.Operation.ID != gone.ID || st.Operation.Attempt != gone.Attempt) {
+				_ = u.discardSettled(ctx, st.Binding, &gone) // it logs what it could not delete
+			}
+		}
 		return StepOutput{}, errors.New("this workflow execution does not own the current update")
 	}
 	next := st
-	o := *st.Operation
+	o := st.Operation.clone()
 	next.Operation = &o
 	if in.Step == "fail" {
-		return u.fail(ctx, st, next, failureMessage(o.Step, in.Error), true)
+		return u.fail(ctx, st, next, failureMessage(o, in.Error), true)
 	}
-	if o.Phase != "running" {
-		return StepOutput{}, fmt.Errorf("the update is %s; the %s step will not run", o.Phase, in.Step)
+	// Failure handling that waits for this attempt's change sets (Cleanup)
+	// keeps the phase running, but the update has failed: a step still in
+	// flight from the stopped Parallel branch must not continue. Failure
+	// handling itself deletes any change set Prepare creates meanwhile.
+	if failing := !o.Cleanup.IsZero(); o.Phase != "running" || failing {
+		phase := o.Phase
+		if failing {
+			phase = "failing"
+		} else if in.Step == "prepare" {
+			// Prepare may have planned while another step failed the update,
+			// after the failure step deleted this attempt's change sets.
+			_ = u.discardSettled(ctx, st.Binding, &o) // it logs what it could not delete
+		}
+		return StepOutput{}, fmt.Errorf("the update is %s; the %s step will not run", phase, in.Step)
 	}
-	index := slices.Index(Steps, in.Step)
-	if index < 0 {
+	if in.Step == "prepare" || in.Step == "prepared" || in.Step == "images" {
+		// Prepare runs beside Pause and Back up and never moves the update's
+		// step; the workflow starts Update only after Prepare's job succeeded.
+		if !slices.Contains(Steps[:3], o.Step) {
+			return StepOutput{}, fmt.Errorf("the Prepare step cannot run during the %s step", stepLabel(o.Step))
+		}
+	} else if index := slices.Index(Steps, in.Step); index < 1 {
 		return StepOutput{}, fmt.Errorf("unknown update step %q", in.Step)
-	}
-	if o.Step != in.Step {
-		if index == 0 || o.Step != Steps[index-1] || !finished(o, o.Step) {
-			return StepOutput{}, fmt.Errorf("the %s step cannot start before the %s step finishes", in.Step, Steps[max(index-1, 0)])
+	} else if o.Step != in.Step {
+		if o.Step != Steps[index-1] || !finished(o, o.Step) {
+			return StepOutput{}, fmt.Errorf("the %s step cannot start before the %s step finishes", in.Step, Steps[index-1])
 		}
 		// Record the new step first, so a failure is handled as this step's.
 		o.Step, o.Updated = in.Step, u.now()
-		if _, e = u.save(ctx, st, next); e != nil {
+		if _, e := u.save(ctx, st, next); e != nil {
 			return StepOutput{}, e
 		}
-		return u.Step(ctx, in)
+		return u.step(ctx, in)
 	}
 	o.Updated = u.now()
+	var out StepOutput
 	switch in.Step {
-	case "prepare":
-		return u.prepare(ctx, st, o)
-	case "pause":
-		return u.pause(ctx, st, next)
-	case "backup":
-		return u.backup(ctx, st, next)
-	case "apply":
-		out, e := u.apply(ctx, st, next)
-		if e != nil { // a refused or failed plan cannot be executed later
-			u.discard(ctx, st.Binding, &o)
+	case "prepared":
+		o.Prepared = true
+		if _, e = u.save(ctx, st, next); e == nil && u.Signals != nil {
+			// Back up's branch may be waiting for the images. If it cannot be
+			// woken, its wait's safety re-check finds Prepared saved.
+			if w := u.Wake(ctx); w != nil {
+				slog.ErrorContext(ctx, "lifecycle_wake_failed", "operation", o.ID, "reason", SafeDiagnostic(w))
+			}
 		}
-		return out, e
+		out.Done = e == nil
+	case "images":
+		out, e = u.images(&o)
+	case "prepare":
+		out, e = u.prepare(ctx, st, next)
+	case "pause":
+		out, e = u.pause(ctx, st, next)
+	case "backup":
+		out, e = u.backup(ctx, st, next)
+	case "apply":
+		out, e = u.apply(ctx, st, next)
 	case "check":
 		return u.check(ctx, st, next)
 	default:
 		return u.resume(ctx, st, next)
 	}
+	if e != nil && !errors.Is(e, ErrStale) && in.Step != "prepared" {
+		// A failed step ends the update, so none of its change sets may stay
+		// executable.
+		u.discard(ctx, st.Binding, &o)
+	}
+	return out, e
 }
 
 func finished(o Operation, step string) bool {
 	switch step {
 	case "prepare":
-		return true // the workflow only continues after the CodeBuild job succeeds
+		return true // Prepare runs beside Pause; the workflow joins them before Update
 	case "pause":
-		return o.Reviews != nil
+		return o.Quiesced
 	case "backup":
-		if len(o.Backups) != 2 {
+		if len(o.Backups) != 2 || o.Reviews == nil {
 			return false
 		}
 		for _, job := range o.Backups {
@@ -213,22 +326,70 @@ func finished(o Operation, step string) bool {
 }
 
 func (u Updater) save(ctx context.Context, before, after State) (StepOutput, error) {
-	if e := u.Store.Save(ctx, before, after); e != nil {
+	if e := u.Store.Save(ctx, before, after); errors.Is(e, ErrStale) {
+		return StepOutput{}, fmt.Errorf("could not save the update's progress: %w", ErrStale)
+	} else if e != nil {
 		return StepOutput{}, fmt.Errorf("could not save the update's progress: %s", SafeDiagnostic(e))
 	}
 	return StepOutput{}, nil
 }
 
-// prepare re-verifies the accepted release and hands image preparation to the
-// CodeBuild job, which runs the target release's worker.
-func (u Updater) prepare(ctx context.Context, st State, o Operation) (StepOutput, error) {
-	if e := u.late(&o, "The update workflow had not started preparing the new version", "later"); e != nil {
+// commit saves next and continues from it within the same invocation.
+func (u Updater) commit(ctx context.Context, st, next State) (State, State, error) {
+	if _, e := u.save(ctx, st, next); e != nil {
+		return st, next, e
+	}
+	next.Revision = st.Revision + 1
+	after := next
+	o := next.Operation.clone()
+	after.Operation = &o
+	return next, after, nil
+}
+
+// clone copies o so that changing the copy's backups and change sets leaves
+// o as it was read.
+func (o *Operation) clone() Operation {
+	c := *o
+	c.Changes = slices.Clone(o.Changes)
+	c.Backups = maps.Clone(o.Backups)
+	return c
+}
+
+// waiting is a step that is not done yet. Before Update changes anything, the
+// re-check comes no later than the 15-minute limit, so the limit is enforced
+// even when no event arrives.
+func (u Updater) waiting(o *Operation, d time.Duration) StepOutput {
+	if !started(o) {
+		if left := waitLimit - u.now().Sub(o.Created) + time.Second; left < d {
+			d = left
+		}
+	}
+	return later(d)
+}
+
+// later is a step that is not done yet and has no time limit of its own.
+func later(d time.Duration) StepOutput {
+	return StepOutput{Wait: max(1, int64((d+time.Second-1)/time.Second))}
+}
+
+// started reports whether Update has started changing a stack.
+func started(o *Operation) bool {
+	return slices.ContainsFunc(o.Changes, func(c StackChange) bool { return c.State == "executing" || c.State == "updated" })
+}
+
+// prepare re-verifies the accepted release, plans the three stack updates
+// (planning changes nothing) and hands image preparation to the CodeBuild job,
+// which runs the target release's worker.
+func (u Updater) prepare(ctx context.Context, st, next State) (StepOutput, error) {
+	o := next.Operation
+	if e := u.late(o, "The update workflow had not started preparing the new version", "later"); e != nil {
 		return StepOutput{}, e
 	}
 	if e := o.Target.Compatible(st.Binding.Schema); e != nil {
 		return StepOutput{}, e
 	}
-	if _, e := u.Release(ctx, o.Target); e != nil {
+	bundle, e := u.Release(ctx, o.Target)
+	if e != nil {
 		return StepOutput{}, fmt.Errorf("could not read release %s: %s", o.Target.Version, SafeDiagnostic(e))
 	}
 	assets, e := u.stack(ctx, st.Binding.AssetsStack)
@@ -238,6 +399,14 @@ func (u Updater) prepare(ctx context.Context, st State, o Operation) (StepOutput
 	repository := outputs(assets)["RepositoryUri"]
 	if repository == "" {
 		return StepOutput{}, errors.New("the MarAssets stack has no RepositoryUri output")
+	}
+	if len(o.Changes) == 0 {
+		if e = u.plan(ctx, bundle, st, o); e != nil {
+			return StepOutput{}, e
+		}
+		if _, e = u.save(ctx, st, next); e != nil {
+			return StepOutput{}, e
+		}
 	}
 	vars := [][2]string{
 		{"MAR_RELEASE_URL", o.Target.Release.URL}, {"MAR_RELEASE_SHA256", o.Target.Release.SHA256}, {"MAR_RELEASE_BYTES", strconv.FormatInt(o.Target.Release.Bytes, 10)},
@@ -251,54 +420,132 @@ func (u Updater) prepare(ctx context.Context, st State, o Operation) (StepOutput
 	return out, nil
 }
 
+// planned records the plans CloudFormation has finished. It reports whether
+// one is still being planned and whether a state changed; a plan that would
+// remove or replace a data store is an error.
+func (u Updater) planned(ctx context.Context, o *Operation) (pending, changed bool, err error) {
+	for i, c := range o.Changes {
+		if c.State != "planning" {
+			continue
+		}
+		state, e := u.inspect(ctx, c, o)
+		if e != nil {
+			return false, false, e
+		}
+		if state == "" {
+			pending = true
+			continue
+		}
+		o.Changes[i].State, changed = state, true
+	}
+	return pending, changed, nil
+}
+
+// updateFailed labels a planning failure found while Pause or Back up runs,
+// so the page names Update rather than the step that noticed it.
+func updateFailed(e error) error {
+	return fmt.Errorf("%s failed: %s", StepLabels[3], SafeDiagnostic(e))
+}
+
 // pause closes review admission, waits for admitted work to end, closes the
-// writer gate and records the review count that Check compares against.
+// writer gate and records the review count that Check compares against. It
+// goes as far as it can in one call. If the review history database is still
+// resuming, the count is recorded during Back up instead of waiting here.
 func (u Updater) pause(ctx context.Context, st, next State) (StepOutput, error) {
 	o := next.Operation
-	if st.AdmissionOpen {
+	planning, changed, e := u.planned(ctx, o)
+	if e != nil {
+		return StepOutput{}, updateFailed(e)
+	}
+	if next.AdmissionOpen {
 		if e := u.late(o, "Pausing reviews had not started", "later"); e != nil {
 			return StepOutput{}, e
 		}
 		next.AdmissionOpen = false
 		next.AdmissionEpoch++
-		return u.save(ctx, st, next)
+		if st, next, e = u.commit(ctx, st, next); e != nil {
+			return StepOutput{}, e
+		}
+		o, changed = next.Operation, false
 	}
-	done, e := u.Drain(ctx)
+	wait := func(d time.Duration) (StepOutput, error) {
+		if planning {
+			d = min(d, planRecheck)
+		}
+		if changed {
+			if _, e := u.save(ctx, st, next); e != nil {
+				return StepOutput{}, e
+			}
+		}
+		return u.waiting(o, d), nil
+	}
+	done, untracked, e := u.Drain(ctx)
 	if e != nil {
 		return StepOutput{}, fmt.Errorf("could not check for running reviews: %s", SafeDiagnostic(e))
 	}
 	if !done {
-		return StepOutput{}, u.late(o, "A review was still running", "when no review is running")
+		if e := u.late(o, "A review was still running", "when no review is running"); e != nil {
+			return StepOutput{}, e
+		}
+		// Review workflows and tasks end with the Step Functions and ECS
+		// events that the NativeExecutionReceipts and NativeTaskReceipts
+		// rules deliver to the Failure function, which then ends this wait.
+		// Only a Lambda writer's end sends no event.
+		return wait(map[bool]time.Duration{false: recheck, true: writerRecheck}[untracked])
 	}
-	if st.WritersOpen {
+	if next.WritersOpen {
 		next.WritersOpen = false
-		return u.save(ctx, st, next)
+		if st, next, e = u.commit(ctx, st, next); e != nil {
+			return StepOutput{}, e
+		}
+		o, changed = next.Operation, false
 	}
 	writers, e := u.Writers(ctx)
 	if e != nil {
 		return StepOutput{}, fmt.Errorf("could not check for running reviews: %s", SafeDiagnostic(e))
 	}
 	if writers > 0 {
-		return StepOutput{}, u.late(o, "A review was still saving its results", "when no review is running")
+		// Only Lambda writers can be here: review workflows and tasks
+		// register through the admission gate, closed before Drain.
+		if e := u.late(o, "A review was still saving its results", "when no review is running"); e != nil {
+			return StepOutput{}, e
+		}
+		return wait(writerRecheck)
 	}
 	if o.Reviews == nil {
+		// This also wakes an auto-paused database for Back up's count.
 		count, e := u.Reviews(ctx)
-		if resuming(e) {
-			return StepOutput{}, u.late(o, "The review history database was still resuming or unavailable", "later")
-		}
-		if e != nil {
+		if e != nil && !resuming(e) {
 			return StepOutput{}, fmt.Errorf("could not count saved reviews: %s", SafeDiagnostic(e))
 		}
-		o.Reviews = &count
+		if e == nil {
+			o.Reviews = &count
+		}
 	}
+	o.Quiesced = true
 	_, e = u.save(ctx, st, next)
 	return StepOutput{Done: e == nil}, e
 }
 
 // backup starts AWS Backup jobs for review history and the settings table
-// together; AWS deletes each recovery point after 30 days.
+// together; AWS deletes each recovery point after 30 days. Back up finishes
+// when both are complete and the review count is recorded. Plans that
+// CloudFormation finishes meanwhile are checked as they finish.
 func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error) {
 	o := next.Operation
+	planning, changed, e := u.planned(ctx, o)
+	if e != nil {
+		return StepOutput{}, updateFailed(e)
+	}
+	if o.Reviews == nil {
+		count, e := u.Reviews(ctx)
+		if e != nil && !resuming(e) {
+			return StepOutput{}, fmt.Errorf("could not count saved reviews: %s", SafeDiagnostic(e))
+		}
+		if e == nil {
+			o.Reviews, changed = &count, true
+		}
+	}
 	if len(o.Backups) == 0 {
 		if e := u.late(o, "The backups had not started", "later"); e != nil {
 			return StepOutput{}, e
@@ -313,6 +560,13 @@ func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error)
 		}
 		o.Backups = map[string]BackupJob{}
 		for _, kind := range []string{"aurora", "dynamodb"} {
+			// Prepare runs beside Back up, so its failure can end the update
+			// while a backup is being started. Each launch first checks that
+			// the update still runs, which narrows the time in which a failed
+			// attempt can start one to a single request.
+			if e := u.owned(ctx, o); e != nil {
+				return StepOutput{}, fmt.Errorf("the %s backup was not started: %s", backupLabel(kind), SafeDiagnostic(e))
+			}
 			out, e := u.Backups.StartBackupJob(ctx, &backup.StartBackupJobInput{
 				BackupVaultName:  aws.String(u.Vault),
 				IamRoleArn:       aws.String(u.BackupRole),
@@ -328,10 +582,16 @@ func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error)
 			}
 			o.Backups[kind] = BackupJob{Job: aws.ToString(out.BackupJobId), State: string(bt.BackupJobStateCreated)}
 		}
-		return u.save(ctx, st, next)
+		if st, next, e = u.commit(ctx, st, next); e != nil {
+			return StepOutput{}, e
+		}
+		o, changed = next.Operation, false
 	}
-	complete := true
+	complete, queued := true, false
 	for kind, job := range o.Backups {
+		if job.State == string(bt.BackupJobStateCompleted) {
+			continue
+		}
 		out, e := u.Backups.DescribeBackupJob(ctx, &backup.DescribeBackupJobInput{BackupJobId: aws.String(job.Job)})
 		if e != nil {
 			return StepOutput{}, fmt.Errorf("could not read the %s backup: %s", backupLabel(kind), SafeDiagnostic(e))
@@ -342,19 +602,82 @@ func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error)
 		switch out.State {
 		case bt.BackupJobStateCompleted:
 			job.State, job.RecoveryPoint = string(out.State), aws.ToString(out.RecoveryPointArn)
-			o.Backups[kind] = job
-		case bt.BackupJobStateCreated, bt.BackupJobStatePending, bt.BackupJobStateRunning:
+			o.Backups[kind], changed = job, true
+		case bt.BackupJobStateCreated, bt.BackupJobStatePending:
+			complete, queued = false, true
+		case bt.BackupJobStateRunning:
 			complete = false
 		default:
 			slog.ErrorContext(ctx, "lifecycle_backup_failed", "operation", o.ID, "kind", kind, "job", job.Job, "state", out.State, "status_message", aws.ToString(out.StatusMessage))
+			// AWS Backup's documented reason when a job meets another job of
+			// the same resource, such as one from an earlier attempt.
+			if strings.Contains(aws.ToString(out.StatusMessage), "running job for the same resource") {
+				return StepOutput{}, fmt.Errorf("the %s backup ended %s because AWS Backup was still running another backup of the same resource, such as one from an earlier attempt (AWS Backup job %s). AWS Backup runs one backup of a resource at a time. %s Start the update again once that backup finishes; the AWS Backup console lists it under Jobs", backupLabel(kind), out.State, job.Job, unchanged(o))
+			}
 			return StepOutput{}, fmt.Errorf("the %s backup ended %s (AWS Backup job %s). %s", backupLabel(kind), out.State, job.Job, unchanged(o))
 		}
 	}
-	if !complete {
-		return StepOutput{}, u.late(o, "The backups were still running", "later")
+	// Back up finishes only once Prepare, which runs beside it, has recorded
+	// all three plans and each is checked, so a refusal comes before or during
+	// Back up, never in Update. Only this release's workflow runs this step:
+	// an earlier release's workflow runs its own code until the lifecycle
+	// stack, the last, has updated.
+	unplanned := len(o.Changes) == 0
+	if !complete || o.Reviews == nil || planning || unplanned {
+		waiting, again := "The backups were still running", "later"
+		switch {
+		case !complete && queued:
+			waiting = "The backups were still waiting to start (AWS Backup runs one backup of a resource at a time, so a backup still running from an earlier attempt can delay them)"
+			again = "once the earlier backups finish; the AWS Backup console lists them under Jobs"
+		case complete && o.Reviews == nil:
+			waiting = "The review history database was still resuming or unavailable"
+		case complete && unplanned:
+			waiting = "Prepare had not yet planned the stack updates"
+		case complete:
+			waiting = "CloudFormation was still planning the stack updates"
+		}
+		if e := u.late(o, waiting, again); e != nil {
+			return StepOutput{}, e
+		}
+		if changed {
+			if _, e := u.save(ctx, st, next); e != nil {
+				return StepOutput{}, e
+			}
+		}
+		// AWS Backup, RDS and CloudFormation events end this wait; nothing
+		// signals a plan's progress, so planning is re-checked sooner.
+		return u.waiting(o, map[bool]time.Duration{false: recheck, true: planRecheck}[planning || unplanned]), nil
 	}
-	_, e := u.save(ctx, st, next)
+	_, e = u.save(ctx, st, next)
 	return StepOutput{Done: e == nil}, e
+}
+
+// owned reports an error unless o is still the running update of the same
+// execution in the store.
+func (u Updater) owned(ctx context.Context, o *Operation) error {
+	st, e := u.Store.Read(ctx)
+	if e != nil {
+		return fmt.Errorf("could not read the update's progress: %s", SafeDiagnostic(e))
+	}
+	if c := st.Operation; c == nil || c.ID != o.ID || c.Execution != o.Execution || c.Phase != "running" || !c.Cleanup.IsZero() {
+		return errors.New("the update is no longer running")
+	}
+	return nil
+}
+
+// images is the Back up branch waiting, after both backups, for Prepare's
+// image job, which runs beside it. Reviews are paused by then, so the job
+// counts against the 15-minute limit: past it this step fails, which fails the
+// Parallel state, so Step Functions stops the job and the failure step runs.
+// The prepared step's wake ends this wait.
+func (u Updater) images(o *Operation) (StepOutput, error) {
+	if o.Prepared {
+		return StepOutput{Done: true}, nil
+	}
+	if e := u.late(o, "The new version's images were still being prepared", "later"); e != nil {
+		return StepOutput{}, e
+	}
+	return u.waiting(o, recheck), nil
 }
 
 // late stops the update before Apply changes anything once waitLimit has
@@ -388,78 +711,148 @@ func backupLabel(kind string) string {
 	return "settings (DynamoDB)"
 }
 
-// apply plans all three stacks, refuses data-store removal or replacement, then
-// executes MarAssets, MultiAgentReviewer and finally the updater's own stack.
+// apply waits for the plans Prepare made, refuses data-store removal or
+// replacement, then executes MarAssets, MultiAgentReviewer and finally the
+// updater's own stack, one at a time. Each stack's status events end its wait.
 func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) {
 	o := next.Operation
+	// Update never plans: an earlier release's workflow can still be driving
+	// this update, and it planned every stack before updating any.
 	if len(o.Changes) == 0 {
-		// The limit applies only before change sets exist; after that,
-		// CloudFormation finishing or rolling back decides the outcome.
+		return StepOutput{}, errors.New("Update failed: the stack updates were not planned. " + unchanged(o))
+	}
+	planning, changed, e := u.planned(ctx, o)
+	if e != nil {
+		return StepOutput{}, e
+	}
+	// The limit applies until a stack update is recorded as starting, which
+	// happens before it is started; after that, CloudFormation finishing or
+	// rolling back decides the outcome.
+	if !started(o) {
 		if e := u.late(o, "Updating the stacks had not started", "later"); e != nil {
 			return StepOutput{}, e
 		}
-		return u.plan(ctx, st, next)
 	}
-	for i, c := range o.Changes {
-		if c.State != "planning" {
-			continue
+	if planning {
+		if changed {
+			if _, e := u.save(ctx, st, next); e != nil {
+				return StepOutput{}, e
+			}
 		}
-		state, e := u.inspect(ctx, c)
-		if e != nil {
-			return StepOutput{}, e
-		}
-		if state == "" {
-			return StepOutput{}, nil
-		}
-		o.Changes[i].State = state
-		return u.save(ctx, st, next)
+		return u.waiting(o, planRecheck), nil
 	}
-	for i, c := range o.Changes {
+	for i := range o.Changes {
+		c := o.Changes[i]
+		recorded := false // recorded as starting by this invocation
 		switch c.State {
 		case "noop", "updated":
 			continue
 		case "ready":
-			_, e := u.Stacks.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{ChangeSetName: aws.String(c.ChangeSet), ClientRequestToken: aws.String(changeSetName(o) + "-" + c.Stack), DisableRollback: aws.Bool(false)})
-			if e != nil {
-				return StepOutput{}, fmt.Errorf("could not start the %s update: %s", c.Stack, SafeDiagnostic(e))
+			// Images before any change set runs, as both backups before
+			// Update. Earlier releases' workflows never record Prepared, but
+			// this code drives them only after the lifecycle stack, the last,
+			// has started updating, so no change set of theirs is still ready.
+			if !o.Prepared {
+				return StepOutput{}, errors.New("Update failed: the new version's images were not recorded as prepared, so no stack was updated. " + unchanged(o))
 			}
 			o.Changes[i].State = "executing"
-			return u.save(ctx, st, next)
+			if st, next, e = u.commit(ctx, st, next); e != nil {
+				return StepOutput{}, e
+			}
+			o, changed, recorded = next.Operation, false, true
+		}
+		// Before any stack update can have been requested, an error fails
+		// the update with nothing changed. After that, a temporary
+		// CloudFormation error must not turn a healthy stack update into a
+		// failure, so Apply looks again at its re-check; other errors still
+		// fail it. The workflow's 4-hour deadline bounds the re-checks.
+		first := recorded && !slices.ContainsFunc(o.Changes[:i], func(c StackChange) bool { return c.State == "updated" })
+		again := func(e error) (StepOutput, error) {
+			slog.WarnContext(ctx, "lifecycle_apply_read_retry", "operation", o.ID, "stack", c.Stack, "reason", SafeDiagnostic(e))
+			if changed {
+				if _, e := u.save(ctx, st, next); e != nil {
+					return StepOutput{}, e
+				}
+			}
+			return u.waiting(o, recheck), nil
 		}
 		change, e := u.Stacks.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{ChangeSetName: aws.String(c.ChangeSet)})
+		if e != nil && !first && temporary(e) {
+			return again(e)
+		}
 		if e != nil {
 			return StepOutput{}, fmt.Errorf("could not read the %s update: %s", c.Stack, SafeDiagnostic(e))
 		}
 		switch change.ExecutionStatus {
+		case ct.ExecutionStatusAvailable:
+			// Recorded as executing, but not yet started; the token makes a
+			// repeated start harmless. Saving that record and reading the
+			// change set take time, so the invocation that records the first
+			// stack update checks the limit again right before the request.
+			// A later invocation cannot tell an unsent request from one that
+			// CloudFormation does not report yet, so it only repeats it.
+			if first {
+				if e := u.late(o, "Updating the stacks had not started", "later"); e != nil {
+					return StepOutput{}, e
+				}
+			}
+			if _, e = u.Stacks.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{ChangeSetName: aws.String(c.ChangeSet), ClientRequestToken: aws.String(changeSetName(o) + "-" + c.Stack), DisableRollback: aws.Bool(false)}); e != nil {
+				if !first && temporary(e) {
+					return again(e)
+				}
+				return StepOutput{}, fmt.Errorf("could not start the %s update: %s", c.Stack, SafeDiagnostic(e))
+			}
+			u.wakeHistory(ctx)
 		case ct.ExecutionStatusExecuteComplete:
-			stack, e := u.stack(ctx, c.Stack)
+			out, e := u.Stacks.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(c.Stack)})
+			if e != nil && temporary(e) {
+				return again(e)
+			}
+			stack, e := stackFrom(c.Stack, out, e)
 			if e != nil {
 				return StepOutput{}, e
 			}
 			if strings.HasSuffix(string(stack.StackStatus), "_IN_PROGRESS") {
-				return StepOutput{}, nil
+				break
 			}
 			// A rolled-back change set failed, whatever ReleaseID remains.
 			if release := parameter(stack, "ReleaseID"); stack.StackStatus != ct.StackStatusUpdateComplete || release != o.Target.BundleID {
 				return StepOutput{}, fmt.Errorf("CloudFormation did not update %s: it is %s at release %s. Inspect that stack's events in CloudFormation for the cause", c.Stack, stack.StackStatus, release)
 			}
 			o.Changes[i].State = "updated"
-			return u.save(ctx, st, next)
+			if st, next, e = u.commit(ctx, st, next); e != nil {
+				return StepOutput{}, e
+			}
+			o, changed = next.Operation, false
+			continue
 		case ct.ExecutionStatusExecuteFailed, ct.ExecutionStatusObsolete, ct.ExecutionStatusUnavailable:
 			return StepOutput{}, fmt.Errorf("CloudFormation could not update %s (%s); it rolls the stack back to the previous version. Inspect that stack's events in CloudFormation for the cause", c.Stack, change.ExecutionStatus)
 		}
-		return StepOutput{}, nil
+		if changed {
+			if _, e := u.save(ctx, st, next); e != nil {
+				return StepOutput{}, e
+			}
+		}
+		// The stack's CloudFormation status events end this wait.
+		return u.waiting(o, recheck), nil
 	}
-	return StepOutput{Done: true}, nil
+	_, e = u.save(ctx, st, next)
+	return StepOutput{Done: e == nil}, e
 }
 
-// plan creates the three change sets.
-func (u Updater) plan(ctx context.Context, st, next State) (StepOutput, error) {
-	o := next.Operation
-	bundle, e := u.Release(ctx, o.Target)
-	if e != nil {
-		return StepOutput{}, fmt.Errorf("could not read release %s: %s", o.Target.Version, SafeDiagnostic(e))
+// wakeHistory starts resuming an auto-paused review history database while a
+// stack updates. Starting early usually spares the application stack's
+// history reader and Check a wait for the resume, but does not guarantee it.
+// Its result does not matter: a paused database answers that it is resuming,
+// and Check counts again.
+func (u Updater) wakeHistory(ctx context.Context) {
+	if u.Reviews != nil {
+		_, _ = u.Reviews(ctx)
 	}
+}
+
+// plan creates the three change sets in o. Creating one changes nothing.
+func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *Operation) error {
 	images := map[string]string{}
 	for _, p := range install.ImageParameters(bundle) {
 		images[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
@@ -475,38 +868,50 @@ func (u Updater) plan(ctx context.Context, st, next State) (StepOutput, error) {
 	}
 	for _, p := range plans {
 		if len(p.template) == 0 {
-			return StepOutput{}, fmt.Errorf("release %s has no %s template", o.Target.Version, p.name)
+			return fmt.Errorf("release %s has no %s template", o.Target.Version, p.name)
 		}
 		stack, e := u.stack(ctx, p.stack)
 		if e != nil {
-			return StepOutput{}, e
+			return e
 		}
 		if !slices.Contains(stable, stack.StackStatus) {
-			return StepOutput{}, fmt.Errorf("stack %s is %s; wait until CloudFormation finishes or repair it, then start the update again", aws.ToString(stack.StackName), stack.StackStatus)
+			return fmt.Errorf("stack %s is %s; wait until CloudFormation finishes or repair it, then start the update again", aws.ToString(stack.StackName), stack.StackStatus)
 		}
 		if p.name == "application" {
 			o.SchemaReceipt = outputs(stack)["LifecycleSchemaReceipt"]
 		}
 		parameters, e := changeParameters(p.template, stack.Parameters, p.values, o.Target.BundleID)
 		if e != nil {
-			return StepOutput{}, e
+			return e
+		}
+		// A step that saved meanwhile makes Prepare plan again; it keeps the
+		// change set it already created rather than request another with a
+		// new template version under the same name.
+		existing, e := u.Stacks.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(changeSetName(o))})
+		var api smithy.APIError
+		switch {
+		case e == nil:
+			o.Changes = append(o.Changes, StackChange{Stack: aws.ToString(stack.StackName), ChangeSet: aws.ToString(existing.ChangeSetId), State: "planning"})
+			continue
+		case !errors.As(e, &api) || api.ErrorCode() != "ChangeSetNotFound":
+			return fmt.Errorf("could not plan the %s update: %s", aws.ToString(stack.StackName), SafeDiagnostic(e))
 		}
 		templateURL, e := u.Template(ctx, fmt.Sprintf("operations/%s/templates/%s.json", o.ID, p.name), p.template)
 		if e != nil {
-			return StepOutput{}, fmt.Errorf("could not upload the %s template: %s", p.name, SafeDiagnostic(e))
+			return fmt.Errorf("could not upload the %s template: %s", p.name, SafeDiagnostic(e))
 		}
 		created, e := u.Stacks.CreateChangeSet(ctx, &cloudformation.CreateChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(changeSetName(o)), ClientToken: aws.String(changeSetName(o) + "-" + aws.ToString(stack.StackName)), ChangeSetType: ct.ChangeSetTypeUpdate, TemplateURL: aws.String(templateURL), Parameters: parameters, Tags: stack.Tags, Capabilities: []ct.Capability{ct.CapabilityCapabilityIam}, RoleARN: aws.String(u.DeploymentRole), Description: aws.String("MAR update to " + o.Target.Version)})
 		if e != nil {
-			return StepOutput{}, fmt.Errorf("could not plan the %s update: %s", aws.ToString(stack.StackName), SafeDiagnostic(e))
+			return fmt.Errorf("could not plan the %s update: %s", aws.ToString(stack.StackName), SafeDiagnostic(e))
 		}
 		o.Changes = append(o.Changes, StackChange{Stack: aws.ToString(stack.StackName), ChangeSet: aws.ToString(created.Id), State: "planning"})
 	}
-	return u.save(ctx, st, next)
+	return nil
 }
 
 // inspect returns "" while CloudFormation is still planning, "noop" for a
 // stack already at the target, or "ready" when every change is safe.
-func (u Updater) inspect(ctx context.Context, c StackChange) (string, error) {
+func (u Updater) inspect(ctx context.Context, c StackChange, o *Operation) (string, error) {
 	var changes []ct.Change
 	in := &cloudformation.DescribeChangeSetInput{ChangeSetName: aws.String(c.ChangeSet)}
 	for {
@@ -532,7 +937,7 @@ func (u Updater) inspect(ctx context.Context, c StackChange) (string, error) {
 		in.NextToken = page.NextToken
 	}
 	if e := DataStoreChanges(c.Stack, changes); e != nil {
-		return "", e
+		return "", errors.New(e.Error() + " " + unchanged(o))
 	}
 	return "ready", nil
 }
@@ -553,7 +958,7 @@ func DataStoreChanges(stack string, changes []ct.Change) error {
 			if r.Action == ct.ChangeActionModify {
 				verb = "replace"
 			}
-			return fmt.Errorf("update refused: it would %s data store %s (%s) in %s. Nothing was changed", verb, aws.ToString(r.LogicalResourceId), aws.ToString(r.ResourceType), stack)
+			return fmt.Errorf("update refused: it would %s data store %s (%s) in %s.", verb, aws.ToString(r.LogicalResourceId), aws.ToString(r.ResourceType), stack)
 		}
 	}
 	return nil
@@ -570,6 +975,51 @@ func (u Updater) discard(ctx context.Context, b Binding, o *Operation) {
 			slog.ErrorContext(ctx, "lifecycle_change_set_delete_failed", "stack", stack, "change_set", changeSetName(o), "reason", SafeDiagnostic(e))
 		}
 	}
+}
+
+// settleDelay is the shortest pause between checks in discardSettled, and
+// settleLimit the longest it checks, counting the checks themselves.
+var settleDelay, settleLimit = 5 * time.Second, 5 * time.Minute
+
+// discardSettled is a Prepare invocation that created this attempt's change
+// sets after another step had already failed and finished the update, so no
+// workflow or failure handling waits on them. CloudFormation cannot delete a
+// change set while creating it and sends no event when it finishes, so this
+// invocation checks every settleDelay, for at most 5 minutes (retrying a
+// status it cannot read), then deletes them. Past that it logs the change sets
+// it could not confirm; the Failure function's handling of the execution's end
+// event checks them again.
+func (u Updater) discardSettled(ctx context.Context, b Binding, o *Operation) error {
+	look, cancel := context.WithTimeout(ctx, settleLimit)
+	defer cancel()
+	why := ""
+	for waiting := true; waiting; {
+		var done bool
+		if done, why = u.settled(look, b, o); done {
+			u.discard(ctx, b, o)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-look.Done():
+			waiting = false
+		case <-time.After(settleDelay):
+		}
+	}
+	slog.ErrorContext(ctx, "lifecycle_change_sets_unsettled", "operation", o.ID, "change_set", changeSetName(o), "reason", why)
+	return errors.New(why)
+}
+
+// executionOperation is the operation ID and attempt that an execution was
+// started for: its name is "<operation>-<attempt>" (see Controller.run).
+func executionOperation(in StepInput) (Operation, bool) {
+	name := in.Execution[strings.LastIndex(in.Execution, ":")+1:]
+	attempt, e := strconv.Atoi(strings.TrimPrefix(name, in.Operation+"-"))
+	if len(in.Operation) < 16 || !strings.HasPrefix(name, in.Operation+"-") || e != nil || attempt < 1 {
+		return Operation{}, false
+	}
+	return Operation{ID: in.Operation, Attempt: attempt}, true
 }
 
 func changeSetName(o *Operation) string {
@@ -607,7 +1057,8 @@ func changeParameters(template []byte, current []ct.Parameter, values map[string
 }
 
 // errResuming is Aurora Serverless v2 resuming or scaling, which resolves on
-// its own; steps then poll again. Other database errors fail the step.
+// its own; steps then wait for the database's RDS events. Other database
+// errors fail the step.
 var errResuming = errors.New("check failed: the review history database was still resuming or unavailable")
 
 func resuming(e error) bool {
@@ -617,7 +1068,7 @@ func resuming(e error) bool {
 // check confirms that the endpoints respond and no review history was lost.
 func (u Updater) check(ctx context.Context, st, next State) (StepOutput, error) {
 	if e := u.verified(ctx, st.Binding, next.Operation); errors.Is(e, errResuming) {
-		return StepOutput{}, nil
+		return later(recheck), nil
 	} else if e != nil {
 		return StepOutput{}, e
 	}
@@ -678,7 +1129,7 @@ func (u Updater) resume(ctx context.Context, st, next State) (StepOutput, error)
 		e = u.reopen(ctx, st.Binding, &next, true)
 	}
 	if errors.Is(e, errResuming) {
-		return StepOutput{}, nil
+		return later(recheck), nil
 	}
 	if e != nil {
 		return StepOutput{}, e
@@ -694,11 +1145,12 @@ func (u Updater) resume(ctx context.Context, st, next State) (StepOutput, error)
 	return StepOutput{Done: e == nil}, e
 }
 
-// fail records a failed step. A failed Apply first waits for the stacks to
-// settle (outside the workflow, which cannot wait, reviews stay paused) and
-// deletes its change sets; with every stack at the target, Check and Resume
-// must still run. Otherwise reviews reopen only through reopen. A failed
-// Check keeps reviews paused.
+// fail records a failed step. Before Update, it waits for CloudFormation to
+// finish planning and deletes the change sets Prepare made. A failed Apply
+// first waits for the stacks to settle (outside the workflow, which cannot
+// wait, reviews stay paused) and deletes its change sets; with every stack at
+// the target, Check and Resume must still run. Otherwise reviews reopen only
+// through reopen. A failed Check keeps reviews paused.
 func (u Updater) fail(ctx context.Context, st, next State, message string, workflow bool) (StepOutput, error) {
 	o := next.Operation
 	if o.Phase != "running" {
@@ -706,13 +1158,41 @@ func (u Updater) fail(ctx context.Context, st, next State, message string, workf
 	}
 	o.Updated = u.now()
 	slog.ErrorContext(ctx, "lifecycle_update_failed", "operation", o.ID, "step", o.Step, "reason", message)
+	if o.Step != "check" && o.Step != "resume" {
+		// CloudFormation cannot delete a change set while creating it, so
+		// the update is not finished, and reviews do not reopen, until every
+		// change set of this attempt is created or gone. A change set whose
+		// status cannot be read is not taken as created.
+		if done, why := u.settled(ctx, st.Binding, o); !done {
+			first := o.Cleanup.IsZero()
+			if first {
+				o.Cleanup = u.now()
+			}
+			if u.now().Sub(o.Cleanup) < cleanupLimit {
+				if first {
+					if _, e := u.save(ctx, st, next); e != nil {
+						return StepOutput{}, e
+					}
+				}
+				slog.InfoContext(ctx, "lifecycle_change_sets_unsettled", "operation", o.ID, "change_set", changeSetName(o), "reason", why)
+				if workflow {
+					return later(planRecheck), nil
+				}
+				return StepOutput{}, fmt.Errorf("%w (%s)", errSettling, why)
+			}
+			slog.ErrorContext(ctx, "lifecycle_change_sets_unsettled", "operation", o.ID, "change_set", changeSetName(o), "reason", why, "minutes", int(cleanupLimit.Minutes()))
+			message += fmt.Sprintf(" MAR could not confirm within %d minutes that CloudFormation had finished creating this attempt's change sets (%s), so it may not have deleted them: in CloudFormation, delete change set %s from the MarAssets, MultiAgentReviewer and MultiAgentReviewerLifecycle stacks where it remains.", int(cleanupLimit.Minutes()), why, changeSetName(o))
+		}
+	}
 	switch o.Step {
 	case "check", "resume":
 		o.Phase, o.Failure = "checks_failed", message+" Reviews stay paused."
+	case "prepare", "pause", "backup":
+		u.discard(ctx, st.Binding, o)
 	case "apply":
 		_, atRelease, settled, e := u.stacksAt(ctx, st.Binding, o.Target.BundleID)
 		if e == nil && !settled && workflow {
-			return StepOutput{}, nil
+			return later(recheck), nil // the stacks' status events end this wait
 		}
 		u.discard(ctx, st.Binding, o)
 		switch {
@@ -729,13 +1209,52 @@ func (u Updater) fail(ctx context.Context, st, next State, message string, workf
 	if o.Phase == "running" { // before Apply, or after a rollback
 		o.Phase, o.Failure = "failed", message+" Reviews were reopened."
 		if e := u.reopen(ctx, st.Binding, &next, workflow); workflow && errors.Is(e, errResuming) {
-			return StepOutput{}, nil
+			return later(recheck), nil
 		} else if e != nil {
 			o.Phase, o.Failure = "checks_failed", message+" "+e.Error()+" Reviews stay paused."
 		}
 	}
 	_, e := u.save(ctx, st, next)
 	return StepOutput{Done: e == nil}, e
+}
+
+// cleanupLimit bounds how long failure handling keeps reviews paused while it
+// waits for this attempt's change sets to be created or readable.
+// CloudFormation created all three in about 83 seconds in a measured update.
+// A change set left behind is clutter, not a hazard: MAR runs only the
+// current attempt's recorded change sets, and each attempt uses new names.
+const cleanupLimit = 5 * time.Minute
+
+// errSettling is failure handling outside the workflow that must run again
+// later: this attempt's change sets are still being created or unreadable.
+var errSettling = errors.New("the update's change sets are still being created or could not be read; failure handling continues later")
+
+// settled reports whether CloudFormation has finished creating each of this
+// attempt's change sets on the three stacks, found by name whether or not the
+// update recorded it. A change set that does not exist is finished; one whose
+// status cannot be read is not. why names the first one that is not.
+func (u Updater) settled(ctx context.Context, b Binding, o *Operation) (bool, string) {
+	for _, stack := range []string{b.AssetsStack, b.AppStack, LifecycleStack} {
+		out, e := u.Stacks.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: aws.String(stack), ChangeSetName: aws.String(changeSetName(o))})
+		var api smithy.APIError
+		switch {
+		case errors.As(e, &api) && api.ErrorCode() == "ChangeSetNotFound":
+		case e != nil:
+			return false, fmt.Sprintf("%s: its status could not be read: %s", stack, SafeDiagnostic(e))
+		case out == nil:
+			return false, stack + ": CloudFormation returned no status"
+		case out.Status == ct.ChangeSetStatusCreatePending || out.Status == ct.ChangeSetStatusCreateInProgress:
+			return false, fmt.Sprintf("%s: %s", stack, out.Status)
+		}
+	}
+	return true, ""
+}
+
+// temporary reports an error that the AWS SDK classifies as throttling or
+// retryable, which persisted through the SDK's own retries.
+func temporary(e error) bool {
+	return retry.IsErrorThrottles(retry.DefaultThrottles).IsErrorThrottle(e) == aws.TrueTernary ||
+		retry.IsErrorRetryables(retry.DefaultRetryables).IsErrorRetryable(e) == aws.TrueTernary
 }
 
 // stable are the stack statuses an update starts from.
@@ -767,10 +1286,70 @@ func unreadable(e error) string {
 	return "The CloudFormation stacks could not be read (" + SafeDiagnostic(e) + "), so it is unknown whether the update changed them. Reviews stay paused. Check the stacks in CloudFormation, then start the update again."
 }
 
-// Interrupted records an update execution that ended without reaching its
-// own failure handling, for example when it was stopped in the AWS console.
+// Interrupted handles the Step Functions event of an ended update execution.
+// It records an execution that ended without reaching its own failure
+// handling, for example when it was stopped in the AWS console. Then, as no
+// workflow is left to wait for CloudFormation, it deletes this attempt's change
+// sets once they are created: an ended execution never runs them, and its
+// failure handling may have found them still being created.
+//
+// CloudFormation sends no event when it finishes creating a change set, so
+// while one is still being created or unreadable this checks again every
+// settleDelay for at most interruptedWait, which covers cleanupLimit, so one
+// run normally finishes the update. If it still cannot, it returns an error:
+// Lambda runs the function again for the same event, and the update page's
+// Launched also continues the handling when it loads.
 func (u Updater) Interrupted(ctx context.Context, execution, status string) error {
-	return u.interrupted(ctx, execution, fmt.Sprintf("The update workflow stopped unexpectedly (%s)", status))
+	limit := interruptedWait
+	if d, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(d)-time.Minute)
+	}
+	start, clock := time.Now(), u.now()
+	for {
+		e := u.interruptedOnce(ctx, execution, status)
+		if !errors.Is(e, errSettling) || max(time.Since(start), u.now().Sub(clock))+settleDelay >= limit {
+			return e
+		}
+		select {
+		case <-ctx.Done():
+			return e
+		case <-time.After(settleDelay):
+		}
+	}
+}
+
+// interruptedWait bounds each Failure function run's wait for change sets:
+// cleanupLimit and a margin, within the function's 14-minute timeout.
+var interruptedWait = cleanupLimit + time.Minute
+
+func (u Updater) interruptedOnce(ctx context.Context, execution, status string) error {
+	if e := u.interrupted(ctx, execution, fmt.Sprintf("The update workflow stopped unexpectedly (%s)", status)); e != nil {
+		return e
+	}
+	st, e := u.Store.Read(ctx)
+	if e != nil {
+		return e
+	}
+	o := st.Operation
+	if o == nil || o.Execution != execution || o.Phase == "running" || o.earlier != nil {
+		return nil
+	}
+	if status == string(sfnt.ExecutionStatusSucceeded) || o.Step == "check" || o.Step == "resume" {
+		// Update finished, so every change set was created before it, and
+		// CloudFormation removed a stack's change sets once one of them ran.
+		// Only a stack without changes keeps its (failed) change set; it is
+		// deleted without waiting.
+		u.discard(ctx, st.Binding, o)
+		return nil
+	}
+	if done, why := u.settled(ctx, st.Binding, o); !done {
+		if !o.Cleanup.IsZero() && u.now().Sub(o.Cleanup) >= cleanupLimit {
+			return nil // the update's failure already says what may remain
+		}
+		return fmt.Errorf("%w (%s)", errSettling, why)
+	}
+	u.discard(ctx, st.Binding, o)
+	return nil
 }
 
 func (u Updater) interrupted(ctx context.Context, execution, cause string) error {
@@ -794,16 +1373,26 @@ func stepLabel(step string) string {
 
 // failureMessage turns a Step Functions error into page text. Lambda errors are
 // already MAR-authored; other services' causes are not shown.
-func failureMessage(step string, in *StepError) string {
+func failureMessage(o Operation, in *StepError) string {
+	step := o.Step
 	label := stepLabel(step) + " failed: "
 	if in == nil {
 		return label + "the workflow reported no cause."
 	}
+	in = unwrapError(in)
 	var lambdaError struct {
 		Message string `json:"errorMessage"`
 	}
 	if json.Unmarshal([]byte(in.Cause), &lambdaError) == nil && lambdaError.Message != "" {
-		return label + strings.TrimSuffix(lambdaError.Message, ".") + "."
+		message := strings.TrimSuffix(lambdaError.Message, ".") + "."
+		// Prepare runs beside Pause and Back up, and their planning checks
+		// belong to Update, so such errors already name their step.
+		for _, l := range StepLabels {
+			if strings.HasPrefix(message, l+" failed: ") {
+				return message
+			}
+		}
+		return label + message
 	}
 	var job struct {
 		Build struct {
@@ -811,22 +1400,66 @@ func failureMessage(step string, in *StepError) string {
 			Phases      []struct{ PhaseType, PhaseStatus string }
 		}
 	}
-	if step == "prepare" && json.Unmarshal([]byte(in.Cause), &job) == nil && job.Build.BuildStatus == "TIMED_OUT" {
+	// The image job's own failure; Pause may be the update's step meanwhile.
+	isJob := json.Unmarshal([]byte(in.Cause), &job) == nil && job.Build.BuildStatus != ""
+	if isJob {
+		label = StepLabels[0] + " failed: "
+	}
+	if isJob && job.Build.BuildStatus == "TIMED_OUT" {
 		if slices.ContainsFunc(job.Build.Phases, func(p struct{ PhaseType, PhaseStatus string }) bool {
 			return p.PhaseType == "QUEUED" && p.PhaseStatus == "TIMED_OUT"
 		}) {
-			return label + "the CodeBuild job that prepares the new version waited 5 minutes in CodeBuild's queue without starting. Nothing was changed. Start the update again later."
+			return label + "the CodeBuild job that prepares the new version waited 5 minutes in CodeBuild's queue without starting. " + unchanged(&o) + " Start the update again later."
 		}
-		return label + fmt.Sprintf("the CodeBuild job that prepares the new version was still running after its %d-minute limit. Nothing was changed. Start the update again later; open the latest build of project MultiAgentReviewerLifecycle in CodeBuild for its log.", int(waitLimit.Minutes()))
+		return label + fmt.Sprintf("the CodeBuild job that prepares the new version was still running after its %d-minute limit. %s Start the update again later; open the latest build of project MultiAgentReviewerLifecycle in CodeBuild for its log.", int(waitLimit.Minutes()), unchanged(&o))
 	}
-	if step == "prepare" {
-		return label + "the CodeBuild job that prepares the new version's images did not succeed (" + in.Error + "). Open the latest build of project MultiAgentReviewerLifecycle in CodeBuild for its log."
+	if isJob {
+		return label + "the CodeBuild job that prepares the new version's images did not succeed (" + in.Error + "). " + unchanged(&o) + " Open the latest build of project MultiAgentReviewerLifecycle in CodeBuild for its log, then start the update again."
+	}
+	// Prepare runs beside Pause and Back up, and the Parallel state's other
+	// errors do not say which branch failed, so they name no step.
+	if slices.Index(Steps, step) < slices.Index(Steps, "apply") {
+		label = "The update failed: "
 	}
 	return label + in.Error + ". Open this update's execution in Step Functions for details."
 }
 
+// unwrapError finds the failed state's own error in the Parallel state's
+// Catch output. Prepare, Pause and Back up fail inside its branches, and the
+// Step Functions documentation does not say whether that Catch receives the
+// branch's own Error and Cause or States.BranchFailed with them in Cause.
+// So a Cause that holds another Error and Cause, possibly as a JSON-encoded
+// string, is unwrapped; any other Cause is kept as it is.
+func unwrapError(in *StepError) *StepError {
+	out := *in
+	for range 4 {
+		var text string
+		if json.Unmarshal([]byte(out.Cause), &text) == nil {
+			out.Cause = text
+			continue
+		}
+		var inner struct {
+			Error *string `json:"Error"`
+			Cause *string `json:"Cause"`
+		}
+		if json.Unmarshal([]byte(out.Cause), &inner) != nil || inner.Cause == nil {
+			break
+		}
+		out.Cause = *inner.Cause
+		if inner.Error != nil {
+			out.Error = *inner.Error
+		}
+	}
+	return &out
+}
+
 func (u Updater) stack(ctx context.Context, name string) (*ct.Stack, error) {
 	out, e := u.Stacks.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(name)})
+	return stackFrom(name, out, e)
+}
+
+// stackFrom is DescribeStacks' answer for one stack, as page text.
+func stackFrom(name string, out *cloudformation.DescribeStacksOutput, e error) (*ct.Stack, error) {
 	if e != nil {
 		return nil, fmt.Errorf("could not read stack %s: %s", name, SafeDiagnostic(e))
 	}
@@ -938,6 +1571,7 @@ func (c Controller) RetryChecks(ctx context.Context, owner, revision int64) erro
 	next.Operation = &o
 	o.Attempt++
 	o.Phase, o.Step, o.Updated, o.Failure, o.Checked = "running", "check", c.now(), "", false
+	o.Cleanup = time.Time{} // the earlier attempt's failure handling, now finished
 	return c.run(ctx, st, next, true)
 }
 
@@ -998,7 +1632,13 @@ func (c Controller) Launched(ctx context.Context, st State) (bool, error) {
 	default:
 		cause = fmt.Sprintf("The update workflow stopped unexpectedly (%s)", out.Status)
 	}
-	return true, Updater{Store: c.Store, Stacks: c.Stacks, Now: c.Now}.interrupted(ctx, o.Execution, cause)
+	e = Updater{Store: c.Store, Stacks: c.Stacks, Now: c.Now}.interrupted(ctx, o.Execution, cause)
+	if errors.Is(e, errSettling) {
+		// Recorded as waiting for CloudFormation; a later page load, or the
+		// Failure function's retry, finishes it. The page says so.
+		return true, nil
+	}
+	return true, e
 }
 
 // RunPrepare is the update's CodeBuild job, run by the target release's

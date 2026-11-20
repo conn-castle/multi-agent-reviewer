@@ -49,33 +49,34 @@ func NewAWS(cfg aws.Config, getenv func(string) string) *AWS {
 }
 
 // Drain waits for every admitted review workflow, task and Lambda writer to
-// end on its own. Nothing is force-stopped.
-func (a *AWS) Drain(ctx context.Context) (bool, error) {
+// end on its own. Nothing is force-stopped. untracked reports that a Lambda
+// writer is still running; unlike a workflow or task, its end sends no event.
+func (a *AWS) Drain(ctx context.Context) (done, untracked bool, err error) {
 	writers, e := a.Store.Barrier().Writers(ctx)
 	if e != nil {
-		return false, e
+		return false, false, e
 	}
 	pending := false
 	for _, w := range writers {
 		if w.LaunchState == "prepared" {
 			if e = a.Store.Barrier().RejectPrepared(ctx, w); e != nil {
-				return false, e
+				return false, false, e
 			}
 			continue
 		}
 		switch w.Kind {
 		case "lambda":
 			if time.Now().Unix() < w.NotBefore {
-				pending = true
+				pending, untracked = true, true
 				continue
 			}
 		case "sfn":
 			done, e := a.executionTerminated(ctx, w.Native)
 			if e != nil {
 				if w.LaunchState == "pending" || w.LaunchState == "uncertain" {
-					return false, fmt.Errorf("Native workflow launch is unconfirmed (%s). Inspect registration %s and its retained exact launch_request in lifecycle-writer storage, then reconcile authoritative AWS launch/termination evidence. Missing execution history does not prove no launch.", w.Native, w.ID)
+					return false, false, fmt.Errorf("Native workflow launch is unconfirmed (%s). Inspect registration %s and its retained exact launch_request in lifecycle-writer storage, then reconcile authoritative AWS launch/termination evidence. Missing execution history does not prove no launch.", w.Native, w.ID)
 				}
-				return false, e
+				return false, false, e
 			}
 			if !done {
 				pending = true
@@ -84,7 +85,7 @@ func (a *AWS) Drain(ctx context.Context) (bool, error) {
 		case "ecs":
 			done, e := a.taskStopped(ctx, w.Native)
 			if e != nil {
-				return false, e
+				return false, false, e
 			}
 			if !done {
 				pending = true
@@ -96,27 +97,27 @@ func (a *AWS) Drain(ctx context.Context) (bool, error) {
 				id, e = a.findSQL(ctx, SQLTask{Cluster: w.Native, Definition: w.Definition}, w.Token)
 				if e != nil {
 					if w.LaunchState == "pending" || w.LaunchState == "uncertain" {
-						return false, fmt.Errorf("Native task launch is unconfirmed. Inspect registration %s and its retained exact launch_request in lifecycle-writer storage, then reconcile authoritative ECS launch/stop evidence. An empty task listing does not prove no launch.", w.ID)
+						return false, false, fmt.Errorf("Native task launch is unconfirmed. Inspect registration %s and its retained exact launch_request in lifecycle-writer storage, then reconcile authoritative ECS launch/stop evidence. An empty task listing does not prove no launch.", w.ID)
 					}
-					return false, e
+					return false, false, e
 				}
 			}
 			done, e := a.taskStopped(ctx, id)
 			if e != nil {
-				return false, e
+				return false, false, e
 			}
 			if !done {
 				pending = true
 				continue
 			}
 		default:
-			return false, fmt.Errorf("unknown durable writer kind %q", w.Kind)
+			return false, false, fmt.Errorf("unknown durable writer kind %q", w.Kind)
 		}
 		if e = a.Store.Barrier().Finish(ctx, w.ID); e != nil {
-			return false, e
+			return false, false, e
 		}
 	}
-	return !pending, nil
+	return !pending, untracked, nil
 }
 func (a *AWS) taskStopped(ctx context.Context, arn string) (bool, error) {
 	if _, ok, e := a.receipt(ctx, arn); e != nil || ok {

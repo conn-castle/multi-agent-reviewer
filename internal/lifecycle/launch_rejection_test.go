@@ -82,7 +82,7 @@ func TestHostedDefinitiveStartRejectionDoesNotBlockDrain(t *testing.T) {
 				t.Fatal(e)
 			}
 			native := &AWS{Store: store}
-			if done, e := native.Drain(context.Background()); e != nil || !done {
+			if done, _, e := native.Drain(context.Background()); e != nil || !done {
 				t.Fatalf("rejected launch blocked drain: %v %v", done, e)
 			}
 			if calls.Load() != 1 {
@@ -297,7 +297,7 @@ func TestAdmissionClosureFencesPreparedLaunchWithoutLeaseOrNativeListing(t *test
 	if _, e := barrier.StartExecution(ctx, sfn.NewFromConfig(syntheticConfig(server.URL)), request); e == nil {
 		t.Fatal("admission closure failed to fence launch")
 	}
-	if done, e := (&AWS{Store: store}).Drain(ctx); e != nil || !done {
+	if done, _, e := (&AWS{Store: store}).Drain(ctx); e != nil || !done {
 		t.Fatalf("unlaunched prepared registration trapped drain: %v %v", done, e)
 	}
 	writers, e := store.Barrier().Writers(ctx)

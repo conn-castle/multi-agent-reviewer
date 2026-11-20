@@ -61,6 +61,7 @@ func (m *memStore) Save(_ context.Context, before, after State) error {
 
 type changeSet struct {
 	stack, release string
+	final          *changeSet // the plan's outcome while slow planning runs
 	status         ct.ChangeSetStatus
 	reason         string
 	execution      ct.ExecutionStatus
@@ -75,17 +76,26 @@ type fakeCloud struct {
 	stacks     map[string]*ct.Stack
 	changeSets map[string]*changeSet
 	planned    map[string][]ct.Change // planned changes per stack name
+	jobMessage string                 // AWS Backup's status message for every job
 	// rollback makes executing the named stack fail and roll back. With
 	// rolledBack set, the change set still reports EXECUTE_COMPLETE and the
 	// stack settles in that status.
-	rollback    string
-	rolledBack  ct.StackStatus
+	rollback   string
+	rolledBack ct.StackStatus
+	hold       string // executing this stack stays in progress until finish
+	slow       bool   // CloudFormation keeps planning until settlePlans
+	settleIn   int    // if positive, planning finishes after this many reads of a change set
+
 	jobs        map[string]bt.BackupJobState
 	backupCalls []*backup.StartBackupJobInput
 	calls       []string
 	unhealthy   string
-	unreadable  bool // DescribeStacks fails
-	busy        int  // the next busy deletes fail with InvalidChangeSetStatus
+	unreadable  error  // DescribeStacks fails with it
+	busy        int    // the next busy deletes fail with InvalidChangeSetStatus
+	describeErr error  // DescribeChangeSet fails with it
+	onBackup    func() // runs after each StartBackupJob
+	lag         string // this stack's next execution is accepted but still reads AVAILABLE
+	stall       bool   // DescribeChangeSet answers only when its context ends
 }
 
 func newFakeCloud(installed string) *fakeCloud {
@@ -106,8 +116,8 @@ func (f *fakeCloud) find(name string) *ct.Stack {
 }
 func (f *fakeCloud) DescribeStacks(_ context.Context, in *cloudformation.DescribeStacksInput, _ ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {
 	s := f.find(aws.ToString(in.StackName))
-	if f.unreadable {
-		return nil, errors.New("simulated DescribeStacks failure")
+	if f.unreadable != nil {
+		return nil, f.unreadable
 	}
 	if s == nil {
 		return nil, errors.New("stack does not exist")
@@ -130,21 +140,47 @@ func (f *fakeCloud) CreateChangeSet(_ context.Context, in *cloudformation.Create
 		cs.changes = append([]ct.Change{{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionModify, ResourceType: aws.String("AWS::Lambda::Function"), LogicalResourceId: aws.String("Function"), Replacement: ct.ReplacementTrue}}}, f.planned[name]...)
 	}
 	id := "arn:aws:cloudformation:us-east-1:111122223333:changeSet/" + aws.ToString(in.ChangeSetName) + "/" + name
+	// CloudFormation documents no retry of a request with another template
+	// version, so the fake rejects any second change set with a name.
+	if f.changeSets[id] != nil {
+		return nil, &smithy.GenericAPIError{Code: "AlreadyExistsException", Message: "ChangeSet " + aws.ToString(in.ChangeSetName) + " already exists"}
+	}
+	if f.slow {
+		cs = &changeSet{stack: name, release: release, final: cs, status: ct.ChangeSetStatusCreateInProgress, execution: ct.ExecutionStatusUnavailable}
+	}
 	f.changeSets[id] = cs
 	f.calls = append(f.calls, "plan "+name)
 	return &cloudformation.CreateChangeSetOutput{Id: aws.String(id)}, nil
 }
-func (f *fakeCloud) DescribeChangeSet(_ context.Context, in *cloudformation.DescribeChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.DescribeChangeSetOutput, error) {
-	cs := f.changeSets[aws.ToString(in.ChangeSetName)]
+
+// DescribeChangeSet accepts a change set ARN, or a name with its stack.
+func (f *fakeCloud) DescribeChangeSet(ctx context.Context, in *cloudformation.DescribeChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.DescribeChangeSetOutput, error) {
+	id := aws.ToString(in.ChangeSetName)
+	if s := f.find(aws.ToString(in.StackName)); s != nil {
+		id = "arn:aws:cloudformation:us-east-1:111122223333:changeSet/" + id + "/" + aws.ToString(s.StackName)
+	}
+	if f.stall {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if f.describeErr != nil {
+		return nil, f.describeErr
+	}
+	if f.settleIn > 0 {
+		if f.settleIn--; f.settleIn == 0 {
+			f.settlePlans()
+		}
+	}
+	cs := f.changeSets[id]
 	if cs == nil {
-		return nil, errors.New("change set does not exist")
+		return nil, &smithy.GenericAPIError{Code: "ChangeSetNotFound", Message: "ChangeSet does not exist"}
 	}
 	// Return changes one per page to exercise pagination.
 	page := 0
 	if in.NextToken != nil {
 		fmt.Sscan(aws.ToString(in.NextToken), &page)
 	}
-	out := &cloudformation.DescribeChangeSetOutput{Status: cs.status, StatusReason: aws.String(cs.reason), ExecutionStatus: cs.execution}
+	out := &cloudformation.DescribeChangeSetOutput{ChangeSetId: aws.String(id), Status: cs.status, StatusReason: aws.String(cs.reason), ExecutionStatus: cs.execution}
 	if page < len(cs.changes) {
 		out.Changes = cs.changes[page : page+1]
 		if page+1 < len(cs.changes) {
@@ -165,6 +201,10 @@ func (f *fakeCloud) ExecuteChangeSet(_ context.Context, in *cloudformation.Execu
 		return nil, &smithy.GenericAPIError{Code: "InvalidChangeSetStatus", Message: "already executed"}
 	}
 	f.calls = append(f.calls, "execute "+cs.stack)
+	if cs.stack == f.lag {
+		f.lag = ""
+		return &cloudformation.ExecuteChangeSetOutput{}, nil
+	}
 	s := f.find(cs.stack)
 	if cs.stack == f.rollback && f.rolledBack != "" {
 		cs.execution, s.StackStatus = ct.ExecutionStatusExecuteComplete, f.rolledBack
@@ -175,10 +215,47 @@ func (f *fakeCloud) ExecuteChangeSet(_ context.Context, in *cloudformation.Execu
 		s.StackStatus = ct.StackStatusUpdateRollbackInProgress
 		return &cloudformation.ExecuteChangeSetOutput{}, nil
 	}
+	if cs.stack == f.hold {
+		cs.execution, s.StackStatus = ct.ExecutionStatusExecuteInProgress, ct.StackStatusUpdateInProgress
+		return &cloudformation.ExecuteChangeSetOutput{}, nil
+	}
 	cs.execution = ct.ExecutionStatusExecuteComplete
 	s.StackStatus = ct.StackStatusUpdateComplete
 	s.Parameters[0].ParameterValue = aws.String(cs.release)
 	return &cloudformation.ExecuteChangeSetOutput{}, nil
+}
+
+// settlePlans finishes slow planning.
+func (f *fakeCloud) settlePlans() {
+	for id, cs := range f.changeSets {
+		if cs.final != nil {
+			f.changeSets[id] = cs.final
+		}
+	}
+	f.slow = false
+}
+
+// finish completes the held stack update.
+func (f *fakeCloud) finish(stack string) {
+	for _, cs := range f.changeSets {
+		if cs.stack == stack && cs.execution == ct.ExecutionStatusExecuteInProgress {
+			cs.execution = ct.ExecutionStatusExecuteComplete
+			s := f.find(stack)
+			s.StackStatus, s.Parameters[0].ParameterValue = ct.StackStatusUpdateComplete, aws.String(cs.release)
+		}
+	}
+	f.hold = ""
+}
+
+// executed lists the stacks whose change sets were executed, in order.
+func (f *fakeCloud) executed() []string {
+	var stacks []string
+	for _, c := range f.calls {
+		if stack, ok := strings.CutPrefix(c, "execute "); ok {
+			stacks = append(stacks, stack)
+		}
+	}
+	return stacks
 }
 
 // DeleteChangeSet accepts a change set ARN, or a name with its stack. While
@@ -191,6 +268,9 @@ func (f *fakeCloud) DeleteChangeSet(_ context.Context, in *cloudformation.Delete
 	cs := f.changeSets[id]
 	if cs == nil {
 		return nil, &smithy.GenericAPIError{Code: "ChangeSetNotFound", Message: "ChangeSet does not exist"}
+	}
+	if cs.status == ct.ChangeSetStatusCreateInProgress {
+		return nil, &ct.InvalidChangeSetStatusException{Message: aws.String("Cannot delete ChangeSet in status CREATE_IN_PROGRESS")}
 	}
 	if f.busy > 0 {
 		f.busy--
@@ -205,10 +285,13 @@ func (f *fakeCloud) StartBackupJob(_ context.Context, in *backup.StartBackupJobI
 	f.backupCalls = append(f.backupCalls, in)
 	f.jobs[id] = bt.BackupJobStateCreated
 	f.calls = append(f.calls, "backup "+aws.ToString(in.ResourceArn))
+	if f.onBackup != nil {
+		f.onBackup()
+	}
 	return &backup.StartBackupJobOutput{BackupJobId: aws.String(id)}, nil
 }
 func (f *fakeCloud) DescribeBackupJob(_ context.Context, in *backup.DescribeBackupJobInput, _ ...func(*backup.Options)) (*backup.DescribeBackupJobOutput, error) {
-	return &backup.DescribeBackupJobOutput{State: f.jobs[aws.ToString(in.BackupJobId)], RecoveryPointArn: aws.String("rp-" + aws.ToString(in.BackupJobId))}, nil
+	return &backup.DescribeBackupJobOutput{State: f.jobs[aws.ToString(in.BackupJobId)], StatusMessage: aws.String(f.jobMessage), RecoveryPointArn: aws.String("rp-" + aws.ToString(in.BackupJobId))}, nil
 }
 func (f *fakeCloud) complete() {
 	for id := range f.jobs {
@@ -280,28 +363,32 @@ func (s lostResponse) Save(ctx context.Context, before, after State) error {
 }
 
 type harness struct {
-	store   *memStore
-	cloud   *fakeCloud
-	sfn     *fakeExecutions
-	updater Updater
-	target  Candidate
-	reviews int64
-	drained bool
-	clock   time.Time
+	store     *memStore
+	cloud     *fakeCloud
+	sfn       *fakeExecutions
+	updater   Updater
+	target    Candidate
+	reviews   int64
+	drained   bool
+	untracked bool // a Lambda writer is what Drain waits for
+	writers   int  // Lambda writers registered after Drain, before the writer gate closed
+	clock     time.Time
+	signals   *fakeSignalTable
+	tasks     *fakeTasks
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	target := fixtureCandidate()
-	h := &harness{cloud: newFakeCloud(strings.Repeat("c", 64)), sfn: &fakeExecutions{}, target: target, reviews: 41, drained: true, clock: time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)}
+	h := &harness{cloud: newFakeCloud(strings.Repeat("c", 64)), sfn: &fakeExecutions{}, target: target, reviews: 41, drained: true, clock: time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC), signals: &fakeSignalTable{}, tasks: &fakeTasks{}}
 	h.store = &memStore{state: State{Revision: 1, AdmissionOpen: true, WritersOpen: true, AdmissionEpoch: 3, Binding: Binding{OwnerID: 1, OwnerLogin: "owner", Account: "111122223333", Region: "us-east-1", AppStack: aws.ToString(h.cloud.stacks["MultiAgentReviewer"].StackId), AssetsStack: aws.ToString(h.cloud.stacks["MarAssets"].StackId), AppTable: "ManagementAuth", Origin: "https://update.test", ManagementOrigin: "https://dashboard.test", WebhookOrigin: "https://webhook.test", Installed: strings.Repeat("c", 64), Version: "v1.0.0", Schema: "schema1"}}}
 	h.updater = Updater{
 		Store: h.store, Stacks: h.cloud, Backups: h.cloud,
-		Drain: func(context.Context) (bool, error) {
+		Drain: func(context.Context) (bool, bool, error) {
 			h.cloud.calls = append(h.cloud.calls, "drain")
-			return h.drained, nil
+			return h.drained, h.untracked && !h.drained, nil
 		},
-		Writers: func(context.Context) (int, error) { return 0, nil },
+		Writers: func(context.Context) (int, error) { return h.writers, nil },
 		Reviews: func(context.Context) (int64, error) {
 			h.cloud.calls = append(h.cloud.calls, "count")
 			return h.reviews, nil
@@ -324,6 +411,7 @@ func newHarness(t *testing.T) *harness {
 		},
 		Now:   func() time.Time { return h.clock },
 		Vault: "PreUpdateVault", BackupRole: "arn:aws:iam::111122223333:role/backup", DeploymentRole: "arn:aws:iam::111122223333:role/deploy",
+		Signals: Signals{API: h.signals, Table: "MultiAgentReviewerLifecycle"}, Tasks: h.tasks,
 	}
 	return h
 }
@@ -379,6 +467,11 @@ func (h *harness) through(t *testing.T, steps ...string) {
 		if _, e := h.step(name); e != nil {
 			t.Fatalf("%s: %v", name, e)
 		}
+		if name == "prepare" { // the image job succeeds, as the workflow records
+			if _, e := h.updater.Worker(context.Background(), h.input("prepared")); e != nil {
+				t.Fatalf("prepared: %v", e)
+			}
+		}
 	}
 }
 
@@ -413,8 +506,13 @@ func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing
 	if build["MAR_RELEASE_SHA256"] != h.target.Release.SHA256 || build["MAR_WORKER_SHA256"] != h.target.Worker.SHA256 || build["MAR_REPOSITORY"] != "111122223333.dkr.ecr.us-east-1.amazonaws.com/mar" {
 		t.Fatalf("image preparation is not pinned to the accepted release: %+v", build)
 	}
-	if !h.state().AdmissionOpen || len(h.cloud.calls) != 0 {
+	// Prepare plans every stack update, which changes nothing, while reviews
+	// keep running.
+	if !h.state().AdmissionOpen || !slices.Equal(h.cloud.calls, []string{"plan MarAssets", "plan MultiAgentReviewer", "plan " + LifecycleStack}) {
 		t.Fatalf("prepare paused reviews or changed AWS: %v", h.cloud.calls)
+	}
+	if _, e := h.updater.Worker(context.Background(), h.input("prepared")); e != nil || !h.state().Operation.Prepared {
+		t.Fatalf("finished image preparation not recorded: %v", e)
 	}
 
 	h.through(t, "pause")
@@ -514,10 +612,15 @@ func TestUpdateRefusesToRemoveOrReplaceDataStores(t *testing.T) {
 			h := newHarness(t)
 			h.cloud.planned[LifecycleStack] = []ct.Change{{ResourceChange: &ct.ResourceChange{Action: c.action, Replacement: c.replacement, ResourceType: aws.String(c.kind), LogicalResourceId: aws.String("Store")}}}
 			h.start(t)
-			h.through(t, "prepare", "pause", "backup")
-			_, e := h.step("apply")
-			if e == nil || !strings.Contains(e.Error(), "update refused") || !strings.Contains(e.Error(), c.kind) {
+			h.through(t, "prepare")
+			// Planning finishes while Pause runs; the refusal comes before
+			// reviews pause or any backup starts.
+			_, e := h.step("pause")
+			if e == nil || !strings.HasPrefix(e.Error(), "Update failed: update refused") || !strings.Contains(e.Error(), c.kind) {
 				t.Fatalf("data-store change accepted: %v", e)
+			}
+			if !h.state().AdmissionOpen || len(h.cloud.backupCalls) != 0 {
+				t.Fatal("reviews paused or backups started despite the refusal")
 			}
 			for _, call := range h.cloud.calls {
 				if strings.HasPrefix(call, "execute ") {
@@ -531,7 +634,7 @@ func TestUpdateRefusesToRemoveOrReplaceDataStores(t *testing.T) {
 				t.Fatal(e)
 			}
 			st := h.state()
-			if !st.AdmissionOpen || st.Operation.Phase != "failed" || !strings.Contains(st.Operation.Failure, "update refused") {
+			if !st.AdmissionOpen || st.Operation.Phase != "failed" || !strings.HasPrefix(st.Operation.Failure, "Update failed: update refused") {
 				t.Fatalf("refusal did not reopen reviews with its reason: %+v", st.Operation)
 			}
 		})
@@ -589,8 +692,8 @@ func TestFailureBeforeApplyReopensReviewsAndAllowsStartAgain(t *testing.T) {
 			if failed == "prepare" && !strings.Contains(st.Operation.Failure, "CodeBuild") {
 				t.Fatalf("prepare failure is not actionable: %s", st.Operation.Failure)
 			}
-			if slices.ContainsFunc(h.cloud.calls, func(c string) bool { return strings.HasPrefix(c, "plan ") }) {
-				t.Fatal("stacks were planned before the failure")
+			if len(h.cloud.changeSets) != 0 || len(h.cloud.executed()) != 0 {
+				t.Fatalf("change sets were left or executed: %v", h.cloud.calls)
 			}
 			// Start is offered again.
 			if e := h.controller().Start(context.Background(), 1, Readiness(st, h.target), h.target); e != nil {
@@ -905,6 +1008,9 @@ func TestWaitingStepsStopFifteenMinutesAfterTheUpdateStarted(t *testing.T) {
 				if _, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil {
 					t.Fatal(e)
 				}
+				for id := range h.cloud.jobs {
+					h.cloud.jobs[id] = bt.BackupJobStateRunning
+				}
 				h.clock = started.Add(15*time.Minute + time.Second)
 				_, cause = h.updater.Worker(context.Background(), h.input("backup"))
 			}
@@ -921,8 +1027,8 @@ func TestWaitingStepsStopFifteenMinutesAfterTheUpdateStarted(t *testing.T) {
 			if !st.AdmissionOpen || st.Operation.Phase != "failed" || !strings.Contains(st.Operation.Failure, want) || !strings.Contains(st.Operation.Failure, "Reviews were reopened") || (waiting == "backup") == strings.Contains(st.Operation.Failure, "Nothing was changed") || (waiting == "backup") != strings.Contains(st.Operation.Failure, "expire on their own after 30 days") {
 				t.Fatalf("waiting %s: open=%v %q", waiting, st.AdmissionOpen, st.Operation.Failure)
 			}
-			if slices.ContainsFunc(h.cloud.calls, func(c string) bool { return strings.HasPrefix(c, "plan ") }) {
-				t.Fatal("stacks were planned")
+			if len(h.cloud.changeSets) != 0 || len(h.cloud.executed()) != 0 {
+				t.Fatalf("change sets were left or executed: %v", h.cloud.calls)
 			}
 		})
 	}
@@ -967,7 +1073,7 @@ func TestEveryFailedSaveFromPauseOnReopensReviewsOnlyIfTheCountMatches(t *testin
 		t.Fatal(e)
 	}
 	total := counter.saves
-	if total < 20 {
+	if total < 15 {
 		t.Fatalf("only %d saves from Pause to Resume", total)
 	}
 	for n := 1; n <= total; n++ {
@@ -1031,7 +1137,7 @@ func TestApplyFailureKeepsReviewsPausedWhenTheStacksCannotBeRead(t *testing.T) {
 			if cause == nil {
 				t.Fatal("failed stack update not reported")
 			}
-			h.cloud.unreadable = true
+			h.cloud.unreadable = errors.New("simulated DescribeStacks failure")
 			if ending == "fail" {
 				if out, e := h.fail(cause); e != nil || !out.Done {
 					t.Fatalf("failure not recorded: %v %v", out, e)
@@ -1076,8 +1182,9 @@ func TestUpdatePageRecordsAnEndedExecutionAndExplainsUnreadableStatus(t *testing
 	})
 }
 
-// Every point before Apply changes anything enforces the 15-minute limit, even
-// when every dependency is ready.
+// Every point before Update starts changing a stack enforces the 15-minute
+// limit, even when every dependency is ready; once a stack update has started,
+// CloudFormation decides the outcome.
 func TestUpdateStopsBeforeChangingAnythingOnceFifteenMinutesHavePassed(t *testing.T) {
 	steps := []string{"prepare", "pause", "backup", "apply", "execute"}
 	want := map[string]string{
@@ -1094,29 +1201,23 @@ func TestUpdateStopsBeforeChangingAnythingOnceFifteenMinutesHavePassed(t *testin
 			step := late
 			if late == "execute" {
 				h.through(t, "prepare", "pause", "backup")
-				for range 4 { // plan, then inspect each stack
-					if _, e := h.updater.Worker(context.Background(), h.input("apply")); e != nil {
-						t.Fatal(e)
-					}
-				}
-				for _, c := range h.state().Operation.Changes {
-					if c.State != "ready" {
-						t.Fatalf("change sets not ready: %+v", h.state().Operation.Changes)
-					}
+				h.cloud.hold = "MarAssets"
+				if out, e := h.updater.Worker(context.Background(), h.input("apply")); e != nil || out.Done {
+					t.Fatalf("first stack update did not start: %+v %v", out, e)
 				}
 				step = "apply"
 			} else {
 				h.through(t, steps[:i]...)
 			}
 			h.clock = started.Add(15*time.Minute + time.Second)
-			_, cause := h.step(step)
 			if late == "execute" {
-				// Once change sets are planned, Apply has no time limit.
-				if cause != nil || !h.atTarget() {
-					t.Fatalf("planned update did not finish after 15 minutes: %v", cause)
+				h.cloud.finish("MarAssets")
+				if _, cause := h.step(step); cause != nil || !h.atTarget() {
+					t.Fatalf("an update already changing stacks did not finish after 15 minutes: %v", cause)
 				}
 				return
 			}
+			_, cause := h.step(step)
 			if cause == nil || !strings.Contains(cause.Error(), want[late]) {
 				t.Fatalf("late %s not stopped: %v", late, cause)
 			}
@@ -1126,11 +1227,8 @@ func TestUpdateStopsBeforeChangingAnythingOnceFifteenMinutesHavePassed(t *testin
 			if i <= 2 && len(h.cloud.backupCalls) != 0 {
 				t.Fatal("backups started after the limit passed")
 			}
-			if slices.ContainsFunc(h.cloud.calls, func(c string) bool { return strings.HasPrefix(c, "execute ") }) || (i < 4 && slices.ContainsFunc(h.cloud.calls, func(c string) bool { return strings.HasPrefix(c, "plan ") })) {
-				t.Fatalf("the installation was changed: %v", h.cloud.calls)
-			}
-			if len(h.cloud.changeSets) != 0 {
-				t.Fatalf("unexecuted change sets were left behind: %d", len(h.cloud.changeSets))
+			if len(h.cloud.executed()) != 0 || len(h.cloud.changeSets) != 0 {
+				t.Fatalf("the installation was changed or change sets were left: %v", h.cloud.calls)
 			}
 			for range 5 {
 				if out, e := h.fail(cause); e != nil || out.Done {
@@ -1163,14 +1261,14 @@ func TestWorkerKeepsAuthoredErrorText(t *testing.T) {
 			h.updater.Release = func(context.Context, Candidate) (install.Bundle, error) { return install.Bundle{}, wrapped }
 		}, nil, "prepare"},
 		{"drain", "could not check for running reviews", func(h *harness) {
-			h.updater.Drain = func(context.Context) (bool, error) { return false, wrapped }
+			h.updater.Drain = func(context.Context) (bool, bool, error) { return false, false, wrapped }
 		}, []string{"prepare"}, "pause"},
 		{"writers", "could not check for running reviews", func(h *harness) {
 			h.updater.Writers = func(context.Context) (int, error) { return 0, wrapped }
 		}, []string{"prepare"}, "pause"},
-		{"template", "could not upload the assets template", func(h *harness) {
+		{"template", "Prepare failed: could not upload the assets template", func(h *harness) {
 			h.updater.Template = func(context.Context, string, []byte) (string, error) { return "", wrapped }
-		}, []string{"prepare", "pause", "backup"}, "apply"},
+		}, nil, "prepare"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1186,31 +1284,196 @@ func TestWorkerKeepsAuthoredErrorText(t *testing.T) {
 	}
 }
 
-// A change set that ran while its record was lost is never reported as
-// unchanged by the time limit; the real stacks decide the outcome.
-func TestApplyHasNoTimeLimitOnceChangeSetsArePlanned(t *testing.T) {
+// failWhen fails the first save for which when reports true.
+type failWhen struct {
+	*memStore
+	when   func(before, after State) bool
+	failed bool
+}
+
+func (s *failWhen) Save(ctx context.Context, before, after State) error {
+	if !s.failed && s.when(before, after) {
+		s.failed = true
+		return errors.New("simulated DynamoDB write failure")
+	}
+	return s.memStore.Save(ctx, before, after)
+}
+
+// slowSave runs on before each save, as a slow write would.
+type slowSave struct {
+	*memStore
+	on func(after State)
+}
+
+func (s *slowSave) Save(ctx context.Context, before, after State) error {
+	s.on(after)
+	return s.memStore.Save(ctx, before, after)
+}
+
+// PR #170 review: the limit holds when Update records its first stack update
+// just before 15 minutes and the request to CloudFormation would come after.
+// No stack is updated; once one has started, the limit no longer applies.
+func TestTheLimitIsCheckedRightBeforeTheFirstStackUpdate(t *testing.T) {
+	h := newHarness(t)
+	started := h.clock
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup")
+	h.clock = started.Add(15*time.Minute - time.Second)
+	h.updater.Store = &slowSave{memStore: h.store, on: func(after State) {
+		if changeState(after, "MarAssets") == "executing" {
+			h.clock = h.clock.Add(2 * time.Second)
+		}
+	}}
+	_, e := h.updater.Worker(context.Background(), h.input("apply"))
+	if e == nil || !strings.Contains(e.Error(), "Updating the stacks had not started 15 minutes") || len(h.cloud.executed()) != 0 {
+		t.Fatalf("a stack update started after the limit: %v %v", e, h.cloud.calls)
+	}
+
+	h = newHarness(t)
+	started = h.clock
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup")
+	h.cloud.hold = "MultiAgentReviewer"
+	h.clock = started.Add(14 * time.Minute)
+	if out, e := h.updater.Worker(context.Background(), h.input("apply")); e != nil || out.Done {
+		t.Fatalf("apply: %+v %v", out, e)
+	}
+	h.clock = started.Add(time.Hour)
+	h.cloud.finish("MultiAgentReviewer")
+	h.through(t, "apply")
+	if !slices.Equal(h.cloud.executed(), []string{"MarAssets", "MultiAgentReviewer", LifecycleStack}) {
+		t.Fatalf("the limit stopped an update that had started: %v", h.cloud.calls)
+	}
+}
+
+// PR #170 review, round 2: the first stack update was requested just before
+// the limit, and CloudFormation still reports its change set as available
+// when Apply looks again after the limit. Apply repeats the request instead
+// of reporting that nothing was changed.
+func TestAStackUpdateRequestedBeforeTheLimitIsNotReportedAsNotStarted(t *testing.T) {
+	h := newHarness(t)
+	started := h.clock
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup")
+	h.clock = started.Add(14*time.Minute + 58*time.Second)
+	h.cloud.lag = "MarAssets"
+	if out, e := h.updater.Worker(context.Background(), h.input("apply")); e != nil || out.Done {
+		t.Fatalf("apply: %+v %v", out, e)
+	}
+	h.clock = started.Add(15*time.Minute + time.Minute)
+	h.through(t, "apply")
+	if !slices.Equal(h.cloud.executed(), []string{"MarAssets", "MarAssets", "MultiAgentReviewer", LifecycleStack}) {
+		t.Fatalf("stacks: %v", h.cloud.calls)
+	}
+}
+
+// PR #170 review, round 3: once a stack update may have been requested, a
+// temporary CloudFormation read error makes Apply look again instead of
+// failing a healthy update. Before that, any error still fails the update
+// with nothing changed, and errors that are not temporary always fail it.
+func TestTemporaryCloudFormationErrorsAfterAStackUpdateStartsAreRechecked(t *testing.T) {
+	throttled := &smithy.GenericAPIError{Code: "Throttling", Message: "Rate exceeded"}
+
 	h := newHarness(t)
 	h.start(t)
 	h.through(t, "prepare", "pause", "backup")
-	h.updater.Store = &failNth{memStore: h.store, n: 6} // records MarAssets executing
-	_, cause := h.step("apply")
-	if cause == nil || !slices.Contains(h.cloud.calls, "execute MarAssets") {
-		t.Fatalf("lost execution record not reached: %v %v", cause, h.cloud.calls)
+	h.cloud.describeErr = throttled
+	if _, e := h.updater.Worker(context.Background(), h.input("apply")); e == nil || len(h.cloud.executed()) != 0 {
+		t.Fatalf("before any stack update: %v %v", e, h.cloud.calls)
 	}
-	h.updater.Store = h.store
-	h.clock = h.clock.Add(30 * time.Minute)
-	_, cause = h.updater.Worker(context.Background(), h.input("apply"))
-	if cause == nil || strings.Contains(cause.Error(), "15 minutes") {
-		t.Fatalf("the retried Apply call did not reach normal handling: %v", cause)
+
+	h = newHarness(t)
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup")
+	h.cloud.hold = "MultiAgentReviewer"
+	if out, e := h.updater.Worker(context.Background(), h.input("apply")); e != nil || out.Done {
+		t.Fatalf("apply: %+v %v", out, e)
 	}
-	for range 5 {
-		if out, e := h.fail(cause); e != nil || out.Done {
-			break
+	h.cloud.describeErr = throttled
+	if out, e := h.updater.Worker(context.Background(), h.input("apply")); e != nil || out.Done {
+		t.Fatalf("a throttled change set read failed the update: %+v %v", out, e)
+	}
+	h.cloud.describeErr = nil
+	h.cloud.finish("MultiAgentReviewer")
+	h.cloud.unreadable = throttled
+	if out, e := h.updater.Worker(context.Background(), h.input("apply")); e != nil || out.Done {
+		t.Fatalf("a throttled stack read failed the update: %+v %v", out, e)
+	}
+	h.cloud.unreadable = nil
+	h.through(t, "apply")
+	if !slices.Equal(h.cloud.executed(), []string{"MarAssets", "MultiAgentReviewer", LifecycleStack}) {
+		t.Fatalf("stacks: %v", h.cloud.calls)
+	}
+
+	h = newHarness(t)
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup")
+	h.cloud.hold = "MultiAgentReviewer"
+	if out, e := h.updater.Worker(context.Background(), h.input("apply")); e != nil || out.Done {
+		t.Fatalf("apply: %+v %v", out, e)
+	}
+	h.cloud.unreadable = &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
+	if _, e := h.updater.Worker(context.Background(), h.input("apply")); e == nil || !strings.Contains(e.Error(), "could not read stack MarAssets: AWS AccessDenied") {
+		t.Fatalf("an error that is not temporary did not fail the update: %v", e)
+	}
+}
+
+// changeState is the saved state of stack's change set.
+func changeState(st State, stack string) string {
+	if st.Operation == nil {
+		return ""
+	}
+	for _, c := range st.Operation.Changes {
+		if c.Stack == stack {
+			return c.State
 		}
 	}
-	st := h.state()
-	if st.Operation.Phase != "failed" || !strings.Contains(st.Operation.Failure, "Already updated: MarAssets") || strings.Contains(st.Operation.Failure, "not changed") || strings.Contains(st.Operation.Failure, "Nothing was changed") {
-		t.Fatalf("Apply failure not decided from the stacks: %q", st.Operation.Failure)
+	return ""
+}
+
+// Apply records a stack update as starting before it starts it, so a lost
+// record never hides a started update: without the record nothing started and
+// the 15-minute limit still applies; with it, the limit no longer does and the
+// real stacks decide the outcome.
+func TestApplyRecordsEachStackUpdateBeforeStartingIt(t *testing.T) {
+	for _, lost := range []string{"executing", "updated"} {
+		t.Run(lost, func(t *testing.T) {
+			h := newHarness(t)
+			h.start(t)
+			h.through(t, "prepare", "pause", "backup")
+			h.updater.Store = &failWhen{memStore: h.store, when: func(before, after State) bool {
+				return changeState(after, "MarAssets") == lost && changeState(before, "MarAssets") != lost
+			}}
+			_, cause := h.step("apply")
+			if cause == nil {
+				t.Fatal("the failed save was not reported")
+			}
+			if executed := h.cloud.executed(); (lost == "executing") != (len(executed) == 0) {
+				t.Fatalf("lost %s record: executed %v", lost, executed)
+			}
+			h.updater.Store = h.store
+			h.clock = h.clock.Add(30 * time.Minute)
+			_, cause = h.updater.Worker(context.Background(), h.input("apply"))
+			if lost == "executing" {
+				if cause == nil || !strings.Contains(cause.Error(), "Updating the stacks had not started 15 minutes") || len(h.cloud.executed()) != 0 {
+					t.Fatalf("nothing had started, yet the limit did not stop it: %v %v", cause, h.cloud.calls)
+				}
+			} else if cause != nil && strings.Contains(cause.Error(), "15 minutes") {
+				t.Fatalf("the limit stopped an update that had changed a stack: %v", cause)
+			}
+			if cause == nil {
+				return // Apply carries on with the stacks.
+			}
+			for range 5 {
+				if out, e := h.fail(cause); e != nil || out.Done {
+					break
+				}
+			}
+			st := h.state()
+			if lost == "executing" != strings.Contains(st.Operation.Failure, "not changed") {
+				t.Fatalf("failure misstates what changed: %q", st.Operation.Failure)
+			}
+		})
 	}
 }
 
@@ -1221,17 +1484,19 @@ func TestReviewCountFromThePausedUpdateIsKeptByTheNextUpdate(t *testing.T) {
 	page := h.page(nil)
 	h.start(t)
 	h.through(t, "prepare", "pause", "backup")
-	h.updater.Store = &failNth{memStore: h.store, n: 11} // the last stack's completion
+	h.updater.Store = &failWhen{memStore: h.store, when: func(before, after State) bool {
+		return changeState(after, LifecycleStack) == "updated" && changeState(before, LifecycleStack) != "updated"
+	}}
 	_, cause := h.step("apply")
 	if cause == nil || !h.atTarget() {
 		t.Fatal("did not reach a completed Apply with a failed save")
 	}
 	h.updater.Store = h.store
-	h.reviews, h.cloud.unreadable = 0, true
+	h.reviews, h.cloud.unreadable = 0, errors.New("simulated DescribeStacks failure")
 	if _, e := h.fail(cause); e != nil {
 		t.Fatal(e)
 	}
-	h.cloud.unreadable = false
+	h.cloud.unreadable = nil
 	if st := h.state(); st.AdmissionOpen || st.Operation.Phase != "failed" {
 		t.Fatalf("unknown outcome did not keep reviews paused: %+v", st.Operation)
 	}
@@ -1551,14 +1816,13 @@ func TestUnfinishedPlanningLeavesNoChangeSets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
 			h.start(t)
-			h.through(t, "prepare", "pause", "backup")
 			if name == "save" {
 				h.updater.Store = failPlanSave{h.store}
 			} else {
 				h.cloud.stacks[LifecycleStack].StackStatus = ct.StackStatusUpdateInProgress
 			}
-			if _, e := h.updater.Worker(context.Background(), h.input("apply")); e == nil {
-				t.Fatal("planning did not fail")
+			if _, e := h.updater.Worker(context.Background(), h.input("prepare")); e == nil || !strings.HasPrefix(e.Error(), "Prepare failed: ") {
+				t.Fatalf("planning did not fail as Prepare: %v", e)
 			}
 			if !slices.Contains(h.cloud.calls, "plan MarAssets") || len(h.cloud.changeSets) != 0 {
 				t.Fatalf("unchecked change sets were left: %d %v", len(h.cloud.changeSets), h.cloud.calls)
@@ -1597,24 +1861,18 @@ func TestStartWaitsUntilEveryStackHasSettled(t *testing.T) {
 	}
 }
 
-// Change-set cleanup is best effort: after the stacks settle, the failure step
-// deletes this attempt's change sets once more, and one that cannot be deleted
-// is logged without delaying the outcome or reopening reviews.
+// Change-set cleanup is best effort: the failure step deletes this attempt's
+// change sets once more, and one that cannot be deleted is logged without
+// delaying the outcome.
 func TestUndeletableChangeSetDoesNotDelayTheOutcome(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)
-	h.through(t, "prepare", "pause", "backup")
 	h.cloud.stacks[LifecycleStack].StackStatus = ct.StackStatusUpdateInProgress
 	h.cloud.busy = 3
-	_, cause := h.updater.Worker(context.Background(), h.input("apply"))
+	_, cause := h.updater.Worker(context.Background(), h.input("prepare"))
 	if cause == nil || len(h.cloud.changeSets) != 2 {
-		t.Fatalf("planning did not fail with two change sets still being created: %v %d", cause, len(h.cloud.changeSets))
+		t.Fatalf("planning did not fail with two change sets left: %v %d", cause, len(h.cloud.changeSets))
 	}
-	if out, e := h.fail(cause); e != nil || out.Done {
-		t.Fatalf("failure handling did not wait for the lifecycle stack: %v %v", out, e)
-	}
-	h.cloud.stacks[LifecycleStack].StackStatus = ct.StackStatusUpdateComplete
-	h.cloud.busy = 1
 	if out, e := h.fail(cause); e != nil || !out.Done || len(h.cloud.changeSets) != 1 {
 		t.Fatalf("an undeletable change set delayed failure handling: %v %v %d", out, e, len(h.cloud.changeSets))
 	}
@@ -1634,14 +1892,13 @@ func (s lostPlanSave) Save(ctx context.Context, before, after State) error {
 }
 
 // When the save recording planned change sets reports an error although it
-// was written, the update still ends as a safe Apply failure decided from the
-// stacks: nothing executed, no change set left, reviews reopened by the rule.
+// was written, the update still ends safely: nothing executed, no change set
+// left, reviews reopened by the rule.
 func TestAmbiguousSaveOfPlannedChangeSetsEndsSafely(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)
-	h.through(t, "prepare", "pause", "backup")
 	h.updater.Store = lostPlanSave{h.store}
-	_, cause := h.updater.Worker(context.Background(), h.input("apply"))
+	_, cause := h.updater.Worker(context.Background(), h.input("prepare"))
 	h.updater.Store = h.store
 	if cause == nil || len(h.state().Operation.Changes) != 3 {
 		t.Fatalf("the planned change sets were not recorded behind an error: %v", cause)
@@ -1650,7 +1907,7 @@ func TestAmbiguousSaveOfPlannedChangeSetsEndsSafely(t *testing.T) {
 		t.Fatal(out, e)
 	}
 	st := h.state()
-	if st.Operation.Phase != "failed" || !st.AdmissionOpen || len(h.cloud.changeSets) != 0 || slices.ContainsFunc(h.cloud.calls, func(c string) bool { return strings.HasPrefix(c, "execute ") }) {
+	if st.Operation.Phase != "failed" || !st.AdmissionOpen || len(h.cloud.changeSets) != 0 || len(h.cloud.executed()) != 0 {
 		t.Fatalf("ambiguous save: open=%v %+v %v", st.AdmissionOpen, st.Operation, h.cloud.calls)
 	}
 }
@@ -1662,8 +1919,6 @@ func TestAmbiguousSaveOfPlannedChangeSetsEndsSafely(t *testing.T) {
 func TestApplyAcceptsOnlyCompletedChangesButStacksAlreadyAtTheRelease(t *testing.T) {
 	for _, changed := range []bool{true, false} {
 		h := newHarness(t)
-		h.start(t)
-		h.through(t, "prepare", "pause", "backup")
 		h.cloud.rollback, h.cloud.rolledBack = "MultiAgentReviewer", ct.StackStatusUpdateRollbackComplete
 		app := h.cloud.stacks["MultiAgentReviewer"]
 		app.Parameters[0].ParameterValue = aws.String(h.target.BundleID)
@@ -1671,6 +1926,8 @@ func TestApplyAcceptsOnlyCompletedChangesButStacksAlreadyAtTheRelease(t *testing
 		if changed {
 			h.cloud.planned["MultiAgentReviewer"] = []ct.Change{{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionModify, ResourceType: aws.String("AWS::Lambda::Function"), LogicalResourceId: aws.String("Other"), Replacement: ct.ReplacementFalse}}}
 		}
+		h.start(t)
+		h.through(t, "prepare", "pause", "backup")
 		_, e := h.step("apply")
 		if changed != (e != nil && strings.Contains(e.Error(), "did not update MultiAgentReviewer")) {
 			t.Fatalf("changed=%v: %v", changed, e)

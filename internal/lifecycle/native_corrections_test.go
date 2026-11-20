@@ -156,7 +156,7 @@ func TestNativeDrainUsesRetainedTaskAndExecutionReceiptsAfterNativeRetention(t *
 		t.Fatal(e)
 	}
 	t.Setenv("MAR_LIFECYCLE_CLUSTER", cluster)
-	if done, e := a.Drain(ctx); e != nil || !done {
+	if done, _, e := a.Drain(ctx); e != nil || !done {
 		t.Fatalf("durable drain %v %v", done, e)
 	}
 	if calls.Load() != 0 {
@@ -172,7 +172,7 @@ func TestNativeDrainUsesRetainedTaskAndExecutionReceiptsAfterNativeRetention(t *
 	}
 	calls.Store(0)
 	missing.Store(true)
-	if done, e := a.Drain(ctx); e == nil || done {
+	if done, _, e := a.Drain(ctx); e == nil || done {
 		t.Fatal("missing native work without receipt authorized drain")
 	}
 }

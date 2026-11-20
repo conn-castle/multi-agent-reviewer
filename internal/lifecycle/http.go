@@ -75,14 +75,22 @@ func progress(o *Operation) string {
 	if o == nil || o.Phase != "running" {
 		return ""
 	}
+	if !o.Cleanup.IsZero() {
+		return "The update stopped. MAR is waiting for CloudFormation to finish creating this attempt's change sets so that it can delete them, then it records what failed."
+	}
+	// Prepare runs beside Pause and Back up.
+	preparing := ""
+	if !o.Prepared && slices.Contains(Steps[1:3], o.Step) {
+		preparing = " Preparing the new version's images."
+	}
 	switch o.Step {
 	case "prepare":
 		return "Preparing the new version's images. Reviews keep running."
 	case "pause":
-		if o.Reviews != nil {
-			return "Reviews paused."
+		if o.Quiesced || o.Reviews != nil {
+			return "Reviews paused." + preparing
 		}
-		return "Waiting for running reviews to finish."
+		return "Waiting for running reviews to finish." + preparing
 	case "backup":
 		done := 0
 		for _, job := range o.Backups {
@@ -90,7 +98,7 @@ func progress(o *Operation) string {
 				done++
 			}
 		}
-		return fmt.Sprintf("Backups finished: %d of 2.", done)
+		return fmt.Sprintf("Backups finished: %d of 2.", done) + preparing
 	case "apply":
 		done := 0
 		for _, c := range o.Changes {
@@ -238,6 +246,9 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 			p.Next = "Reload this page. If this message stays, open the update in Step Functions from Update details below and check its execution there."
 		}
 		p.Steps = branding.LabeledSteps(StepLabels, current, current)
+		if current > 0 && current < 3 && !o.Prepared { // Prepare runs beside them
+			p.Steps[0].Class, p.Steps[0].State, p.Steps[0].Number = "active", "In progress", "1"
+		}
 	case !idle && o.Phase == "checks_failed":
 		p.Candidate = &o.Target
 		p.Heading = "Checks need attention."

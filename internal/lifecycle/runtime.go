@@ -38,6 +38,7 @@ func (a *AWS) Updater() Updater {
 		},
 		Health: health,
 		Vault:  a.Vault, BackupRole: a.BackupRole, DeploymentRole: a.DeploymentRole,
+		Signals: Signals{API: a.Dynamo, Table: a.Store.Table}, Tasks: a.SFN,
 	}
 }
 

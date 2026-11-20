@@ -65,7 +65,10 @@ func TestUpdatePageShowsSixStepsAndCurrentStep(t *testing.T) {
 	if w := h.post(t, page, "start", 1); w.Code != 303 || len(h.sfn.inputs) != 1 {
 		t.Fatalf("owner start failed: %d %s", w.Code, w.Body.String())
 	}
-	h.through(t, "prepare", "pause")
+	if _, e := h.step("prepare"); e != nil { // its image job still runs
+		t.Fatal(e)
+	}
+	h.through(t, "pause")
 	if _, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil {
 		t.Fatal(e)
 	}
@@ -76,6 +79,16 @@ func TestUpdatePageShowsSixStepsAndCurrentStep(t *testing.T) {
 	var status struct{ Step, Progress string }
 	if json.Unmarshal([]byte(h.get(t, page, "/api/status")), &status) != nil || status.Step != "backup" {
 		t.Fatalf("status API lacks the current step: %+v", status)
+	}
+	// Prepare runs beside Pause and Back up until its image job finishes.
+	if !strings.Contains(body, "<span>Prepare<small>In progress</small>") || !strings.Contains(body, "Preparing the new version&#39;s images.") {
+		t.Fatalf("running image preparation not shown: %s", body)
+	}
+	if _, e := h.updater.Worker(context.Background(), h.input("prepared")); e != nil {
+		t.Fatal(e)
+	}
+	if body = h.get(t, page, "/"); !strings.Contains(body, "<span>Prepare<small>Complete</small>") || strings.Contains(body, "Preparing the new version") {
+		t.Fatalf("finished image preparation not shown: %s", body)
 	}
 }
 

@@ -217,7 +217,7 @@ func TestDrainWorkflowRetainedStopEvidence(t *testing.T) {
 			if err := store.Barrier().Register(ctx, writer, true); err != nil {
 				t.Fatal(err)
 			}
-			done, err := a.Drain(ctx)
+			done, _, err := a.Drain(ctx)
 			want := s3Only || scenario == "hosted-retry" || scenario == "cluster-name" || scenario == "unretained-mixed" || scenario == "legacy-mixed" || scenario == "mixed" || scenario == "history-only" || scenario == "failed-mixed" || scenario == "aborted-mixed"
 			if done != want || (err == nil) != (want || scenario == "running") {
 				t.Fatalf("Drain=%v,%v; success wanted %v", done, err, want)

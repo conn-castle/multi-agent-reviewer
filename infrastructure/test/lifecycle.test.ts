@@ -244,10 +244,13 @@ test("update stack dependency graph is deployable and every event target uses th
       r.Type === "AWS::Lambda::Permission" &&
       r.Properties.Principal === "events.amazonaws.com",
   );
-  expect(eventsPermissions).toHaveLength(3);
+  expect(eventsPermissions).toHaveLength(6);
   for (const [ruleName, functionName] of [
     ["NativeTaskReceipts", "Failure"],
     ["NativeExecutionReceipts", "Failure"],
+    ["UpdateStackEvents", "Failure"],
+    ["UpdateBackupEvents", "Failure"],
+    ["UpdateHistoryEvents", "Failure"],
     ["ReplaySchedule", "Replay"],
   ]) {
     const [ruleId, rule] = Object.entries(resources).find(
@@ -1140,49 +1143,162 @@ const workflow = () =>
     ) as any
   ).Properties;
 
-test("the update workflow runs the six steps in order and polls every 10 seconds", () => {
+// Every state of the definition, including those inside Parallel branches.
+const allStates = (states: Record<string, any>): [string, any][] =>
+  Object.entries(states).flatMap(([id, state]) => [
+    [id, state] as [string, any],
+    ...(state.Branches ?? []).flatMap((b: any) => allStates(b.States)),
+  ]);
+
+// Follows a step's done path: step, its Choice, the Choice's done target.
+// Each Choice must go on only when the step reported done, and otherwise to
+// the step's callback wait.
+const donePath = (states: Record<string, any>, start: string) => {
+  const order: string[] = [];
+  let name = start;
+  while (
+    states[name] &&
+    !["Succeed", "Fail", "Parallel"].includes(states[name].Type)
+  ) {
+    const state = states[name];
+    if (state.Type === "Task")
+      order.push(state.Parameters.Payload?.step ?? state.Resource);
+    if (state.End) return { order, end: "End" };
+    if (state.Type === "Choice") {
+      expect({ name, choices: state.Choices }).toEqual({
+        name,
+        choices: [
+          {
+            Variable: "$.result.done",
+            BooleanEquals: true,
+            Next: expect.any(String),
+          },
+        ],
+      });
+      const wait = states[state.Default];
+      expect({ name, wait: wait?.Resource }).toEqual({
+        name,
+        wait: "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      });
+      expect(wait.Catch[0]).toMatchObject({
+        ErrorEquals: ["States.Timeout"],
+        Next: name.replace(/Done$/, ""),
+      });
+    }
+    name =
+      state.Type === "Choice" ? state.Choices[0].Next : (state.Next as string);
+  }
+  return { order, end: name };
+};
+
+test("the update workflow runs Prepare beside Pause and Back up, then Update, Check and Resume", () => {
   const d = workflow().Definition,
     states = d.States;
   expect(d.StartAt).toBe("Route");
-  // Waiting steps stop 15 minutes after the update starts; Prepare's job too.
+  // Waiting steps stop 15 minutes after the update starts. Prepare's job has
+  // its own queue and build limits, and Back up's branch waits for it after
+  // the backups, failing at the 15-minute limit, which stops the job.
   // A 4-hour deadline keeps an update from staying running forever.
   expect(d.TimeoutSeconds).toBe(14400);
   expect(template().Resources.ApplyBuild.Properties.TimeoutInMinutes).toBe(15);
   expect(
     template().Resources.ApplyBuild.Properties.QueuedTimeoutInMinutes,
   ).toBe(5);
-  expect(states.Route.Default).toBe("Prepare");
+  expect(states.Route.Default).toBe("Start");
   // Run checks again starts at Check.
   expect(states.Route.Choices[0].Next).toBe("Check");
-  const order: string[] = [];
-  let name = "Prepare";
-  while (states[name].Type !== "Succeed") {
-    const state = states[name];
-    if (state.Type === "Task")
-      order.push(state.Parameters.Payload?.step ?? state.Resource);
-    name =
-      state.Type === "Choice" ? state.Choices[0].Next : (state.Next as string);
-  }
-  expect(order).toEqual([
-    "prepare",
-    "arn:aws:states:::codebuild:startBuild.sync",
-    "pause",
-    "backup",
-    "apply",
-    "check",
-    "resume",
+  const start = states.Start;
+  expect(start.Type).toBe("Parallel");
+  const [prepare, quiesce] = start.Branches;
+  expect(donePath(prepare.States, prepare.StartAt)).toEqual({
+    order: [
+      "prepare",
+      "arn:aws:states:::codebuild:startBuild.sync",
+      "prepared",
+    ],
+    end: "End",
+  });
+  expect(donePath(quiesce.States, quiesce.StartAt)).toEqual({
+    order: ["pause", "backup", "images"],
+    end: "BackedUp",
+  });
+  expect(quiesce.States.BackedUp.Type).toBe("Succeed");
+  // Update starts only after both branches: images prepared, backups complete.
+  expect(start.Next).toBe("Apply");
+  expect(start.Catch).toEqual([
+    { ErrorEquals: ["States.ALL"], ResultPath: "$.error", Next: "Fail" },
   ]);
-  for (const [id, state] of Object.entries(states) as [string, any][]) {
-    if (state.Type === "Wait")
-      expect({ id, seconds: state.Seconds }).toEqual({ id, seconds: 10 });
-    if (state.Type === "Task" && id !== "Fail")
-      expect(state.Catch).toEqual([
-        { ErrorEquals: ["States.ALL"], ResultPath: "$.error", Next: "Fail" },
-      ]);
-    if (state.Type === "Task" && state.Parameters.Payload)
+  for (const [id, state] of allStates(states))
+    if (state.Next === "Apply" || state.Default === "Apply")
+      expect(["Start", "ApplyWait"]).toContain(id);
+  expect(donePath(states, "Apply")).toEqual({
+    order: ["apply", "check", "resume"],
+    end: "Updated",
+  });
+  expect(states.Updated.Type).toBe("Succeed");
+
+  const branchStates = new Set(
+    start.Branches.flatMap((b: any) => Object.keys(b.States)),
+  );
+  const waits = allStates(states).filter(([id]) => id.endsWith("Wait"));
+  expect(waits.map(([id]) => id).sort()).toEqual(
+    ["Apply", "Backup", "Check", "Fail", "Images", "Pause", "Resume"].map(
+      (s) => s + "Wait",
+    ),
+  );
+  for (const [id, state] of allStates(states)) {
+    // No fixed-interval polling anywhere.
+    expect({ id, type: state.Type }).not.toEqual({ id, type: "Wait" });
+    if (state.Type !== "Task") continue;
+    if (state.Parameters.Payload)
       expect(state.Parameters.FunctionName).toEqual({
         "Fn::Join": ["", [{ "Fn::GetAtt": ["PhaseWorker", "Arn"] }, ":active"]],
       });
+    const failCatch = {
+      ErrorEquals: ["States.ALL"],
+      ResultPath: "$.error",
+      Next: "Fail",
+    };
+    // Inside the branches, errors fail the Parallel state, which catches them.
+    const catchesFail = !branchStates.has(id) && !id.startsWith("Fail");
+    expect({
+      id,
+      catchesFail: (state.Catch ?? []).some(
+        (c: any) => c.Next === "Fail" && c.ErrorEquals.includes("States.ALL"),
+      ),
+    }).toEqual({ id, catchesFail });
+    if (catchesFail) expect(state.Catch.at(-1)).toEqual(failCatch);
+  }
+  // Each wait parks its task token until an AWS event, with the step's own
+  // safety re-check as its timeout; a timeout looks at AWS again.
+  for (const [id, wait] of waits) {
+    const stepId = id.slice(0, -"Wait".length);
+    const owner = allStates(states).find(([s]) => s === stepId)![1];
+    expect(owner.ResultSelector).toEqual({
+      "done.$": "$.Payload.done",
+      "wait.$": "$.Payload.wait",
+      "seq.$": "$.Payload.seq",
+    });
+    expect(owner.Next).toBe(`${stepId}Done`);
+    expect(wait.Resource).toBe(
+      "arn:aws:states:::lambda:invoke.waitForTaskToken",
+    );
+    expect(wait.Parameters.Payload).toEqual({
+      "operation.$": "$$.Execution.Input.operation",
+      "execution.$": "$$.Execution.Id",
+      step: "wait",
+      "token.$": "$$.Task.Token",
+      "seq.$": "$.result.seq",
+    });
+    expect(wait.TimeoutSecondsPath).toBe("$.result.wait");
+    expect(wait.TimeoutSeconds).toBeUndefined();
+    expect(wait.HeartbeatSeconds).toBeUndefined();
+    expect(wait.Catch[0]).toEqual({
+      ErrorEquals: ["States.Timeout"],
+      ResultPath: "$.recheck",
+      Next: stepId,
+    });
+    expect(wait.Next).toBe(stepId);
   }
   expect(states.Fail.Parameters.Payload).toEqual({
     "operation.$": "$$.Execution.Input.operation",
@@ -1190,14 +1306,158 @@ test("the update workflow runs the six steps in order and polls every 10 seconds
     step: "fail",
     "error.$": "$.error",
   });
+  // Failure handling ends the execution only once it reports done.
+  expect(donePath(states, "Fail")).toEqual({ order: ["fail"], end: "Failed" });
   expect(states.Failed.Type).toBe("Fail");
-  expect(states.PrepareImages.Parameters).toEqual({
+  expect(prepare.States.PrepareImages.Parameters).toEqual({
     ProjectName: { Ref: "ApplyBuild" },
     "EnvironmentVariablesOverride.$": "$.prepare.build",
   });
   // Only the build ID is kept, beside the earlier state rather than over it.
-  expect(states.PrepareImages.ResultSelector).toEqual({ "id.$": "$.Build.Id" });
-  expect(states.PrepareImages.ResultPath).toBe("$.build");
+  expect(prepare.States.PrepareImages.ResultSelector).toEqual({
+    "id.$": "$.Build.Id",
+  });
+  expect(prepare.States.PrepareImages.ResultPath).toBe("$.build");
+});
+
+test("the update's waits are ended by its stacks', backups' and database's events", () => {
+  const resources = template().Resources;
+  const rule = (id: string) =>
+    Object.entries(resources).find(
+      ([key, r]: [string, any]) =>
+        key.startsWith(id) && r.Type === "AWS::Events::Rule",
+    )![1] as any;
+  const deepLiteral = (v: any): any =>
+    v && typeof v === "object" && !Array.isArray(v) && !v.Ref && !v["Fn::Join"]
+      ? Object.fromEntries(
+          Object.entries(v).map(([k, x]) => [k, deepLiteral(x)]),
+        )
+      : Array.isArray(v)
+        ? v.map(deepLiteral)
+        : literal(v);
+  expect(
+    deepLiteral(rule("UpdateStackEvents").Properties.EventPattern),
+  ).toEqual({
+    source: ["aws.cloudformation"],
+    "detail-type": ["CloudFormation Stack Status Change"],
+    detail: {
+      "stack-id": [
+        "MarAssets",
+        "MultiAgentReviewer",
+        "MultiAgentReviewerLifecycle",
+      ].map((name) => ({
+        prefix: `arn:aws:cloudformation:us-east-1:111122223333:stack/${name}/`,
+      })),
+    },
+  });
+  const backups = rule("UpdateBackupEvents").Properties.EventPattern;
+  expect(backups.source).toEqual(["aws.backup"]);
+  expect(backups["detail-type"]).toEqual(["Backup Job State Change"]);
+  // Only jobs in the update's own vault, under the name the worker uses.
+  expect(backups.detail.backupVaultName).toEqual([
+    resources.PhaseWorker.Properties.Environment.Variables.MAR_LIFECYCLE_VAULT,
+  ]);
+  expect(JSON.stringify(backups.detail.backupVaultName)).toContain(
+    "PreUpdateVault",
+  );
+  expect(rule("UpdateHistoryEvents").Properties.EventPattern).toEqual({
+    source: ["aws.rds"],
+    "detail-type": ["RDS DB Cluster Event", "RDS DB Instance Event"],
+    detail: { SourceIdentifier: [{ prefix: "multiagentreviewer-" }] },
+  });
+  // Ending a wait needs only SendTaskSuccess, which has no resource type.
+  for (const fn of ["PhaseWorker", "Failure"]) {
+    const statements = policiesFor(
+      resources,
+      resources[fn].Properties.Role["Fn::GetAtt"][0],
+    );
+    const tokens = statements.filter((s: any) =>
+      actions(s).some((a: string) => a.startsWith("states:SendTask")),
+    );
+    expect(tokens).toHaveLength(1);
+    expect(
+      actions(tokens[0]).filter((a: string) => a.startsWith("states:")),
+    ).toEqual(["states:SendTaskSuccess"]);
+    expect(tokens[0].Resource).toBe("*");
+  }
+});
+
+// The events in internal/lifecycleruntime/testdata/events, which the Failure
+// function's own tests also use, go through the synthesized rules: each of the
+// update's events reaches exactly its rule, and no other stack's, vault's,
+// database's, workflow's or cluster's event reaches any.
+test("the Failure function receives the update's events and no one else's", () => {
+  const resources = template().Resources;
+  const dir = resolve(
+    __dirname,
+    "../../internal/lifecycleruntime/testdata/events",
+  );
+  const expected: Record<string, { rule: string | null }> = JSON.parse(
+    readFileSync(resolve(dir, "expected.json"), "utf8"),
+  );
+  const vault = "mar-preupdate-4bdb3220-e0a8-11f1-aec3-0e928ef0d7c3";
+  const updateMachine =
+    "arn:aws:states:us-east-1:111122223333:stateMachine:MultiAgentReviewerLifecycle";
+  const workerVault =
+    resources.PhaseWorker.Properties.Environment.Variables.MAR_LIFECYCLE_VAULT;
+  // The installed names that synthesis leaves to CloudFormation: the vault
+  // the worker backs up into, and the update workflow.
+  const installed = (v: any): any => {
+    if (Array.isArray(v)) return v.map(installed);
+    if (v && typeof v === "object") {
+      if (JSON.stringify(v) === JSON.stringify(workerVault)) return vault;
+      if (v["Fn::GetAtt"]) {
+        expect(resources[v["Fn::GetAtt"][0]].Type).toBe(
+          "AWS::StepFunctions::StateMachine",
+        );
+        return updateMachine;
+      }
+      if (v.Ref || v["Fn::Join"]) return literal(v);
+      return Object.fromEntries(
+        Object.entries(v).map(([k, x]) => [k, installed(x)]),
+      );
+    }
+    return v;
+  };
+  // EventBridge matching for the operators these rules use: a list matches
+  // any of its values or prefixes; an object matches the event's field.
+  const matches = (pattern: any, event: any): boolean =>
+    Object.entries(pattern).every(([key, want]: [string, any]) => {
+      const value = event?.[key];
+      if (!Array.isArray(want))
+        return value !== undefined && matches(want, value);
+      return (Array.isArray(value) ? value : [value]).some((v) =>
+        want.some((w: any) => {
+          if (typeof w !== "object") return w === v;
+          expect(Object.keys(w)).toEqual(["prefix"]);
+          return typeof v === "string" && v.startsWith(w.prefix);
+        }),
+      );
+    });
+  const rules = Object.entries(resources)
+    .filter(
+      ([, r]: [string, any]) =>
+        r.Type === "AWS::Events::Rule" && r.Properties.EventPattern,
+    )
+    .map(([id, r]: [string, any]) => ({
+      id,
+      pattern: installed(r.Properties.EventPattern),
+    }));
+  expect(rules.length).toBeGreaterThanOrEqual(5);
+  for (const [name, want] of Object.entries(expected)) {
+    const event = JSON.parse(
+      readFileSync(resolve(dir, `${name}.json`), "utf8"),
+    );
+    const delivered = rules
+      .filter((r) => matches(r.pattern, event))
+      .map((r) => r.id);
+    expect({ name, delivered }).toEqual({
+      name,
+      delivered: want.rule
+        ? [expect.stringMatching(new RegExp(`^${want.rule}[0-9A-F]{8}$`))]
+        : [],
+    });
+  }
 });
 
 test("the workflow can run the image preparation job and call only the step function", () => {
@@ -1296,6 +1556,33 @@ test("the update page can tell whether its update execution exists", () => {
       ),
     ).toBe(false);
   }
+  // When an update's execution ends, the Failure function and the update
+  // page wait for that attempt's change sets to be created before finishing
+  // the update and deleting them; only the update's stacks.
+  const failureRole = policiesFor(
+    resources,
+    resources.Failure.Properties.Role["Fn::GetAtt"][0],
+  );
+  for (const [name, role] of [
+    ["Failure", failureRole],
+    ["ControlHTTP", page],
+  ] as const)
+    for (const [target, allowed] of [
+      [
+        "arn:aws:cloudformation:us-east-1:111122223333:stack/MarAssets/id",
+        true,
+      ],
+      [
+        "arn:aws:cloudformation:us-east-1:111122223333:changeSet/mar-0123456789abcdef-1/id",
+        true,
+      ],
+      ["arn:aws:cloudformation:us-east-1:111122223333:stack/Other/id", false],
+    ] as const)
+      expect({
+        name,
+        target,
+        allowed: permits(role, "cloudformation:DescribeChangeSet", target),
+      }).toEqual({ name, target, allowed });
   expect(
     permits(
       page,

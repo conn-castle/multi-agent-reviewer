@@ -1,0 +1,35 @@
+{
+ "version": "0",
+ "id": "105f6bb1-4da6-c630-4965-35383018cbca",
+ "detail-type": "ECS Task State Change",
+ "source": "aws.ecs",
+ "account": "111122223333",
+ "time": "2026-11-16T22:13:58Z",
+ "region": "us-east-1",
+ "resources": [
+  "arn:aws:ecs:us-east-1:111122223333:task/OtherCluster/a1173316d40a45dea9"
+ ],
+ "detail": {
+  "clusterArn": "arn:aws:ecs:us-east-1:111122223333:cluster/OtherCluster",
+  "taskArn": "arn:aws:ecs:us-east-1:111122223333:task/OtherCluster/a1173316d40a45dea9",
+  "taskDefinitionArn": "arn:aws:ecs:us-east-1:111122223333:task-definition/MultiAgentReviewerReviewTask:7",
+  "group": "family:MultiAgentReviewerReviewTask",
+  "launchType": "FARGATE",
+  "lastStatus": "STOPPED",
+  "desiredStatus": "STOPPED",
+  "stopCode": "EssentialContainerExited",
+  "stoppedReason": "Essential container in task exited",
+  "createdAt": "2026-11-16T22:10:20.137Z",
+  "stoppedAt": "2026-11-16T22:13:58.512Z",
+  "version": 5,
+  "containers": [
+   {
+    "containerArn": "arn:aws:ecs:us-east-1:111122223333:container/OtherCluster/a1173316d40a45dea9/a0a99b87-baa8-4bf6-b9f1-a9a95917a635",
+    "exitCode": 0,
+    "lastStatus": "STOPPED",
+    "name": "review",
+    "taskArn": "arn:aws:ecs:us-east-1:111122223333:task/OtherCluster/a1173316d40a45dea9"
+   }
+  ]
+ }
+}

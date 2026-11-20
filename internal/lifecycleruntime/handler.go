@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/aws/aws-lambda-go/cfn"
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -16,8 +17,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type OAuth struct {
@@ -57,6 +60,50 @@ func (s authStore) List(ctx context.Context, pk string) ([]management.Record, er
 	return s.Private.List(ctx, "lifecycle-auth:"+pk)
 }
 
+// failureTarget is what the Failure function does with the events its rules
+// deliver.
+type failureTarget struct {
+	// Interrupted handles the update workflow's own execution ending.
+	Interrupted func(ctx context.Context, execution, status string) error
+	// Native records the receipt of an ended review workflow or task.
+	Native func(context.Context, events.CloudWatchEvent) error
+	// Wake ends the update workflow's current wait.
+	Wake func(context.Context) error
+}
+
+// onFailureEvent routes one event from the lifecycle stack's rules, which
+// select the update's own stacks, backup vault, review history database,
+// review workflows and review tasks.
+func onFailureEvent(ctx context.Context, machine string, t failureTarget, event events.CloudWatchEvent) error {
+	switch event.Source {
+	case "aws.states":
+		var d struct {
+			Machine   string `json:"stateMachineArn"`
+			Execution string `json:"executionArn"`
+			Status    string `json:"status"`
+		}
+		if json.Unmarshal(event.Detail, &d) == nil && d.Machine == machine && machine != "" {
+			return t.Interrupted(ctx, d.Execution, d.Status)
+		}
+		fallthrough
+	case "aws.ecs":
+		// A review that ended may be what Pause waits for. Its receipt is
+		// recorded first so the woken step finds it.
+		e := t.Native(ctx, event)
+		return errors.Join(e, wake(ctx, t, event))
+	case "aws.cloudformation", "aws.backup", "aws.rds":
+		return wake(ctx, t, event)
+	}
+	return fmt.Errorf("the lifecycle failure function does not handle %q events", event.Source)
+}
+
+// wake ends the update workflow's current wait. The event's delivery delay is
+// logged: AWS Backup documents its events as best effort.
+func wake(ctx context.Context, t failureTarget, event events.CloudWatchEvent) error {
+	slog.InfoContext(ctx, "lifecycle_wake", "source", event.Source, "detail_type", event.DetailType, "event_time", event.Time, "delay_seconds", time.Since(event.Time).Seconds())
+	return t.Wake(ctx)
+}
+
 // Handler returns the Lambda handler for one updater function.
 func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, error) {
 	a := lifecycle.NewAWS(cfg, getenv)
@@ -66,17 +113,8 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 		return a.Updater().Worker, nil
 	case "lifecycle-failure":
 		return func(ctx context.Context, event events.CloudWatchEvent) error {
-			if event.Source == "aws.states" {
-				var d struct {
-					Machine   string `json:"stateMachineArn"`
-					Execution string `json:"executionArn"`
-					Status    string `json:"status"`
-				}
-				if json.Unmarshal(event.Detail, &d) == nil && d.Machine == machine && machine != "" {
-					return a.Updater().Interrupted(ctx, d.Execution, d.Status)
-				}
-			}
-			return a.NativeEvent(ctx, event)
+			u := a.Updater()
+			return onFailureEvent(ctx, machine, failureTarget{Interrupted: u.Interrupted, Native: a.NativeEvent, Wake: u.Wake}, event)
 		}, nil
 	case "lifecycle-replay":
 		return a.Replay, nil
