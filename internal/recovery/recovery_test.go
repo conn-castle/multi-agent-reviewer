@@ -417,7 +417,12 @@ func (d *database) LockPublication(context.Context, string) (func(), error) {
 func (d *database) ExistingPublication(context.Context, string) (*postgres.Publication, error) {
 	return d.publication, nil
 }
-func (d *database) Record(_ context.Context, r postgres.Record) error {
+func (d *database) Record(ctx context.Context, r postgres.Record, beforeCommit func(context.Context) error) error {
+	if beforeCommit != nil {
+		if err := beforeCommit(ctx); err != nil {
+			return err
+		}
+	}
 	if r.Run.GitHubReviewID != nil {
 		d.publication = &postgres.Publication{ReviewID: *r.Run.GitHubReviewID, URL: r.Run.GitHubReviewURL, Commit: r.Run.GitHubReviewCommit, Login: r.Run.PublisherLogin}
 	}
@@ -434,7 +439,12 @@ func (p *publisher) Identity(context.Context) (string, error) { return "mar[bot]
 func (p *publisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
 	return p.p, nil
 }
-func (p *publisher) Create(_ context.Context, _, _ string, _ int, r finalize.ReviewRequest) (*postgres.Publication, error) {
+func (p *publisher) Create(ctx context.Context, _, _ string, _ int, r finalize.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+	if authorize != nil {
+		if err := authorize(ctx); err != nil {
+			return nil, err
+		}
+	}
 	p.calls++
 	p.review = r
 	p.p = &postgres.Publication{ReviewID: 22, URL: "https://github.com/acme/repo/pull/31#pullrequestreview-22", Commit: r.CommitID, Login: "mar[bot]"}

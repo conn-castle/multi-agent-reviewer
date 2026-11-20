@@ -44,6 +44,26 @@ type Host struct {
 	// without the container's fixed provider paths and native UID.
 	ReviewerConfig func(provider string) (reviewer.Config, error)
 	PrepareRuntime func() error
+	// AuthorizeWrite defaults to the lifecycle check of MAR_LIFECYCLE_TABLE,
+	// the same check maintenance.Configure gives the task's AWS clients.
+	AuthorizeWrite func(context.Context) error
+}
+
+// writeCheck returns the lifecycle check for writes outside the AWS SDK, or
+// nil where no lifecycle is configured (local runs), as Configure does.
+func (h Host) writeCheck(ctx context.Context) (func(context.Context) error, error) {
+	if h.AuthorizeWrite != nil {
+		return h.AuthorizeWrite, nil
+	}
+	table, _ := h.Lookup("MAR_LIFECYCLE_TABLE")
+	if table == "" {
+		return nil, nil
+	}
+	cfg, err := awsbody.LoadConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return maintenance.Store{API: dynamodb.NewFromConfig(cfg), Table: table}.AuthorizeWrite, nil
 }
 
 func (h Host) loadProgress(ctx context.Context) (reviewprogress.Store, error) {

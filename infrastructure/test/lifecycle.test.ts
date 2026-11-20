@@ -2136,3 +2136,52 @@ test("settings have point-in-time recovery and saved CLI credentials are backed 
     ),
   ).toBe(false);
 });
+
+test("Pause and the Failure function can list, describe and stop only review-cluster tasks", () => {
+  const { application, lifecycle } = release();
+  const clusterId = Object.keys(application.Resources).find(
+    (id) => application.Resources[id].Type === "AWS::ECS::Cluster",
+  )!;
+  // The application cluster's CloudFormation-generated name and a task in it.
+  const cluster = `arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-${clusterId}-fixture`;
+  const task = `arn:aws:ecs:us-east-1:111122223333:task/MultiAgentReviewer-${clusterId}-fixture/0f0e0d0c0b0a0908`;
+  const foreignTasks = [
+    "arn:aws:ecs:us-east-1:111122223333:task/OtherCluster/0f0e0d0c0b0a0908",
+    task.replace("111122223333", "999999999999"),
+  ];
+  for (const mode of ["lifecycle-worker", "lifecycle-failure"]) {
+    const fn = Object.values(lifecycle.Resources).find(
+      (r: any) =>
+        r.Type === "AWS::Lambda::Function" &&
+        r.Properties.Environment?.Variables?.MAR_HANDLER_MODE === mode,
+    ) as any;
+    expect(fn).toBeDefined();
+    const statements = policiesFor(
+      lifecycle.Resources,
+      fn.Properties.Role["Fn::GetAtt"][0],
+    );
+    expect(
+      permits(statements, "ecs:ListTasks", "*", { "ecs:cluster": cluster }),
+    ).toBe(true);
+    // Account and cluster name are each enforced on their own.
+    for (const other of [
+      "arn:aws:ecs:us-east-1:111122223333:cluster/OtherCluster",
+      cluster.replace("111122223333", "999999999999"),
+    ])
+      expect(
+        permits(statements, "ecs:ListTasks", "*", { "ecs:cluster": other }),
+      ).toBe(false);
+    for (const action of ["ecs:DescribeTasks", "ecs:StopTask"])
+      expect(permits(statements, action, task)).toBe(true);
+    for (const foreign of foreignTasks)
+      expect(permits(statements, "ecs:StopTask", foreign)).toBe(false);
+    // The review cluster's name comes from the application's hosted outputs.
+    expect(
+      permits(
+        statements,
+        "ssm:GetParameter",
+        "arn:aws:ssm:us-east-1:111122223333:parameter/multi-agent-reviewer/hosted/outputs",
+      ),
+    ).toBe(true);
+  }
+});

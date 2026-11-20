@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -34,7 +33,6 @@ type AWS struct {
 	SFN            *sfn.Client
 	ECS            *ecs.Client
 	Lambda         *lambda.Client
-	S3             *s3.Client
 	Backup         *backup.Client
 	RDSData        *rdsdata.Client
 	Vault          string
@@ -45,97 +43,52 @@ type AWS struct {
 func NewAWS(cfg aws.Config, getenv func(string) string) *AWS {
 	d, objects := dynamodb.NewFromConfig(cfg), s3.NewFromConfig(cfg)
 	cache := Cache{API: objects, Bucket: getenv("MAR_LIFECYCLE_CACHE"), Account: getenv("MAR_AWS_ACCOUNT"), KeyARN: getenv("MAR_LIFECYCLE_KEY")}
-	return &AWS{Config: cfg, Store: Store{API: d, Table: getenv("MAR_LIFECYCLE_TABLE")}, Cache: cache, Catalog: Catalog{URL: getenv("MAR_CATALOG_URL")}, CFN: cloudformation.NewFromConfig(cfg), Dynamo: d, SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), S3: objects, Backup: backup.NewFromConfig(cfg), RDSData: rdsdata.NewFromConfig(cfg), Vault: getenv("MAR_LIFECYCLE_VAULT"), BackupRole: getenv("MAR_BACKUP_ROLE"), DeploymentRole: getenv("MAR_DEPLOYMENT_ROLE")}
+	return &AWS{Config: cfg, Store: Store{API: d, Table: getenv("MAR_LIFECYCLE_TABLE")}, Cache: cache, Catalog: Catalog{URL: getenv("MAR_CATALOG_URL")}, CFN: cloudformation.NewFromConfig(cfg), Dynamo: d, SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), Backup: backup.NewFromConfig(cfg), RDSData: rdsdata.NewFromConfig(cfg), Vault: getenv("MAR_LIFECYCLE_VAULT"), BackupRole: getenv("MAR_BACKUP_ROLE"), DeploymentRole: getenv("MAR_DEPLOYMENT_ROLE")}
 }
 
-// Drain waits for every admitted review workflow, task and Lambda writer to
-// end on its own. Nothing is force-stopped. untracked reports that a Lambda
-// writer is still running; unlike a workflow or task, its end sends no event.
+// Drain reports whether every admitted workflow, task and Lambda writer has
+// ended. A workflow or task registration whose launch is confirmed is closed
+// when AWS's current answer shows nothing running under it (settleExecution,
+// settleTask); only tasks left behind by a workflow that has ended are
+// stopped. untracked reports that a Lambda writer is still running; unlike a
+// workflow or task, its end sends no event.
 func (a *AWS) Drain(ctx context.Context) (done, untracked bool, err error) {
 	writers, e := a.Store.Barrier().Writers(ctx)
 	if e != nil {
 		return false, false, e
 	}
 	pending := false
+	// One writer that cannot be settled must not hold back the others.
+	var failures []error
 	for _, w := range writers {
 		if w.LaunchState == "prepared" {
 			if e = a.Store.Barrier().RejectPrepared(ctx, w); e != nil {
-				return false, false, e
+				failures = append(failures, e)
 			}
 			continue
 		}
+		closed := false
 		switch w.Kind {
 		case "lambda":
 			if time.Now().Unix() < w.NotBefore {
 				pending, untracked = true, true
 				continue
 			}
+			closed, e = a.finish(ctx, w)
 		case "sfn":
-			done, e := a.executionTerminated(ctx, w.Native)
-			if e != nil {
-				if w.LaunchState == "pending" || w.LaunchState == "uncertain" {
-					return false, false, fmt.Errorf("Native workflow launch is unconfirmed (%s). Inspect registration %s and its retained exact launch_request in lifecycle-writer storage, then reconcile authoritative AWS launch/termination evidence. Missing execution history does not prove no launch.", w.Native, w.ID)
-				}
-				return false, false, e
-			}
-			if !done {
-				pending = true
-				continue
-			}
-		case "ecs":
-			done, e := a.taskStopped(ctx, w.Native)
-			if e != nil {
-				return false, false, e
-			}
-			if !done {
-				pending = true
-				continue
-			}
-		case "ecs-request":
-			id := w.TaskARN
-			if id == "" {
-				id, e = a.findSQL(ctx, SQLTask{Cluster: w.Native, Definition: w.Definition}, w.Token)
-				if e != nil {
-					if w.LaunchState == "pending" || w.LaunchState == "uncertain" {
-						return false, false, fmt.Errorf("Native task launch is unconfirmed. Inspect registration %s and its retained exact launch_request in lifecycle-writer storage, then reconcile authoritative ECS launch/stop evidence. An empty task listing does not prove no launch.", w.ID)
-					}
-					return false, false, e
-				}
-			}
-			done, e := a.taskStopped(ctx, id)
-			if e != nil {
-				return false, false, e
-			}
-			if !done {
-				pending = true
-				continue
-			}
+			closed, e = a.settleExecution(ctx, w, nil, nil)
+		case "ecs", "ecs-request":
+			closed, e = a.settleTask(ctx, w, nil)
 		default:
-			return false, false, fmt.Errorf("unknown durable writer kind %q", w.Kind)
+			e = fmt.Errorf("unknown durable writer kind %q", w.Kind)
 		}
-		if e = a.Store.Barrier().Finish(ctx, w.ID); e != nil {
-			return false, false, e
+		if e != nil {
+			failures = append(failures, e)
+		} else if !closed {
+			pending = true
 		}
 	}
-	return !pending, untracked, nil
-}
-func (a *AWS) taskStopped(ctx context.Context, arn string) (bool, error) {
-	if _, ok, e := a.receipt(ctx, arn); e != nil || ok {
-		return ok, e
-	}
-
-	cluster := os.Getenv("MAR_LIFECYCLE_CLUSTER")
-	if cluster == "" {
-		var hosted struct {
-			Cluster string `json:"clusterName"`
-		}
-		if e := a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &hosted); e != nil {
-			return false, e
-		}
-		cluster = hosted.Cluster
-	}
-	_, done, e := a.stoppedTask(ctx, cluster, arn)
-	return done, e
+	return !pending && len(failures) == 0, untracked, joinFailures(failures...)
 }
 func (a *AWS) parameter(ctx context.Context, name string, v any) error {
 	out, e := a.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name)})

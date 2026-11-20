@@ -111,7 +111,7 @@ func TestCreatePostsExactRenderedPayload(t *testing.T) {
 		got = append([]byte(nil), opts.Stdin...)
 		return []byte(`{"id":99,"html_url":"https://github.com/acme/widget/pull/3#pullrequestreview-99","commit_id":"` + strings.Repeat("b", 40) + `","user":{"login":"publisher"}}`), nil
 	}}}
-	created, err := pub.Create(context.Background(), "acme", "widget", 3, rendered)
+	created, err := pub.Create(context.Background(), "acme", "widget", 3, rendered, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +401,7 @@ func TestCreateRejectsDifferentCommit(t *testing.T) {
 		}
 		return []byte(`{"id":99,"html_url":"https://github.com/acme/widget/pull/3#pullrequestreview-99","commit_id":"` + strings.Repeat("c", 40) + `","user":{"login":"publisher"}}`), nil
 	}}}
-	if _, err := pub.Create(context.Background(), "acme", "widget", 3, rendered); err == nil {
+	if _, err := pub.Create(context.Background(), "acme", "widget", 3, rendered, nil); err == nil {
 		t.Fatal("create response with a different commit was accepted")
 	}
 }

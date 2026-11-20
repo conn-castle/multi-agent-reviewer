@@ -160,6 +160,14 @@ func before(ctx context.Context, store Store, input any) error {
 	if ephemeralAuth(input) {
 		return nil
 	}
+	return store.AuthorizeWrite(ctx)
+}
+
+// AuthorizeWrite is the owner check every durable AWS request makes through
+// Configure. Writes that do not use the AWS SDK (Finalize's PostgreSQL history
+// record and GitHub publication) call it directly, so a task whose review
+// registration is finished, or whose writer gate is closed, makes no write.
+func (s Store) AuthorizeWrite(ctx context.Context) error {
 	// Read-only dashboard session/status reads bypass registration; every actual
 	// mutation, including SDK-based evidence/status/DLQ work, registers here.
 	if sc, ok := ctx.Value(scopeKey{}).(*scope); ok {
@@ -168,7 +176,7 @@ func before(ctx context.Context, store Store, input any) error {
 		if sc.registered {
 			return nil
 		}
-		if e := store.Register(ctx, LambdaWriter(sc.id, time.Now()), false); e != nil {
+		if e := s.Register(ctx, LambdaWriter(sc.id, time.Now()), false); e != nil {
 			return e
 		}
 		sc.registered = true
@@ -181,26 +189,26 @@ func before(ctx context.Context, store Store, input any) error {
 		parent = os.Getenv("MAR_LIFECYCLE_PARENT")
 	}
 	if parent != "" {
-		open, e := store.Open(ctx, "writers_open")
+		open, e := s.Open(ctx, "writers_open")
 		if e != nil {
 			return e
 		}
 		if !open {
 			return ErrPaused
 		}
-		return store.VerifyParent(ctx, parent)
+		return s.VerifyParent(ctx, parent)
 	}
 	if id := os.Getenv("MAR_LIFECYCLE_WRITER"); id != "" {
-		open, e := store.Open(ctx, "writers_open")
+		open, e := s.Open(ctx, "writers_open")
 		if e != nil {
 			return e
 		}
 		if !open {
 			return ErrPaused
 		}
-		return store.VerifyTask(ctx, id, "")
+		return s.VerifyTask(ctx, id, "")
 	}
-	return errors.New("durable mutation has no bounded invocation/native workflow owner")
+	return refusal("durable mutation has no bounded invocation/native workflow owner")
 }
 
 // RegisterTask persists a deterministic request before ECS receives it. The
@@ -243,8 +251,8 @@ func taskWriter(request *ecs.RunTaskInput) (Writer, error) {
 	return w, nil
 }
 
-// VerifyTask verifies a retained request without an expiry. Actual native
-// termination, rather than a caller lease, is required to remove this writer.
+// VerifyTask verifies a retained request without an expiry. Only AWS showing
+// the task no longer running, rather than a caller lease, removes this writer.
 func (s Store) VerifyTask(ctx context.Context, id, arn string) error {
 	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + id), ConsistentRead: aws.Bool(true)})
 	if e != nil {
@@ -261,10 +269,10 @@ func (s Store) VerifyTask(ctx context.Context, id, arn string) error {
 		return v.Value
 	}
 	if read("launch_state") == "rejected" || read("launch_state") == "finished" {
-		return errors.New("native task launch was authoritatively rejected")
+		return refusal("native task launch was authoritatively rejected")
 	}
 	if read("kind") != "ecs-request" || read("token") == "" || read("definition") == "" {
-		return errors.New("native task has no durable launch request")
+		return refusal("native task has no durable launch request")
 	}
 	if arn != "" {
 		// The native task independently verifies its ECS identity at entry. A
@@ -369,11 +377,14 @@ func (s Store) VerifyParent(ctx context.Context, parent string) error {
 	if e != nil {
 		return e
 	}
-	if out == nil || len(out.Item) == 0 {
-		return errors.New("native execution has no durable writer registration")
+	if out == nil {
+		return errors.New("native execution ownership response is empty")
+	}
+	if len(out.Item) == 0 {
+		return refusal("native execution has no durable writer registration")
 	}
 	if state, ok := out.Item["launch_state"].(*types.AttributeValueMemberS); ok && (state.Value == "rejected" || state.Value == "finished") {
-		return errors.New("native execution launch was authoritatively rejected")
+		return refusal("native execution launch was authoritatively rejected")
 	}
 	return nil
 }
@@ -450,6 +461,6 @@ func (s Store) TaskLaunched(ctx context.Context, id, arn string) error {
 	if id == "" || arn == "" {
 		return errors.New("native launch identity is missing")
 	}
-	_, e := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Update: &types.Update{TableName: aws.String(s.Table), Key: Key("writer/" + id), UpdateExpression: aws.String("SET task_arn=:arn"), ConditionExpression: aws.String("attribute_exists(pk) AND (attribute_not_exists(task_arn) OR task_arn=:empty OR task_arn=:arn)"), ExpressionAttributeValues: map[string]types.AttributeValue{":arn": S(arn), ":empty": S("")}}}}})
+	_, e := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Update: &types.Update{TableName: aws.String(s.Table), Key: Key("writer/" + id), UpdateExpression: aws.String("SET task_arn=:arn, launched_at=:now"), ConditionExpression: aws.String("attribute_exists(pk) AND (attribute_not_exists(task_arn) OR task_arn=:empty OR task_arn=:arn)"), ExpressionAttributeValues: map[string]types.AttributeValue{":arn": S(arn), ":empty": S(""), ":now": N(time.Now().Unix())}}}}})
 	return e
 }

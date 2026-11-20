@@ -26,7 +26,7 @@ func TestRequestFailureCarriesSafeHeadersAndPrimaryCause(t *testing.T) {
 func TestCancelledRequestRetainsTransportCause(t *testing.T) {
 	cause := &CommandError{Name: "gh", Cause: context.Canceled, Stderr: []byte("connection reset by peer")}
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) { return nil, cause }}
-	_, err := c.Post(context.Background(), "repos/acme/repo/pulls/1/reviews", []byte(`{}`))
+	_, err := c.Post(context.Background(), "repos/acme/repo/pulls/1/reviews", []byte(`{}`), nil)
 	var request *RequestError
 	if !errors.Is(err, context.Canceled) || !errors.As(err, &request) || request.Transport != "cancelled" {
 		t.Fatalf("lost cancellation: %v", err)

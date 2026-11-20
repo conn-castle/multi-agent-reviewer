@@ -21,7 +21,7 @@ func TestSubmittedReviewIsRecoveredByMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
+	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

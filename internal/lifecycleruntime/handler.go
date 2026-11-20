@@ -65,7 +65,8 @@ func (s authStore) List(ctx context.Context, pk string) ([]management.Record, er
 type failureTarget struct {
 	// Interrupted handles the update workflow's own execution ending.
 	Interrupted func(ctx context.Context, execution, status string) error
-	// Native records the receipt of an ended review workflow or task.
+	// Native asks AWS whether the registration of an ended workflow or task
+	// can be closed.
 	Native func(context.Context, events.CloudWatchEvent) error
 	// Wake ends the update workflow's current wait.
 	Wake func(context.Context) error
@@ -87,8 +88,9 @@ func onFailureEvent(ctx context.Context, machine string, t failureTarget, event 
 		}
 		fallthrough
 	case "aws.ecs":
-		// A review that ended may be what Pause waits for. Its receipt is
-		// recorded first so the woken step finds it.
+		// A review that ended may be what Pause waits for. Settling its
+		// registration is attempted before Pause is woken, even if it fails;
+		// Pause then asks AWS itself.
 		e := t.Native(ctx, event)
 		return errors.Join(e, wake(ctx, t, event))
 	case "aws.cloudformation", "aws.backup", "aws.rds":

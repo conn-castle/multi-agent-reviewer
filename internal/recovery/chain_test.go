@@ -104,7 +104,12 @@ func (p chainPublisher) Identity(context.Context) (string, error) { return "mar[
 func (p chainPublisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
 	return nil, nil
 }
-func (p chainPublisher) Create(_ context.Context, _, _ string, _ int, r finalize.ReviewRequest) (*postgres.Publication, error) {
+func (p chainPublisher) Create(ctx context.Context, _, _ string, _ int, r finalize.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+	if authorize != nil {
+		if err := authorize(ctx); err != nil {
+			return nil, err
+		}
+	}
 	p.g.mu.Lock()
 	defer p.g.mu.Unlock()
 	id := int64(len(p.g.reviews) + 500)

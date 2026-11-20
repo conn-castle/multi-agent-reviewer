@@ -234,7 +234,7 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 		p.Heading = StepLabels[current] + "."
 		p.Description = map[string]string{
 			"prepare": "Preparing the new version. Reviews keep running.",
-			"pause":   "New reviews are paused while running reviews finish. Nothing is stopped.",
+			"pause":   "New reviews are paused while running reviews finish. Only tasks left behind by a review that has already ended are stopped.",
 			"backup":  "Backing up review history and settings with AWS Backup.",
 			"apply":   "Updating the installation with CloudFormation. A failed stack update rolls back automatically.",
 			"check":   "Checking that every stack is at the new version, the pages respond and no review history was lost.",

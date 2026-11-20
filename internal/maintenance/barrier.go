@@ -16,6 +16,18 @@ import (
 )
 
 var ErrPaused = errors.New("MAR is paused for an update")
+
+// ErrRefused matches a write check's permanent answer that this writer may
+// not write: its registration is finished, rejected, missing or incomplete,
+// or the write has no registered owner. Other check failures, such as an
+// unreadable lifecycle table, do not match it.
+var ErrRefused = errors.New("lifecycle registration refused the write")
+
+type refusal string
+
+func (r refusal) Error() string        { return string(r) }
+func (r refusal) Is(target error) bool { return target == ErrRefused }
+
 var ErrConflict = errors.New("maintenance state changed; reload and retry")
 
 const Partition = "lifecycle"
@@ -92,6 +104,10 @@ type Writer struct {
 	TaskARN                           string
 	LaunchOwner, LaunchState, Request string
 	Started, NotBefore                int64
+	// LaunchedAt is when MAR learned that AWS accepted the launch (the
+	// launcher received its reply, or the task's ARN was recorded); 0
+	// if unknown.
+	LaunchedAt int64
 }
 
 // Register persists ownership BEFORE any ordinary durable side effect. Native
@@ -120,6 +136,9 @@ func (s Store) Register(ctx context.Context, w Writer, admission bool) error {
 	item["launch_request"] = S(w.Request)
 	item["started"] = N(w.Started)
 	item["not_before"] = N(w.NotBefore)
+	if w.LaunchedAt != 0 {
+		item["launched_at"] = N(w.LaunchedAt)
+	}
 	_, err := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{Check(s.Table, gate), {Put: &types.Put{TableName: aws.String(s.Table), Item: item, ConditionExpression: aws.String("attribute_not_exists(pk)")}}}})
 	if Conflict(err) {
 		open, e := s.Open(ctx, gate)
@@ -157,8 +176,17 @@ func (s Store) Finish(ctx context.Context, id string) error {
 	return nil
 }
 func (s Store) Writers(ctx context.Context) ([]Writer, error) {
+	return s.writers(ctx, "writer/")
+}
+
+// TaskWriters returns the open registrations of directly launched tasks.
+func (s Store) TaskWriters(ctx context.Context) ([]Writer, error) {
+	return s.writers(ctx, "writer/ecs-")
+}
+
+func (s Store) writers(ctx context.Context, prefix string) ([]Writer, error) {
 	var result []Writer
-	in := &dynamodb.QueryInput{TableName: aws.String(s.Table), ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("pk = :pk AND begins_with(sk, :prefix)"), ExpressionAttributeValues: map[string]types.AttributeValue{":pk": S(PartitionFor("writer/")), ":prefix": S("writer/")}}
+	in := &dynamodb.QueryInput{TableName: aws.String(s.Table), ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("pk = :pk AND begins_with(sk, :prefix)"), ExpressionAttributeValues: map[string]types.AttributeValue{":pk": S(PartitionFor(prefix)), ":prefix": S(prefix)}}
 	for {
 		out, err := s.API.Query(ctx, in)
 		if err != nil {
@@ -168,33 +196,62 @@ func (s Store) Writers(ctx context.Context) ([]Writer, error) {
 			return nil, errors.New("maintenance writer response is empty")
 		}
 		for _, item := range out.Items {
-			read := func(k string) string {
-				if v, ok := item[k].(*types.AttributeValueMemberS); ok {
-					return v.Value
-				}
-				return ""
+			w, open, e := writerFrom(item)
+			if e != nil {
+				return nil, e
 			}
-			num := func(k string) int64 {
-				if v, ok := item[k].(*types.AttributeValueMemberN); ok {
-					n, _ := strconv.ParseInt(v.Value, 10, 64)
-					return n
-				}
-				return 0
+			if open {
+				result = append(result, w)
 			}
-			if read("launch_state") == "rejected" || read("launch_state") == "finished" {
-				continue
-			}
-			id := read("sk")
-			if len(id) <= 7 {
-				return nil, errors.New("invalid maintenance writer")
-			}
-			result = append(result, Writer{ID: id[7:], Kind: read("kind"), Native: read("native"), Pin: read("pin"), Token: read("token"), Definition: read("definition"), TaskARN: read("task_arn"), LaunchOwner: read("launch_owner"), LaunchState: read("launch_state"), Request: read("launch_request"), Started: num("started"), NotBefore: num("not_before")})
 		}
 		if len(out.LastEvaluatedKey) == 0 {
 			return result, nil
 		}
 		in.ExclusiveStartKey = out.LastEvaluatedKey
 	}
+}
+
+// Writer strongly reads one registration. open is false when it is missing,
+// finished or rejected.
+func (s Store) Writer(ctx context.Context, id string) (w Writer, open bool, err error) {
+	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + id), ConsistentRead: aws.Bool(true)})
+	if e != nil {
+		return Writer{}, false, fmt.Errorf("read maintenance writer: %w", e)
+	}
+	if out == nil {
+		return Writer{}, false, errors.New("maintenance writer response is empty")
+	}
+	if len(out.Item) == 0 {
+		return Writer{}, false, nil
+	}
+	return writerFrom(out.Item)
+}
+
+// ExecutionWriterID is the registration ID of a workflow execution.
+func ExecutionWriterID(execution string) string { return "sfn-" + digestString(execution) }
+
+func writerFrom(item map[string]types.AttributeValue) (Writer, bool, error) {
+	read := func(k string) string {
+		if v, ok := item[k].(*types.AttributeValueMemberS); ok {
+			return v.Value
+		}
+		return ""
+	}
+	num := func(k string) int64 {
+		if v, ok := item[k].(*types.AttributeValueMemberN); ok {
+			n, _ := strconv.ParseInt(v.Value, 10, 64)
+			return n
+		}
+		return 0
+	}
+	if read("launch_state") == "rejected" || read("launch_state") == "finished" {
+		return Writer{}, false, nil
+	}
+	id := read("sk")
+	if len(id) <= 7 {
+		return Writer{}, false, errors.New("invalid maintenance writer")
+	}
+	return Writer{ID: id[7:], Kind: read("kind"), Native: read("native"), Pin: read("pin"), Token: read("token"), Definition: read("definition"), TaskARN: read("task_arn"), LaunchOwner: read("launch_owner"), LaunchState: read("launch_state"), Request: read("launch_request"), Started: num("started"), NotBefore: num("not_before"), LaunchedAt: num("launched_at")}, true, nil
 }
 func LambdaWriter(id string, now time.Time) Writer {
 	return Writer{ID: id, Kind: "lambda", Started: now.Unix(), NotBefore: now.Add(16 * time.Minute).Unix()}

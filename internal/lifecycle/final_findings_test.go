@@ -26,113 +26,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
-func TestNativeAttemptCoverageRequiresStopsIncludingSucceeded(t *testing.T) {
-	for _, scenario := range []string{"succeeded-live", "caught-timeout-succeeded", "capacity-retry", "failed-submit-capacity", "failed-submit-unknown"} {
-		t.Run(scenario, func(t *testing.T) {
-			store, _ := localStore(t)
-			ctx := context.Background()
-			execution := "arn:aws:states:us-east-1:111122223333:execution:ReviewMachine49B6703C-local:review"
-			cluster := "arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-local"
-			t.Setenv("MAR_LIFECYCLE_CLUSTER", cluster)
-			definition := "arn:aws:ecs:us-east-1:111122223333:task-definition/reviewer:1"
-			task := "arn:aws:ecs:us-east-1:111122223333:task/MultiAgentReviewer-local/task"
-			scheduled := float64(time.Now().Add(-time.Minute).Unix())
-			params := string(mustJSON(map[string]any{"Cluster": cluster, "TaskDefinition": definition, "Group": execution}))
-			event := func(id, previous int, kind string, details any) map[string]any {
-				return map[string]any{"id": id, "previousEventId": previous, "timestamp": scheduled + float64(id), "type": kind, strings.ToLower(kind[:1]) + kind[1:] + "EventDetails": details}
-			}
-			history := []any{event(1, 0, "ExecutionStarted", map[string]any{"input": "{}"}), event(2, 1, "TaskScheduled", map[string]any{"resourceType": "ecs", "resource": "runTask.sync", "parameters": params})}
-			submitted := string(mustJSON(map[string]any{"Tasks": []any{map[string]string{"TaskArn": task}}}))
-			switch scenario {
-			case "capacity-retry":
-				history = append(history, event(3, 2, "TaskSubmitFailed", map[string]any{"resourceType": "ecs", "error": "AmazonECS.Unknown", "cause": `{"Tasks":[],"Failures":[{"Reason":"RESOURCE:MEMORY"}]}`}), event(4, 3, "TaskScheduled", map[string]any{"resourceType": "ecs", "resource": "runTask.sync", "parameters": params}), event(5, 4, "TaskSubmitted", map[string]any{"resourceType": "ecs", "output": submitted}))
-			case "failed-submit-capacity", "failed-submit-unknown":
-				cause := `{"Tasks":[],"Failures":[{"Reason":"RESOURCE:MEMORY"}]}`
-				code := "AmazonECS.Unknown"
-				if scenario == "failed-submit-unknown" {
-					cause = "response lost"
-					code = "ECS.ServerException"
-				}
-				history = append(history, event(3, 2, "TaskSubmitFailed", map[string]any{"resourceType": "ecs", "error": code, "cause": cause}))
-			default:
-				details := map[string]any{"resourceType": "ecs", "output": submitted}
-				history = append(history, event(3, 2, "TaskSubmitted", details))
-				if scenario == "caught-timeout-succeeded" {
-					history = append(history, event(4, 3, "TaskTimedOut", map[string]any{"resourceType": "ecs", "error": "States.Timeout"}))
-				}
-			}
-			var expired atomic.Bool
-			var describes atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if expired.Load() {
-					t.Error("retained drain consulted expired native APIs")
-					w.WriteHeader(410)
-					return
-				}
-				target := r.Header.Get("X-Amz-Target")
-				switch {
-				case strings.HasSuffix(target, "GetExecutionHistory"):
-					_ = json.NewEncoder(w).Encode(map[string]any{"events": history})
-				case strings.HasSuffix(target, "DescribeTasks"):
-					describes.Add(1)
-					fmt.Fprintf(w, `{"tasks":[{"taskArn":%q,"lastStatus":"RUNNING"}]}`, task)
-				default:
-					t.Errorf("unexpected native call %s", target)
-					w.WriteHeader(400)
-				}
-			}))
-			defer server.Close()
-			cfg := syntheticConfig(server.URL)
-			a := &AWS{Store: store, Config: cfg, Cache: Cache{Account: "111122223333"}, SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg)}
-			id := "sfn-" + fingerprint(execution)
-			if e := store.Barrier().Register(ctx, maintenance.Writer{ID: id, Kind: "sfn", Native: execution}, true); e != nil {
-				t.Fatal(e)
-			}
-			status := "SUCCEEDED"
-			if strings.HasPrefix(scenario, "failed-submit") {
-				status = "FAILED"
-			}
-			detail := mustJSON(map[string]string{"executionArn": execution, "status": status})
-			if e := a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.states", Detail: detail}); e != nil {
-				t.Fatal(e)
-			}
-			done, _, e := a.Drain(ctx)
-			if scenario == "failed-submit-capacity" {
-				if e != nil || !done {
-					t.Fatalf("definitive no-task attempt blocked drain: %v %v", done, e)
-				}
-				return
-			}
-			if done {
-				t.Fatal("terminal workflow authorized drain without complete stop coverage")
-			}
-			if scenario == "failed-submit-unknown" {
-				if e == nil {
-					t.Fatal("ambiguous submit lacks actionable blocker")
-				}
-				return
-			}
-			if e != nil || describes.Load() == 0 {
-				t.Fatalf("successful workflow skipped live task inspection: %v", e)
-			}
-			// Preserve the actual task's Group alongside its exact native identity.
-			stopped := mustJSON(map[string]any{"taskArn": task, "group": execution, "clusterArn": cluster, "taskDefinitionArn": definition, "lastStatus": "STOPPED", "containers": []any{map[string]int{"exitCode": 0}}})
-			if e := a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.ecs", Detail: stopped}); e != nil {
-				t.Fatal(e)
-			}
-			expired.Store(true)
-			done, _, e = a.Drain(ctx)
-			if e != nil || !done {
-				t.Fatalf("retained complete attempt/task coverage failed after retention: %v %v", done, e)
-			}
-			receipt, ok, e := a.receipt(ctx, task)
-			if e != nil || !ok || receipt.Group != execution {
-				t.Fatalf("native Group lost: %+v %v", receipt, e)
-			}
-		})
-	}
-}
-
 func TestNativeReplayAttemptsIntentStatusAndMetadataIndependently(t *testing.T) {
 	for _, failures := range []string{"intent", "intent-status", "intent-metadata", "intent-status-metadata"} {
 		t.Run(failures, func(t *testing.T) {
@@ -471,8 +364,13 @@ func TestLostResponseReentryUsesAuthoritativeTerminalReceiptWithoutResubmission(
 			definition := "arn:aws:ecs:us-east-1:111122223333:task-definition/auth:1"
 			task := "arn:aws:ecs:us-east-1:111122223333:task/local/auth"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "GetExecutionHistory") {
-					fmt.Fprint(w, `{"events":[{"id":1,"type":"ExecutionStarted","executionStartedEventDetails":{"input":"{}"}}]}`)
+				if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "DescribeExecution") {
+					fmt.Fprint(w, `{"status":"SUCCEEDED"}`)
+					return
+				}
+				if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "ListTasks") {
+					// ECS no longer lists the ended work.
+					fmt.Fprint(w, `{"taskArns":[]}`)
 					return
 				}
 				starts.Add(1)
@@ -498,7 +396,8 @@ func TestLostResponseReentryUsesAuthoritativeTerminalReceiptWithoutResubmission(
 					t.Fatal("lost response accepted")
 				}
 			}
-			a := &AWS{Store: store, SFN: sfnClient, Config: cfg, Cache: Cache{Account: "111122223333"}}
+			t.Setenv("MAR_LIFECYCLE_CLUSTER", cluster)
+			a := &AWS{Store: store, SFN: sfnClient, ECS: ecsClient, Config: cfg, Cache: Cache{Account: "111122223333"}}
 			if kind == "sfn" {
 				if e := a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.states", Detail: mustJSON(map[string]string{"executionArn": executionARNForTest(machine, "terminal"), "status": "SUCCEEDED"})}); e != nil {
 					t.Fatal(e)
@@ -549,92 +448,5 @@ func TestSDKCancellationImmediatelyBeforeTransportRetainsNoSendProof(t *testing.
 	writers, e := store.Barrier().Writers(context.Background())
 	if e != nil || len(writers) != 0 {
 		t.Fatalf("SDK's explicit no-send attempt remained uncertain: %+v %v", writers, e)
-	}
-}
-
-// GetExecutionHistory API responses do not normally truncate. These defensive
-// cases verify that unexpected or incomplete API evidence cannot authorize drain,
-// even when matching STOPPED group receipts already happen to exist.
-func TestNativeSubmittedAPIPayloadStaysHeldDespiteStoppedGroupReceipts(t *testing.T) {
-	for _, scenario := range []string{"truncated-true", "invalid-json", "invalid-identity", "missing-identity", "incomplete-tasks", "incomplete-count", "invalid-parameters"} {
-		t.Run(scenario, func(t *testing.T) {
-			store, _ := localStore(t)
-			ctx := context.Background()
-			execution := "arn:aws:states:us-east-1:111122223333:execution:ReviewMachine49B6703C-local:invalid-api"
-			cluster := "arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-local"
-			definition := "arn:aws:ecs:us-east-1:111122223333:task-definition/reviewer:1"
-			task := "arn:aws:ecs:us-east-1:111122223333:task/MultiAgentReviewer-local/stopped"
-			parameters := string(mustJSON(map[string]any{"Cluster": cluster, "TaskDefinition": definition, "Group": execution, "Count": 1}))
-			output := string(mustJSON(map[string]any{"Tasks": []any{map[string]string{"TaskArn": task}}}))
-			submitted := map[string]any{"resourceType": "ecs", "output": output}
-			switch scenario {
-			case "truncated-true":
-				submitted["outputDetails"] = map[string]bool{"truncated": true}
-			case "invalid-json":
-				submitted["output"] = "incomplete JSON"
-			case "invalid-identity":
-				submitted["output"] = `{"Tasks":[{"TaskArn":"not-an-arn:task/stopped"}]}`
-			case "missing-identity":
-				submitted["output"] = `{"Tasks":[{}]}`
-			case "incomplete-tasks":
-				submitted["output"] = `{}`
-			case "incomplete-count":
-				parameters = string(mustJSON(map[string]any{"Count": 2}))
-			case "invalid-parameters":
-				parameters = "null"
-			}
-			history := []any{
-				map[string]any{"id": 1, "type": "ExecutionStarted", "executionStartedEventDetails": map[string]string{"input": "{}"}},
-				map[string]any{"id": 2, "previousEventId": 1, "type": "TaskScheduled", "taskScheduledEventDetails": map[string]any{"resourceType": "ecs", "parameters": parameters}},
-				map[string]any{"id": 3, "previousEventId": 2, "type": "TaskSubmitted", "taskSubmittedEventDetails": submitted},
-			}
-			var nativeCalls atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				nativeCalls.Add(1)
-				switch {
-				case strings.HasSuffix(r.Header.Get("X-Amz-Target"), "GetExecutionHistory"):
-					_ = json.NewEncoder(w).Encode(map[string]any{"events": history})
-				case strings.HasSuffix(r.Header.Get("X-Amz-Target"), "DescribeExecution"):
-					fmt.Fprintf(w, `{"executionArn":%q,"status":"SUCCEEDED"}`, execution)
-				default:
-					t.Error("incomplete native evidence caused an inventory or inferred-identity lookup")
-					w.WriteHeader(400)
-				}
-			}))
-			defer server.Close()
-			a := &AWS{Store: store, SFN: sfn.NewFromConfig(syntheticConfig(server.URL))}
-			if e := store.Barrier().Register(ctx, maintenance.Writer{ID: "invalid-api", Kind: "sfn", Native: execution}, true); e != nil {
-				t.Fatal(e)
-			}
-			// Matching native Group/definition is useful provenance, never an alternative
-			// source of a missing submission identity or proof of coverage.
-			for _, id := range []string{task, task + "-another"} {
-				stopped := mustJSON(map[string]any{"taskArn": id, "clusterArn": cluster, "taskDefinitionArn": definition, "group": execution, "lastStatus": "STOPPED", "containers": []any{map[string]int{"exitCode": 0}}})
-				if e := a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.ecs", Detail: stopped}); e != nil {
-					t.Fatal(e)
-				}
-			}
-			terminal := events.CloudWatchEvent{Source: "aws.states", Detail: mustJSON(map[string]string{"executionArn": execution, "status": "SUCCEEDED"})}
-			if e := a.NativeEvent(ctx, terminal); e == nil {
-				t.Fatal("incomplete submitted API payload accepted")
-			}
-			if done, _, e := a.Drain(ctx); e == nil || done {
-				t.Fatalf("stopped group receipts resolved unknown API identities: done=%v error=%v", done, e)
-			}
-			writers, e := store.Barrier().Writers(ctx)
-			if e != nil || len(writers) != 1 {
-				t.Fatalf("unknown native work was retired: %+v %v", writers, e)
-			}
-			if _, found, e := a.receipt(ctx, execution); e != nil || found {
-				t.Fatalf("invalid execution coverage was retained as usable: found=%v error=%v", found, e)
-			}
-			receipt, found, e := a.receipt(ctx, task)
-			if e != nil || !found || receipt.Group != execution || receipt.Status != "STOPPED" {
-				t.Fatalf("compact native Group/STOPPED provenance was lost: %+v %v", receipt, e)
-			}
-			if nativeCalls.Load() != 3 {
-				t.Fatalf("unexpected native reconciliation calls: %d", nativeCalls.Load())
-			}
-		})
 	}
 }

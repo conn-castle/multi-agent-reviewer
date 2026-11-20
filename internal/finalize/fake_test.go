@@ -46,9 +46,15 @@ func (db *MemoryDB) ExistingPublication(_ context.Context, runID string) (*postg
 }
 
 // Record implements Database.
-func (db *MemoryDB) Record(_ context.Context, rec postgres.Record) error {
+func (db *MemoryDB) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	// Nothing is applied until every check passes, as with a rolled-back COMMIT.
+	if beforeCommit != nil {
+		if err := beforeCommit(ctx); err != nil {
+			return err
+		}
+	}
 	if db.FailCommit {
 		return fmt.Errorf("database transaction could not commit")
 	}
@@ -156,7 +162,12 @@ func (p *FakePublisher) FindMarker(_ context.Context, _, _ string, _ int, marker
 }
 
 // Create implements Publisher.
-func (p *FakePublisher) Create(_ context.Context, _, _ string, _ int, review ReviewRequest) (*postgres.Publication, error) {
+func (p *FakePublisher) Create(ctx context.Context, _, _ string, _ int, review ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+	if authorize != nil {
+		if err := authorize(ctx); err != nil {
+			return nil, err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.CreateErr != nil {

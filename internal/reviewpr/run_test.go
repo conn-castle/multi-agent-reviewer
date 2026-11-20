@@ -92,7 +92,12 @@ func (*testDatabase) ExistingPublication(context.Context, string) (*postgres.Pub
 	return nil, nil
 }
 
-func (db *testDatabase) Record(ctx context.Context, rec postgres.Record) error {
+func (db *testDatabase) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) error {
+	if beforeCommit != nil {
+		if err := beforeCommit(ctx); err != nil {
+			return err
+		}
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if _, ok := ctx.Deadline(); ok {
@@ -110,7 +115,12 @@ func (testPublisher) FindMarker(context.Context, string, string, int, string) (*
 	return nil, nil
 }
 
-func (testPublisher) Create(_ context.Context, _, _ string, _ int, review finalize.ReviewRequest) (*postgres.Publication, error) {
+func (testPublisher) Create(ctx context.Context, _, _ string, _ int, review finalize.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+	if authorize != nil {
+		if err := authorize(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return &postgres.Publication{
 		ReviewID: 1,
 		URL:      "https://github.com/acme/widget/pull/3#pullrequestreview-1",

@@ -69,7 +69,7 @@ func TestWriteAndIdentityRequestsEmitQueryEvents(t *testing.T) {
 	if _, err := c.ViewerLogin(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Post(ctx, "repos/acme/widget/pulls/3/reviews", []byte(`{"body":"PRIVATE_REVIEW"}`)); err == nil {
+	if _, err := c.Post(ctx, "repos/acme/widget/pulls/3/reviews", []byte(`{"body":"PRIVATE_REVIEW"}`), nil); err == nil {
 		t.Fatal("rejected POST succeeded")
 	}
 	seen := map[string]telemetry.Event{}

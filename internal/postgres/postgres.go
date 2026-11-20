@@ -423,7 +423,10 @@ SELECT github_review_id, github_review_url, github_review_commit, publisher_logi
 }
 
 // Record inserts or verifies one run and every attempt in one transaction.
-func (db *DB) Record(ctx context.Context, rec Record) error {
+// beforeCommit, when set, runs after every statement and immediately before
+// COMMIT; an error from it rolls the transaction back and is returned
+// unchanged.
+func (db *DB) Record(ctx context.Context, rec Record, beforeCommit func(context.Context) error) error {
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
 		return databaseError("database transaction could not start", err)
@@ -439,6 +442,11 @@ func (db *DB) Record(ctx context.Context, rec Record) error {
 	}
 	if err := updateRunOutcome(ctx, tx, rec.Run); err != nil {
 		return err
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(ctx); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return databaseError("database transaction could not commit", err)

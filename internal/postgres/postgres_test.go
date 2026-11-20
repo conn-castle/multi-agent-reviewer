@@ -291,16 +291,62 @@ func TestRecordInsertsAndRejectsImmutableConflict(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC)
 	rec := failedRecord(uniqueRunID(t), now)
-	if err := db.Record(ctx, rec); err != nil {
+	if err := db.Record(ctx, rec, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Record(ctx, rec); err != nil {
+	if err := db.Record(ctx, rec, nil); err != nil {
 		t.Fatal(err)
 	}
 	conflict := rec
 	conflict.Run.HeadCommit = strings.Repeat("e", 40)
-	if err := db.Record(ctx, conflict); err == nil || Reason(err) != "run_identity_conflict" {
+	if err := db.Record(ctx, conflict, nil); err == nil || Reason(err) != "run_identity_conflict" {
 		t.Fatalf("immutable run conflict err=%v reason=%q", err, Reason(err))
+	}
+}
+
+// A check refused at the last moment, after every statement ran, must leave
+// history exactly as it was: no new run and no new attempts.
+func TestRecordRefusedBeforeCommitLeavesHistoryUnchanged(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC)
+	refusal := errors.New("lifecycle registration finished")
+	refuse := func(context.Context) error { return refusal }
+	count := func(runID string) (runs, attempts int) {
+		t.Helper()
+		if err := db.pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM review_runs WHERE run_id=$1), (SELECT count(*) FROM stage_attempts WHERE run_id=$1)", runID).Scan(&runs, &attempts); err != nil {
+			t.Fatal(err)
+		}
+		return runs, attempts
+	}
+
+	fresh := successfulRecord(uniqueRunID(t), "codexattempt0001", "aggregatenorm000", uniqueReviewID(), now)
+	if err := db.Record(ctx, fresh, refuse); !errors.Is(err, refusal) {
+		t.Fatalf("refused record err=%v", err)
+	}
+	if runs, attempts := count(fresh.Run.RunID); runs != 0 || attempts != 0 {
+		t.Fatalf("refused record left runs=%d attempts=%d", runs, attempts)
+	}
+
+	if err := db.Record(ctx, fresh, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, before := count(fresh.Run.RunID)
+	extended := fresh
+	extended.Attempts = append(append([]AttemptRow(nil), fresh.Attempts...), failedAttempt(fresh.Run.RunID, "codex", "oldfailedattempt", fresh.Run.RunManifestSHA256, now.Add(-time.Minute)))
+	if err := db.Record(ctx, extended, refuse); !errors.Is(err, refusal) {
+		t.Fatalf("refused attempt record err=%v", err)
+	}
+	if _, after := count(fresh.Run.RunID); after != before {
+		t.Fatalf("refused record added attempts: before=%d after=%d", before, after)
+	}
+
+	checks := 0
+	if err := db.Record(ctx, extended, func(context.Context) error { checks++; return nil }); err != nil || checks != 1 {
+		t.Fatalf("allowed record err=%v checks=%d", err, checks)
+	}
+	if _, after := count(fresh.Run.RunID); after != before+1 {
+		t.Fatalf("allowed record not stored: before=%d after=%d", before, after)
 	}
 }
 
@@ -309,15 +355,17 @@ func TestRecordRejectsChangedAttemptWithReason(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC)
 	rec := failedRecord(uniqueRunID(t), now)
-	if err := db.Record(ctx, rec); err != nil {
+	if err := db.Record(ctx, rec, nil); err != nil {
 		t.Fatal(err)
 	}
 	changed := rec
 	changed.Attempts = append([]AttemptRow(nil), rec.Attempts...)
 	changed.Attempts[0].Classification = "timed_out"
-	err := db.Record(ctx, changed)
-	if err == nil || Reason(err) != "attempt_identity_conflict" || err.Error() != "stage attempt codexattempt0001 already exists with a different identity" {
-		t.Fatalf("attempt conflict err=%v reason=%q", err, Reason(err))
+	// The commit check runs only once every statement has succeeded.
+	checks := 0
+	err := db.Record(ctx, changed, func(context.Context) error { checks++; return nil })
+	if err == nil || Reason(err) != "attempt_identity_conflict" || err.Error() != "stage attempt codexattempt0001 already exists with a different identity" || checks != 0 {
+		t.Fatalf("attempt conflict err=%v reason=%q checks=%d", err, Reason(err), checks)
 	}
 }
 
@@ -327,11 +375,11 @@ func TestRecordRejectsDifferentGitHubReviewForSameRun(t *testing.T) {
 	now := time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC)
 	runID := uniqueRunID(t)
 	first := successfulRecord(runID, "codexattempt0001", "aggregatenorm000", uniqueReviewID(), now)
-	if err := db.Record(ctx, first); err != nil {
+	if err := db.Record(ctx, first, nil); err != nil {
 		t.Fatal(err)
 	}
 	second := successfulRecord(runID, "codexattempt0001", "aggregatenorm000", *first.Run.GitHubReviewID+1, now)
-	err := db.Record(ctx, second)
+	err := db.Record(ctx, second, nil)
 	if err == nil || Reason(err) != "github_identity_conflict" || err.Error() != "review run already has a different GitHub identity" {
 		t.Fatalf("different review err=%v reason=%q", err, Reason(err))
 	}
@@ -346,7 +394,7 @@ func TestRecordPreservesUsageLimitClassification(t *testing.T) {
 	ctx := context.Background()
 	rec := failedRecord(uniqueRunID(t), time.Now().UTC().Truncate(time.Second))
 	rec.Attempts[0].Classification = "usage_limit"
-	if err := db.Record(ctx, rec); err != nil {
+	if err := db.Record(ctx, rec, nil); err != nil {
 		t.Fatal(err)
 	}
 	var class string
@@ -369,7 +417,7 @@ func TestRecordPersistsDistinctReviewerInstances(t *testing.T) {
 	}
 	rec.Attempts[0].ReviewerID = "opus-low"
 	rec.Attempts[1].ReviewerID = "opus-medium"
-	if err := db.Record(ctx, rec); err != nil {
+	if err := db.Record(ctx, rec, nil); err != nil {
 		t.Fatal(err)
 	}
 	var reviewers []string
@@ -410,7 +458,7 @@ func TestRecordRollsBackWhenLaterRowConflicts(t *testing.T) {
 	runID := uniqueRunID(t)
 	rec := successfulRecord(runID, "codexattempt0001", "codexnormal00001", uniqueReviewID(), now)
 	rec.Attempts[1].Scope = "codex"
-	err := db.Record(ctx, rec)
+	err := db.Record(ctx, rec, nil)
 	if err == nil || !strings.Contains(err.Error(), "constraint") || !strings.Contains(err.Error(), "stage_attempts") {
 		t.Fatalf("err=%v", err)
 	}
@@ -433,7 +481,7 @@ func TestRepeatedFinalizationPreservesPublicationAndAttempts(t *testing.T) {
 	runID := uniqueRunID(t)
 	reviewID := uniqueReviewID()
 	first := successfulRecord(runID, "codexattempt0001", "aggregatenorm000", reviewID, now)
-	if err := db.Record(ctx, first); err != nil {
+	if err := db.Record(ctx, first, nil); err != nil {
 		t.Fatal(err)
 	}
 	pub, err := db.ExistingPublication(ctx, runID)
@@ -444,7 +492,7 @@ func TestRepeatedFinalizationPreservesPublicationAndAttempts(t *testing.T) {
 	// Retrying finalization does not rerun providers or change attempt times.
 	second := first
 	second.Run.FinalizedAt = now.Add(time.Minute)
-	if err := db.Record(ctx, second); err != nil {
+	if err := db.Record(ctx, second, nil); err != nil {
 		t.Fatal(err)
 	}
 	replayed, err := db.ExistingPublication(ctx, runID)
@@ -474,11 +522,11 @@ func TestGitHubReviewIdentityIsUniquePerRun(t *testing.T) {
 	runID := uniqueRunID(t)
 	reviewID := uniqueReviewID()
 	first := successfulRecord(runID, "codexattempt0001", "aggregatenorm000", reviewID, now)
-	if err := db.Record(ctx, first); err != nil {
+	if err := db.Record(ctx, first, nil); err != nil {
 		t.Fatal(err)
 	}
 	other := successfulRecord(uniqueRunID(t), "codexattempt0001", "aggregatenorm000", reviewID, now)
-	if err := db.Record(ctx, other); err == nil || !strings.Contains(err.Error(), "review_runs_github_review_id_uidx") || Reason(err) != "unique_violation" || SQLState(err) != "23505" {
+	if err := db.Record(ctx, other, nil); err == nil || !strings.Contains(err.Error(), "review_runs_github_review_id_uidx") || Reason(err) != "unique_violation" || SQLState(err) != "23505" {
 		t.Fatalf("duplicate publication error=%v reason=%q", err, Reason(err))
 	}
 }
@@ -509,7 +557,7 @@ func TestRecordPersistsMuseAttempts(t *testing.T) {
 				rec.Attempts = []AttemptRow{failedAttempt(rec.Run.RunID, "muse", "museattempt00001", strings.Repeat("d", 64), now)}
 			}
 			for i := 0; i < 2; i++ {
-				if err := db.Record(ctx, rec); err != nil {
+				if err := db.Record(ctx, rec, nil); err != nil {
 					t.Fatal(err)
 				}
 			}

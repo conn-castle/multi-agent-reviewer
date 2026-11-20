@@ -33,7 +33,7 @@ func executionWriter(in *sfn.StartExecutionInput) (Writer, error) {
 		return Writer{}, errors.New("native workflow requires a deterministic name")
 	}
 	arn := executionIdentity(machine, name)
-	return Writer{ID: "sfn-" + digestString(arn), Kind: "sfn", Native: arn, Pin: hashValue(aws.ToString(in.Input)), Started: time.Now().Unix()}, nil
+	return Writer{ID: ExecutionWriterID(arn), Kind: "sfn", Native: arn, Pin: hashValue(aws.ToString(in.Input)), Started: time.Now().Unix()}, nil
 }
 func executionIdentity(machine, name string) string {
 	// StartExecution callers use an unqualified machine ARN.
@@ -124,8 +124,8 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 			return middleware.InitializeOutput{Result: result}, middleware.Metadata{}, nil
 		}
 		if read("launch_state") == "finished" {
-			// Finish requires authoritative native termination. Reconstruct only
-			// the identity/status actually proved by that retained evidence.
+			// A registration is finished once AWS showed nothing running under
+			// it. Reconstruct only the identity and status that implies.
 			switch input.(type) {
 			case *sfn.StartExecutionInput:
 				return middleware.InitializeOutput{}, middleware.Metadata{}, &st.ExecutionAlreadyExists{Message: aws.String("retained native execution is terminal")}
@@ -229,6 +229,10 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 		update.ExpressionAttributeValues[":launched"] = S("launched")
 	}
 	if state == "launched" {
+		// Lifecycle settlement does not believe AWS reporting no such launch
+		// for a while after this moment, as AWS's reads can lag its acceptance.
+		update.UpdateExpression = aws.String(aws.ToString(update.UpdateExpression) + ", launched_at=:launched_at")
+		update.ExpressionAttributeValues[":launched_at"] = N(time.Now().Unix())
 		response, marshal := json.Marshal(out.Result)
 		if marshal == nil && len(response) <= 80000 {
 			update.UpdateExpression = aws.String(aws.ToString(update.UpdateExpression) + ", launch_response=:response")

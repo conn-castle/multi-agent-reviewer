@@ -2,8 +2,6 @@ package lifecycle
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,8 +20,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	"github.com/aws/aws-sdk-go-v2/service/ecs"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go/middleware"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
@@ -105,75 +101,6 @@ func TestSummaryRespectsCallerBudgetAndKeepsBackgroundCatalogBudget(t *testing.T
 				t.Fatalf("five-second background lookup could not retain result: %v", read)
 			}
 		})
-	}
-}
-
-func TestNativeDrainUsesRetainedTaskAndExecutionReceiptsAfterNativeRetention(t *testing.T) {
-	store, _ := localStore(t)
-	ctx := context.Background()
-	var calls atomic.Int32
-	var missing atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "GetExecutionHistory") {
-			output, _ := json.Marshal(map[string]any{"Tasks": []map[string]string{{"TaskArn": "arn:aws:ecs:us-east-1:111122223333:task/fixture/auth"}}})
-			_ = json.NewEncoder(w).Encode(map[string]any{"events": []any{map[string]any{"id": 1, "type": "ExecutionStarted", "executionStartedEventDetails": map[string]string{"input": "{}"}}, map[string]any{"id": 2, "type": "TaskScheduled", "taskScheduledEventDetails": map[string]string{"resourceType": "ecs", "parameters": `{"Count":1}`}}, map[string]any{"id": 3, "previousEventId": 2, "type": "TaskSubmitted", "taskSubmittedEventDetails": map[string]string{"resourceType": "ecs", "output": string(output)}}}})
-			return
-		}
-		calls.Add(1)
-		if missing.Load() {
-			fmt.Fprint(w, `{"tasks":[],"failures":[{"reason":"MISSING"}]}`)
-			return
-		}
-		t.Errorf("expired native history consulted: %s", r.Header.Get("X-Amz-Target"))
-		w.WriteHeader(410)
-	}))
-	defer server.Close()
-	cfg := syntheticConfig(server.URL)
-	a := &AWS{Config: cfg, Store: store, Cache: Cache{Account: "111122223333"}, ECS: ecs.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg)}
-	token := strings.Repeat("d", 64)
-	cluster := "arn:aws:ecs:us-east-1:111122223333:cluster/fixture"
-	definition := "arn:aws:ecs:us-east-1:111122223333:task-definition/auth:1"
-	arn := "arn:aws:ecs:us-east-1:111122223333:task/fixture/auth"
-	_, e := store.Barrier().RegisterTask(ctx, &ecs.RunTaskInput{Cluster: aws.String(cluster), TaskDefinition: aws.String(definition), ClientToken: aws.String(token)})
-	if e != nil {
-		t.Fatal(e)
-	}
-	raw := json.RawMessage(fmt.Sprintf(`{"taskArn":%q,"clusterArn":%q,"taskDefinitionArn":%q,"startedBy":%q,"lastStatus":"STOPPED","containers":[{"exitCode":0}]}`, arn, cluster, definition, token[:36]))
-	if e = a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.ecs", Detail: raw}); e != nil {
-		t.Fatal(e)
-	}
-	execution := "arn:aws:states:us-east-1:111122223333:execution:review:old"
-	sum := sha256.Sum256([]byte(execution))
-	if e = store.Barrier().Register(ctx, maintenance.Writer{ID: "sfn-" + hex.EncodeToString(sum[:]), Kind: "sfn", Native: execution, Started: time.Now().AddDate(0, 0, -100).Unix()}, true); e != nil {
-		t.Fatal(e)
-	}
-	detail, _ := json.Marshal(map[string]string{"executionArn": execution, "status": "FAILED"})
-	if e = a.NativeEvent(ctx, events.CloudWatchEvent{Source: "aws.states", Detail: detail}); e != nil {
-		t.Fatal(e)
-	}
-	// A delayed registration can still drain from the permanent native receipt.
-	if e = store.Barrier().Register(ctx, maintenance.Writer{ID: "sfn-" + hex.EncodeToString(sum[:]), Kind: "sfn", Native: execution}, true); e != nil {
-		t.Fatal(e)
-	}
-	t.Setenv("MAR_LIFECYCLE_CLUSTER", cluster)
-	if done, _, e := a.Drain(ctx); e != nil || !done {
-		t.Fatalf("durable drain %v %v", done, e)
-	}
-	if calls.Load() != 0 {
-		t.Fatal("drain depended on expired native records")
-	}
-	writers, e := store.Barrier().Writers(ctx)
-	if e != nil || len(writers) != 0 {
-		t.Fatalf("completed native registrations retained: %+v %v", writers, e)
-	}
-	// Absence without a receipt remains a blocker, never a termination guess.
-	if e = store.Barrier().Register(ctx, maintenance.Writer{ID: "unknown", Kind: "ecs", Native: arn + "-unknown"}, true); e != nil {
-		t.Fatal(e)
-	}
-	calls.Store(0)
-	missing.Store(true)
-	if done, _, e := a.Drain(ctx); e == nil || done {
-		t.Fatal("missing native work without receipt authorized drain")
 	}
 }
 

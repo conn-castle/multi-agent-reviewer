@@ -10,6 +10,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -24,7 +25,9 @@ const DefaultTimeout = 2 * time.Minute
 type Database interface {
 	LockPublication(context.Context, string) (func(), error)
 	ExistingPublication(ctx context.Context, runID string) (*postgres.Publication, error)
-	Record(ctx context.Context, rec postgres.Record) error
+	// Record calls beforeCommit immediately before COMMIT and rolls back if
+	// it fails, returning its error unchanged.
+	Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) error
 }
 
 // Deps are the injected store, database, and publisher boundaries.
@@ -34,6 +37,12 @@ type Deps struct {
 	Publisher   Publisher
 	Now         func() time.Time
 	AfterGitHub func() error
+	// AuthorizeWrite is the review's lifecycle write check
+	// (maintenance.Store.AuthorizeWrite). It runs immediately before the
+	// GitHub publication and inside the history transaction immediately
+	// before COMMIT; neither passes through the AWS SDK's check. Nil only
+	// where no lifecycle is configured.
+	AuthorizeWrite func(context.Context) error
 }
 
 func (d Deps) defaults() Deps {
@@ -170,8 +179,13 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 				result.Reused = true
 			} else {
 				phase = telemetry.Start(ctx, "github_publication")
-				created, err := deps.Publisher.Create(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, rendered)
+				check, refused, recordCheck := writeCheck(deps)
+				created, err := deps.Publisher.Create(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, rendered, check)
+				recordCheck()
 				phase(err)
+				if *refused != nil {
+					return result, *refused
+				}
 				if created != nil {
 					// GitHub accepted the review even when its response then
 					// failed verification; keep that fact for the summary.
@@ -206,8 +220,15 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		phase(context.Cause(ctx))
 		return result, context.Cause(ctx)
 	}
-	err = deps.DB.Record(ctx, rec)
+	// The lifecycle check runs inside the transaction, right before COMMIT, so
+	// a review retired while its statements ran records nothing.
+	check, refused, recordCheck := writeCheck(deps)
+	err = deps.DB.Record(ctx, rec, check)
+	recordCheck()
 	phase(err)
+	if *refused != nil {
+		return result, *refused
+	}
 	if err != nil {
 		return result, failCause("database", "history write failed", err)
 	}
@@ -385,4 +406,36 @@ func requirePublication(pub *postgres.Publication, headCommit, login string) err
 
 func validPublicationURL(url string) bool {
 	return strings.HasPrefix(url, "https://") && !strings.ContainsAny(url, " \t\r\n")
+}
+
+// writeCheck returns check, which refuses a write whose review may no longer
+// write (its registration is finished or the writer gate is closed for an
+// update) and keeps that refusal in refused. The caller runs check as the last
+// step before the protected write and calls record once that write has
+// returned: recording the check's timing uploads it to S3, and no I/O may run
+// between a passed check and the write it allows. The recorded duration
+// therefore runs until the guarded write returns.
+func writeCheck(deps Deps) (check func(context.Context) error, refused *error, record func()) {
+	refused = new(error)
+	var finish func(error)
+	check = func(ctx context.Context) error {
+		if deps.AuthorizeWrite == nil {
+			return nil
+		}
+		finish = telemetry.Start(ctx, "lifecycle_write_check")
+		if err := deps.AuthorizeWrite(ctx); err != nil {
+			message := "the review's lifecycle check failed, so this write was not made"
+			if errors.Is(err, maintenance.ErrPaused) || errors.Is(err, maintenance.ErrRefused) {
+				message = "the review's lifecycle registration refused this write"
+			}
+			*refused = failCause("lifecycle", message, err)
+		}
+		return *refused
+	}
+	record = func() {
+		if finish != nil {
+			finish(*refused)
+		}
+	}
+	return check, refused, record
 }

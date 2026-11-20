@@ -23,7 +23,7 @@ func TestCreateInlineOnlyKeepsSingleCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
-	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
+	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestCreateReportsStringArrayDiagnostics(t *testing.T) {
 	}
 	gh := newPublicationGitHub(t)
 	gh.failKind = "string-422"
-	_, err = gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
+	_, err = gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered, nil)
 	var fe *Error
 	var request *githubcli.RequestError
 	if err == nil || !errors.As(err, &fe) || fe.Phase != "github" || fe.Message != "GitHub review rejected" || !errors.As(err, &request) ||
@@ -79,7 +79,7 @@ func TestPublicationIsAdvisoryForEveryNormalizedVerdict(t *testing.T) {
 				t.Fatal(err)
 			}
 			gh := newPublicationGitHub(t)
-			if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, request); err != nil {
+			if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, request, nil); err != nil {
 				t.Fatal(err)
 			}
 			var payload ReviewRequest
@@ -157,7 +157,7 @@ func TestCreateRejectsReviewByAnotherLoginButReportsIt(t *testing.T) {
 	}
 	gh := newPublicationGitHub(t)
 	gh.failKind = "create-other-login"
-	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
+	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered, nil)
 	if created == nil || created.ReviewID != 1 || created.Login != "someone-else" {
 		t.Fatalf("accepted review not reported: %+v", created)
 	}
@@ -257,7 +257,7 @@ func TestCreateMapsRejectedPostStatus(t *testing.T) {
 		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
 			gh := newPublicationGitHub(t)
 			gh.postStatus = tc.status
-			created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
+			created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered, nil)
 			var request *githubcli.RequestError
 			if created != nil || finalizeError(t, err).Message != tc.message || !errors.As(err, &request) || request.Diagnostic.Status != tc.status || request.RequestID != fmt.Sprintf("req-%d", tc.status) {
 				t.Fatalf("created=%+v err=%v", created, err)
@@ -308,7 +308,13 @@ func (g *publicationGitHub) counts() map[string]int {
 	return map[string]int{"creates": g.creates}
 }
 
-func (g *publicationGitHub) run(_ context.Context, _ string, args []string, opts githubcli.RunOpts) ([]byte, error) {
+func (g *publicationGitHub) run(ctx context.Context, _ string, args []string, opts githubcli.RunOpts) ([]byte, error) {
+	// A Runner calls Before last, right before it would start gh.
+	if opts.Before != nil {
+		if err := opts.Before(ctx); err != nil {
+			return nil, err
+		}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if contains(args, "graphql") {

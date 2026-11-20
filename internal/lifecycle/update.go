@@ -490,7 +490,9 @@ func (u Updater) pause(ctx context.Context, st, next State) (StepOutput, error) 
 		// Review workflows and tasks end with the Step Functions and ECS
 		// events that the NativeExecutionReceipts and NativeTaskReceipts
 		// rules deliver to the Failure function, which then ends this wait.
-		// Only a Lambda writer's end sends no event.
+		// Only a Lambda writer's end sends no event. A recent launch that AWS
+		// does not show yet sends none either; the re-check asks again, well
+		// within waitLimit (launchVisibility plus recheck).
 		return wait(map[bool]time.Duration{false: recheck, true: writerRecheck}[untracked])
 	}
 	if next.WritersOpen {

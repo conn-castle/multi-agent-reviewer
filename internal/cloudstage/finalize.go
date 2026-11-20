@@ -96,7 +96,13 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 			return finalizerFailed("prepare_publisher", mintErr)
 		}
 	}
-	result, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now})
+	phase = telemetry.Start(ctx, "lifecycle_write_check_client")
+	authorize, err := host.writeCheck(ctx)
+	phase(err)
+	if err != nil {
+		return finalizerFailed("lifecycle_write_check_client", err)
+	}
+	result, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now, AuthorizeWrite: authorize})
 	return finalizationOutcome(result, err)
 }
 
@@ -322,7 +328,12 @@ func (skipPublisher) FindMarker(context.Context, string, string, int, string) (*
 	return nil, nil
 }
 
-func (p skipPublisher) Create(_ context.Context, _, _ string, _ int, review finalize.ReviewRequest) (*postgres.Publication, error) {
+func (p skipPublisher) Create(ctx context.Context, _, _ string, _ int, review finalize.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+	if authorize != nil {
+		if err := authorize(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return p.publication(review.CommitID), nil
 }
 

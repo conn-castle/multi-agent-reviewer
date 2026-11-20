@@ -25,6 +25,9 @@ type RunOpts struct {
 	// ManageProcessGroup is for noninteractive preparation commands whose
 	// children must stop before the checkout or invocation can be released.
 	ManageProcessGroup bool
+	// Before, when set, is the last thing a Runner does before it starts the
+	// process; if it fails, nothing is started and its error is returned.
+	Before func(context.Context) error
 }
 
 // Run executes a host command with a closed environment and bounded output.
@@ -64,6 +67,11 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 		cmd.Stdin = nil
 	}
 	cmd.WaitDelay = 4 * time.Second
+	if opts.Before != nil {
+		if err := opts.Before(ctx); err != nil {
+			return nil, err
+		}
+	}
 	runErr := runCommand(ctx, cmd, opts.ManageProcessGroup)
 	if probeCleanup != nil {
 		runErr = errors.Join(runErr, probeCleanup)

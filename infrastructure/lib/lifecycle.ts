@@ -574,7 +574,9 @@ export class LifecycleStack extends cdk.Stack {
         }),
       );
 
-    // Draining reads review workflows, tasks and their stop proofs.
+    // Kept for an earlier release's Pause, which reads review stop proofs and
+    // execution history and can still run while an update replaces it. This
+    // release's Pause and Failure function read neither.
     worker.role.addToPolicy(
       new iam.PolicyStatement({
         actions: ["s3:GetObject", "s3:GetObjectVersion"],
@@ -611,6 +613,42 @@ export class LifecycleStack extends cdk.Stack {
         resources: [arn("ecs", "task/*/*")],
       }),
     );
+    // Pause (worker) and the Failure function on an event close a workflow's
+    // or sign-in task's registration from AWS's current answer: the workflow's
+    // status (states:DescribeExecution, above), the review cluster's tasks
+    // (the cluster's name is in the hosted outputs parameter), and a stop of
+    // each task that an ended workflow left running.
+    const reviewTasks = arn("ecs", "task/MultiAgentReviewer-*/*");
+    failure.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:ListTasks"],
+        resources: ["*"],
+        conditions: {
+          ArnLike: {
+            "ecs:cluster": arn("ecs", "cluster/MultiAgentReviewer-*"),
+          },
+        },
+      }),
+    );
+    failure.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:DescribeTasks"],
+        resources: [reviewTasks],
+      }),
+    );
+    failure.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter"],
+        resources: [parameter("hosted/outputs")],
+      }),
+    );
+    for (const f of [worker, failure])
+      f.role.addToPolicy(
+        new iam.PolicyStatement({
+          actions: ["ecs:StopTask"],
+          resources: [reviewTasks],
+        }),
+      );
 
     const url = new lambda.CfnUrl(this, "ControlURL", {
       targetFunctionArn: http.f.attrArn,

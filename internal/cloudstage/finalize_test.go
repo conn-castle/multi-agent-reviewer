@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
@@ -226,14 +227,14 @@ func TestFinalizationArtifactFailureRetainsServiceCauseAndIdentity(t *testing.T)
 
 func TestSkipPublisherUsesReservedReviewIDs(t *testing.T) {
 	pub := skipPublisher{runID: "abcdefghijklmnop"}
-	first, err := pub.Create(context.Background(), "acme", "widget", 1, finalize.ReviewRequest{CommitID: stringsRepeat("b", 40)})
+	first, err := pub.Create(context.Background(), "acme", "widget", 1, finalize.ReviewRequest{CommitID: stringsRepeat("b", 40)}, nil)
 	if err != nil || first == nil {
 		t.Fatalf("create err=%v pub=%v", err, first)
 	}
 	if first.ReviewID <= fixtureReviewIDBase {
 		t.Fatalf("review id %d is not in the reserved fixture range", first.ReviewID)
 	}
-	again, err := pub.Create(context.Background(), "acme", "widget", 1, finalize.ReviewRequest{CommitID: stringsRepeat("b", 40)})
+	again, err := pub.Create(context.Background(), "acme", "widget", 1, finalize.ReviewRequest{CommitID: stringsRepeat("b", 40)}, nil)
 	if err != nil || again == nil || again.ReviewID != first.ReviewID {
 		t.Fatalf("deterministic id first=%d again=%d err=%v", first.ReviewID, again.ReviewID, err)
 	}
@@ -916,4 +917,62 @@ func (m *memStore) ExactObjectExists(_ context.Context, _, key string) (bool, er
 	defer m.mu.Unlock()
 	_, ok := m.objects[key]
 	return ok, nil
+}
+
+// A Finalize task whose review may no longer write (its registration was
+// finished by an update, or the writer gate is closed) fails like any other
+// refused write: one classified stage_failure, nothing published or recorded.
+func TestFinalizeRefusedByLifecycleRecordsNothing(t *testing.T) {
+	requireDatabase(t)
+	store, runID, raw := publishedFixtureRun(t)
+	records := captureStageLogs(t)
+	checks := 0
+	refuse := func(context.Context) error { checks++; return maintenance.ErrPaused }
+	out, err := Finalize(context.Background(), raw, Host{Store: store, AuthorizeWrite: refuse})
+	if !errors.Is(err, maintenance.ErrPaused) || checks != 1 || out.Status != StatusFinalizerFailed || out.Phase != "lifecycle" || out.History == "recorded" || out.Publication == "published" {
+		t.Fatalf("outcome=%+v err=%v checks=%d", out, err, checks)
+	}
+	failure := onlyRecord(t, records(), "stage_failure")
+	if failure["level"] != "ERROR" || failure["run_id"] != runID || failure["phase"] != "lifecycle" || failure["message"] != out.Message {
+		t.Fatalf("stage_failure=%v", failure)
+	}
+	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if stored, err := db.ExistingPublication(context.Background(), runID); err != nil || stored != nil {
+		t.Fatalf("refused finalization recorded history: %+v err=%v", stored, err)
+	}
+}
+
+// A review retired while Finalize's history transaction ran must record
+// nothing; it reports what a failed history write reports.
+func TestFinalizeRetiredBeforeHistoryCommitRecordsNothing(t *testing.T) {
+	requireDatabase(t)
+	store, runID, raw := publishedFixtureRun(t)
+	records := captureStageLogs(t)
+	checks := 0
+	retireAtCommit := func(context.Context) error {
+		checks++
+		if checks == 1 {
+			return nil // The publication check passes.
+		}
+		return maintenance.ErrPaused
+	}
+	out, err := Finalize(context.Background(), raw, Host{Store: store, AuthorizeWrite: retireAtCommit})
+	if !errors.Is(err, maintenance.ErrPaused) || checks != 2 || out.Status != StatusFinalizerFailed || out.Phase != "lifecycle" || out.Publication != "skipped_fixture" || out.History != "not_recorded" {
+		t.Fatalf("outcome=%+v err=%v checks=%d", out, err, checks)
+	}
+	if failure := onlyRecord(t, records(), "stage_failure"); failure["phase"] != "lifecycle" || failure["run_id"] != runID {
+		t.Fatalf("stage_failure=%v", failure)
+	}
+	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if stored, err := db.ExistingPublication(context.Background(), runID); err != nil || stored != nil {
+		t.Fatalf("history committed after the lifecycle refused it: %+v err=%v", stored, err)
+	}
 }

@@ -31,7 +31,11 @@ func (c Client) runner() Runner {
 }
 
 func (c Client) invoke(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
-	out, err := c.runner()(ctx, "gh", args, RunOpts{Env: Env(), Stdin: stdin})
+	return c.invokeAfter(ctx, args, stdin, nil)
+}
+
+func (c Client) invokeAfter(ctx context.Context, args []string, stdin []byte, before func(context.Context) error) ([]byte, error) {
+	out, err := c.runner()(ctx, "gh", args, RunOpts{Env: Env(), Stdin: stdin, Before: before})
 	if err != nil {
 		return out, err
 	}
@@ -111,8 +115,11 @@ func (r Response) Invalid(ctx context.Context, reason string) error {
 }
 
 // Post sends JSON on stdin to a GitHub REST path. Writes are never replayed:
-// a lost response must be reconciled by the caller.
-func (c Client) Post(ctx context.Context, path string, payload []byte) (Response, error) {
+// a lost response must be reconciled by the caller. before, when set, runs
+// immediately before the gh process is started (RunOpts.Before), after the
+// executable is resolved and the command built; if it fails, nothing is sent
+// and its error is returned unchanged.
+func (c Client) Post(ctx context.Context, path string, payload []byte, before func(context.Context) error) (Response, error) {
 	path, err := SafeAPIPath(path)
 	if err != nil {
 		return Response{}, err
@@ -121,7 +128,19 @@ func (c Client) Post(ctx context.Context, path string, payload []byte) (Response
 		return Response{}, fmt.Errorf("GitHub request for %s failed", path)
 	}
 	finish := requestTiming(ctx, "POST", path)
-	out, err := c.invoke(ctx, apiArgs("--include", "--method", "POST", "--input", "-", path), payload)
+	var refused error
+	check := before
+	if before != nil {
+		check = func(ctx context.Context) error {
+			refused = before(ctx)
+			return refused
+		}
+	}
+	out, err := c.invokeAfter(ctx, apiArgs("--include", "--method", "POST", "--input", "-", path), payload, check)
+	if refused != nil {
+		finish(response{}, refused)
+		return Response{}, refused
+	}
 	resp := parseResponse(out)
 	result := Response{Status: resp.statusOr(201), Body: resp.body, path: path, frame: resp}
 	if err != nil {

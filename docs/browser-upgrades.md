@@ -51,14 +51,62 @@ complete. See [How the update waits](#how-the-update-waits).
    repository with the same loop as first installation, including
    checksum-pinned review tools from their official sources. Reviews keep
    running until Pause reviews closes admission.
-2. **Pause reviews.** Review admission closes. Reviews already running finish on
-   their own; nothing is stopped. Then the writer gate closes and MAR records the
-   number of saved reviews. If the review history database is still resuming,
+2. **Pause reviews.** Review admission closes. Reviews still running finish on
+   their own, and Pause waits for them. Then the writer gate closes and MAR
+   records the number of saved reviews. If the review history database is still resuming,
    the count is recorded during Back up instead, and Back up does not finish
    without it. If reviews are still paused from an update that ended without
    reopening them, MAR keeps the count recorded then, so a later check still
    compares against it. New requests that arrive while paused are stored and
    replayed later.
+
+   Pause asks AWS, each time it looks, whether anything still runs under each
+   registered review or model-catalog workflow and provider sign-in task. A
+   workflow that Step Functions reports running or pending a redrive is left
+   alone. Once it has ended, or Step Functions no longer has it, MAR looks in
+   the review cluster for its tasks: with none running it marks the workflow
+   finished; a task it left running is stopped, and Pause waits until ECS
+   reports that task stopped. Before each stop and before marking the workflow
+   finished, MAR reads its status again and does neither if it is running again
+   or was redriven. A sign-in task is never stopped; Pause waits until ECS
+   reports it stopped or no longer has it. AWS can take a while to show a
+   launch it accepted (ECS recommends retrying reads for up to about five
+   minutes), so for five minutes after AWS accepted a workflow or sign-in task,
+   MAR does not count AWS not showing it as ended; Pause looks again within two
+   minutes. Five minutes is MAR's cutoff, not an AWS guarantee: if AWS shows a
+   launch only after that, its registration may already be finished and its
+   tasks are then refused. The events of an ended workflow or task settle its
+   own registration the same way.
+
+   After Pause the writer gate is closed and every checked write is refused:
+   AWS changes by review tasks and Lambda functions, Finalize's GitHub review
+   and Finalize's review-history COMMIT. A finished workflow's tasks are also
+   refused when they start and at each checked write, even after reviews
+   reopen; its Lambda steps are not, but each Lambda invocation has its own
+   bounded registration that Pause waits for. Limits: a write that passed its
+   check can still complete the one request it had in flight, including its
+   retries; the file system that keeps the Codex, Antigravity, Grok and Muse
+   sign-ins is not checked, so a provider CLI already running in a task can
+   save a refreshed sign-in there and the task can remove one a reconnect
+   replaced (updates neither back up nor restore it; it has its own daily
+   backup); and Step Functions' reads are eventually consistent, so a manual
+   redrive they do not show yet can have its tasks stopped or its workflow
+   marked finished. A redrive of a workflow already marked finished fails if
+   it needs to start an ECS task, because that task is refused; a redrive that
+   starts no task, such as one resuming at the final status report, can still
+   complete.
+
+   If Step Functions, ECS or the `/multi-agent-reviewer/hosted/outputs`
+   parameter cannot be read, or a task cannot be stopped, Pause fails naming
+   the workflow or task, the AWS error and the permission to check
+   (`states:DescribeExecution`, `ecs:ListTasks`, `ecs:DescribeTasks`,
+   `ecs:StopTask` or `ssm:GetParameter`), after settling the others. Reviews
+   reopen by the rule in [When something fails](#when-something-fails); start
+   the update again. If a workflow's or sign-in task's launch reply was lost
+   and AWS shows no such workflow or task, Pause fails naming its registration
+   until someone inspects it. A sign-in task whose ARN MAR has recorded (the
+   task reported in, or ECS showed it) is not such a lost launch: once ECS no
+   longer shows it, it counts as ended.
 3. **Back up.** AWS Backup starts on-demand backups of the Aurora review history
    cluster and the `ManagementAuth` settings table together, into the lifecycle
    stack's retained `mar-preupdate-*` vault. Each recovery point is deleted by
@@ -111,8 +159,8 @@ function, which receives these EventBridge events, ends the wait:
   images);
 - ended review tasks and review workflows (Pause reviews): ECS task stops in
   the application's cluster and Step Functions execution ends of the
-  application's state machines, the same events that already record their
-  receipts.
+  application's state machines, the same events that settle their
+  registrations.
 
 The image job uses Step Functions' CodeBuild integration, which waits for the
 build itself. An event can be lost or arrive before the workflow waits, so

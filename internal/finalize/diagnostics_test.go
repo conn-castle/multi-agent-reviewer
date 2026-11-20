@@ -32,7 +32,9 @@ type failingHistoryDB struct {
 	cause error
 }
 
-func (d failingHistoryDB) Record(context.Context, postgres.Record) error { return d.cause }
+func (d failingHistoryDB) Record(context.Context, postgres.Record, func(context.Context) error) error {
+	return d.cause
+}
 
 func TestFinalizationRetainsHistoryWriteCause(t *testing.T) {
 	fx := newFixture(t)

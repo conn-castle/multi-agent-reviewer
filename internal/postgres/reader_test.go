@@ -256,7 +256,7 @@ func checkReaderBoundary(t *testing.T, ownerURL string, owner *pgx.Conn, role st
 		t.Fatal(err)
 	}
 	rec := successfulRecord(uniqueRunID(t), "providerattempt1", "normalizeattemp1", uniqueReviewID(), time.Now().UTC().Truncate(time.Microsecond))
-	if err := ownerDB.Record(ctx, rec); err != nil {
+	if err := ownerDB.Record(ctx, rec, nil); err != nil {
 		t.Fatal(err)
 	}
 	ownerDB.Close()

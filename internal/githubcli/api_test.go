@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,7 +31,7 @@ func TestPostSendsJSONOnStdin(t *testing.T) {
 		return []byte(`{"id":1}`), nil
 	}}
 	payload := []byte(`{"event":"COMMENT"}`)
-	resp, err := client.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", payload)
+	resp, err := client.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", payload, nil)
 	if err != nil || resp.Status != 201 {
 		t.Fatalf("status=%d err=%v", resp.Status, err)
 	}
@@ -181,7 +183,7 @@ func TestRequestErrorCarriesGitHubReason(t *testing.T) {
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
 		return raw, &CommandError{Name: "gh", ExitCode: 1, Stdout: raw}
 	}}
-	_, err := c.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", []byte(`{}`))
+	_, err := c.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", []byte(`{}`), nil)
 	var request *RequestError
 	if !errors.As(err, &request) || request.Diagnostic.Reason != "integration_permission_missing" || request.RequestID != "gql-9" {
 		t.Fatalf("request=%+v err=%v", request, err)
@@ -238,7 +240,7 @@ func TestSuccessStatusComesFromIncludedFrame(t *testing.T) {
 	}
 	// GitHub answers review creation with 200; the hardcoded 201 is only the
 	// fallback for runners that return no --include frame.
-	resp, err := respond("HTTP/2.0 200 OK\r\nX-Github-Request-Id: post-1\r\n\r\n{\"id\":1}").Post(context.Background(), "repos/acme/widget/pulls/3/reviews", []byte(`{}`))
+	resp, err := respond("HTTP/2.0 200 OK\r\nX-Github-Request-Id: post-1\r\n\r\n{\"id\":1}").Post(context.Background(), "repos/acme/widget/pulls/3/reviews", []byte(`{}`), nil)
 	if err != nil || resp.Status != 200 || string(resp.Body) != `{"id":1}` {
 		t.Fatalf("POST status=%d body=%s err=%v", resp.Status, resp.Body, err)
 	}
@@ -253,7 +255,7 @@ func TestPostInvalidKeepsRequestIdentity(t *testing.T) {
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
 		return []byte("HTTP/2.0 200 OK\r\nX-Github-Request-Id: post-accepted\r\n\r\n" + body), nil
 	}}
-	resp, err := c.Post(context.Background(), "repos/acme/widget/pulls/3/reviews?private=1", []byte(`{}`))
+	resp, err := c.Post(context.Background(), "repos/acme/widget/pulls/3/reviews?private=1", []byte(`{}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,5 +300,50 @@ func TestViewerLoginInvalidBodyKeepsRequestIdentity(t *testing.T) {
 	var request *RequestError
 	if !errors.As(err, &request) || request.RequestID != "gql-invalid" || request.Diagnostic.Status != 200 || !strings.Contains(err.Error(), "identity is invalid") {
 		t.Fatalf("invalid GraphQL identity lost request identity: %v", err)
+	}
+}
+
+// The write check is the last thing before gh starts: it runs after the
+// executable is found, and when it refuses, no process is started and its
+// error is returned unchanged.
+func TestPostChecksImmediatelyBeforeStartingGh(t *testing.T) {
+	// A space in the directory must not break the fake gh's marker.
+	dir := filepath.Join(t.TempDir(), "with space")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	started := filepath.Join(dir, "started")
+	gh := filepath.Join(dir, "gh")
+	if err := os.WriteFile(gh, []byte("#!/bin/sh\n: > \"${0%/*}/started\"\nprintf 'HTTP/2.0 201 Created\\r\\n\\r\\n{}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("lifecycle registration refused this write")
+	for _, c := range []struct {
+		name    string
+		path    string
+		check   error
+		checked bool
+		start   bool
+	}{
+		{name: "allowed", path: dir, checked: true, start: true},
+		{name: "refused", path: dir, check: refused, checked: true},
+		{name: "gh not installed", path: t.TempDir()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_ = os.Remove(started)
+			t.Setenv("PATH", c.path)
+			checked := false
+			_, err := Client{}.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", []byte(`{}`), func(context.Context) error {
+				checked = true
+				return c.check
+			})
+			_, statErr := os.Stat(started)
+			if checked != c.checked || (statErr == nil) != c.start {
+				t.Fatalf("checked=%v started=%v err=%v", checked, statErr == nil, err)
+			}
+			if c.check != nil && err != c.check {
+				t.Fatalf("refusal returned %v, want it unchanged", err)
+			}
+		})
 	}
 }

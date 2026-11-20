@@ -70,7 +70,7 @@ func TestHistoryOrdersPagesScopesRepositoriesAndIgnoresSupersededFailures(t *tes
 		rec := successfulRecord(run, "providerattempt1", "normalizeattemp1", uniqueReviewID(), base.Add(time.Duration(i)*time.Minute))
 		rec.Run.RepositoryID = repoID
 		rec.Run.PullRequest = int64(i + 1)
-		if err := db.Record(ctx, rec); err != nil {
+		if err := db.Record(ctx, rec, nil); err != nil {
 			t.Fatal(err)
 		}
 		if i == 26 {
@@ -80,12 +80,12 @@ func TestHistoryOrdersPagesScopesRepositoriesAndIgnoresSupersededFailures(t *tes
 	// A failed earlier native attempt remains audit evidence, but the current
 	// successful attempt must keep the recovered review out of Needs attention.
 	recovered.Attempts = append(recovered.Attempts, failedAttempt(recovered.Run.RunID, "codex", "oldfailedattempt", recovered.Run.RunManifestSHA256, recovered.Run.PreparedAt.Add(-time.Minute)))
-	if err := db.Record(ctx, recovered); err != nil {
+	if err := db.Record(ctx, recovered, nil); err != nil {
 		t.Fatal(err)
 	}
 	other := successfulRecord(uniqueRunID(t), "providerattempt1", "normalizeattemp1", uniqueReviewID(), base.Add(time.Hour))
 	other.Run.RepositoryID = repoID + 1
-	if err := db.Record(ctx, other); err != nil {
+	if err := db.Record(ctx, other, nil); err != nil {
 		t.Fatal(err)
 	}
 	history := &History{API: postgresDataAPI{db}, Cluster: "cluster", Secret: "secret"}

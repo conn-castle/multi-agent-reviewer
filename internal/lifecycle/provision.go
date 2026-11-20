@@ -109,7 +109,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 	bound, cancel := context.WithTimeout(ctx, 8*time.Minute)
 	defer cancel()
 	for {
-		native, done, e := a.observeStoppedTask(bound, task.Cluster, pending.ARN, false)
+		native, done, e := a.observeStoppedTask(bound, task.Cluster, pending.ARN)
 		if e != nil {
 			return physical, nil, e
 		}

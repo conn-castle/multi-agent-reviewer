@@ -25,10 +25,13 @@ const (
 // the publisher or head: the review exists, so the caller must report it as
 // published. Fields that could not be read are zero. A retry recovers the
 // review by its marker.
+//
+// Create runs authorize, when set, as the last step before it sends the
+// review, with no other I/O between them; if authorize fails, nothing is sent.
 type Publisher interface {
 	Identity(context.Context) (string, error)
 	FindMarker(ctx context.Context, owner, repo string, pull int, marker string) (*postgres.Publication, error)
-	Create(ctx context.Context, owner, repo string, pull int, review ReviewRequest) (*postgres.Publication, error)
+	Create(ctx context.Context, owner, repo string, pull int, review ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error)
 }
 
 // GitHubPublisher publishes through the extracted gh api boundary.
@@ -208,7 +211,7 @@ func (p *GitHubPublisher) listReviews(ctx context.Context, owner, repo string, p
 // Create posts one review and requires a positive returned identity. After
 // GitHub accepts the POST, every rejection returns the partial publication
 // (see Publisher) so the created review is never reported as absent.
-func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull int, review ReviewRequest) (*postgres.Publication, error) {
+func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull int, review ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
 	login, err := p.Identity(ctx)
 	if err != nil {
 		return nil, err
@@ -224,7 +227,7 @@ func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull i
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
 	}
-	created, err := p.postReview(ctx, path, payload)
+	created, err := p.postReview(ctx, path, payload, authorize)
 	if err != nil {
 		return created.publication(), err
 	}
@@ -244,8 +247,20 @@ func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull i
 // outcome is unknown). An accepted POST whose body fails validation returns
 // the fields read so far with an invalid-response error that keeps the GitHub
 // request ID, HTTP status and response digest.
-func (p *GitHubPublisher) postReview(ctx context.Context, path string, payload []byte) (*createdReview, error) {
-	resp, err := p.Client.Post(ctx, path, payload)
+func (p *GitHubPublisher) postReview(ctx context.Context, path string, payload []byte, authorize func(context.Context) error) (*createdReview, error) {
+	var refused error
+	check := authorize
+	if authorize != nil {
+		check = func(ctx context.Context) error {
+			refused = authorize(ctx)
+			return refused
+		}
+	}
+	resp, err := p.Client.Post(ctx, path, payload, check)
+	if refused != nil {
+		// No POST was sent: this is the lifecycle's refusal, not a GitHub failure.
+		return nil, refused
+	}
 	if err != nil {
 		if resp.Status == 401 {
 			return nil, failCause("github", "GitHub authentication is required", err)

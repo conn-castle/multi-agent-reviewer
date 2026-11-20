@@ -164,8 +164,10 @@ type finalizeTestDB struct{ closed bool }
 func (*finalizeTestDB) ExistingPublication(context.Context, string) (*postgres.Publication, error) {
 	return nil, nil
 }
-func (*finalizeTestDB) Record(context.Context, postgres.Record) error { return nil }
-func (d *finalizeTestDB) Close()                                      { d.closed = true }
+func (*finalizeTestDB) Record(context.Context, postgres.Record, func(context.Context) error) error {
+	return nil
+}
+func (d *finalizeTestDB) Close() { d.closed = true }
 
 // blockingStore holds every read until the caller's context ends.
 type blockingStore struct{ emptyStore }

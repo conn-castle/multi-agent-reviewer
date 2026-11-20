@@ -127,7 +127,12 @@ func (*partialPublisher) Identity(context.Context) (string, error) { return "qua
 func (*partialPublisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
 	return nil, nil
 }
-func (p *partialPublisher) Create(_ context.Context, _, _ string, _ int, review ReviewRequest) (*postgres.Publication, error) {
+func (p *partialPublisher) Create(ctx context.Context, _, _ string, _ int, review ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+	if authorize != nil {
+		if err := authorize(ctx); err != nil {
+			return nil, err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.creates++
