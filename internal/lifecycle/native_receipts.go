@@ -214,11 +214,11 @@ func (a *AWS) settleExecution(ctx context.Context, w maintenance.Writer, stopped
 		return false, fmt.Errorf("could not find the review cluster for workflow %s (%s); Pause finishes it once the cluster is known. Start the update again; if this repeats, check the SSM parameter /multi-agent-reviewer/hosted/outputs and the lifecycle roles' ssm:GetParameter permission", execution, SafeDiagnostic(e))
 	}
 	skip := a.eventTask(stopped, cluster)
-	tasks, late, e := a.tasksOf(ctx, cluster, skip, func(t et.Task) bool { return aws.ToString(t.Group) == execution })
+	tasks, incomplete, later, e := a.tasksOf(ctx, cluster, skip, func(t et.Task) bool { return aws.ToString(t.Group) == execution })
 	if e != nil {
 		return false, failed("read the review cluster's tasks", e)
 	}
-	open := late
+	open := incomplete || later
 	var stop []string
 	for _, t := range tasks {
 		arn := aws.ToString(t.TaskArn)
@@ -328,7 +328,7 @@ func (a *AWS) settleTask(ctx context.Context, w maintenance.Writer, stopped *et.
 			return false, e
 		}
 	}
-	tasks, late, e := a.tasksOf(ctx, cluster, skip, ours)
+	tasks, incomplete, later, e := a.tasksOf(ctx, cluster, skip, ours)
 	if e != nil {
 		return false, failed("read the cluster's tasks", e)
 	}
@@ -336,7 +336,7 @@ func (a *AWS) settleTask(ctx context.Context, w maintenance.Writer, stopped *et.
 	if skip != "" {
 		found[skip] = true
 	}
-	open := late
+	open := incomplete || later
 	for _, t := range tasks {
 		id := aws.ToString(t.TaskArn)
 		if !found[id] && aws.ToString(t.LastStatus) != "STOPPED" {
@@ -344,11 +344,13 @@ func (a *AWS) settleTask(ctx context.Context, w maintenance.Writer, stopped *et.
 		}
 		found[id] = true
 	}
-	if len(found) == 1 && !late {
+	if len(found) == 1 && !incomplete {
 		// ECS showed this launch's one task (one RunTask under one client
-		// token). Keep its identity, also while it runs: a later pass can then
-		// describe it by ARN after it has left the listings, and a re-entered
-		// launch returns it instead of launching again.
+		// token), on the first listing or a later one, and described every
+		// task it listed. Keep the task's identity, also while it runs: a later
+		// pass then describes it by ARN after it has left the listings, and
+		// once the registration is finished an exact re-entry of its launch
+		// returns this ARN instead of launching again.
 		for id := range found {
 			if e := a.Store.Barrier().TaskLaunched(ctx, w.ID, id); e != nil {
 				return false, e
@@ -460,13 +462,14 @@ func statusUnreadable(arn string, e error) error {
 // tasksOf reads the cluster's tasks from ECS now and returns those for which
 // ours is true. skip, the task of the STOPPED event being handled, is neither
 // described nor returned. A task that ECS reports MISSING is gone only if a
-// second listing no longer shows it. late reports that the second listing showed a
-// task of ours, or one ECS could not describe, that the first did not: the
-// caller keeps its registration open for this pass.
-func (a *AWS) tasksOf(ctx context.Context, cluster, skip string, ours func(et.Task) bool) (tasks []et.Task, late bool, err error) {
+// second listing no longer shows it. incomplete reports that the second
+// listing showed a task, not in the first, that ECS could not describe, so
+// tasks may lack one of ours; later reports that it showed a task of ours that
+// the first did not. Either keeps the caller's registration open for this pass.
+func (a *AWS) tasksOf(ctx context.Context, cluster, skip string, ours func(et.Task) bool) (tasks []et.Task, incomplete, later bool, err error) {
 	listed, e := a.clusterTasks(ctx, cluster)
 	if e != nil {
-		return nil, false, e
+		return nil, false, false, e
 	}
 	var first []string
 	for _, arn := range listed {
@@ -476,12 +479,12 @@ func (a *AWS) tasksOf(ctx context.Context, cluster, skip string, ours func(et.Ta
 	}
 	described, missing, e := a.describeTasks(ctx, cluster, first)
 	if e != nil {
-		return nil, false, e
+		return nil, false, false, e
 	}
 	if len(missing) > 0 {
 		again, e := a.clusterTasks(ctx, cluster)
 		if e != nil {
-			return nil, false, e
+			return nil, false, false, e
 		}
 		seen, present := map[string]bool{skip: true}, map[string]bool{}
 		for _, arn := range first {
@@ -501,16 +504,16 @@ func (a *AWS) tasksOf(ctx context.Context, cluster, skip string, ours func(et.Ta
 			}
 		}
 		if len(still) > 0 {
-			return nil, false, errors.New("ECS lists but cannot describe " + strings.Join(still, ", "))
+			return nil, false, false, errors.New("ECS lists but cannot describe " + strings.Join(still, ", "))
 		}
 		more, unknown, e := a.describeTasks(ctx, cluster, fresh)
 		if e != nil {
-			return nil, false, e
+			return nil, false, false, e
 		}
-		late = len(unknown) > 0
+		incomplete = len(unknown) > 0
 		for _, t := range more {
 			if ours(t) {
-				late = true
+				later = true
 			}
 		}
 		described = append(described, more...)
@@ -520,7 +523,7 @@ func (a *AWS) tasksOf(ctx context.Context, cluster, skip string, ours func(et.Ta
 			tasks = append(tasks, t)
 		}
 	}
-	return tasks, late, nil
+	return tasks, incomplete, later, nil
 }
 
 // describeTasks describes the tasks in batches of 100. Every task must be

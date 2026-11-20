@@ -67,7 +67,8 @@ type fakeAWS struct {
 	reasons    map[string]string
 	batches    []int
 	parameter  string
-	startFails int // StartExecution answers HTTP 500 this many times
+	startFails int    // StartExecution and RunTask answer HTTP 500 this many times
+	launch     string // the task RunTask reports launching
 }
 
 func newFakeAWS(t *testing.T) *fakeAWS {
@@ -103,6 +104,7 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		operation = "GetObject"
 	}
 	f.calls[operation]++
+	w.Header().Set("x-amzn-RequestId", fmt.Sprintf("%s-%d", operation, f.calls[operation]))
 	if f.before != nil {
 		f.before(operation, f.calls[operation])
 	}
@@ -183,6 +185,14 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fmt.Fprintf(w, `{"executionArn":%q,"startDate":1}`, executionARNForTest(in.Machine, in.Name))
+	case "RunTask":
+		if f.startFails > 0 {
+			f.startFails--
+			w.WriteHeader(500)
+			fmt.Fprint(w, `{"__type":"ServerException","message":"synthetic"}`)
+			return
+		}
+		fmt.Fprintf(w, `{"tasks":[{"taskArn":%q,"lastStatus":"PROVISIONING"}],"failures":[]}`, f.launch)
 	case "GetParameter":
 		_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Name": "/multi-agent-reviewer/hosted/outputs", "Value": f.parameter}})
 	case "GetObject":
@@ -1028,11 +1038,15 @@ func TestRecentLaunchThatAWSDoesNotShowYet(t *testing.T) {
 		if e := r.store.Barrier().Register(r.ctx, w, true); e != nil {
 			t.Fatal(e)
 		}
-		// The task records its own ARN at entry (AuthorizeTask); ECS's reads
-		// then still lag.
-		if e := r.store.Barrier().TaskLaunched(r.ctx, w.ID, signIn); e != nil {
+		// The task records its own ARN at entry, once ECS describes it as this
+		// launch's task; ECS's reads then lag again and show no such task.
+		r.fake.task(signIn, fakeTask{startedBy: token[:36], definition: authDefinition, desired: "RUNNING", last: "RUNNING"})
+		if e := r.store.Barrier().AuthorizeTask(r.ctx, r.a.ECS, "", w.ID, signIn); e != nil {
 			t.Fatal(e)
 		}
+		r.fake.mu.Lock()
+		r.fake.forget(signIn)
+		r.fake.mu.Unlock()
 		done, _, e := r.a.Drain(r.ctx)
 		if e != nil || done || !r.open(t, w.ID) {
 			t.Fatalf("Drain=%v,%v; open=%v", done, e, r.open(t, w.ID))
@@ -1172,5 +1186,76 @@ func TestTaskFoundByTokenWhileRunningKeepsItsIdentity(t *testing.T) {
 	done, _, e := r.a.Drain(r.ctx)
 	if e != nil || !done || r.open(t, auth.ID) {
 		t.Fatalf("Drain=%v,%v; open=%v", done, e, r.open(t, auth.ID))
+	}
+}
+
+// A sign-in task that ECS first shows on the second listing, taken because a
+// task of the first listing could no longer be described, keeps its identity
+// once that listing describes every task: the registration stays open for
+// that pass, and a later pass settles it by ARN after the task has left the
+// listings.
+func TestSoleTaskFoundOnASecondListingKeepsItsIdentity(t *testing.T) {
+	r := newCloseRig(t)
+	token := strings.Repeat("7", 64)
+	auth := maintenance.Writer{ID: "ecs-auth", Kind: "ecs-request", Native: reviewClusterName, Token: token, Definition: authDefinition, Request: `{"clientToken":"x"}`, LaunchState: "pending"}
+	if e := r.store.Barrier().Register(r.ctx, auth, true); e != nil {
+		t.Fatal(e)
+	}
+	review, signIn := taskNamed("review"), taskNamed("sign-in")
+	r.fake.task(review, fakeTask{group: executionNamed("other"), desired: "RUNNING", last: "RUNNING"})
+	r.fake.before = func(operation string, call int) {
+		if operation == "DescribeTasks" && call == 1 {
+			// Between the first listing and its description, the review task
+			// leaves ECS and the sign-in task appears.
+			r.fake.forget(review)
+			r.fake.tasks[signIn] = &fakeTask{cluster: reviewClusterName, startedBy: token[:36], definition: authDefinition, desired: "RUNNING", last: "RUNNING"}
+			r.fake.added = append(r.fake.added, signIn)
+		}
+	}
+	if done, _, e := r.a.Drain(r.ctx); e != nil || done || !r.open(t, auth.ID) || r.fake.count("ListTasks") != 4 {
+		t.Fatalf("Drain=%v,%v; open=%v after %d listings", done, e, r.open(t, auth.ID), r.fake.count("ListTasks"))
+	}
+	if row := readWriter(t, r.store, auth.ID); row["task_arn"] != signIn {
+		t.Fatalf("the sign-in task's ARN was not recorded: %v", row)
+	}
+	// It stops; its STOPPED event is lost, and the listings no longer show it.
+	r.fake.before = nil
+	r.fake.task(signIn, fakeTask{startedBy: token[:36], definition: authDefinition, desired: "STOPPED", last: "STOPPED"})
+	r.fake.mu.Lock()
+	r.fake.unlisted[signIn] = true
+	r.fake.mu.Unlock()
+	done, _, e := r.a.Drain(r.ctx)
+	if e != nil || !done || r.open(t, auth.ID) {
+		t.Fatalf("Drain=%v,%v; open=%v", done, e, r.open(t, auth.ID))
+	}
+}
+
+// A second listing that ECS cannot fully describe records no identity, even
+// when the one task of this launch it did describe is the only match: the
+// task it could not describe may be another.
+func TestIncompleteSecondListingRecordsNoIdentity(t *testing.T) {
+	r := newCloseRig(t)
+	token := strings.Repeat("7", 64)
+	auth := maintenance.Writer{ID: "ecs-auth", Kind: "ecs-request", Native: reviewClusterName, Token: token, Definition: authDefinition, Request: `{"clientToken":"x"}`, LaunchState: "pending"}
+	if e := r.store.Barrier().Register(r.ctx, auth, true); e != nil {
+		t.Fatal(e)
+	}
+	review, signIn, unknown := taskNamed("review"), taskNamed("sign-in"), taskNamed("unknown")
+	r.fake.task(review, fakeTask{group: executionNamed("other"), desired: "RUNNING", last: "RUNNING"})
+	r.fake.before = func(operation string, call int) {
+		if operation == "DescribeTasks" && call == 1 {
+			r.fake.forget(review)
+			for arn, task := range map[string]*fakeTask{signIn: {cluster: reviewClusterName, startedBy: token[:36], definition: authDefinition, desired: "RUNNING", last: "RUNNING"}, unknown: {cluster: reviewClusterName, desired: "RUNNING", last: "RUNNING"}} {
+				r.fake.tasks[arn] = task
+				r.fake.added = append(r.fake.added, arn)
+			}
+			r.fake.missing[unknown] = true
+		}
+	}
+	if done, _, e := r.a.Drain(r.ctx); e != nil || done || !r.open(t, auth.ID) || r.fake.count("ListTasks") != 4 {
+		t.Fatalf("Drain=%v,%v; open=%v after %d listings", done, e, r.open(t, auth.ID), r.fake.count("ListTasks"))
+	}
+	if row := readWriter(t, r.store, auth.ID); row["task_arn"] != "" {
+		t.Fatalf("an incomplete listing recorded an identity: %v", row)
 	}
 }

@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -222,28 +224,59 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 	requestID, _ := awsmiddleware.GetRequestIDMetadata(metadata)
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	update := &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_state=:state, rejection_code=:code, launch_request_id=:request_id"), ConditionExpression: aws.String("launch_owner=:owner AND launch_state=:pending AND pin=:pin"), ExpressionAttributeValues: map[string]dt.AttributeValue{":state": S(state), ":code": S(code), ":request_id": S(requestID), ":owner": S(w.LaunchOwner), ":pending": S("pending"), ":pin": S(w.Pin)}}
+	// The outcome of this attempt, written as one unit by either save below:
+	// its rejection code, request ID and, once launched, its launch time,
+	// reply and task.
+	outcome := []string{"rejection_code=:code", "launch_request_id=:request_id"}
+	values := map[string]dt.AttributeValue{":code": S(code), ":request_id": S(requestID), ":owner": S(w.LaunchOwner), ":pin": S(w.Pin)}
+	if state == "launched" {
+		// Lifecycle settlement does not believe AWS reporting no such launch
+		// for a while after this moment, as AWS's reads can lag its acceptance.
+		outcome = append(outcome, "launched_at=:launched_at")
+		values[":launched_at"] = N(time.Now().Unix())
+		response, marshal := json.Marshal(out.Result)
+		if marshal == nil && len(response) <= 80000 {
+			outcome = append(outcome, "launch_response=:response")
+			values[":response"] = S(string(response))
+		}
+	}
+	if nativeID != "" {
+		outcome = append(outcome, "task_arn=:task")
+		values[":task"] = S(nativeID)
+	}
+	with := func(extra map[string]dt.AttributeValue) map[string]dt.AttributeValue {
+		all := maps.Clone(values)
+		maps.Copy(all, extra)
+		return all
+	}
+	update := &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_state=:state, " + strings.Join(outcome, ", ")), ConditionExpression: aws.String("launch_owner=:owner AND launch_state=:pending AND pin=:pin"), ExpressionAttributeValues: with(map[string]dt.AttributeValue{":state": S(state), ":pending": S("pending")})}
 	if reentry {
 		update.ConditionExpression = aws.String("launch_owner=:owner AND (launch_state=:pending OR launch_state=:uncertain OR launch_state=:launched) AND pin=:pin")
 		update.ExpressionAttributeValues[":uncertain"] = S("uncertain")
 		update.ExpressionAttributeValues[":launched"] = S("launched")
 	}
-	if state == "launched" {
-		// Lifecycle settlement does not believe AWS reporting no such launch
-		// for a while after this moment, as AWS's reads can lag its acceptance.
-		update.UpdateExpression = aws.String(aws.ToString(update.UpdateExpression) + ", launched_at=:launched_at")
-		update.ExpressionAttributeValues[":launched_at"] = N(time.Now().Unix())
-		response, marshal := json.Marshal(out.Result)
-		if marshal == nil && len(response) <= 80000 {
-			update.UpdateExpression = aws.String(aws.ToString(update.UpdateExpression) + ", launch_response=:response")
-			update.ExpressionAttributeValues[":response"] = S(string(response))
-		}
-	}
-	if nativeID != "" {
-		update.UpdateExpression = aws.String(aws.ToString(update.UpdateExpression) + ", task_arn=:task")
-		update.ExpressionAttributeValues[":task"] = S(nativeID)
-	}
 	_, save := s.API.TransactWriteItems(cleanup, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{Update: update}}})
+	if state == "launched" && Conflict(save) {
+		// Pause or an end event can finish the registration while this launch
+		// is in flight, once AWS shows its workflow or task ended; the save
+		// above then fails its condition. AWS's reply still proves the launch:
+		// write this attempt's outcome on the finished registration as the save
+		// above would have, replacing what is there, while the registration
+		// stays finished, and return the reply. An exact re-entry then returns
+		// the same reply. A recorded different task is an error, not an
+		// overwrite. A save that failed for another reason, such as
+		// throttling, is reported below as it is.
+		kept := &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET " + strings.Join(outcome, ", ")), ConditionExpression: aws.String("launch_owner=:owner AND launch_state=:finished AND pin=:pin"), ExpressionAttributeValues: with(map[string]dt.AttributeValue{":finished": S("finished")})}
+		if nativeID != "" {
+			kept.ConditionExpression = aws.String(aws.ToString(kept.ConditionExpression) + " AND (attribute_not_exists(task_arn) OR task_arn=:empty OR task_arn=:task)")
+			kept.ExpressionAttributeValues[":empty"] = S("")
+		}
+		_, e := s.API.TransactWriteItems(cleanup, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{Update: kept}}})
+		if e == nil {
+			return out, metadata, nil
+		}
+		save = errors.Join(save, e)
+	}
 	if save != nil {
 		return out, metadata, fmt.Errorf("native launch outcome could not be retained (%s); preserve registration and inspect the exact request: %w", w.ID, errors.Join(launchErr, save))
 	}
