@@ -290,20 +290,21 @@ storage Error confirms that MAR skipped the upload and no object exists. Later
 fallback lines on that trace were never uploaded, so they have no storage
 Error and no object. Local lines carry no `sequence`.
 
-Order timing events by `event.time`, not by the log record's timestamp. A
-fallback line is written after its upload attempt ends, which can be up to
-the 20-second upload budget after `event.time`, so it can sort after records
-written later.
+Order timing events by `event.time`, not by the log record's timestamp. The
+fallback line for an event whose upload was attempted is written after the
+attempt ends, which can be up to the 20-second upload budget after
+`event.time`, so it can sort after records written later.
 
 If a task or Lambda invocation is killed during an upload, the event being
 uploaded can be missing from both S3 and the log. The process can die before
 S3 receives the object and before MAR can log the fallback. MAR accepts this
 loss rather than logging every event before its upload, which would repeat
 most stored events in the log. A kill is diagnosed from other lines. In
-container stages, the heartbeat's `part` shows the top-level span in progress
-when the heartbeat was sent; heartbeats come from a timer that does not wait
-for that work. The span's completion upload can still be in progress after
-that part has cleared.
+container stages, the heartbeat's `part` names the work in progress when the
+heartbeat was sent, which is a top-level span except for the parts listed
+under the heartbeat's description below; heartbeats come from a timer that
+does not wait for that work. A span's completion upload can still be in
+progress after its part has cleared.
 For the tasks it covers, `task_killed` at Warning records a requested stop
 whose reason is the one MAR gives when it stops a task after its workflow
 ended. At Error it records every other kill it logs: a stop by AWS, out of
@@ -365,20 +366,24 @@ later read succeeds. When the lifecycle gate is configured
 (`stage_maintenance_registration_failed`), so nothing reads again. Otherwise
 the sign-in stage and ECS completion read the ARN again while no read has
 succeeded; sign-in warns with `auth_task_identity_unavailable` if its read also
-fails. Once a read succeeds, the container keeps the ARN and later lines carry
-it, except the resource sampler's lines (`task_resource_usage` and
-`task_resource_usage_unavailable`), which use the logger captured at startup:
-they carry the ARN when the startup read succeeded, and otherwise only
-`task_resource_usage` carries it, from the sampler's own metadata read when
-that finds it. A heartbeat can use the sampler's task ARN after a failed
-startup read. Lambda startup records and messages bridged from the Lambda
-runtime library may carry only the common fields.
+fails. Once a read succeeds, the container keeps the ARN. Later lines carry
+it when it has the canonical cluster-qualified ECS task ARN shape. The resource
+sampler's lines (`task_resource_usage` and
+`task_resource_usage_unavailable`) use the logger captured at startup and
+carry the ARN when the startup read supplies one that passes screening.
+`task_resource_usage` and `heartbeat` can also use a screened ARN from the
+sampler's own metadata read. An ARN that fails screening is omitted. Lambda
+startup records and messages bridged from the Lambda runtime library may carry
+only the common fields.
 
 Recognized container stages write an INFO `heartbeat` at startup, after the task
 identity and request reads, then every 60 seconds while the command is alive.
 This includes time spent in cleanup and trusted completion. `sequence` starts
 at 1 for each task and advances per scheduled attempt. Join with other task
 records by `task_arn`, or find the run's heartbeats by `run_id` when available.
+A review heartbeat also carries the screened `provider`, `reviewer_id` and
+`provider_attempt_id` available from its request. When the request omits
+`reviewer_id`, it defaults to the provider. Sequence 1 marks command startup.
 A stage attaches `generation` after checking stored recovery input. A missing
 sequence or final heartbeat does not identify the cause of an exit.
 
@@ -432,6 +437,47 @@ Key event families include `stage_failure`, `review_completion`,
 `provider_reconciliation_failure`, `review_status_update_failed`, and
 `service_failure`. These records can include MAR-authored context, allowlisted
 AWS or GitHub service codes, HTTP status, and upstream request IDs.
+
+An extraction task that finds its branch's native review failed writes an INFO
+`extraction_completion` with `status=skipped` and
+`skip_reason=skipped_native_failure`. It has no `committed` field, so
+`committed=false` still means only a failed commit. It writes no extraction
+manifest. A branch for which no extraction task ran has no
+`extraction_completion`; the reporter's `review_extraction_branch` carries the
+branch's `extraction` status, which can also be `skipped_native_failure`.
+
+On the 64th distinct `execution_evidence_gap`, the Error includes
+`gap_count=64` and `limit_reached=true`. This count describes the retained
+gaps.
+
+`review_report_completed` carries the observed execution ARN, execution
+status, and whether the invocation was a failure notification when the report
+reaches normal reporting. A superseded report records the superseded and
+observed latest execution ARNs. A report that successfully settles an automatic
+review limit records `status=completed`, `conclusion=skipped`, and
+`reason=review_limit_reached`. The resolved head is in `head.json`, and the
+admission checkpoint snapshot is in `preparation.json`.
+
+The completed `read_status_artifact` timing event, stored under the report
+invocation's timing prefix or written as a fallback `stage_timing` line, records
+the run, object key as `resource`, and read outcome (`failed` when the read
+fails). A successful read of a present object includes
+`response_sha256`, including for an empty object. Fidelity warning counts
+come from the verified warnings artifact.
+
+Each join that reaches retention writes one `review_join`, at Error when the
+join is degraded. A join whose report stops earlier, for example because the
+execution could not be described, writes `review_join_unretained` at Error
+instead, with the decision, received count and `reason`. Before a join
+observation is uploaded, the line records its run, execution, invocation
+when available, decision, expected and received counts, and `key`, the object
+the document is being written to. A confirmed write adds nothing. If the write
+fails, `review_join_storage_failed` at Error names the same `key` and carries
+the full observation in `event`, so the key holds the document unless that line
+follows. If the reporter ends during the upload, only `review_join` remains and
+the document may not exist. Without an evidence store, or when no document key
+can be made, `review_join` has no `key` and carries the full observation in
+`event` itself.
 
 | Cause field                        | Meaning                                                                                       |
 | ---------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -509,17 +555,17 @@ log fields. An authored explanation in `detail` can contain the text
 `http_status=`. This reference does not cover the website's
 logs. Older records use these names for the same facts:
 
-| Older name             | Records                                                                              | Current name          |
-| ---------------------- | ------------------------------------------------------------------------------------ | --------------------- |
-| `http_status`          | `webhook_decision`, for the webhook's own response                                   | `response_status`     |
-| `http_status`          | `github_invalid_response` and GitHub onboarding failures, for GitHub's status        | `github_status`       |
-| `http_status`          | GitHub onboarding failures without a GitHub status, for AWS's status                 | `service_http_status` |
-| `http_status`          | Service failure records, such as `service_failure`, for the dependency's status      | `service_http_status` |
-| `http_status`          | `browser_worker_download_failed` and `installation_status_delivery_failed`           | `service_http_status` |
-| `service_status`       | `management_operation_failed` with `license_service_failed`                          | `service_http_status` |
-| `license_status`       | `management_operation_failed` for a MAR account service request                      | `service_http_status` |
-| `registry_http_status` | `browser_install_stopped`, for the container registry's status                       | `service_http_status` |
-| `status`               | `browser_setup_public_profile_unavailable` and `browser_setup_public_profile_failed` | `service_http_status` |
+| Older name             | Records                                                                                                                        | Current name          |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------- |
+| `http_status`          | `webhook_decision`, for the webhook's own response                                                                             | `response_status`     |
+| `http_status`          | `github_invalid_response` and GitHub onboarding failures, for GitHub's status                                                  | `github_status`       |
+| `http_status`          | GitHub onboarding failures without a GitHub status, for AWS's status                                                           | `service_http_status` |
+| `http_status`          | Service failure records, such as `service_failure`, for the dependency's status                                                | `service_http_status` |
+| `http_status`          | `browser_worker_download_failed` and `installation_status_delivery_failed` (now part of `installation_status_reporter_failed`) | `service_http_status` |
+| `service_status`       | `management_operation_failed` with `license_service_failed`                                                                    | `service_http_status` |
+| `license_status`       | `management_operation_failed` for a MAR account service request                                                                | `service_http_status` |
+| `registry_http_status` | `browser_install_stopped`, for the container registry's status                                                                 | `service_http_status` |
+| `status`               | `browser_setup_public_profile_failed`, which now also covers the former `browser_setup_public_profile_unavailable`             | `service_http_status` |
 
 The three current names held the same facts in older records, so a query on
 one of them never mixes meanings. A query on an older name must also select the
@@ -528,12 +574,24 @@ records.
 
 The retry warning `operation_failed` uses the cause fields alongside the
 operation and attempt; for an S3 object operation, it and `operation_recovered`
-also carry the object `key`. `database_connect_attempt_failed` carries the stable
-connection reason and available SQLSTATE, OS and transport facts.
+also carry the object `key`. A database connection attempt that schedules a
+retry uses `operation_failed` with `operation=database_connect` and `retry=true`.
+A resume that fails for good ends with one `database_connect_attempt_failed`
+with `retry=false` for its last attempt, also when that attempt's announced
+retry never ran because the wait was cancelled or reached the resume deadline;
+that attempt then has both lines. Both carry the attempt, stable connection
+reason and available SQLSTATE, OS and transport facts. Their time is the time
+since the resume began: `resume_elapsed_ms` on `operation_failed`, which has no
+`elapsed_ms` because that field means one attempt on other `operation_failed`
+records, and `elapsed_ms` on `database_connect_attempt_failed`.
 `stage_completion_failed` and `history_reader_provision_failed` carry their
 authored explanation in `detail`; older `history_reader_provision_failed`
 records use `reason`. `status_queue_delivery_incomplete` carries the queue
-message ID and its cause. `lifecycle_wake_failed`, `lifecycle_wait_unparked`
+message ID and its cause. When a fresh queued report writes
+`review_status_update_failed`, that Error includes the screened `message_id`
+and callback-facing `report_error_type`. Queue failures such as an uncertain
+claim or an expired deadline before reporting use `status_queue_report_failed`.
+`lifecycle_wake_failed`, `lifecycle_wait_unparked`
 and `lifecycle_wait_unreleased` keep their explanation in `reason` and include
 any available dependency fields. `preparation_workspace_cleanup_failed` adds
 `errno` and the error type chain to the existing workspace and operation.
@@ -545,10 +603,9 @@ text and stored evidence keep the stored projection.
 A code or request identifier from a remote party, such as GitHub, AWS or the
 MAR account service, is written to a log field only when it is
 identifier-shaped (at most 128 letters, digits and `_.:/+-`) and not
-credential-shaped; otherwise the field is absent. A task ARN from the resource
-sampler's metadata read on a heartbeat, `target_task_arn`, and the `task_arn`
-of `task_killed` are instead written only when they have the canonical
-cluster-qualified ECS task ARN shape, whatever their length.
+credential-shaped; otherwise the field is absent. Container startup, resource
+summaries, heartbeats, `target_task_arn`, and `task_killed` use the canonical
+cluster-qualified ECS task ARN screen, whatever the ARN's length.
 
 Where a service failure still supplies an explanation only as text, the
 existing string can remain. This includes AWS Backup's

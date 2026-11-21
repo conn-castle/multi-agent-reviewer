@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -31,6 +32,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
@@ -431,11 +433,17 @@ func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
 	err := githubcli.HTTPFailure("POST", "repos/acme/widget/check-runs", 503,
 		map[string][]string{"X-Github-Request-Id": {"request-123"}}, []byte(`{"message":"PRIVATE_GITHUB_TEXT"}`), nil)
 	event := reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"}
-	logUpdateFailure(context.Background(), event, reviewstatus.Result{RunID: "testrun000000001"}, err)
+	handler := reportHandler{report: func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
+		return reviewstatus.Result{RunID: "testrun000000001"}, err
+	}}
+	if _, returned := handler.handle(context.Background(), event); invokeError(t, returned).Type != "ReportFailed.github" {
+		t.Fatalf("returned error = %v", returned)
+	}
 	got := records(t, logs, "review_status_update_failed")
 	if len(got) != 1 || got[0]["classification"] != "github" || got[0]["github_operation"] != "POST" ||
 		got[0]["github_endpoint"] != "repos/acme/widget/check-runs" || got[0]["github_status"] != float64(503) ||
-		got[0]["github_request_id"] != "request-123" || strings.Contains(logs.String(), "PRIVATE_GITHUB_TEXT") {
+		got[0]["github_request_id"] != "request-123" || got[0]["message_id"] != nil || got[0]["report_error_type"] != nil ||
+		strings.Contains(logs.String(), "PRIVATE_GITHUB_TEXT") {
 		t.Fatalf("GitHub failure record=%v", got)
 	}
 }
@@ -774,6 +782,104 @@ func TestDeployedReporterAcceptsOnlySQS(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "status_queue_rejected") || strings.Contains(logs.String(), "PRIVATE_CALLBACK") {
 		t.Fatalf("unsafe rejection logging: %s", &logs)
+	}
+}
+
+type queuedReportStore struct{ objectStub }
+
+func (s *queuedReportStore) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	if aws.ToString(in.IfNoneMatch) != "*" {
+		return nil, errors.New("queued report write must be immutable")
+	}
+	key := aws.ToString(in.Key)
+	body, err := io.ReadAll(in.Body)
+	if err != nil {
+		return nil, err
+	}
+	s.bodies[key] = body
+	s.listed = append(s.listed, key)
+	return &s3.PutObjectOutput{}, nil
+}
+
+type queuedReportExecution struct {
+	executionStub
+	failures []*sfn.SendTaskFailureInput
+}
+
+func (*queuedReportExecution) SendTaskHeartbeat(context.Context, *sfn.SendTaskHeartbeatInput, ...func(*sfn.Options)) (*sfn.SendTaskHeartbeatOutput, error) {
+	return &sfn.SendTaskHeartbeatOutput{}, nil
+}
+
+func (*queuedReportExecution) SendTaskSuccess(context.Context, *sfn.SendTaskSuccessInput, ...func(*sfn.Options)) (*sfn.SendTaskSuccessOutput, error) {
+	return nil, errors.New("failed report sent a success callback")
+}
+
+func (e *queuedReportExecution) SendTaskFailure(_ context.Context, input *sfn.SendTaskFailureInput, _ ...func(*sfn.Options)) (*sfn.SendTaskFailureOutput, error) {
+	e.failures = append(e.failures, input)
+	return &sfn.SendTaskFailureOutput{}, nil
+}
+
+func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T) {
+	const queueARN = "arn:aws:sqs:us-east-1:123456789012:status.fifo"
+	const messageID = "queue-message-id"
+	const key = "runs/testrun000000001/preparation.json"
+	const code = "ReportFailed.artifact_transfer_failed"
+	const cause = "Ordered reporting failed; inspect reporter logs and private queue delivery evidence."
+	logs := captureLogs(t)
+	values := map[string]string{}
+	for k, v := range githubEnv {
+		values[k] = v
+	}
+	values["MAR_STATUS_QUEUE_ARN"] = queueARN
+	store := &queuedReportStore{objectStub{listed: []string{key}, getErr: apiError{"SlowDown", 503}, bodies: map[string][]byte{}}}
+	execution := &queuedReportExecution{executionStub: executionStub{input: reportInput(t)}}
+	handler, err := newHandler("", env(values), awsClients{SFN: execution, S3: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arn := values["MAR_EXECUTION_PREFIX"] + "run"
+	envelope := statusqueue.Envelope{Version: statusqueue.Version, Kind: "workflow", TaskToken: "PRIVATE_CALLBACK_TOKEN",
+		Deadline: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano), Event: reviewstatus.Event{ExecutionARN: arn}}
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: messageID, EventSource: "aws:sqs", EventSourceARN: queueARN,
+		Body: string(body), Attributes: map[string]string{"MessageGroupId": statusqueue.Group}}}}
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "queue-report-request"})
+	if _, err := logctxtest.Invoke(t, ctx, invocation("", handler, aws.Config{}, ""), batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(execution.failures) != 1 {
+		t.Fatalf("got %d failure callbacks", len(execution.failures))
+	}
+	callback := execution.failures[0]
+	if aws.ToString(callback.Error) != code || aws.ToString(callback.Cause) != cause || aws.ToString(callback.TaskToken) != envelope.TaskToken {
+		t.Fatalf("wrong callback code or cause: %q, %q", aws.ToString(callback.Error), aws.ToString(callback.Cause))
+	}
+	var receipt statusqueue.Receipt
+	raw := store.bodies[statusqueue.ReceiptKey(queueARN, messageID, "")]
+	_, digest := artifacts.HashBytes(body)
+	if err := json.Unmarshal(raw, &receipt); err != nil || receipt.Version != statusqueue.Version || !receipt.Matches(messageID, digest, "") ||
+		receipt.ErrorType != code || receipt.Cause != cause || receipt.Result.RunID != "testrun000000001" || receipt.Result.Status != "unknown" {
+		t.Fatalf("receipt=%+v err=%v", receipt, err)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, receipt.CompletedAt); err != nil {
+		t.Fatal(err)
+	}
+	got := records(t, logs, "review_status_update_failed")
+	if len(got) != 1 || len(records(t, logs, "status_queue_report_failed")) != 0 {
+		t.Fatalf("missing or duplicated report failure: %s", logs)
+	}
+	for field, want := range map[string]any{"level": "ERROR", "run_id": "testrun000000001", "execution_arn": arn,
+		"lambda_request_id": "queue-report-request", "message_id": messageID, "report_error_type": code, "error_type": "*reviewer.Error",
+		"classification": "artifact_transfer_failed", "phase": "evidence", "aws_service": "S3", "aws_operation": "GetObject", "error_code": "SlowDown"} {
+		if got[0][field] != want {
+			t.Fatalf("%s=%v want %v in %v", field, got[0][field], want, got[0])
+		}
+	}
+	if strings.Contains(logs.String(), "PRIVATE_") || bytes.Contains(raw, []byte("PRIVATE_")) {
+		t.Fatal("private callback or dependency text leaked")
 	}
 }
 

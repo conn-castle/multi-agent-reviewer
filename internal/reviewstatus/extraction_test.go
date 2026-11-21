@@ -551,6 +551,9 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 		h.normalized("success", warnings...)
 		logs := captureLogs(t)
 		c := h.report(t)
+		if strings.Contains(logs.String(), `"msg":"review_report_fidelity_warnings"`) {
+			t.Fatalf("verified warning count repeated in logs: %s", logs)
+		}
 		for _, want := range []string{"**Fidelity warnings:** 2 advisory", "codex-entry-1 from codex: published comment", "claude-entry-1 from claude: grouped duplicate, not the published comment", "retained privately for run"} {
 			if !strings.Contains(c.Output.Summary, want) {
 				t.Fatalf("missing %q:\n%s", want, c.Output.Summary)
@@ -563,9 +566,13 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 	t.Run("no warnings is not claimed as fidelity", func(t *testing.T) {
 		h, _ := setup(t)
 		h.normalized("success")
+		logs := captureLogs(t)
 		c := h.report(t)
 		if c.Conclusion != "success" || strings.Contains(c.Output.Summary, "Fidelity") {
 			t.Fatalf("check = %+v", c)
+		}
+		if strings.Contains(logs.String(), `"msg":"review_report_fidelity_warnings"`) {
+			t.Fatalf("verified empty warning count repeated in logs: %s", logs)
 		}
 	})
 	for _, damage := range []string{"corrupt", "missing"} {

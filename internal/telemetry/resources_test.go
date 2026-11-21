@@ -49,9 +49,18 @@ func awaitResourceRequest(t *testing.T, ch <-chan struct{}) {
 
 func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 	// The task ARN is on the summary whether the container's startup read
-	// attached it to the process logger or only this sampler read it.
-	for name, startupARN := range map[string]bool{"startup identity": true, "startup read failed": false} {
-		t.Run(name, func(t *testing.T) {
+	// attached it to the process logger or only this sampler read it, if screened.
+	const canonical = "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef"
+	const malformed = "arn:aws:ecs:us-east-1:123456789012:task/PRIVATE_TASK"
+	for _, tc := range []struct {
+		name, metadataARN string
+		startupARN        bool
+	}{
+		{"startup identity", canonical, true},
+		{"startup read failed", canonical, false},
+		{"malformed sampler identity", malformed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			// Unequal intervals prove the average weights time; 0.5 allocated vCPU
 			// proves utilization is normalized by the task allocation, not host CPUs.
 			stats := []string{
@@ -64,7 +73,7 @@ func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/task":
-					fmt.Fprint(w, resourceMetadata)
+					fmt.Fprint(w, strings.Replace(resourceMetadata, canonical, tc.metadataARN, 1))
 				case "/stats":
 					n := int(count.Add(1)) - 1
 					fmt.Fprint(w, stats[min(n, len(stats)-1)])
@@ -80,8 +89,8 @@ func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 			defer server.Close()
 			var logs bytes.Buffer
 			logger := logctx.New(&logs, "review")
-			if startupARN {
-				logger = logger.With(logctx.TaskARN, "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef")
+			if tc.startupARN {
+				logger = logger.With(logctx.TaskARN, canonical)
 			}
 			logger = logger.With("task_type", "CodexReviewTask", "run_id", "abcdefghijklmnop", "provider", "codex", "provider_attempt_id", "codexattempt0001")
 			stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, time.Hour, nil)
@@ -96,10 +105,14 @@ func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 				t.Fatalf("expected one exit summary: %s", &logs)
 			}
 			r := records[0]
+			arn, present := r["task_arn"]
+			if tc.metadataARN == canonical && (!present || arn != canonical) ||
+				tc.metadataARN == malformed && (present || strings.Contains(logs.String(), malformed)) {
+				t.Fatalf("unexpected task ARN in resource summary: %v", r)
+			}
 			for key, want := range map[string]any{
 				"msg": "task_resource_usage", "summary_type": "final", "component": "review", "task_type": "CodexReviewTask",
 				"run_id": "abcdefghijklmnop", "provider": "codex", "provider_attempt_id": "codexattempt0001",
-				"task_arn":               "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef",
 				"task_definition_family": "mar-codex", "task_definition_revision": "42",
 				"allocated_vcpu": 0.5, "allocated_memory_mib": float64(512),
 				"sample_count": float64(3), "cpu_sample_count": float64(2), "sampled_seconds": float64(30),

@@ -29,7 +29,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
-func TestEveryWebhookExitRecordsReceiptAndDecision(t *testing.T) {
+func TestEveryWebhookExitRecordsOneCorrelatedDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name, decision string
 		mutate         func(*Handler, *events.LambdaFunctionURLRequest, *fakeStarter)
@@ -58,6 +58,10 @@ func TestEveryWebhookExitRecordsReceiptAndDecision(t *testing.T) {
 		{"ping", "ping", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
 			r.Headers["x-github-event"] = "ping"
 		}},
+		{"unsafe delivery ID", "ping", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+			r.Headers["x-github-event"] = "ping"
+			r.Headers["x-github-delivery"] = "PRIVATE delivery identity"
+		}},
 		{"installation", "rejected", func(h *Handler, _ *events.LambdaFunctionURLRequest, _ *fakeStarter) { h.InstallationID = 999 }},
 		{"start", "failed", func(_ *Handler, _ *events.LambdaFunctionURLRequest, s *fakeStarter) {
 			s.err = errors.New("secret-error-content")
@@ -70,28 +74,40 @@ func TestEveryWebhookExitRecordsReceiptAndDecision(t *testing.T) {
 			var logs bytes.Buffer
 			starter := &fakeStarter{}
 			h := testHandler(starter)
-			h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			h.Logger = logctx.New(&logs, "webhook")
 			r := signedRequest("opened")
 			tc.mutate(&h, &r, starter)
+			r.RequestContext.RequestID = "http-request"
 			out, err := h.Handle(context.Background(), r)
 			if err != nil {
 				t.Fatal(err)
 			}
-			lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
-			if len(lines) < 2 {
-				t.Fatalf("want receipt and decision, got %s", logs.String())
+			lines := logctxtest.Lines(t, logs.Bytes())
+			logctxtest.RequireCommon(t, lines, "webhook")
+			var decision map[string]any
+			for _, line := range lines {
+				switch line["msg"] {
+				case "webhook_received":
+					t.Fatalf("duplicate webhook receipt: %v", line)
+				case "webhook_decision":
+					if decision != nil {
+						t.Fatalf("duplicate delivery decision: %v", lines)
+					}
+					decision = line
+				}
 			}
-			var receipt, decision map[string]any
-			if err := json.Unmarshal([]byte(lines[0]), &receipt); err != nil {
-				t.Fatal(err)
+			deliveryID := r.Headers["x-github-delivery"]
+			digest := sha256.Sum256([]byte(deliveryID))
+			var wantDeliveryID any = "delivery-1"
+			if tc.name == "unsafe delivery ID" {
+				wantDeliveryID = nil
 			}
-			if err := json.Unmarshal([]byte(lines[len(lines)-1]), &decision); err != nil {
-				t.Fatal(err)
+			if decision["decision"] != tc.decision || decision["response_status"] != float64(out.StatusCode) ||
+				decision["reason"] != out.Body || decision["delivery_id"] != wantDeliveryID || decision["delivery_sha256"] != hex.EncodeToString(digest[:]) ||
+				decision["http_request_id"] != "http-request" || decision["event"] != r.Headers["x-github-event"] {
+				t.Fatalf("decision=%v response=%+v", decision, out)
 			}
-			if receipt["msg"] != "webhook_received" || decision["msg"] != "webhook_decision" || decision["decision"] != tc.decision || decision["response_status"] != float64(out.StatusCode) || decision["reason"] != out.Body || decision["delivery_id"] != "delivery-1" {
-				t.Fatalf("%v %v", receipt, decision)
-			}
-			for _, secret := range []string{"synthetic-secret", "secret-signature", "secret-error-content", r.Body} {
+			for _, secret := range []string{"synthetic-secret", "secret-signature", "secret-error-content", "PRIVATE delivery identity", r.Body} {
 				if secret != "" && strings.Contains(logs.String(), secret) {
 					t.Fatal("log leaked request or secret")
 				}

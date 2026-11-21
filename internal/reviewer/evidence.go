@@ -695,12 +695,14 @@ func (c *evidenceCapture) addGap(g EvidenceGap) {
 			return
 		}
 	}
-	if len(c.index.Gaps) < 64 {
+	const gapLimit = 64
+	if len(c.index.Gaps) < gapLimit {
 		c.index.Gaps = append(c.index.Gaps, g)
-		slog.ErrorContext(c.ctx, "execution_evidence_gap", append(c.cfg.correlation(), "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "operation", c.cfg.Operation, "reason", g.Reason, "stream", g.Stream, "invocation", g.Invocation, "offset_bytes", g.Offset)...)
-		if len(c.index.Gaps) == 64 {
-			slog.ErrorContext(c.ctx, "execution_evidence_gap_limit", append(c.cfg.correlation(), "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "operation", c.cfg.Operation, "limit", 64)...)
+		attrs := append(c.cfg.correlation(), "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "operation", c.cfg.Operation, "reason", g.Reason, "stream", g.Stream, "invocation", g.Invocation, "offset_bytes", g.Offset)
+		if len(c.index.Gaps) == gapLimit {
+			attrs = append(attrs, "gap_count", gapLimit, "limit_reached", true)
 		}
+		slog.ErrorContext(c.ctx, "execution_evidence_gap", attrs...)
 	}
 	if c.err == nil {
 		c.err = errors.New(g.Reason)

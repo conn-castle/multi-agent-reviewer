@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -130,11 +131,13 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 				}
 			}
 			found := 0
+			var storedKey string
 			for key, raw := range store.objects {
 				if !strings.Contains(key, "/status/join/") {
 					continue
 				}
 				found++
+				storedKey = key
 				var got joinRecord
 				if err := json.Unmarshal(raw, &got); err != nil {
 					t.Fatal(err)
@@ -149,15 +152,16 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			if tc.errorLevel {
 				wantLevel = "ERROR"
 			}
-			if record["level"] != wantLevel {
-				t.Fatalf("level=%v want %s", record["level"], wantLevel)
+			for field, want := range map[string]any{"level": wantLevel, "run_id": runID, "execution_arn": executionARN,
+				"lambda_request_id": "join-request", "decision": tc.decision, "expected_count": float64(2),
+				"received_count": float64(len(event.Join.Results)), "key": storedKey} {
+				if record[field] != want {
+					t.Fatalf("%s=%v want %v: %v", field, record[field], want, record)
+				}
 			}
-			logged, _ := json.Marshal(record["event"])
-			var got joinRecord
-			if err := json.Unmarshal(logged, &got); err != nil {
-				t.Fatal(err)
+			if _, present := record["event"]; present {
+				t.Fatalf("retained join repeated its full document: %v", record)
 			}
-			check(got, logged)
 		})
 	}
 }
@@ -208,11 +212,154 @@ func TestJoinEvidenceFailureRemainsVisible(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "join evidence could not be retained") || strings.Contains(logs.String(), "backend secret payload") {
 		t.Fatalf("missing or unsafe retention failure: %v %s", err, logs.String())
 	}
-	oneRecord(t, logs, "review_join")
+	// One join line, written before the upload; the failure's own line names
+	// the same key and carries the document that was not stored.
+	slim := oneRecord(t, logs, "review_join")
 	record := oneRecord(t, logs, "review_join_storage_failed")
+	if slim["event"] != nil {
+		t.Fatalf("decision line repeats the document: %v", slim)
+	}
+	assertJoinDocument(t, record, "ERROR", "join-request")
+	if slim["level"] != "ERROR" || slim["decision"] != "blocked" || slim["key"] != record["key"] || slim["lambda_request_id"] != "join-request" {
+		t.Fatalf("decision line before the failed upload: %v", slim)
+	}
 	if record["level"] != "ERROR" || record["run_id"] != runID || record["execution_arn"] != executionARN || record["lambda_request_id"] != "join-request" ||
 		!strings.HasPrefix(record["key"].(string), "runs/"+runID+"/status/join/") || record["error_code"] != "SlowDown" || record["aws_operation"] != "PutObject" {
 		t.Fatalf("storage failure record is incomplete: %v", record)
+	}
+}
+
+// A join that passed keeps its Info line when its upload fails; the unstored
+// document is on the storage failure's Error line.
+func TestPassedJoinEvidenceFailureKeepsItsLevels(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.r.Evidence = &evidenceStore{objects: map[string][]byte{}, failWith: artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "join-key", &smithy.GenericAPIError{Code: "SlowDown", Message: "backend secret payload"})}
+	logs := captureLogs(t)
+	results := []json.RawMessage{
+		json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
+		json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"recorded","extraction":"recorded"}`),
+	}
+	if _, err := logctxtest.Invoke(t, context.Background(), logctx.Lambda(h.r.Report), Event{ExecutionARN: executionARN, Join: &JoinObservation{Decision: "passed", Results: results}}); reviewer.Classify(err) != reviewer.ArtifactTransfer {
+		t.Fatalf("lost transfer failure: %v", err)
+	}
+	slim := oneRecord(t, logs, "review_join")
+	record := oneRecord(t, logs, "review_join_storage_failed")
+	if slim["level"] != "INFO" || slim["decision"] != "passed" || slim["event"] != nil || slim["key"] == nil || slim["key"] != record["key"] {
+		t.Fatalf("passed join line: %v", slim)
+	}
+	event, _ := record["event"].(map[string]any)
+	instances, _ := event["instances"].([]any)
+	if record["level"] != "ERROR" || event["decision"] != "passed" || event["received_count"] != float64(2) || len(instances) != 2 {
+		t.Fatalf("storage failure lost the passed join's document: %v", record)
+	}
+	for i, want := range [][2]string{{"codex", "codexattempt0001"}, {"claude", "claudeattempt001"}} {
+		got, _ := instances[i].(map[string]any)
+		if got["reviewer_id"] != want[0] || got["attempt_id"] != want[1] || got["reconciliation"] != "recorded" || got["extraction"] != "recorded" {
+			t.Fatalf("storage failure lost branch %d of the document: %v", i, got)
+		}
+	}
+}
+
+func TestJoinKeepsFullLogWithoutEvidenceStore(t *testing.T) {
+	h := newHarness(t)
+	h.r.Evidence = nil
+	logs := captureLogs(t)
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "join-request"})
+	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), Event{ExecutionARN: executionARN, Join: &JoinObservation{
+		Decision: "blocked", Results: []json.RawMessage{json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"unreconciled","extraction":"skipped_native_failure"}`)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	assertFullJoinFallback(t, oneRecord(t, logs, "review_join"), "ERROR", "join-request")
+	if strings.Contains(logs.String(), "review_join_storage_failed") {
+		t.Fatalf("unexpected storage failure: %s", logs)
+	}
+}
+
+// uploadObserver records the log written before the join document upload
+// starts, which is all a reporter ended during the upload leaves.
+type uploadObserver struct {
+	*evidenceStore
+	logs   *bytes.Buffer
+	before string
+}
+
+func (s *uploadObserver) PutImmutable(ctx context.Context, bucket, key string, r io.Reader, size int64, sum, contentType string) error {
+	if strings.Contains(key, "/status/join/") {
+		s.before = s.logs.String()
+	}
+	return s.evidenceStore.PutImmutable(ctx, bucket, key, r, size, sum, contentType)
+}
+
+func TestJoinDecisionLoggedBeforeUpload(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	logs := captureLogs(t)
+	store := &uploadObserver{evidenceStore: &evidenceStore{objects: map[string][]byte{}}, logs: logs}
+	h.r.Evidence = store
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "join-request"})
+	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), Event{ExecutionARN: executionARN, Join: &JoinObservation{
+		Decision: "blocked", Results: []json.RawMessage{json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"unreconciled","extraction":"skipped_native_failure"}`)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if store.before == "" {
+		t.Fatal("join document was not uploaded")
+	}
+	var stored string
+	for key := range store.objects {
+		if strings.Contains(key, "/status/join/") {
+			stored = key
+		}
+	}
+	before := bytes.NewBufferString(store.before)
+	record := oneRecord(t, before, "review_join")
+	for field, want := range map[string]any{"level": "ERROR", "run_id": runID, "execution_arn": executionARN, "lambda_request_id": "join-request",
+		"decision": "blocked", "expected_count": float64(2), "received_count": float64(1), "key": stored} {
+		if record[field] != want {
+			t.Fatalf("%s=%v want %v: %v", field, record[field], want, record)
+		}
+	}
+	// A confirmed write adds no second join line.
+	if slim := oneRecord(t, logs, "review_join"); slim["event"] != nil {
+		t.Fatalf("stored join repeated its full document: %v", slim)
+	}
+}
+
+// assertFullJoinFallback checks a review_join that carries the document
+// because nothing was uploaded.
+func assertFullJoinFallback(t *testing.T, record map[string]any, level, requestID string) {
+	t.Helper()
+	if record["key"] != nil {
+		t.Fatalf("join without an upload names a key: %v", record)
+	}
+	assertJoinDocument(t, record, level, requestID)
+}
+
+// assertJoinDocument checks the full join document in a line's event field.
+func assertJoinDocument(t *testing.T, record map[string]any, level, requestID string) {
+	t.Helper()
+	event, _ := record["event"].(map[string]any)
+	if record["level"] != level || event["time"] == nil {
+		t.Fatalf("wrong join document line: %v", record)
+	}
+	for field, want := range map[string]any{"version": "review-join.v2", "run_id": runID, "execution_arn": executionARN,
+		"lambda_request_id": requestID, "bucket": "test-artifacts", "decision": "blocked", "expected_count": float64(2), "received_count": float64(1)} {
+		if event[field] != want {
+			t.Fatalf("%s=%v want %v: %v", field, event[field], want, record)
+		}
+	}
+	instances, ok := event["instances"].([]any)
+	if !ok || len(instances) != 2 {
+		t.Fatalf("lost join instances: %v", record)
+	}
+	first, _ := instances[0].(map[string]any)
+	if first["reviewer_id"] != "codex" || first["attempt_id"] != "codexattempt0001" ||
+		first["reconciliation"] != "unreconciled" || first["extraction"] != "skipped_native_failure" ||
+		first["manifest"] != "runs/"+runID+"/providers/codex/review/codexattempt0001/manifest.json" ||
+		first["extraction_manifest"] != "runs/"+runID+"/extraction/codex/"+normID+"/manifest.json" {
+		t.Fatalf("lost branch facts: %v", first)
 	}
 }
 

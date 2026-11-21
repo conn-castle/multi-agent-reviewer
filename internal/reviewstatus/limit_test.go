@@ -1,6 +1,7 @@
 package reviewstatus
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"regexp"
@@ -29,7 +30,9 @@ func TestLimitReportsOneSkippedCheckOnResolvedHead(t *testing.T) {
 	h.r.Read = func(_ context.Context, key string) ([]byte, error) {
 		return h.objects[anyRun.ReplaceAllString(key, "")], nil
 	}
+	logs := captureLogs(t)
 	for _, run := range []string{runID, runID, "otherdelivery001"} {
+		logs.Reset()
 		input := h.input
 		input.RunID = run
 		raw, _ := json.Marshal(input)
@@ -38,6 +41,7 @@ func TestLimitReportsOneSkippedCheckOnResolvedHead(t *testing.T) {
 		if err != nil || result.Status != "completed" || result.Conclusion != "skipped" {
 			t.Fatalf("run %s: result=%+v err=%v", run, result, err)
 		}
+		checkLimitCompletion(t, logs, run)
 	}
 	if len(h.checks) != 1 || h.eyes != 0 {
 		t.Fatalf("checks=%+v eyes=%d", h.checks, h.eyes)
@@ -76,9 +80,20 @@ func TestLimitWithoutCheckpointSaysNoneExists(t *testing.T) {
 	h := newHarness(t)
 	h.objects["preparation.json"] = []byte(`{"duplicate_head":false,"review_limit_reached":true,"checkpoint":null}`)
 	h.put("head.json", map[string]string{"head_commit": strings.Repeat("c", 40)})
+	logs := captureLogs(t)
 	check := h.report(t)
 	if check.Conclusion != "skipped" || !strings.Contains(check.Output.Summary, "there was no shared review checkpoint") {
 		t.Fatalf("check=%+v", check)
+	}
+	checkLimitCompletion(t, logs, runID)
+}
+
+func checkLimitCompletion(t *testing.T, logs *bytes.Buffer, run string) {
+	t.Helper()
+	line := oneRecord(t, logs, "review_report_completed")
+	if line["level"] != "INFO" || line["run_id"] != run || line["status"] != "completed" || line["conclusion"] != "skipped" ||
+		line["reason"] != "review_limit_reached" || strings.Contains(logs.String(), `"msg":"review_limit_reported"`) {
+		t.Fatalf("capped report completion=%v", line)
 	}
 }
 

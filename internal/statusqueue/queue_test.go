@@ -149,6 +149,7 @@ func TestFinishedDeliveryReplaysOnlyCallbackAfterLostAcknowledgment(t *testing.T
 func TestClaimWithoutResultAndAmbiguousClaimNeverReplayReport(t *testing.T) {
 	for _, ambiguous := range []bool{true, false} {
 		t.Run(map[bool]string{true: "ambiguous claim response", false: "crash after report"}[ambiguous], func(t *testing.T) {
+			logs := captureQueueLogs(t)
 			w, store, cb, calls := setup()
 			raw := message(envelope())
 			store.ambiguousClaim = ambiguous
@@ -173,11 +174,13 @@ func TestClaimWithoutResultAndAmbiguousClaimNeverReplayReport(t *testing.T) {
 			if cb.kind != "ReportFailed.unknown" {
 				t.Fatalf("unknown reported as success: %s", cb.kind)
 			}
+			checkQueueReportFailure(t, logs, cb.kind)
 		})
 	}
 }
 
 func TestApplicationFailureIsRecordedAcknowledgedAndTyped(t *testing.T) {
+	logs := captureQueueLogs(t)
 	w, _, cb, calls := setup()
 	w.Report = func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
 		*calls++
@@ -192,6 +195,53 @@ func TestApplicationFailureIsRecordedAcknowledgedAndTyped(t *testing.T) {
 	}
 	if *calls != 1 || cb.failure != 2 || cb.kind != "ReportFailed.github" || strings.Contains(cb.cause, "PRIVATE") {
 		t.Fatalf("bad failure delivery: calls=%d %+v", *calls, cb)
+	}
+	checkQueueReportFailure(t, logs, cb.kind)
+}
+
+func TestInvalidOrElapsedDeadlineIsLoggedBeforeReport(t *testing.T) {
+	for _, tc := range []struct{ deadline, code string }{
+		{"invalid", "StageBudget.invalid_request"},
+		{"2000-01-01T00:00:00Z", "ExecutionDeadline.timed_out"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			logs := captureQueueLogs(t)
+			w, _, cb, calls := setup()
+			e := envelope()
+			e.Deadline = tc.deadline
+			if err := w.Handle(context.Background(), message(e)); err != nil {
+				t.Fatal(err)
+			}
+			if *calls != 0 || cb.failure != 1 || cb.kind != tc.code {
+				t.Fatalf("preclassified failure: calls=%d callback=%+v", *calls, cb)
+			}
+			checkQueueReportFailure(t, logs, tc.code)
+		})
+	}
+}
+
+func captureQueueLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "report"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &logs
+}
+
+func checkQueueReportFailure(t *testing.T, logs *bytes.Buffer, code string) {
+	t.Helper()
+	found := 0
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "status_queue_report_failed" {
+			found++
+			if line["level"] != "ERROR" || line["message_id"] != "one" || line["error_type"] != code {
+				t.Fatalf("queue report failure=%v", line)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("want exactly one queue report failure, got %d: %s", found, logs)
 	}
 }
 func TestExpiredCallbackNeverStartsOrClaims(t *testing.T) {

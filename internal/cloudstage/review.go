@@ -35,7 +35,6 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(reviewer.LaunchFailed)}
 		return out, failure.New("launch_failed fixture must not reach the review container")
 	}
-	slog.InfoContext(ctx, "review_started", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), logctx.ProviderAttemptID, req.ProviderAttemptID)
 	phase = telemetry.StartStage(ctx, "load_artifact_store")
 	store, err := host.loadStore(ctx)
 	phase(err)
@@ -56,7 +55,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		return out, failure
 	}
 	defer finishStageTrace(ctx, &outcome, &retErr, trace)
-	// Fixture reviews share the start event and durable timing above, so the
+	// Fixture reviews share the request and durable timing above, so the
 	// fixture proves the review timing write path that live reviews use.
 	if req.Fixture {
 		return fixtureReview(ctx, req, host, store, started)

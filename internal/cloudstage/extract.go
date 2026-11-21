@@ -61,7 +61,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	// An unverifiable provider attempt is not a native failure: preparation
 	// below classifies it and commits a failed extraction manifest.
 	if err == nil && stage.AllProvidersFailed(loaded) {
-		slog.InfoContext(ctx, "extraction_skipped", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "status", manifests.ExtractionSkippedNativeFailure)
+		slog.InfoContext(ctx, "extraction_completion", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "status", "skipped", "skip_reason", manifests.ExtractionSkippedNativeFailure)
 		return Outcome{Status: StatusNoop, Provider: req.Provider, Classification: string(manifests.ExtractionSkippedNativeFailure)}, nil
 	}
 	phase = telemetry.StartStage(ctx, "prepare_extraction")

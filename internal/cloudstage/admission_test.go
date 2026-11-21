@@ -263,29 +263,50 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 			if strings.Contains(logs.String(), "SENSITIVE_TOKEN") {
 				t.Fatal("leaked token")
 			}
-			var found bool
+			var found, decodeStarted bool
+			var decisions int
 			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
 				var r struct {
 					Event      telemetry.Event `json:"event"`
 					Message    string          `json:"msg"`
 					Invocation string          `json:"lambda_request_id"`
+					RunID      string          `json:"run_id"`
+					Decision   string          `json:"decision"`
+					Level      string          `json:"level"`
 					Hash       string          `json:"handoff_sha256"`
 				}
 				if err := json.Unmarshal(line, &r); err != nil {
 					t.Fatal(err)
 				}
+				if r.Message == "admission_received" {
+					t.Fatalf("duplicate admission receipt: %s", line)
+				}
+				if r.Event.Name == "decode_input" && r.Event.Phase == "started" {
+					decodeStarted = true
+					if r.Event.RunID != "abcdefghijklmnop" {
+						t.Fatalf("startup timing has no run identity: %s", line)
+					}
+				}
 				if r.Event.Name == "mint_github_token" && r.Event.Phase == "completed" {
 					found = true
-					if r.Event.InvocationID != "invocation-one" || r.Event.DurationMS == nil || r.Event.DeadlineExceeded != fail {
+					if r.Event.InvocationID != "invocation-one" || r.Event.RunID != "abcdefghijklmnop" || r.Event.DurationMS == nil || r.Event.DeadlineExceeded != fail {
 						t.Fatalf("lost timing/diagnosis: %+v", r.Event)
 					}
 				}
-				if r.Message == "admission_decision" && (r.Invocation != "invocation-one" || !fail && r.Hash != out.Handoff.SHA256) {
-					t.Fatalf("lost invocation/handoff: %s", line)
+				if r.Message == "admission_decision" {
+					decisions++
+					wantDecision, wantLevel := string(out.Decision), "INFO"
+					if fail {
+						wantDecision, wantLevel = "failed", "ERROR"
+					}
+					if r.Invocation != "invocation-one" || r.RunID != "abcdefghijklmnop" || r.Decision != wantDecision ||
+						r.Level != wantLevel || !fail && r.Hash != out.Handoff.SHA256 {
+						t.Fatalf("lost decision correlation or handoff: %s", line)
+					}
 				}
 			}
-			if !found {
-				t.Fatal("missing dependency completion")
+			if !found || !decodeStarted || decisions != 1 {
+				t.Fatal("missing startup, dependency completion, or unique decision")
 			}
 		})
 	}

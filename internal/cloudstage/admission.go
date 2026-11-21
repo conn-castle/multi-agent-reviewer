@@ -86,7 +86,6 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		// DecodeExecutionInput may return partially decoded, unvalidated JSON.
 		req = PrepareRequest{RunID: validatedRunID}
 	}
-	slog.InfoContext(ctx, "admission_received", "run_id", validatedRunID)
 	defer func() {
 		// Work ended by admission's own deadline is named, not reported as an
 		// opaque context error; the record's operation names the stalled step.

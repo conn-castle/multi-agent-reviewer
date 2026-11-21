@@ -44,10 +44,15 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			if (err == nil) != (kind == "review failure" || kind == "history retention failure") {
 				t.Fatalf("unexpected reporting error %v", err)
 			}
-			for _, text := range []string{"review_report_completed", "report-request", runID, "review_report_artifact"} {
+			for _, text := range []string{"review_report_completed", "report-request", runID} {
 				if !strings.Contains(logs.String(), text) {
 					t.Fatalf("missing diagnostic %s", text)
 				}
+			}
+			// A read that returns no bytes has no artifact line; its outcome is
+			// on the read_status_artifact timing event checked below.
+			if strings.Contains(logs.String(), `"msg":"review_report_artifact"`) {
+				t.Fatalf("redundant artifact line: %s", logs.String())
 			}
 			if kind != "artifact failure" {
 				outcomeFound := false
@@ -63,9 +68,6 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 				if !outcomeFound || result.Conclusion != "failure" {
 					t.Fatalf("wrong failure projection %+v", result)
 				}
-			}
-			if kind == "artifact failure" && !strings.Contains(logs.String(), `"read_failed":true`) {
-				t.Fatal("artifact failure invisible")
 			}
 			if strings.Contains(logs.String(), "PRIVATE_RESPONSE") || strings.Contains(logs.String(), "backend secret payload") {
 				t.Fatal("unsafe logging")

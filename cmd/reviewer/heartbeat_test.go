@@ -155,6 +155,66 @@ func TestCloudStageHeartbeatTracksLiveReviewAndStops(t *testing.T) {
 	}
 }
 
+func TestReviewStartupHeartbeatCarriesReviewerIdentity(t *testing.T) {
+	const request = `{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","fixture":true`
+	for _, tc := range []struct {
+		name, raw, reviewerID string
+	}{
+		{"explicit reviewer", request + `,"reviewer_id":"backend"}`, "backend"},
+		{"provider fallback", request + "}", "codex"},
+		{"malformed", request + `,"reviewer_id":"PRIVATE_INVALID_REVIEWER"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			heartbeatStage(t, "review", func(ctx context.Context, raw []byte, host cloudstage.Host) (cloudstage.Outcome, error) {
+				host.Store = emptyStore{}
+				return cloudstage.Review(ctx, raw, host)
+			})
+			t.Setenv("MAR_CLOUD_REQUEST", tc.raw)
+			// Force a local failure after a valid request reaches the review
+			// stage without contacting metadata or opening an AWS store.
+			t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "invalid")
+			var logs bytes.Buffer
+			slog.SetDefault(logctx.New(&logs, "review"))
+			stdout, err := os.CreateTemp(t.TempDir(), "outcome")
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldStdout := os.Stdout
+			os.Stdout = stdout
+			defer func() { os.Stdout = oldStdout; stdout.Close() }()
+			if code := runCloudStage([]string{"review"}, &taskIdentity{read: func(context.Context) (string, error) { return "", nil }}); code != 1 {
+				t.Fatalf("exit=%d", code)
+			}
+			lines := logctxtest.Lines(t, logs.Bytes())
+			heartbeat := findRecord(t, lines, "heartbeat")
+			if heartbeat["sequence"] != float64(1) || heartbeat["level"] != "INFO" {
+				t.Fatalf("startup heartbeat=%v", heartbeat)
+			}
+			for _, line := range lines {
+				if line["msg"] == "review_started" {
+					t.Fatalf("duplicate reviewer start: %v", line)
+				}
+			}
+			if tc.reviewerID == "" {
+				for _, field := range []string{"run_id", "provider", "reviewer_id", "provider_attempt_id"} {
+					if _, present := heartbeat[field]; present {
+						t.Fatalf("malformed request supplied %s: %v", field, heartbeat)
+					}
+				}
+			} else {
+				for key, want := range map[string]string{"run_id": "abcdefghijklmnop", "provider": "codex", "reviewer_id": tc.reviewerID, "provider_attempt_id": "codexattempt0001"} {
+					if heartbeat[key] != want {
+						t.Fatalf("%s=%v want %s: %v", key, heartbeat[key], want, heartbeat)
+					}
+				}
+				if !strings.Contains(logs.String(), `"name":"load_artifact_store","phase":"started"`) {
+					t.Fatal("valid request did not advance beyond decode")
+				}
+			}
+		})
+	}
+}
+
 func TestCloudStageHeartbeatTracksOnlyDetachedProviderOutput(t *testing.T) {
 	for _, stage := range []string{"extract", "normalize"} {
 		t.Run(stage, func(t *testing.T) {
@@ -199,6 +259,7 @@ func TestCloudStageHeartbeatTracksOnlyDetachedProviderOutput(t *testing.T) {
 				cancel()
 				return cloudstage.Outcome{Status: cloudstage.StatusRecorded}, nil
 			})
+			t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop","provider":"codex","reviewer_id":"backend","provider_attempt_id":"codexattempt0001","normalization_attempt_id":"aggregatenorm000"}`)
 			for _, turn := range []string{"first", "second", "third", "unobservable", "oversized"} {
 				dir := filepath.Join(root, turn)
 				if err := os.Mkdir(dir, 0o700); err != nil {
@@ -234,6 +295,11 @@ func TestCloudStageHeartbeatTracksOnlyDetachedProviderOutput(t *testing.T) {
 			r := heartbeatRecord(t, awaitHeartbeatTest(t, lines), stage, 1, "")
 			if r["task_arn"] != "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef" {
 				t.Fatalf("heartbeat lacks the task identity: %v", r)
+			}
+			for _, key := range []string{"provider", "reviewer_id", "provider_attempt_id", "normalization_attempt_id"} {
+				if _, present := r[key]; present {
+					t.Fatalf("non-review heartbeat gained %s: %v", key, r)
+				}
 			}
 			// Each readable turn adds its stdout and stderr (11 bytes), not
 			// its events.

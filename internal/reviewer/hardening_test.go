@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 func TestPrimaryCauseSurvivesSecondaryCaptureFailure(t *testing.T) {
@@ -111,16 +113,18 @@ func TestEvidenceStorageDoesNotHoldNativePipeMutex(t *testing.T) {
 func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	slog.SetDefault(logctx.New(&logs, "extract"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Operation: "extract", RunID: "abcdefghijklmnop"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Operation: "extract",
+		RunID: "abcdefghijklmnop", ReviewerID: "backend", AttemptID: "codexattempt0001", NormalizationAttemptID: "aggregatenorm000"})
 	c.mu.Lock()
-	for i := 0; i < 64; i++ {
+	for i := 0; i < 63; i++ {
 		c.gap("earlier gap " + strings.Repeat("x", i+1))
 	}
-	c.index.Gaps[63].Stream = "stderr"
-	c.index.Gaps[63].Offset = 99
+	stderr := c.stream("stderr").(*evidenceStream)
+	stderr.offset = 99
+	c.streamGap("last retained gap", stderr)
 	stdout := c.stream("stdout").(*evidenceStream)
 	stdout.offset = 123
 	c.streamGap("later overflow", stdout)
@@ -128,22 +132,35 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 	if err := c.finish(ProcessResult{}, nil); err == nil {
 		t.Fatal("expected retained gap failure")
 	}
-	if strings.Count(logs.String(), `"msg":"execution_evidence_gap"`) != 64 || strings.Count(logs.String(), `"msg":"execution_evidence_gap_limit"`) != 1 {
-		t.Fatal("gap logs are not bounded by the retained gap limit")
-	}
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-		var record map[string]any
-		if json.Unmarshal([]byte(line), &record) != nil || record["msg"] != "execution_evidence_gap_limit" {
-			continue
+	var gaps []map[string]any
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
+		switch record["msg"] {
+		case "execution_evidence_gap_limit":
+			t.Fatalf("duplicated cap record: %v", record)
+		case "execution_evidence_gap":
+			gaps = append(gaps, record)
 		}
-		for key, want := range map[string]any{"level": "ERROR", "operation": "extract", "provider": "codex", "run_id": "abcdefghijklmnop", "limit": float64(64)} {
-			if record[key] != want {
-				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
-			}
+	}
+	if len(gaps) != 64 {
+		t.Fatalf("logged %d gaps, want 64", len(gaps))
+	}
+	for i, record := range gaps[:63] {
+		if record["level"] != "ERROR" || record["reason"] != "earlier gap "+strings.Repeat("x", i+1) ||
+			record["gap_count"] != nil || record["limit_reached"] != nil {
+			t.Fatalf("gap %d: %v", i, record)
+		}
+	}
+	last := gaps[63]
+	for key, want := range map[string]any{"level": "ERROR", "operation": "extract", "provider": "codex", "prefix": "native",
+		"run_id": "abcdefghijklmnop", "reviewer_id": "backend", "provider_attempt_id": "codexattempt0001",
+		"normalization_attempt_id": "aggregatenorm000", "gap_count": float64(64), "limit_reached": true,
+		"reason": "last retained gap", "stream": "stderr", "invocation": float64(stderr.invocation), "offset_bytes": float64(99)} {
+		if last[key] != want {
+			t.Fatalf("%s=%v want %v in %v", key, last[key], want, last)
 		}
 	}
 	got := c.index.Gaps[63]
-	if got.Reason != "earlier gap "+strings.Repeat("x", 64) || got.Stream != "stderr" || got.Offset != 99 || len(c.index.Gaps) != 64 {
+	if got.Reason != "last retained gap" || got.Stream != "stderr" || got.Offset != 99 || len(c.index.Gaps) != 64 {
 		t.Fatalf("overwrote capped gap: %+v n=%d", got, len(c.index.Gaps))
 	}
 }

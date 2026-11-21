@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -146,18 +147,30 @@ func (r Reporter) retainJoin(ctx context.Context, execution string, req cloudsta
 	if degraded {
 		level = slog.LevelError
 	}
-	slog.Log(ctx, level, "review_join", "event", json.RawMessage(body))
+	// Each join writes one review_join. Before an upload it is a slim line, so
+	// a reporter that ends during the upload still leaves the decision; a
+	// failed upload's own line then carries the document. With no upload,
+	// review_join carries the document itself.
+	logFull := func() { slog.Log(ctx, level, "review_join", "event", json.RawMessage(body)) }
 	if r.Evidence == nil {
+		logFull()
 		return nil
 	}
 	id, err := artifacts.NewID()
 	if err != nil {
+		logFull()
 		return &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "join evidence identifier could not be minted", Cause: err}
 	}
 	size, hash := artifacts.HashBytes(body)
 	key := "runs/" + req.RunID + "/status/join/" + id + ".json"
+	attrs := []any{"run_id", req.RunID, "execution_arn", execution, "decision", decision,
+		"expected_count", len(req.Providers), "received_count", len(observation.Results), "key", key}
+	if id := logctx.Token(requestID); id != "" {
+		attrs = append(attrs, logctx.LambdaRequestID, id)
+	}
+	slog.Log(ctx, level, "review_join", attrs...)
 	if err := r.Evidence.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, hash, "application/json"); err != nil {
-		attrs := []any{"execution_arn", execution, "run_id", req.RunID, "key", key, "error_type", fmt.Sprintf("%T", err)}
+		attrs := []any{"execution_arn", execution, "run_id", req.RunID, "key", key, "event", json.RawMessage(body), "error_type", fmt.Sprintf("%T", err)}
 		if detail, ok := artifacts.ServiceDetails(err); ok {
 			attrs = append(attrs, detail.LogAttr())
 		}

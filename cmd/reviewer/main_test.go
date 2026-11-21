@@ -1064,34 +1064,45 @@ func TestContainerStartupReadsTaskIdentityOnce(t *testing.T) {
 
 // The container's one task identity reader keeps the first successful read:
 // later callers (sign-in, completion) never repeat it, and process lines from
-// then on carry the ARN even when the startup read failed.
+// then on carry the ARN if screened, even when the startup read failed.
 func TestTaskIdentityKeepsFirstSuccessfulRead(t *testing.T) {
-	const arn = "arn:aws:ecs:us-east-1:123456789012:task/cluster/task"
-	logs := captureLogs(t)
-	reads := 0
-	identity := &taskIdentity{read: func(context.Context) (string, error) {
-		reads++
-		if reads == 1 {
-			return "", errors.New("metadata endpoint unavailable")
-		}
-		return arn, nil
-	}}
-	if got, err := identity.Read(context.Background()); err == nil || got != "" {
-		t.Fatalf("failed read returned %q, %v", got, err)
-	}
-	slog.Info("before")
-	for range 2 {
-		if got, err := identity.Read(context.Background()); err != nil || got != arn {
-			t.Fatalf("read returned %q, %v", got, err)
-		}
-	}
-	slog.Info("after")
-	if reads != 2 {
-		t.Fatalf("metadata read %d times, want 2", reads)
-	}
-	lines := logctxtest.Lines(t, logs.Bytes())
-	if _, present := lines[0]["task_arn"]; present || lines[1]["task_arn"] != arn {
-		t.Fatalf("task_arn not attached after the successful read: %v", lines)
+	for _, tc := range []struct {
+		name, arn string
+		logged    bool
+	}{
+		{"canonical", "arn:aws:ecs:us-east-1:123456789012:task/cluster/task", true},
+		{"malformed", "arn:aws:ecs:us-east-1:123456789012:task/PRIVATE_TASK", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			reads := 0
+			identity := &taskIdentity{read: func(context.Context) (string, error) {
+				reads++
+				if reads == 1 {
+					return "", errors.New("metadata endpoint unavailable")
+				}
+				return tc.arn, nil
+			}}
+			if got, err := identity.Read(context.Background()); err == nil || got != "" {
+				t.Fatalf("failed read returned %q, %v", got, err)
+			}
+			slog.Info("before")
+			for range 2 {
+				if got, err := identity.Read(context.Background()); err != nil || got != tc.arn {
+					t.Fatalf("read returned %q, %v", got, err)
+				}
+			}
+			slog.Info("after")
+			if reads != 2 {
+				t.Fatalf("metadata read %d times, want 2", reads)
+			}
+			lines := logctxtest.Lines(t, logs.Bytes())
+			_, before := lines[0]["task_arn"]
+			got, after := lines[1]["task_arn"]
+			if before || after != tc.logged || after && got != tc.arn || !tc.logged && strings.Contains(logs.String(), tc.arn) {
+				t.Fatalf("unexpected task ARN in process logs: %v", lines)
+			}
+		})
 	}
 }
 

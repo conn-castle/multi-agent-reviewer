@@ -169,6 +169,42 @@ type Worker struct {
 	Classify         func(error) string
 }
 
+type reportLogKey struct{}
+
+// reportLog is scoped to one fresh report call.
+type reportLog struct {
+	messageID string
+	classify  func(error) string
+	errorType string
+	logged    bool
+}
+
+func (r *reportLog) classifyError(err error) string {
+	if r.classify != nil {
+		if code := r.classify(err); codePattern.MatchString(code) {
+			return code
+		}
+	}
+	return "ReportFailed.unclassified"
+}
+
+// ReportFailureFields projects the same error the worker will put in the
+// receipt, using the classifier of this delivery.
+func ReportFailureFields(ctx context.Context, callbackErr error) (messageID, errorType string) {
+	if r, _ := ctx.Value(reportLogKey{}).(*reportLog); r != nil && r.messageID != "" {
+		r.errorType = r.classifyError(callbackErr)
+		return r.messageID, r.errorType
+	}
+	return "", ""
+}
+
+// MarkReportFailureLogged records that the handler emitted its correlated Error.
+func MarkReportFailureLogged(ctx context.Context) {
+	if r, _ := ctx.Value(reportLogKey{}).(*reportLog); r != nil && r.errorType != "" {
+		r.logged = true
+	}
+}
+
 func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) {
 	// Include probes and storage dependencies in the dequeue work budget;
 	// persistence and callback use the remaining runtime headroom.
@@ -243,6 +279,7 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 		return w.callback(ctx, e, *r)
 	}
 	r = &Receipt{Version: Version, MessageID: m.MessageId, Digest: digest, RequestID: e.RequestID}
+	var failureLogged bool
 	event := e.Event
 	// Queue wait does not consume work time. Only callback-bound workflow jobs
 	// inherit the original hour; refresh/terminal messages reload ended executions.
@@ -319,18 +356,19 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 			}
 			r.ErrorType = "ReportFailed.unknown"
 		} else {
-			r.Result, err = w.Report(work, event)
+			reportLog := &reportLog{messageID: logctx.Token(m.MessageId), classify: w.Classify}
+			r.Result, err = w.Report(context.WithValue(work, reportLogKey{}, reportLog), event)
 			if err != nil {
-				r.ErrorType = "ReportFailed.unclassified"
-				if w.Classify != nil {
-					if code := w.Classify(err); codePattern.MatchString(code) {
-						r.ErrorType = code
-					}
+				failureLogged = reportLog.logged
+				if failureLogged {
+					r.ErrorType = reportLog.errorType
+				} else {
+					r.ErrorType = reportLog.classifyError(err)
 				}
 			}
 		}
 	}
-	return w.complete(ctx, e, *r, key)
+	return w.complete(ctx, e, *r, key, failureLogged)
 }
 
 // Fail any waiting callback and acknowledge poison evidence to unblock the FIFO
@@ -340,10 +378,12 @@ func (w Worker) rejectEvidence(ctx context.Context, e Envelope, messageID, reaso
 	return w.callback(ctx, e, Receipt{ErrorType: "ReportFailed.invalid_evidence", Cause: "Stored delivery evidence is invalid; reconcile private queue evidence before explicit repair."})
 }
 
-func (w Worker) complete(ctx context.Context, e Envelope, r Receipt, key string) error {
+func (w Worker) complete(ctx context.Context, e Envelope, r Receipt, key string, failureLogged bool) error {
 	if r.ErrorType != "" {
 		r.Cause = "Ordered reporting failed; inspect reporter logs and private queue delivery evidence."
-		slog.ErrorContext(ctx, "status_queue_report_failed", "message_id", r.MessageID, "error_type", r.ErrorType)
+		if !failureLogged {
+			slog.ErrorContext(ctx, "status_queue_report_failed", "message_id", r.MessageID, "error_type", r.ErrorType)
+		}
 	}
 	r.CompletedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	rawReceipt, err := json.Marshal(r)

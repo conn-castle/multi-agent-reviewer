@@ -498,6 +498,7 @@ func TestFinalizeDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 		Component string `json:"component"`
 		Attempt   int    `json:"attempt"`
 		Retry     bool   `json:"retry"`
+		ElapsedMS *int64 `json:"elapsed_ms"`
 		Reason    string `json:"reason"`
 		SQLState  string `json:"sqlstate"`
 	}
@@ -510,7 +511,7 @@ func TestFinalizeDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 			found = json.Unmarshal(line, &attempt) == nil
 		}
 	}
-	if !found || attempt.Level != "WARN" || attempt.RunID != "abcdefghijklmnop" || attempt.Component != "finalize" || attempt.Attempt != 1 || attempt.Retry || attempt.Reason != "authentication_failed" || attempt.SQLState != "28P01" {
+	if !found || attempt.Level != "WARN" || attempt.RunID != "abcdefghijklmnop" || attempt.Component != "finalize" || attempt.Attempt != 1 || attempt.Retry || attempt.ElapsedMS == nil || attempt.Reason != "authentication_failed" || attempt.SQLState != "28P01" {
 		t.Fatalf("attempt record=%+v found=%v logs=%s", attempt, found, logs.String())
 	}
 	if strings.Contains(logs.String(), "PRIVATE_") {

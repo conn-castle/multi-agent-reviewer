@@ -184,12 +184,31 @@ func TestFixtureBranchExtractsBeforeSiblingReviewsAndGroupingPublishesOnce(t *te
 func TestExtractSkipsFailedNativeWithoutWriting(t *testing.T) {
 	store, providers := fixtureRun(t, "codex", "claude")
 	reviewBranch(t, store, providers[0], "native_failed")
+	records := captureStageLogs(t)
 	out, err := runStage(t, Extract, store, extractRequest(providers[0]))
 	if err != nil || out.Status != StatusNoop || out.Classification != string(manifests.ExtractionSkippedNativeFailure) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	if _, ok := extractionManifest(t, store, "codex"); ok {
 		t.Fatal("skipped extraction wrote a manifest")
+	}
+	lines := records()
+	record := onlyRecord(t, lines, "extraction_completion")
+	for key, want := range map[string]any{"level": "INFO", "run_id": fixtureRunID, "reviewer_id": providers[0].ReviewerID,
+		"provider": providers[0].Provider, "provider_attempt_id": providers[0].ProviderAttemptID, "normalization_attempt_id": fixtureNorm,
+		"status": "skipped", "skip_reason": string(manifests.ExtractionSkippedNativeFailure)} {
+		if record[key] != want {
+			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+		}
+	}
+	// committed=false means a failed commit; a skip says it with status.
+	if _, ok := record["committed"]; ok {
+		t.Fatalf("skipped extraction reported a commit result: %v", record)
+	}
+	for _, line := range lines {
+		if line["msg"] == "extraction_skipped" {
+			t.Fatalf("duplicated skipped extraction: %v", line)
+		}
 	}
 	// The sibling's successful review still publishes; the failed native is
 	// reported unavailable rather than silently counted as zero findings.

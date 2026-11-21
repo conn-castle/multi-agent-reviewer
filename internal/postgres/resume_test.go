@@ -25,9 +25,12 @@ import (
 type connectRecord struct {
 	Level      string   `json:"level"`
 	Msg        string   `json:"msg"`
+	Operation  string   `json:"operation"`
 	RunID      string   `json:"run_id"`
 	Attempt    int      `json:"attempt"`
 	Retry      bool     `json:"retry"`
+	ElapsedMS  *int64   `json:"elapsed_ms"`
+	ResumeMS   *int64   `json:"resume_elapsed_ms"`
 	Reason     string   `json:"reason"`
 	Detail     string   `json:"detail"`
 	SQLState   string   `json:"sqlstate"`
@@ -45,7 +48,7 @@ func connectRecords(t *testing.T, logs *bytes.Buffer) []connectRecord {
 		if err := json.Unmarshal(line, &record); err != nil {
 			t.Fatalf("invalid structured log %q: %v", line, err)
 		}
-		if record.Msg == "database_connect_attempt_failed" {
+		if record.Msg == "database_connect_attempt_failed" || record.Msg == "operation_failed" {
 			out = append(out, record)
 		}
 	}
@@ -63,6 +66,121 @@ func closedPort(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return addr
+}
+
+// resumeTimeOnly reports whether a connection record carries the time since
+// the resume began under its own field: resume_elapsed_ms on operation_failed
+// (where elapsed_ms means one attempt) and elapsed_ms on the terminal line.
+func resumeTimeOnly(r connectRecord) bool {
+	if r.Msg == "operation_failed" {
+		return r.ElapsedMS == nil && r.ResumeMS != nil && *r.ResumeMS >= 0
+	}
+	return r.ResumeMS == nil && r.ElapsedMS != nil && *r.ElapsedMS >= 0
+}
+
+// rejectingServer answers every connection like an Aurora cluster that is
+// still resuming (FATAL 57P03).
+func rejectingServer(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			var size [4]byte
+			if _, err := io.ReadFull(conn, size[:]); err == nil {
+				if _, err := io.CopyN(io.Discard, conn, int64(binary.BigEndian.Uint32(size[:]))-4); err == nil {
+					fields := []byte("SFATAL\x00VFATAL\x00C57P03\x00Mstarting up\x00\x00")
+					msg := []byte{'E', 0, 0, 0, 0}
+					binary.BigEndian.PutUint32(msg[1:], uint32(4+len(fields)))
+					_, _ = conn.Write(append(msg, fields...))
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+	return listener.Addr().String()
+}
+
+// retryAnnouncedWriter runs announced once, after the first operation_failed
+// line is written.
+type retryAnnouncedWriter struct {
+	bytes.Buffer
+	announced func()
+}
+
+func (w *retryAnnouncedWriter) Write(p []byte) (int, error) {
+	n, err := w.Buffer.Write(p)
+	if w.announced != nil && bytes.Contains(p, []byte(`"msg":"operation_failed"`)) {
+		w.announced()
+		w.announced = nil
+	}
+	return n, err
+}
+
+// A resume whose announced retry never runs still ends with one terminal line
+// for its last attempt, whether the caller cancels the wait or the wait
+// reaches the resume deadline.
+func TestOpenWithResumeEndsAnnouncedRetryWithTerminalLine(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		retry time.Duration
+		setup func(*retryAnnouncedWriter) (context.Context, error)
+	}{
+		{"cancelled during wait", 10 * time.Second, func(w *retryAnnouncedWriter) (context.Context, error) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			w.announced = cancel
+			return ctx, context.Canceled
+		}},
+		{"wait reaches deadline", 100 * time.Millisecond, func(w *retryAnnouncedWriter) (context.Context, error) {
+			// The first attempt must end 100 ms before the deadline for its
+			// retry to be announced; three seconds leaves a slow runner room.
+			ctx := delayedDeadlineContext{Context: context.Background(), deadline: time.Now().Add(3 * time.Second)}
+			w.announced = func() { time.Sleep(time.Until(ctx.deadline)) }
+			return ctx, context.DeadlineExceeded
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := resumeRetry
+			resumeRetry = tc.retry
+			t.Cleanup(func() { resumeRetry = previous })
+			logs := &retryAnnouncedWriter{}
+			ctx, ended := tc.setup(logs)
+			_, err := OpenWithResume(ctx, fmt.Sprintf("postgres://mar:mar@%s/db?sslmode=disable", rejectingServer(t)), logctx.New(logs, "finalize").With("run_id", "abcdefghijklmnop"))
+			if !errors.Is(err, ended) {
+				t.Fatalf("resume end was not classified: %v", err)
+			}
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "57P03" {
+				t.Fatalf("last connection cause was dropped: %v", err)
+			}
+			assertAuthored(t, err, "database connection failed (server_unavailable, SQLSTATE 57P03) after 1 attempt")
+			records := connectRecords(t, &logs.Buffer)
+			if len(records) != 2 {
+				t.Fatalf("want an announced retry and one terminal line, got %+v", records)
+			}
+			for i, want := range []string{"operation_failed", "database_connect_attempt_failed"} {
+				r := records[i]
+				if r.Msg != want || r.Level != "WARN" || r.Attempt != 1 || r.Retry != (i == 0) || r.Reason != "server_unavailable" ||
+					r.SQLState != "57P03" || r.RunID != "abcdefghijklmnop" || len(r.ErrorTypes) == 0 || !resumeTimeOnly(r) {
+					t.Fatalf("record %d: %+v", i, r)
+				}
+			}
+		})
+	}
 }
 
 func TestOpenWithResumeLogsEachAttemptAndKeepsLastCause(t *testing.T) {
@@ -120,10 +238,13 @@ func TestOpenWithResumeLogsEachAttemptAndKeepsLastCause(t *testing.T) {
 	assertAuthored(t, err, "database connection failed (authentication_failed, SQLSTATE 28P01) after 3 attempts")
 	for i, record := range records {
 		reason, code := "server_unavailable", "57P03"
+		message, operation := "operation_failed", "database_connect"
 		if i == 2 {
 			reason, code = "authentication_failed", "28P01"
+			message, operation = "database_connect_attempt_failed", ""
 		}
 		if record.Level != "WARN" || record.Attempt != i+1 || record.Reason != reason || record.SQLState != code || record.Retry != (i < 2) ||
+			record.Msg != message || record.Operation != operation || !resumeTimeOnly(record) ||
 			record.RunID != "abcdefghijklmnop" || len(record.ErrorTypes) == 0 || record.Detail != "database connection failed ("+reason+", SQLSTATE "+code+")" {
 			t.Fatalf("attempt record %d: %+v", i, record)
 		}
@@ -167,7 +288,7 @@ func TestOpenWithResumeDeadlineKeepsAttemptCause(t *testing.T) {
 	}
 	assertAuthored(t, err, "database connection failed (timeout) after 1 attempt")
 	records := connectRecords(t, &logs)
-	if len(records) != 1 || records[0].Reason != "timeout" || records[0].Retry {
+	if len(records) != 1 || records[0].Msg != "database_connect_attempt_failed" || records[0].Reason != "timeout" || records[0].Retry || !resumeTimeOnly(records[0]) {
 		t.Fatalf("records=%+v", records)
 	}
 }
@@ -289,13 +410,14 @@ func TestOpenWithResumeLogsRecoveryAfterRetryableRejection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	db, err := OpenWithResume(ctx, parsed.String(), slog.New(slog.NewJSONHandler(&logs, nil)).With("run_id", "abcdefghijklmnop"))
+	db, err := OpenWithResume(ctx, parsed.String(), logctx.New(&logs, "finalize").With("run_id", "abcdefghijklmnop"))
 	if err != nil {
 		t.Fatalf("resume did not recover: %v", err)
 	}
 	db.Close()
 	records := connectRecords(t, &logs)
 	if len(records) != 1 || records[0].Level != "WARN" || records[0].Attempt != 1 || !records[0].Retry ||
+		records[0].Msg != "operation_failed" || records[0].Operation != "database_connect" || !resumeTimeOnly(records[0]) ||
 		records[0].Reason != "server_unavailable" || records[0].SQLState != "57P03" || records[0].RunID != "abcdefghijklmnop" {
 		t.Fatalf("failed attempt records=%+v", records)
 	}
@@ -361,7 +483,9 @@ func TestLifecycleSchemaCheckFailureIsExplained(t *testing.T) {
 		t.Fatal("a database without the lifecycle schema was accepted")
 	}
 	records := connectRecords(t, &logs)
-	if len(records) != 1 || records[0].Detail != "known lifecycle schema is not initialized; no review migration was attempted" {
+	if len(records) != 1 || records[0].Msg != "database_connect_attempt_failed" || records[0].Level != "WARN" ||
+		records[0].Attempt != 1 || records[0].Retry || records[0].ElapsedMS == nil || records[0].Reason != "connection_failed" ||
+		records[0].Detail != "known lifecycle schema is not initialized; no review migration was attempted" {
 		t.Fatalf("records = %+v", records)
 	}
 }

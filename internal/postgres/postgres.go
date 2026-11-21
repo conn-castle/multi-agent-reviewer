@@ -49,9 +49,14 @@ var resumeRetry = 5 * time.Second
 const resumeBudget = 2 * time.Minute
 
 // OpenWithResume retries ordinary Aurora resume delays, then opens a pool.
-// Every failed attempt is logged as database_connect_attempt_failed with its
-// attempt number, a stable reason and the SQLSTATE when the server answered;
-// log carries the caller's correlation fields (nil uses slog.Default()). The
+// A failed attempt logs operation_failed when another attempt is scheduled.
+// A resume that fails for good ends with one database_connect_attempt_failed
+// (retry=false) for its last attempt, including when that attempt's announced
+// retry never runs because ctx ends during the wait or the wait reaches the
+// deadline. Both carry the attempt number, a stable reason and the SQLSTATE
+// when the server answered; resume_elapsed_ms on operation_failed and
+// elapsed_ms on database_connect_attempt_failed are the time since the resume
+// began, not one attempt's duration. The logger carries the caller's correlation fields (nil uses slog.Default()). The
 // returned error names the attempt count and the last connection cause, even
 // when the stage deadline ends the resume.
 func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (*DB, error) {
@@ -71,12 +76,19 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 		deadline = d
 	}
 	var last error
+	// pending holds the last failed attempt's fields while its announced retry
+	// has not run; giveUp writes that attempt's one terminal line.
+	var pending []any
+	giveUp := func(attrs []any) {
+		log.WarnContext(ctx, "database_connect_attempt_failed", append(attrs, "retry", false, "elapsed_ms", time.Since(started).Milliseconds())...)
+	}
 	attempts := 0
 	for time.Now().Before(deadline) {
 		attempts++
 		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
 		db, retryable, err := openConfig(attemptCtx, cfg)
 		cancel()
+		pending = nil
 		if err == nil {
 			if attempts > 1 {
 				log.InfoContext(ctx, "database_connect_recovered", "attempt", attempts, "elapsed_ms", time.Since(started).Milliseconds())
@@ -93,18 +105,25 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 				cause.Detail = own.Error()
 			}
 		}
-		attrs := []any{"attempt", attempts, "retry", retry, "reason", connectReason(err), "elapsed_ms", time.Since(started).Milliseconds(), cause.Attr()}
-		log.WarnContext(ctx, "database_connect_attempt_failed", attrs...)
+		attrs := []any{"attempt", attempts, "reason", connectReason(err), cause.Attr()}
 		if !retry {
+			giveUp(attrs)
 			break
 		}
+		log.WarnContext(ctx, "operation_failed", append(attrs, "operation", "database_connect", "retry", true, "resume_elapsed_ms", time.Since(started).Milliseconds())...)
+		pending = attrs
 		timer := time.NewTimer(resumeRetry)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			giveUp(pending)
 			return nil, resumeFailure(attempts, errors.Join(ctx.Err(), last))
 		case <-timer.C:
 		}
+	}
+	if pending != nil {
+		// The wait for the announced retry reached the deadline.
+		giveUp(pending)
 	}
 	if last == nil {
 		// The deadline passed before the first attempt could start.

@@ -379,8 +379,7 @@ const maxListedWarnings = 20
 
 // writeWarnings shows advisory warnings by identity only. Reasons and source
 // text stay in the protected artifact, never in the Check or logs.
-func writeWarnings(ctx context.Context, summary *strings.Builder, run prepare.Manifest, runID string, doc manifests.FidelityWarnings) {
-	slog.InfoContext(ctx, "review_report_fidelity_warnings", "run_id", runID, "normalization_attempt_id", doc.NormalizationAttemptID, "count", len(doc.Warnings))
+func writeWarnings(summary *strings.Builder, run prepare.Manifest, runID string, doc manifests.FidelityWarnings) {
 	if len(doc.Warnings) == 0 {
 		return
 	}

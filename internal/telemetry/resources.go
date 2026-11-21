@@ -133,10 +133,9 @@ func (u *resourceUsage) emit(logger *slog.Logger, started time.Time, final bool)
 	}
 	attrs := []any{"summary_type", summaryType, "duration_seconds", time.Since(started).Seconds(), "sample_count", u.samples,
 		"cpu_sample_count", len(u.cpu), "sampled_seconds", u.observed.Seconds(), "sample_error_count", u.errors}
-	// The process logger carries task_arn when the startup read succeeded;
-	// otherwise this sampler's own read supplies it.
-	if u.task.TaskARN != "" {
-		attrs = append(attrs, logctx.TaskARN, u.task.TaskARN)
+	// The process logger may already carry a screened ARN from startup.
+	if arn := logctx.ECSTaskARN(u.task.TaskARN); arn != "" {
+		attrs = append(attrs, logctx.TaskARN, arn)
 	}
 	if u.task.Family != "" {
 		attrs = append(attrs, "task_definition_family", u.task.Family, "task_definition_revision", u.task.Revision,

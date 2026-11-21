@@ -629,8 +629,8 @@ func loggingComponent(args []string) string {
 
 // taskIdentity owns the container's task ARN. Read returns the ARN once any
 // read has found it and reads ECS metadata again, within the caller's context,
-// only while none has. The first successful read also adds task_arn to the
-// process logger, so lines written through it from then on carry the ARN.
+// only while none has. The first successful read adds task_arn to the process
+// logger if the ARN passes the log field screen.
 type taskIdentity struct {
 	read func(context.Context) (string, error)
 	mu   sync.Mutex
@@ -646,7 +646,9 @@ func (t *taskIdentity) Read(ctx context.Context) (string, error) {
 	arn, err := t.read(ctx)
 	if err == nil && arn != "" {
 		t.arn = arn
-		slog.SetDefault(slog.Default().With(logctx.TaskARN, arn))
+		if screened := logctx.ECSTaskARN(arn); screened != "" {
+			slog.SetDefault(slog.Default().With(logctx.TaskARN, screened))
+		}
 	}
 	return arn, err
 }
@@ -682,13 +684,22 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 	if recognized {
 		ctx, progress = stageprogress.With(ctx, args[0] == "review")
 	}
-	defer telemetry.StartTaskResources(ctx, cloudstage.StageLogAttrs(raw)...)()
+	stageAttrs := cloudstage.StageLogAttrs(raw)
+	defer telemetry.StartTaskResources(ctx, stageAttrs...)()
 	if recognized {
 		ticks, stopTicks := newHeartbeatTicker()
 		defer stopTicks()
 		done := make(chan struct{})
 		defer close(done)
-		heartbeatCtx := logctx.With(ctx, logctx.RunID, cloudstage.StageRunID(raw))
+		var heartbeatAttrs []any
+		for i := 0; i < len(stageAttrs); i += 2 {
+			key := stageAttrs[i]
+			if key == logctx.RunID || (args[0] == "review" && err == nil &&
+				(key == logctx.Provider || key == logctx.ReviewerID || key == logctx.ProviderAttemptID)) {
+				heartbeatAttrs = append(heartbeatAttrs, key, stageAttrs[i+1])
+			}
+		}
+		heartbeatCtx := logctx.With(ctx, heartbeatAttrs...)
 		telemetry.LogHeartbeat(heartbeatCtx, progress, 1)
 		go runHeartbeat(heartbeatCtx, progress, ticks, done)
 	}

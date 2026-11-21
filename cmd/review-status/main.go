@@ -440,7 +440,7 @@ func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (re
 	}
 	stage, cancel, err := stageContext(ctx, event.StageStartedAt, 90*time.Second, event.ExecutionDeadline)
 	if err != nil {
-		logUpdateFailure(ctx, event, reviewstatus.Result{}, err)
+		logUpdateFailure(ctx, event, reviewstatus.Result{}, err, err)
 		return reviewstatus.Result{}, err
 	}
 	defer cancel()
@@ -448,8 +448,9 @@ func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (re
 	defer cancelWork()
 	if work.Err() != nil {
 		err := reportContextFailure(stage, context.Cause(work))
-		logUpdateFailure(ctx, event, reviewstatus.Result{}, err)
-		return reviewstatus.Result{}, invocationError(stage, err)
+		callbackErr := invocationError(stage, err)
+		logUpdateFailure(ctx, event, reviewstatus.Result{}, err, callbackErr)
+		return reviewstatus.Result{}, callbackErr
 	}
 	result, err := r.report(work, event)
 	if err != nil {
@@ -457,9 +458,11 @@ func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (re
 		if errors.Is(primary, context.DeadlineExceeded) || errors.Is(primary, context.Canceled) || errors.Is(primary, cloudstage.ErrExecutionDeadline) {
 			err = reportContextFailure(stage, err)
 		}
-		logUpdateFailure(ctx, event, result, err)
+		callbackErr := invocationError(stage, err)
+		logUpdateFailure(ctx, event, result, err, callbackErr)
+		return result, callbackErr
 	}
-	return result, invocationError(stage, err)
+	return result, nil
 }
 
 // A Lambda's existing reserve can end work just before the original hour.
@@ -644,7 +647,11 @@ const maxSecondaryFailures = 8
 
 // logUpdateFailure records the final invocation failure at ERROR. Application
 // failures are never replayed by the workflow.
-func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result reviewstatus.Result, err error) {
+func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result reviewstatus.Result, err, callbackErr error) {
+	logger := slog.Default()
+	if !logger.Enabled(ctx, slog.LevelError) {
+		return
+	}
 	classification, phase := reportClassification(err)
 	primary := reviewstatus.PrimaryFailure(err)
 	attrs := []any{"run_id", result.RunID, "execution_arn", event.ExecutionARN, "event_execution_arn", event.Detail.ExecutionARN,
@@ -667,5 +674,12 @@ func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result revi
 			"github_code", logctx.Token(githubFailure.Diagnostic.Code), "github_request_id", logctx.Token(githubFailure.RequestID),
 			"github_transport", githubFailure.Transport)
 	}
-	slog.Log(ctx, slog.LevelError, "review_status_update_failed", attrs...)
+	messageID, errorType := statusqueue.ReportFailureFields(ctx, callbackErr)
+	if messageID != "" {
+		attrs = append(attrs, "message_id", messageID, "report_error_type", errorType)
+	}
+	logger.ErrorContext(ctx, "review_status_update_failed", attrs...)
+	if messageID != "" {
+		statusqueue.MarkReportFailureLogged(ctx)
+	}
 }

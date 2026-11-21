@@ -179,14 +179,14 @@ func TestExtractionCompletionAndSkipRecords(t *testing.T) {
 		if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusNoop {
 			t.Fatalf("outcome=%+v err=%v", out, err)
 		}
-		record := onlyRecord(t, records(), "extraction_skipped")
+		record := onlyRecord(t, records(), "extraction_completion")
 		identity(record, providers[0])
-		if record["level"] != "INFO" || record["status"] != string(manifests.ExtractionSkippedNativeFailure) {
+		if record["level"] != "INFO" || record["committed"] != nil || record["status"] != "skipped" || record["skip_reason"] != string(manifests.ExtractionSkippedNativeFailure) {
 			t.Fatalf("record=%v", record)
 		}
 		for _, r := range records() {
-			if r["msg"] == "extraction_completion" {
-				t.Fatalf("skipped branch logged a completion: %v", r)
+			if r["msg"] == "extraction_skipped" {
+				t.Fatalf("skipped branch logged the merged line: %v", r)
 			}
 		}
 	})

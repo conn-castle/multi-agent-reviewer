@@ -19,6 +19,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -26,6 +27,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const runID = "testrun000000001"
@@ -1042,6 +1044,154 @@ func TestDelayedStatusRefreshUsesCurrentCanonicalTerminalState(t *testing.T) {
 		if len(h.checks) != 1 || h.checks[0].Status != "completed" || h.checks[0].Conclusion != "failure" {
 			t.Fatalf("delayed delivery rolled back Check: %+v", h.checks)
 		}
+	}
+}
+
+func TestReportCompletionCarriesObservedExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantStatus string
+		executionStatus  types.ExecutionStatus
+		failed           bool
+	}{
+		{"running", "in_progress", types.ExecutionStatusRunning, false},
+		{"terminal", "completed", types.ExecutionStatusFailed, false},
+		{"notification before terminal", "completed", types.ExecutionStatusRunning, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.description.Status = tc.executionStatus
+			logs := captureLogs(t)
+			result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: tc.failed})
+			if err != nil || result.Status != tc.wantStatus {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			line := oneRecord(t, logs, "review_report_completed")
+			for field, want := range map[string]any{"level": "INFO", "run_id": runID, "status": result.Status,
+				"conclusion": result.Conclusion, "reporting_failed": false, "diagnostics_incomplete": false,
+				"execution_arn": executionARN, "execution_status": string(tc.executionStatus), "failure_notification": tc.failed} {
+				if line[field] != want {
+					t.Fatalf("%s=%v want %v: %v", field, line[field], want, line)
+				}
+			}
+			if line["duration_ms"] == nil || strings.Contains(logs.String(), `"msg":"review_report_execution"`) {
+				t.Fatalf("report completion=%v", line)
+			}
+		})
+	}
+	t.Run("rejected before execution observation", func(t *testing.T) {
+		h := newHarness(t)
+		logs := captureLogs(t)
+		if _, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: "outside-configured-workflow", Failed: true}); reviewer.Classify(err) != reviewer.InvalidRequest {
+			t.Fatalf("error=%v", err)
+		}
+		line := oneRecord(t, logs, "review_report_completed")
+		if line["level"] != "ERROR" || line["status"] != "unknown" || line["reporting_failed"] != true ||
+			line["run_id"] != nil || line["execution_arn"] != nil || line["execution_status"] != nil || line["failure_notification"] != nil {
+			t.Fatalf("unobserved execution fields leaked into completion: %v", line)
+		}
+	})
+}
+
+func TestSupersededReportCompletionCarriesBothExecutions(t *testing.T) {
+	h := newHarness(t)
+	latest := executionARN + "-recovery"
+	h.r.Recovery = func(context.Context, string) (reviewprogress.Recovery, error) {
+		return reviewprogress.Recovery{Execution: latest, Generation: 2}, nil
+	}
+	logs := captureLogs(t)
+	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: true})
+	if err != nil || result.Status != "superseded" || result.RunID != runID || h.requests != 0 || len(h.checks) != 0 {
+		t.Fatalf("stale report: result=%+v requests=%d checks=%+v err=%v", result, h.requests, h.checks, err)
+	}
+	line := oneRecord(t, logs, "review_report_completed")
+	if line["level"] != "INFO" || line["run_id"] != runID || line["status"] != "superseded" || line["execution_arn"] != executionARN ||
+		line["latest_execution_arn"] != latest || line["execution_status"] != nil || line["failure_notification"] != nil ||
+		strings.Contains(logs.String(), `"msg":"review_report_superseded"`) || strings.Contains(logs.String(), `"msg":"review_report_execution"`) {
+		t.Fatalf("superseded completion=%v", line)
+	}
+}
+
+func TestStatusArtifactReadFactsAreRetained(t *testing.T) {
+	const key = "runs/" + runID + "/preparation.json"
+	dependencyErr := errors.New("PRIVATE_RESPONSE")
+	for _, tc := range []struct {
+		name    string
+		body    []byte
+		readErr error
+		stored  bool
+	}{
+		{"stored read", []byte(`{"duplicate_head":true}`), nil, true},
+		{"empty object is present", []byte{}, nil, false},
+		{"missing object", nil, nil, false},
+		{"failed read", nil, dependencyErr, true},
+		{"injected reader returns bytes and error", []byte("partial"), dependencyErr, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			if !tc.stored {
+				h.r.Evidence = nil
+			}
+			read := h.r.Read
+			h.r.Read = func(ctx context.Context, name string) ([]byte, error) {
+				if name == key {
+					return tc.body, tc.readErr
+				}
+				return read(ctx, name)
+			}
+			logs := captureLogs(t)
+			if _, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN}); (err != nil) != (tc.readErr != nil || tc.body != nil && len(tc.body) == 0) {
+				t.Fatalf("unexpected report error: %v", err)
+			}
+			var events []telemetry.Event
+			addEvent := func(raw []byte) {
+				var event telemetry.Event
+				if err := json.Unmarshal(raw, &event); err != nil {
+					t.Fatal(err)
+				}
+				if event.Name == "read_status_artifact" && event.Resource == key && event.Phase == "completed" {
+					events = append(events, event)
+				}
+			}
+			if tc.stored {
+				for name, raw := range h.store.objects {
+					if strings.HasPrefix(name, "runs/"+runID+"/status/timing/") {
+						addEvent(raw)
+					}
+				}
+			} else {
+				for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+					if line["msg"] == "stage_timing" {
+						raw, err := json.Marshal(line["event"])
+						if err != nil {
+							t.Fatal(err)
+						}
+						addEvent(raw)
+					}
+				}
+			}
+			var wantSHA string
+			wantOutcome := "success"
+			if tc.readErr != nil {
+				wantOutcome = "failed"
+			} else if tc.body != nil {
+				_, wantSHA = artifacts.HashBytes(tc.body)
+			}
+			if len(events) != 1 || events[0].RunID != runID || events[0].Outcome != wantOutcome || events[0].ResponseSHA256 != wantSHA {
+				t.Fatalf("read facts=%+v", events)
+			}
+			if tc.readErr != nil && tc.body != nil {
+				line := oneRecord(t, logs, "review_report_artifact")
+				if line["level"] != "INFO" || line["key"] != key || line["run_id"] != runID || line["present"] != true || line["read_failed"] != true {
+					t.Fatalf("lost exceptional read details: %v", line)
+				}
+			} else if strings.Contains(logs.String(), `"msg":"review_report_artifact"`) {
+				t.Fatalf("read duplicated in logs: %s", logs)
+			}
+			if strings.Contains(logs.String(), "PRIVATE_RESPONSE") {
+				t.Fatal("dependency response leaked")
+			}
+		})
 	}
 }
 

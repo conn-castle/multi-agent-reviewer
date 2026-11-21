@@ -198,20 +198,15 @@ func TestFixturePrepareFailuresAreStructuredPreparationFailures(t *testing.T) {
 	}
 }
 
-func TestFixtureReviewWritesReviewTimingAndStartEvent(t *testing.T) {
+func TestFixtureReviewWritesReviewTiming(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	store, raw := useFixtureStorage(t)
 	if _, err := FixturePrepare(context.Background(), raw, Host{Store: store, TokenRunner: diagnosticGitRunner(t)}); err != nil {
 		t.Fatal(err)
 	}
-	records := captureStageLogs(t)
 	out, err := Review(context.Background(), []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","fixture":true}`), Host{Store: store})
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
-	}
-	started := onlyRecord(t, records(), "review_started")
-	if started["run_id"] != "abcdefghijklmnop" || started["provider_attempt_id"] != "codexattempt0001" {
-		t.Fatalf("review_started=%v", started)
 	}
 	prefix := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/timing/"
 	timing := 0

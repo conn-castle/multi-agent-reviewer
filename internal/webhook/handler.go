@@ -110,7 +110,6 @@ func newDelivery(ctx context.Context, logger *slog.Logger, req events.LambdaFunc
 		}
 	}
 	d.ctx = logctx.With(d.ctx, correlation...)
-	d.logger.InfoContext(d.ctx, "webhook_received", d.fields...)
 	return d
 }
 
