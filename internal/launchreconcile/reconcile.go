@@ -668,7 +668,7 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 		return
 	}
 	failureAttrs := append(attrs, "phase", phase, "code", code, "detail", detail,
-		"retryable", retryable, "path", record.Path, slog.Any("service", service))
+		"retryable", retryable, "path", record.Path, service.LogAttr())
 	if retryable {
 		failureAttrs = append(failureAttrs, "reason", t.Reason)
 	}
@@ -688,7 +688,7 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 		}
 		slog.ErrorContext(ctx, "provider_reconciliation_diagnostic_persistence_failed", append(attrs, "phase", "diagnostic_persistence", "code", "write_failed",
 			"detail", "reconciliation failure diagnostic could not be retained", "original_phase", phase, "original_code", code,
-			"path", record.Path, "error_type", fmt.Sprintf("%T", err), slog.Any("service", persistence))...)
+			"path", record.Path, "error_type", fmt.Sprintf("%T", err), persistence.LogAttr())...)
 	}
 }
 

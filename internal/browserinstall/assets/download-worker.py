@@ -91,7 +91,7 @@ except Exception as error:
     if isinstance(error, UnsupportedInstallerError):
         failure["message"] = "Unsupported or mismatched saved installer cache. Preserve all AWS state and request an operator-reviewed restart/migration to interface5; do not repin the release."
     if isinstance(error, urllib.error.HTTPError):
-        failure["http_status"] = error.code
+        failure["service_http_status"] = error.code
         # Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
         if error.code == 401:
             failure["message"] = "Download authorization is invalid or expired. Open ContinueSetup and Renew download access, then resume the existing installation. Access lasts 8 hours; AWS work is retained."

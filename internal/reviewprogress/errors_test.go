@@ -84,7 +84,7 @@ func TestProgressServiceFailuresAreAuthoredAndSafe(t *testing.T) {
 			if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record); err != nil {
 				t.Fatalf("want one JSON record: %q", logs.String())
 			}
-			if record["msg"] != "service_failure" || record["level"] != "ERROR" || record["operation"] != tc.operation || record["key"] != "mar-progress" || record["run_id"] != "abcdefghijklmnop" {
+			if record["msg"] != "service_failure" || record["level"] != "ERROR" || record["aws_operation"] != tc.operation || record["key"] != "mar-progress" || record["run_id"] != "abcdefghijklmnop" {
 				t.Fatalf("record=%v", record)
 			}
 			if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {

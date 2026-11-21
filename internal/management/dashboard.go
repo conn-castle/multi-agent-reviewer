@@ -84,10 +84,20 @@ func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if err := h.Licensing.ReportDetails(bounded, p.Installation.Account, update); err != nil {
-		slog.ErrorContext(ctx, "installation_details_report_failed", "error", err)
+		attrs := failureAttrs("installation_details_report_failed", err)
+		var remote *licensing.Error
+		if !errors.As(err, &remote) {
+			// The sentinel's own text, never a wrapper's.
+			for _, sentinel := range []error{ErrMissing, ErrExists} {
+				if errors.Is(err, sentinel) {
+					attrs = append(attrs, "detail", sentinel.Error())
+					break
+				}
+			}
+		}
+		slog.ErrorContext(ctx, "installation_details_report_failed", attrs...)
 		p.AccountConnection = "Connected to your MAR account. Installation account details and dashboard link could not be updated. Reload this workspace to retry."
-		var denied *licensing.Error
-		if errors.As(err, &denied) && denied.Code == "installation_scope_required" {
+		if remote != nil && remote.Code == "installation_scope_required" {
 			if p.User.ID == p.Owner.ID {
 				p.AccountConnection = "Connected to your MAR account. Open Manage MAR account connection and reconnect to enable account display and direct dashboard links."
 			} else {

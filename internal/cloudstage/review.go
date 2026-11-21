@@ -225,7 +225,7 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 		if primary.Reason == "snapshot_consumption_failed" {
 			attrs = append(attrs, "snapshot_cause", reviewer.FailureMessage(primary.Cause))
 			if service, ok := artifacts.ServiceDetails(primary.Cause); ok {
-				attrs = append(attrs, slog.Any("service", service))
+				attrs = append(attrs, service.LogAttr())
 			}
 		}
 	}

@@ -297,7 +297,7 @@ func TestInstallationCheckLogsGitHubCallFailure(t *testing.T) {
 		t.Fatalf("GitHub call identity: %s %d %s", operation, status, requestID)
 	}
 	records := logRecords(t, logs, "github_readiness_failed")
-	if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != "github_rejected" || records[0]["github_operation"] != "create_installation_token" || records[0]["http_status"] != float64(403) || records[0]["github_request_id"] != "BEEF:7" {
+	if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != "github_rejected" || records[0]["github_operation"] != "create_installation_token" || records[0]["github_status"] != float64(403) || records[0]["github_request_id"] != "BEEF:7" {
 		t.Fatalf("GitHub readiness record: %v", records)
 	}
 }
@@ -339,7 +339,7 @@ func TestInstallationCheckLogsGitHubWaitsAsWarnings(t *testing.T) {
 				t.Fatalf("readiness state: %v", err)
 			}
 			records := logRecords(t, logs, "github_readiness_failed")
-			if len(records) != 1 || records[0]["level"] != test.level || records[0]["reason"] != test.reason || records[0]["http_status"] != float64(test.status) || records[0]["github_operation"] != "read_installation" || records[0]["github_request_id"] != "BEEF:8" {
+			if len(records) != 1 || records[0]["level"] != test.level || records[0]["reason"] != test.reason || records[0]["github_status"] != float64(test.status) || records[0]["github_operation"] != "read_installation" || records[0]["github_request_id"] != "BEEF:8" {
 				t.Fatalf("readiness record: %v", records)
 			}
 			if strings.Contains(logs.String(), "raw GitHub text") {

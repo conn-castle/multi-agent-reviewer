@@ -19,6 +19,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
@@ -175,7 +177,12 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 	messageID := ""
 	defer func() {
 		if retErr != nil {
-			slog.ErrorContext(ctx, "status_queue_delivery_incomplete", "message_id", messageID, "failure", retErr.Error())
+			slog.ErrorContext(ctx, "status_queue_delivery_incomplete", "message_id", messageID, logctx.CauseOf(retErr).Attr())
+			// The worker's fixed messages were returned as plain errors.
+			// Preserve the Lambda runtime's error type for these failures.
+			if authored, ok := retErr.(*failure.Error); ok {
+				retErr = errors.New(authored.Error())
+			}
 		}
 	}()
 	var batch events.SQSEvent
@@ -227,7 +234,7 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 		if errors.Is(err, errInvalidReceipt) || errors.Is(err, artifacts.ErrSizeLimit) {
 			return w.rejectEvidence(ctx, e, m.MessageId, "receipt_invalid")
 		}
-		return errors.New("status queue receipt read failed")
+		return failure.Wrap("status queue receipt read failed", err)
 	}
 	if r != nil {
 		if !r.Matches(m.MessageId, digest, e.RequestID) {
@@ -254,7 +261,7 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 	claimKey := key[:len(key)-len("result.json")] + "claim.json"
 	exists, err := w.Store.ExactObjectExists(work, w.Bucket, claimKey)
 	if err != nil {
-		return errors.New("status queue claim read failed")
+		return failure.Wrap("status queue claim read failed", err)
 	}
 	if exists {
 		var existing bytes.Buffer
@@ -262,7 +269,7 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 			if errors.Is(err, artifacts.ErrSizeLimit) {
 				return w.rejectEvidence(ctx, e, m.MessageId, "claim_invalid")
 			}
-			return errors.New("status queue claim evidence unreadable")
+			return failure.Wrap("status queue claim evidence unreadable", err)
 		}
 		var claim struct {
 			Version           int `json:"version"`
@@ -308,7 +315,7 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 			// ambiguous response cannot prove this invocation is entitled to execute.
 			exists, readErr := w.Store.ExactObjectExists(work, w.Bucket, claimKey)
 			if readErr != nil || !exists {
-				return errors.New("status queue claim acquisition unconfirmed; no report started")
+				return failure.Wrap("status queue claim acquisition unconfirmed; no report started", errors.Join(err, readErr))
 			}
 			r.ErrorType = "ReportFailed.unknown"
 		} else {
@@ -341,11 +348,11 @@ func (w Worker) complete(ctx context.Context, e Envelope, r Receipt, key string)
 	r.CompletedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	rawReceipt, err := json.Marshal(r)
 	if err != nil || len(rawReceipt) > MaxBytes {
-		return errors.New("status queue result exceeds receipt bound")
+		return failure.Wrap("status queue result exceeds receipt bound", err)
 	}
 	size, hash := artifacts.HashBytes(rawReceipt)
 	if err := artifacts.PutVerified(ctx, w.Store, w.Bucket, key, bytes.NewReader(rawReceipt), size, hash, "application/json"); err != nil {
-		return errors.New("status queue result persistence failed; report will not be replayed")
+		return failure.Wrap("status queue result persistence failed; report will not be replayed", err)
 	}
 	return w.callback(ctx, e, r)
 }
@@ -373,7 +380,7 @@ func (w Worker) callback(ctx context.Context, e Envelope, r Receipt) error {
 	} else {
 		raw, marshal := json.Marshal(r.Result)
 		if marshal != nil {
-			return errors.New("status queue callback encoding failed")
+			return failure.Wrap("status queue callback encoding failed", marshal)
 		}
 		_, err = w.Callbacks.SendTaskSuccess(ctx, &sfn.SendTaskSuccessInput{TaskToken: aws.String(e.TaskToken), Output: aws.String(string(raw))})
 	}

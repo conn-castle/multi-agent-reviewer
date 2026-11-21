@@ -11,6 +11,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 )
 
@@ -51,11 +53,11 @@ func (p readerProvisioning) handle(ctx context.Context, event cfn.Event) (string
 	}
 	password, err := p.readerPassword(ctx)
 	if err != nil {
-		slog.ErrorContext(ctx, "history_reader_provision_failed", "reason", err.Error())
+		slog.ErrorContext(ctx, "history_reader_provision_failed", logctx.CauseOf(err).Attr())
 		return readerPhysicalID, nil, err
 	}
 	if err := p.Provisioner.Provision(ctx, password); err != nil {
-		slog.ErrorContext(ctx, "history_reader_provision_failed", "reason", err.Error())
+		slog.ErrorContext(ctx, "history_reader_provision_failed", logctx.CauseOf(err).Attr())
 		return readerPhysicalID, nil, err
 	}
 	return readerPhysicalID, nil, nil
@@ -63,26 +65,28 @@ func (p readerProvisioning) handle(ctx context.Context, event cfn.Event) (string
 
 func (p readerProvisioning) readerPassword(ctx context.Context) (string, error) {
 	if p.Secrets == nil || p.ReaderSecret == "" {
-		return "", errors.New("history reader provisioning is not configured")
+		return "", failure.New("history reader provisioning is not configured")
 	}
 	out, err := p.Secrets.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{SecretId: aws.String(p.ReaderSecret)})
 	if err != nil {
 		message := "history reader secret could not be read"
 		var api smithy.APIError
 		if errors.As(err, &api) {
-			message += " (" + api.ErrorCode() + ")"
+			if code := logctx.Token(api.ErrorCode()); code != "" {
+				message += " (" + code + ")"
+			}
 		}
-		return "", errors.New(message)
+		return "", failure.Wrap(message, err)
 	}
 	var secret struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if out == nil || out.SecretString == nil || json.Unmarshal([]byte(*out.SecretString), &secret) != nil {
-		return "", errors.New("history reader secret is not a JSON credential")
+		return "", failure.New("history reader secret is not a JSON credential")
 	}
 	if secret.Username != postgres.HistoryReaderRole || secret.Password == "" {
-		return "", errors.New("history reader secret does not name the history reader role")
+		return "", failure.New("history reader secret does not name the history reader role")
 	}
 	return secret.Password, nil
 }

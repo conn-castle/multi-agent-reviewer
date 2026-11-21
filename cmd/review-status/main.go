@@ -658,13 +658,13 @@ func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result revi
 		attrs = append(attrs, "secondary_failures", secondary)
 	}
 	if service, ok := artifacts.ServiceDetails(primary); ok {
-		attrs = append(attrs, slog.Any("service", service))
+		attrs = append(attrs, service.LogAttr())
 	}
 	var githubFailure *githubcli.RequestError
 	if errors.As(primary, &githubFailure) {
 		attrs = append(attrs, "github_operation", githubFailure.Operation, "github_endpoint", githubFailure.Endpoint,
 			"github_status", githubFailure.Diagnostic.Status, "github_reason", githubFailure.Diagnostic.Reason,
-			"github_code", githubFailure.Diagnostic.Code, "github_request_id", githubFailure.RequestID,
+			"github_code", logctx.Token(githubFailure.Diagnostic.Code), "github_request_id", logctx.Token(githubFailure.RequestID),
 			"github_transport", githubFailure.Transport)
 	}
 	slog.Log(ctx, slog.LevelError, "review_status_update_failed", attrs...)

@@ -210,9 +210,8 @@ func TestJoinEvidenceFailureRemainsVisible(t *testing.T) {
 	}
 	oneRecord(t, logs, "review_join")
 	record := oneRecord(t, logs, "review_join_storage_failed")
-	service, _ := record["service"].(map[string]any)
 	if record["level"] != "ERROR" || record["run_id"] != runID || record["execution_arn"] != executionARN || record["lambda_request_id"] != "join-request" ||
-		!strings.HasPrefix(record["key"].(string), "runs/"+runID+"/status/join/") || service["code"] != "SlowDown" || service["operation"] != "PutObject" {
+		!strings.HasPrefix(record["key"].(string), "runs/"+runID+"/status/join/") || record["error_code"] != "SlowDown" || record["aws_operation"] != "PutObject" {
 		t.Fatalf("storage failure record is incomplete: %v", record)
 	}
 }

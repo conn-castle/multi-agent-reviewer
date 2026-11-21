@@ -540,8 +540,7 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 				t.Fatalf("retained diagnostic is incomplete: %s", diagnostic)
 			}
 			if tc.name == "denied" {
-				service, _ := record["service"].(map[string]any)
-				if service["code"] != "AccessDenied" || service["request_id"] != "request-123" || service["operation"] != "ListObjectsV2" || !strings.Contains(diagnostic, `"code":"AccessDenied"`) {
+				if record["error_code"] != "AccessDenied" || record["service_request_id"] != "request-123" || record["aws_operation"] != "ListObjectsV2" || !strings.Contains(diagnostic, `"code":"AccessDenied"`) {
 					t.Fatalf("service diagnosis missing: %v %s", record, diagnostic)
 				}
 			}
@@ -563,7 +562,7 @@ func TestHandleRawLogsDiagnosticPersistenceFailureAndReturnsOriginalError(t *tes
 	persistence := logs.one(t, "provider_reconciliation_diagnostic_persistence_failed")
 	assertFields(t, persistence, map[string]any{"level": "ERROR", "phase": "diagnostic_persistence", "code": "write_failed", "original_phase": "launch_evidence_persistence",
 		"original_code": "evidence_write_failed", "run_id": event.RunID, "provider_attempt_id": event.ProviderAttemptID, "execution_arn": event.ExecutionARN})
-	if service, _ := persistence["service"].(map[string]any); service["code"] != "AccessDenied" || service["operation"] != "PutObject" {
+	if persistence["error_code"] != "AccessDenied" || persistence["aws_operation"] != "PutObject" {
 		t.Fatalf("persistence service diagnosis missing: %v", persistence)
 	}
 	if strings.Contains(logs.raw(), "secret-value") {

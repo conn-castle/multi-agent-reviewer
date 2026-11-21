@@ -82,10 +82,10 @@ func describeStage(ctx context.Context, stage string, raw []byte, out *Outcome, 
 		"deadline_exceeded", errors.Is(primary, context.DeadlineExceeded), "cancelled", errors.Is(primary, context.Canceled)}
 	var githubFailure *githubcli.RequestError
 	if errors.As(primary, &githubFailure) {
-		attrs = append(attrs, "github_reason", githubFailure.Diagnostic.Reason, "github_status", githubFailure.Diagnostic.Status, "github_code", githubFailure.Diagnostic.Code)
+		attrs = append(attrs, "github_reason", githubFailure.Diagnostic.Reason, "github_status", githubFailure.Diagnostic.Status, "github_code", logctx.Token(githubFailure.Diagnostic.Code))
 	}
 	if service, ok := artifacts.ServiceDetails(primary); ok {
-		attrs = append(attrs, "service", service.Service, "operation", service.Operation, "error_code", service.Code, "http_status", service.HTTPStatus, "service_request_id", service.RequestID, "transport", service.Transport)
+		attrs = append(attrs, service.LogAttr())
 	}
 	for _, id := range [][2]string{{"reviewer_id", identity.ReviewerKey}, {logctx.ProviderAttemptID, identity.ProviderAttemptID}, {"normalization_attempt_id", identity.NormalizationAttemptID}} {
 		if id[1] != "" {

@@ -451,7 +451,7 @@ func TestCallbackConversionFailureIsLoggedAndStoresNothing(t *testing.T) {
 		t.Fatalf("conversion failure: %d stored=%q", w.Code, p.values[path(state, "result")])
 	}
 	record := onlyRecord(t, logs, "github_onboarding_failed", state)
-	if record["level"] != "ERROR" || record["reason"] != "conversion_failed" || record["cause_reason"] != "github_rejected" || record["github_operation"] != "convert_manifest" || record["http_status"] != float64(422) || record["github_request_id"] != "ABCD:1234" || record["response_status"] != float64(502) || record["route"] != "/github/manifest/callback" || record["state_digest"] != stateDigest(state) {
+	if record["level"] != "ERROR" || record["reason"] != "conversion_failed" || record["cause_reason"] != "github_rejected" || record["github_operation"] != "convert_manifest" || record["github_status"] != float64(422) || record["github_request_id"] != "ABCD:1234" || record["response_status"] != float64(502) || record["route"] != "/github/manifest/callback" || record["state_digest"] != stateDigest(state) {
 		t.Fatalf("conversion failure record: %v", record)
 	}
 }

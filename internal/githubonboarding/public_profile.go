@@ -85,13 +85,13 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, 16385))
 	if readErr != nil || len(body) > 16384 || json.Unmarshal(body, &profile) != nil {
 		if readErr != nil || response.StatusCode >= 500 {
-			slog.WarnContext(ctx, "browser_setup_public_profile_unavailable", "status", response.StatusCode)
+			slog.WarnContext(ctx, "browser_setup_public_profile_unavailable", "service_http_status", response.StatusCode)
 			return management.User{}, recovery, errors.New("MAR public-profile lookup is temporarily unavailable. Retry shortly; AWS setup is retained")
 		}
 		return management.User{}, recovery, errors.New("MAR returned an invalid public profile; contact MAR support")
 	}
 	if response.StatusCode != http.StatusOK {
-		fields := []any{"status", response.StatusCode}
+		fields := []any{"service_http_status", response.StatusCode}
 		if regexp.MustCompile(`^[a-z_]{1,64}$`).MatchString(profile.Error) {
 			fields = append(fields, "reason", profile.Error)
 		}

@@ -152,7 +152,7 @@ func (d *delivery) reply(code int, message string) events.LambdaFunctionURLRespo
 	if d.operatorAction {
 		level = slog.LevelError
 	}
-	attrs := append(append([]any{}, d.fields...), "decision", decision, "reason", message, "http_status", code, "duration_ms", time.Since(d.started).Milliseconds())
+	attrs := append(append([]any{}, d.fields...), "decision", decision, "reason", message, "response_status", code, "duration_ms", time.Since(d.started).Milliseconds())
 	if d.cause != nil {
 		attrs = append(attrs, "error_type", fmt.Sprintf("%T", d.cause))
 		if detail, ok := failureDetail(d.cause); ok {
@@ -574,27 +574,20 @@ func safeLogIdentity(value string) bool {
 	return true
 }
 
-// safeErrorCode returns the service error code only after the same token
-// screening artifacts.ServiceFailure applies; any other value is "unavailable".
+// safeErrorCode returns the service error code only when it passes
+// logctx.Token; any other value is "unavailable".
 func safeErrorCode(err error) string {
 	if d, ok := artifacts.ServiceDetails(err); ok {
-		return d.Code
+		if code := logctx.Token(d.Code); code != "" {
+			return code
+		}
+		return "unavailable"
 	}
 	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) && safeServiceCode(apiErr.ErrorCode()) {
-		return apiErr.ErrorCode()
-	}
-	return "unavailable"
-}
-
-func safeServiceCode(value string) bool {
-	if len(value) == 0 || len(value) > 128 {
-		return false
-	}
-	for _, c := range value {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-_:/+", c)) {
-			return false
+	if errors.As(err, &apiErr) {
+		if code := logctx.Token(apiErr.ErrorCode()); code != "" {
+			return code
 		}
 	}
-	return true
+	return "unavailable"
 }

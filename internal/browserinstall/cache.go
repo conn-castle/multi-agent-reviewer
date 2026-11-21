@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 )
 
@@ -20,7 +20,7 @@ func readCache(ctx context.Context, p githubonboarding.Parameters) (Cache, error
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&cache); err != nil || cache.InstallerInterface != 5 {
-		return Cache{}, fmt.Errorf("unsupported saved installation cache; preserve all AWS state and request an operator-reviewed restart/migration to interface5; do not repin the release")
+		return Cache{}, failure.New("unsupported saved installation cache; preserve all AWS state and request an operator-reviewed restart/migration to interface5; do not repin the release")
 	}
 	return cache, nil
 }

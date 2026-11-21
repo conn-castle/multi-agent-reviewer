@@ -34,7 +34,7 @@ func TestInstallStoppedLogPreservesRegistryCauseWithoutResponseText(t *testing.T
 			if record["msg"] != "browser_install_stopped" || record["level"] != "ERROR" || record["preparation_code"] != tc.reason || record["image_target"] != "management" || record["registry_operation"] != "inspect_destination" || record["registry"] != "destination" {
 				t.Fatalf("missing diagnostic: %s", output.String())
 			}
-			status, present := record["registry_http_status"]
+			status, present := record["service_http_status"]
 			if tc.status == 0 && present || tc.status != 0 && status != float64(tc.status) {
 				t.Fatalf("misleading registry status: %s", output.String())
 			}
@@ -57,7 +57,7 @@ func TestInstallStoppedLogOmitsAbsentRegistryContext(t *testing.T) {
 			if err := json.Unmarshal(output.Bytes(), &record); err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range []string{"image_target", "registry", "registry_operation", "registry_http_status"} {
+			for _, key := range []string{"image_target", "registry", "registry_operation", "service_http_status"} {
 				if _, present := record[key]; present {
 					t.Fatalf("nonregistry failure included %s: %s", key, output.String())
 				}

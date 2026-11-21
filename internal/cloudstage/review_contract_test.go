@@ -40,8 +40,7 @@ func TestReviewSnapshotFailureRecordsSafeCause(t *testing.T) {
 		t.Fatalf("snapshot failure outcome=%+v err=%v", out, err)
 	}
 	record := onlyRecord(t, records(), "review_completion")
-	service, ok := record["service"].(map[string]any)
-	if !ok || record["reason"] != "snapshot_consumption_failed" || record["run_id"] != "abcdefghijklmnop" || record["provider_attempt_id"] != "providerattempt1" || service["code"] != "AccessDenied" || service["operation"] != "GetObject" {
+	if record["aws_service"] != "S3" || record["reason"] != "snapshot_consumption_failed" || record["run_id"] != "abcdefghijklmnop" || record["provider_attempt_id"] != "providerattempt1" || record["error_code"] != "AccessDenied" || record["aws_operation"] != "GetObject" {
 		t.Fatalf("snapshot failure record=%v", record)
 	}
 	if strings.Contains(record["snapshot_cause"].(string), "private SDK payload") {

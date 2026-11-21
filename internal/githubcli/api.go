@@ -292,14 +292,19 @@ type Diagnostic struct {
 	Code     string
 }
 
-func (d Diagnostic) Error() string {
+func (d Diagnostic) Error() string { return d.render(func(value string) string { return value }) }
+
+// render formats the diagnosis, passing the resource, field and code GitHub
+// sent through screen.
+func (d Diagnostic) render(screen func(string) string) string {
 	msg := d.Message
 	if msg == "" {
 		msg = "GitHub request failed"
 	}
+	resource, field, code := screen(d.Resource), screen(d.Field), screen(d.Code)
 	var details []string
-	if d.Resource != "" || d.Field != "" || d.Code != "" {
-		details = append(details, fmt.Sprintf("%s %s %s", d.Resource, d.Field, d.Code))
+	if resource != "" || field != "" || code != "" {
+		details = append(details, fmt.Sprintf("%s %s %s", resource, field, code))
 	} else if d.Status > 0 {
 		details = append(details, fmt.Sprintf("HTTP %d", d.Status))
 	}

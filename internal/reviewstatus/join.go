@@ -159,7 +159,7 @@ func (r Reporter) retainJoin(ctx context.Context, execution string, req cloudsta
 	if err := r.Evidence.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, hash, "application/json"); err != nil {
 		attrs := []any{"execution_arn", execution, "run_id", req.RunID, "key", key, "error_type", fmt.Sprintf("%T", err)}
 		if detail, ok := artifacts.ServiceDetails(err); ok {
-			attrs = append(attrs, slog.Any("service", detail))
+			attrs = append(attrs, detail.LogAttr())
 		}
 		slog.ErrorContext(ctx, "review_join_storage_failed", attrs...)
 		return &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "join evidence could not be retained", Cause: err}

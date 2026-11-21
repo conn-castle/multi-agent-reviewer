@@ -17,18 +17,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type connectRecord struct {
-	Level    string `json:"level"`
-	Msg      string `json:"msg"`
-	RunID    string `json:"run_id"`
-	Attempt  int    `json:"attempt"`
-	Retry    bool   `json:"retry"`
-	Reason   string `json:"reason"`
-	Detail   string `json:"detail"`
-	SQLState string `json:"sqlstate"`
+	Level      string   `json:"level"`
+	Msg        string   `json:"msg"`
+	RunID      string   `json:"run_id"`
+	Attempt    int      `json:"attempt"`
+	Retry      bool     `json:"retry"`
+	Reason     string   `json:"reason"`
+	Detail     string   `json:"detail"`
+	SQLState   string   `json:"sqlstate"`
+	ErrorTypes []string `json:"error_types"`
 }
 
 func connectRecords(t *testing.T, logs *bytes.Buffer) []connectRecord {
@@ -67,7 +70,7 @@ func TestOpenWithResumeLogsEachAttemptAndKeepsLastCause(t *testing.T) {
 	resumeRetry = 20 * time.Millisecond
 	t.Cleanup(func() { resumeRetry = previous })
 	var logs bytes.Buffer
-	log := slog.New(slog.NewJSONHandler(&logs, nil)).With("run_id", "abcdefghijklmnop")
+	log := logctx.New(&logs, "finalize").With("run_id", "abcdefghijklmnop")
 	// Two retryable startup rejections followed by an authentication failure
 	// make the final attempt deterministic, regardless of scheduling speed.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -121,7 +124,7 @@ func TestOpenWithResumeLogsEachAttemptAndKeepsLastCause(t *testing.T) {
 			reason, code = "authentication_failed", "28P01"
 		}
 		if record.Level != "WARN" || record.Attempt != i+1 || record.Reason != reason || record.SQLState != code || record.Retry != (i < 2) ||
-			record.RunID != "abcdefghijklmnop" || record.Detail != "database connection failed ("+reason+", SQLSTATE "+code+")" {
+			record.RunID != "abcdefghijklmnop" || len(record.ErrorTypes) == 0 || record.Detail != "database connection failed ("+reason+", SQLSTATE "+code+")" {
 			t.Fatalf("attempt record %d: %+v", i, record)
 		}
 	}
@@ -314,5 +317,51 @@ func TestOpenWithResumeLogsRecoveryAfterRetryableRejection(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "starting up") {
 		t.Fatal("server text leaked into logs")
+	}
+}
+
+// PR #180 review: a lifecycle runtime whose database has no known schema logs
+// MAR's explanation in database_connect_attempt_failed's detail, as main logged
+// it in the raw error text.
+func TestLifecycleSchemaCheckFailureIsExplained(t *testing.T) {
+	rawURL := URLFromEnv()
+	if rawURL == "" {
+		t.Skip("MAR_DATABASE_URL is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, rawURL)
+	if err != nil {
+		t.Fatal("qualification database is unavailable")
+	}
+	defer admin.Close(context.Background())
+	schema := fmt.Sprintf("mar_empty_schema_%d", time.Now().UnixNano())
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	// Deferred after the connection close, so it runs first, on its own bound.
+	defer func() {
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer dropCancel()
+		if _, err := admin.Exec(dropCtx, "DROP SCHEMA "+schema); err != nil {
+			t.Errorf("test schema %s was not dropped: %v", schema, err)
+		}
+	}()
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatal("invalid MAR_DATABASE_URL")
+	}
+	query := parsed.Query()
+	query.Set("search_path", schema)
+	parsed.RawQuery = query.Encode()
+	t.Setenv("MAR_LIFECYCLE_TABLE", "lifecycle")
+	var logs bytes.Buffer
+	if db, err := OpenWithResume(ctx, parsed.String(), logctx.New(&logs, "test")); err == nil {
+		db.Close()
+		t.Fatal("a database without the lifecycle schema was accepted")
+	}
+	records := connectRecords(t, &logs)
+	if len(records) != 1 || records[0].Detail != "known lifecycle schema is not initialized; no review migration was attempted" {
+		t.Fatalf("records = %+v", records)
 	}
 }

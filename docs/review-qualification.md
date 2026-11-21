@@ -435,7 +435,8 @@ signed-in GitHub account that is the MAR owner or a management administrator.
    shows "Review incomplete — action required" with **Resume review**. If it
    does not, investigate the run's `review_report_completed` and
    `review_resume_unavailable` records; the run is not ready. Otherwise choose
-   **Resume review** and confirm a `webhook_decision` record with status `202`
+   **Resume review** and confirm a `webhook_decision` record with
+   `response_status` `202`
    for that `check_run` delivery.
 3. Confirm exactly one `resume-<run-id>-1` execution on the canary workflow.
    `--providers` selects provider types, so every enabled instance of them
@@ -502,7 +503,6 @@ The tests exercise browser device login, key minting, credential publication,
 shared file writes, and a complete headless review using only loopback endpoints
 and synthetic credentials. They qualify transport and storage, not live
 subscription entitlement or provider judgment.
-
 
 ### Antigravity offline startup and deadline
 

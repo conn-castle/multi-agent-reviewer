@@ -56,3 +56,30 @@ func TestLifecycleStartupWritesJSON(t *testing.T) {
 		t.Fatalf("unexpected startup logs: %v", lines)
 	}
 }
+
+func TestBrowserInstallFailureKeepsConfigurationDiagnosis(t *testing.T) {
+	if os.Getenv("MAR_TEST_BROWSER_INSTALL_FAILURE") == "1" {
+		main()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBrowserInstallFailureKeepsConfigurationDiagnosis$")
+	cmd.Env = append(os.Environ(), "MAR_TEST_BROWSER_INSTALL_FAILURE=1", "MAR_BROWSER_PHASE=bootstrap",
+		"MAR_INITIAL_ADMIN_ID=1", "MAR_EXPECTED_ACCOUNT=111111111111", "AWS_REGION=us-east-1",
+		"MAR_INSTALL_CACHE_BUCKET=fixture-bucket", "MAR_RELEASE_ID="+strings.Repeat("a", 64),
+		"MAR_INSTALL_DEADLINE="+time.Now().Add(time.Minute).Format(time.RFC3339Nano),
+		"AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null", "AWS_PROFILE=PRIVATE_PROFILE")
+	raw, err := cmd.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+		t.Fatalf("unexpected startup exit: %v %s", err, raw)
+	}
+	lines := logctxtest.Lines(t, raw)
+	logctxtest.RequireCommon(t, lines, "browser-install")
+	if len(lines) != 1 || lines[0]["msg"] != "browser_install_failed" || lines[0]["level"] != "ERROR" ||
+		lines[0]["reason"] != "installation_failed" || lines[0]["error_types"] == nil || lines[0]["message"] != nil ||
+		lines[0]["detail"] != "AWS configuration could not be loaded; check the AWS credential and region configuration" ||
+		strings.Contains(string(raw), "PRIVATE_PROFILE") {
+		t.Fatalf("installation diagnostics: %s", raw)
+	}
+}

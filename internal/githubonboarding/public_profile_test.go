@@ -148,7 +148,7 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 	found := false
 	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
 		if line["msg"] == "browser_setup_public_profile_failed" {
-			if line["service_request_id"] != "profile-service-1" || line["request_id"] != nil {
+			if line["service_request_id"] != "profile-service-1" || line["request_id"] != nil || line["service_http_status"] != float64(401) || line["status"] != nil {
 				t.Fatalf("lost service request identity: %v", line)
 			}
 			found = true

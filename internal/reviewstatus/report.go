@@ -507,7 +507,7 @@ func (r Reporter) retainHistory(ctx context.Context, arn string, req cloudstage.
 		attrs := []any{"run_id", req.RunID, "execution_arn", arn, "reason", "control_history_retention_failed",
 			"detail", reviewer.FailureMessage(err), "error_type", fmt.Sprintf("%T", err)}
 		if service, ok := artifacts.ServiceDetails(err); ok {
-			attrs = append(attrs, slog.Any("service", service))
+			attrs = append(attrs, service.LogAttr())
 		}
 		slog.ErrorContext(ctx, "review_control_history_retention_failed", attrs...)
 	}

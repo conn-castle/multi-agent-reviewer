@@ -150,7 +150,7 @@ func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, m
 	}
 	var buf bytes.Buffer
 	var written int64
-	err := retried(ctx, "s3_read_exact", func(ctx context.Context) error {
+	err := retried(ctx, "s3_read_exact", key, func(ctx context.Context) error {
 		buf.Reset()
 		ctx, observe := observeS3(ctx)
 		out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, observe)

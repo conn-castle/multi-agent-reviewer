@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
@@ -88,5 +92,26 @@ func TestOnlyTheLastAttemptIsFinal(t *testing.T) {
 	}, func(error) bool { return true })
 	if err == nil || len(finals) != retry.Attempts || finals[0] || finals[1] || !finals[2] {
 		t.Fatalf("finals=%v err=%v", finals, err)
+	}
+}
+
+func TestTerminalAttemptLogsCauseAndReturnsOriginalError(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "test"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	dependency := &smithy.OperationError{ServiceID: "S3", OperationName: "GetObject",
+		Err: &smithy.GenericAPIError{Code: "AccessDenied", Message: "PRIVATE_ERROR_TEXT"}}
+	original := failure.Wrap("snapshot could not be read", dependency)
+	err := retry.Do(context.Background(), "snapshot_read", func() error { return original }, func(error) bool { return false })
+	if err != original {
+		t.Fatalf("retry returned %v instead of the original error", err)
+	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 1 || lines[0]["msg"] != "operation_failed" || lines[0]["level"] != "WARN" ||
+		lines[0]["operation"] != "snapshot_read" || lines[0]["aws_service"] != "S3" || lines[0]["aws_operation"] != "GetObject" ||
+		lines[0]["error_code"] != "AccessDenied" || lines[0]["detail"] != "snapshot could not be read" ||
+		lines[0]["diagnostic"] != nil || strings.Contains(logs.String(), "PRIVATE_ERROR_TEXT") {
+		t.Fatalf("retry lost the cause or leaked dependency text: %s", &logs)
 	}
 }

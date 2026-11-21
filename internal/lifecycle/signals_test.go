@@ -1,12 +1,17 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,6 +21,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfnt "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 // fakeSignalTable is the lifecycle table's waiter item with DynamoDB's
@@ -190,7 +198,7 @@ func TestEventsEndTheWorkflowWaitEvenWhenTheyArriveBeforeItParks(t *testing.T) {
 // ends. Neither the wait nor the event fails the update; the wait ends at its
 // safety re-check, which runs the step again, and the step continues.
 func TestAWaitThatCannotParkOrBeEndedEndsAtItsReCheck(t *testing.T) {
-	throttled := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "Rate exceeded"}
+	throttled := &smithy.OperationError{ServiceID: "SFN", OperationName: "SendTaskSuccess", Err: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_SFN_RESPONSE"}}
 	for _, c := range []string{"event before the park", "park fails", "event after the park"} {
 		t.Run(c, func(t *testing.T) {
 			h := newHarness(t)
@@ -203,6 +211,10 @@ func TestAWaitThatCannotParkOrBeEndedEndsAtItsReCheck(t *testing.T) {
 			h.cloud.complete()
 			in := h.input("wait")
 			in.Token, in.Seq = "token-1", out.Seq
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "lifecycle"))
+			t.Cleanup(func() { slog.SetDefault(previous) })
 			switch c {
 			case "event before the park":
 				if e := h.updater.Wake(context.Background()); e != nil {
@@ -223,6 +235,27 @@ func TestAWaitThatCannotParkOrBeEndedEndsAtItsReCheck(t *testing.T) {
 			}
 			if len(h.tasks.sent) != 0 {
 				t.Fatalf("wait ended: %v", h.tasks.sent)
+			}
+			if c != "park fails" {
+				want := "lifecycle_wait_unreleased"
+				if c == "event after the park" {
+					want = "lifecycle_wake_failed"
+				}
+				found := false
+				for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+					if line["msg"] != want {
+						continue
+					}
+					found = true
+					if line["level"] != "ERROR" || line["aws_service"] != "SFN" || line["aws_operation"] != "SendTaskSuccess" ||
+						line["error_code"] != "ThrottlingException" || line["detail"] != "could not continue the update workflow" ||
+						line["reason"] != "could not continue the update workflow: AWS ThrottlingException" {
+						t.Fatalf("wait release failure lost its cause: %v", line)
+					}
+				}
+				if !found || strings.Contains(logs.String(), "PRIVATE_SFN_RESPONSE") {
+					t.Fatalf("missing diagnosis or leaked dependency text: %s", &logs)
+				}
 			}
 			// The safety re-check runs Back up again, which finishes.
 			h.tasks.err, h.signals.parkErr = nil, nil
@@ -410,5 +443,76 @@ func TestWaiterRecordInDynamoDB(t *testing.T) {
 	}
 	if token, e := w.Wake(ctx); e != nil || token != "" {
 		t.Fatalf("a token was released twice: %q %v", token, e)
+	}
+}
+
+// PR #180 review: a wait's park and release failures are explained by the
+// screened AWS code or the dependency's type, never by dependency text.
+func TestAWaitFailureReasonNeverCopiesDependencyText(t *testing.T) {
+	throttled := &smithy.OperationError{ServiceID: "DynamoDB", OperationName: "UpdateItem", Err: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_RESPONSE"}}
+	for _, c := range []struct {
+		name, event   string
+		park, release error
+		reason        string
+	}{
+		{"park code", "lifecycle_wait_unparked", throttled, nil, "could not wait for AWS: AWS ThrottlingException"},
+		{"park text", "lifecycle_wait_unparked", errors.New("PRIVATE_RESPONSE"), nil, "could not wait for AWS: dependency failure (*errors.errorString)"},
+		{"park unscreened code", "lifecycle_wait_unparked", &smithy.GenericAPIError{Code: "PRIVATE RESPONSE"}, nil, "could not wait for AWS: dependency failure (*smithy.GenericAPIError)"},
+		{"release text", "lifecycle_wait_unreleased", nil, errors.New("PRIVATE_RESPONSE"), "could not continue the update workflow: dependency failure (*errors.errorString)"},
+		{"release unscreened code", "lifecycle_wait_unreleased", nil, &smithy.GenericAPIError{Code: "PRIVATE RESPONSE"}, "could not continue the update workflow: dependency failure (*smithy.GenericAPIError)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.start(t)
+			h.through(t, "prepare", "pause")
+			out, e := h.updater.Worker(context.Background(), h.input("backup"))
+			if e != nil || out.Done {
+				t.Fatalf("backup: %+v %v", out, e)
+			}
+			h.cloud.complete()
+			in := h.input("wait")
+			in.Token, in.Seq = "token-1", out.Seq
+			if c.release != nil {
+				// An event after the step's look makes the wait end at once.
+				if e := h.updater.Wake(context.Background()); e != nil {
+					t.Fatal(e)
+				}
+			}
+			h.signals.parkErr, h.tasks.err = c.park, c.release
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "lifecycle"))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			if _, e := h.updater.Worker(context.Background(), in); e != nil {
+				t.Fatalf("the wait failed the update: %v", e)
+			}
+			found := false
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == c.event {
+					found = line["reason"] == c.reason
+				}
+			}
+			if !found || strings.Contains(logs.String(), "PRIVATE") {
+				t.Fatalf("want %s reason %q without dependency text: %s", c.event, c.reason, &logs)
+			}
+		})
+	}
+}
+
+// PR #180 review: without a MAR-authored message, the reason is the
+// dependency's diagnosis alone, never a dangling separator or "<nil>".
+func TestAWSFailureReasonWithoutAuthoredMessage(t *testing.T) {
+	var logs bytes.Buffer
+	logger := logctx.New(&logs, "lifecycle")
+	logger.Error("event", awsFailure(errors.New("PRIVATE_RESPONSE")))
+	logger.Error("event", awsFailure(&smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_RESPONSE"}))
+	// PR #180 review: an authored failure wrapped again still names the
+	// dependency's type, not the outer wrapper's.
+	logger.Error("event", awsFailure(fmt.Errorf("PRIVATE wrapper: %w", failure.Wrap("could not wait for AWS", &os.PathError{Op: "open", Path: "/PRIVATE", Err: syscall.EACCES}))))
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 3 || lines[0]["reason"] != "dependency failure (*errors.errorString)" || lines[1]["reason"] != "AWS ThrottlingException" ||
+		lines[2]["reason"] != "could not wait for AWS: dependency failure (*fs.PathError)" ||
+		strings.Contains(logs.String(), "PRIVATE") {
+		t.Fatalf("malformed reasons: %s", &logs)
 	}
 }

@@ -19,6 +19,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 )
 
@@ -81,7 +83,7 @@ func invoke(t *testing.T, p readerProvisioning, request cfn.RequestType) (cfn.Re
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	slog.SetDefault(logctx.New(&logs, "history-reader-provision"))
 	defer slog.SetDefault(previous)
 	var response cfn.Response
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -143,6 +145,22 @@ func TestHistoryReaderCustomResourceFailsDeploymentWithSanitizedReasons(t *testi
 			response, logs := invoke(t, p, cfn.RequestUpdate)
 			if response.Status != cfn.StatusFailed || response.Reason != tc.reason {
 				t.Fatalf("failure response: %+v", response)
+			}
+			found := false
+			for _, line := range logctxtest.Lines(t, []byte(logs)) {
+				if line["msg"] != "history_reader_provision_failed" {
+					continue
+				}
+				found = true
+				if line["level"] != "ERROR" || line["detail"] != tc.reason || line["error_types"] == nil || line["reason"] != nil {
+					t.Fatalf("reader failure lost its diagnosis: %v", line)
+				}
+				if tc.secretErr != nil && line["error_code"] != "AccessDeniedException" || tc.dbErr != nil && line["error_code"] != "BadRequestException" {
+					t.Fatalf("reader failure lost its code: %v", line)
+				}
+			}
+			if !found {
+				t.Fatalf("missing reader provisioning record: %s", logs)
 			}
 			if strings.Contains(logs, readerPassword) || strings.Contains(response.Reason, readerPassword) {
 				t.Fatal("secret material reached logs or the CloudFormation reason")

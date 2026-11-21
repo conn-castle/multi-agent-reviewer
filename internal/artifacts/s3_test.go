@@ -254,14 +254,14 @@ func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
 			if decodeErr := json.Unmarshal([]byte(strings.TrimSpace(logs())), &record); decodeErr != nil {
 				t.Fatalf("service failure is not one JSON record: %v %q", decodeErr, logs())
 			}
-			for key, want := range map[string]any{"level": tc.level, "msg": "service_failure", "service": "S3", "operation": "GetObject", "key": "runs/abcdefghijklmnop/run-manifest.json", "error_code": tc.code, "http_status": float64(tc.status), "service_request_id": "req-1", "transport": "service"} {
+			for key, want := range map[string]any{"level": tc.level, "msg": "service_failure", "aws_service": "S3", "aws_operation": "GetObject", "key": "runs/abcdefghijklmnop/run-manifest.json", "error_code": tc.code, "service_http_status": float64(tc.status), "service_request_id": "req-1", "transport": "service"} {
 				if record[key] != want {
 					t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 				}
 			}
-			types, _ := record["cause_types"].([]any)
+			types, _ := record["error_types"].([]any)
 			if len(types) != 2 || types[0] != "*fmt.wrapError" || types[1] != "artifacts.diagnosticAPIError" {
-				t.Fatalf("cause_types=%v", record["cause_types"])
+				t.Fatalf("error_types=%v", record["error_types"])
 			}
 			if strings.Contains(logs(), "sensitive") || strings.Contains(logs(), "wrapped:") {
 				t.Fatalf("logged raw service text: %s", logs())
@@ -288,7 +288,7 @@ func TestServiceFailureNamesWrappedNetworkTransportWithoutRawText(t *testing.T) 
 			cause := &url.Error{Op: "Put", URL: "https://private.example/secret", Err: &net.OpError{Op: "write", Err: &os.SyscallError{Syscall: "write", Err: test.code}}}
 			err := ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/timing/task.json", cause)
 			record := decodeServiceFailure(t, logs())
-			if record["transport"] != test.transport || record["error_code"] != "unavailable" || record["level"] != "ERROR" {
+			if record["transport"] != test.transport || record["error_code"] != nil || record["level"] != "ERROR" {
 				t.Fatalf("network diagnosis=%v", record)
 			}
 			if strings.Contains(logs(), "private.example") || strings.Contains(err.Error(), "private.example") {
@@ -317,7 +317,7 @@ func TestStoreServiceFailureCarriesCallerCorrelation(t *testing.T) {
 	}
 
 	record := decodeServiceFailure(t, logs())
-	for key, want := range map[string]any{"level": "ERROR", "operation": "ListObjectsV2", "error_code": "AccessDenied", "run_id": "abcdefghijklmnop", "lambda_request_id": "lambda-req-1"} {
+	for key, want := range map[string]any{"level": "ERROR", "aws_operation": "ListObjectsV2", "error_code": "AccessDenied", "run_id": "abcdefghijklmnop", "lambda_request_id": "lambda-req-1"} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 		}
@@ -657,7 +657,7 @@ func TestServiceFailureRetainsJoinedCauseTypesWithoutText(t *testing.T) {
 	cancel(marker)
 	err := ServiceFailure(ctx, "S3", "PutObject", "runs/abcdefghijklmnop/timing/task.json", fmt.Errorf("PRIVATE_SDK_TEXT: %w", context.Canceled))
 	record := decodeServiceFailure(t, logs())
-	types, _ := record["cause_types"].([]any)
+	types, _ := record["error_types"].([]any)
 	if len(types) != 4 || types[0] != "*errors.joinError" || types[1] != "*fmt.wrapError" || types[2] != "*errors.errorString" || types[3] != "*errors.errorString" {
 		t.Fatalf("cause tree lost: %v", types)
 	}
@@ -681,5 +681,75 @@ func TestCauseTypesWalksDepthFirstAndStopsAtEight(t *testing.T) {
 	}
 	if got := CauseTypes(deep); len(got) != 8 || CauseTypes(nil) != nil {
 		t.Fatalf("limit not applied: %v", got)
+	}
+}
+
+// PR #180 review: a stored diagnosis keeps AWS service names that contain a
+// space, and still leaves out free text and the "unavailable" placeholder.
+func TestServiceDiagnosticLogAttrScreensNames(t *testing.T) {
+	render := func(d ServiceDiagnostic) map[string]any {
+		var out bytes.Buffer
+		logctx.New(&out, "test").Error("service_failure", d.LogAttr())
+		var record map[string]any
+		if err := json.Unmarshal(out.Bytes(), &record); err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	for _, name := range []string{"Secrets Manager", "ECR Public"} {
+		record := render(ServiceDiagnostic{Service: name, Operation: "GetSecretValue", Code: "unavailable", RequestID: "unavailable", Transport: "service"})
+		if record["aws_service"] != name || record["aws_operation"] != "GetSecretValue" || record["transport"] != "service" {
+			t.Fatalf("service name %q dropped: %v", name, record)
+		}
+		if _, present := record["error_code"]; present {
+			t.Fatalf("placeholder written: %v", record)
+		}
+	}
+	record := render(ServiceDiagnostic{Service: "PRIVATE service text", Operation: "unavailable", Code: "AccessDenied", Transport: "service"})
+	if _, present := record["aws_service"]; present {
+		t.Fatalf("free text written as a service: %v", record)
+	}
+	if _, present := record["aws_operation"]; present || record["error_code"] != "AccessDenied" {
+		t.Fatalf("record = %v", record)
+	}
+}
+
+// throttledAtDeadlineS3 answers a read with an S3 error that does not wrap the
+// context error, after the caller's deadline has passed.
+type throttledAtDeadlineS3 struct{ *memoryS3 }
+
+func (s throttledAtDeadlineS3) GetObject(ctx context.Context, _ *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	<-ctx.Done()
+	return nil, &smithy.OperationError{ServiceID: "S3", OperationName: "GetObject", Err: &smithy.GenericAPIError{Code: "SlowDown", Message: "PRIVATE_S3_TEXT"}}
+}
+
+// PR #180 review: a read that times out with an S3 error that does not wrap
+// the context error keeps both facts on service_failure: the timeout and the
+// S3 error's code and operation.
+func TestTimedOutReadKeepsTheServiceErrorCode(t *testing.T) {
+	logs := captureLogs(t)
+	key := "runs/abcdefghijklmnop/run-manifest.json"
+	store := &S3{Client: throttledAtDeadlineS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := store.GetExact(ctx, "mar-dev-bucket", key, io.Discard, MaxManifestBytes)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline is not reachable: %v", err)
+	}
+	var last map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logs()), "\n") {
+		var record map[string]any
+		if json.Unmarshal([]byte(line), &record) == nil && record["msg"] == "service_failure" {
+			last = record
+		}
+	}
+	if last == nil || last["transport"] != "timeout" || last["error_code"] != "SlowDown" || last["aws_operation"] != "GetObject" || last["aws_service"] != "S3" {
+		t.Fatalf("timed-out read lost a fact: %s", logs())
+	}
+	if d, ok := ServiceDetails(err); !ok || d.Transport != "timeout" || d.Code != "SlowDown" {
+		t.Fatalf("stored diagnosis = %+v %v", d, ok)
+	}
+	if strings.Contains(logs(), "PRIVATE") {
+		t.Fatalf("S3 text leaked: %s", logs())
 	}
 }

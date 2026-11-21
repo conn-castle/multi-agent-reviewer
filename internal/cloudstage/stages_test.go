@@ -262,7 +262,7 @@ func TestWriteReportingHeadLogsSafeServiceDiagnosis(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 	record := onlyRecord(t, records(), "review_status_head_write_failed")
-	for key, value := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "key": "runs/abcdefghijklmnop/head.json", "error_code": "AccessDenied", "http_status": float64(403), "service_request_id": "request-456", "transport": "service"} {
+	for key, value := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "key": "runs/abcdefghijklmnop/head.json", "error_code": "AccessDenied", "service_http_status": float64(403), "service_request_id": "request-456", "transport": "service"} {
 		if record[key] != value {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], value, record)
 		}
@@ -482,7 +482,28 @@ func TestWriteReportingHeadLogsStoreFailureOnce(t *testing.T) {
 		t.Fatalf("err=%v details=%+v", err, d)
 	}
 	onlyRecord(t, records(), "service_failure")
-	if record := onlyRecord(t, records(), "review_status_head_write_failed"); record["reason"] != "write_failed" || record["error_code"] != "SlowDown" || record["http_status"] != float64(503) {
+	if record := onlyRecord(t, records(), "review_status_head_write_failed"); record["reason"] != "write_failed" || record["error_code"] != "SlowDown" || record["service_http_status"] != float64(503) {
 		t.Fatalf("record=%v", record)
+	}
+}
+
+// PR #180 review: a head write failure without a service answer leaves the
+// stored "unavailable" placeholders out of the line, as every other line does.
+func TestWriteReportingHeadOmitsUnavailableServiceFields(t *testing.T) {
+	records := captureStageLogs(t)
+	if err := writeReportingHead(context.Background(), &failStore{err: errors.New("PRIVATE transport text")}, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40)); err == nil {
+		t.Fatal("failed head write succeeded")
+	}
+	record := onlyRecord(t, records(), "review_status_head_write_failed")
+	if record["aws_service"] != "S3" || record["aws_operation"] != "RetainReportingHead" || record["transport"] != "service" {
+		t.Fatalf("head write failure lost its service: %v", record)
+	}
+	for _, key := range []string{"error_code", "service_request_id", "service_http_status"} {
+		if value, present := record[key]; present {
+			t.Fatalf("%s=%v written without a service value: %v", key, value, record)
+		}
+	}
+	if strings.Contains(fmt.Sprint(records()), "PRIVATE") || strings.Contains(fmt.Sprint(records()), "unavailable") {
+		t.Fatalf("head write failure leaked text or a placeholder: %v", records())
 	}
 }

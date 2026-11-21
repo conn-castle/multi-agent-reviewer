@@ -270,15 +270,15 @@ func TestPostInvalidKeepsRequestIdentity(t *testing.T) {
 		Operation  string `json:"operation"`
 		Endpoint   string `json:"endpoint"`
 		RequestID  string `json:"github_request_id"`
-		HTTPStatus int    `json:"http_status"`
-		Diagnostic string `json:"diagnostic"`
+		HTTPStatus int    `json:"github_status"`
+		Detail     string `json:"detail"`
 		RunID      string `json:"run_id"`
 		Stage      string `json:"component"`
 	}
 	if json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record) != nil || record.Level != "WARN" || record.Msg != "github_invalid_response" ||
 		record.RunID != "abcdefghijklmnop" || record.Stage != "finalize" ||
 		record.Operation != "POST" || record.Endpoint != "repos/acme/widget/pulls/3/reviews" || record.RequestID != "post-accepted" || record.HTTPStatus != 200 ||
-		!strings.Contains(record.Diagnostic, "GitHub review identity is invalid") || strings.Contains(logs.String(), "PRIVATE_") {
+		!strings.Contains(record.Detail, "GitHub review identity is invalid") || strings.Contains(logs.String(), "PRIVATE_") {
 		t.Fatalf("invalid-response record: %s", logs.String())
 	}
 	var request *RequestError
@@ -345,5 +345,36 @@ func TestPostChecksImmediatelyBeforeStartingGh(t *testing.T) {
 				t.Fatalf("refusal returned %v, want it unchanged", err)
 			}
 		})
+	}
+}
+
+// PR #180 review: GitHub's response headers are remote values, so one that is
+// not an identifier reaches neither the record's fields nor its detail.
+func TestInvalidResponseScreensGitHubHeaders(t *testing.T) {
+	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+		return []byte("HTTP/2.0 200 OK\r\nX-Github-Request-Id: PRIVATE<id>\r\nRetry-After: PRIVATE\"later\"\r\nX-Ratelimit-Remaining: 7\r\n\r\n{}"), nil
+	}}
+	resp, err := c.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", []byte(`{}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "finalize"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	err = resp.Invalid(context.Background(), "GitHub review identity is invalid")
+	// The returned error keeps main's projection of the headers; only the log
+	// line applies the identifier screen.
+	var request *RequestError
+	if !errors.As(err, &request) || request.RequestID != "PRIVATE<id>" || request.RetryAfter != `PRIVATE"later"` || request.RateLimitRemaining != "7" {
+		t.Fatalf("stored projection changed: %+v", request)
+	}
+	var record map[string]any
+	if e := json.Unmarshal(logs.Bytes(), &record); e != nil || record["msg"] != "github_invalid_response" {
+		t.Fatalf("record = %s", logs.String())
+	}
+	if strings.Contains(logs.String(), "PRIVATE") || record["github_request_id"] != nil ||
+		!strings.Contains(fmt.Sprint(record["detail"]), "request_id=unavailable") || !strings.Contains(fmt.Sprint(record["detail"]), "rate_remaining=7") {
+		t.Fatalf("record = %s", logs.String())
 	}
 }

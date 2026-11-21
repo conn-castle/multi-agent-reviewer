@@ -242,10 +242,14 @@ func TestStorageFailuresKeepServiceMetadata(t *testing.T) {
 		if err := json.Unmarshal(line, &record); err != nil {
 			t.Fatalf("log line is not JSON: %s", line)
 		}
-		if record["msg"] != "service_failure" || record["level"] != "ERROR" || record["service"] != "DynamoDB" || record["error_code"] != "AccessDeniedException" || record["key"] != "mar-settings" {
+		if record["msg"] != "service_failure" || record["level"] != "ERROR" || record["aws_service"] != "DynamoDB" || record["error_code"] != "AccessDeniedException" || record["key"] != "mar-settings" {
 			t.Fatalf("record=%v", record)
 		}
-		seen[record["operation"].(string)] = true
+		operation, ok := record["aws_operation"].(string)
+		if !ok {
+			t.Fatalf("AWS operation missing: %v", record)
+		}
+		seen[operation] = true
 	}
 	if !seen["GetItem"] || !seen["PutItem"] || strings.Contains(logs.String(), "raw-service-text") {
 		t.Fatalf("logs=%s", logs.String())

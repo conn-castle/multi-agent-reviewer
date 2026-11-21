@@ -139,10 +139,10 @@ func TestHandleRawRecordsWorkCutOffByTheHandlerDeadline(t *testing.T) {
 			client := newFakeS3(m.objects)
 			client.stall = "runs/" + e.RunID + "/run-manifest.json"
 			return &artifacts.S3{Client: client}, func() string { return diagnosticIn(t, client.objects) }
-		}, service: map[string]any{"service": "S3", "operation": "GetObject", "transport": "timeout"}},
+		}, service: map[string]any{"aws_service": "S3", "aws_operation": "GetObject", "transport": "timeout"}},
 		{name: "store returns the bare context error", store: func(m *memoryStore, e Event) (artifacts.Store, func() string) {
 			return stallingStore{memoryStore: m, key: "runs/" + e.RunID + "/run-manifest.json"}, func() string { return retainedDiagnostic(t, m) }
-		}, service: map[string]any{"service": "unavailable", "transport": "timeout"}},
+		}, service: map[string]any{"transport": "timeout"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			memory, event := fixture(t)
@@ -165,8 +165,15 @@ func TestHandleRawRecordsWorkCutOffByTheHandlerDeadline(t *testing.T) {
 			record := logs.one(t, "provider_reconciliation_failure")
 			assertFields(t, record, map[string]any{"level": "ERROR", "phase": "canonical_run", "code": "run_manifest_read_failed", "retryable": true,
 				"reason": "handler_deadline", "lambda_request_id": "lambda-request-9"})
-			service, _ := record["service"].(map[string]any)
-			assertFields(t, service, tc.service)
+			assertFields(t, record, tc.service)
+			if tc.service["aws_service"] == nil {
+				// The retained diagnosis's "unavailable" placeholders stay out of the line.
+				for _, key := range []string{"aws_service", "aws_operation", "error_code", "service_request_id"} {
+					if value, present := record[key]; present {
+						t.Fatalf("%s=%v written without a dependency value: %v", key, value, record)
+					}
+				}
+			}
 			diagnostic := retained()
 			if !strings.Contains(diagnostic, `"transport":"timeout"`) || !strings.Contains(diagnostic, `"code":"run_manifest_read_failed"`) {
 				t.Fatalf("failure record was not retained after the deadline: %s", diagnostic)
@@ -229,7 +236,7 @@ func TestHandleRawClassifiesUnsettledManifestRaces(t *testing.T) {
 			if !tc.transient {
 				return
 			}
-			if service, _ := record["service"].(map[string]any); service["code"] != tc.serviceCode {
+			if record["error_code"] != tc.serviceCode {
 				t.Fatalf("service diagnosis lost: %v", record)
 			}
 		})
@@ -377,7 +384,7 @@ func TestServiceFailureRecordsCarryReconciliationCorrelation(t *testing.T) {
 		t.Fatal("denied evidence write succeeded")
 	}
 	record := logs.one(t, "service_failure")
-	assertFields(t, record, map[string]any{"level": "ERROR", "operation": "PutObject", "key": evidenceKey, "error_code": "AccessDenied", "run_id": event.RunID, "reviewer_id": event.Provider,
+	assertFields(t, record, map[string]any{"level": "ERROR", "aws_operation": "PutObject", "key": evidenceKey, "error_code": "AccessDenied", "run_id": event.RunID, "reviewer_id": event.Provider,
 		"provider": event.Provider, "provider_attempt_id": event.ProviderAttemptID, "execution_arn": event.ExecutionARN, "lambda_request_id": "lambda-request-7",
 		"launch_attempt": float64(0)})
 	assertFields(t, logs.one(t, "provider_reconciliation_failure"), map[string]any{"run_id": event.RunID, "launch_attempt": float64(0)})

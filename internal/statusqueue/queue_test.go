@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
@@ -25,6 +28,7 @@ const queueARN = "arn:aws:sqs:us-east-1:123456789012:status.fifo"
 type memory struct {
 	objects                                map[string][]byte
 	ambiguousClaim, crashReceipt, denyRead bool
+	readErr                                error
 }
 
 func (m *memory) HeadBucket(context.Context, string) error { return nil }
@@ -63,6 +67,9 @@ func (m *memory) GetExact(_ context.Context, _, key string, out io.Writer, bound
 func (m *memory) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
 	if m.denyRead {
 		return false, errors.New("denied")
+	}
+	if m.readErr != nil {
+		return false, m.readErr
 	}
 	_, ok := m.objects[key]
 	return ok, nil
@@ -330,13 +337,27 @@ func TestRejectedResumeIdentityIsAcknowledgedWithoutClaimOrBusinessSpend(t *test
 func TestPrivateTransportTextNeverReachesLogsOrReceipt(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	slog.SetDefault(logctx.New(&logs, "status-queue"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	w, store, cb, _ := setup()
 	e := envelope()
-	cb.sendError = errors.New(e.TaskToken + " PRIVATE_SDK_RESPONSE")
+	cb.sendError = &smithy.GenericAPIError{Code: "ThrottlingException", Message: e.TaskToken + " PRIVATE_SDK_RESPONSE"}
 	if err := w.Handle(context.Background(), message(e)); err == nil {
 		t.Fatal("lost callback acknowledgment accepted")
+	}
+	found := false
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "status_queue_delivery_incomplete" {
+			found = true
+			if line["level"] != "ERROR" || line["message_id"] != "one" || line["aws_service"] != "StepFunctions" ||
+				line["aws_operation"] != "SendTaskSuccess" || line["error_code"] != "ThrottlingException" ||
+				line["failure"] != nil || line["error_types"] == nil {
+				t.Fatalf("delivery failure lost its diagnosis: %v", line)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing delivery failure: %s", &logs)
 	}
 	for _, private := range []string{e.TaskToken, "PRIVATE_SDK_RESPONSE"} {
 		if strings.Contains(logs.String(), private) {
@@ -388,4 +409,32 @@ func TestRejectedWorkflowEnvelopeFailsItsCallbackWithoutClaim(t *testing.T) {
 			}
 		})
 	}
+}
+
+// PR #180 review: a storage failure behind the worker's fixed message keeps
+// its AWS fields on the delivery record, and the runtime still receives only
+// the fixed message.
+func TestDeliveryFailureKeepsTheStorageCause(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "status-queue"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	w, store, _, _ := setup()
+	store.readErr = &smithy.OperationError{ServiceID: "S3", OperationName: "HeadObject", Err: &smithy.GenericAPIError{Code: "SlowDown", Message: "PRIVATE_SDK_RESPONSE"}}
+	err := w.Handle(context.Background(), message(envelope()))
+	if err == nil || fmt.Sprintf("%T", err) != "*errors.errorString" || strings.Contains(err.Error(), "PRIVATE") {
+		t.Fatalf("runtime error changed: %T %v", err, err)
+	}
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "status_queue_delivery_incomplete" {
+			if line["detail"] != err.Error() || line["aws_service"] != "S3" || line["aws_operation"] != "HeadObject" || line["error_code"] != "SlowDown" {
+				t.Fatalf("delivery failure lost its storage cause: %v", line)
+			}
+			if strings.Contains(logs.String(), "PRIVATE") {
+				t.Fatalf("dependency text logged: %s", &logs)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing delivery failure: %s", &logs)
 }

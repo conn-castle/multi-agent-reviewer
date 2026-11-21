@@ -642,14 +642,14 @@ func TestFinishAuthTaskReportsHandoffServiceFailure(t *testing.T) {
 	for key, value := range map[string]any{
 		"level": "ERROR", "provider": "codex", "attempt_id": "codexattempt0001", "classification": "artifact_transfer_failed",
 		"phase": "auth-handoff", "message": "saved connection could not be confirmed",
-		"service": "SSM", "operation": "PutParameter", "error_code": "AccessDeniedException", "transport": "service",
+		"aws_service": "SSM", "aws_operation": "PutParameter", "error_code": "AccessDeniedException", "transport": "service",
 	} {
 		if finished[key] != value {
 			t.Fatalf("task_finished %s=%v want %v: %v", key, finished[key], value, finished)
 		}
 	}
-	if _, ok := finished["service_request_id"]; !ok {
-		t.Fatalf("service_request_id missing: %v", finished)
+	if _, ok := finished["service_request_id"]; ok {
+		t.Fatalf("unavailable service_request_id was logged: %v", finished)
 	}
 	if strings.Contains(fmt.Sprint(finished), "not authorized") {
 		t.Fatal("SDK error text was logged")

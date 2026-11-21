@@ -12,6 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -73,36 +74,36 @@ func (r *Root) Complete(ctx context.Context, taskARN func(context.Context) (stri
 	work, cancel := context.WithTimeout(ctx, completionBudget)
 	defer cancel()
 	if err := reviewer.VerifyContainerNativeTerminated(); err != nil {
-		return errors.New("native termination proof failed before ECS completion")
+		return failure.Wrap("native termination proof failed before ECS completion", err)
 	}
 	arn, err := taskARN(work)
 	if err != nil || arn == "" {
-		return errors.New("canonical task identity unavailable before ECS completion")
+		return failure.Wrap("canonical task identity unavailable before ECS completion", err)
 	}
 	cfg, err := awsbody.LoadConfig(work)
 	if err != nil {
-		return errors.New("trusted ECS completion client unavailable")
+		return failure.Wrap("trusted ECS completion client unavailable", err)
 	}
 	store, _, err := artifacts.LoadDefault(work)
 	if err != nil {
-		return errors.New("trusted ECS completion result store unavailable")
+		return failure.Wrap("trusted ECS completion result store unavailable", err)
 	}
 	sum, err := cloudstage.CompletionResult(work, mode, raw, store)
 	if err != nil {
-		return errors.New("exact committed result unavailable before ECS completion")
+		return failure.Wrap("exact committed result unavailable before ECS completion", err)
 	}
 	payload, err := json.Marshal(Request{TaskARN: arn, Capability: r.capability, NativeTerminated: true, ResultSHA256: sum})
 	if err != nil {
-		return errors.New("trusted ECS completion request invalid")
+		return failure.Wrap("trusted ECS completion request invalid", err)
 	}
 	defer clear(payload)
 	out, err := lambdacapacity.Invoke(work, lambda.NewFromConfig(cfg), &lambda.InvokeInput{FunctionName: aws.String(r.broker), Payload: payload})
 	if err != nil || out == nil || out.FunctionError != nil || out.StatusCode != 200 {
-		return errors.New("trusted ECS completion delivery failed; awaiting native sync failure path")
+		return failure.Wrap("trusted ECS completion delivery failed; awaiting native sync failure path", err)
 	}
 	var got Result
-	if json.Unmarshal(out.Payload, &got) != nil || got.TaskARN != arn || got.Stage != mode || got.ResultSHA256 != sum {
-		return errors.New("trusted ECS completion acknowledgement invalid")
+	if err = json.Unmarshal(out.Payload, &got); err != nil || got.TaskARN != arn || got.Stage != mode || got.ResultSHA256 != sum {
+		return failure.Wrap("trusted ECS completion acknowledgement invalid", err)
 	}
 	return nil
 }

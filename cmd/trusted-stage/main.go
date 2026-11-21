@@ -161,10 +161,10 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	}
 	defer func() {
 		if cleanup := os.RemoveAll(root); cleanup != nil {
-			attrs := []any{"run_id", request.RunID, "workspace", root, "error_type", fmt.Sprintf("%T", cleanup)}
+			attrs := []any{"run_id", request.RunID, "workspace", root, "error_type", fmt.Sprintf("%T", cleanup), logctx.CauseOf(cleanup).Attr()}
 			var pathError *os.PathError
 			if errors.As(cleanup, &pathError) {
-				attrs = append(attrs, "operation", pathError.Op, "cause", pathError.Err)
+				attrs = append(attrs, "operation", pathError.Op)
 			}
 			slog.ErrorContext(context.WithoutCancel(ctx), "preparation_workspace_cleanup_failed", attrs...)
 			if err == nil {

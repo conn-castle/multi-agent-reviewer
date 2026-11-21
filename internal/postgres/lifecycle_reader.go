@@ -65,6 +65,14 @@ func ProvisionLifecycleReader(ctx context.Context, url, password, source, catalo
 	return tx.Commit(ctx)
 }
 
+// checkLifecycleSchema's own failures. They are plain errors with fixed text;
+// database_connect_attempt_failed recognizes them to keep that text as its
+// detail.
+var (
+	errSchemaNotInitialized = errors.New("known lifecycle schema is not initialized; no review migration was attempted")
+	errSchemaIncompatible   = errors.New("schema compatibility check failed; no review migration was attempted")
+)
+
 // CheckLifecycleSchema is used by enabled review runtimes instead of DDL. It
 // verifies only the known ledger/catalog; history content is checked by upgrades.
 func (db *DB) checkLifecycleSchema(ctx context.Context) error {
@@ -75,14 +83,14 @@ func (db *DB) checkLifecycleSchema(ctx context.Context) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 	var source, expected string
 	if e = tx.QueryRow(ctx, `SELECT source_sha256,catalog_sha256 FROM mar_schema_ledger WHERE version=1`).Scan(&source, &expected); e != nil {
-		return errors.New("known lifecycle schema is not initialized; no review migration was attempted")
+		return errSchemaNotInitialized
 	}
 	actual, e := catalogFingerprint(ctx, tx)
 	if e != nil {
 		return e
 	}
 	if source != SchemaSourceID() || expected != actual {
-		return errors.New("schema compatibility check failed; no review migration was attempted")
+		return errSchemaIncompatible
 	}
 	return tx.Commit(ctx)
 }

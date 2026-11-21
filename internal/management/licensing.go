@@ -428,7 +428,7 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 			if failure.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.Itoa(failure.RetryAfter))
 			}
-			operationFailed(r.Context(), 503, "license_service_failed", e, "service_status", failure.Status, "service_code", failure.Code, "service_request_id", failure.RequestID)
+			operationFailed(r.Context(), 503, "license_service_failed", e)
 		} else {
 			operationFailed(r.Context(), 503, "license_connection_failed", e)
 		}

@@ -195,8 +195,7 @@ func authFailure(provider string, err error) error {
 func authFailureAttrs(err error) []any {
 	attrs := []any{"error_types", artifacts.CauseTypes(err)}
 	if detail, ok := artifacts.ServiceDetails(err); ok {
-		attrs = append(attrs, "service", detail.Service, "operation", detail.Operation, "error_code", detail.Code,
-			"service_request_id", detail.RequestID, "http_status", detail.HTTPStatus, "transport", detail.Transport)
+		attrs = append(attrs, detail.LogAttr())
 	}
 	return attrs
 }

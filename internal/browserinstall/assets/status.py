@@ -64,7 +64,7 @@ def deliver():
             status, response, _headers = vendor("status", report, key)
             if status != 200 or not isinstance(response.get("accepted"), bool):
                 # Do not print provider responses, credentials or arbitrary state.
-                print(json.dumps({"event": "installation_status_delivery_failed", "level": "ERROR", "http_status": status, "action": "Automatic retry is scheduled. If authorization remains rejected, renew download access through ContinueSetup; installation work is retained."}))
+                print(json.dumps({"event": "installation_status_delivery_failed", "level": "ERROR", "service_http_status": status, "action": "Automatic retry is scheduled. If authorization remains rejected, renew download access through ContinueSetup; installation work is retained."}))
                 raise RuntimeError("Limited status delivery failed; automatic retry is scheduled")
             if response["accepted"] is not True:
                 # MAR already holds a newer sequence (an overlapping invocation

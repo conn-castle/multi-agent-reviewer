@@ -13,6 +13,8 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 // RequestError carries only allowlisted diagnostics. The raw subprocess streams
@@ -33,7 +35,15 @@ type RequestError struct {
 
 func (e *RequestError) AuthoredFailure() {}
 
-func (e *RequestError) Error() string {
+func (e *RequestError) Error() string { return e.render(func(value string) string { return value }) }
+
+// LogDetail is the request diagnosis for log records: Error() with every value
+// GitHub sent (request ID, rate-limit headers and the error's resource, field
+// and code) screened by logctx.Token. Error() keeps the stored projection.
+func (e *RequestError) LogDetail() string { return e.render(logctx.Token) }
+
+// render formats the diagnosis, passing each value GitHub sent through screen.
+func (e *RequestError) render(screen func(string) string) string {
 	known := func(value string) string {
 		if value == "" {
 			return "unavailable"
@@ -44,7 +54,7 @@ func (e *RequestError) Error() string {
 	if e.Diagnostic.Status > 0 {
 		status = fmt.Sprint(e.Diagnostic.Status)
 	}
-	return fmt.Sprintf("GitHub %s %s: %s; http_status=%s transport=%s request_id=%s retry_after=%s rate_remaining=%s rate_reset=%s response_bytes=%d response_sha256=%s", e.Operation, e.Endpoint, e.Diagnostic.Error(), status, known(e.Transport), known(e.RequestID), known(e.RetryAfter), known(e.RateLimitRemaining), known(e.RateLimitReset), e.ResponseBytes, known(e.ResponseSHA256))
+	return fmt.Sprintf("GitHub %s %s: %s; http_status=%s transport=%s request_id=%s retry_after=%s rate_remaining=%s rate_reset=%s response_bytes=%d response_sha256=%s", e.Operation, e.Endpoint, e.Diagnostic.render(screen), status, known(e.Transport), known(screen(e.RequestID)), known(screen(e.RetryAfter)), known(screen(e.RateLimitRemaining)), known(screen(e.RateLimitReset)), e.ResponseBytes, known(e.ResponseSHA256))
 }
 
 // InvalidResponseContext describes a successfully received but unusable
@@ -60,7 +70,7 @@ func invalidResponse(ctx context.Context, operation, path string, resp response,
 	status := resp.statusOr(200)
 	e.Diagnostic = Diagnostic{Status: status, Code: "invalid_response", Message: reason}
 	e.Transport = "response_validation"
-	slog.WarnContext(ctx, "github_invalid_response", "operation", operation, "endpoint", e.Endpoint, "github_request_id", e.RequestID, "http_status", status, "diagnostic", e.Error())
+	slog.WarnContext(ctx, "github_invalid_response", "operation", operation, "endpoint", e.Endpoint, "github_request_id", logctx.Token(e.RequestID), "github_status", status, logctx.CauseOf(e).Attr())
 	return e
 }
 func (e *RequestError) Unwrap() error { return e.Cause }

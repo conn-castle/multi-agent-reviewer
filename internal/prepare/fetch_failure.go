@@ -23,6 +23,11 @@ func (e *fetchFailure) Error() string {
 }
 func (e *fetchFailure) Unwrap() error { return e.cause }
 
+// LogDetail is the explanation log records give this failure. It is the same
+// MAR-built text as Error(); the failure is not marked authored, so stage
+// outcomes keep their generic message.
+func (e *fetchFailure) LogDetail() string { return e.Error() }
+
 var gitHTTPStatus = regexp.MustCompile(`(?i)(?:returned error:|http(?:/\S+)?)[ :]+([45][0-9]{2})\b`)
 
 // Inspect stderr for known transport failures, but never include URLs, remote

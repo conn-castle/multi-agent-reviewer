@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 from datetime import datetime, timedelta, timezone
 import os
@@ -42,7 +44,10 @@ class Status(unittest.TestCase):
         self.state("connect_github", 9)
         self.mod.write("download-authorization", {"installation_id": self.c["installation"], "release_id": self.c["release"], "token": "e"*43,"expires_at": 1}, True)
         self.vendor.side_effect = [(503, {"error":"unavailable"}, {}),(200,{"accepted":True},{}),(200,{"accepted":True},{})]
-        with self.assertRaises(RuntimeError): self.mod.handler({},None)
+        output = io.StringIO()
+        with self.assertRaises(RuntimeError), contextlib.redirect_stdout(output): self.mod.handler({},None)
+        failed = [json.loads(line) for line in output.getvalue().splitlines() if '"installation_status_delivery_failed"' in line]
+        self.assertEqual([(event["service_http_status"], "http_status" in event) for event in failed], [(503, False)])
         self.assertIsNone(self.mod.read("status-delivery"))
         self.mod.handler({},None)
         first = self.vendor.call_args_list[0]

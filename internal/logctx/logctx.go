@@ -1,14 +1,17 @@
 // Package logctx writes structured logs with process identity and correlation
 // attributes. Entry points install New as their slog default. Use With to
 // attach identifiers where they become known and context-aware slog calls to
-// carry those identifiers into shared code.
+// carry those identifiers into shared code. Use CauseOf to attach failure
+// facts. An error-valued attribute contributes its Go type.
 package logctx
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 )
 
 const (
@@ -93,6 +96,8 @@ func contains(attrs []slog.Attr, k string) bool {
 //     with no attributes is omitted.
 //   - An empty value of a known identity field is dropped, so it never hides
 //     the context's value.
+//   - Error attributes are written as their dynamic type. Callers can attach
+//     typed failure facts with CauseOf.
 type handler struct {
 	inner  slog.Handler // JSON writer with nothing bound
 	top    []slog.Attr  // component and attributes bound before any group
@@ -150,7 +155,15 @@ func (h *handler) Handle(ctx context.Context, r slog.Record) error {
 	top := merge(builtins, h.top, content, correlation)[len(builtins):]
 	out := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
 	out.AddAttrs(top...)
-	return h.inner.Handle(ctx, out)
+	if err := h.inner.Handle(ctx, out); err != nil {
+		return err
+	}
+	if r.Level >= slog.LevelError && ctx != nil {
+		if written, _ := ctx.Value(invocationErrorKey{}).(*atomic.Bool); written != nil {
+			written.Store(true)
+		}
+	}
+	return nil
 }
 
 func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -192,7 +205,9 @@ func merge(fixed []slog.Attr, lists ...[]slog.Attr) []slog.Attr {
 // visit expands inline groups so their keys follow the same precedence as
 // directly added attributes.
 func visit(a slog.Attr, add func(slog.Attr)) {
-	a.Value = a.Value.Resolve()
+	// Resolution reports a panicking or endlessly nested LogValuer as an error
+	// value, which is screened like any other.
+	a.Value = guardError(guardError(a.Value).Resolve())
 	if a.Value.Kind() == slog.KindGroup {
 		group := a.Value.Group()
 		if len(group) == 0 {
@@ -226,4 +241,20 @@ func emptyIdentity(a slog.Attr) bool {
 	default:
 		return false
 	}
+}
+
+// guardedLogValuer screens each step of slog's bounded resolution, including
+// an error returned by a LogValuer that is not itself an error.
+type guardedLogValuer struct{ slog.LogValuer }
+
+func (g guardedLogValuer) LogValue() slog.Value { return guardError(g.LogValuer.LogValue()) }
+
+func guardError(value slog.Value) slog.Value {
+	if err, ok := value.Any().(error); ok {
+		return slog.StringValue(fmt.Sprintf("%T", err))
+	}
+	if value.Kind() == slog.KindLogValuer {
+		return slog.AnyValue(guardedLogValuer{value.LogValuer()})
+	}
+	return value
 }

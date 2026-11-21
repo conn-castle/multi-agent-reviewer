@@ -195,7 +195,7 @@ func writeReportingHead(ctx context.Context, store artifacts.Store, bucket, runI
 		}
 	}
 	if d, ok := artifacts.ServiceDetails(err); ok {
-		attrs = append(attrs, "error_code", d.Code, "http_status", d.HTTPStatus, "service_request_id", d.RequestID, "transport", d.Transport)
+		attrs = append(attrs, d.LogAttr())
 	}
 	slog.ErrorContext(ctx, "review_status_head_write_failed", attrs...)
 	return err

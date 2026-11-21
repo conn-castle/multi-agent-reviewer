@@ -252,7 +252,7 @@ func TestReportingServiceFailuresCarryCorrelation(t *testing.T) {
 			t.Fatal("denied listing succeeded")
 		}
 		record := oneRecord(t, logs, "service_failure")
-		for key, want := range map[string]any{"run_id": runID, "execution_arn": executionARN, "lambda_request_id": "report-request-1", "operation": "ListObjectsV2"} {
+		for key, want := range map[string]any{"run_id": runID, "execution_arn": executionARN, "lambda_request_id": "report-request-1", "aws_operation": "ListObjectsV2"} {
 			if record[key] != want {
 				t.Fatalf("service_failure %s = %v, want %v: %v", key, record[key], want, record)
 			}

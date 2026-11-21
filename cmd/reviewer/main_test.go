@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
+	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -144,6 +146,46 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 				t.Fatalf("unexpected identity warnings: %v", lines)
 			}
 		})
+	}
+}
+
+func TestStageCompletionFailureKeepsOutcomeAndDiagnosis(t *testing.T) {
+	const child = "MAR_TEST_STAGE_COMPLETION_FAILURE"
+	if os.Getenv(child) == "1" {
+		cloudStages["fixture"] = func(context.Context, []byte, cloudstage.Host) (cloudstage.Outcome, error) {
+			return cloudstage.Outcome{Stage: "fixture", Status: "recorded"}, nil
+		}
+		os.Args = []string{os.Args[0], "cloud-stage", "fixture"}
+		main()
+		return
+	}
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		t.Skip("completion entry requires an isolated Linux root process")
+	}
+	if _, err := os.Stat("/opt/mar/native-container"); !errors.Is(err, os.ErrNotExist) {
+		t.Skip("this fixture requires a container without the production termination marker")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStageCompletionFailureKeepsOutcomeAndDiagnosis$")
+	deadline := time.Now().Add(time.Minute).Format(time.RFC3339Nano)
+	cmd.Env = append(os.Environ(), child+"=1", `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`, "MAR_LIFECYCLE_TABLE=",
+		"ECS_CONTAINER_METADATA_URI_V4=", "MAR_EXECUTION_DEADLINE="+deadline, ecscompletion.DeadlineEnv+"="+deadline,
+		ecscompletion.TokenEnv+"=PRIVATE_COMPLETION_CAPABILITY", ecscompletion.BrokerEnv+"=fixture-broker")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); ctx.Err() != nil || err == nil {
+		t.Fatalf("completion proof did not fail: %v %s", err, &stderr)
+	}
+	var outcome cloudstage.Outcome
+	if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil || outcome.Status != "recorded" {
+		t.Fatalf("completion failure changed stage outcome: %v %s", err, &stdout)
+	}
+	record := findRecord(t, logctxtest.Lines(t, stderr.Bytes()), "stage_completion_failed")
+	if record["level"] != "ERROR" || record["reason"] != "trusted_completion_unavailable" ||
+		record["detail"] != "native termination proof failed before ECS completion" || record["error_types"] == nil ||
+		record["failure"] != nil || strings.Contains(stderr.String(), "PRIVATE_COMPLETION_CAPABILITY") {
+		t.Fatalf("stage failure lost its diagnosis: %v", record)
 	}
 }
 

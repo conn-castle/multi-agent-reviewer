@@ -56,7 +56,7 @@ func putVerified(ctx context.Context, store Store, bucket, key string, body io.R
 	}
 	unreconciled := fmt.Sprintf("artifact %s upload could not be reconciled", key)
 	attempt := 0
-	return retried(ctx, "s3_upload", func(ctx context.Context) (retErr error) {
+	return retried(ctx, "s3_upload", key, func(ctx context.Context) (retErr error) {
 		// retry logs Error(), so retain only authored text even for alternate stores
 		// and joined timeout causes. The original error remains inspectable.
 		defer func() {
@@ -152,7 +152,7 @@ func ReadVerified(ctx context.Context, store Store, bucket, key string, dest int
 	if err != nil {
 		return failure.New(fmt.Sprintf("artifact %s destination cannot be replayed", key))
 	}
-	return retried(ctx, "s3_download", func(ctx context.Context) error {
+	return retried(ctx, "s3_download", key, func(ctx context.Context) error {
 		if _, err := dest.Seek(start, io.SeekStart); err != nil {
 			return failure.New(fmt.Sprintf("artifact %s destination cannot be replayed", key))
 		}

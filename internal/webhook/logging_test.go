@@ -88,7 +88,7 @@ func TestEveryWebhookExitRecordsReceiptAndDecision(t *testing.T) {
 			if err := json.Unmarshal([]byte(lines[len(lines)-1]), &decision); err != nil {
 				t.Fatal(err)
 			}
-			if receipt["msg"] != "webhook_received" || decision["msg"] != "webhook_decision" || decision["decision"] != tc.decision || decision["http_status"] != float64(out.StatusCode) || decision["reason"] != out.Body || decision["delivery_id"] != "delivery-1" {
+			if receipt["msg"] != "webhook_received" || decision["msg"] != "webhook_decision" || decision["decision"] != tc.decision || decision["response_status"] != float64(out.StatusCode) || decision["reason"] != out.Body || decision["delivery_id"] != "delivery-1" {
 				t.Fatalf("%v %v", receipt, decision)
 			}
 			for _, secret := range []string{"synthetic-secret", "secret-signature", "secret-error-content", r.Body} {
@@ -326,7 +326,7 @@ func TestRosterOverTheLimitIsRefusedBeforeAnyWork(t *testing.T) {
 				t.Fatalf("response=%+v starts=%d puts=%d err=%v", out, len(starter.calls), store.puts, err)
 			}
 			decision := lastRecord(t, &logs, "webhook_decision")
-			if decision["level"] != "ERROR" || decision["decision"] != "rejected" || decision["http_status"] != float64(422) || decision["reason"] != tc.body ||
+			if decision["level"] != "ERROR" || decision["decision"] != "rejected" || decision["response_status"] != float64(422) || decision["reason"] != tc.body ||
 				decision["code"] != "too_many_reviewers" || decision["operation"] != tc.operation || decision["detail"] != detail ||
 				decision["max_enabled_reviewers"] != float64(reviewsettings.MaxEnabledReviewers) || decision["run_id"] != runID {
 				t.Fatalf("decision = %v", decision)
@@ -424,7 +424,7 @@ func TestServiceFailureRecordsCarryDeliveryCorrelation(t *testing.T) {
 	id := sha256.Sum256([]byte("delivery-1"))
 	runID := hex.EncodeToString(id[:])[:16]
 	record := lastRecord(t, logs, "service_failure")
-	want := map[string]any{"level": "ERROR", "service": "DynamoDB", "operation": "GetItem", "error_code": "ThrottlingException",
+	want := map[string]any{"level": "ERROR", "aws_service": "DynamoDB", "aws_operation": "GetItem", "error_code": "ThrottlingException",
 		"http_request_id": "url-request-1", "lambda_request_id": "invocation-9", "delivery_id": "delivery-1", "run_id": runID, "execution_name": fmt.Sprintf("github-%x", id[:])}
 	for key, value := range want {
 		if record[key] != value {
@@ -671,7 +671,7 @@ func TestDecisionServiceIdentityIsScreened(t *testing.T) {
 				t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d", out, err, len(starter.calls), store.puts, len(store.objects))
 			}
 			decision := lastRecord(t, logs, "webhook_decision")
-			if decision["decision"] != "failed" || decision["reason"] != reason || decision["service_http_status"] != float64(429) {
+			if decision["decision"] != "failed" || decision["reason"] != reason || decision["service_http_status"] != float64(429) || decision["response_status"] != float64(out.StatusCode) {
 				t.Fatalf("decision = %v", decision)
 			}
 			requestID, present := decision["service_request_id"]

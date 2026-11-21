@@ -55,7 +55,7 @@ func TestAuthenticateServiceFailuresCarryAttemptCorrelation(t *testing.T) {
 	got := records()
 	operations := map[string]bool{}
 	for _, record := range got {
-		operations[record["operation"].(string)] = true
+		operations[record["aws_operation"].(string)] = true
 		if record["attempt_id"] != attemptID || record["provider"] != reviewer.Codex || record["task_arn"] != "arn:task" {
 			t.Fatalf("uncorrelated service failure: %v", record)
 		}
@@ -88,7 +88,7 @@ func TestStartServiceFailureCarriesRunID(t *testing.T) {
 		t.Fatalf("started=%+v run_id=%q", started, input.RunID)
 	}
 	got := records()
-	if len(got) != 1 || got[0]["operation"] != "StartExecution" || got[0]["run_id"] != input.RunID || got[0]["level"] != "ERROR" {
+	if len(got) != 1 || got[0]["aws_operation"] != "StartExecution" || got[0]["run_id"] != input.RunID || got[0]["level"] != "ERROR" {
 		t.Fatalf("records=%v", got)
 	}
 }

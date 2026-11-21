@@ -723,7 +723,7 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 	out, err = run(ctx, raw, cloudstage.Host{TaskIdentity: identity.Read})
 	if err == nil && completion != nil {
 		if completionErr := completion.Complete(ctx, identity.Read, args[0], raw); completionErr != nil {
-			slog.Error("stage_completion_failed", "reason", "trusted_completion_unavailable", "failure", completionErr.Error())
+			slog.ErrorContext(ctx, "stage_completion_failed", append([]any{"reason", "trusted_completion_unavailable"}, failureAttrs(completionErr)...)...)
 			err = completionErr
 		}
 	}
@@ -1153,8 +1153,7 @@ func failureAttrs(err error) []any {
 		attrs = append(attrs, "phase", finalizeErr.Phase)
 	}
 	if d, ok := artifacts.ServiceDetails(err); ok {
-		attrs = append(attrs, "aws_service", d.Service, "aws_operation", d.Operation, "error_code", d.Code,
-			"service_request_id", d.RequestID, "http_status", d.HTTPStatus, "transport", d.Transport)
+		attrs = append(attrs, d.LogAttr())
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		attrs = append(attrs, "deadline_exceeded", true)

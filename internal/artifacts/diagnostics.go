@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
@@ -77,8 +78,14 @@ func expectedLevel(ctx context.Context, failure error, level slog.Level) (slog.L
 // WARN with expected_failure=true instead of an ERROR for an operation that
 // may still succeed. The final attempt runs under the caller's ctx
 // unchanged, so it keeps any hint the caller set and otherwise stays ERROR.
-func retried(ctx context.Context, operation string, run func(context.Context) error, transient func(error) bool) error {
-	return retry.DoAttempts(ctx, operation, func(final bool) error {
+// A valid object key is added as "key" to retry's own records
+// (operation_failed, operation_recovered) only; run still receives ctx.
+func retried(ctx context.Context, operation, key string, run func(context.Context) error, transient func(error) bool) error {
+	logged := ctx
+	if validObjectKey(key) == nil {
+		logged = logctx.With(ctx, "key", key)
+	}
+	return retry.DoAttempts(logged, operation, func(final bool) error {
 		if final {
 			return run(ctx)
 		}
@@ -106,8 +113,7 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 	if IsNotFound(err) {
 		level = slog.LevelWarn
 	}
-	attrs := []any{"service", d.Service, "operation", d.Operation, "key", key,
-		"error_code", d.Code, "http_status", d.HTTPStatus, "service_request_id", d.RequestID, "transport", d.Transport, "cause_types", failure.causes}
+	attrs := []any{"key", key, d.LogAttr(), "error_types", failure.causes}
 	attrs = append(attrs, transportAttrs(ctx)...)
 	if lowered, ok := expectedLevel(ctx, failure, level); ok {
 		level = lowered
@@ -217,6 +223,24 @@ type ServiceDiagnostic struct {
 	Transport  string `json:"transport"`
 }
 
+// LogAttr presents the stored service diagnosis as the shared cause fields.
+// A value stored as the "unavailable" placeholder, or that fails its screen
+// (logctx.Name for the service and operation, logctx.Token for the rest), is
+// left out, so a field is absent when the dependency did not supply it. The
+// stored diagnosis keeps its placeholders.
+func (d ServiceDiagnostic) LogAttr() slog.Attr {
+	known := func(screen func(string) string, value string) string {
+		if value = screen(value); value == "unavailable" {
+			return ""
+		}
+		return value
+	}
+	return (logctx.Cause{
+		AWSService: known(logctx.Name, d.Service), AWSOperation: known(logctx.Name, d.Operation), ErrorCode: known(logctx.Token, d.Code),
+		HTTPStatus: d.HTTPStatus, ServiceRequestID: known(logctx.Token, d.RequestID), Transport: known(logctx.Token, d.Transport),
+	}).Attr()
+}
+
 type storageError struct {
 	message    string
 	cause      error
@@ -224,8 +248,10 @@ type storageError struct {
 	diagnostic ServiceDiagnostic
 }
 
-func (e *storageError) Error() string { return e.message }
-func (e *storageError) Unwrap() error { return e.cause }
+func (e *storageError) Error() string     { return e.message }
+func (e *storageError) Unwrap() error     { return e.cause }
+func (e *storageError) Service() string   { return e.diagnostic.Service }
+func (e *storageError) Operation() string { return e.diagnostic.Operation }
 
 // ServiceMessage returns the allowlisted storage/service diagnosis when err is
 // a ServiceFailure. Stage JSON can retain that line without copying SDK text.

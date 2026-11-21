@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
@@ -426,7 +427,7 @@ var pemContinuation = regexp.MustCompile(`^[A-Za-z0-9+/=\r\n]{16,}$`)
 var pemShortPayload = regexp.MustCompile(`^[A-Za-z0-9+/=]{4,}$`)
 var pemBase64Line = regexp.MustCompile(`^[A-Za-z0-9+/=]+$`)
 var pemHeader = regexp.MustCompile(`^[A-Za-z0-9-]+:[^\r\n]*$`)
-var privateKeyBegin = regexp.MustCompile(`-----BEGIN ` + privateKeyLabel + `-----`)
+var privateKeyBegin = regexp.MustCompile(`-----BEGIN ` + credential.PrivateKeyLabel + `-----`)
 
 func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 	var parsed any
@@ -554,7 +555,7 @@ func (c Config) writeOutput(provider, path string, body []byte) (OutputMeta, err
 	return writeAcceptedOutput(provider, path, body)
 }
 
-var evidencePEM = regexp.MustCompile(`(?s)` + privateKeyPayload + `.*?(?:-----END ` + privateKeyLabel + `-----|$)`)
+var evidencePEM = regexp.MustCompile(`(?s)` + credential.PrivateKeyPayload + `.*?(?:-----END ` + credential.PrivateKeyLabel + `-----|$)`)
 var diagnosticSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`),
 	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`),
@@ -611,12 +612,7 @@ func redactEvidenceText(raw []byte, secrets []string) ([]byte, bool) {
 			out = bytes.ReplaceAll(out, escaped[1:len(escaped)-1], []byte("[REDACTED]"))
 		}
 	}
-	for i, pattern := range credentialPatterns {
-		if len(credentialPrefixes[i]) > 0 && !bytes.Contains(out, credentialPrefixes[i]) {
-			continue
-		}
-		out = pattern.ReplaceAll(out, []byte("[REDACTED]"))
-	}
+	out = credential.Redact(out)
 	for _, pattern := range diagnosticSecrets {
 		out = pattern.ReplaceAllFunc(out, func(match []byte) []byte {
 			if bytes.Contains(match, []byte("[REDACTED]")) {

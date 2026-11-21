@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -821,16 +822,13 @@ func errorAttrs(err error) []any {
 		attrs = append(attrs, "github_operation", typed.Operation)
 	}
 	if typed.HTTPStatus != 0 {
-		attrs = append(attrs, "http_status", typed.HTTPStatus)
+		attrs = append(attrs, "github_status", typed.HTTPStatus)
 	}
-	if typed.GitHubRequestID != "" {
-		attrs = append(attrs, "github_request_id", typed.GitHubRequestID)
+	if id := logctx.Token(typed.GitHubRequestID); id != "" {
+		attrs = append(attrs, "github_request_id", id)
 	}
 	if d, ok := artifacts.ServiceDetails(err); ok {
-		attrs = append(attrs, "aws_service", d.Service, "aws_operation", d.Operation, "error_code", d.Code, "service_request_id", d.RequestID, "transport", d.Transport)
-		if d.HTTPStatus != 0 && typed.HTTPStatus == 0 {
-			attrs = append(attrs, "http_status", d.HTTPStatus)
-		}
+		attrs = append(attrs, d.LogAttr())
 	}
 	var inner *Error
 	if errors.As(typed.Cause, &inner) && inner.Reason != typed.Reason {

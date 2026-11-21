@@ -345,6 +345,146 @@ Key event families include `stage_failure`, `review_completion`,
 `service_failure`. These records can include MAR-authored context, allowlisted
 AWS or GitHub service codes, HTTP status, and upstream request IDs.
 
+| Cause field                        | Meaning                                                                                       |
+| ---------------------------------- | --------------------------------------------------------------------------------------------- |
+| `error_types`                      | Up to eight error types in depth-first order, including joined causes                         |
+| `detail`                           | MAR-authored explanations, joined with `; ` and limited to 2,048 bytes (see below)            |
+| `aws_service`, `aws_operation`     | AWS client and operation that failed, when they match the expected name shape                 |
+| `error_code`, `service_request_id` | Upstream code and request ID when they are identifier-shaped and not credential-shaped        |
+| `service_http_status`              | HTTP status returned by the upstream service                                                  |
+| `transport`                        | Dependency or transport category, such as `service`, `dns`, `timeout` or `connection_refused` |
+| `sqlstate`                         | PostgreSQL's five-character error code                                                        |
+| `errno`                            | Fixed operating-system description, such as `permission denied`                               |
+
+The shared writer renders an error passed as an attribute using its Go type.
+When a Lambda handler returns an error and no Error record was written with
+the invocation context during the invocation, MAR writes `invocation_failed` at
+Error with the invocation ID and available cause fields. Any Error record
+counts: a handler that logs one failure at Error and then returns a different
+error leaves the returned error to the runtime's own payload record. A panic
+always writes that event with `panic=true`, `panic_type` and up to 4,096 bytes
+of the current goroutine's stack. The AWS Lambda runtime still receives the
+original handler error or panic and writes its own failure record, which
+contains the returned error's text; MAR does not screen that record.
+
+A cause field is absent when the dependency did not supply that value; for
+example, a transport failure has no `error_code` or `service_request_id`. A
+stored service diagnosis keeps its `unavailable` placeholders, but they are
+never written as cause fields.
+
+AWS metadata is flat on failure records. Older records can use `service` and
+`operation`, a nested `service` object with `request_id`, or `cause_types`. A
+value is written only once it passes its screen; a rejected value is absent, and
+the next error that supplies the field is used. Service and operation names are
+written only when they are identifier-shaped; a name may contain single spaces
+between up to four capitalized words, such as `Secrets Manager` or `ECR Public`.
+A dependency failure's identity (`aws_service`, `aws_operation`, `error_code`,
+`service_request_id` and `service_http_status`) is taken together from one
+failure: when failures are joined, from the first joined failure, in depth-first
+order, that has at least one of those values, and never combined across joined
+failures. A join of a single failure is the same failure. A wrapper above the
+join, such as the SDK's operation error, supplies those fields only when no
+joined failure has any. A context expiry or cancellation has no identity, so it
+never displaces a joined dependency failure. `transport` is `timeout` or
+`cancelled` whenever any error in the failure reports a context deadline or
+cancellation. That includes MAR's own context expiry or cancellation, and also
+any dependency error that reports the same condition, so a dependency's own
+deadline error is also reported as `timeout`. Otherwise `transport` is the
+first category that any error in the same failure reports.
+`sqlstate` and `errno` come from that failure when it has them, and otherwise
+from the first joined failure that does.
+
+`detail` lists authored explanations in depth-first order. On each branch of a
+joined failure it takes only the first authored error's explanation, which
+speaks for that error's own causes; an authored error below it is not listed.
+An explanation already contained in an earlier one is skipped. An explanation that
+contains a credential form is left out. The first
+explanation is cut at 2,048 bytes, and a later one that would exceed that
+limit is left out.
+
+Each HTTP status a record carries is named for whose status it is:
+
+| Status field          | Meaning                                                              |
+| --------------------- | -------------------------------------------------------------------- |
+| `response_status`     | Status MAR returned for the request it handled                       |
+| `service_http_status` | Status a dependency returned, such as AWS or the MAR account service |
+| `github_status`       | Status GitHub returned                                               |
+
+No log record covered here writes `http_status` as its own field. A stored
+record embedded in a log record keeps its stored names: the `event` field of a
+`stage_timing` record (`stage_timing.event`) is the stored `stage-timing.v1`
+event, so it can still carry `http_status`, and a stored service diagnosis
+also names its status `http_status`. The embedded event is screened by the
+stored record's own rule (a GitHub request ID is kept when it has no whitespace
+or credential and is at most 128 bytes), not by the stricter screen applied to
+log fields. An authored explanation in `detail` can contain the text
+`http_status=`. This reference does not cover the website's
+logs. Older records use these names for the same facts:
+
+| Older name             | Records                                                                              | Current name          |
+| ---------------------- | ------------------------------------------------------------------------------------ | --------------------- |
+| `http_status`          | `webhook_decision`, for the webhook's own response                                   | `response_status`     |
+| `http_status`          | `github_invalid_response` and GitHub onboarding failures, for GitHub's status        | `github_status`       |
+| `http_status`          | GitHub onboarding failures without a GitHub status, for AWS's status                 | `service_http_status` |
+| `http_status`          | Service failure records, such as `service_failure`, for the dependency's status      | `service_http_status` |
+| `http_status`          | `browser_worker_download_failed` and `installation_status_delivery_failed`           | `service_http_status` |
+| `service_status`       | `management_operation_failed` with `license_service_failed`                          | `service_http_status` |
+| `license_status`       | `management_operation_failed` for a MAR account service request                      | `service_http_status` |
+| `registry_http_status` | `browser_install_stopped`, for the container registry's status                       | `service_http_status` |
+| `status`               | `browser_setup_public_profile_unavailable` and `browser_setup_public_profile_failed` | `service_http_status` |
+
+The three current names held the same facts in older records, so a query on
+one of them never mixes meanings. A query on an older name must also select the
+record, because older `http_status` meant a different status on different
+records.
+
+The retry warning `operation_failed` uses the cause fields alongside the
+operation and attempt; for an S3 object operation, it and `operation_recovered`
+also carry the object `key`. `database_connect_attempt_failed` carries the stable
+connection reason and available SQLSTATE, OS and transport facts.
+`stage_completion_failed` and `history_reader_provision_failed` carry their
+authored explanation in `detail`; older `history_reader_provision_failed`
+records use `reason`. `status_queue_delivery_incomplete` carries the queue
+message ID and its cause. `lifecycle_wake_failed`, `lifecycle_wait_unparked`
+and `lifecycle_wait_unreleased` keep their explanation in `reason` and include
+any available dependency fields. `preparation_workspace_cleanup_failed` adds
+`errno` and the error type chain to the existing workspace and operation.
+`github_invalid_response` carries the request diagnosis in `detail`, with
+each GitHub value in it (request ID, rate-limit headers and validation
+resource, field and code) passed through the log field screen; the error's own
+text and stored evidence keep the stored projection.
+
+A code or request identifier from a remote party, such as GitHub, AWS or the
+MAR account service, is written to a log field only when it is
+identifier-shaped (at most 128 letters, digits and `_.:/+-`) and not
+credential-shaped; otherwise the field is absent.
+
+Where a service failure still supplies an explanation only as text, the
+existing string can remain. This includes AWS Backup's
+`lifecycle_backup_failed.status_message` and CloudFormation's
+`lifecycle_change_set_failed.reason`. MAR's log records never write the MAR
+account service's own message; a Lambda handler that returns the service's
+error, such as the scheduled `lifecycle_metadata` report, leaves its text in
+the Lambda runtime's own failure record. On `installation_details_report_failed`
+and `browser_install_failed`, an account service code is explained in `detail`
+by MAR's fixed explanation of that code, or by one fixed sentence for a code
+MAR does not recognize; the code itself is never part of `detail`.
+`installation_details_report_failed` also carries the screened `service_code`,
+`service_http_status` and `service_request_id`, and `browser_install_stopped`
+carries them as `service_error_code`, `service_http_status` and
+`service_request_id`; older `installation_details_report_failed` records carry
+the service's message in `error`. The account service writes its own record of
+a failure only on its installation connection route
+(`POST /api/installation-downloads/connect`) and for an unexpected failure it
+reports as `licensing_unavailable`; for any other failure the request ID finds
+no service record, so MAR's explanation is the only description. Any other
+`browser_install_failed` failure that MAR did not author is explained by the
+lifecycle diagnostic shown on the update page: an AWS error code (`AWS error`
+when the code fails the log field screen), the text of an unwrapped Go
+`errors.New` value, or a fixed sentence naming the error's type, with a fixed
+note when the data ended early. Its cause fields are beside it. Older records
+can carry raw error text in `message`.
+
 S3 `service_failure` records also include `s3_phases`, `s3_last_phase`, elapsed
 time, requests written, connection reuse, deadline cause, and the verified-upload
 attempt number when present. SDK spans cover credential, authentication scheme,
@@ -360,8 +500,8 @@ Extraction branch reporting is in **ExtractionStatusLogs**; serialized Check
 publication and other reporting are in **ReviewStatusLogs**. Pre-handler invocation
 throttles appear in Step Functions history because the handler could not log.
 Browser setup and update workers emit structured records with authored failure
-categories, stack/change-set identities and safe service metadata. Raw
-CloudFormation reasons remain in the owning account's private stack events.
+categories, stack/change-set identities and service metadata. CloudFormation
+also retains its reasons in the owning account's private stack events.
 
 Status reporting runs separately from the review. Failed reporting can leave a
 stale/missing Check while the underlying work succeeds. Inspect reporting logs

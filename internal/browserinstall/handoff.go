@@ -8,7 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 // The MAR website relays this envelope without being able to read it. Only the
@@ -31,7 +32,7 @@ type setupHandoff struct {
 // The browser appends its own setup token; no token enters the envelope.
 func sealSetupHandoff(setupToken, installation, release, managementURL string, expires int64) (string, error) {
 	if len(setupToken) != 43 || installation == "" || release == "" || managementURL == "" || expires <= 0 {
-		return "", fmt.Errorf("setup handoff binding is invalid")
+		return "", failure.New("setup handoff binding is invalid")
 	}
 	key, err := hkdf.Key(sha256.New, []byte(setupToken), nil, handoffPurpose, 32)
 	if err != nil {

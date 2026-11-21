@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -94,5 +95,51 @@ func TestWriteAndIdentityRequestsEmitQueryEvents(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "PRIVATE_") {
 		t.Fatalf("payload leaked to diagnostics: %s", logs.String())
+	}
+}
+
+// PR #180 review: values read from GitHub keep main's stored projection, and
+// only log fields built from them pass logctx.Token.
+func TestGitHubValuesAreScreenedOnlyInLogFields(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "finalize"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx := telemetry.Local(context.Background(), "finalize", "abcdefghijklmnop")
+	raw := []byte("HTTP/2.0 422 Unprocessable Entity\r\nX-Github-Request-Id: PRIVATE<id>\r\n\r\n" +
+		`{"message":"Validation Failed","errors":[{"resource":"PRIVATE<resource>","field":"comments[0].line","code":"PRIVATE code"}]}`)
+	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+		return raw, &CommandError{Name: "gh", ExitCode: 1, Stdout: raw}
+	}}
+	_, err := c.Post(ctx, "repos/acme/widget/pulls/3/reviews", []byte(`{}`), nil)
+	// The error, its stored text and the stored timing event keep main's
+	// projection: values without whitespace or a credential are kept. Only
+	// log fields built from them apply logctx.Token.
+	var failure *RequestError
+	if !errors.As(err, &failure) || failure.RequestID != "PRIVATE<id>" || failure.Diagnostic.Field != "comments[0].line" ||
+		failure.Diagnostic.Resource != "PRIVATE<resource>" || failure.Diagnostic.Code != "" || !strings.Contains(err.Error(), "PRIVATE<resource> comments[0].line") {
+		t.Fatalf("stored projection changed: %+v", failure)
+	}
+	slog.ErrorContext(ctx, "stage_failure", logctx.CauseOf(err).Attr())
+	var timed, failed bool
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record struct {
+			Msg    string          `json:"msg"`
+			Detail string          `json:"detail"`
+			Event  telemetry.Event `json:"event"`
+		}
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatal(err)
+		}
+		timed = timed || record.Msg == "stage_timing" && record.Event.Phase == "completed" && record.Event.HTTPStatus == 422 && record.Event.RequestID == "PRIVATE<id>"
+		if record.Msg == "stage_failure" {
+			// comments[0].line is not identifier-shaped, so the log detail
+			// falls back to the HTTP status.
+			failed = strings.Contains(record.Detail, "GitHub rejected the request as invalid (HTTP 422;") &&
+				strings.Contains(record.Detail, "request_id=unavailable") && !strings.Contains(record.Detail, "PRIVATE")
+		}
+	}
+	if !timed || !failed {
+		t.Fatalf("stored event or log detail wrong: %s", logs.String())
 	}
 }

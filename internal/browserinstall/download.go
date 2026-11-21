@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 )
 
@@ -39,23 +40,23 @@ func downloadRelease(ctx context.Context, token, want, path string) error {
 	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("private download authorization unavailable (%T)", err)
+		return failure.Wrap(fmt.Sprintf("private download authorization unavailable (%T)", err), err)
 	}
 	defer response.Body.Close()
 	// Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
 	if response.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("private download authorization is invalid or expired (HTTP %d); open ContinueSetup and Renew download access, then Resume the existing installation; download access lasts 8 hours; for ROLLBACK_COMPLETE setup stacks only, use the saved MAR Retry installation recovery after correcting the failure; keep existing application configuration", response.StatusCode)
+		return failure.New(fmt.Sprintf("private download authorization is invalid or expired (HTTP %d); open ContinueSetup and Renew download access, then Resume the existing installation; download access lasts 8 hours; for ROLLBACK_COMPLETE setup stacks only, use the saved MAR Retry installation recovery after correcting the failure; keep existing application configuration", response.StatusCode))
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("private download authorization failed (HTTP %d); inspect the workflow and build logs, then open ContinueSetup and Resume after service recovery; for expired access choose Renew download access; ROLLBACK_COMPLETE setup stacks use the saved MAR Retry installation recovery; keep the separate application and storage stacks", response.StatusCode)
+		return failure.New(fmt.Sprintf("private download authorization failed (HTTP %d); inspect the workflow and build logs, then open ContinueSetup and Resume after service recovery; for expired access choose Renew download access; ROLLBACK_COMPLETE setup stacks use the saved MAR Retry installation recovery; keep the separate application and storage stacks", response.StatusCode))
 	}
 	var grant downloadGrant
 	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&grant) != nil || grant.SHA256 != want || grant.Bytes <= 0 || grant.Bytes > maxReleaseBytes {
-		return fmt.Errorf("private release download response is invalid")
+		return failure.New("private release download response is invalid")
 	}
 	u, err := url.Parse(grant.URL)
 	if err != nil || u.Scheme != "https" || u.User != nil || !strings.HasSuffix(u.Hostname(), ".amazonaws.com") {
-		return fmt.Errorf("release download location is invalid")
+		return failure.New("release download location is invalid")
 	}
 	req, err = http.NewRequestWithContext(ctx, "GET", grant.URL, nil)
 	if err != nil {
@@ -64,11 +65,11 @@ func downloadRelease(ctx context.Context, token, want, path string) error {
 	client.Timeout = 30 * time.Second
 	response, err = client.Do(req)
 	if err != nil {
-		return fmt.Errorf("release transfer failed (%T)", err)
+		return failure.Wrap(fmt.Sprintf("release transfer failed (%T)", err), err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
-		return fmt.Errorf("release transfer failed (HTTP %d)", response.StatusCode)
+		return failure.New(fmt.Sprintf("release transfer failed (HTTP %d)", response.StatusCode))
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -78,7 +79,7 @@ func downloadRelease(ctx context.Context, token, want, path string) error {
 	n, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, grant.Bytes+1))
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil || n != grant.Bytes || hex.EncodeToString(hash.Sum(nil)) != want {
-		return fmt.Errorf("release checksum or transfer length verification failed")
+		return failure.New("release checksum or transfer length verification failed")
 	}
 	return nil
 }
@@ -86,7 +87,7 @@ func downloadRelease(ctx context.Context, token, want, path string) error {
 func cachedRelease(ctx context.Context, storage *s3.Client, cache Cache, account, path string) error {
 	response, err := storage.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(cache.Bucket), Key: aws.String(cache.ManifestKey), ExpectedBucketOwner: aws.String(account)})
 	if err != nil {
-		return fmt.Errorf("cached release unavailable (%T)", err)
+		return failure.Wrap(fmt.Sprintf("cached release unavailable (%T)", err), err)
 	}
 	defer response.Body.Close()
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -97,7 +98,7 @@ func cachedRelease(ctx context.Context, storage *s3.Client, cache Cache, account
 	n, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, maxReleaseBytes+1))
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil || n > maxReleaseBytes || hex.EncodeToString(hash.Sum(nil)) != cache.ReleaseSHA {
-		return fmt.Errorf("cached release failed checksum verification")
+		return failure.New("cached release failed checksum verification")
 	}
 	return nil
 }

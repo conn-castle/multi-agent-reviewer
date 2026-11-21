@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -10,6 +11,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfnt "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -112,7 +115,7 @@ func (u Updater) Wake(ctx context.Context) error {
 		return e
 	}
 	if e = u.release(ctx, token); e != nil {
-		slog.ErrorContext(ctx, "lifecycle_wake_failed", "reason", e.Error())
+		slog.ErrorContext(ctx, "lifecycle_wake_failed", awsFailure(e))
 	}
 	return nil
 }
@@ -136,10 +139,10 @@ func (u Updater) wait(ctx context.Context, in StepInput) error {
 	parked, e := u.Signals.Park(ctx, in.Token, in.Seq)
 	switch {
 	case e != nil:
-		slog.ErrorContext(ctx, "lifecycle_wait_unparked", "operation", in.Operation, "reason", "could not wait for AWS: "+SafeDiagnostic(e))
+		slog.ErrorContext(ctx, "lifecycle_wait_unparked", "operation", in.Operation, awsFailure(failure.Wrap("could not wait for AWS", e)))
 	case !parked:
 		if e = u.release(ctx, in.Token); e != nil {
-			slog.ErrorContext(ctx, "lifecycle_wait_unreleased", "operation", in.Operation, "reason", e.Error())
+			slog.ErrorContext(ctx, "lifecycle_wait_unreleased", "operation", in.Operation, awsFailure(e))
 		}
 	}
 	return nil
@@ -156,7 +159,35 @@ func (u Updater) release(ctx context.Context, token string) error {
 		return nil
 	}
 	if e != nil {
-		return errors.New("could not continue the update workflow: " + SafeDiagnostic(e))
+		return failure.Wrap("could not continue the update workflow", e)
 	}
 	return nil
+}
+
+// awsFailure keeps the existing operator-facing reason for a failed AWS call:
+// err's MAR-authored message followed by the screened AWS error code, or else
+// the dependency's type, never the dependency's text. The dependency is the
+// cause of the first MAR-authored failure in err's chain, however err wraps
+// it, so a wrapper's type is never reported. Without an authored message the
+// reason is the diagnosis of err itself.
+func awsFailure(err error) slog.Attr {
+	cause := logctx.CauseOf(err)
+	dependency := err
+	var authored interface {
+		error
+		AuthoredFailure()
+	}
+	if errors.As(err, &authored) {
+		if wrapped := errors.Unwrap(authored); wrapped != nil {
+			dependency = wrapped
+		}
+	}
+	reason := fmt.Sprintf("dependency failure (%T)", dependency)
+	if cause.ErrorCode != "" {
+		reason = "AWS " + cause.ErrorCode
+	}
+	if cause.Detail != "" {
+		reason = cause.Detail + ": " + reason
+	}
+	return slog.Group("", "reason", reason, cause.Attr())
 }

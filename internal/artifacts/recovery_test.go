@@ -237,12 +237,43 @@ func TestAmbiguousUploadProbesBeforeReadingAbsentObject(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &record); err != nil {
 			t.Fatalf("log line is not JSON: %q", line)
 		}
-		if record["msg"] == "service_failure" && record["operation"] == "GetObject" {
+		if record["msg"] == "service_failure" && record["aws_operation"] == "GetObject" {
 			t.Fatalf("recovery read the absent object: %v", record)
 		}
 		if record["msg"] == "operation_recovered" && record["operation"] != "s3_upload" {
 			t.Fatalf("unexpected recovery record: %v", record)
 		}
+	}
+}
+
+// A retried storage failure names its object: operation_failed and
+// operation_recovered carry the key as a field, and each record holds it once.
+func TestRetriedStorageFailureNamesTheObjectKey(t *testing.T) {
+	logs := captureLogs(t)
+	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: "conditioned-transient"}
+	body := []byte("abcdef")
+	size, sum := HashBytes(body)
+	key := "runs/abcdefghijklmnop/diff.patch"
+	if err := PutVerified(context.Background(), &S3{Client: c}, "mar-test", key, bytes.NewReader(body), size, sum, "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(logs()), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		msg, _ := record["msg"].(string)
+		if msg != "operation_failed" && msg != "operation_recovered" && msg != "service_failure" {
+			continue
+		}
+		seen[msg] = true
+		if record["key"] != key || strings.Count(line, `"key":`) != 1 {
+			t.Fatalf("%s does not name the object once: %s", msg, line)
+		}
+	}
+	if !seen["operation_failed"] || !seen["operation_recovered"] || !seen["service_failure"] {
+		t.Fatalf("records = %v, logs:\n%s", seen, logs())
 	}
 }
 

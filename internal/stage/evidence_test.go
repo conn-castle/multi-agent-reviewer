@@ -165,7 +165,7 @@ func TestMirrorEvidenceUploadFailureCarriesCallerCorrelation(t *testing.T) {
 			t.Fatalf("denied evidence upload error = %v", err)
 		}
 	})
-	if record["level"] != "ERROR" || record["run_id"] != testRun || record["provider"] != "codex" || record["operation"] != "PutObject" {
+	if record["level"] != "ERROR" || record["run_id"] != testRun || record["provider"] != "codex" || record["aws_operation"] != "PutObject" {
 		t.Fatalf("service_failure = %v", record)
 	}
 }

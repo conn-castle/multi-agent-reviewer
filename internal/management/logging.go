@@ -3,25 +3,21 @@ package management
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-// Management records are JSON under the Lambda's default handler
-// (logctx.New). msg is a stable event name, and every failure
-// carries a stable reason so operators can tell problems apart. Records never
-// contain raw SDK or GitHub text, cookies, OAuth state or codes, or provider
-// responses. Request correlation (http_request_id, lambda_request_id and, once
-// signed in, actor_id) travels in the request context through logctx, so
-// records that dependencies log with that context carry it too.
+// Management uses the shared JSON writer. Failures carry a stable event name
+// and reason, plus available typed causes and MAR-authored detail. Correlation
+// (http_request_id, lambda_request_id and actor_id after sign-in) travels
+// through the request context into dependency records.
 
 // opError is a MAR-authored failure tagged with a stable log reason. Error()
 // is only the MAR message; the cause stays reachable through errors.As.
@@ -81,23 +77,37 @@ func attemptOf(err error) string {
 // MAR-authored failures, never an unauthored err.Error(),
 // which can embed SDK text for errors wrapped with %w by other packages.
 func failureAttrs(fallback string, err error) []any {
+	cause := logctx.CauseOf(err)
 	attrs := []any{"reason", reasonOf(err, fallback)}
-	// Any MAR-authored failure in the chain (failure.Error, GitHubError, or a
-	// dependency's own authored type such as the GitHub readiness check's).
-	var authored reviewer.AuthoredFailure
-	if errors.As(err, &authored) {
-		attrs = append(attrs, "detail", authored.Error())
-	} else if detail, ok := artifacts.ServiceMessage(err); ok {
-		attrs = append(attrs, "detail", detail)
+	if cause.Detail == "" {
+		cause.Detail, _ = artifacts.ServiceMessage(err)
 	}
 	if attempt := attemptOf(err); attempt != "" {
 		attrs = append(attrs, "attempt_id", attempt)
 	}
+	// The MAR account service is a remote party: its code and request ID are
+	// written only when they pass the identifier screen.
 	var license *licensing.ClientError
+	var remote *licensing.Error
 	if errors.As(err, &license) {
 		attrs = append(attrs, "license_operation", license.Operation, "license_category", license.Category)
 		if license.Status > 0 {
-			attrs = append(attrs, "license_status", license.Status)
+			attrs = append(attrs, "service_http_status", license.Status)
+		}
+	} else if errors.As(err, &remote) {
+		if remote.Status > 0 {
+			attrs = append(attrs, "service_http_status", remote.Status)
+		}
+		if code := logctx.Token(remote.Code); code != "" {
+			attrs = append(attrs, "service_code", code)
+		}
+		if id := logctx.Token(remote.RequestID); id != "" {
+			attrs = append(attrs, "service_request_id", id)
+		}
+		// The service's own message is not written here: the code gets MAR's
+		// fixed explanation, never the code itself.
+		if cause.Detail == "" {
+			cause.Detail = licensing.Explanation(remote.Code)
 		}
 	}
 	var g *GitHubError
@@ -105,70 +115,27 @@ func failureAttrs(fallback string, err error) []any {
 		if g.Status > 0 {
 			attrs = append(attrs, "github_status", g.Status)
 		}
-		if g.RequestID != "" {
-			attrs = append(attrs, "github_request_id", g.RequestID)
+		if id := logctx.Token(g.RequestID); id != "" {
+			attrs = append(attrs, "github_request_id", id)
 		}
-		if g.OAuthError != "" {
-			attrs = append(attrs, "github_error", g.OAuthError)
+		if code := logctx.Token(g.OAuthError); code != "" {
+			attrs = append(attrs, "github_error", code)
 		}
 	} else if operation, status, requestID, ok := githubCallOf(err); ok {
 		attrs = append(attrs, "github_operation", operation)
 		if status > 0 {
 			attrs = append(attrs, "github_status", status)
 		}
-		if requestID != "" {
-			attrs = append(attrs, "github_request_id", requestID)
+		if id := logctx.Token(requestID); id != "" {
+			attrs = append(attrs, "github_request_id", id)
 		}
 	}
 	if d, ok := artifacts.ServiceDetails(err); ok {
-		attrs = append(attrs, "service", d.Service, "error_code", d.Code, "service_request_id", d.RequestID, "http_status", d.HTTPStatus, "transport", d.Transport)
-	} else {
-		attrs = append(attrs, serviceAttrs(err)...)
+		attrs = append(attrs, d.LogAttr())
+		cause.AWSService, cause.AWSOperation, cause.ErrorCode = "", "", ""
+		cause.HTTPStatus, cause.ServiceRequestID, cause.Transport = 0, "", ""
 	}
-	var types []string
-	for cause := err; cause != nil && len(types) < 8; cause = errors.Unwrap(cause) {
-		types = append(types, fmt.Sprintf("%T", cause))
-	}
-	if len(types) > 0 {
-		attrs = append(attrs, "error_types", types)
-	}
-	return attrs
-}
-
-// serviceAttrs is the allowlisted AWS SDK metadata of errors that did not
-// pass through artifacts.ServiceFailure (DynamoDB, SSM and Step Functions).
-func serviceAttrs(err error) []any {
-	var attrs []any
-	var api smithy.APIError
-	if errors.As(err, &api) {
-		attrs = append(attrs, "error_code", safeToken(api.ErrorCode()))
-	}
-	var id interface{ ServiceRequestID() string }
-	if errors.As(err, &id) {
-		attrs = append(attrs, "service_request_id", safeToken(id.ServiceRequestID()))
-	}
-	var status interface{ HTTPStatusCode() int }
-	if errors.As(err, &status) {
-		attrs = append(attrs, "http_status", status.HTTPStatusCode())
-	}
-	if transport := transportOf(err); transport != "" {
-		attrs = append(attrs, "transport", transport)
-	}
-	return attrs
-}
-
-func transportOf(err error) string {
-	var dns *net.DNSError
-	var network net.Error
-	switch {
-	case errors.As(err, &dns):
-		return "dns"
-	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
-		return "timeout"
-	case errors.Is(err, context.Canceled):
-		return "cancelled"
-	}
-	return ""
+	return append(attrs, cause.Attr())
 }
 
 // safeToken admits only short identifier-shaped values (codes and request

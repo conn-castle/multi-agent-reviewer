@@ -6,14 +6,15 @@ import (
 	"context"
 	"log/slog"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 // Attempts is the most attempts Do makes.
 const Attempts = 3
 
-// Do makes at most Attempts attempts with one- and two-second delays. Errors
-// passed by the operation must be safe to log (no raw subprocess output or
-// credentials).
+// Do makes at most Attempts attempts with one- and two-second delays. Failures are
+// logged as typed causes.
 func Do(ctx context.Context, operation string, run func() error, transient func(error) bool) error {
 	return DoAttempts(ctx, operation, func(bool) error { return run() }, transient)
 }
@@ -40,7 +41,7 @@ func DoAttempts(ctx context.Context, operation string, run func(final bool) erro
 		if again {
 			delay = time.Duration(attempt) * time.Second
 		}
-		slog.WarnContext(ctx, "operation_failed", "operation", operation, "attempt", attempt, "elapsed_ms", time.Since(started).Milliseconds(), "retry", again, "retry_delay_ms", delay.Milliseconds(), "diagnostic", err.Error())
+		slog.WarnContext(ctx, "operation_failed", "operation", operation, "attempt", attempt, "elapsed_ms", time.Since(started).Milliseconds(), "retry", again, "retry_delay_ms", delay.Milliseconds(), logctx.CauseOf(err).Attr())
 		if !again {
 			return err
 		}

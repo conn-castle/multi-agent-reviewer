@@ -86,6 +86,8 @@ type licenseFixture struct {
 	starts, claims, reads  int
 	details                []licensing.InstallationDetails
 	detailsFailure         bool
+	detailsMessage         string
+	detailsCode, detailsID string
 	detailsScope           bool
 	detailsWait            <-chan struct{}
 	installation           string
@@ -167,7 +169,15 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 			}
 			if f.detailsFailure {
 				w.WriteHeader(503)
-				json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "Retry metadata"})
+				message := "Retry metadata"
+				if f.detailsMessage != "" {
+					message = f.detailsMessage
+				}
+				code, id := "licensing_unavailable", "meta-request"
+				if f.detailsCode != "" {
+					code, id = f.detailsCode, f.detailsID
+				}
+				json.NewEncoder(w).Encode(map[string]string{"error": code, "message": message, "request_id": id})
 			} else {
 				json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
 			}
@@ -184,7 +194,11 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 			if f.outage {
 				w.Header().Set("Retry-After", "5")
 				w.WriteHeader(503)
-				json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "Retry shortly", "request_id": "qa-error"})
+				code, id := "licensing_unavailable", "qa-error"
+				if f.detailsCode != "" {
+					code, id = f.detailsCode, f.detailsID
+				}
+				json.NewEncoder(w).Encode(map[string]string{"error": code, "message": "Retry shortly", "request_id": id})
 				return
 			}
 			if f.deny {
@@ -353,7 +367,7 @@ func TestLicenseGatewayFailureHasSafeActionableDiagnostics(t *testing.T) {
 		t.Fatal("gateway failure was not reported")
 	}
 	record := logs.find("management_operation_failed", "license_client_invalid_error_response")
-	assertFields(t, record, map[string]any{"license_operation": "license", "license_category": "invalid_error_response", "license_status": 502})
+	assertFields(t, record, map[string]any{"license_operation": "license", "license_category": "invalid_error_response", "service_http_status": 502})
 	logs.excludes("synthetic-private-gateway-body", qaKey, qaClaim)
 }
 
@@ -659,10 +673,18 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 		noLicenseSecrets(t, f, response)
 		return view
 	}
+	logs := captureLogs(t)
 	f.detailsFailure = true
 	if view := read(); !view.AccountLinked || !strings.Contains(view.AccountMessage, "could not be updated") {
 		t.Fatal("report failure was hidden or broke licensing", view.AccountMessage)
 	}
+	record := logs.find("installation_details_report_failed", "")
+	assertFields(t, record, map[string]any{"level": "ERROR", "service_http_status": 503, "service_code": "licensing_unavailable",
+		"service_request_id": "meta-request"})
+	if record["error_types"] == nil {
+		t.Fatalf("installation report lost the error type: %v", record)
+	}
+	logs.excludes(qaKey, qaClaim)
 	f.detailsFailure = false
 	if view := read(); !view.AccountLinked || strings.Contains(view.AccountMessage, "could not be updated") {
 		t.Fatal("report did not recover", view.AccountMessage)
@@ -824,5 +846,124 @@ func TestReportLifecycleUsesItsSummaryAdmissionObservation(t *testing.T) {
 	report := f.details[len(f.details)-1]
 	if report.Account != account || report.LifecycleURL != "" || report.InstalledVersion != "" || report.AvailableVersion != "" || report.VersionChecked != "" {
 		t.Fatalf("raced report published interim versions: %+v", report)
+	}
+}
+
+// PR #180 review: the MAR account service's message is never logged. A code
+// MAR recognizes gets MAR's explanation; any other failure keeps its screened
+// code, status and request ID, which find the service's own record.
+func TestInstallationReportFailureScreensTheServiceExplanation(t *testing.T) {
+	f := newLicenseFixture(t)
+	owner := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, owner))
+	f.approved = true
+	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, owner)
+	if response := f.request("GET", "/license", nil, owner); response.Code != 200 {
+		t.Fatal(response.Body.String())
+	}
+	f.h.Connections = &Connections{}
+	f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Account: licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}}, nil
+	}
+	logs := captureLogs(t)
+	f.detailsFailure, f.detailsMessage = true, "PRIVATE customer note"
+	if response := f.request("GET", "/api/workspace", nil, owner); response.Code != 200 {
+		t.Fatalf("workspace unavailable: %d", response.Code)
+	}
+	record := logs.find("installation_details_report_failed", "")
+	if record["error"] != nil || record["detail"] != "the MAR account service is temporarily unavailable" || record["service_code"] != "licensing_unavailable" ||
+		record["service_http_status"] != float64(503) || record["service_request_id"] != "meta-request" {
+		t.Fatalf("service message logged or the failure lost its service fields: %v", record)
+	}
+	logs.excludes("PRIVATE")
+
+	f.detailsCode, f.detailsID = "installation_disconnected", "meta-request-2"
+	if response := f.request("GET", "/api/workspace", nil, owner); response.Code != 200 {
+		t.Fatalf("workspace unavailable: %d", response.Code)
+	}
+	var recognized map[string]any
+	for _, line := range logs.all() {
+		if line["msg"] == "installation_details_report_failed" && line["service_code"] == "installation_disconnected" {
+			recognized = line
+		}
+	}
+	if recognized == nil || recognized["detail"] != "the MAR account service reports that this installation is disconnected" || recognized["service_request_id"] != "meta-request-2" {
+		t.Fatalf("recognized code lost MAR's explanation: %v", recognized)
+	}
+	logs.excludes("PRIVATE")
+
+	// PR #180 review: the account service's code and request ID are remote
+	// values too, so free text in either is left out.
+	f.detailsMessage, f.detailsCode, f.detailsID = "", "PRIVATE service code", "PRIVATE request id"
+	if response := f.request("GET", "/api/workspace", nil, owner); response.Code != 200 {
+		t.Fatalf("workspace unavailable: %d", response.Code)
+	}
+	reported := 0
+	for _, line := range logs.all() {
+		if line["msg"] == "installation_details_report_failed" {
+			reported++
+		}
+	}
+	if reported != 3 {
+		t.Fatalf("third report failure was not logged: %d records", reported)
+	}
+	logs.excludes("PRIVATE")
+
+	// PR #180 review: a region mismatch keeps MAR's explanation, and a
+	// credential-shaped code is neither a field nor part of the detail.
+	pat := "ghp_" + strings.Repeat("a", 36)
+	for _, tc := range []struct{ code, id, detail string }{
+		{"installation_region_mismatch", "meta-request-4", "the dashboard address does not match this installation's AWS region"},
+		{pat, "meta-request-5", "the MAR account service returned an error MAR does not recognize"},
+	} {
+		f.detailsMessage, f.detailsCode, f.detailsID = "PRIVATE customer note", tc.code, tc.id
+		if response := f.request("GET", "/api/workspace", nil, owner); response.Code != 200 {
+			t.Fatalf("workspace unavailable: %d", response.Code)
+		}
+		var line map[string]any
+		for _, candidate := range logs.all() {
+			if candidate["msg"] == "installation_details_report_failed" && candidate["service_request_id"] == tc.id {
+				line = candidate
+			}
+		}
+		wantCode := any(tc.code)
+		if tc.code == pat {
+			wantCode = nil
+		}
+		if line == nil || line["detail"] != tc.detail || line["service_code"] != wantCode {
+			t.Fatalf("%s: %v", tc.code, line)
+		}
+	}
+	logs.excludes("PRIVATE")
+	logs.excludes("ghp_")
+}
+
+// PR #180 review: a licensing failure's code and request ID come from the MAR
+// account service, so they are written only when they pass the identifier
+// screen.
+func TestLicenseServiceFailureScreensServiceIdentifiers(t *testing.T) {
+	for _, tc := range []struct{ code, id string }{
+		{"", ""},
+		{"PRIVATE service code", "PRIVATE request id"},
+	} {
+		f := newLicenseFixture(t)
+		cookie := f.login(t)
+		token := csrf(t, f.request("GET", "/license", nil, cookie))
+		f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
+		f.approved, f.outage, f.detailsCode, f.detailsID = true, true, tc.code, tc.id
+		logs := captureLogs(t)
+		if response := f.request("GET", "/license", nil, cookie); response.Code != 503 {
+			t.Fatalf("outage response = %d", response.Code)
+		}
+		record := logs.find("management_operation_failed", "license_service_failed")
+		if tc.code == "" {
+			assertFields(t, record, map[string]any{"service_http_status": 503, "service_code": "licensing_unavailable", "service_request_id": "qa-error"})
+			continue
+		}
+		if record["service_http_status"] != float64(503) || record["service_code"] != nil || record["service_request_id"] != nil {
+			t.Fatalf("unscreened service identifiers: %v", record)
+		}
+		logs.excludes("PRIVATE")
 	}
 }

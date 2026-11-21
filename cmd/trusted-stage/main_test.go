@@ -3,10 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
-
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
 
@@ -370,7 +373,24 @@ func TestPreparationCleanupRetainsPrimaryInvocationFailure(t *testing.T) {
 					}
 				}}
 			}
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "fixture-prepare"))
+			t.Cleanup(func() { slog.SetDefault(previous) })
 			_, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, makeHost)
+			found := 0
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == "preparation_workspace_cleanup_failed" {
+					found++
+					if line["level"] != "ERROR" || line["operation"] != "unlinkat" || line["errno"] != syscall.EACCES.Error() ||
+						line["cause"] != nil || !strings.Contains(fmt.Sprint(line["error_types"]), "syscall.Errno") {
+						t.Fatalf("cleanup lost the OS diagnosis: %v", line)
+					}
+				}
+			}
+			if found != 1 {
+				t.Fatalf("wanted one workspace cleanup error: %s", &logs)
+			}
 			var response messages.InvokeResponse_Error
 			want := "PreparationFailed"
 			if kind == "capacity" {

@@ -124,7 +124,7 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 			ctx, cancel := context.WithCancel(correlated())
 			cancel()
 			record := serviceFailureRecord(t, func() { tc.commit(ctx) })
-			if record["level"] != tc.level || record["operation"] != "PutObject" || record["run_id"] != testRun || record["component"] != "report" || record["execution_arn"] != execution {
+			if record["level"] != tc.level || record["aws_operation"] != "PutObject" || record["run_id"] != testRun || record["component"] != "report" || record["execution_arn"] != execution {
 				t.Fatalf("record lacks the caller's correlation or level: %v", record)
 			}
 			if got, _ := record["expected_failure"].(bool); got != tc.expected {

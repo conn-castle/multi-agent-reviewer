@@ -144,7 +144,7 @@ func TestFixtureVerdictLogsAWSMetadataOfAServiceFailure(t *testing.T) {
 	record := findRecord(t, jsonRecords(t, logs.Bytes()), "hosted_fixture_failed")
 	for key, want := range map[string]any{
 		"reason": "verification_failed", "detail": "fixture provider manifest could not be read: codex",
-		"aws_service": "S3", "aws_operation": "GetObject", "error_code": "AccessDenied", "service_request_id": "REQUEST0123456789", "http_status": float64(403),
+		"aws_service": "S3", "aws_operation": "GetObject", "error_code": "AccessDenied", "service_request_id": "REQUEST0123456789", "service_http_status": float64(403),
 	} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v: %v", key, record[key], want, record)

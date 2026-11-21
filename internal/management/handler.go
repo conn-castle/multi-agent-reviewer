@@ -632,11 +632,11 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, c Config) {
 		if oauthConfigurationErrors[oauthError] {
 			// A suspended App or wrong callback URL fails every sign-in until
 			// an operator repairs it; the visitor cannot.
-			operationFailed(ctx, 400, "oauth_configuration_rejected", nil, "operation", "sign_in", "github_error", safeToken(oauthError))
+			operationFailed(ctx, 400, "oauth_configuration_rejected", nil, "operation", "sign_in", "github_error", safeToken(logctx.Token(oauthError)))
 			failurePage(ctx, w, 400, "GitHub sign-in is not configured correctly for this installation. Ask your AWS operator to inspect the management logs.")
 			return
 		}
-		reject(ctx, w, 400, "sign_in_cancelled", "Sign-in expired or was cancelled. Start again.", "github_error", safeToken(oauthError))
+		reject(ctx, w, 400, "sign_in_cancelled", "Sign-in expired or was cancelled. Start again.", "github_error", safeToken(logctx.Token(oauthError)))
 		return
 	}
 	if f.Expires <= h.now().Unix() || f.Generation != c.Generation || len(f.Verifier) != 43 || code == "" || len(code) > 512 {

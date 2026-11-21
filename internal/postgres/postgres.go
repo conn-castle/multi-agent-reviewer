@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -84,10 +85,15 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 		}
 		last = err
 		retry := retryable && ctx.Err() == nil && time.Now().Add(resumeRetry).Before(deadline)
-		attrs := []any{"attempt", attempts, "retry", retry, "reason", connectReason(err), "elapsed_ms", time.Since(started).Milliseconds(), "detail", err.Error()}
-		if code := sqlState(err); code != "" {
-			attrs = append(attrs, "sqlstate", code)
+		cause := logctx.CauseOf(err)
+		// checkLifecycleSchema's two failures are MAR's own fixed sentences;
+		// no other unauthored text is logged.
+		for _, own := range []error{errSchemaNotInitialized, errSchemaIncompatible} {
+			if cause.Detail == "" && errors.Is(err, own) {
+				cause.Detail = own.Error()
+			}
 		}
+		attrs := []any{"attempt", attempts, "retry", retry, "reason", connectReason(err), "elapsed_ms", time.Since(started).Milliseconds(), cause.Attr()}
 		log.WarnContext(ctx, "database_connect_attempt_failed", attrs...)
 		if !retry {
 			break

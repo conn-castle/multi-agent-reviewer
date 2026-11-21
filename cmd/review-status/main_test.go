@@ -459,7 +459,7 @@ func TestReportServiceFailuresAreFinal(t *testing.T) {
 		if record["level"] != "ERROR" || record["expected_failure"] == true {
 			t.Fatalf("attempt %d record = %v", i+1, record)
 		}
-		if record["lambda_request_id"] != "report-request-2" || record["execution_arn"] != event.ExecutionARN || record["operation"] != "GetObject" {
+		if record["lambda_request_id"] != "report-request-2" || record["execution_arn"] != event.ExecutionARN || record["aws_operation"] != "GetObject" {
 			t.Fatalf("attempt %d record lacks correlation: %v", i+1, record)
 		}
 	}
@@ -520,8 +520,7 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 			t.Fatalf("reporter did not reach the private key: calls=%d err=%v", parameters.calls, err)
 		}
 		failed := records(t, logs, "review_status_update_failed")
-		service, _ := failed[0]["service"].(map[string]any)
-		if failed[0]["failure"] != "reporting GitHub App private key could not be read; check SSM permissions" || service["service"] != "SSM" || service["operation"] != "GetParameter" || service["code"] != "AccessDeniedException" {
+		if failed[0]["failure"] != "reporting GitHub App private key could not be read; check SSM permissions" || failed[0]["aws_service"] != "SSM" || failed[0]["aws_operation"] != "GetParameter" || failed[0]["error_code"] != "AccessDeniedException" {
 			t.Fatalf("private key failure lost its diagnosis: %v", failed[0])
 		}
 		if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
@@ -541,7 +540,7 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 			t.Fatalf("admission error = %v", err)
 		}
 		failures := records(t, logs, "service_failure")
-		if len(failures) != 1 || failures[0]["service"] != "SSM" || failures[0]["error_code"] != "AccessDeniedException" || failures[0]["lambda_request_id"] != "request-ssm" {
+		if len(failures) != 1 || failures[0]["aws_service"] != "SSM" || failures[0]["error_code"] != "AccessDeniedException" || failures[0]["lambda_request_id"] != "request-ssm" {
 			t.Fatalf("service_failure = %v", failures)
 		}
 		if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {

@@ -104,7 +104,7 @@ class DownloadWorker(unittest.TestCase):
                 event = json.loads(self.logs.getvalue())
                 self.assertEqual(event["event"], "browser_worker_download_failed")
                 self.assertEqual(event["error_type"], "HTTPError")
-                self.assertEqual(event["http_status"], status)
+                self.assertEqual(event["service_http_status"], status)
                 self.assertEqual("message" in event, status == 401)
                 self.assertNotIn(secret, self.logs.getvalue())
                 self.assertNotIn(URL, self.logs.getvalue())

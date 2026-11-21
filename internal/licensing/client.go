@@ -34,6 +34,54 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
+// explanations are MAR's own fixed explanations of every error code the MAR
+// account service returns on the routes this client calls, so logs never need
+// the service's message.
+var explanations = map[string]string{
+	"invalid_request":              "the MAR account service rejected the request as incomplete or unsupported",
+	"content_type":                 "the MAR account service requires a JSON request",
+	"request_too_large":            "the MAR account service rejected the request as too large",
+	"request_timeout":              "the request body took too long to reach the MAR account service",
+	"method_not_allowed":           "the MAR account service operation uses a different HTTP method",
+	"not_found":                    "the MAR account service operation does not exist",
+	"licensing_unavailable":        "the MAR account service is temporarily unavailable",
+	"invalid_credentials":          "the installation's account credential is malformed; reconnect the installation",
+	"invalid_installation_key":     "the MAR account service did not accept this installation's key",
+	"installation_disconnected":    "the MAR account service reports that this installation is disconnected",
+	"installation_scope_required":  "the MAR account connection lacks the installation scope; the owner must reconnect MAR",
+	"installation_region_mismatch": "the dashboard address does not match this installation's AWS region",
+	"use_required":                 "the installation's use has not been chosen in the MAR account",
+	"commercial_use_required":      "the installation must be declared commercial before a trial starts",
+	"idempotency_conflict":         "the trial operation was already used with a different start time",
+	"connection_changed":           "the account connection changed during the request",
+	"connection_busy":              "the account connection is being updated",
+	"request_limit":                "the MAR account service rate limit was reached",
+	"claim_limit":                  "the account connection is waiting for its next status check",
+	"invalid_claim":                "the private account connection claim was not accepted",
+	"link_not_found":               "the account connection attempt does not exist",
+	"link_expired":                 "the account connection link expired",
+	"link_denied":                  "the account connection was denied",
+	"key_delivery_interrupted":     "the installation key delivery was interrupted",
+	"setup_removed":                "the setup was removed from the MAR account",
+	"different_account":            "the installation belongs to a different MAR account",
+	"connection_pending":           "another account connection attempt is still pending",
+	"connection_request":           "the MAR account service rejected the installation connection request",
+	"connection_credentials":       "the MAR account service requires private setup authorization",
+	"connection_binding":           "the setup authorization does not match this installation, release or account",
+	"connection_aws_identity":      "the MAR account service could not verify this setup in the selected AWS account",
+	"connection_aws_unavailable":   "the MAR account service could not verify this installation's AWS account",
+}
+
+// Explanation is MAR's fixed explanation of an account service error code,
+// with one fixed sentence for any code MAR does not recognize; the code itself
+// is never part of it. Logs use it instead of the service's own Message.
+func Explanation(code string) string {
+	if explanation, ok := explanations[code]; ok {
+		return explanation
+	}
+	return "the MAR account service returned an error MAR does not recognize"
+}
+
 // ClientError retains safe diagnostics without exposing response bodies,
 // headers, credentials, or a transport's raw error text.
 type ClientError struct {
