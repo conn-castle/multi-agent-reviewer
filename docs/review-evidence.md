@@ -176,12 +176,15 @@ requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 the native review's prose or outcome. The offline reader verifies evidence
 before exposing counters and per-model sums. Older indexes remain unavailable.
 
-**Pinned upstream limitation:** The 2026-11-19 offline qualification of Muse
-1.4.24-R9131.1 observed five controlled headless transport calls with native
+**Pinned upstream limitation:** The 2026-11-21 offline qualification of Muse
+1.4.25-R9361.1 observed five controlled headless transport calls with native
 reminders (four reminder evaluations) and one retained per-call usage record. Its
 completed workflow observed six transport calls: three main calls, two
 workflow-child calls and one reminder evaluation. The five main/workflow-child
-calls have retained per-call records. The 2026-11-17 qualification of
+calls have retained per-call records. The 2026-11-19 qualification of
+1.4.24-R9131.1 (471,370,072 bytes, SHA-256
+`d752c45dce079ee29e118804b091d81ac2b1b89b67f317b4a162fa1af1206465`) observed the
+same counts. The 2026-11-17 qualification of
 1.4.23-R8977.1 observed 13 headless and ten workflow transport calls, and the
 earlier local 1.4.18 qualification also observed ten workflow transport calls;
 its hosted qualification observed nine; native reminder evaluations are scheduled
@@ -199,9 +202,13 @@ and model attribution. The per-call reader recognizes their child ownership
 without counting them as parent calls; genuinely unmatched parent calls still report `session_incomplete`.
 Aggregate reconciliation remains tracked in `muse-native-usage-unavailable`.
 
-The qualified raw binary is 471,370,072 bytes, within the unchanged download
-and extracted-size caps of 536,870,912 bytes. Its SHA-256 is
-`d752c45dce079ee29e118804b091d81ac2b1b89b67f317b4a162fa1af1206465`.
+The raw Linux x86-64 binary is 468,724,056 bytes, within the download
+and extracted-size caps of 536,870,912 bytes. The download and installed
+executable match the SHA-256 in Meta's release manifest for this version,
+`c1b728fb9732503c5e1869e3ad2f2c9bdb5b2638fb4cf398d6e2c46aa6d8f94a`. The manifest
+is the `manifest_url` that the stable channel
+(`https://api.meta.ai/muse-code/channels/muse-stable`) names: the download
+address with `file=manifest.json`.
 Reproduce the loopback qualification from the repository root with the verified
 native binary (no real account or model requests):
 
