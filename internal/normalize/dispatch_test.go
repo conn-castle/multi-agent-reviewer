@@ -1,10 +1,12 @@
 package normalize
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 func TestDispatchProjectPreservesExpiredContext(t *testing.T) {
@@ -194,7 +199,12 @@ func TestDispatchRecoveryInspectionFailureStillCancelsExactWorker(t *testing.T) 
 }
 
 func TestDispatchCompletedWaitPreservesStopProofWhenCallerCancels(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "normalize"))
+	defer slog.SetDefault(old)
 	ctx, cancel := context.WithCancel(context.Background())
+	ctx = logctx.WithStopCause(ctx, "task_canceled", context.Canceled)
 	defer cancel()
 	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
 		return submitGroupingFixture(t, spec, validSelection), handle
@@ -223,6 +233,9 @@ func TestDispatchCompletedWaitPreservesStopProofWhenCallerCancels(t *testing.T) 
 	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
 		t.Fatal("published after caller cancellation")
 	}
+	if strings.Contains(logs.String(), `"msg":"stop_requested"`) {
+		t.Fatalf("confirmed worker produced a stop line: %s", logs.String())
+	}
 	turns := readTurns(t, req.OutputPath)
 	for dir := range r.calls {
 		body, err := os.ReadFile(filepath.Join(dir, ".agent-layer/tmp/runs", turns[0].InvocationID, "result.md"))
@@ -247,7 +260,7 @@ func TestDispatchCloseWaitsForCompletedWorkerDrain(t *testing.T) {
 	})
 	sequence := (reviewer.Config{Runner: runner}).NewProcessSequence(context.Background())
 	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: t.TempDir()}, sequence: sequence, handle: "test-handle", invocation: id}
-	if err := d.close(); err != nil || !waited || !d.stopped {
+	if err := d.close(context.Background()); err != nil || !waited || !d.stopped {
 		t.Fatalf("drain not confirmed: %v", err)
 	}
 	if err := sequence.Finish(nil); err != nil {
@@ -296,7 +309,7 @@ func TestDispatchCloseHandlesCompletionRaces(t *testing.T) {
 			})
 			sequence := (reviewer.Config{Runner: runner}).NewProcessSequence(context.Background())
 			d := dispatchConversation{spec: reviewer.ProcessSpec{Path: "/bin/true", Dir: t.TempDir()}, sequence: sequence, handle: "test-native-normalize", invocation: id}
-			if err := d.close(); err != nil || !d.stopped {
+			if err := d.close(context.Background()); err != nil || !d.stopped {
 				t.Fatalf("finished worker not recognized: %v", err)
 			}
 			want := 1
@@ -346,6 +359,10 @@ func TestDispatchMissingStreamsDependOnLaunchEvidence(t *testing.T) {
 }
 
 func TestDispatchCancellationStopsDetachedProvider(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "normalize"))
+	defer slog.SetDefault(old)
 	cfg, req := correctionFixture(t, nil)
 	bin := filepath.Join(filepath.Dir(req.OutputPath), "codex")
 	script := `#!/bin/sh
@@ -364,9 +381,26 @@ sleep 60
 	cfg.Binary = ""
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	ctx = logctx.WithStopCause(ctx, "task_canceled", context.Canceled)
+	ctx, _ = stageprogress.With(ctx, false)
 	var work string
+	var requests []string
 	cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
 		work = spec.Dir
+		if spec.Args[1] == "cancel" {
+			requests = append(requests, spec.Args[2])
+			var stops []map[string]any
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == "stop_requested" {
+					stops = append(stops, line)
+				}
+			}
+			if len(stops) != 1 || stops[0]["reason"] != "task_canceled" || stops[0]["level"] != "WARN" ||
+				stops[0]["target"] != "native_process" || stops[0]["output_saved"] != false || stops[0]["target_task_arn"] != nil ||
+				strings.Contains(logs.String(), "provider-started") {
+				t.Fatalf("invalid stop log at worker cancel: %s", logs.String())
+			}
+		}
 		if spec.Args[1] == "wait" && ctx.Err() == nil {
 			deadline := time.Now().Add(5 * time.Second)
 			for time.Now().Before(deadline) {
@@ -391,6 +425,9 @@ sleep 60
 	turns := readTurns(t, req.OutputPath)
 	if len(turns) != 1 || turns[0].InvocationID == "" {
 		t.Fatalf("missing invocation evidence: %+v", turns)
+	}
+	if len(requests) != 1 || requests[0] != turns[0].InvocationID {
+		t.Fatalf("wrong worker cancel request: %v, turn=%+v", requests, turns[0])
 	}
 	body, err := os.ReadFile(filepath.Join(work, ".agent-layer/tmp/runs", turns[0].InvocationID, "dispatch.json"))
 	if err != nil {
@@ -776,5 +813,62 @@ func TestDispatchPublisherJoin(t *testing.T) {
 	// Reaped or zombie publishers have no remaining write lifetime.
 	if err := waitDispatchPublishers(ctx, cmd.Process.Pid, start, 0, ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDispatchCloseLogsStopReasonKnownAfterInspectOrOnLaterClose(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	for _, ends := range []string{"during_inspect", "before_later_close"} {
+		t.Run(ends, func(t *testing.T) {
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "normalize"))
+			defer slog.SetDefault(old)
+			cause := errors.New("stop")
+			parent, end := context.WithCancelCause(context.Background())
+			defer end(nil)
+			work := logctx.WithStopCause(parent, "task_canceled", cause)
+			cancels := 0
+			runner := normalizeRunnerFunc(func(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				observation := dispatchObservation{Handle: "test-native-normalize", Invocation: id, State: "running"}
+				switch spec.Args[1] {
+				case "inspect":
+					if ends == "during_inspect" {
+						end(cause)
+					}
+				case "cancel":
+					if cancels++; ends == "before_later_close" && cancels == 1 {
+						return reviewer.ProcessResult{ExitCode: 70}, errors.New("cancel failed")
+					}
+					observation.Stopped = true
+				default:
+					t.Fatalf("unexpected command: %v", spec.Args)
+				}
+				body, _ := json.Marshal(observation)
+				return reviewer.ProcessResult{Stdout: body}, nil
+			})
+			sequence := (reviewer.Config{Runner: runner}).NewProcessSequence(context.Background())
+			defer func() { _ = sequence.Finish(nil) }()
+			d := dispatchConversation{spec: reviewer.ProcessSpec{Path: "/bin/true", Dir: t.TempDir()}, sequence: sequence, handle: "test-native-normalize", invocation: id}
+			if ends == "before_later_close" {
+				// The work is still live: the first close has no reason and its cancel fails.
+				if err := d.close(work); err == nil || d.stopped || logs.Len() != 0 {
+					t.Fatalf("first close: err=%v stopped=%v logs=%s", err, d.stopped, logs.String())
+				}
+				end(cause)
+			}
+			if err := d.close(work); err != nil || !d.stopped {
+				t.Fatalf("worker not stopped: %v", err)
+			}
+			var stops []map[string]any
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == "stop_requested" {
+					stops = append(stops, line)
+				}
+			}
+			if len(stops) != 1 || stops[0]["reason"] != "task_canceled" || stops[0]["target"] != "native_process" || stops[0]["level"] != "WARN" {
+				t.Fatalf("want one task_canceled stop line, got %v", stops)
+			}
+		})
 	}
 }

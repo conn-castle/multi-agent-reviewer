@@ -193,7 +193,7 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 				}
 				usage.task = task
 				if progress != nil {
-					if arn := logctx.Token(task.TaskARN); arn != "" {
+					if arn := logctx.ECSTaskARN(task.TaskARN); arn != "" {
 						progress.TaskARN.Store(&arn)
 					}
 				}

@@ -1,10 +1,12 @@
 package hosted
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -19,11 +21,14 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 type fakeECS struct {
 	onRun    func(*ecs.RunTaskInput)
+	onStop   func(*ecs.StopTaskInput)
 	run      *ecs.RunTaskOutput
 	runErr   error
 	status   string
@@ -105,6 +110,9 @@ func TestAuthenticateSuccess(t *testing.T) {
 }
 
 func (f *fakeECS) StopTask(_ context.Context, in *ecs.StopTaskInput, _ ...func(*ecs.Options)) (*ecs.StopTaskOutput, error) {
+	if f.onStop != nil {
+		f.onStop(in)
+	}
 	if f.stopErr != nil {
 		return nil, f.stopErr
 	}
@@ -313,11 +321,31 @@ func TestObserveAuthHonorsCallerContext(t *testing.T) {
 }
 
 func TestAuthenticateCancellationWhileAwaitingResponseStopsTask(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "reviewer"))
+	defer slog.SetDefault(old)
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	defer writer.Close()
 	store := &hostedSSM{values: map[string]string{}}
-	api := &fakeECS{status: "RUNNING", run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
+	// A valid ARN for a long cluster name exceeds the 128-byte token screen.
+	taskARN := "arn:aws:ecs:us-east-1:123456789012:task/" + strings.Repeat("c", 200) + "/0123456789abcdef0123456789abcdef"
+	api := &fakeECS{status: "RUNNING", run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String(taskARN)}}}}
+	api.onStop = func(in *ecs.StopTaskInput) {
+		var stops []map[string]any
+		for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+			if line["msg"] == "stop_requested" {
+				stops = append(stops, line)
+			}
+		}
+		if aws.ToString(in.Reason) != "hosted authentication aborted" || len(stops) != 1 ||
+			stops[0]["reason"] != "sign_in_ended" || stops[0]["target"] != "task" ||
+			stops[0]["level"] != "WARN" || aws.ToString(in.Task) != taskARN || stops[0]["target_task_arn"] != taskARN ||
+			stops[0]["output_saved"] != nil || stops[0]["provider"] != "antigravity" {
+			t.Fatalf("StopTask called with %v, logs=%v", in, stops)
+		}
+	}
 	api.onRun = func(in *ecs.RunTaskInput) {
 		var req struct {
 			Provider   string `json:"provider"`
@@ -347,7 +375,7 @@ func TestAuthenticateCancellationWhileAwaitingResponseStopsTask(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err=%v", err)
 	}
-	if len(api.stopped) != 1 || api.stopped[0] != "arn:task" {
+	if len(api.stopped) != 1 || api.stopped[0] != taskARN {
 		t.Fatalf("task not stopped: %v", api.stopped)
 	}
 	if len(store.values) != 0 {
@@ -587,5 +615,28 @@ func TestAuthenticateReportsDeadlineDuringDescribeAsDeadline(t *testing.T) {
 				t.Fatalf("task not stopped: %v", api.stopped)
 			}
 		})
+	}
+}
+
+func TestStopAuthTaskLogsOnlyAnActionAndScreensTargetIdentity(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "reviewer"))
+	defer slog.SetDefault(old)
+	const unsafeARN = "PRIVATE free-form task text"
+	const taskARN = "arn:aws:ecs:us-east-1:123456789012:task/review/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	ctx := logctx.With(context.Background(), logctx.TaskARN, taskARN)
+	api := &fakeECS{status: "STOPPED"}
+	if err := stopAuthTask(ctx, api, "review", unsafeARN); err != nil || len(api.stopped) != 0 || logs.Len() != 0 {
+		t.Fatalf("stopped task produced an action or Warning: %v, %v, %s", err, api.stopped, logs.String())
+	}
+	api.status = "RUNNING"
+	if err := stopAuthTask(ctx, api, "review", unsafeARN); err != nil || len(api.stopped) != 1 || api.stopped[0] != unsafeARN {
+		t.Fatalf("screening changed the stop request: %v, %v", err, api.stopped)
+	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 1 || lines[0]["msg"] != "stop_requested" || lines[0]["reason"] != "sign_in_ended" ||
+		lines[0]["task_arn"] != taskARN || lines[0]["target_task_arn"] != nil || strings.Contains(logs.String(), unsafeARN) {
+		t.Fatalf("unsafe task identity was logged: %s", logs.String())
 	}
 }

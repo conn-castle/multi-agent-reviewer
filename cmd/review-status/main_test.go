@@ -31,6 +31,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 const testBucket = "test-artifacts"
@@ -773,5 +774,59 @@ func TestDeployedReporterAcceptsOnlySQS(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "status_queue_rejected") || strings.Contains(logs.String(), "PRIVATE_CALLBACK") {
 		t.Fatalf("unsafe rejection logging: %s", &logs)
+	}
+}
+
+type stopReceiptS3 struct {
+	objectStub
+	key, body string
+}
+
+func (s *stopReceiptS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	if aws.ToString(in.IfNoneMatch) != "*" {
+		return nil, errors.New("STOPPED receipt must be immutable")
+	}
+	body, err := io.ReadAll(in.Body)
+	if err != nil {
+		return nil, err
+	}
+	s.key, s.body = aws.ToString(in.Key), string(body)
+	return &s3.PutObjectOutput{}, nil
+}
+
+func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "ecs-stopped"))
+	defer slog.SetDefault(old)
+	const (
+		cluster = "arn:aws:ecs:us-east-1:123456789012:cluster/review"
+		task    = "arn:aws:ecs:us-east-1:123456789012:task/review/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	store := &stopReceiptS3{}
+	handler, err := newHandler("ecs-stopped", env(map[string]string{
+		"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["pinned"],"definitions":[{"name":"review:1","stage":"review","image":0}]}`,
+		"MAR_COMPLETION_EXECUTIONS":  `["arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"]`,
+		"MAR_CLUSTER_ARN":            cluster,
+		"MAR_BUCKET":                 testBucket,
+	}), awsClients{S3: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "synthetic-invocation"})
+	event := map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": map[string]any{
+		"clusterArn": cluster, "taskArn": task, "group": "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-Test:run",
+		"taskDefinitionArn": "arn:aws:ecs:us-east-1:123456789012:task-definition/review:1", "lastStatus": "STOPPED", "desiredStatus": "STOPPED",
+		"stopCode": "UserInitiated", "stoppedAt": "2026-11-20T20:57:43Z",
+		"containers": []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 0}},
+	}}
+	response, err := logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
+	if err != nil || string(response) != "null" || store.key != taskproof.Key(task) || store.body == "" {
+		t.Fatalf("response=%q err=%v key=%q body=%s", response, err, store.key, store.body)
+	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	logctxtest.RequireCommon(t, lines, "ecs-stopped")
+	if len(lines) != 1 || lines[0]["msg"] != "task_killed" || lines[0]["level"] != "ERROR" || lines[0]["lambda_request_id"] != "synthetic-invocation" || lines[0]["task_arn"] != task {
+		t.Fatalf("got %v", lines)
 	}
 }

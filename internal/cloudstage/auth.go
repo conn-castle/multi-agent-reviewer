@@ -245,7 +245,7 @@ func runDeviceAuth(ctx context.Context, provider, path string, args, env []strin
 	cmd.Dir = home
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: credential}
 	cmd.WaitDelay = authWaitHangDelay
-	attachAuthProcessGroupCancel(cmd)
+	attachAuthProcessGroupCancel(ctx, cmd)
 	stdout := &authObserver{ctx: ctx, provider: provider, handoff: handoff}
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
@@ -336,7 +336,7 @@ func authCommand(provider, home, auth string) (string, []string, []string, error
 	}
 }
 
-func attachAuthProcessGroupCancel(cmd *exec.Cmd) {
+func attachAuthProcessGroupCancel(ctx context.Context, cmd *exec.Cmd) {
 	var once sync.Once
 	var cancelErr error
 	cmd.Cancel = func() error {
@@ -345,6 +345,7 @@ func attachAuthProcessGroupCancel(cmd *exec.Cmd) {
 		}
 		pid := cmd.Process.Pid
 		once.Do(func() {
+			logctx.StopRequested(ctx, "sign_in_ended", "native_process")
 			cancelErr = syscall.Kill(-pid, syscall.SIGTERM)
 			if errors.Is(cancelErr, syscall.ESRCH) {
 				cancelErr = nil

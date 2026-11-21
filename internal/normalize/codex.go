@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -23,7 +24,8 @@ func (n DispatchNormalizer) Normalize(ctx context.Context, req Request) (returne
 	if err := validateNormalizeRequest(req); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	bounded, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	ctx = logctx.WithDeadlineStopReason(bounded, ctx, "native_timeout")
 	defer cancel()
 	validate, err := operationValidator(req)
 	if err != nil {
@@ -75,7 +77,7 @@ func (n DispatchNormalizer) Normalize(ctx context.Context, req Request) (returne
 	sequence := n.Config.NewProcessSequence(ctx)
 	defer func() { returnedErr = sequence.Finish(returnedErr) }()
 	dispatch := &dispatchConversation{spec: spec, sequence: sequence, agent: agent}
-	defer func() { returnedErr = reviewer.WithSecondary(returnedErr, dispatch.close()) }()
+	defer func() { returnedErr = reviewer.WithSecondary(returnedErr, dispatch.close(ctx)) }()
 	var turns []TurnRecord
 	var validationErr error
 	for attempt := 1; ; attempt++ {
@@ -93,7 +95,7 @@ func (n DispatchNormalizer) Normalize(ctx context.Context, req Request) (returne
 		}
 		observation, runErr := dispatch.turn(ctx, req, prompt, attempt)
 		if runErr != nil {
-			runErr = reviewer.WithSecondary(runErr, dispatch.close())
+			runErr = reviewer.WithSecondary(runErr, dispatch.close(ctx))
 		}
 		evidenceErr := dispatch.retainArtifacts()
 		turn.SessionID, turn.InvocationID, turn.ProviderSessionID = dispatch.handle, dispatch.invocation, dispatch.turnProviderSession

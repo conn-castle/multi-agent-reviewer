@@ -15,6 +15,7 @@ import (
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -249,6 +250,7 @@ func (a *AWS) settleExecution(ctx context.Context, w maintenance.Writer, stopped
 			failures = append(failures, e)
 			break
 		}
+		logctx.StopTaskRequested(ctx, "workflow_ended", arn)
 		if _, e := a.ECS.StopTask(ctx, &ecs.StopTaskInput{Cluster: aws.String(cluster), Task: aws.String(arn), Reason: aws.String(reason)}); e != nil {
 			failures = append(failures, failed("stop task "+arn, e))
 		}

@@ -14,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -61,7 +62,15 @@ func Begin(ctx context.Context) (context.Context, func(), *Root, error) {
 	// Use the effective bound: the parent can be earlier than the hard timer.
 	effective, _ := bounded.Deadline()
 	bounded = telemetry.WithDiagnosticDeadline(bounded, effective.Add(-completionBudget-time.Second))
-	timer := time.AfterFunc(time.Until(deadline), func() { os.Exit(1) })
+	if deadlineCause == cloudstage.ErrExecutionDeadline {
+		bounded = logctx.WithStopCause(bounded, "execution_deadline", deadlineCause)
+	} else {
+		bounded = logctx.WithDeadlineStopReason(bounded, ctx, "completion_deadline")
+	}
+	timer := time.AfterFunc(time.Until(deadline), func() {
+		logctx.StopRequested(bounded, "completion_deadline", "own_process")
+		os.Exit(1)
+	})
 	return bounded, func() { timer.Stop(); cancel() }, &Root{capability: capability(token), broker: broker}, nil
 }
 

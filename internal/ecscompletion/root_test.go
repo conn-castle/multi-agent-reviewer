@@ -1,14 +1,21 @@
 package ecscompletion
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -39,26 +46,105 @@ func TestRootExitHelper(t *testing.T) {
 	if os.Getenv("MAR_ROOT_EXIT_HELPER") != "1" {
 		return
 	}
-	_, _, _, err := Begin(context.Background())
+	stream := io.Writer(os.Stderr)
+	if os.Getenv("MAR_ROOT_EXIT_HELPER_BLOCKED") == "1" {
+		stream = blockedExitStream{os.Stderr}
+	}
+	slog.SetDefault(logctx.New(stream, "review"))
+	ctx := logctx.With(context.Background(), logctx.TaskARN, "arn:aws:ecs:us-east-1:123456789012:task/review/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	_, _, _, err := Begin(ctx)
 	if err != nil {
 		os.Exit(2)
 	}
 	select {}
 }
 
+// Report entry to the log write over a separate stream, then leave it blocked.
+// The blocked writer would also deadlock a later call through the same handler.
+type blockedExitStream struct{ io.Writer }
+
+func (w blockedExitStream) Write(p []byte) (int, error) {
+	_, _ = os.Stdout.WriteString("stderr write entered")
+	n, err := w.Writer.Write(p)
+	_, _ = os.Stdout.WriteString(" and returned: " + fmt.Sprint(n, err))
+	return n, err
+}
+
 func TestRootHardDeadlineBoundsHungHost(t *testing.T) {
 	if os.Getenv("MAR_NATIVE_TERMINATION_TEST") != "1" || os.Geteuid() != 0 {
 		t.Skip("requires isolated root container")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRootExitHelper$")
-	cmd.Env = append(os.Environ(), "MAR_ROOT_EXIT_HELPER=1", TokenEnv+"=PRIVATE_SYNTHETIC_TOKEN", BrokerEnv+"=broker", DeadlineEnv+"="+time.Now().Add(time.Second).Format(time.RFC3339Nano))
-	err := cmd.Run()
-	var exit *exec.ExitError
-	if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
-		t.Fatalf("hard deadline did not exit host: %v", err)
+	for _, mode := range []string{"stderr", "blocked"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRootExitHelper$")
+			deadline := time.Now().Add(time.Second)
+			cmd.Env = append(os.Environ(), "MAR_ROOT_EXIT_HELPER=1", "MAR_EXECUTION_DEADLINE=", TokenEnv+"=PRIVATE_SYNTHETIC_TOKEN", BrokerEnv+"=broker", DeadlineEnv+"="+deadline.Format(time.RFC3339Nano))
+			if mode == "blocked" {
+				cmd.Env = append(cmd.Env, "MAR_ROOT_EXIT_HELPER_BLOCKED=1")
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if mode == "blocked" {
+				reader, writer := fullStderrPipe(t)
+				defer reader.Close()
+				defer writer.Close()
+				cmd.Stderr = writer
+			}
+			err := cmd.Run()
+			var exit *exec.ExitError
+			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("hard deadline did not exit host: %v, %s", err, stderr.String())
+			}
+			if mode == "blocked" {
+				elapsed := time.Since(deadline)
+				if stdout.String() != "stderr write entered" || elapsed < 150*time.Millisecond || elapsed > time.Second {
+					t.Fatalf("blocked logging was not bounded: stdout=%q, elapsed since deadline=%v", stdout.String(), time.Since(deadline))
+				}
+				return
+			}
+			lines := logctxtest.Lines(t, stderr.Bytes())
+			logctxtest.RequireCommon(t, lines, "review")
+			if len(lines) != 1 || lines[0]["msg"] != "stop_requested" || lines[0]["level"] != "WARN" ||
+				lines[0]["reason"] != "completion_deadline" || lines[0]["target"] != "own_process" ||
+				lines[0]["task_arn"] != "arn:aws:ecs:us-east-1:123456789012:task/review/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ||
+				lines[0]["output_saved"] != nil || lines[0]["target_task_arn"] != nil ||
+				strings.Contains(stderr.String(), "PRIVATE_SYNTHETIC_TOKEN") || stdout.Len() != 0 {
+				t.Fatalf("hard exit diagnostics: stdout=%q stderr=%s", stdout.String(), stderr.String())
+			}
+		})
 	}
+}
+
+// Keep the pipe reader open and idle. The child inherits a blocking stderr
+// descriptor with no space for even one byte.
+func fullStderrPipe(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+	fd := int(writer.Fd())
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, chunk := range [][]byte{bytes.Repeat([]byte("x"), 4096), []byte("x")} {
+		for {
+			_, err := syscall.Write(fd, chunk)
+			if errors.Is(err, syscall.EAGAIN) {
+				break
+			}
+			if err != nil && !errors.Is(err, syscall.EINTR) {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		t.Fatal(err)
+	}
+	return reader, writer
 }
 
 type timingBudgetStore struct {

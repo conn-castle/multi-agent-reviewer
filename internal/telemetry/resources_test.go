@@ -19,7 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
-const resourceMetadata = `{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","Family":"mar-codex","Revision":"42","Limits":{"CPU":0.5,"Memory":512}}`
+const resourceMetadata = `{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef","Family":"mar-codex","Revision":"42","Limits":{"CPU":0.5,"Memory":512}}`
 
 func statsJSON(second int, cpu uint64, memory uint64, peak string) string {
 	return fmt.Sprintf(`{"read":"2026-11-16T00:00:%02dZ","cpu_stats":{"cpu_usage":{"total_usage":%d}},"memory_stats":{"usage":%d%s}}`, second, cpu, memory, peak)
@@ -81,7 +81,7 @@ func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 			var logs bytes.Buffer
 			logger := logctx.New(&logs, "review")
 			if startupARN {
-				logger = logger.With(logctx.TaskARN, "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id")
+				logger = logger.With(logctx.TaskARN, "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef")
 			}
 			logger = logger.With("task_type", "CodexReviewTask", "run_id", "abcdefghijklmnop", "provider", "codex", "provider_attempt_id", "codexattempt0001")
 			stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, time.Hour, nil)
@@ -99,7 +99,7 @@ func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 			for key, want := range map[string]any{
 				"msg": "task_resource_usage", "summary_type": "final", "component": "review", "task_type": "CodexReviewTask",
 				"run_id": "abcdefghijklmnop", "provider": "codex", "provider_attempt_id": "codexattempt0001",
-				"task_arn":               "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id",
+				"task_arn":               "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef",
 				"task_definition_family": "mar-codex", "task_definition_revision": "42",
 				"allocated_vcpu": 0.5, "allocated_memory_mib": float64(512),
 				"sample_count": float64(3), "cpu_sample_count": float64(2), "sampled_seconds": float64(30),
@@ -446,7 +446,7 @@ func TestHeartbeatUsesSamplesWithoutWaitingForMetadata(t *testing.T) {
 		line := heartbeat.record(t, sequence)
 		logctxtest.RequireCommon(t, []map[string]any{line}, "review")
 		for key, want := range map[string]any{"memory_bytes": memory, "cpu_percent": cpu, "sequence": float64(sequence),
-			"msg": "heartbeat", "level": "INFO", "task_arn": "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id"} {
+			"msg": "heartbeat", "level": "INFO", "task_arn": "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef"} {
 			if value, exists := line[key]; value != want || exists != (want != nil) {
 				t.Fatalf("%s=%v, want %v: %v", key, value, want, line)
 			}

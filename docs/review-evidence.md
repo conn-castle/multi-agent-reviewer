@@ -503,7 +503,10 @@ text and stored evidence keep the stored projection.
 A code or request identifier from a remote party, such as GitHub, AWS or the
 MAR account service, is written to a log field only when it is
 identifier-shaped (at most 128 letters, digits and `_.:/+-`) and not
-credential-shaped; otherwise the field is absent.
+credential-shaped; otherwise the field is absent. A task ARN from the resource
+sampler's metadata read on a heartbeat, `target_task_arn`, and the `task_arn`
+of `task_killed` are instead written only when they have the canonical
+cluster-qualified ECS task ARN shape, whatever their length.
 
 Where a service failure still supplies an explanation only as text, the
 existing string can remain. This includes AWS Backup's
@@ -561,6 +564,74 @@ as confirmed absence. The finalizer's marker/readback verifies a pinned-head
 publication; repeated finalization must reconcile it rather than post another.
 Detailed event/field contracts are maintained in the boundary implementations,
 [finalizer](../internal/finalize/), and [status sources](../infrastructure/lib/stack.ts).
+
+### Stop requests and killed tasks
+
+`stop_requested` is a Warning for a recognized stop reason. MAR starts its
+write immediately before it sends the first signal to a subprocess, requests
+cancellation of a detached model worker, calls ECS `StopTask`, or makes the
+completion wrapper's hard exit. A timer ending a context, a cooperative return,
+and ordinary post-completion cleanup produce no stop line by themselves. Every
+stop waits at most 200 milliseconds for its log write, so a blocked log stream
+cannot hold a stop. A line still blocked then can be written after the stop or
+not at all. The line's timestamp therefore does not prove that it preceded the
+stop, and a missing line does not prove that no stop was requested. A detached
+worker cancelled while cleaning up a failed turn gets a line only when the
+reason is known at that point. If the reason becomes known later and the cancel
+is retried, the line's write starts before that retry, after the first cancel.
+
+- `reason` identifies the observed bound or action. Child processes can report
+  `native_timeout`, `stage_deadline`, `execution_deadline`,
+  `local_execution_ceiling`, `completion_deadline`, or `task_canceled`. A
+  catalog refresh reports
+  `job_expired` for its job's expiry, and preparation reports
+  `runtime_deadline` when the function runtime's bound ends it before the
+  stage limit. Sign-in stops report `sign_in_ended`, update cleanup reports
+  `workflow_ended`, Antigravity's first stall signal reports `renderer_stall`,
+  and the preparation guard reports `liveness_lost`. The ECS completion
+  wrapper's deadline reports `completion_deadline` for a child process it
+  stops and again for the wrapper's hard exit, with `target` `own_process`.
+- `target` is `native_process`, `own_process`, or `task`. An ECS stop request
+  includes `target_task_arn` when it is a canonical ECS task ARN.
+- `output_saved` is false when the stage's heartbeat counter has observed
+  agent output and the complete output is still uncommitted at the stop. This
+  applies to native review and detached extraction and normalization workers.
+  Other stop sites and invocations without the counter omit the field. Output
+  can still be retained after the stop request.
+
+`task_killed` is written by the `ecs-stopped` Lambda for each delivery whose
+immutable STOPPED receipt it stores or finds already stored, when that event
+establishes that the workload started and was stopped externally or ran out of
+memory. A redelivered event writes the line again, so one kill can produce
+several lines: count kills by distinct `task_arn`, not by lines. A
+user-initiated stop carrying the exact MAR reason for that workflow is a
+Warning. Other qualifying stops are Error. Use `task_arn` to join the record to
+container logs and to `target_task_arn` on an ECS stop request. The receipt
+writer includes its `lambda_request_id`, the screened AWS `stop_code`, and
+numeric `exit_code` when reported. `stopped_reason` can be `workflow_ended` or
+`out_of_memory`. `container_reason` is present only for `out_of_memory`. AWS's
+original reason text is excluded.
+
+The STOPPED writer currently covers workflow-owned review, extraction and
+normalization tasks, including their configured fixture variants. Killed
+preparation, finalization, sign-in and catalog tasks produce no `task_killed`
+line. Widening that coverage requires an infrastructure change. An ordinary
+exit or an exit code such as 137 with a generic reason is ambiguous. Follow
+the existing stage and workflow evidence in those cases. A stop Warning
+records a request, while `task_killed` records evidence of an outcome. A log
+delivery failure can leave a receipt without a corresponding line.
+
+Select the container, STOPPED writer, and relevant lifecycle log groups in
+CloudWatch Logs Insights. Where heartbeat logging is available, the first
+heartbeat in this descending timeline is the last one received for the task.
+
+```text
+fields @timestamp, component, msg, level, task_arn, target_task_arn, reason,
+       output_saved, stop_code, exit_code, stopped_reason, container_reason
+| filter task_arn = "TASK_ARN" or target_task_arn = "TASK_ARN"
+| filter msg in ["stop_requested", "task_killed", "heartbeat"]
+| sort @timestamp desc
+```
 
 ## Fargate CPU and memory usage
 

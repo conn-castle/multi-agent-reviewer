@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -491,3 +492,73 @@ func TestPreparationGuardJoinsCancelledCheck(t *testing.T) {
 
 // The actual SDK resolves these endpoints and attempts a signed HTTP request.
 // A recording transport returns an error, so no external AWS call occurs.
+
+func TestPreparationStopsManagedGitOnLivenessLossOrBound(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("Linux process-group cleanup")
+	}
+	for _, reason := range []string{"liveness_lost", "stage_deadline", "runtime_deadline"} {
+		t.Run(reason, func(t *testing.T) {
+			root := t.TempDir()
+			ready := filepath.Join(root, "git.pid")
+			git := filepath.Join(root, "git")
+			if err := os.WriteFile(git, []byte(`#!/bin/sh
+printf '%s\n' "$$" > "`+ready+`"
+exec /bin/sleep 60
+`), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "fixture-prepare"))
+			defer slog.SetDefault(old)
+			store := &memoryStore{objects: map[string][]byte{}}
+			input := inputFor("abcdefghijklmnop")
+			if reason == "stage_deadline" {
+				input.StageStartedAt = time.Now().Add(-895*time.Second + 2*time.Second)
+			}
+			check := func(ctx context.Context) error {
+				if reason == "liveness_lost" {
+					if _, err := os.Stat(ready); err == nil {
+						return errors.New("PRIVATE_LIVENESS_FAILURE")
+					}
+				}
+				return ctx.Err()
+			}
+			runtime := runtimeContext(t)
+			if reason == "runtime_deadline" {
+				// The function runtime, less its 5s exit reserve, ends before the stage limit.
+				var cancel context.CancelFunc
+				runtime, cancel = context.WithTimeout(runtime, 7*time.Second)
+				defer cancel()
+			}
+			_, err := handlePreparation(runtime, input, "fixture-prepare", t.TempDir(), store, check, func(root string) cloudstage.Host {
+				return cloudstage.Host{PrepareRoot: root}
+			})
+			var response messages.InvokeResponse_Error
+			if !errors.As(err, &response) || response.Type != "PreparationFailed" {
+				t.Fatalf("preparation failure changed: %v", err)
+			}
+			if _, exists := store.objects["runs/abcdefghijklmnop/run-manifest.json"]; exists {
+				t.Fatal("stopped preparation committed a run")
+			}
+			raw, err := os.ReadFile(ready)
+			pid, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil || parseErr != nil || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+				t.Fatalf("Git command was not reaped: pid=%d, read=%v, parse=%v", pid, err, parseErr)
+			}
+			var stops []map[string]any
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == "stop_requested" {
+					stops = append(stops, line)
+				}
+			}
+			if len(stops) != 1 || stops[0]["level"] != "WARN" || stops[0]["reason"] != reason ||
+				stops[0]["target"] != "native_process" || stops[0]["output_saved"] != nil || stops[0]["run_id"] != "abcdefghijklmnop" ||
+				strings.Contains(logs.String(), "PRIVATE_LIVENESS_FAILURE") {
+				t.Fatalf("unexpected preparation stop logs: %v", stops)
+			}
+		})
+	}
+}

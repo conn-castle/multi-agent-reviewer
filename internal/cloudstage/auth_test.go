@@ -25,6 +25,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -678,5 +679,95 @@ func TestFinishAuthTaskClassifiesDeadlineAndSuccess(t *testing.T) {
 	}
 	if _, ok := finished["classification"]; ok {
 		t.Fatalf("successful task logged failure fields: %v", finished)
+	}
+}
+
+type authStopStream struct {
+	mu     sync.Mutex
+	logs   bytes.Buffer
+	marker string
+}
+
+func (w *authStopStream) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if bytes.Contains(p, []byte(`"msg":"stop_requested"`)) {
+		if err := os.WriteFile(w.marker, []byte("logged"), 0600); err != nil {
+			return 0, err
+		}
+	}
+	return w.logs.Write(p)
+}
+
+func TestSignInStopWarningPrecedesTerm(t *testing.T) {
+	for _, provider := range []string{reviewer.Codex, reviewer.Antigravity} {
+		t.Run(provider, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "login")
+			script := `#!/bin/sh
+trap '' HUP
+trap 'if [ -s "$HOME/stop-log" ]; then : > "$HOME/term-after-log"; fi; exit 42' TERM
+: > "$HOME/ready"
+while :; do /bin/sleep 1; done
+`
+			if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			logs := &authStopStream{marker: filepath.Join(root, "stop-log")}
+			old := slog.Default()
+			slog.SetDefault(logctx.New(logs, "auth"))
+			defer slog.SetDefault(old)
+			ctx, cancel := context.WithTimeout(logctx.With(context.Background(), logctx.Provider, provider), 5*time.Second)
+			defer cancel()
+			h, err := authhandoff.New(&authSSM{values: map[string]string{}}, authhandoff.Binding{
+				Provider: provider, AttemptID: "synthetic", HandoffID: "synthetic",
+				CheckpointParameter: "/test/checkpoint", ResponseParameter: "/test/response",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The trap verifies actual signal delivery after the logger has
+			// written. PTY closure can occur before the subprocess is reaped.
+			done := make(chan error, 1)
+			go func() {
+				env := []string{"HOME=" + root, "PATH=/usr/bin:/bin"}
+				if provider == reviewer.Antigravity {
+					done <- runAntigravityAuthProcess(ctx, path, env, h, nil, root, root)
+					return
+				}
+				done <- runDeviceAuth(ctx, provider, path, nil, env, root, nil, h)
+			}()
+			waitFile := func(name string) {
+				t.Helper()
+				deadline := time.Now().Add(3 * time.Second)
+				for {
+					if _, err := os.Stat(filepath.Join(root, name)); err == nil {
+						return
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("sign-in never reached %s", name)
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			waitFile("ready")
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("sign-in cancellation changed: %v", err)
+			}
+			waitFile("term-after-log")
+			logs.mu.Lock()
+			defer logs.mu.Unlock()
+			var stops []map[string]any
+			for _, line := range logctxtest.Lines(t, logs.logs.Bytes()) {
+				if line["msg"] == "stop_requested" {
+					stops = append(stops, line)
+				}
+			}
+			if len(stops) != 1 || stops[0]["level"] != "WARN" || stops[0]["reason"] != "sign_in_ended" ||
+				stops[0]["target"] != "native_process" || stops[0]["provider"] != provider || stops[0]["output_saved"] != nil {
+				t.Fatalf("sign-in stop diagnostics: %v", stops)
+			}
+		})
 	}
 }

@@ -10,11 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 func TestSuccessfulNativeProcessLogsCaptureFailure(t *testing.T) {
@@ -390,5 +393,170 @@ func TestEvidenceUploadFailuresCarryCallerAndBranchCorrelation(t *testing.T) {
 	}
 	if len(operations) < 2 || operations[len(operations)-1] != "index.json" {
 		t.Fatalf("want chunk and index upload failures, got %v: %s", operations, logs.String())
+	}
+}
+
+type stopMarkerStream struct {
+	bytes.Buffer
+	marker string
+}
+
+func (w *stopMarkerStream) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"msg":"stop_requested"`)) {
+		if err := os.WriteFile(w.marker, []byte("logged"), 0600); err != nil {
+			return 0, err
+		}
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestNativeStopWarningPrecedesTermAndLeavesEvidenceIntact(t *testing.T) {
+	for _, reason := range []string{"native_timeout", "stage_deadline", "execution_deadline", "local_execution_ceiling", "task_canceled", ""} {
+		t.Run(reason, func(t *testing.T) {
+			dir := t.TempDir()
+			marker, ready := filepath.Join(dir, "log.ready"), filepath.Join(dir, "child.ready")
+			logs := &stopMarkerStream{marker: marker}
+			previous := slog.Default()
+			slog.SetDefault(logctx.New(logs, "review"))
+			defer slog.SetDefault(previous)
+
+			outer, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancelCause(logctx.With(outer, logctx.RunID, "abcdefghijklmnop"))
+			defer cancel(nil)
+			ctx, _ = stageprogress.With(ctx, true)
+			cause := errors.New("PRIVATE_CAUSE")
+			if reason != "" {
+				ctx = logctx.WithStopCause(ctx, reason, cause)
+			}
+			readySeen := make(chan bool, 1)
+			go func() {
+				tick := time.NewTicker(5 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-outer.Done():
+						readySeen <- false
+						return
+					case <-tick.C:
+						if _, err := os.Stat(ready); err == nil {
+							readySeen <- true
+							cancel(cause)
+							return
+						}
+					}
+				}
+			}()
+			// Write more than a pipe can hold before declaring readiness. The
+			// TERM trap reads the marker written by the actual JSON stream.
+			script := `trap 'if [ -s "$2" ]; then echo TERM-after-warning; exit 42; else exit 43; fi' TERM
+				awk 'BEGIN { for (i=0; i<18000; i++) print "PRIVATE_AGENT_OUTPUT" }'
+				: > "$1"
+				while :; do sleep 1; done`
+			ref := &EvidenceReference{}
+			result, err := (NativeRunner{}).Run(ctx, ProcessSpec{
+				Path: "/bin/sh", Args: []string{"-c", script, "sh", ready, marker},
+				Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Result: ref},
+			})
+			defer result.Zero()
+			if !<-readySeen || !errors.Is(err, context.Canceled) || !ref.Complete {
+				t.Fatalf("termination or evidence changed: err=%v result=%+v ref=%+v", err, result, ref)
+			}
+			if reason == "" {
+				if result.ExitCode != 43 || logs.Len() != 0 {
+					t.Fatalf("unknown cancellation emitted a warning: exit=%d logs=%s", result.ExitCode, logs.String())
+				}
+				return
+			}
+			if result.ExitCode != 42 || !bytes.Contains(result.Stdout, []byte("TERM-after-warning")) {
+				t.Fatalf("TERM preceded logging: exit=%d signal=%v", result.ExitCode, result.Signal)
+			}
+			lines := logctxtest.Lines(t, logs.Bytes())
+			logctxtest.RequireCommon(t, lines, "review")
+			if len(lines) != 1 || lines[0]["msg"] != "stop_requested" || lines[0]["level"] != "WARN" ||
+				lines[0]["reason"] != reason || lines[0]["target"] != "native_process" || lines[0]["output_saved"] != false ||
+				lines[0]["run_id"] != "abcdefghijklmnop" || lines[0]["target_task_arn"] != nil ||
+				strings.Contains(logs.String(), "PRIVATE_") {
+				t.Fatalf("incorrect stop diagnostics: %s", logs.String())
+			}
+		})
+	}
+}
+
+// blockedStopStream holds the stop line's write until the test releases it.
+type blockedStopStream struct {
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (w *blockedStopStream) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"msg":"stop_requested"`)) {
+		w.once.Do(func() { close(w.entered) })
+		<-w.release
+	}
+	return len(p), nil
+}
+
+func TestNativeStopSignalIsNotHeldByBlockedLogStream(t *testing.T) {
+	dir := t.TempDir()
+	ready, term := filepath.Join(dir, "child.ready"), filepath.Join(dir, "child.term")
+	stream := &blockedStopStream{entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(stream.release) }) }
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(stream, "review"))
+	defer slog.SetDefault(previous)
+	defer release()
+
+	outer, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(outer)
+	defer cancel(nil)
+	cause := errors.New("stop")
+	ctx = logctx.WithStopCause(ctx, "task_canceled", cause)
+	type outcome struct {
+		result ProcessResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := (NativeRunner{}).Run(ctx, ProcessSpec{
+			Path: "/bin/sh",
+			Args: []string{"-c", `trap ': > "$2"; exit 42' TERM; : > "$1"; while :; do sleep 1; done`, "sh", ready, term},
+		})
+		done <- outcome{result, err}
+	}()
+	waitForFile := func(path string, limit time.Duration) bool {
+		deadline := time.Now().Add(limit)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				return true
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return false
+	}
+	if !waitForFile(ready, 5*time.Second) {
+		t.Fatal("native child never started")
+	}
+	cancelled := time.Now()
+	cancel(cause)
+	signalled := waitForFile(term, 3*time.Second)
+	elapsed := time.Since(cancelled)
+	select {
+	case <-stream.entered:
+	default:
+		t.Fatal("stop line was never attempted")
+	}
+	// The log attempt is bounded at 200ms; allow scheduling slack, far below
+	// the 3s a stop held by the blocked stream would take.
+	if !signalled || elapsed > time.Second {
+		t.Fatalf("blocked log stream held TERM: signalled=%v after %v", signalled, elapsed)
+	}
+	release()
+	out := <-done
+	defer out.result.Zero()
+	if out.result.ExitCode != 42 || !errors.Is(out.err, context.Canceled) {
+		t.Fatalf("stop outcome changed: exit=%d err=%v", out.result.ExitCode, out.err)
 	}
 }

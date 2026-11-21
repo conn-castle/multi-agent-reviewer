@@ -1,15 +1,18 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +25,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -359,6 +364,10 @@ func TestRunningWorkflowIsLeftAlone(t *testing.T) {
 // Group and tasks in another cluster are never stopped and do not keep the
 // registration open.
 func TestLeftoverTaskOfEndedWorkflowIsStoppedAndAwaited(t *testing.T) {
+	stream := &stopLogStream{}
+	old := slog.Default()
+	slog.SetDefault(logctx.New(stream, "update"))
+	defer slog.SetDefault(old)
 	r := newCloseRig(t)
 	execution := executionNamed("ended")
 	w := r.workflow(t, execution, "launched", "FAILED")
@@ -371,6 +380,11 @@ func TestLeftoverTaskOfEndedWorkflowIsStoppedAndAwaited(t *testing.T) {
 	r.fake.task(bystanders[1], fakeTask{desired: "RUNNING", last: "RUNNING"})
 	r.fake.task(bystanders[2], fakeTask{cluster: "OtherCluster", group: execution, desired: "RUNNING", last: "RUNNING"})
 
+	r.fake.before = func(operation string, _ int) {
+		if operation == "StopTask" && stream.stops.Load() != 1 {
+			t.Error("StopTask was called before its Warning")
+		}
+	}
 	for pass := 1; pass <= 2; pass++ {
 		done, untracked, e := r.a.Drain(r.ctx)
 		if e != nil || done || untracked || !r.open(t, w.ID) {
@@ -380,7 +394,7 @@ func TestLeftoverTaskOfEndedWorkflowIsStoppedAndAwaited(t *testing.T) {
 			t.Fatalf("pass %d: stopped %v, want only %s once", pass, r.fake.stops, leftover)
 		}
 	}
-	if !strings.Contains(r.fake.reasons[leftover], "ended has ended") {
+	if r.fake.reasons[leftover] != "MAR: workflow ended has ended" {
 		t.Fatalf("stop reason %q does not name the ended workflow", r.fake.reasons[leftover])
 	}
 	r.fake.task(leftover, fakeTask{group: execution, desired: "STOPPED", last: "STOPPED"})
@@ -391,6 +405,29 @@ func TestLeftoverTaskOfEndedWorkflowIsStoppedAndAwaited(t *testing.T) {
 	if len(r.fake.stops) != 1 {
 		t.Fatalf("stopped %v; bystanders must never be stopped", r.fake.stops)
 	}
+	var stops []map[string]any
+	for _, line := range logctxtest.Lines(t, stream.Bytes()) {
+		if line["msg"] == "stop_requested" {
+			stops = append(stops, line)
+		}
+	}
+	if len(stops) != 1 || stops[0]["reason"] != "workflow_ended" || stops[0]["target"] != "task" ||
+		stops[0]["level"] != "WARN" || stops[0]["target_task_arn"] != leftover || stops[0]["output_saved"] != nil {
+		t.Fatalf("unexpected stop logs: %v", stops)
+	}
+}
+
+type stopLogStream struct {
+	bytes.Buffer
+	stops atomic.Int32
+}
+
+func (w *stopLogStream) Write(p []byte) (int, error) {
+	n, err := w.Buffer.Write(p)
+	if bytes.Contains(p, []byte(`"msg":"stop_requested"`)) {
+		w.stops.Add(1)
+	}
+	return n, err
 }
 
 // The status is read again immediately before stopping; a workflow that is
@@ -407,6 +444,10 @@ func TestNothingIsStoppedWhenTheWorkflowChangesBeforeTheStop(t *testing.T) {
 		{"redriven and ended again", "FAILED", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			stream := &stopLogStream{}
+			old := slog.Default()
+			slog.SetDefault(logctx.New(stream, "update"))
+			defer slog.SetDefault(old)
 			r := newCloseRig(t)
 			execution := executionNamed("redriven")
 			w := r.workflow(t, execution, "launched", "FAILED")
@@ -417,7 +458,7 @@ func TestNothingIsStoppedWhenTheWorkflowChangesBeforeTheStop(t *testing.T) {
 				}
 			}
 			done, _, e := r.a.Drain(r.ctx)
-			if e != nil || done || !r.open(t, w.ID) || len(r.fake.stops) != 0 || r.fake.count("DescribeExecution") != 2 {
+			if e != nil || done || !r.open(t, w.ID) || len(r.fake.stops) != 0 || r.fake.count("DescribeExecution") != 2 || stream.stops.Load() != 0 {
 				t.Fatalf("Drain=%v,%v; stops=%v reads=%d", done, e, r.fake.stops, r.fake.count("DescribeExecution"))
 			}
 		})

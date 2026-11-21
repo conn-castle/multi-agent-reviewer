@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
@@ -204,7 +206,24 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	if diagnostics != nil {
 		cmd.Stdout, cmd.Stderr = diagnostics.stdout, diagnostics.stderr
 	}
-	attachProcessGroupCancel(cmd, diagnostics)
+	var stopMu sync.Mutex
+	signalled := false
+	stop := func(pid int, sig syscall.Signal, reason string) error {
+		stopMu.Lock()
+		defer stopMu.Unlock()
+		if !signalled && reason != "" {
+			var attrs []slog.Attr
+			if progress != nil && progress.AgentOutputBytes.Load() > 0 {
+				attrs = append(attrs, slog.Bool("output_saved", false))
+			}
+			logctx.StopRequested(ctx, reason, "native_process", attrs...)
+		}
+		signalled = true
+		return syscall.Kill(pid, sig)
+	}
+	attachProcessGroupCancel(cmd, diagnostics, func(pid int) error {
+		return stop(-pid, syscall.SIGTERM, logctx.StopReason(ctx))
+	})
 
 	finishFiles := capture.followDiagnostics(spec.DiagnosticSources)
 	defer finishFiles()
@@ -225,7 +244,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		diagnostics.event("antigravity_stall", map[string]any{"pid": cmd.Process.Pid, "silence_threshold_ms": spec.antigravityStallTimeout.Milliseconds(), "minimum_user_cpu_fraction": 0.8})
 		// SIGQUIT asks the native Go runtime for stacks. Keep file followers alive
 		// while it flushes, then use the existing bounded process-group cleanup.
-		err := syscall.Kill(cmd.Process.Pid, syscall.SIGQUIT)
+		err := stop(cmd.Process.Pid, syscall.SIGQUIT, "renderer_stall")
 		signalDiagnostic(diagnostics, cmd.Process.Pid, syscall.SIGQUIT, err)
 		timer := time.NewTimer(terminateGrace)
 		select {
@@ -294,7 +313,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	return result, &Error{Classification: NativeFailed, Phase: "process", Message: "native process wait failed", Cause: waitErr}
 }
 
-func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics) {
+func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics, terminate func(int) error) {
 	var once sync.Once
 	var cancelErr error
 	cmd.Cancel = func() error {
@@ -303,7 +322,7 @@ func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics) {
 		}
 		pid := cmd.Process.Pid
 		once.Do(func() {
-			cancelErr = syscall.Kill(-pid, syscall.SIGTERM)
+			cancelErr = terminate(pid)
 			signalDiagnostic(diagnostics, pid, syscall.SIGTERM, cancelErr)
 			if errors.Is(cancelErr, syscall.ESRCH) {
 				cancelErr = nil

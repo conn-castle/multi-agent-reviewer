@@ -12,10 +12,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -506,4 +508,21 @@ func TestWriteReportingHeadOmitsUnavailableServiceFields(t *testing.T) {
 	if strings.Contains(fmt.Sprint(records()), "PRIVATE") || strings.Contains(fmt.Sprint(records()), "unavailable") {
 		t.Fatalf("head write failure leaked text or a placeholder: %v", records())
 	}
+}
+
+func TestExecutionContextAttributesLocalCeilingWhenItExpiresFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		original := started.Add(time.Hour + time.Second)
+		ctx, stop, err := ExecutionContext(context.Background(), original.Format(time.RFC3339Nano))
+		defer stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-ctx.Done()
+		if time.Since(started) != time.Hour || context.Cause(ctx) != ErrLocalExecutionCeiling ||
+			logctx.StopReason(ctx) != "local_execution_ceiling" {
+			t.Fatalf("local ceiling changed: elapsed=%v cause=%v reason=%q", time.Since(started), context.Cause(ctx), logctx.StopReason(ctx))
+		}
+	})
 }

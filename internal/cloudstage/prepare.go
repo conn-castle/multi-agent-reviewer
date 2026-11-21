@@ -12,6 +12,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -258,6 +259,11 @@ func preparationContext(ctx context.Context) (context.Context, context.CancelFun
 		cause = ErrExecutionDeadline
 	}
 	bounded, cancel := context.WithDeadlineCause(ctx, deadline, cause)
+	if cause == ErrExecutionDeadline {
+		bounded = logctx.WithStopCause(bounded, "execution_deadline", cause)
+	} else {
+		bounded = logctx.WithStopCause(bounded, "stage_deadline", cause)
+	}
 	if bounded.Err() != nil {
 		cancel()
 		if errors.Is(context.Cause(bounded), ErrExecutionDeadline) {

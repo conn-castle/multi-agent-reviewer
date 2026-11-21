@@ -451,8 +451,8 @@ func runReview(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, reviewer.DefaultTimeout)
+		bounded, cancel := context.WithTimeout(ctx, reviewer.DefaultTimeout)
+		ctx = logctx.WithDeadlineStopReason(bounded, ctx, "native_timeout")
 		defer cancel()
 	}
 
@@ -517,8 +517,8 @@ func runNormalize(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, normalize.DefaultTimeout)
+		bounded, cancel := context.WithTimeout(ctx, normalize.DefaultTimeout)
+		ctx = logctx.WithDeadlineStopReason(bounded, ctx, "native_timeout")
 		defer cancel()
 	}
 
@@ -665,8 +665,12 @@ func attachTaskIdentity(ctx context.Context, identity *taskIdentity) (string, er
 // including the classified stage_failure record, is a JSON log on stderr
 // (installed by main); the error chain itself is never printed.
 func runCloudStage(args []string, identity *taskIdentity) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx := logctx.WithStopReason(signalCtx, "task_canceled", func(_ context.Context, cause error) bool {
+		signalCause := context.Cause(signalCtx)
+		return signalCause != nil && signalCause != context.Canceled && errors.Is(cause, signalCause)
+	})
 	taskARN, taskErr := attachTaskIdentity(ctx, identity)
 	if len(args) < 1 {
 		slog.Error("stage_command_invalid", "reason", "missing_command")

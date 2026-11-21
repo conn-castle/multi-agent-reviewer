@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -17,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 const PollInterval = time.Second
@@ -101,14 +104,23 @@ type Guard struct {
 	cancel  context.CancelCauseFunc
 	done    chan struct{}
 	mu      sync.Mutex
+	parent  context.Context
+	// lost is the failure of the guard's own check, kept only when the parent
+	// was still live both before and after the guard cancelled.
+	lost atomic.Pointer[error]
 }
 
 func Start(ctx context.Context, check func(context.Context) error, interval time.Duration) (*Guard, error) {
 	if check == nil {
 		return nil, failure.New("trusted workflow checker missing")
 	}
-	ctx, cancel := context.WithCancelCause(ctx)
-	g := &Guard{Context: ctx, check: check, cancel: cancel, done: make(chan struct{})}
+	parent := ctx
+	ctx, cancel := context.WithCancelCause(parent)
+	g := &Guard{check: check, cancel: cancel, done: make(chan struct{}), parent: parent}
+	g.Context = logctx.WithStopReason(ctx, "liveness_lost", func(_ context.Context, cause error) bool {
+		lost := g.lost.Load()
+		return lost != nil && errors.Is(cause, *lost)
+	})
 	if err := g.Check(ctx); err != nil {
 		cancel(err)
 		return nil, err
@@ -143,7 +155,17 @@ func (g *Guard) Check(ctx context.Context) error {
 		return context.Cause(ctx)
 	}
 	if err := g.check(ctx); err != nil {
+		// Record before cancelling: a stop site woken by the cancel reads it.
+		live := g.parent.Err() == nil
+		if live {
+			g.lost.Store(&err)
+		}
 		g.cancel(err)
+		if live && g.parent.Err() != nil {
+			// The parent ended around the cancel, so which cause won is
+			// unknown; no reason is better than a wrong one.
+			g.lost.Store(nil)
+		}
 		return err
 	}
 	if g.Context.Err() != nil {

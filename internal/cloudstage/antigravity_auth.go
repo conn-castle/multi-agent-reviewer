@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/creack/pty"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
@@ -56,6 +57,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 		if cmd.Process == nil {
 			return nil
 		}
+		logctx.StopRequested(ctx, "sign_in_ended", "native_process")
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		if errors.Is(err, syscall.ESRCH) {
 			return nil

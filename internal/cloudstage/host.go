@@ -18,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -205,7 +206,8 @@ var errStageDeadline = errors.New("stage deadline exceeded")
 var ErrLocalExecutionCeiling = errors.New("local review execution ceiling exceeded")
 
 func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeoutCause(ctx, limit, errStageDeadline)
+	bounded, cancel := context.WithTimeoutCause(ctx, limit, errStageDeadline)
+	return logctx.WithStopCause(bounded, "stage_deadline", errStageDeadline), cancel
 }
 
 // logEndedDeadline records which bound ended model work, if any: the stage
@@ -259,6 +261,7 @@ func ExecutionContext(ctx context.Context, value string) (context.Context, conte
 	// absolute bound and a local one-hour ceiling; clock skew can only shorten
 	// work, never reject a valid timestamp or grant more time.
 	local, cancelLocal := context.WithTimeoutCause(ctx, time.Hour, ErrLocalExecutionCeiling)
+	local = logctx.WithStopCause(local, "local_execution_ceiling", ErrLocalExecutionCeiling)
 	bounded, cancelExecution := WithExecutionDeadline(local, deadline)
 	cancel := func() { cancelExecution(); cancelLocal() }
 	if !time.Now().Before(deadline) {
@@ -279,7 +282,8 @@ func WithExecutionDeadline(ctx context.Context, deadline time.Time) (context.Con
 		deadline = prior
 	}
 	ctx = context.WithValue(ctx, executionDeadlineKey{}, deadline)
-	return context.WithDeadlineCause(ctx, deadline, ErrExecutionDeadline)
+	bounded, cancel := context.WithDeadlineCause(ctx, deadline, ErrExecutionDeadline)
+	return logctx.WithStopCause(bounded, "execution_deadline", ErrExecutionDeadline), cancel
 }
 
 // ExecutionBound identifies the original cap without confusing it with an

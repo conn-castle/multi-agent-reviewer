@@ -390,6 +390,26 @@ the deployed log delivery and volume.
   500 bytes per Lambda line. An ECS preparation line uses 650 bytes in that
   estimate. Measure billed volume on the installation.
 
+## Stop logging on a disposable installation
+
+Check the production log streams and CloudWatch delivery for the task
+container and the `ecs-stopped` Lambda. Use a disposable workload to observe a
+MAR `StopTask` request, an operator stop, OOM, ordinary nonzero exit, hard
+completion exit and a pre-start image pull failure.
+
+- Match the request and outcome by task ARN. Verify when ECS carries MAR's
+  exact requested reason into EventBridge and which start, exit and reason
+  fields ECS supplies. Compare the screened log fields with the corresponding
+  STOPPED receipts.
+- Check that replay of an accepted event leaves one unchanged receipt and
+  writes the kill line again. Verify Warning for a matching MAR workflow
+  request and Error for an external stop or confirmed OOM. Check that ordinary
+  and pre-start exits produce no kill line.
+- Check coverage for review, extraction and normalization and the absence of
+  kill records for preparation, finalization, sign-in and catalog tasks.
+- Verify delivery under log-stream pressure and check incremental billed bytes.
+  Check OOM alarm delivery when the Error-filter alarm has been deployed.
+
 ## Trigger and admission corpus
 
 Retain independent expected admission/side-effect behavior for real webhook,

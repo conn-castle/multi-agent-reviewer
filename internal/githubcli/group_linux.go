@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,7 +27,8 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, managed bool) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var mu sync.Mutex
 	signalGroup := true
-	kill := func() error {
+	signalled := false
+	kill := func(canceled bool) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if !signalGroup {
@@ -35,6 +37,10 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, managed bool) error {
 		if cmd.Process == nil {
 			return nil
 		}
+		if canceled && !signalled {
+			logctx.StopRequested(ctx, logctx.StopReason(ctx), "native_process")
+		}
+		signalled = true
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		if errors.Is(err, syscall.ESRCH) {
 			return nil
@@ -43,7 +49,7 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, managed bool) error {
 	}
 	var cancellationCause error
 	cmd.Cancel = func() error {
-		err := kill()
+		err := kill(true)
 		if err == nil {
 			mu.Lock()
 			cancellationCause = errors.Join(ctx.Err(), context.Cause(ctx))
@@ -64,7 +70,7 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, managed bool) error {
 	}
 	var cleanup error
 	if waitErr == nil {
-		cleanup = kill()
+		cleanup = kill(false)
 		deadline := time.Now().Add(2 * time.Second)
 		for cleanup == nil {
 			active, err := activeCommandGroup(cmd.Process.Pid)

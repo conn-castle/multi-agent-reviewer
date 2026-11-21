@@ -15,6 +15,8 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -36,7 +38,7 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			previous := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			slog.SetDefault(logctx.New(&logs, "auth"))
 			defer slog.SetDefault(previous)
 			root := t.TempDir()
 			path := filepath.Join(root, "claude")
@@ -112,6 +114,23 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 			}
 			if err == nil && !strings.Contains(logs.String(), `"event":"native_success_observed"`) {
 				t.Fatal("missing native success timing")
+			}
+			stops := 0
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == "stop_requested" {
+					stops++
+					if line["reason"] != "sign_in_ended" || line["target"] != "native_process" || line["level"] != "WARN" ||
+						line["output_saved"] != nil || line["target_task_arn"] != nil {
+						t.Fatalf("unexpected sign-in stop: %v", line)
+					}
+				}
+			}
+			wantStops := 0
+			if strings.HasPrefix(test.exit, "sleep") {
+				wantStops = 1
+			}
+			if stops != wantStops {
+				t.Fatalf("want %d actual sign-in stops, got %d", wantStops, stops)
 			}
 			for _, secret := range []string{approval, token, "synthetic-authorization-code"} {
 				if strings.Contains(logs.String(), secret) {

@@ -259,6 +259,7 @@ func stopAuthTask(parent context.Context, api ECSAPI, cluster, arn string) error
 	if err == nil && state.stopped {
 		return nil
 	}
+	logctx.StopTaskRequested(ctx, "sign_in_ended", arn)
 	_, stopErr := api.StopTask(ctx, &ecs.StopTaskInput{
 		Cluster: aws.String(cluster),
 		Task:    aws.String(arn),

@@ -3,10 +3,16 @@ package reviewer
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 func TestAntigravityStallNeverContinuesOrPublishesPartialReview(t *testing.T) {
@@ -70,17 +76,28 @@ func TestAntigravityStallRequiresContinuousNativeCPUAndSilence(t *testing.T) {
 
 func TestNativeAntigravityStallCapturesAndStopsProcess(t *testing.T) {
 	dir := t.TempDir()
+	marker := filepath.Join(dir, "log.ready")
+	logs := &stopMarkerStream{marker: marker}
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(logs, "review"))
+	defer slog.SetDefault(previous)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
+	ctx, _ = stageprogress.With(ctx, true)
 	// The child acknowledges QUIT but does not exit: bounded cleanup must still
 	// terminate it. This exercises the real process boundary, not a fake runner.
-	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `trap 'echo diagnostic-stack >&2' QUIT; printf partial; while :; do :; done`}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}, antigravityStallTimeout: time.Second})
+	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `trap 'if [ -s "$1" ]; then echo diagnostic-stack >&2; fi' QUIT; printf partial; while :; do :; done`, "sh", marker}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}, antigravityStallTimeout: time.Second})
 	defer result.Zero()
 	if ctx.Err() != nil || err == nil || Classify(err) != NativeFailed || !strings.Contains(err.Error(), "stalled") {
 		t.Fatalf("incorrect outcome: %v context=%v", err, ctx.Err())
 	}
 	if !strings.Contains(string(result.Stderr), "diagnostic-stack") {
 		t.Fatalf("missing diagnostic output: %s", result.Stderr)
+	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 1 || lines[0]["msg"] != "stop_requested" || lines[0]["level"] != "WARN" || lines[0]["reason"] != "renderer_stall" ||
+		lines[0]["target"] != "native_process" || lines[0]["output_saved"] != false || strings.Contains(logs.String(), "diagnostic-stack") {
+		t.Fatalf("renderer stop diagnostics: %s", logs.String())
 	}
 	events := processEvents(t, dir)
 	found := false

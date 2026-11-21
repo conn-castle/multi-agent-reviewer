@@ -1,10 +1,12 @@
 package ecscompletion
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -16,15 +18,23 @@ import (
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
-type memory struct{ objects map[string][]byte }
+type memory struct {
+	objects map[string][]byte
+	putErr  error
+}
 
 func (m *memory) HeadBucket(context.Context, string) error { return nil }
 func (m *memory) PutImmutable(_ context.Context, _, key string, r io.Reader, size int64, sum, _ string) error {
+	if m.putErr != nil {
+		return m.putErr
+	}
 	if _, ok := m.objects[key]; ok {
 		return artifacts.ErrAlreadyExists
 	}
@@ -378,5 +388,162 @@ func TestStoppedWriterRetainsOnlyTrustedImmutableEvidence(t *testing.T) {
 			t.Fatalf("untrusted %s accepted", field)
 		}
 		detail[field] = old
+	}
+}
+
+func TestStoppedWriterLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
+	// A valid ARN for a long cluster name exceeds the 128-byte token screen.
+	const (
+		cluster    = "arn:aws:ecs:us-east-1:123456789012:cluster/review-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		task       = "arn:aws:ecs:us-east-1:123456789012:task/review-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		group      = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-A:review-31"
+		definition = "arn:aws:ecs:us-east-1:123456789012:task-definition/review:1"
+		started    = "2026-11-20T20:56:42Z"
+		stopped    = "2026-11-20T20:57:43Z"
+		secret     = "PRIVATE_SYNTHETIC_TOKEN"
+	)
+	host := func(extra string) string { return `[{"name":"host","lastStatus":"STOPPED"` + extra + `}]` }
+	for _, tt := range []struct {
+		name, code, reason, taskStart, containers string
+		level, stoppedReason, containerReason     string
+		exit                                      any
+	}{
+		{name: "workflow", code: "UserInitiated", reason: "MAR: workflow review-31 has ended", containers: host(`,"exitCode":143`), level: "WARN", stoppedReason: "workflow_ended", exit: float64(143)},
+		{name: "sign-in text on a covered task", code: "UserInitiated", reason: "hosted authentication aborted", containers: host(`,"exitCode":0`), level: "ERROR", exit: float64(0)},
+		{name: "operator", code: "UserInitiated", reason: secret, containers: host(`,"exitCode":0`), level: "ERROR", exit: float64(0)},
+		{name: "MISLEADING prefix", code: "UserInitiated", reason: "MAR: workflow other-review has ended", containers: host(`,"exitCode":137`), level: "ERROR", exit: float64(137)},
+		{name: "workflow marker on platform stop", code: "TerminationNotice", reason: "MAR: workflow review-31 has ended", taskStart: started, containers: host(""), level: "ERROR"},
+		{name: "scheduler", code: "ServiceSchedulerInitiated", taskStart: started, containers: host(`,"exitCode":false,"reason":[true]`), level: "ERROR"},
+		{name: "spot", code: "SpotInterruption", containers: host(`,"startedAt":"` + started + `","exitCode":null`), level: "ERROR"},
+		{name: "OOM container", code: "EssentialContainerExited", containers: host(`,"exitCode":137,"reason":"OutOfMemoryError: ` + secret + `"`), level: "ERROR", containerReason: "out_of_memory", exit: float64(137)},
+		{name: "OOM task", code: "EssentialContainerExited", reason: "container killed due to memory usage", taskStart: started, containers: host(""), level: "ERROR", stoppedReason: "out_of_memory"},
+		{name: "OOM token", code: "EssentialContainerExited", reason: "OutOfMemoryError", taskStart: started, containers: host(""), level: "ERROR", stoppedReason: "out_of_memory"},
+		{name: "generic 137", code: "EssentialContainerExited", reason: "Essential container in task exited", containers: host(`,"exitCode":137,"reason":"OutOfMemoryErrorXYZ"`)},
+		{name: "ordinary nonzero", code: "EssentialContainerExited", containers: host(`,"exitCode":1`)},
+		{name: "pre-start", code: "TaskFailedToStart", taskStart: started, reason: "OutOfMemoryError", containers: host(`,"exitCode":137`)},
+		{name: "start absent", code: "UserInitiated", containers: host(`,"startedAt":null,"exitCode":false`)},
+		{name: "malformed optionals", code: "UserInitiated", taskStart: secret, containers: host(`,"startedAt":12,"exitCode":0.5`)},
+		{name: "malformed containers", code: "UserInitiated", taskStart: started, containers: `{"name":"host"}`},
+		{name: "host running", code: "UserInitiated", taskStart: started, containers: `[{"name":"host","lastStatus":"RUNNING","exitCode":0}]`},
+		{name: "host missing", code: "UserInitiated", taskStart: started, containers: `[{"name":"sidecar","lastStatus":"STOPPED","exitCode":0}]`},
+		{name: "host ambiguous", code: "UserInitiated", taskStart: started, containers: `[{"name":"host","lastStatus":"STOPPED","exitCode":0},{"name":"host"}]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "ecs-stopped"))
+			defer slog.SetDefault(old)
+			store := &memory{objects: map[string][]byte{}}
+			b := Broker{Store: store, Bucket: "test-bucket", Cluster: cluster, ExecutionPrefixes: []string{"arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"}, Definitions: map[string]Definition{definition: {Stage: "review"}}}
+			detail := map[string]any{"clusterArn": cluster, "taskArn": task, "group": group, "taskDefinitionArn": definition, "lastStatus": "STOPPED", "desiredStatus": "STOPPED", "stoppedAt": stopped, "stopCode": tt.code, "startedAt": tt.taskStart, "stoppedReason": tt.reason, "containers": json.RawMessage(tt.containers), "overrides": secret}
+			event := map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": detail}
+			ctx := context.Background()
+			// A valid-looking kill in another namespace must not write or log.
+			detail["clusterArn"] = "wrong"
+			untrusted, _ := json.Marshal(event)
+			if err := b.RetainStopped(ctx, untrusted); err == nil || err.Error() != "ECS stop event outside trusted namespace" || len(store.objects) != 0 || logs.Len() != 0 {
+				t.Fatalf("untrusted receipt: err=%v logs=%s", err, logs.String())
+			}
+			detail["clusterArn"] = cluster
+			raw, err := json.Marshal(event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			denied := errors.New("PRIVATE_WRITE_FAILURE")
+			store.putErr = denied
+			if err := b.RetainStopped(ctx, raw); !errors.Is(err, denied) || !strings.HasSuffix(err.Error(), "upload could not be reconciled") ||
+				len(store.objects) != 0 || strings.Contains(logs.String(), `"msg":"task_killed"`) {
+				t.Fatalf("failed receipt wrote kill or changed error: %v, logs=%s", err, logs.String())
+			}
+			store.putErr = nil
+			for range 2 {
+				if err := b.RetainStopped(ctx, raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := `{"version":"ecs-stopped.v1","cluster_arn":"` + cluster + `","task_arn":"` + task + `","group":"` + group + `","task_definition_arn":"` + definition + `","stopped_at":"` + stopped + `","stop_code":"` + tt.code + `"}`
+			if got := string(store.objects[taskproof.Key(task)]); got != want || len(store.objects) != 1 {
+				t.Fatalf("immutable receipt changed: %s", got)
+			}
+			var killed []map[string]any
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == "task_killed" {
+					killed = append(killed, line)
+				}
+			}
+			if strings.Contains(logs.String(), secret) || strings.Contains(logs.String(), "MAR: workflow") {
+				t.Fatalf("unscreened event text: %s", logs.String())
+			}
+			if tt.level == "" {
+				if len(killed) != 0 {
+					t.Fatalf("unexpected kill: %v", killed)
+				}
+				return
+			}
+			logctxtest.RequireCommon(t, killed, "ecs-stopped")
+			// No deduplication: each accepted delivery writes the line.
+			if len(killed) != 2 {
+				t.Fatalf("want one kill per accepted delivery, got %v", killed)
+			}
+			for _, line := range killed {
+				if line["task_arn"] != task || line["stop_code"] != tt.code || line["level"] != tt.level || line["exit_code"] != tt.exit {
+					t.Fatalf("incorrect kill fields: %v", line)
+				}
+				for key, want := range map[string]string{"stopped_reason": tt.stoppedReason, "container_reason": tt.containerReason} {
+					if got, present := line[key]; (want != "" && got != want) || (want == "" && present) {
+						t.Fatalf("incorrect %s: %v", key, line)
+					}
+				}
+			}
+			// A conflicting delivery retains the original integrity error and no kill.
+			logs.Reset()
+			detail["stoppedAt"] = started
+			conflict, _ := json.Marshal(event)
+			if err := b.RetainStopped(ctx, conflict); !errors.Is(err, artifacts.ErrIntegrity) || strings.Contains(logs.String(), `"msg":"task_killed"`) || string(store.objects[taskproof.Key(task)]) != want {
+				t.Fatalf("conflicting STOPPED receipt: err=%v logs=%s", err, logs.String())
+			}
+		})
+	}
+}
+
+// The receipt holds no kill details, so a later delivery that carries them
+// must still be evaluated after an earlier one created the receipt.
+func TestStoppedWriterLogsKillFromLaterDeliveryOfExistingReceipt(t *testing.T) {
+	const (
+		cluster    = "arn:aws:ecs:us-east-1:123456789012:cluster/review"
+		task       = "arn:aws:ecs:us-east-1:123456789012:task/review/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		definition = "arn:aws:ecs:us-east-1:123456789012:task-definition/review:1"
+	)
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "ecs-stopped"))
+	defer slog.SetDefault(old)
+	store := &memory{objects: map[string][]byte{}}
+	b := Broker{Store: store, Bucket: "test-bucket", Cluster: cluster, ExecutionPrefixes: []string{"arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"}, Definitions: map[string]Definition{definition: {Stage: "review"}}}
+	delivery := func(container string) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": map[string]any{
+			"clusterArn": cluster, "taskArn": task, "group": "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-A:review-31",
+			"taskDefinitionArn": definition, "lastStatus": "STOPPED", "desiredStatus": "STOPPED", "stoppedAt": "2026-11-20T20:57:43Z",
+			"stopCode": "SpotInterruption", "containers": json.RawMessage(container)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if err := b.RetainStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED"}]`)); err != nil || len(store.objects) != 1 || logs.Len() != 0 {
+		t.Fatalf("first delivery without kill details: err=%v objects=%d logs=%s", err, len(store.objects), logs.String())
+	}
+	if err := b.RetainStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED","exitCode":137}]`)); err != nil {
+		t.Fatal(err)
+	}
+	var lines []map[string]any
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "task_killed" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || lines[0]["level"] != "ERROR" || lines[0]["task_arn"] != task ||
+		lines[0]["stop_code"] != "SpotInterruption" || lines[0]["exit_code"] != float64(137) {
+		t.Fatalf("later qualifying delivery was not reported: %s", logs.String())
 	}
 }

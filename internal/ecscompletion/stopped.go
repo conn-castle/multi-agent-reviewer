@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
@@ -56,5 +58,107 @@ func (b Broker) RetainStopped(ctx context.Context, raw json.RawMessage) error {
 	if !known {
 		return errors.New("ECS stop event task definition unrecognized")
 	}
-	return taskproof.Write(maintenance.WithParent(ctx, e.Group), b.Store, b.Bucket, taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: e.Cluster, Task: e.Task, Group: e.Group, Definition: e.Definition, StoppedAt: e.StoppedAt, StopCode: e.StopCode})
+	receipt := taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: e.Cluster, Task: e.Task, Group: e.Group, Definition: e.Definition, StoppedAt: e.StoppedAt, StopCode: e.StopCode}
+	ctx = maintenance.WithParent(ctx, e.Group)
+	if err := taskproof.Write(ctx, b.Store, b.Bucket, receipt); err != nil {
+		return err
+	}
+	// Every accepted delivery is evaluated, so a redelivered event writes the
+	// line again rather than a kill going unreported.
+	logKilledTask(ctx, raw, receipt)
+	return nil
+}
+
+func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.Stopped) {
+	if receipt.StopCode == "TaskFailedToStart" {
+		return
+	}
+	type container struct {
+		Name      string          `json:"name"`
+		Last      string          `json:"lastStatus"`
+		StartedAt json.RawMessage `json:"startedAt"`
+		ExitCode  json.RawMessage `json:"exitCode"`
+		Reason    string          `json:"reason"`
+	}
+	var event struct {
+		Detail struct {
+			StartedAt     json.RawMessage `json:"startedAt"`
+			StoppedReason string          `json:"stoppedReason"`
+			Containers    []container     `json:"containers"`
+		} `json:"detail"`
+	}
+	// The receipt has already accepted this event. A malformed optional field
+	// only removes that fact from the diagnosis.
+	_ = json.Unmarshal(raw, &event)
+	detail := event.Detail
+	var host *container
+	for i := range detail.Containers {
+		if detail.Containers[i].Name == "host" {
+			if host != nil {
+				return
+			}
+			host = &detail.Containers[i]
+		}
+	}
+	if host == nil || host.Last != "STOPPED" {
+		return
+	}
+	var exitCode *int
+	if json.Unmarshal(host.ExitCode, &exitCode) != nil {
+		exitCode = nil
+	}
+	if exitCode == nil && !validStart(host.StartedAt) && !validStart(detail.StartedAt) {
+		return
+	}
+
+	level := slog.LevelError
+	var stoppedReason, containerReason string
+	switch receipt.StopCode {
+	case "UserInitiated":
+		name := receipt.Group[strings.LastIndexByte(receipt.Group, ':')+1:]
+		if detail.StoppedReason == "MAR: workflow "+name+" has ended" {
+			level, stoppedReason = slog.LevelWarn, "workflow_ended"
+		}
+	case "ServiceSchedulerInitiated", "SpotInterruption", "TerminationNotice":
+		// The stop code provides independent evidence of an external stop.
+	case "EssentialContainerExited":
+		if outOfMemory(detail.StoppedReason) {
+			stoppedReason = "out_of_memory"
+		}
+		if outOfMemory(host.Reason) {
+			containerReason = "out_of_memory"
+		}
+		if stoppedReason == "" && containerReason == "" {
+			return
+		}
+	default:
+		return
+	}
+	var attrs []slog.Attr
+	if code := logctx.Token(receipt.StopCode); code != "" {
+		attrs = append(attrs, slog.String("stop_code", code))
+	}
+	if task := logctx.ECSTaskARN(receipt.Task); task != "" {
+		attrs = append(attrs, slog.String(logctx.TaskARN, task))
+	}
+	if exitCode != nil {
+		attrs = append(attrs, slog.Int("exit_code", *exitCode))
+	}
+	if stoppedReason != "" {
+		attrs = append(attrs, slog.String("stopped_reason", stoppedReason))
+	}
+	if containerReason != "" {
+		attrs = append(attrs, slog.String("container_reason", containerReason))
+	}
+	slog.LogAttrs(ctx, level, "task_killed", attrs...)
+}
+
+func validStart(raw json.RawMessage) bool {
+	var started time.Time
+	return json.Unmarshal(raw, &started) == nil && !started.IsZero()
+}
+
+func outOfMemory(reason string) bool {
+	return reason == "OutOfMemoryError" || strings.HasPrefix(reason, "OutOfMemoryError:") ||
+		reason == "container killed due to memory usage"
 }

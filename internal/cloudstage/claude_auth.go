@@ -3,6 +3,7 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"io"
 	"os"
@@ -77,6 +78,7 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 		if cmd.Process == nil {
 			return nil
 		}
+		logctx.StopRequested(ctx, "sign_in_ended", "native_process")
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		if errors.Is(err, syscall.ESRCH) {
 			return nil

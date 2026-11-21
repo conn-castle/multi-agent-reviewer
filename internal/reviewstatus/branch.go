@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
-	"regexp"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -322,14 +321,12 @@ func (r Reporter) deriveExtraction(ctx context.Context, bucket string, run stage
 	return state, nil
 }
 
-var ecsTaskARN = regexp.MustCompile(`^arn:aws[a-z-]*:ecs:[a-z0-9-]+:\d{12}:task/[A-Za-z0-9_-]+/[A-Za-z0-9]+$`)
-
 // causeTaskARN retains only a well-formed ECS task ARN from a JSON task cause.
 func causeTaskARN(cause string) string {
 	var task struct {
 		TaskARN string `json:"TaskArn"`
 	}
-	if json.Unmarshal([]byte(cause), &task) != nil || !ecsTaskARN.MatchString(task.TaskARN) {
+	if json.Unmarshal([]byte(cause), &task) != nil || logctx.ECSTaskARN(task.TaskARN) == "" {
 		return ""
 	}
 	return task.TaskARN

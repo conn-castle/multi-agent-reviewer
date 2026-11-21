@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -29,7 +30,8 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		return classified(provider, "request", InvalidRequest, "nil context")
 	}
 	// One original hard limit covers both processes, integrity checks and wait.
-	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	bounded, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	ctx = logctx.WithDeadlineStopReason(bounded, ctx, "native_timeout")
 	defer cancel()
 	if err := validateRequest(provider, req); err != nil {
 		return err

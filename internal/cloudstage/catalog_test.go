@@ -1,12 +1,18 @@
 package cloudstage
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 type catalogFixtureStore struct {
@@ -97,5 +103,36 @@ func TestCatalogWorkerChecksClaimAndConnectionBeforeCredentials(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCatalogJobExpiryStopsDiscoveryProcess(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "catalog"))
+	defer slog.SetDefault(old)
+	job := modelcatalog.Job{Provider: "codex", Connection: modelcatalog.ConnectionHash("original"), Expires: time.Now().Add(2 * time.Second).Unix()}
+	store := &catalogFixtureStore{current: modelcatalog.Catalog{Pending: &job}, connection: "original"}
+	var native reviewer.ProcessResult
+	_, err := refreshCatalog(context.Background(), job, store, func(ctx context.Context) (modelcatalog.Choices, error) {
+		var err error
+		native, err = (reviewer.NativeRunner{}).Run(ctx, reviewer.ProcessSpec{
+			Path: "/bin/sh", Args: []string{"-c", `trap 'exit 42' TERM; while :; do sleep 1; done`},
+		})
+		return modelcatalog.Choices{}, err
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || store.completions != 1 || store.reason != "discovery_failed" ||
+		store.result != nil || native.ExitCode != 42 {
+		t.Fatalf("deadline outcome changed: err=%v native exit=%d store=%+v", err, native.ExitCode, store)
+	}
+	var stops []map[string]any
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "stop_requested" {
+			stops = append(stops, line)
+		}
+	}
+	if len(stops) != 1 || stops[0]["reason"] != "job_expired" || stops[0]["target"] != "native_process" ||
+		stops[0]["level"] != "WARN" || stops[0]["output_saved"] != nil {
+		t.Fatalf("catalog stop diagnostics: %v", stops)
 	}
 }

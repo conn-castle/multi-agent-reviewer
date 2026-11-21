@@ -22,14 +22,15 @@ func originalContext(ctx context.Context, input preparationInput) (context.Conte
 }
 
 // Select only stage/reserve limits against the already-selected execution cap.
-// Preparation reserves time for workspace and diagnostic cleanup.
-func stageDeadline(ctx context.Context, runtime, entered time.Time, limit, stageReserve time.Duration) (time.Time, error) {
+// Preparation reserves time for workspace and diagnostic cleanup. The stop
+// reason names the bound that applied.
+func stageDeadline(ctx context.Context, runtime, entered time.Time, limit, stageReserve time.Duration) (time.Time, string, error) {
 	effective, _ := ctx.Deadline()
-	cause := error(context.DeadlineExceeded)
+	cause, reason := error(context.DeadlineExceeded), "runtime_deadline"
 	if original, _ := cloudstage.ExecutionBound(ctx); original.Equal(effective) {
-		cause = cloudstage.ErrExecutionDeadline
+		cause, reason = cloudstage.ErrExecutionDeadline, "execution_deadline"
 	} else if effective.Before(runtime) {
-		cause = cloudstage.ErrLocalExecutionCeiling
+		cause, reason = cloudstage.ErrLocalExecutionCeiling, "local_execution_ceiling"
 	}
 	deadline := effective.Add(-5 * time.Second)
 	stage := entered.Add(limit)
@@ -37,7 +38,7 @@ func stageDeadline(ctx context.Context, runtime, entered time.Time, limit, stage
 		stage = local
 	}
 	if stage = stage.Add(-stageReserve); stage.Before(deadline) {
-		deadline, cause = stage, context.DeadlineExceeded
+		deadline, cause, reason = stage, context.DeadlineExceeded, "stage_deadline"
 	}
-	return deadline, cause
+	return deadline, reason, cause
 }

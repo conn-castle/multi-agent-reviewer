@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +13,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 // agentLayerVersion is the only release the offline normalizer may run.
@@ -23,12 +26,13 @@ const agentLayerVersion = "1.3.0"
 // dispatchConversation uses Agent Layer's released CLI protocol. Agent Layer,
 // not MAR, owns the vendor session identifier and continuation command.
 type dispatchConversation struct {
-	agent      string
-	spec       reviewer.ProcessSpec
-	sequence   *reviewer.ProcessSequence
-	handle     string
-	invocation string
-	stopped    bool
+	agent           string
+	spec            reviewer.ProcessSpec
+	sequence        *reviewer.ProcessSequence
+	handle          string
+	invocation      string
+	stopped         bool
+	cancelRequested bool
 	// previous is the prior turn's invocation; empty for the starting turn.
 	previous string
 	// providerSession is the vendor session Agent Layer recorded for the
@@ -103,6 +107,7 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 	oldHandle, oldInvocation := d.handle, d.invocation
 	// A new turn must never inherit the previous turn's stop proof/evidence.
 	d.invocation, d.stopped, d.previous, d.turnProviderSession = "", false, oldInvocation, ""
+	d.cancelRequested = false
 	// Start/continue publication must finish even when the caller cancels, so
 	// MAR receives the invocation capability needed to stop a detached worker.
 	launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -201,7 +206,7 @@ func (d *dispatchConversation) recoverLaunch(ctx context.Context, prior map[stri
 	return observation, err
 }
 
-func (d *dispatchConversation) close() error {
+func (d *dispatchConversation) close(workCtx context.Context) error {
 	if d.invocation == "" || d.stopped {
 		return nil
 	}
@@ -211,6 +216,16 @@ func (d *dispatchConversation) close() error {
 	if inspectErr == nil && d.matches(observation) && observation.Stopped {
 		d.stopped = true
 		return nil
+	}
+	// Read the reason after inspect: the work can end while it runs. Mark the
+	// turn only once a line is attempted, so a later close can still write it.
+	if reason := logctx.StopReason(workCtx); !d.cancelRequested && reason != "" {
+		d.cancelRequested = true
+		var attrs []slog.Attr
+		if progress := stageprogress.From(workCtx); progress != nil && progress.AgentOutputBytes.Load() > 0 {
+			attrs = append(attrs, slog.Bool("output_saved", false))
+		}
+		logctx.StopRequested(workCtx, reason, "native_process", attrs...)
 	}
 	observation, err := d.command(ctx, "cancel", d.invocation)
 	if err != nil {

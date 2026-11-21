@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1099,4 +1100,73 @@ func exitStderr(err error) []byte {
 		return exit.Stderr
 	}
 	return nil
+}
+
+func TestCloudStageStopsChildAtSignalOrOriginalDeadline(t *testing.T) {
+	const helper = "MAR_TEST_CHILD_STOP_READY"
+	if ready := os.Getenv(helper); ready != "" {
+		cloudStages["fixture"] = func(ctx context.Context, _ []byte, _ cloudstage.Host) (cloudstage.Outcome, error) {
+			result, err := (reviewer.NativeRunner{}).Run(ctx, reviewer.ProcessSpec{
+				Path: "/bin/sh",
+				Args: []string{"-c", `trap 'exit 42' TERM; : > "$1"; while :; do sleep 1; done`, "sh", ready},
+			})
+			return cloudstage.Outcome{Stage: "fixture", Status: "fixture_failed", ExitCode: &result.ExitCode}, err
+		}
+		os.Args = []string{os.Args[0], "cloud-stage", "fixture"}
+		main()
+		return
+	}
+	for _, reason := range []string{"task_canceled", "execution_deadline"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			ready := filepath.Join(t.TempDir(), "child.ready")
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCloudStageStopsChildAtSignalOrOriginalDeadline$")
+			deadline := time.Now().Add(time.Minute)
+			if reason == "execution_deadline" {
+				deadline = time.Now().Add(2 * time.Second)
+			}
+			cmd.Env = append(os.Environ(), helper+"="+ready, `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`,
+				"MAR_LIFECYCLE_TABLE=", "ECS_CONTAINER_METADATA_URI_V4=", "MAR_EXECUTION_DEADLINE="+deadline.Format(time.RFC3339Nano),
+				ecscompletion.TokenEnv+"=", ecscompletion.BrokerEnv+"=")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if reason == "task_canceled" {
+				ticker := time.NewTicker(5 * time.Millisecond)
+				defer ticker.Stop()
+				readyDeadline := time.Now().Add(4 * time.Second)
+				for {
+					if _, err := os.Stat(ready); err == nil {
+						if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+							t.Error(err)
+						}
+						break
+					}
+					if time.Now().After(readyDeadline) {
+						t.Error("native child never started")
+						cancel()
+						break
+					}
+					<-ticker.C
+				}
+			}
+			var exit *exec.ExitError
+			if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 1 || ctx.Err() != nil {
+				t.Fatalf("stage did not preserve its failure exit: %v, stderr=%s", err, &stderr)
+			}
+			var outcome cloudstage.Outcome
+			if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil || outcome.Status != "fixture_failed" ||
+				outcome.ExitCode == nil || *outcome.ExitCode != 42 {
+				t.Fatalf("child did not exit from TERM or changed outcome: %v, %s", err, &stdout)
+			}
+			stop := findRecord(t, logctxtest.Lines(t, stderr.Bytes()), "stop_requested")
+			if stop["component"] != "fixture" || stop["level"] != "WARN" || stop["reason"] != reason ||
+				stop["target"] != "native_process" || stop["output_saved"] != nil || stop["target_task_arn"] != nil {
+				t.Fatalf("wrong stop diagnostics: %v", stop)
+			}
+		})
+	}
 }

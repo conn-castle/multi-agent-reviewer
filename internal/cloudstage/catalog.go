@@ -58,7 +58,8 @@ type catalogStore interface {
 
 func refreshCatalog(ctx context.Context, job modelcatalog.Job, store catalogStore, discover func(context.Context) (modelcatalog.Choices, error)) (Outcome, error) {
 	deadline := time.Unix(job.Expires, 0)
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+	bounded, cancel := context.WithDeadline(ctx, deadline)
+	ctx = logctx.WithDeadlineStopReason(bounded, ctx, "job_expired")
 	defer cancel()
 	current, err := store.Load(ctx, job.Provider)
 	if err != nil {
