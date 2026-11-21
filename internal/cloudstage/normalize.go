@@ -29,13 +29,13 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	fromStoredInput := req.StoredInput != nil
 	ctx = telemetry.Local(ctx, "normalize", req.RunID)
 	ctx = logctx.With(ctx, "normalization_attempt_id", req.NormalizationAttemptID)
-	storePhase := telemetry.Start(ctx, "open_store")
+	storePhase := telemetry.StartStage(ctx, "open_store")
 	store, err := host.loadStore(ctx)
 	storePhase(err)
 	if err != nil {
 		return uncommittedNormalize(req.Agent, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
-	hydratePhase := telemetry.Start(ctx, "hydrate_input")
+	hydratePhase := telemetry.StartStage(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	hydratePhase(err)
 	if err != nil {
@@ -46,7 +46,10 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	ctx, cancel = withStageTimeout(ctx, normalize.DefaultTimeout)
 	defer cancel()
 	prefix, _ := artifacts.NormalizationPrefix(req.RunID, req.NormalizationAttemptID)
-	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
+	ctx, trace, err := func() (context.Context, *telemetry.Trace, error) {
+		defer telemetry.MarkPart(ctx, "initialize_durable_timing")()
+		return telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
+	}()
 	if err != nil {
 		out, failure := uncommittedNormalize(req.Agent, reviewer.LaunchFailed, reviewer.FailureMessage(err))
 		out.DiagnosticsIncomplete = true
@@ -68,7 +71,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		return Outcome{Status: StatusFinalizerFailed, Classification: string(reviewer.Classify(err))}, err
 	}
 	defer cleanup()
-	phase := telemetry.Start(ctx, "group_extractions")
+	phase := telemetry.StartStage(ctx, "group_extractions")
 	result := stage.ExecuteGrouping(ctx, stage.GroupingRequest{
 		Agent:                  req.Agent,
 		BeforeCommit:           reviewer.TerminateContainerNative,

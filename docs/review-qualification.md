@@ -362,6 +362,34 @@ new top-level input before qualifying it. Do not delete
 evidence automatically or describe results from an older candidate as current.
 The script does not automatically clean up containers or test data.
 
+## Heartbeat and preparation logs on a live installation
+
+On an authorized disposable installation, use a normal review, a slow review
+with a detached extraction, a retry or failure, and a full-hour case to verify
+the deployed log delivery and volume.
+
+- In CloudWatch, check that the container writes its first INFO `heartbeat`
+  promptly after startup and attempts another once a minute while the command
+  lives. Record each task's lifetime and compare the last heartbeat sequence
+  with the task's observed exit. Record startup omissions and delivery gaps.
+- Compare live `memory_bytes` and `cpu_percent` with ECS metadata observations
+  and the existing cumulative `task_resource_usage` summaries. Confirm that
+  `part` follows the stage's top-level timing records, or names `finalize` and
+  normalization's `initialize_durable_timing` where those have none, and that
+  the agent-output count grows during native review and detached extraction.
+  Check that evidence retention and stdout outcomes still match the stage's
+  existing contract.
+- Verify successful normal Lambda preparation, ECS fallback, and fixture
+  preparation emit INFO `preparation_completion` after their respective
+  commits. Check the reported scope against the manifest, and exercise failed
+  commits and replay. Use the run and invocation or task IDs to correlate the
+  log with the stored result.
+- Record the count and ingested bytes of both added event types. For planning,
+  10 starts and 17 task-minutes estimate 27 heartbeats and one Lambda
+  preparation line, about 15.35 KB in total at 550 bytes per heartbeat and
+  500 bytes per Lambda line. An ECS preparation line uses 650 bytes in that
+  estimate. Measure billed volume on the installation.
+
 ## Trigger and admission corpus
 
 Retain independent expected admission/side-effect behavior for real webhook,

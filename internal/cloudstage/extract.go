@@ -20,9 +20,9 @@ import (
 // extraction manifest, or exits nonzero so orchestration records the failure.
 func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer func() { describeStage(ctx, "extract", raw, &outcome, &retErr) }()
-	ctx = telemetry.Local(ctx, "extract", stageRunID(raw))
+	ctx = telemetry.Local(ctx, "extract", StageRunID(raw))
 	host = host.defaults()
-	phase := telemetry.Start(ctx, "decode_request")
+	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodeExtract(raw)
 	phase(err)
 	if err != nil {
@@ -35,7 +35,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	ctx = logctx.With(ctx, "normalization_attempt_id", req.NormalizationAttemptID)
 	ctx, cancel := withStageTimeout(ctx, normalize.DefaultTimeout)
 	defer cancel()
-	phase = telemetry.Start(ctx, "open_store")
+	phase = telemetry.StartStage(ctx, "open_store")
 	store, err := host.loadStore(ctx)
 	phase(err)
 	if err != nil {
@@ -45,7 +45,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return uncommittedExtract(req, reviewer.InvalidRequest, "invalid extraction identity")
 	}
-	phase = telemetry.Start(ctx, "initialize_durable_timing")
+	phase = telemetry.StartStage(ctx, "initialize_durable_timing")
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
 	phase(err)
 	if err != nil {
@@ -55,7 +55,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	}
 	defer finishStageTrace(ctx, &outcome, &retErr, trace)
 	started := host.Now()
-	phase = telemetry.Start(ctx, "check_native_outcome")
+	phase = telemetry.StartStage(ctx, "check_native_outcome")
 	loaded, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, []stage.ProviderAttemptIdentity{{Provider: req.Provider, AttemptID: req.ProviderAttemptID, ReviewerID: req.ReviewerID}})
 	phase(err)
 	// An unverifiable provider attempt is not a native failure: preparation
@@ -64,7 +64,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		slog.InfoContext(ctx, "extraction_skipped", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "status", manifests.ExtractionSkippedNativeFailure)
 		return Outcome{Status: StatusNoop, Provider: req.Provider, Classification: string(manifests.ExtractionSkippedNativeFailure)}, nil
 	}
-	phase = telemetry.Start(ctx, "prepare_extraction")
+	phase = telemetry.StartStage(ctx, "prepare_extraction")
 	work, err := stage.PrepareExtraction(ctx, store, req.Bucket, id)
 	phase(err)
 	if err != nil {
@@ -81,7 +81,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, err)
 	}
 	defer cleanup()
-	phase = telemetry.Start(ctx, "extract_source")
+	phase = telemetry.StartStage(ctx, "extract_source")
 	result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, WorkDir: workDir, RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID}, work.Source)
 	phase(runErr)
 	logEndedDeadline(ctx, "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
@@ -92,7 +92,7 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 	if err := reviewer.TerminateContainerNative(); err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
-	phase := telemetry.Start(ctx, "commit_extraction")
+	phase := telemetry.StartStage(ctx, "commit_extraction")
 	committed := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: store, Now: host.Now, Work: work, Started: started, Result: result, RunErr: runErr})
 	var commitErr error
 	if !stage.ExtractionCommitted(committed) {

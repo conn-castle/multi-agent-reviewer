@@ -37,18 +37,18 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("original_budget", err)
 	}
-	ctx = telemetry.Local(ctx, "prepare", stageRunID(raw))
+	ctx = telemetry.Local(ctx, "prepare", StageRunID(raw))
 	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
 	defer func() {
 		if retErr != nil {
 			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
-				logEndedDeadline(ctx, "run_id", stageRunID(raw), "phase", outcome.Phase)
+				logEndedDeadline(ctx, "run_id", StageRunID(raw), "phase", outcome.Phase)
 			}
 		}
 	}()
 	host = host.defaults()
-	phase := telemetry.Start(ctx, "decode_request")
+	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodePrepare(raw)
 	err = preparationOperationError(ctx, err)
 	phase(err)
@@ -56,21 +56,21 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return preparationFailed("decode_request", err)
 	}
 	fromStoredInput := req.StoredInput != nil
-	phase = telemetry.Start(ctx, "validate_repository")
+	phase = telemetry.StartStage(ctx, "validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("validate_repository", err)
 	}
-	phase = telemetry.Start(ctx, "load_artifact_store")
+	phase = telemetry.StartStage(ctx, "load_artifact_store")
 	store, err := host.loadStore(ctx)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("load_artifact_store", err)
 	}
-	phase = telemetry.Start(ctx, "initialize_durable_timing")
+	phase = telemetry.StartStage(ctx, "initialize_durable_timing")
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/preparation/timing")
 	err = preparationOperationError(ctx, err)
 	phase(err)
@@ -78,14 +78,14 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return Outcome{Status: StatusFinalizerFailed, Phase: "initialize_durable_timing", DiagnosticsIncomplete: true}, err
 	}
 	defer func() { finishStageTrace(ctx, &outcome, &retErr, trace) }()
-	phase = telemetry.Start(ctx, "acquire_github_credentials")
+	phase = telemetry.StartStage(ctx, "acquire_github_credentials")
 	token, err := host.mintToken(ctx, owner, name, false)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("acquire_github_credentials", err)
 	}
-	phase = telemetry.Start(ctx, "write_github_credentials")
+	phase = telemetry.StartStage(ctx, "write_github_credentials")
 	var deps prepare.Deps
 	if host.TokenRunner != nil {
 		deps.Run = host.TokenRunner(token)
@@ -97,7 +97,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("write_github_credentials", err)
 	}
-	phase = telemetry.Start(ctx, "load_execution_input")
+	phase = telemetry.StartStage(ctx, "load_execution_input")
 	err = req.hydrate(ctx, store)
 	err = preparationOperationError(ctx, err)
 	phase(err)
@@ -105,14 +105,14 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return preparationFailed("load_execution_input", err)
 	}
 	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
-	phase = telemetry.Start(ctx, "verify_admission")
+	phase = telemetry.StartStage(ctx, "verify_admission")
 	handoff, err := loadAdmission(ctx, store, req)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("verify_admission", err)
 	}
-	phase = telemetry.Start(ctx, "create_workspace")
+	phase = telemetry.StartStage(ctx, "create_workspace")
 	root := host.PrepareRoot
 	workDir, err := createPrepareWorkDir(root)
 	err = preparationOperationError(ctx, err)
@@ -120,7 +120,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
 	}
-	phase = telemetry.Start(ctx, "prepare_snapshot")
+	phase = telemetry.StartStage(ctx, "prepare_snapshot")
 	prepared, err := host.Prepare(ctx, prepare.Request{
 		RepositoryID: handoff.RepositoryID,
 		Admission:    &handoff.Admission,
@@ -137,7 +137,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("prepare_snapshot", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
-	phase = telemetry.Start(ctx, "upload_snapshot")
+	phase = telemetry.StartStage(ctx, "upload_snapshot")
 	if err = host.checkAlive(ctx); err == nil {
 		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
 	}
@@ -146,7 +146,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("upload_snapshot", err)
 	}
-	phase = telemetry.Start(ctx, "write_preparation_result")
+	phase = telemetry.StartStage(ctx, "write_preparation_result")
 	if err = host.checkAlive(ctx); err == nil {
 		err = writePreparationResult(ctx, store, req, false)
 	}
@@ -155,8 +155,22 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("write_preparation_result", err)
 	}
+	logPreparationCompletion(ctx, prepared.Manifest.ReviewRange)
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	return out, nil
+}
+
+func logPreparationCompletion(ctx context.Context, reviewRange *prepare.ReviewRange) {
+	attrs := []any{"status", StatusRecorded}
+	if reviewRange != nil {
+		switch reviewRange.Scope {
+		case "full":
+			attrs = append(attrs, "review_range", "full")
+		case "incremental":
+			attrs = append(attrs, "review_range", "incremental")
+		}
+	}
+	slog.InfoContext(ctx, "preparation_completion", attrs...)
 }
 
 // writeReportingHead retains the admitted head for reporting. A retained head

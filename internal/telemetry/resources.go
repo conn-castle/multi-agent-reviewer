@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 // StartTaskResources measures the workload container (including native children).
@@ -24,7 +25,7 @@ import (
 // AWS v4 /stats uses Docker's cumulative Linux CPU nanoseconds and read time:
 // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-examples.html
 // https://docs.docker.com/reference/api/engine/version/v1.51.yaml
-func StartTaskResources(attrs ...any) func() {
+func StartTaskResources(ctx context.Context, attrs ...any) func() {
 	logger := slog.Default().With("task_type", os.Getenv("MAR_TASK_TYPE"), "stage_agent", os.Getenv("MAR_STAGE_AGENT"))
 	logger = logger.With(attrs...)
 	endpoint, err := taskMetadataEndpoint()
@@ -36,8 +37,13 @@ func StartTaskResources(attrs ...any) func() {
 		logger.Info("task_resource_usage_unavailable", "reason", "metadata_endpoint_unavailable")
 		return func() {}
 	}
-	return startTaskResources(endpoint, taskMetadataClient(), logger, 10*time.Second, 5*time.Minute)
+	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, 5*time.Minute, stageprogress.From(ctx))
 }
+
+const taskResourceInterval = 10 * time.Second
+
+// taskResourceFreshness bounds the age of a usable heartbeat observation.
+const taskResourceFreshness = 2 * taskResourceInterval
 
 type resourceTask struct {
 	TaskARN, Family, Revision string
@@ -62,6 +68,7 @@ type resourceStats struct {
 }
 
 type resourceUsage struct {
+	progress          *stageprogress.Progress
 	task              resourceTask
 	previous          *resourceStats
 	samples, errors   int
@@ -96,15 +103,26 @@ func (u *resourceUsage) add(s resourceStats) error {
 		u.peakWorkingSet = max(u.peakWorkingSet, *s.Memory.Usage-*inactive)
 		u.workingSetSamples++
 	}
+	var cpuPercent *float64
 	if p := u.previous; p != nil && *s.CPU.Usage.Total >= *p.CPU.Usage.Total {
 		elapsed := s.Read.Sub(p.Read)
 		delta := float64(*s.CPU.Usage.Total - *p.CPU.Usage.Total)
-		u.cpu = append(u.cpu, delta/float64(elapsed)/u.task.Limits.CPU)
+		fraction := delta / float64(elapsed) / u.task.Limits.CPU
+		u.cpu = append(u.cpu, fraction)
+		if u.progress != nil {
+			percent := math.Round(fraction*1000) / 10
+			if !math.IsNaN(percent) && !math.IsInf(percent, 0) {
+				cpuPercent = &percent
+			}
+		}
 		u.cpuNanos += delta
 		u.observed += elapsed
 	}
 	// A counter reset establishes a new baseline; never invent utilization.
 	u.previous = &s
+	if u.progress != nil {
+		u.progress.Resources.Store(&stageprogress.ResourceSample{Accepted: time.Now(), MemoryBytes: *s.Memory.Usage, CPUPercent: cpuPercent})
+	}
 	return nil
 }
 
@@ -143,14 +161,14 @@ func (u *resourceUsage) emit(logger *slog.Logger, started time.Time, final bool)
 
 // One goroutine owns the accumulator. The returned function is safe to defer on
 // success, classified failure, cancellation and panic, and safe to call twice.
-func startTaskResources(endpoint string, client *http.Client, logger *slog.Logger, interval, reportInterval time.Duration) func() {
+func startTaskResources(endpoint string, client *http.Client, logger *slog.Logger, interval, reportInterval time.Duration, progress *stageprogress.Progress) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	started := time.Now()
 	go func() {
 		defer close(done)
 		defer client.CloseIdleConnections()
-		var usage resourceUsage
+		usage := resourceUsage{progress: progress}
 		warned := false
 		unavailable := func(reason string) {
 			usage.errors++
@@ -174,6 +192,11 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 					return
 				}
 				usage.task = task
+				if progress != nil {
+					if arn := logctx.Token(task.TaskARN); arn != "" {
+						progress.TaskARN.Store(&arn)
+					}
+				}
 			}
 			var stats resourceStats
 			if err := resourceRead(readCtx, client, strings.TrimSuffix(endpoint, "/task")+"/stats", &stats); err != nil {

@@ -328,8 +328,54 @@ it, except the resource sampler's lines (`task_resource_usage` and
 `task_resource_usage_unavailable`), which use the logger captured at startup:
 they carry the ARN when the startup read succeeded, and otherwise only
 `task_resource_usage` carries it, from the sampler's own metadata read when
-that finds it. Lambda startup records and messages
-bridged from the Lambda runtime library may carry only the common fields.
+that finds it. A heartbeat can use the sampler's task ARN after a failed
+startup read. Lambda startup records and messages bridged from the Lambda
+runtime library may carry only the common fields.
+
+Recognized container stages write an INFO `heartbeat` at startup, after the task
+identity and request reads, then every 60 seconds while the command is alive.
+This includes time spent in cleanup and trusted completion. `sequence` starts
+at 1 for each task and advances per scheduled attempt. Join with other task
+records by `task_arn`, or find the run's heartbeats by `run_id` when available.
+A stage attaches `generation` after checking stored recovery input. A missing
+sequence or final heartbeat does not identify the cause of an exit.
+
+`part` names the active top-level stage timing span. Finalization's main work
+and normalization's durable-timing setup have no such span, so heartbeats name
+them `finalize` and `initialize_durable_timing` without adding timing records
+or lines. `part` is absent between these and for sign-in and catalog tasks.
+`agent_output_bytes` is the number of bytes of agent output MAR has read so
+far in this step, and it only grows. Review counts the stdout and stderr MAR
+reads from the native process, including continuation output. Extraction and
+normalization count the provider stdout and stderr that the existing follower
+reads from each turn's detached worker. The count is absent before any output
+has been read and for steps without an agent. For detached workers it is a
+lower bound: output MAR could not read is not in it, such as a file removed
+before it was opened, a capture gap, output past an evidence limit, or a worker
+still writing after a failed turn. A count that has stopped growing means
+either the agent is quiet or MAR cannot see its output.
+
+Preparation writes INFO `preparation_completion` with `status=recorded` after
+its verified result-marker write succeeds in Lambda or in the ECS fallback.
+It adds `review_range=full` or `incremental` when that scope is present in the
+manifest. Fixture preparation writes the event after its run snapshot is
+committed and omits the range. The event marks that preparation committed its
+result. A later liveness check in Lambda or completion delivery in ECS can
+still fail the invocation; that failure writes its own `invocation_failed` or
+`stage_completion_failed` line. Failed commits and replays emit no completion
+line. A replay can repair a missing marker, but the verified write can also
+succeed by reconciling an existing identical marker. Join the event by `run_id`
+and use `lambda_request_id` or `task_arn` to locate the invocation.
+
+In the task log groups, use the task ARN to find the last heartbeat and any
+resource summaries or stage failure for an interrupted task.
+
+```sql
+fields @timestamp, msg, sequence, part, memory_bytes, cpu_percent, agent_output_bytes, reason
+| filter task_arn = "<task-arn>"
+| filter msg in ["heartbeat", "task_resource_usage", "stage_failure"]
+| sort @timestamp desc
+```
 
 Older records use top-level `stage` and provider `attempt_id` until they
 expire. Older request records use `request_id` where current records use
@@ -535,6 +581,16 @@ stage. `task_resource_usage_unavailable` is logged once (INFO for absent/local
 metadata, WARN for read/format failures); unavailable measurements are omitted,
 never replaced by zero. `sample_error_count` counts failed reads. Repeated cached
 samples are ignored; CPU counter resets establish a new baseline.
+
+A heartbeat's `memory_bytes` is raw `memory_stats.usage` from the latest
+accepted sample, including cache. `cpu_percent` is the latest interval's
+percentage of allocated CPU, rounded to one decimal. The heartbeat reads
+cached observations without polling metadata. The startup line normally has
+neither field. CPU needs a valid interval and is absent after a counter reset
+until a new interval completes. Repeated timestamps and invalid reads do not
+refresh the cached sample. Both fields are omitted when the task's clock shows
+the sampler accepted the sample more than 20 seconds earlier. Measured zero
+appears as zero.
 
 CPU fractions use the difference in cumulative Linux `cpu_usage.total_usage`
 (nanoseconds) divided by successive metadata `read` timestamps and allocated

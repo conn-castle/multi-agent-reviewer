@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 type key struct{}
@@ -123,6 +124,32 @@ func With(ctx context.Context, store artifacts.Store, bucket, prefix string) (co
 func Start(ctx context.Context, name string) func(error) {
 	finish := StartRequest(ctx, Event{Name: name})
 	return func(err error) { finish(Event{}, err) }
+}
+
+// StartStage observes an existing, stage-authored top-level timing span.
+// Subordinate timing spans use Start or StartRequest and cannot replace it.
+func StartStage(ctx context.Context, name string) func(error) {
+	progress := stageprogress.From(ctx)
+	if progress == nil {
+		return Start(ctx, name)
+	}
+	progress.Part.Store(&name)
+	finish := Start(ctx, name)
+	return func(err error) {
+		progress.Part.CompareAndSwap(&name, nil)
+		finish(err)
+	}
+}
+
+// MarkPart names stage work in heartbeats only. It records no timing span,
+// stored timing or log line, so it suits work no stage span covers.
+func MarkPart(ctx context.Context, name string) func() {
+	progress := stageprogress.From(ctx)
+	if progress == nil {
+		return func() {}
+	}
+	progress.Part.Store(&name)
+	return func() { progress.Part.CompareAndSwap(&name, nil) }
 }
 
 // StartRequest accepts only caller-projected safe metadata, never raw command

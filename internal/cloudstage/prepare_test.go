@@ -22,6 +22,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -195,6 +196,13 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 			t.Fatalf("snapshot object %s was not uploaded", name)
 		}
 	}
+	completion := onlyRecord(t, records(), "preparation_completion")
+	if completion["level"] != "INFO" || completion["run_id"] != "abcdefghijklmnop" || completion["status"] != "recorded" {
+		t.Fatalf("preparation completion = %v", completion)
+	}
+	if _, ok := completion["review_range"]; ok {
+		t.Fatalf("absent scope was logged: %v", completion)
+	}
 	if got := string(store.objects["runs/abcdefghijklmnop/preparation.json"]); got != `{"duplicate_head":false,"review_limit_reached":false}` {
 		t.Fatalf("preparation result=%q", got)
 	}
@@ -276,6 +284,11 @@ func TestPrepareReportsSpecificFailures(t *testing.T) {
 			if record["phase"] != tc.phase || record["message"] != tc.message || record["run_id"] != "abcdefghijklmnop" {
 				t.Fatalf("stage_failure=%v", record)
 			}
+			for _, line := range records() {
+				if line["msg"] == "preparation_completion" {
+					t.Fatalf("failed preparation logged completion: %v", line)
+				}
+			}
 			if strings.Contains(fmt.Sprint(records()), "PRIVATE_TOKEN") {
 				t.Fatal("GitHub response text escaped")
 			}
@@ -301,5 +314,88 @@ func TestPrepareStageDeadlineIsNamed(t *testing.T) {
 	record := onlyRecord(t, records(), "stage_deadline_ended_work")
 	if record["level"] != "ERROR" || record["deadline"] != "stage_deadline" || record["phase"] != "acquire_github_credentials" || record["run_id"] != "abcdefghijklmnop" {
 		t.Fatalf("deadline record=%v", record)
+	}
+}
+
+type preparationMarkerStore struct {
+	*admissionStore
+	beforeMarker func()
+}
+
+func (s preparationMarkerStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
+	if key == "runs/abcdefghijklmnop/preparation.json" {
+		s.beforeMarker()
+	}
+	return s.admissionStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
+}
+
+func TestPreparationCompletionAfterMarkerWithKnownScope(t *testing.T) {
+	for _, scope := range []string{"full", "incremental", "private unknown scope"} {
+		t.Run(scope, func(t *testing.T) {
+			usePrepareWorkRoot(t)
+			records := captureStageLogs(t)
+			objects := map[string][]byte{}
+			raw := storeAdmission(t, objects, nil)
+			store := preparationMarkerStore{&admissionStore{memStore: memStore{objects: objects}}, func() {
+				for _, line := range records() {
+					if line["msg"] == "preparation_completion" {
+						t.Fatalf("completion preceded marker write: %v", line)
+					}
+				}
+			}}
+			var manifestBytes []byte
+			snapshot := func(ctx context.Context, req prepare.Request, deps prepare.Deps) (prepare.Result, error) {
+				p, err := stubSnapshot(ctx, req, deps)
+				if err != nil {
+					return p, err
+				}
+				p.Manifest.Repository = prepare.RepositoryIdentity{ID: req.RepositoryID, Owner: req.Owner, Name: req.Name}
+				p.Manifest.PullRequest = req.PullNumber
+				p.Manifest.SelectedReviewers = req.ReviewerIDs
+				p.Manifest.Admission = req.Admission
+				p.Manifest.HeadCommit, p.Manifest.BaseCommit = req.Admission.Head, req.Admission.Base
+				p.Manifest.MergeBaseCommit = req.Admission.Base
+				p.Manifest.PreparedAt = time.Now().UTC().Format(time.RFC3339)
+				p.Manifest.ReviewRange = &prepare.ReviewRange{Scope: scope, BaseCommit: req.Admission.Base, Reason: "PRIVATE_SCOPE_REASON"}
+				p.ManifestBytes, err = json.Marshal(p.Manifest)
+				p.ManifestSize, p.ManifestSHA256 = artifacts.HashBytes(p.ManifestBytes)
+				manifestBytes = p.ManifestBytes
+				return p, err
+			}
+			ctx := logctx.With(t.Context(), logctx.LambdaRequestID, "preparation-test-invocation")
+			out, err := Prepare(ctx, raw, Host{Store: store, Mint: mintedToken, Prepare: snapshot})
+			const markerKey = "runs/abcdefghijklmnop/preparation.json"
+			const expectedMarker = `{"duplicate_head":false,"review_limit_reached":false}`
+			if err != nil || out.Status != "recorded" || string(objects[markerKey]) != expectedMarker ||
+				!bytes.Equal(objects["runs/abcdefghijklmnop/run-manifest.json"], manifestBytes) {
+				t.Fatalf("outcome=%+v error=%v marker=%q", out, err, objects[markerKey])
+			}
+			line := onlyRecord(t, records(), "preparation_completion")
+			if line["lambda_request_id"] != "preparation-test-invocation" || line["level"] != "INFO" || line["status"] != "recorded" || line["run_id"] != "abcdefghijklmnop" {
+				t.Fatalf("preparation completion = %v", line)
+			}
+			if value, exists := line["review_range"]; scope == "private unknown scope" && exists || scope != "private unknown scope" && value != scope {
+				t.Fatalf("review_range = %v for scope %q: %v", value, scope, line)
+			}
+			if strings.Contains(fmt.Sprint(line), "PRIVATE_SCOPE_REASON") {
+				t.Fatalf("manifest reason appeared in completion: %v", line)
+			}
+
+			if scope == "full" {
+				for _, hasMarker := range []bool{false, true} {
+					replayObjects := make(map[string][]byte, len(objects))
+					for key, data := range objects {
+						if key != markerKey || hasMarker {
+							replayObjects[key] = data
+						}
+					}
+					replay := &admissionStore{memStore: memStore{objects: replayObjects}}
+					if ok, err := ReplayPreparation(ctx, raw, Host{Store: replay}); err != nil || !ok || string(replayObjects[markerKey]) != expectedMarker {
+						t.Fatalf("replay (existing marker %v): matched=%t error=%v marker=%q", hasMarker, ok, err, replayObjects[markerKey])
+					}
+					onlyRecord(t, records(), "preparation_completion")
+				}
+			}
+		})
 	}
 }

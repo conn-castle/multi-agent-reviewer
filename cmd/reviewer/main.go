@@ -39,6 +39,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 func main() { os.Exit(runMain(telemetry.TaskARN)) }
@@ -59,7 +60,7 @@ func runMain(readTaskARN func(context.Context) (string, error)) int {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		attachTaskIdentity(ctx, identity)
-		defer telemetry.StartTaskResources()()
+		defer telemetry.StartTaskResources(ctx)()
 		ctx, cancel := lifecycle.SQLDeadline(ctx)
 		defer cancel()
 		cfg, e := awsbody.LoadConfig(ctx)
@@ -672,7 +673,21 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 		return 2
 	}
 	raw, err := cloudstage.RequestFromEnv()
-	defer telemetry.StartTaskResources(cloudstage.StageLogAttrs(raw)...)()
+	run, recognized := cloudStages[args[0]]
+	var progress *stageprogress.Progress
+	if recognized {
+		ctx, progress = stageprogress.With(ctx, args[0] == "review")
+	}
+	defer telemetry.StartTaskResources(ctx, cloudstage.StageLogAttrs(raw)...)()
+	if recognized {
+		ticks, stopTicks := newHeartbeatTicker()
+		defer stopTicks()
+		done := make(chan struct{})
+		defer close(done)
+		heartbeatCtx := logctx.With(ctx, logctx.RunID, cloudstage.StageRunID(raw))
+		telemetry.LogHeartbeat(heartbeatCtx, progress, 1)
+		go runHeartbeat(heartbeatCtx, progress, ticks, done)
+	}
 	if err != nil {
 		slog.Error("stage_request_invalid", failureAttrs(err)...)
 		return 2
@@ -713,8 +728,7 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 		return 1
 	}
 	defer finishCompletion()
-	run, ok := cloudStages[args[0]]
-	if !ok {
+	if !recognized {
 		slog.Error("stage_command_invalid", "reason", "unknown_command")
 		return 2
 	}

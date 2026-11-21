@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 // ProcessSequence retains one immutable evidence index across related native
@@ -91,7 +93,7 @@ func (s *ProcessSequence) SnapshotReader(name string, source io.Reader) error {
 // child-created artifact directories can be pinned lazily. The caller checks
 // required artifacts using launch evidence.
 func (s *ProcessSequence) FollowOptionalFiles(root string, paths []string) func() {
-	return s.followOptionalFiles(root, paths, false)
+	return s.followOptionalFiles(root, paths, false, nil)
 }
 
 // FollowDispatchCaptures follows Agent Layer's three optional provider captures.
@@ -101,16 +103,23 @@ func (s *ProcessSequence) FollowDispatchCaptures(root, runRelative string) func(
 	for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
 		paths = append(paths, filepath.Join(runRelative, name))
 	}
-	return s.followOptionalFiles(root, paths, true)
+	var progress *stageprogress.Progress
+	if s.capture != nil {
+		progress = stageprogress.From(s.capture.ctx)
+	}
+	return s.followOptionalFiles(root, paths, true, progress)
 }
 
-func (s *ProcessSequence) followOptionalFiles(root string, paths []string, allowEmptyRecreation bool) func() {
+func (s *ProcessSequence) followOptionalFiles(root string, paths []string, allowEmptyRecreation bool, progress *stageprogress.Progress) func() {
 	sources := make([]DiagnosticSource, len(paths))
 	for i, path := range paths {
 		sources[i] = DiagnosticSource{Root: root, Path: path}
 		sources[i].Stream = fmt.Sprintf("diagnostic-%d", i+1)
 		sources[i].Optional = true
 		sources[i].AllowEmptyRecreation = allowEmptyRecreation
+		if progress != nil && (filepath.Base(path) == "provider.stdout" || filepath.Base(path) == "provider.stderr") {
+			sources[i].dispatchOutput = progress
+		}
 	}
 	return s.capture.followDiagnostics(sources)
 }

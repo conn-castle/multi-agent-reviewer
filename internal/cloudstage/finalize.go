@@ -21,8 +21,8 @@ import (
 func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer func() { describeStage(ctx, "finalize", raw, &outcome, &retErr) }()
 	host = host.defaults()
-	ctx = telemetry.Local(ctx, "finalize", stageRunID(raw))
-	phase := telemetry.Start(ctx, "decode_request")
+	ctx = telemetry.Local(ctx, "finalize", StageRunID(raw))
+	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodeFinalize(raw)
 	phase(err)
 	if err != nil {
@@ -35,20 +35,20 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, finalize.DefaultTimeout)
 	defer cancel()
-	phase = telemetry.Start(ctx, "open_store")
+	phase = telemetry.StartStage(ctx, "open_store")
 	store, err := host.loadStore(ctx)
 	phase(err)
 	if err != nil {
 		return finalizerFailed("open_store", err)
 	}
-	phase = telemetry.Start(ctx, "hydrate_input")
+	phase = telemetry.StartStage(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	phase(err)
 	if err != nil {
 		return finalizerFailed("hydrate_input", err)
 	}
 	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
-	phase = telemetry.Start(ctx, "initialize_durable_timing")
+	phase = telemetry.StartStage(ctx, "initialize_durable_timing")
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/finalization/timing")
 	phase(err)
 	if err != nil {
@@ -57,7 +57,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 		return out, failed
 	}
 	defer finishStageTrace(ctx, &outcome, &retErr, trace)
-	phase = telemetry.Start(ctx, "resolve_finalization_artifacts")
+	phase = telemetry.StartStage(ctx, "resolve_finalization_artifacts")
 	finalReq, err := RequestFromExactKeys(ctx, store, req)
 	phase(err)
 	if err != nil {
@@ -65,7 +65,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	}
 	dbURL := postgres.URLFromEnv()
 	if dbURL == "" {
-		phase = telemetry.Start(ctx, "database_credentials")
+		phase = telemetry.StartStage(ctx, "database_credentials")
 		secretURL, secretErr := postgres.URLFromSecretEnv()
 		phase(secretErr)
 		if secretErr != nil {
@@ -73,7 +73,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 		}
 		dbURL = secretURL
 	}
-	phase = telemetry.Start(ctx, "database_connect_resume")
+	phase = telemetry.StartStage(ctx, "database_connect_resume")
 	db, err := postgres.OpenWithResume(ctx, dbURL, slog.Default())
 	phase(err)
 	if err != nil {
@@ -84,27 +84,30 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	if req.SkipGitHub {
 		publisher = skipPublisher{runID: req.RunID}
 	} else {
-		phase = telemetry.Start(ctx, "read_run_manifest")
+		phase = telemetry.StartStage(ctx, "read_run_manifest")
 		run, runErr := readRunManifest(ctx, store, req.Bucket, finalReq)
 		phase(runErr)
 		if runErr != nil {
 			return finalizerFailed("read_run_manifest", runErr)
 		}
 		var mintErr error
-		phase = telemetry.Start(ctx, "prepare_publisher")
+		phase = telemetry.StartStage(ctx, "prepare_publisher")
 		publisher, mintErr = publicationPublisher(ctx, host, store, req.Bucket, run, finalReq)
 		phase(mintErr)
 		if mintErr != nil {
 			return finalizerFailed("prepare_publisher", mintErr)
 		}
 	}
-	phase = telemetry.Start(ctx, "lifecycle_write_check_client")
+	phase = telemetry.StartStage(ctx, "lifecycle_write_check_client")
 	authorize, err := host.writeCheck(ctx)
 	phase(err)
 	if err != nil {
 		return finalizerFailed("lifecycle_write_check_client", err)
 	}
-	result, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now, AuthorizeWrite: authorize})
+	result, err := func() (finalize.Result, error) {
+		defer telemetry.MarkPart(ctx, "finalize")()
+		return finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now, AuthorizeWrite: authorize})
+	}()
 	return finalizationOutcome(result, err)
 }
 

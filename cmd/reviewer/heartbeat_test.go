@@ -1,0 +1,292 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+)
+
+type heartbeatLines chan []byte
+
+func (w heartbeatLines) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"msg":"heartbeat"`)) {
+		w <- bytes.Clone(p)
+	}
+	return len(p), nil
+}
+
+func awaitHeartbeatTest[T any](t *testing.T, from <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-from:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stage or heartbeat")
+		var zero T
+		return zero
+	}
+}
+
+func heartbeatStage(t *testing.T, stage string, run func(context.Context, []byte, cloudstage.Host) (cloudstage.Outcome, error)) (chan time.Time, <-chan []byte, <-chan struct{}) {
+	t.Helper()
+	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop","unknown":"PRIVATE_REQUEST_BODY"}`)
+	t.Setenv("MAR_LIFECYCLE_TABLE", "")
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	t.Setenv("MAR_EXECUTION_DEADLINE", time.Now().Add(time.Minute).Format(time.RFC3339Nano))
+	t.Setenv("MAR_ECS_COMPLETION_TOKEN", "")
+	oldRun, oldTicker, oldLogger := cloudStages[stage], newHeartbeatTicker, slog.Default()
+	lines, ticks, stopped := make(heartbeatLines, 10), make(chan time.Time, 10), make(chan struct{})
+	cloudStages[stage] = run
+	newHeartbeatTicker = func() (<-chan time.Time, func()) { return ticks, func() { close(stopped) } }
+	slog.SetDefault(logctx.New(lines, stage))
+	t.Cleanup(func() {
+		cloudStages[stage], newHeartbeatTicker = oldRun, oldTicker
+		slog.SetDefault(oldLogger)
+	})
+	return ticks, lines, stopped
+}
+
+func heartbeatRecord(t *testing.T, raw []byte, component string, sequence int, part string) map[string]any {
+	t.Helper()
+	lines := logctxtest.Lines(t, raw)
+	logctxtest.RequireCommon(t, lines, component)
+	r := lines[0]
+	if len(lines) != 1 || r["msg"] != "heartbeat" || r["level"] != "INFO" || r["sequence"] != float64(sequence) || r["run_id"] != "abcdefghijklmnop" {
+		t.Fatalf("heartbeat %d = %s", sequence, raw)
+	}
+	got, present := r["part"]
+	if part == "" && present || part != "" && got != part {
+		t.Fatalf("part = %v, want %q: %s", got, part, raw)
+	}
+	return r
+}
+
+func TestCloudStageHeartbeatTracksLiveReviewAndStops(t *testing.T) {
+	ready, advance, result := make(chan struct{}, 3), make(chan struct{}), make(chan int, 1)
+	defer close(advance)
+	arnPrefix := "arn:aws:ecs:us-east-1:123456789012:task/"
+	taskARN := arnPrefix + strings.Repeat("a", 128-len(arnPrefix)-33) + "/" + strings.Repeat("b", 32)
+	ticks, lines, stopped := heartbeatStage(t, "review", func(ctx context.Context, _ []byte, _ cloudstage.Host) (cloudstage.Outcome, error) {
+		ctx = telemetry.Local(ctx, "review", "abcdefghijklmnop")
+		finish := telemetry.StartStage(ctx, "native_review")
+		for i := range 2 {
+			native, err := (reviewer.NativeRunner{}).Run(ctx, reviewer.ProcessSpec{
+				Path: "/bin/sh", Args: []string{"-c", "printf 12345; printf 678 >&2"}, Limit: 4,
+			})
+			if reviewer.Classify(err) != reviewer.InvalidOutput || native.ExitCode != 0 || string(native.Stdout) != "1234" || string(native.Stderr) != "678" {
+				t.Errorf("native delivery changed: %+v %v", native, err)
+			}
+			child := telemetry.Start(ctx, "child_timing")
+			if i == 0 {
+				// Supply the largest integer widths and a rounded fractional
+				// CPU sample through the same live record as actual output.
+				cpu := 100.1
+				stageprogress.From(ctx).Resources.Store(&stageprogress.ResourceSample{Accepted: time.Now(), MemoryBytes: ^uint64(0), CPUPercent: &cpu})
+			}
+			ready <- struct{}{}
+			<-advance
+			child(nil)
+		}
+		finish(nil)
+		ready <- struct{}{}
+		<-advance
+		return cloudstage.Outcome{Status: cloudstage.StatusRecorded}, nil
+	})
+	dir := t.TempDir()
+	out, err := os.Create(filepath.Join(dir, "out.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStdout := os.Stdout
+	os.Stdout = out
+	defer func() { os.Stdout = oldStdout; out.Close() }()
+	go func() {
+		result <- runCloudStage([]string{"review"}, &taskIdentity{read: func(context.Context) (string, error) { return taskARN, nil }})
+	}()
+	r := heartbeatRecord(t, awaitHeartbeatTest(t, lines), "review", 1, "")
+	if r["task_arn"] != taskARN || r["agent_output_bytes"] != nil || r["memory_bytes"] != nil || r["cpu_percent"] != nil {
+		t.Fatalf("startup observations: %v", r)
+	}
+	for i := range 3 {
+		awaitHeartbeatTest(t, ready)
+		ticks <- time.Now()
+		part := "native_review"
+		if i == 2 {
+			part = ""
+		}
+		raw := awaitHeartbeatTest(t, lines)
+		r = heartbeatRecord(t, raw, "review", i+2, part)
+		if n := len(raw); n > 550 {
+			t.Fatalf("heartbeat exceeds 550 bytes (%d): %s", n, raw)
+		} else if i == 0 {
+			t.Logf("heartbeat with a 128-byte task ARN and live fields: %d bytes", n)
+		}
+		if r["task_arn"] != taskARN || r["agent_output_bytes"] != float64(min(i+1, 2)*8) || r["memory_bytes"] != float64(^uint64(0)) || r["cpu_percent"] != 100.1 ||
+			bytes.Contains(raw, []byte("PRIVATE_REQUEST_BODY")) {
+			t.Fatalf("live observations: %v", r)
+		}
+		advance <- struct{}{}
+	}
+	if code := awaitHeartbeatTest(t, result); code != 0 {
+		t.Fatalf("stage exit = %d", code)
+	}
+	outcome, err := os.ReadFile(out.Name())
+	if err != nil || !bytes.Equal(outcome, cloudstage.EncodeOutcome(cloudstage.Outcome{Status: cloudstage.StatusRecorded})) {
+		t.Fatalf("stage outcome = %q, %v", outcome, err)
+	}
+	awaitHeartbeatTest(t, stopped)
+	ticks <- time.Now()
+	select {
+	case raw := <-lines:
+		t.Fatalf("heartbeat after return: %s", raw)
+	case <-time.After(25 * time.Millisecond):
+	}
+}
+
+func TestCloudStageHeartbeatTracksOnlyDetachedProviderOutput(t *testing.T) {
+	for _, stage := range []string{"extract", "normalize"} {
+		t.Run(stage, func(t *testing.T) {
+			root, evidence := t.TempDir(), t.TempDir()
+			ready, advance, result := make(chan struct{}), make(chan struct{}), make(chan int, 1)
+			defer close(advance)
+			var sequence *reviewer.ProcessSequence
+			steps := []func(){
+				// Agent Layer control output is not agent output.
+				func() {},
+				func() {
+					for _, turn := range []string{"first", "second"} {
+						sequence.FollowDispatchCaptures(root, turn)()
+					}
+				},
+				// The follower cannot read a symlinked stdout, and evidence
+				// retains nothing of an oversized stdout with no record
+				// boundary. Neither adds to the count or hides it.
+				func() {
+					for _, turn := range []string{"unobservable", "oversized"} {
+						sequence.FollowDispatchCaptures(root, turn)()
+					}
+				},
+				func() { sequence.FollowDispatchCaptures(root, "third")() },
+			}
+			ticks, lines, _ := heartbeatStage(t, stage, func(ctx context.Context, _ []byte, _ cloudstage.Host) (cloudstage.Outcome, error) {
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				sequence = (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: evidence, Prefix: "native"}}).NewProcessSequence(ctx)
+				defer sequence.Finish(nil)
+				control, err := sequence.Run(ctx, reviewer.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'control result' >&2"}, ManagedSession: true})
+				defer control.Zero()
+				if err != nil || control.ExitCode != 0 || string(control.Stderr) != "control result" {
+					t.Errorf("control output changed: %+v, %v", control, err)
+				}
+				sequence.Snapshot("dispatch-result", []byte("evidence copy\n"))
+				for _, step := range steps {
+					step()
+					ready <- struct{}{}
+					<-advance
+				}
+				cancel()
+				return cloudstage.Outcome{Status: cloudstage.StatusRecorded}, nil
+			})
+			for _, turn := range []string{"first", "second", "third", "unobservable", "oversized"} {
+				dir := filepath.Join(root, turn)
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				switch turn {
+				case "unobservable":
+					if err := os.Symlink(filepath.Join(root, "first", "provider.stdout"), filepath.Join(dir, "provider.stdout")); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				case "oversized":
+					// One byte past the follower's 32 MiB evidence limit.
+					if err := os.WriteFile(filepath.Join(dir, "provider.stdout"), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Truncate(filepath.Join(dir, "provider.stdout"), 32<<20+1); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				for name, body := range map[string]string{"provider.stdout": "hello\n", "provider.stderr": "warn\n", "provider.events": "PRIVATE_EVENTS\n"} {
+					if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			go func() {
+				result <- runCloudStage([]string{stage}, &taskIdentity{read: func(context.Context) (string, error) {
+					return "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef", nil
+				}})
+			}()
+			r := heartbeatRecord(t, awaitHeartbeatTest(t, lines), stage, 1, "")
+			if r["task_arn"] != "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef" {
+				t.Fatalf("heartbeat lacks the task identity: %v", r)
+			}
+			// Each readable turn adds its stdout and stderr (11 bytes), not
+			// its events.
+			for i, want := range []any{nil, float64(22), float64(22), float64(33)} {
+				awaitHeartbeatTest(t, ready)
+				ticks <- time.Now()
+				got, ok := heartbeatRecord(t, awaitHeartbeatTest(t, lines), stage, i+2, "")["agent_output_bytes"]
+				if got != want || ok != (want != nil) {
+					t.Fatalf("step %d: agent_output_bytes = %v, want %v", i+1, got, want)
+				}
+				advance <- struct{}{}
+			}
+			if code := awaitHeartbeatTest(t, result); code != 0 {
+				t.Fatalf("stage exit = %d", code)
+			}
+		})
+	}
+}
+
+func TestCloudStageHeartbeatPanicAndUnknownCommand(t *testing.T) {
+	ticks, lines, stopped := heartbeatStage(t, "catalog", func(context.Context, []byte, cloudstage.Host) (cloudstage.Outcome, error) {
+		panic("fixture panic")
+	})
+	identity := &taskIdentity{read: func(context.Context) (string, error) { return "", nil }}
+	if code := runCloudStage([]string{"unknown"}, identity); code != 2 || len(lines) != 0 {
+		t.Fatalf("unknown command: exit=%d heartbeats=%d", code, len(lines))
+	}
+	if channelClosed(stopped) {
+		t.Fatal("unknown command armed ticker")
+	}
+	func() {
+		defer func() {
+			if got := recover(); got != "fixture panic" {
+				t.Errorf("stage panic = %v", got)
+			}
+		}()
+		runCloudStage([]string{"catalog"}, identity)
+	}()
+	awaitHeartbeatTest(t, stopped)
+	heartbeatRecord(t, awaitHeartbeatTest(t, lines), "catalog", 1, "")
+	ticks <- time.Now()
+	select {
+	case raw := <-lines:
+		t.Fatalf("heartbeat after panic: %s", raw)
+	case <-time.After(25 * time.Millisecond):
+	}
+}
+
+func channelClosed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}

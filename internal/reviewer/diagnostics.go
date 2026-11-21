@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 	"golang.org/x/sys/unix"
 )
 
@@ -33,6 +34,8 @@ type DiagnosticSource struct {
 	AllowEmptyRecreation bool
 	// Codex review discovery selects session metadata before admitting raw bytes.
 	codexReview bool
+	// dispatchOutput receives the count of provider output bytes read.
+	dispatchOutput *stageprogress.Progress
 }
 
 // One shared capture (including native continuations) may retain 32 MiB,
@@ -524,6 +527,9 @@ func (c *evidenceCapture) drainDiagnosticFile(s *diagnosticScope, f *diagnosticF
 		var err error
 		n, err = io.Copy(f.writer, io.NewSectionReader(f.file, f.offset, copySize))
 		f.offset += n
+		if s.source.dispatchOutput != nil && n > 0 {
+			s.source.dispatchOutput.AgentOutputBytes.Add(uint64(n))
+		}
 		if err != nil || n != copySize {
 			s.gap("native diagnostic file read failed or was truncated")
 			f.disabled = true

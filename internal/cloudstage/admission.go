@@ -65,7 +65,7 @@ func admissionInputHash(req PrepareRequest) string {
 // Admit runs in Lambda for both webhook and manual live workflow starts.
 func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, retErr error) {
 	started := time.Now()
-	validatedRunID := stageRunID(raw)
+	validatedRunID := StageRunID(raw)
 	ctx = telemetry.Local(ctx, "admission", validatedRunID)
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc

@@ -98,8 +98,8 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 			}
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
-			if err := cmd.Run(); err == nil {
-				t.Fatal("invalid request succeeded")
+			if err := cmd.Run(); cmd.ProcessState.ExitCode() != 1 {
+				t.Fatalf("invalid request exit = %v", err)
 			}
 			var outcome map[string]any
 			if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &outcome) != nil || outcome["status"] != stage+"_failed" || outcome["stage"] != stage {
@@ -128,6 +128,15 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 			}
 			lines := logctxtest.Lines(t, stderr.Bytes())
 			logctxtest.RequireCommon(t, lines, stage)
+			heartbeat := findRecord(t, lines, "heartbeat")
+			if heartbeat["level"] != "INFO" || heartbeat["sequence"] != float64(1) || heartbeat["run_id"] != "abcdefghijklmnop" {
+				t.Fatalf("startup heartbeat: %v", heartbeat)
+			}
+			for _, field := range []string{"part", "memory_bytes", "cpu_percent", "agent_output_bytes"} {
+				if _, ok := heartbeat[field]; ok {
+					t.Errorf("startup heartbeat has %s: %v", field, heartbeat)
+				}
+			}
 			warnings := 0
 			for _, line := range lines {
 				if _, ok := line["task_arn"]; ok {
@@ -928,7 +937,8 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 		// token mint, database, or publication path ran; only boundary diagnostics.
 		for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
 			var record map[string]any
-			if json.Unmarshal(line, &record) == nil && record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" {
+			if json.Unmarshal(line, &record) == nil && (record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" ||
+				record["msg"] == "heartbeat" && record["sequence"] == float64(1) && record["level"] == "INFO") {
 				continue
 			}
 			if json.Unmarshal(line, &record) != nil || record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
@@ -960,7 +970,8 @@ func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 			}
 			for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
 				var record map[string]any
-				if json.Unmarshal(line, &record) == nil && record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" {
+				if json.Unmarshal(line, &record) == nil && (record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" ||
+					record["msg"] == "heartbeat" && record["sequence"] == float64(1) && record["level"] == "INFO") {
 					continue
 				}
 				if json.Unmarshal(line, &record) != nil || record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {

@@ -10,6 +10,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 const StoredInputPath = "execution-input.json"
@@ -141,6 +142,9 @@ func HydrateExecution(ctx context.Context, store artifacts.Store, req *PrepareRe
 // logged.
 func withRecoveryGeneration(ctx context.Context, recovery *RecoveryReference, fromStoredInput bool) context.Context {
 	if fromStoredInput && recovery != nil && recovery.Generation > 0 {
+		if progress := stageprogress.From(ctx); progress != nil {
+			progress.Generation.Store(recovery.Generation)
+		}
 		return logctx.With(ctx, logctx.Generation, recovery.Generation)
 	}
 	return ctx

@@ -20,9 +20,9 @@ import (
 
 func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer func() { describeStage(ctx, "review", raw, &outcome, &retErr) }()
-	ctx = telemetry.Local(ctx, "review", stageRunID(raw))
+	ctx = telemetry.Local(ctx, "review", StageRunID(raw))
 	host = host.defaults()
-	phase := telemetry.Start(ctx, "decode_request")
+	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodeReview(raw)
 	phase(err)
 	if err != nil {
@@ -36,7 +36,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		return out, failure.New("launch_failed fixture must not reach the review container")
 	}
 	slog.InfoContext(ctx, "review_started", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), logctx.ProviderAttemptID, req.ProviderAttemptID)
-	phase = telemetry.Start(ctx, "load_artifact_store")
+	phase = telemetry.StartStage(ctx, "load_artifact_store")
 	store, err := host.loadStore(ctx)
 	phase(err)
 	if err != nil {
@@ -47,7 +47,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err != nil {
 		return uncommittedReview(req, host, reviewer.InvalidRequest, "invalid attempt identity")
 	}
-	phase = telemetry.Start(ctx, "initialize_durable_timing")
+	phase = telemetry.StartStage(ctx, "initialize_durable_timing")
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
 	phase(err)
 	if err != nil {
@@ -64,25 +64,25 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	inputDir := filepath.Join(taskWorkRoot, "input")
 	checkoutDir := filepath.Join(taskWorkRoot, "checkout")
 	outputDir := filepath.Join(taskWorkRoot, "output")
-	phase = telemetry.Start(ctx, "create_output_directory")
+	phase = telemetry.StartStage(ctx, "create_output_directory")
 	err = os.MkdirAll(outputDir, 0o700)
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "output", "private output directory could not be created"), nil)
 	}
-	phase = telemetry.Start(ctx, "prepare_native_runtime")
+	phase = telemetry.StartStage(ctx, "prepare_native_runtime")
 	err = host.PrepareRuntime()
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, nil, err, nil)
 	}
-	phase = telemetry.Start(ctx, "download_snapshot")
+	phase = telemetry.StartStage(ctx, "download_snapshot")
 	loaded, err := stage.ConsumeRun(ctx, store, req.Bucket, inputDir, req.RunID)
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: stage.ClassificationArtifactTransfer, Phase: "s3-download", Reason: "snapshot_consumption_failed", Message: "verified S3 input could not be consumed", Cause: err}, nil)
 	}
-	phase = telemetry.Start(ctx, "resolve_settings")
+	phase = telemetry.StartStage(ctx, "resolve_settings")
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
 	phase(err)
 	if err != nil {
@@ -94,19 +94,19 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		item, _ := loaded.Manifest.Settings.Settings.FindInstance(req.ReviewerKey())
 		manifest.ReviewerLabel = item.Label
 	}
-	phase = telemetry.Start(ctx, "verify_checkout")
+	phase = telemetry.StartStage(ctx, "verify_checkout")
 	err = stage.ExtractAndVerifyCheckout(ctx, req.Provider, filepath.Join(inputDir, "checkout.tar.gz"), checkoutDir, loaded.Manifest.HeadCommit)
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
-	phase = telemetry.Start(ctx, "handoff_checkout")
+	phase = telemetry.StartStage(ctx, "handoff_checkout")
 	err = HandOffReadableTree(checkoutDir)
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
-	phase = telemetry.Start(ctx, "configure_reviewer")
+	phase = telemetry.StartStage(ctx, "configure_reviewer")
 	cfg, err := host.ReviewerConfig(req.Provider)
 	phase(err)
 	if err != nil {
@@ -115,20 +115,20 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	// Runs after commitReview has terminated the native review processes.
 	defer releaseStageCredentials(ctx, req.Provider, cfg)
 	evidence := &reviewer.EvidenceReference{}
-	phase = telemetry.Start(ctx, "configure_evidence")
+	phase = telemetry.StartStage(ctx, "configure_evidence")
 	err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Result: evidence, Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence/native", Provider: req.Provider, Model: selection.Model, Reasoning: selection.Reasoning, ReviewIntensity: selection.ReviewIntensity, Operation: "review", RunID: req.RunID, ReviewerID: req.ReviewerKey(), AttemptID: req.ProviderAttemptID})
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
-	phase = telemetry.Start(ctx, "select_adapter")
+	phase = telemetry.StartStage(ctx, "select_adapter")
 	adapter, err := reviewer.Lookup(req.Provider, cfg)
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
 	outputPath := filepath.Join(outputDir, "native-output")
-	phase = telemetry.Start(ctx, "native_review")
+	phase = telemetry.StartStage(ctx, "native_review")
 	reviewErr := adapter.Review(ctx, reviewer.ReviewRequest{
 		CheckoutPath:    checkoutDir,
 		BaseCommit:      loaded.Manifest.ReviewBase(),
@@ -143,7 +143,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		evidence.Path = strings.TrimPrefix(evidence.Path, artifacts.RunPrefix(req.RunID)+"/")
 		manifest.ExecutionEvidence = evidence
 	}
-	phase = telemetry.Start(ctx, "inspect_native_output")
+	phase = telemetry.StartStage(ctx, "inspect_native_output")
 	inspected, inspectErr := reviewer.InspectNativeFile(req.Provider, outputPath)
 	phase(inspectErr)
 	if reviewErr != nil {
@@ -158,7 +158,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 	}
-	phase = telemetry.Start(ctx, "check_checkout_integrity")
+	phase = telemetry.StartStage(ctx, "check_checkout_integrity")
 	manifest.CheckoutIntegrity = stage.CheckoutIntegrity(checkCtx, checkoutDir, loaded.Manifest.HeadCommit)
 	if manifest.CheckoutIntegrity != "clean" {
 		phase(reviewerClass(req.Provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"))
@@ -182,7 +182,7 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 		manifest = &m
 	}
 	manifest.ReviewerID = req.ReviewerID
-	phase := telemetry.Start(ctx, "commit_review")
+	phase := telemetry.StartStage(ctx, "commit_review")
 	committed := stage.CommitProvider(ctx, stage.ProviderCommit{
 		Store:     store,
 		Now:       host.Now,

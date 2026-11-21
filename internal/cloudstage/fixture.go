@@ -32,18 +32,18 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("original_budget", err)
 	}
-	ctx = telemetry.Local(ctx, "fixture-prepare", stageRunID(raw))
+	ctx = telemetry.Local(ctx, "fixture-prepare", StageRunID(raw))
 	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
 	defer func() {
 		if retErr != nil {
 			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
-				logEndedDeadline(ctx, "run_id", stageRunID(raw), "phase", outcome.Phase)
+				logEndedDeadline(ctx, "run_id", StageRunID(raw), "phase", outcome.Phase)
 			}
 		}
 	}()
 	host = host.defaults()
-	phase := telemetry.Start(ctx, "decode_request")
+	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodePrepare(raw)
 	err = preparationOperationError(ctx, err)
 	phase(err)
@@ -51,21 +51,21 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 		return preparationFailed("decode_request", err)
 	}
 	fromStoredInput := req.StoredInput != nil
-	phase = telemetry.Start(ctx, "validate_repository")
+	phase = telemetry.StartStage(ctx, "validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("validate_repository", err)
 	}
-	phase = telemetry.Start(ctx, "load_artifact_store")
+	phase = telemetry.StartStage(ctx, "load_artifact_store")
 	store, err := host.loadStore(ctx)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("load_artifact_store", err)
 	}
-	phase = telemetry.Start(ctx, "load_execution_input")
+	phase = telemetry.StartStage(ctx, "load_execution_input")
 	err = req.hydrate(ctx, store)
 	err = preparationOperationError(ctx, err)
 	phase(err)
@@ -73,7 +73,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 		return preparationFailed("load_execution_input", err)
 	}
 	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
-	phase = telemetry.Start(ctx, "create_workspace")
+	phase = telemetry.StartStage(ctx, "create_workspace")
 	root := host.PrepareRoot
 	workDir, err := createPrepareWorkDir(root)
 	err = preparationOperationError(ctx, err)
@@ -81,7 +81,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
 	}
-	phase = telemetry.Start(ctx, "init_fixture_repo")
+	phase = telemetry.StartStage(ctx, "init_fixture_repo")
 	runner := githubcli.Run
 	if host.TokenRunner != nil {
 		// Fixtures need no GitHub token, but retain invocation-local Git state.
@@ -93,14 +93,14 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("init_fixture_repo", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
-	phase = telemetry.Start(ctx, "pack_checkout")
+	phase = telemetry.StartStage(ctx, "pack_checkout")
 	err = prepare.PackCheckoutContext(ctx, filepath.Join(workDir, "git"), filepath.Join(workDir, "checkout.tar.gz"))
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("pack_checkout", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
-	phase = telemetry.Start(ctx, "write_diff")
+	phase = telemetry.StartStage(ctx, "write_diff")
 	err = os.WriteFile(filepath.Join(workDir, "diff.patch"), []byte(fixtureDiff), 0o600)
 	if err != nil {
 		err = failure.Wrap("fixture diff could not be written", err)
@@ -110,14 +110,14 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("write_diff", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
-	phase = telemetry.Start(ctx, "build_manifest")
+	phase = telemetry.StartStage(ctx, "build_manifest")
 	prepared, err := fixturePrepared(req, workDir, owner, name, head, host.Now())
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("build_manifest", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
-	phase = telemetry.Start(ctx, "upload_run")
+	phase = telemetry.StartStage(ctx, "upload_run")
 	if err = host.checkAlive(ctx); err == nil {
 		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
 	}
@@ -126,6 +126,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("upload_run", err)
 	}
+	logPreparationCompletion(ctx, nil)
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	return out, nil
 }
@@ -137,14 +138,14 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store arti
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(stage.ClassificationArtifactTransfer)}
 		return out, failure.New("completion manifest was not committed")
 	}
-	phase := telemetry.Start(ctx, "download_run_manifest")
+	phase := telemetry.StartStage(ctx, "download_run_manifest")
 	loaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return uncommittedReview(req, host, stage.ClassificationArtifactTransfer, "run manifest could not be verified")
 	}
-	phase = telemetry.Start(ctx, "resolve_settings")
+	phase = telemetry.StartStage(ctx, "resolve_settings")
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
 	err = preparationOperationError(ctx, err)
 	phase(err)

@@ -181,6 +181,7 @@ func stageIdentity(raw []byte) stageCorrelation {
 	return out
 }
 
-func stageRunID(raw []byte) string {
+// StageRunID returns the validated run correlation carried by a stage request.
+func StageRunID(raw []byte) string {
 	return stageIdentity(raw).RunID
 }

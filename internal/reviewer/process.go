@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 const (
@@ -164,8 +166,9 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	}
 	defer stdin.Close()
 
-	stdout := &cappedWriter{limit: limit}
-	stderr := &cappedWriter{limit: limit}
+	progress := stageprogress.NativeReview(ctx)
+	stdout := &cappedWriter{limit: limit, progress: progress}
+	stderr := &cappedWriter{limit: limit, progress: progress}
 	cmd := exec.CommandContext(ctx, spec.Path, spec.Args...)
 	cmd.Dir = spec.Dir
 	cmd.Env = env
@@ -431,6 +434,7 @@ func absoluteCommand(path string) (string, error) {
 }
 
 type cappedWriter struct {
+	progress *stageprogress.Progress
 	buf      []byte
 	limit    int
 	overflow bool
@@ -439,6 +443,9 @@ type cappedWriter struct {
 func (w *cappedWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if w.progress != nil {
+		w.progress.AgentOutputBytes.Add(uint64(len(p)))
 	}
 	if w.overflow || len(w.buf) >= w.limit {
 		w.overflow = true
