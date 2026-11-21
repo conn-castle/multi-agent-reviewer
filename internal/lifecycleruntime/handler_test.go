@@ -1,16 +1,25 @@
 package lifecycleruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 // The update's own workflow, as named in testdata/events.
@@ -53,8 +62,9 @@ func readEvents(t *testing.T) (expected, map[string]events.CloudWatchEvent) {
 
 // recorder notes what the Failure function did, in order.
 type recorder struct {
-	calls []string
-	fail  map[string]error
+	calls    []string
+	fail     map[string]error
+	released bool
 }
 
 func (r *recorder) target() failureTarget {
@@ -67,14 +77,14 @@ func (r *recorder) target() failureTarget {
 			r.calls = append(r.calls, "native "+event.Source)
 			return r.fail["native"]
 		},
-		Wake: func(context.Context) error {
+		Wake: func(context.Context) (bool, error) {
 			r.calls = append(r.calls, "wake")
-			return r.fail["wake"]
+			return r.released, r.fail["wake"]
 		},
 	}
 }
 
-func TestEveryDeliveredEventEndsTheUpdatesWaitOrEndsTheUpdate(t *testing.T) {
+func TestEveryDeliveredEventAttemptsToWakeOrHandlesAnInterruption(t *testing.T) {
 	want, all := readEvents(t)
 	delivered := 0
 	for name, w := range want {
@@ -83,29 +93,67 @@ func TestEveryDeliveredEventEndsTheUpdatesWaitOrEndsTheUpdate(t *testing.T) {
 		}
 		delivered++
 		t.Run(name, func(t *testing.T) {
-			r := &recorder{}
-			if e := onFailureEvent(context.Background(), updateMachine, r.target(), all[name]); e != nil {
-				t.Fatal(e)
-			}
+			event := all[name]
 			var expect []string
 			switch *w.Action {
 			case "wake":
 				expect = []string{"wake"}
 			case "native+wake":
 				// The receipt is recorded before the woken step looks for it.
-				expect = []string{"native " + all[name].Source, "wake"}
+				expect = []string{"native " + event.Source, "wake"}
 			case "interrupted":
 				var d struct {
 					Execution string `json:"executionArn"`
 					Status    string `json:"status"`
 				}
-				_ = json.Unmarshal(all[name].Detail, &d)
+				_ = json.Unmarshal(event.Detail, &d)
 				expect = []string{"interrupted " + d.Execution + " " + d.Status}
 			default:
 				t.Fatalf("unknown action %q", *w.Action)
 			}
-			if !slices.Equal(r.calls, expect) {
-				t.Fatalf("calls %q, want %q", r.calls, expect)
+			// A recent timestamp keeps the delay's sub-microsecond precision, and
+			// its monotonic reading keeps the delay bounds below immune to a
+			// wall-clock adjustment.
+			event.Time = time.Now().Add(-5 * time.Second)
+			// Ordinary reviews cause no stack or backup events, so each one is
+			// logged; other events are logged only when they ended a wait.
+			everyEvent := event.Source == "aws.cloudformation" || event.Source == "aws.backup"
+			for _, confirmation := range []struct {
+				name     string
+				released bool
+			}{{"unconfirmed", false}, {"confirmed", true}} {
+				t.Run(confirmation.name, func(t *testing.T) {
+					logs := captureFailureLogs(t)
+					r := &recorder{released: confirmation.released}
+					target := r.target()
+					recordWake := target.Wake
+					var atWake float64
+					target.Wake = func(ctx context.Context) (bool, error) {
+						atWake = time.Since(event.Time).Seconds()
+						if logs.Len() != 0 {
+							t.Fatalf("wake logged before the callback returned: %s", logs)
+						}
+						return recordWake(ctx)
+					}
+					started := time.Since(event.Time).Seconds()
+					if e := onFailureEvent(context.Background(), updateMachine, target, event); e != nil {
+						t.Fatal(e)
+					}
+					if !slices.Equal(r.calls, expect) {
+						t.Fatalf("calls %q, want %q", r.calls, expect)
+					}
+					if *w.Action == "interrupted" || !confirmation.released && !everyEvent {
+						if logs.Len() != 0 {
+							t.Fatalf("unexpected wake log: %s", logs)
+						}
+						return
+					}
+					line := assertWakeLog(t, logs.Bytes(), event, confirmation.released)
+					delay, ok := line["delay_seconds"].(float64)
+					if !ok || delay < started || delay > atWake {
+						t.Fatalf("delay_seconds = %v, want between %v and %v before the wake", line["delay_seconds"], started, atWake)
+					}
+				})
 			}
 		})
 	}
@@ -114,14 +162,172 @@ func TestEveryDeliveredEventEndsTheUpdatesWaitOrEndsTheUpdate(t *testing.T) {
 	}
 }
 
-// A failed receipt must not keep Pause waiting until its re-check, and both
-// failures are reported so EventBridge's retry runs them again.
+func captureFailureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "lifecycle"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &logs
+}
+
+func assertWakeLog(t *testing.T, raw []byte, event events.CloudWatchEvent, released bool) map[string]any {
+	t.Helper()
+	lines := logctxtest.Lines(t, raw)
+	if len(lines) != 1 {
+		t.Fatalf("want one wake log, got %v", lines)
+	}
+	line := lines[0]
+	// The wake fields and the standard log envelope leave no token field. A
+	// detail type that fails the screen is left out.
+	fields, detail := 9, any(logctx.Name(event.DetailType))
+	if detail == "" {
+		fields, detail = 8, nil
+	}
+	if len(line) != fields || line["msg"] != "lifecycle_wake" || line["level"] != "INFO" ||
+		line["released"] != released ||
+		line["component"] != "lifecycle" || line["time"] == nil ||
+		line["source"] != event.Source || line["detail_type"] != detail ||
+		line["event_time"] != event.Time.Format(time.RFC3339Nano) || line["delay_seconds"] == nil {
+		t.Fatalf("unexpected wake log: %v", line)
+	}
+	return line
+}
+
+// parkedWaiter holds one parked wait's task token.
+type parkedWaiter struct{ token string }
+
+func (w *parkedWaiter) Look(context.Context) (int64, error)               { return 1, nil }
+func (w *parkedWaiter) Park(context.Context, string, int64) (bool, error) { return true, nil }
+func (w *parkedWaiter) Wake(context.Context) (string, error) {
+	token := w.token
+	w.token = ""
+	return token, nil
+}
+
+// throttledTasks is Step Functions refusing every callback.
+type throttledTasks struct{ sent int }
+
+func (f *throttledTasks) SendTaskSuccess(context.Context, *sfn.SendTaskSuccessInput, ...func(*sfn.Options)) (*sfn.SendTaskSuccessOutput, error) {
+	f.sent++
+	return nil, &smithy.OperationError{ServiceID: "SFN", OperationName: "SendTaskSuccess", Err: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_SFN_RESPONSE"}}
+}
+
+// A wait that an event could not end is reported with the event that tried.
+func TestAFailedWakeNamesItsEvent(t *testing.T) {
+	want, all := readEvents(t)
+	for name, w := range want {
+		if w.Action == nil || *w.Action == "interrupted" {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			event := all[name]
+			logs := captureFailureLogs(t)
+			tasks := &throttledTasks{}
+			u := lifecycle.Updater{Signals: &parkedWaiter{token: "PRIVATE-TASK-TOKEN"}, Tasks: tasks}
+			target := failureTarget{
+				Native: func(context.Context, events.CloudWatchEvent) error { return nil },
+				Wake:   u.WakeWithConfirmation,
+			}
+			if e := onFailureEvent(context.Background(), updateMachine, target, event); e != nil || tasks.sent != 1 {
+				t.Fatalf("a failed callback failed the event or was not attempted once: %v, %d attempts", e, tasks.sent)
+			}
+			if strings.Contains(logs.String(), "PRIVATE") {
+				t.Fatalf("token or AWS text reached the log: %s", logs)
+			}
+			var failed []map[string]any
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				switch line["msg"] {
+				case "lifecycle_wake_failed":
+					failed = append(failed, line)
+				case "lifecycle_wake":
+					if line["released"] != false {
+						t.Fatalf("a failed callback was logged as released: %v", line)
+					}
+				default:
+					t.Fatalf("unexpected log line: %v", line)
+				}
+			}
+			if len(failed) != 1 {
+				t.Fatalf("want one lifecycle_wake_failed line, got %d: %s", len(failed), logs)
+			}
+			line := failed[0]
+			// Step Functions' five-word detail type is not an AWS name the
+			// screen admits; the source alone identifies it.
+			var detailType any = event.DetailType
+			if event.Source == "aws.states" {
+				detailType = nil
+			}
+			if line["level"] != "ERROR" || line["error_code"] != "ThrottlingException" ||
+				line["reason"] != "could not continue the update workflow: AWS ThrottlingException" ||
+				line["source"] != event.Source || line["detail_type"] != detailType ||
+				line["event_time"] != event.Time.Format(time.RFC3339Nano) {
+				t.Fatalf("failed wake lost its cause or event: %v", line)
+			}
+		})
+	}
+}
+
+// A failed receipt must not keep Pause waiting until its re-check. Both
+// failures are returned so EventBridge's retry runs them again, and each is
+// logged once under its own name with its own cause and the event's identity,
+// with no invocation_failed line repeating either.
 func TestAReceiptFailureStillEndsTheWait(t *testing.T) {
 	_, all := readEvents(t)
-	r := &recorder{fail: map[string]error{"native": errors.New("receipt unavailable")}}
-	e := onFailureEvent(context.Background(), updateMachine, r.target(), all["review-task-stopped"])
-	if e == nil || !strings.Contains(e.Error(), "receipt unavailable") || !slices.Equal(r.calls, []string{"native aws.ecs", "wake"}) {
-		t.Fatalf("calls %q, error %v", r.calls, e)
+	event := all["review-task-stopped"]
+	receiptErr := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "private receipt text"}
+	wakeErr := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "private counter text"}
+	for _, c := range []struct {
+		name         string
+		native, wake error
+		released     bool
+		lines        map[string]string // message to error_code
+	}{
+		{"receipt failure with a released wait", receiptErr, nil, true, map[string]string{"lifecycle_receipt_failed": "AccessDeniedException", "lifecycle_wake": ""}},
+		{"waiter record failure", nil, wakeErr, false, map[string]string{"lifecycle_event_unrecorded": "ThrottlingException"}},
+		{"both failures", receiptErr, wakeErr, false, map[string]string{"lifecycle_receipt_failed": "AccessDeniedException", "lifecycle_event_unrecorded": "ThrottlingException"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			logs := captureFailureLogs(t)
+			r := &recorder{released: c.released, fail: map[string]error{}}
+			var joined []error
+			if c.native != nil {
+				r.fail["native"] = c.native
+				joined = append(joined, c.native)
+			}
+			if c.wake != nil {
+				r.fail["wake"] = c.wake
+				joined = append(joined, c.wake)
+			}
+			handler := logctx.Lambda(func(ctx context.Context, event events.CloudWatchEvent) error {
+				return onFailureEvent(ctx, updateMachine, r.target(), event)
+			})
+			_, e := logctxtest.Invoke(t, context.Background(), handler, event)
+			if e == nil || e.Error() != errors.Join(joined...).Error() ||
+				(c.native != nil && !errors.Is(e, c.native)) || (c.wake != nil && !errors.Is(e, c.wake)) ||
+				!slices.Equal(r.calls, []string{"native aws.ecs", "wake"}) {
+				t.Fatalf("calls %q, error %v", r.calls, e)
+			}
+			lines := logctxtest.Lines(t, logs.Bytes())
+			if len(lines) != len(c.lines) {
+				t.Fatalf("want %d lines, got %s", len(c.lines), logs)
+			}
+			seen := map[string]bool{}
+			for _, line := range lines {
+				msg := fmt.Sprint(line["msg"])
+				code, ok := c.lines[msg]
+				if !ok || seen[msg] || line["source"] != event.Source || line["event_time"] != event.Time.Format(time.RFC3339Nano) {
+					t.Fatalf("unexpected or repeated line: %v", line)
+				}
+				seen[msg] = true
+				if code != "" && (line["level"] != "ERROR" || line["error_code"] != code) {
+					t.Fatalf("failure line lost its cause: %v", line)
+				}
+			}
+			if strings.Contains(logs.String(), "private") {
+				t.Fatalf("logs carry AWS's message text: %s", logs)
+			}
+		})
 	}
 }
 
@@ -148,5 +354,41 @@ func TestAnEventFromAnotherSourceIsAnErrorAndWakesNothing(t *testing.T) {
 	e := onFailureEvent(context.Background(), updateMachine, r.target(), event)
 	if e == nil || !strings.Contains(e.Error(), `"aws.s3"`) || len(r.calls) != 0 {
 		t.Fatalf("calls %q, error %v", r.calls, e)
+	}
+}
+
+// An event that could not be recorded is retried by Lambda. It writes one
+// Error naming the event and no wake line, so a retry cannot look like a
+// second delivery, whichever rule delivered it and whatever the target
+// reports about the wait.
+func TestAnUnrecordedEventIsNamedAndWritesNoWakeLine(t *testing.T) {
+	_, all := readEvents(t)
+	for _, name := range []string{"stack-application-updated", "backup-history-completed", "history-cluster-resumed", "review-task-stopped"} {
+		t.Run(name, func(t *testing.T) {
+			event, ok := all[name]
+			if !ok {
+				t.Fatalf("missing fixture %s", name)
+			}
+			logs := captureFailureLogs(t)
+			failed := errors.New("counter write failed")
+			target := (&recorder{}).target()
+			target.Wake = func(context.Context) (bool, error) { return true, failed }
+			if e := onFailureEvent(context.Background(), updateMachine, target, event); !errors.Is(e, failed) {
+				t.Fatalf("error = %v", e)
+			}
+			lines := logctxtest.Lines(t, logs.Bytes())
+			if len(lines) != 1 {
+				t.Fatalf("want one line, got %v", lines)
+			}
+			line := lines[0]
+			if line["msg"] != "lifecycle_event_unrecorded" || line["level"] != "ERROR" || line["source"] != event.Source ||
+				line["event_time"] != event.Time.Format(time.RFC3339Nano) || line["delay_seconds"] == nil ||
+				fmt.Sprint(line["error_types"]) != "[*errors.errorString]" {
+				t.Fatalf("unexpected line: %v", line)
+			}
+			if _, has := line["released"]; has {
+				t.Fatalf("unrecorded event reports a wake: %v", line)
+			}
+		})
 	}
 }

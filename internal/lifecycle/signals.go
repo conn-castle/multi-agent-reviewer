@@ -107,17 +107,26 @@ func (s Signals) Wake(ctx context.Context) (string, error) {
 // Wake records an AWS event and ends the update's parked wait, if any. Once
 // the token is removed, a retry of the event cannot end that wait, so a
 // failure to end it is logged and the wait ends at its safety re-check
-// (TimeoutSecondsPath) instead. A failure to record the event is returned, so
-// that Lambda runs the Failure function again.
+// (TimeoutSecondsPath) instead. A failure to record the event is returned to
+// the caller: the Failure function returns it so that Lambda runs it again,
+// and the update worker logs it.
 func (u Updater) Wake(ctx context.Context) error {
+	_, e := u.WakeWithConfirmation(ctx)
+	return e
+}
+
+// WakeWithConfirmation is Wake, and also reports whether Step Functions
+// accepted the callback that ends the parked wait.
+func (u Updater) WakeWithConfirmation(ctx context.Context) (bool, error) {
 	token, e := u.Signals.Wake(ctx)
 	if e != nil || token == "" {
-		return e
+		return false, e
 	}
-	if e = u.release(ctx, token); e != nil {
+	released, e := u.release(ctx, token)
+	if e != nil {
 		slog.ErrorContext(ctx, "lifecycle_wake_failed", awsFailure(e))
 	}
-	return nil
+	return released, nil
 }
 
 // wait parks the workflow's task token until the next event. If an event
@@ -141,7 +150,7 @@ func (u Updater) wait(ctx context.Context, in StepInput) error {
 	case e != nil:
 		slog.ErrorContext(ctx, "lifecycle_wait_unparked", "operation", in.Operation, awsFailure(failure.Wrap("could not wait for AWS", e)))
 	case !parked:
-		if e = u.release(ctx, in.Token); e != nil {
+		if _, e = u.release(ctx, in.Token); e != nil {
 			slog.ErrorContext(ctx, "lifecycle_wait_unreleased", "operation", in.Operation, awsFailure(e))
 		}
 	}
@@ -150,18 +159,18 @@ func (u Updater) wait(ctx context.Context, in StepInput) error {
 
 // release ends a parked wait. A wait that already ended, by its safety
 // re-check or an earlier event, is not an error.
-func (u Updater) release(ctx context.Context, token string) error {
+func (u Updater) release(ctx context.Context, token string) (bool, error) {
 	_, e := u.Tasks.SendTaskSuccess(ctx, &sfn.SendTaskSuccessInput{TaskToken: aws.String(token), Output: aws.String(`{"woken":true}`)})
 	var timedOut *sfnt.TaskTimedOut
 	var missing *sfnt.TaskDoesNotExist
 	var invalid *sfnt.InvalidToken
 	if errors.As(e, &timedOut) || errors.As(e, &missing) || errors.As(e, &invalid) {
-		return nil
+		return false, nil
 	}
 	if e != nil {
-		return failure.Wrap("could not continue the update workflow", e)
+		return false, failure.Wrap("could not continue the update workflow", e)
 	}
-	return nil
+	return true, nil
 }
 
 // awsFailure keeps the existing operator-facing reason for a failed AWS call:

@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"log/slog"
 	"net/http"
@@ -68,8 +69,8 @@ type failureTarget struct {
 	// Native asks AWS whether the registration of an ended workflow or task
 	// can be closed.
 	Native func(context.Context, events.CloudWatchEvent) error
-	// Wake ends the update workflow's current wait.
-	Wake func(context.Context) error
+	// Wake reports whether the callback ended the update workflow's wait.
+	Wake func(context.Context) (bool, error)
 }
 
 // onFailureEvent routes one event from the lifecycle stack's rules, which
@@ -91,19 +92,49 @@ func onFailureEvent(ctx context.Context, machine string, t failureTarget, event 
 		// A review that ended may be what Pause waits for. Settling its
 		// registration is attempted before Pause is woken, even if it fails;
 		// Pause then asks AWS itself.
+		// Each failure is logged where it happens, with the event's
+		// identity; both are returned so that Lambda runs the event again.
 		e := t.Native(ctx, event)
-		return errors.Join(e, wake(ctx, t, event))
-	case "aws.cloudformation", "aws.backup", "aws.rds":
-		return wake(ctx, t, event)
+		if e != nil {
+			slog.ErrorContext(withEvent(ctx, event), "lifecycle_receipt_failed", logctx.CauseOf(e).Attr())
+		}
+		return errors.Join(e, wake(ctx, t, event, false))
+	case "aws.cloudformation", "aws.backup":
+		return wake(ctx, t, event, true)
+	case "aws.rds":
+		// The review history database also resumes and pauses around
+		// ordinary reviews, when no update waits.
+		return wake(ctx, t, event, false)
 	}
 	return fmt.Errorf("the lifecycle failure function does not handle %q events", event.Source)
 }
 
-// wake ends the update workflow's current wait. The event's delivery delay is
-// logged: AWS Backup documents its events as best effort.
-func wake(ctx context.Context, t failureTarget, event events.CloudWatchEvent) error {
-	slog.InfoContext(ctx, "lifecycle_wake", "source", event.Source, "detail_type", event.DetailType, "event_time", event.Time, "delay_seconds", time.Since(event.Time).Seconds())
-	return t.Wake(ctx)
+// wake ends the update workflow's wait, if one is parked, and writes
+// lifecycle_wake with the event's delivery delay: AWS Backup documents its
+// events as best effort. The line is written for every recorded event when
+// every is true (ordinary reviews do not cause these events), and otherwise
+// only when the event ended a wait. When MAR cannot confirm that the event
+// was recorded in the update's event counter, it writes
+// lifecycle_event_unrecorded at Error instead, and the error is returned so
+// that Lambda runs the event again. A failure to end the wait is logged by
+// Wake. Every line carries the event's identity.
+func wake(ctx context.Context, t failureTarget, event events.CloudWatchEvent, every bool) error {
+	delay := time.Since(event.Time).Seconds()
+	ctx = withEvent(ctx, event)
+	released, e := t.Wake(ctx)
+	switch {
+	case e != nil:
+		slog.ErrorContext(ctx, "lifecycle_event_unrecorded", "delay_seconds", delay, logctx.CauseOf(e).Attr())
+	case released || every:
+		slog.InfoContext(ctx, "lifecycle_wake", "delay_seconds", delay, "released", released)
+	}
+	return e
+}
+
+// withEvent attaches the event's identity to the context's log fields. The
+// detail type is AWS's text; one that fails the screen is left out.
+func withEvent(ctx context.Context, event events.CloudWatchEvent) context.Context {
+	return logctx.With(ctx, "source", event.Source, "detail_type", logctx.Name(event.DetailType), "event_time", event.Time)
 }
 
 // Handler returns the Lambda handler for one updater function.
@@ -116,7 +147,7 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 	case "lifecycle-failure":
 		return func(ctx context.Context, event events.CloudWatchEvent) error {
 			u := a.Updater()
-			return onFailureEvent(ctx, machine, failureTarget{Interrupted: u.Interrupted, Native: a.NativeEvent, Wake: u.Wake}, event)
+			return onFailureEvent(ctx, machine, failureTarget{Interrupted: u.Interrupted, Native: a.NativeEvent, Wake: u.WakeWithConfirmation}, event)
 		}, nil
 	case "lifecycle-replay":
 		return a.Replay, nil

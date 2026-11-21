@@ -107,6 +107,7 @@ complete. See [How the update waits](#how-the-update-waits).
    until someone inspects it. A sign-in task whose ARN MAR has recorded (the
    task reported in, or ECS showed it) is not such a lost launch: once ECS no
    longer shows it, it counts as ended.
+
 3. **Back up.** AWS Backup starts on-demand backups of the Aurora review history
    cluster and the `ManagementAuth` settings table together, into the lifecycle
    stack's retained `mar-preupdate-*` vault. Each recovery point is deleted by
@@ -182,6 +183,33 @@ If DynamoDB or Step Functions fails while a step updates the counter, while a
 wait parks or while an event ends it, MAR logs the error and the wait ends at
 its safety re-check instead of failing the update; the step itself, including
 the failure step, still runs.
+
+The Failure function writes `lifecycle_wake` at Info for every CloudFormation
+stack and AWS Backup job event it records; ordinary reviews do not cause them.
+For RDS events, which the review history database also sends as it resumes and
+pauses around ordinary reviews, and for ended review tasks and workflows, it
+writes the line only when the event ended a parked wait. The line includes
+`source`, `detail_type`, `event_time`, `delay_seconds` (sampled before the wake
+attempt) and `released`. `released` is true when Step Functions accepted the
+callback that ends the parked wait, and false when no wait was parked, the wait
+had already ended, or the wake failed. An event that arrives before a wait
+parks has `released` false, yet still advances the workflow through the counter
+check. Step Functions can also accept a callback whose response fails to reach
+MAR. After a wake, the step checks AWS again to determine whether it can
+advance.
+
+When MAR cannot confirm that an event was recorded in the update's event
+counter, it writes `lifecycle_event_unrecorded` at Error instead of
+`lifecycle_wake`, with the event's `source`, `detail_type`, `event_time` and
+`delay_seconds` and the failure's cause; the function fails and Lambda runs the
+event again. For an ended review task or workflow, a failure to settle its
+registration writes `lifecycle_receipt_failed` at Error with the event's
+`source`, `detail_type` and `event_time` and the failure's cause; the wake is
+still attempted, and the function fails and runs again. When ending the wait
+fails, `lifecycle_wake_failed` at Error carries the event's `source`,
+`detail_type` and `event_time`. On all of these lines `detail_type` is AWS's
+text and is left out when it fails MAR's screen for names, as the Step
+Functions event type does; `source` then identifies the event.
 
 While a stack updates, MAR also starts resuming an auto-paused review history
 database. Starting the resume early usually spares the application stack's

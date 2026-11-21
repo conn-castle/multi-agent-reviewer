@@ -123,12 +123,14 @@ func (f *fakeSignalTable) UpdateItem(_ context.Context, in *dynamodb.UpdateItemI
 // fakeTasks is Step Functions' task-token API. Tokens in closed are no
 // longer waiting.
 type fakeTasks struct {
-	sent   []string
-	closed map[string]bool
-	err    error // SendTaskSuccess fails with it
+	attempts []*sfn.SendTaskSuccessInput
+	sent     []string
+	closed   map[string]bool
+	err      error // SendTaskSuccess fails with it
 }
 
 func (f *fakeTasks) SendTaskSuccess(_ context.Context, in *sfn.SendTaskSuccessInput, _ ...func(*sfn.Options)) (*sfn.SendTaskSuccessOutput, error) {
+	f.attempts = append(f.attempts, in)
 	token := aws.ToString(in.TaskToken)
 	if f.err != nil {
 		return nil, f.err
@@ -157,40 +159,96 @@ func (h *harness) waitAfter(t *testing.T, out StepOutput, token string) {
 // An event between the step's look at AWS and the wait that follows ends that
 // wait at once; an event after the wait parked ends it once.
 func TestEventsEndTheWorkflowWaitEvenWhenTheyArriveBeforeItParks(t *testing.T) {
+	ctx := context.Background()
 	h := newHarness(t)
 	h.start(t)
 	h.through(t, "prepare", "pause")
-	out, e := h.updater.Worker(context.Background(), h.input("backup"))
+	out, e := h.updater.Worker(ctx, h.input("backup"))
 	if e != nil || out.Done {
 		t.Fatalf("backup finished before AWS Backup did: %+v %v", out, e)
 	}
 	// The backup completes and its event arrives before the wait parks.
 	h.cloud.complete()
-	if e := h.updater.Wake(context.Background()); e != nil {
-		t.Fatal(e)
+	if released, e := h.updater.WakeWithConfirmation(ctx); released || e != nil {
+		t.Fatalf("event before park reported a release: %t, %v", released, e)
+	}
+	if len(h.tasks.attempts) != 0 || *h.signals.seq != out.Seq+1 {
+		t.Fatalf("event before park made %d callback attempts and advanced the sequence to %d, want %d", len(h.tasks.attempts), *h.signals.seq, out.Seq+1)
 	}
 	h.waitAfter(t, out, "token-1")
 	if len(h.tasks.sent) != 1 || h.tasks.sent[0] != "token-1" {
 		t.Fatalf("a wait parked after its event was missed: %v", h.tasks.sent)
 	}
 	// Without an event, the wait stays parked; the next event ends it once.
-	h.waitAfter(t, StepOutput{Seq: h.look(t)}, "token-2")
+	seq := h.look(t)
+	h.waitAfter(t, StepOutput{Seq: seq}, "token-2")
 	if len(h.tasks.sent) != 1 {
 		t.Fatalf("a wait ended without an event: %v", h.tasks.sent)
 	}
-	for range 2 {
-		if e := h.updater.Wake(context.Background()); e != nil {
-			t.Fatal(e)
+	for _, want := range []bool{true, false} {
+		if released, e := h.updater.WakeWithConfirmation(ctx); released != want || e != nil {
+			t.Fatalf("wake reported release %t, error %v, want release %t", released, e, want)
 		}
 	}
 	if len(h.tasks.sent) != 2 || h.tasks.sent[1] != "token-2" {
 		t.Fatalf("parked wait not ended exactly once by events: %v", h.tasks.sent)
 	}
+	if len(h.tasks.attempts) != 2 || aws.ToString(h.tasks.attempts[1].TaskToken) != "token-2" ||
+		aws.ToString(h.tasks.attempts[1].Output) != `{"woken":true}` {
+		t.Fatalf("unexpected callbacks: %+v", h.tasks.attempts)
+	}
+	if *h.signals.seq != seq+2 || h.signals.token != nil {
+		t.Fatalf("wake and retry should advance the sequence twice and clear the token: got seq %d, token %v", *h.signals.seq, h.signals.token)
+	}
 	// A wait that already ended by its safety re-check is not an error.
 	h.waitAfter(t, StepOutput{Seq: h.look(t)}, "token-3")
 	h.tasks.closed["token-3"] = true
-	if e := h.updater.Wake(context.Background()); e != nil {
-		t.Fatalf("a closed wait failed the event: %v", e)
+	if released, e := h.updater.WakeWithConfirmation(ctx); released || e != nil {
+		t.Fatalf("wake with a stale token reported release %t, error %v", released, e)
+	}
+}
+
+func TestWakeDoesNotConfirmAnAlreadyClosedWaitOrAWaiterError(t *testing.T) {
+	waiterErr := errors.New("waiter record unavailable")
+	for _, c := range []struct {
+		name     string
+		callback error
+		waiter   error
+	}{
+		{"TaskTimedOut", &sfnt.TaskTimedOut{}, nil},
+		{"TaskDoesNotExist", &sfnt.TaskDoesNotExist{}, nil},
+		{"InvalidToken", &sfnt.InvalidToken{}, nil},
+		{"DynamoDB failure", nil, waiterErr},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			token := "parked-token"
+			seq := int64(7)
+			table := &fakeSignalTable{seq: &seq, token: &token, wakeErr: c.waiter}
+			tasks := &fakeTasks{err: c.callback}
+			u := Updater{Signals: Signals{API: table}, Tasks: tasks}
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "lifecycle"))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			released, e := u.WakeWithConfirmation(context.Background())
+			if released || e != c.waiter {
+				t.Fatalf("wake reported release %t, error %v, want false and %v", released, e, c.waiter)
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("unexpected wake diagnostic: %s", &logs)
+			}
+			if c.waiter != nil {
+				if len(tasks.attempts) != 0 || *table.seq != seq || table.token != &token {
+					t.Fatalf("a failed waiter update altered the wait: attempts %d, seq %d, token %v", len(tasks.attempts), *table.seq, table.token)
+				}
+				return
+			}
+			if len(tasks.attempts) != 1 || aws.ToString(tasks.attempts[0].TaskToken) != token ||
+				*table.seq != seq+1 || table.token != nil {
+				t.Fatalf("an already-closed wait was not cleared after one callback: attempts %d, seq %d, token %v", len(tasks.attempts), *table.seq, table.token)
+			}
+		})
 	}
 }
 
@@ -217,8 +275,8 @@ func TestAWaitThatCannotParkOrBeEndedEndsAtItsReCheck(t *testing.T) {
 			t.Cleanup(func() { slog.SetDefault(previous) })
 			switch c {
 			case "event before the park":
-				if e := h.updater.Wake(context.Background()); e != nil {
-					t.Fatal(e)
+				if released, e := h.updater.WakeWithConfirmation(context.Background()); released || e != nil {
+					t.Fatalf("event before park reported release %t, error %v", released, e)
 				}
 				h.tasks.err = throttled
 			case "park fails":
@@ -229,8 +287,8 @@ func TestAWaitThatCannotParkOrBeEndedEndsAtItsReCheck(t *testing.T) {
 			}
 			if c == "event after the park" {
 				h.tasks.err = throttled
-				if e := h.updater.Wake(context.Background()); e != nil {
-					t.Fatalf("an event retry cannot end the wait, so it must not fail: %v", e)
+				if released, e := h.updater.WakeWithConfirmation(context.Background()); released || e != nil {
+					t.Fatalf("failed callback reported release %t, error %v", released, e)
 				}
 			}
 			if len(h.tasks.sent) != 0 {
