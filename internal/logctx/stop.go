@@ -10,6 +10,9 @@ import (
 
 type stopReasonKey struct{}
 
+// HostedAuthECSStopReason is the exact ECS reason sent by hosted sign-in cleanup.
+const HostedAuthECSStopReason = "hosted authentication aborted"
+
 type stopReason struct {
 	parent *stopReason
 	name   string

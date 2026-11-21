@@ -584,31 +584,49 @@ function binding(value: unknown): string {
   return encodeURIComponent(JSON.stringify(value));
 }
 
-test("completion broker environments fit Lambda's 4 KB configuration limit", () => {
-  const template = synthCanary(
-    "acme/canary",
-    completionTestImages,
-    "MultiAgentReviewer",
-  ).toJSON();
-  const resources = template.Resources;
+function completionRelease(canary: boolean): Template {
+  const app = shippedApp();
+  if (canary) app.node.setContext("resumeCanaryRepository", "acme/canary");
+  return Template.fromStack(releaseStacks(app).reviewer);
+}
+
+function completionBindings(
+  resources: Record<string, any>,
+  partition: string,
+  region: string,
+  urlSuffix: string,
+) {
+  const account = "123456789012";
+  const cluster = `arn:${partition}:ecs:${region}:${account}:cluster/${"c".repeat(96)}`;
+  const stack = `arn:${partition}:cloudformation:${region}:${account}:stack/${"s".repeat(128)}/a10ca680-74aa-11ed-afa5-12a87EXAMPLE`;
+  const taskPrefix = `arn:${partition}:ecs:${region}:${account}:task-definition/`;
+  const executionPrefix = `arn:${partition}:states:${region}:${account}:execution:`;
+  const revision = "2147483647";
   const resolveValue = (value: any): any => {
     if (value === null || typeof value !== "object") return value;
     if (Array.isArray(value)) return value.map(resolveValue);
     if (value.Ref) {
       const name = value.Ref;
       const constants: Record<string, string> = {
-        "AWS::Partition": "aws",
-        "AWS::Region": "us-east-1",
-        "AWS::AccountId": "123456789012",
-        "AWS::URLSuffix": "amazonaws.com",
+        "AWS::Partition": partition,
+        "AWS::Region": region,
+        "AWS::AccountId": account,
+        "AWS::URLSuffix": urlSuffix,
+        "AWS::StackId": stack,
         ArtifactsBucket: "a".repeat(63),
         ImageRepositoryName: "marassets-images2d38c313-9bbqcxrwvtjx",
       };
       if (constants[name]) return constants[name];
       if (resources[name]?.Type === "AWS::ECS::TaskDefinition") {
-        return `arn:aws:ecs:us-east-1:123456789012:task-definition/${resources[name].Properties.Family}:9999`;
+        return `${taskPrefix}${resources[name].Properties.Family}:${revision}`;
       }
-      return template.Parameters?.[name]?.Default ?? "resource";
+      const image = IMAGE_TARGETS.findIndex(
+        (target) => imageParameter(target) === name,
+      );
+      if (image !== -1) {
+        return `sha256:${image.toString(16).repeat(64)}`;
+      }
+      throw new Error(`Unresolved completion Ref ${name}`);
     }
     if (value["Fn::Join"])
       return value["Fn::Join"][1].map(resolveValue).join(value["Fn::Join"][0]);
@@ -619,36 +637,75 @@ test("completion broker environments fit Lambda's 4 KB configuration limit", () 
     if (value["Fn::GetAtt"]) {
       const [name, attribute] = value["Fn::GetAtt"];
       if (resources[name]?.Type === "AWS::ECS::Cluster" && attribute === "Arn")
-        return `arn:aws:ecs:us-east-1:123456789012:cluster/${"c".repeat(64)}`;
+        return cluster;
       throw new Error(`Unresolved environment binding ${name}.${attribute}`);
     }
-    throw new Error(`Unresolved environment binding ${JSON.stringify(value)}`);
+    return Object.fromEntries(
+      Object.entries(value).map(([key, node]) => [key, resolveValue(node)]),
+    );
   };
-  for (const [name, resource] of Object.entries(resources) as [string, any][]) {
-    if (
-      !/^(ECSCompletion|ECSStoppedEvidence)/.test(name) ||
-      resource.Type !== "AWS::Lambda::Function"
-    )
-      continue;
-    const variables = Object.fromEntries(
-      Object.entries(resource.Properties.Environment.Variables).map(
-        ([key, value]) => [key, String(resolveValue(value))],
+  return {
+    cluster,
+    stack,
+    taskPrefix,
+    executionPrefix,
+    revision,
+    resolveValue,
+  };
+}
+
+test("completion broker environments fit Lambda's 4 KB configuration limit", () => {
+  for (const canary of [false, true]) {
+    const template = completionRelease(canary);
+    const functions = Object.values(
+      template.findResources("AWS::Lambda::Function"),
+    ).filter((fn) =>
+      ["ecs-completion", "ecs-stopped"].includes(
+        fn.Properties.Environment.Variables.MAR_HANDLER_MODE,
       ),
     );
-    const bytes = Object.entries(variables).reduce(
-      (sum, [key, value]) =>
-        sum + Buffer.byteLength(key) + Buffer.byteLength(value),
-      0,
-    );
-    expect(bytes).toBeLessThanOrEqual(4096);
-    const config = JSON.parse(variables.MAR_COMPLETION_DEFINITIONS);
-    expect(config.definitions).toHaveLength(18);
-    expect(new Set(config.images).size).toBe(6);
-    for (const definition of config.definitions) {
-      expect(config.prefix + definition.name).toMatch(
-        /^arn:aws:ecs:us-east-1:123456789012:task-definition\/[A-Za-z0-9_-]+:9999$/,
+    expect(functions).toHaveLength(2);
+    for (const [partition, region, urlSuffix] of [
+      ["aws", "ap-southeast-7", "amazonaws.com"],
+      ["aws-cn", "cn-northwest-1", "amazonaws.com.cn"],
+      ["aws-us-gov", "us-gov-west-1", "amazonaws.com"],
+    ]) {
+      const { taskPrefix, revision, resolveValue } = completionBindings(
+        template.toJSON().Resources,
+        partition,
+        region,
+        urlSuffix,
       );
-      expect(config.images[definition.image]).toContain("@sha256:");
+      for (const fn of functions) {
+        const variables: Record<string, string> = resolveValue(
+          fn.Properties.Environment.Variables,
+        );
+        const bytes = Object.entries(variables).reduce(
+          (sum, [key, value]) =>
+            sum + Buffer.byteLength(key) + Buffer.byteLength(value),
+          0,
+        );
+        expect(bytes).toBeLessThanOrEqual(4096);
+        const config = JSON.parse(variables.MAR_COMPLETION_DEFINITIONS);
+        expect(config.prefix).toBe(taskPrefix);
+        expect(config.definitions).toHaveLength(18);
+        expect(new Set(config.images).size).toBe(6);
+        for (const definition of config.definitions) {
+          expect(definition.name).toMatch(
+            new RegExp(`^[A-Za-z0-9_-]+:${revision}$`),
+          );
+          expect(config.images[definition.image]).toMatch(
+            variables.MAR_HANDLER_MODE === "ecs-stopped"
+              ? /^sha256:[0-9a-f]{64}$/
+              : /@sha256:[0-9a-f]{64}$/,
+          );
+        }
+        if (variables.MAR_HANDLER_MODE === "ecs-stopped") {
+          expect(variables.MAR_STOP_ONLY_TASKS).toBeDefined();
+        } else {
+          expect(variables.MAR_STOP_ONLY_TASKS).toBeUndefined();
+        }
+      }
     }
   }
 });
@@ -7109,6 +7166,285 @@ test("native stop patterns retain every family once within EventBridge's 2 KB qu
     );
   expect(actual.sort()).toEqual(expected.sort());
   expect(new Set(actual).size).toBe(expected.length);
+});
+
+test("all task families have one narrow STOPPED route and only native tasks have receipt authority", () => {
+  for (const canary of [false, true]) {
+    const template = completionRelease(canary);
+    const resources = template.toJSON().Resources;
+    const { cluster, stack, taskPrefix, executionPrefix, resolveValue } =
+      completionBindings(
+        resources,
+        "aws-us-gov",
+        "us-gov-west-1",
+        "amazonaws.com",
+      );
+    const [[writerID, writer]] = Object.entries(
+      template.findResources("AWS::Lambda::Function"),
+    ).filter(
+      ([, fn]) =>
+        fn.Properties.Environment.Variables.MAR_HANDLER_MODE === "ecs-stopped",
+    );
+    const writerARN = { "Fn::GetAtt": [writerID, "Arn"] };
+    const rules = Object.entries(
+      template.findResources("AWS::Events::Rule"),
+    ).filter(([, rule]) =>
+      (rule.Properties.Targets ?? []).some(
+        (target: any) => binding(target.Arn) === binding(writerARN),
+      ),
+    );
+    const routes = new Map<string, unknown[]>();
+    for (const [id, rule] of rules) {
+      const { Targets, EventPattern, State } = rule.Properties;
+      expect(State).toBe("ENABLED");
+      expect(Targets).toEqual([
+        {
+          Arn: writerARN,
+          Id: "Target0",
+          RetryPolicy: {
+            MaximumEventAgeInSeconds: 86400,
+            MaximumRetryAttempts: 3,
+          },
+        },
+      ]);
+      const pattern = resolveValue(EventPattern);
+      expect(Buffer.byteLength(JSON.stringify(pattern))).toBeLessThanOrEqual(
+        2048,
+      );
+      expect(pattern).toEqual({
+        source: ["aws.ecs"],
+        "detail-type": ["ECS Task State Change"],
+        detail: {
+          clusterArn: [cluster],
+          lastStatus: ["STOPPED"],
+          desiredStatus: ["STOPPED"],
+          taskDefinitionArn: expect.any(Array),
+          group: expect.any(Array),
+        },
+      });
+      const { taskDefinitionArn: families, group } = pattern.detail;
+      expect(families.length).toBeGreaterThan(0);
+      for (const entry of families) {
+        expect(entry).toEqual({ prefix: expect.stringMatching(/:$/) });
+        expect(routes.has(entry.prefix)).toBe(false);
+        routes.set(entry.prefix, group);
+      }
+      if (id.startsWith("ECSStopOnly")) {
+        expect(rule.DependsOn).toContain(writerID);
+      }
+    }
+    const permissions = Object.values(
+      template.findResources("AWS::Lambda::Permission"),
+    )
+      .map((permission) => permission.Properties)
+      .filter(
+        (permission) => binding(permission.FunctionName) === binding(writerARN),
+      );
+    expect(permissions).toHaveLength(rules.length);
+    for (const [id] of rules) {
+      expect(permissions).toContainEqual({
+        Action: "lambda:InvokeFunction",
+        FunctionName: writerARN,
+        Principal: "events.amazonaws.com",
+        SourceArn: { "Fn::GetAtt": [id, "Arn"] },
+      });
+    }
+
+    const taskDefinitions = template.findResources("AWS::ECS::TaskDefinition");
+    expect(Object.keys(taskDefinitions)).toHaveLength(34);
+    expect([...routes.keys()].sort()).toEqual(
+      Object.values(taskDefinitions)
+        .map(({ Properties }) => `${taskPrefix}${Properties.Family}:`)
+        .sort(),
+    );
+    const machines = Object.keys(
+      template.findResources("AWS::StepFunctions::StateMachine"),
+    );
+    const machineGroup = (name: string) => {
+      const id = machines.find((id) =>
+        new RegExp(`^${name}[0-9A-F]{8}$`).test(id),
+      );
+      expect(id).toBeDefined();
+      return { prefix: `${executionPrefix}${id}-` };
+    };
+    const live = [machineGroup("ReviewMachine")];
+    if (canary) live.push(machineGroup("ResumeCanaryMachine"));
+    const fixture = machineGroup("FixtureMachine");
+    const configured = JSON.parse(
+      resolveValue(writer.Properties.Environment.Variables.MAR_STOP_ONLY_TASKS),
+    );
+    const allowed = new Map<string, unknown[]>();
+    for (const { families, machines } of configured.workflows) {
+      for (const name of families) {
+        const family = configured.prefix + name;
+        expect(allowed.has(family)).toBe(false);
+        allowed.set(
+          family,
+          machines.map((id: string) => ({
+            prefix: `${executionPrefix}${id}-`,
+          })),
+        );
+      }
+    }
+    for (const [id, name] of Object.entries(configured.auth)) {
+      const family = configured.prefix + name;
+      expect(allowed.has(family)).toBe(false);
+      allowed.set(family, [
+        { prefix: `${executionPrefix}${id}-` },
+        `family:${family}`,
+      ]);
+    }
+    expect(allowed.has(configured.sql.family)).toBe(false);
+    allowed.set(configured.sql.family, [configured.sql.stack]);
+    expect(allowed.size).toBe(16);
+    const native = JSON.parse(
+      resolveValue(
+        writer.Properties.Environment.Variables.MAR_COMPLETION_DEFINITIONS,
+      ),
+    ).definitions.map(({ name }: { name: string }) => name.split(":")[0]);
+    const expectedNative: string[] = [];
+    for (const [id, task] of Object.entries(taskDefinitions)) {
+      const family = task.Properties.Family;
+      const prefix = `${taskPrefix}${family}:`;
+      const auth = id.match(/^(Codex|Claude|Antigravity|Grok|Muse)AuthTask/);
+      let expected;
+      if (/^Fixture(Prepare|Finalize|LaunchFailed)Task/.test(id)) {
+        expected = [fixture];
+      } else if (/^(Prepare|Finalize)Task/.test(id)) {
+        expected = live;
+      } else if (auth) {
+        expected = [machineGroup(`${auth[1]}Connection`), `family:${family}`];
+      } else if (/CatalogTask/.test(id)) {
+        expected = [machineGroup("ModelCatalogMachine")];
+      } else if (id.startsWith("LifecycleSQL")) {
+        expect(family).toBe("multi-agent-reviewer-lifecycle-sql");
+        expected = [stack];
+        const [ruleID] = rules.find(([, rule]) =>
+          resolveValue(
+            rule.Properties.EventPattern.detail.taskDefinitionArn,
+          ).some((match: { prefix: string }) => match.prefix === prefix),
+        )!;
+        const [[permissionID]] = Object.entries(
+          template.findResources("AWS::Lambda::Permission"),
+        ).filter(
+          ([, permission]) =>
+            binding(permission.Properties.SourceArn) ===
+            binding({ "Fn::GetAtt": [ruleID, "Arn"] }),
+        );
+        const [provisioner] = Object.values(
+          template.findResources("Custom::HistoryReader"),
+        );
+        expect(provisioner.DependsOn).toEqual(
+          expect.arrayContaining([ruleID, permissionID]),
+        );
+      } else {
+        expect(id).toMatch(/(Review|Extract|Normalize)Task/);
+        expectedNative.push(family);
+        expect(routes.get(prefix)).toEqual([...live, fixture]);
+        expect(allowed.has(family)).toBe(false);
+        continue;
+      }
+      expect(routes.get(prefix)).toEqual(expected);
+      expect(allowed.get(family)).toEqual(expected);
+      const statements = statementsForRole(template, taskRoleId(task));
+      expect(statements.flatMap(actionsOf)).not.toContain(
+        "lambda:InvokeFunction",
+      );
+      expect(objectPatterns(statements, "s3:PutObject")).not.toContain(
+        "ecs-stopped/*",
+      );
+    }
+    expect(native.sort()).toEqual(expectedNative.sort());
+    const writerStatements = statementsForRole(
+      template,
+      writer.Properties.Role["Fn::GetAtt"][0],
+    );
+    expect(objectPatterns(writerStatements, "s3:PutObject")).toEqual([
+      "ecs-stopped/*",
+    ]);
+    expect(objectPatterns(writerStatements, "s3:GetObject")).toEqual([
+      "ecs-stopped/*.json",
+    ]);
+    expect(listPrefixes(writerStatements)).toEqual([["ecs-stopped/*.json"]]);
+    expect(
+      writerStatements
+        .flatMap(actionsOf)
+        .filter(
+          (action) =>
+            action.startsWith("states:") || action === "lambda:InvokeFunction",
+        ),
+    ).toEqual([]);
+  }
+});
+
+// The ecs-stopped writer refuses to start on an allowlist that
+// DecodeStopOnlyTasks (internal/ecscompletion/config.go) rejects, so every
+// check made there is repeated here; change both together.
+test("the synthesized stop-only allowlist satisfies the writer's decoder", () => {
+  const machine = /^[A-Za-z0-9_-]{1,80}$/;
+  const family = /^[A-Za-z0-9_-]{1,255}$/;
+  const keys = (value: unknown) => {
+    expect(value).toEqual(expect.any(Object));
+    expect(Array.isArray(value)).toBe(false);
+    return Object.keys(value as object).sort();
+  };
+  for (const canary of [false, true]) {
+    const template = completionRelease(canary);
+    const [writer] = Object.values(
+      template.findResources("AWS::Lambda::Function"),
+    ).filter(
+      (fn) =>
+        fn.Properties.Environment.Variables.MAR_HANDLER_MODE === "ecs-stopped",
+    );
+    for (const [partition, region, urlSuffix] of [
+      ["aws", "ap-southeast-7", "amazonaws.com"],
+      ["aws-cn", "cn-northwest-1", "amazonaws.com.cn"],
+      ["aws-us-gov", "us-gov-west-1", "amazonaws.com"],
+    ]) {
+      const { cluster, resolveValue } = completionBindings(
+        template.toJSON().Resources,
+        partition,
+        region,
+        urlSuffix,
+      );
+      const body: string = resolveValue(
+        writer.Properties.Environment.Variables.MAR_STOP_ONLY_TASKS,
+      );
+      expect(Buffer.byteLength(body)).toBeLessThanOrEqual(4096);
+      const config = JSON.parse(body);
+      expect(keys(config)).toEqual(["auth", "prefix", "sql", "workflows"]);
+      expect(config.prefix).toEqual(expect.any(String));
+      const arns: string[] = [];
+      const add = (name: unknown, prefixed: boolean) => {
+        expect(name).toEqual(expect.any(String));
+        expect(name).not.toBe("");
+        const full = prefixed ? config.prefix + name : (name as string);
+        expect(full).toMatch(family);
+        arns.push(full);
+      };
+      expect(config.workflows.length).toBeGreaterThan(0);
+      for (const workflow of config.workflows) {
+        expect(keys(workflow)).toEqual(["families", "machines"]);
+        expect(workflow.families.length).toBeGreaterThan(0);
+        expect(workflow.machines.length).toBeGreaterThan(0);
+        for (const id of workflow.machines) expect(id).toMatch(machine);
+        for (const name of workflow.families) add(name, true);
+      }
+      expect(keys(config.auth).length).toBeGreaterThan(0);
+      for (const [id, name] of Object.entries(config.auth)) {
+        expect(id).toMatch(machine);
+        add(name, true);
+      }
+      expect(keys(config.sql)).toEqual(["family", "stack"]);
+      add(config.sql.family, false);
+      expect(new Set(arns).size).toBe(arns.length);
+      const stackPrefix =
+        cluster.split(":cluster/")[0].replace(":ecs:", ":cloudformation:") +
+        ":stack/";
+      expect(config.sql.stack.startsWith(stackPrefix)).toBe(true);
+      expect(config.sql.stack.length).toBeGreaterThan(stackPrefix.length);
+    }
+  }
 });
 
 test("model catalogs discover metadata with isolated provider authority and fixed claim deadlines", async () => {

@@ -204,6 +204,16 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		}
 		b := ecscompletion.Broker{Tasks: c.ECS, Store: &artifacts.S3{Client: c.S3}, Cluster: env("MAR_CLUSTER_ARN"), Bucket: env("MAR_BUCKET"), Definitions: definitions, ExecutionPrefixes: prefixes, CanaryPrefix: canaryPrefix}
 		if mode == "ecs-stopped" {
+			b.StopOnlyTasks, err = ecscompletion.DecodeStopOnlyTasks([]byte(env("MAR_STOP_ONLY_TASKS")), b.Cluster)
+			if err != nil {
+				return nil, &startupError{Reason: "ecs_stop_only_tasks_invalid"}
+			}
+			// A family with a receipt must never take the log-only path.
+			for definition := range definitions {
+				if _, both := b.StopOnlyTasks[definition[:strings.LastIndexByte(definition, ':')]]; both {
+					return nil, &startupError{Reason: "ecs_stop_only_tasks_invalid"}
+				}
+			}
 			return func(ctx context.Context, raw json.RawMessage) error {
 				if err := b.RetainStopped(ctx, raw); err != nil {
 					return messages.InvokeResponse_Error{Type: "ECSStoppedFailed", Message: "trusted ECS STOPPED evidence unavailable"}

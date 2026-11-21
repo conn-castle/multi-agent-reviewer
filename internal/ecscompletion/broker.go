@@ -68,6 +68,7 @@ type Broker struct {
 	ExecutionPrefixes []string
 	CanaryPrefix      string
 	Definitions       map[string]Definition
+	StopOnlyTasks     map[string]StopOnlyTask
 	Now               func() time.Time
 }
 

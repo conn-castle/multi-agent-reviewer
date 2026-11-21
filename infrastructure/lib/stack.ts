@@ -772,7 +772,18 @@ export class ReviewerStack extends cdk.Stack {
           MAR_HANDLER_MODE: mode,
           MAR_BUCKET: bucket.bucketName,
           MAR_CLUSTER_ARN: cluster.clusterArn,
-          MAR_COMPLETION_DEFINITIONS: this.toJsonString(completionDefinitions),
+          // The STOPPED writer uses only family identity. Keep its legacy
+          // configuration readable during an update with digest-only images.
+          MAR_COMPLETION_DEFINITIONS: this.toJsonString(
+            mode === "ecs-stopped"
+              ? {
+                  ...completionDefinitions,
+                  images: completionTargets.map(
+                    (target) => props.imageDigests[target],
+                  ),
+                }
+              : completionDefinitions,
+          ),
         },
         logGroup: new logs.LogGroup(this, `${id}Logs`, {
           retention: logs.RetentionDays.TWO_WEEKS,
@@ -2371,6 +2382,7 @@ export class ReviewerStack extends cdk.Stack {
         End: true,
       },
     };
+    const catalogTasks: StageTask[] = [];
     for (const provider of [
       "codex",
       "claude",
@@ -2389,6 +2401,7 @@ export class ReviewerStack extends cdk.Stack {
         accessPoint: provider === "claude" ? undefined : accessPoints[provider],
         claudeToken: provider === "claude" ? claudeToken : undefined,
       });
+      catalogTasks.push(task);
       task.definition.defaultContainer!.addEnvironment(
         "MAR_AUTH_TABLE",
         authTable.tableName,
@@ -2514,6 +2527,110 @@ export class ReviewerStack extends cdk.Stack {
       ),
       timeout: cdk.Duration.minutes(12),
     });
+    // Use the same family/group bindings for EventBridge and the log-only
+    // writer. Keep each sign-in family paired with its own connection machine
+    // and ECS default group so no cross-provider combinations can match.
+    const familyPrefix = cdk.Names.uniqueId(this);
+    const stopOnlyRule = (
+      id: string,
+      tasks: StageTask[],
+      machines: sfn.StateMachine[],
+      { direct, stack }: { direct?: boolean; stack?: string } = {},
+    ) => {
+      const families = tasks.map(({ definition }) => {
+        // SQL overrides Family on the L1, after the L2 computed its default.
+        const family = (definition.node.defaultChild as ecs.CfnTaskDefinition)
+          .family;
+        if (!family || (!stack && !family.startsWith(familyPrefix))) {
+          throw new Error(`unexpected task family for ${definition.node.path}`);
+        }
+        return family;
+      });
+      // As for native completion, use logical IDs to avoid a machine Ref.
+      const machineIds = machines.map((machine) =>
+        this.getLogicalId(machine.node.defaultChild as sfn.CfnStateMachine),
+      );
+      const group: (string | { prefix: string })[] = machineIds.map((name) => ({
+        prefix: this.formatArn({
+          service: "states",
+          resource: "execution",
+          resourceName: `${name}-`,
+          arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+        }),
+      }));
+      if (direct) group.push(`family:${families[0]}`);
+      if (stack) group.push(stack);
+      const rule = new events.Rule(this, `ECSStopOnly${id}Rule`, {
+        eventPattern: {
+          source: ["aws.ecs"],
+          detailType: ["ECS Task State Change"],
+          detail: {
+            clusterArn: [cluster.clusterArn],
+            taskDefinitionArn: families.map((family) => ({
+              prefix: this.formatArn({
+                service: "ecs",
+                resource: "task-definition",
+                resourceName: `${family}:`,
+                arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+              }),
+            })),
+            lastStatus: ["STOPPED"],
+            desiredStatus: ["STOPPED"],
+            group,
+          },
+        },
+        targets: [
+          new targets.LambdaFunction(stoppedWriter, {
+            retryAttempts: 3,
+            maxEventAge: cdk.Duration.hours(24),
+          }),
+        ],
+      });
+      (rule.node.defaultChild as events.CfnRule).addResourceDependency(
+        stoppedWriter.node.defaultChild as lambda.CfnFunction,
+      );
+      // Provisioning can run during stack creation and update. Its SQL task
+      // needs the rule and its invoke permission before the custom resource runs.
+      if (stack) historyReader.node.addDependency(rule);
+      return {
+        families: stack
+          ? families
+          : families.map((family) => family.slice(familyPrefix.length)),
+        machines: machineIds,
+      };
+    };
+    const workflows = [
+      stopOnlyRule("Review", [prepareTask, finalizeTask], reportedMachines),
+      stopOnlyRule(
+        "Fixture",
+        [fixturePrepareTask, fixtureFinalizeTask, fixtureLaunchFailedTask],
+        [fixtureMachine],
+      ),
+      stopOnlyRule("Catalog", catalogTasks, [catalogMachine]),
+    ];
+    const auth = Object.fromEntries(
+      Object.entries(authTasks).map(([provider, task]) => {
+        const { families, machines } = stopOnlyRule(
+          `${capitalize(provider)}Auth`,
+          [task],
+          [connectionMachines[provider]],
+          { direct: true },
+        );
+        return [machines[0], families[0]];
+      }),
+    );
+    const sql = stopOnlyRule("SQL", [lifecycleSQL], [], {
+      stack: this.stackId,
+    });
+    stoppedWriter.addEnvironment(
+      "MAR_STOP_ONLY_TASKS",
+      this.toJsonString({
+        prefix: familyPrefix,
+        workflows,
+        auth,
+        sql: { family: sql.families[0], stack: this.stackId },
+      }),
+    );
     catalogMachine.grantStartExecution(management);
     management.addEnvironment(
       "MAR_CATALOG_MACHINE",

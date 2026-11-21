@@ -263,7 +263,7 @@ func stopAuthTask(parent context.Context, api ECSAPI, cluster, arn string) error
 	_, stopErr := api.StopTask(ctx, &ecs.StopTaskInput{
 		Cluster: aws.String(cluster),
 		Task:    aws.String(arn),
-		Reason:  aws.String("hosted authentication aborted"),
+		Reason:  aws.String(logctx.HostedAuthECSStopReason),
 	})
 	if stopErr != nil {
 		return serviceFailure(ctx, "hosted auth task could not be stopped", "ECS", "StopTask", arn, stopErr)

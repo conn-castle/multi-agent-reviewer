@@ -36,14 +36,34 @@ func (b Broker) RetainStopped(ctx context.Context, raw json.RawMessage) error {
 		return errors.New("ECS stop event invalid")
 	}
 	e := event.Detail
-	if event.Source != "aws.ecs" || event.Type != "ECS Task State Change" || e.Cluster != b.Cluster || !canonicalTask(b.Cluster, e.Task) || !trustedGroup(e.Group, b.ExecutionPrefixes) || e.Last != "STOPPED" || e.Desired != "STOPPED" || e.StoppedAt.IsZero() {
+	if event.Source != "aws.ecs" || event.Type != "ECS Task State Change" || e.Cluster != b.Cluster || !canonicalTask(b.Cluster, e.Task) || e.Last != "STOPPED" || e.Desired != "STOPPED" || e.StoppedAt.IsZero() {
+		return errors.New("ECS stop event outside trusted namespace")
+	}
+	receipt := taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: e.Cluster, Task: e.Task, Group: e.Group, Definition: e.Definition, StoppedAt: e.StoppedAt, StopCode: e.StopCode}
+	split := strings.LastIndexByte(e.Definition, ':')
+	if split >= 0 {
+		if task, ok := b.StopOnlyTasks[e.Definition[:split]]; ok {
+			workflow := trustedGroup(e.Group, task.executions)
+			directAuth := task.directAuth && e.Group == "family:"+task.family
+			if !workflow && !directAuth && (task.stack == "" || e.Group != task.stack) {
+				return errors.New("ECS stop event outside trusted namespace")
+			}
+			revisionText := e.Definition[split+1:]
+			revision, err := strconv.Atoi(revisionText)
+			if err != nil || revision <= 0 || strconv.Itoa(revision) != revisionText {
+				return errors.New("ECS stop event task definition unrecognized")
+			}
+			logKilledTask(ctx, raw, receipt, task.family, workflow, directAuth)
+			return nil
+		}
+	}
+	if !trustedGroup(e.Group, b.ExecutionPrefixes) {
 		return errors.New("ECS stop event outside trusted namespace")
 	}
 	// STOPPED is a fact about the exact event task, not callback ownership.
 	// Keep delayed events across ordinary task-definition revision updates.
 	// Families are derived from configured native definitions, never the caller.
 	known := false
-	split := strings.LastIndexByte(e.Definition, ':')
 	if split >= 0 {
 		if revision, err := strconv.Atoi(e.Definition[split+1:]); err == nil && revision > 0 {
 			for definition := range b.Definitions {
@@ -58,18 +78,17 @@ func (b Broker) RetainStopped(ctx context.Context, raw json.RawMessage) error {
 	if !known {
 		return errors.New("ECS stop event task definition unrecognized")
 	}
-	receipt := taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: e.Cluster, Task: e.Task, Group: e.Group, Definition: e.Definition, StoppedAt: e.StoppedAt, StopCode: e.StopCode}
 	ctx = maintenance.WithParent(ctx, e.Group)
 	if err := taskproof.Write(ctx, b.Store, b.Bucket, receipt); err != nil {
 		return err
 	}
 	// Every accepted delivery is evaluated, so a redelivered event writes the
 	// line again rather than a kill going unreported.
-	logKilledTask(ctx, raw, receipt)
+	logKilledTask(ctx, raw, receipt, "", true, false)
 	return nil
 }
 
-func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.Stopped) {
+func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.Stopped, family string, workflow, directAuth bool) {
 	if receipt.StopCode == "TaskFailedToStart" {
 		return
 	}
@@ -87,8 +106,8 @@ func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.S
 			Containers    []container     `json:"containers"`
 		} `json:"detail"`
 	}
-	// The receipt has already accepted this event. A malformed optional field
-	// only removes that fact from the diagnosis.
+	// The task identity is already verified. A malformed optional field only
+	// removes that fact from the diagnosis.
 	_ = json.Unmarshal(raw, &event)
 	detail := event.Detail
 	var host *container
@@ -116,8 +135,10 @@ func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.S
 	switch receipt.StopCode {
 	case "UserInitiated":
 		name := receipt.Group[strings.LastIndexByte(receipt.Group, ':')+1:]
-		if detail.StoppedReason == "MAR: workflow "+name+" has ended" {
+		if workflow && detail.StoppedReason == "MAR: workflow "+name+" has ended" {
 			level, stoppedReason = slog.LevelWarn, "workflow_ended"
+		} else if directAuth && detail.StoppedReason == logctx.HostedAuthECSStopReason {
+			level, stoppedReason = slog.LevelWarn, "sign_in_ended"
 		}
 	case "ServiceSchedulerInitiated", "SpotInterruption", "TerminationNotice":
 		// The stop code provides independent evidence of an external stop.
@@ -140,6 +161,9 @@ func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.S
 	}
 	if task := logctx.ECSTaskARN(receipt.Task); task != "" {
 		attrs = append(attrs, slog.String(logctx.TaskARN, task))
+	}
+	if family != "" {
+		attrs = append(attrs, slog.String("task_definition_family", family))
 	}
 	if exitCode != nil {
 		attrs = append(attrs, slog.Int("exit_code", *exitCode))

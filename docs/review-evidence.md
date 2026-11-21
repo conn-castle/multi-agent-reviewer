@@ -312,10 +312,8 @@ heartbeat was sent, which is a top-level span except for the parts listed
 under the heartbeat's description below; heartbeats come from a timer that
 does not wait for that work. A span's completion upload can still be in
 progress after its part has cleared.
-For the tasks it covers, `task_killed` at Warning records a requested stop
-whose reason is the one MAR gives when it stops a task after its workflow
-ended. At Error it records every other kill it logs: a stop by AWS, out of
-memory, or any other requested stop.
+See [stop requests and killed tasks](#stop-requests-and-killed-tasks) for
+`task_killed` coverage and severity.
 
 Timing uploads use immutable conditional writes with verified recovery: at most
 three attempts, five seconds per PUT or reconciliation, and a shared 20-second
@@ -757,27 +755,51 @@ is retried, the line's write starts before that retry, after the first cancel.
   Other stop sites and invocations without the counter omit the field. Output
   can still be retained after the stop request.
 
-`task_killed` is written by the `ecs-stopped` Lambda for each delivery whose
-immutable STOPPED receipt it stores or finds already stored, when that event
+The `ecs-stopped` Lambda writes `task_killed` when an ECS STOPPED event
 establishes that the workload started and was stopped externally or ran out of
-memory. A redelivered event writes the line again, so one kill can produce
-several lines: count kills by distinct `task_arn`, not by lines. A
-user-initiated stop carrying the exact MAR reason for that workflow is a
-Warning. Other qualifying stops are Error. Use `task_arn` to join the record to
-container logs and to `target_task_arn` on an ECS stop request. The receipt
-writer includes its `lambda_request_id`, the screened AWS `stop_code`, and
-numeric `exit_code` when reported. `stopped_reason` can be `workflow_ended` or
-`out_of_memory`. `container_reason` is present only for `out_of_memory`. AWS's
-original reason text is excluded.
+memory. It evaluates every accepted delivery. Count kills by distinct
+`task_arn` because a redelivery can write another line for the same task.
 
-The STOPPED writer currently covers workflow-owned review, extraction and
-normalization tasks, including their configured fixture variants. Killed
-preparation, finalization, sign-in and catalog tasks produce no `task_killed`
-line. Widening that coverage requires an infrastructure change. An ordinary
-exit or an exit code such as 137 with a generic reason is ambiguous. Follow
-the existing stage and workflow evidence in those cases. A stop Warning
-records a request, while `task_killed` records evidence of an outcome. A log
-delivery failure can leave a receipt without a corresponding line.
+The writer covers all 34 MAR task-definition families in the application
+cluster:
+
+| Families                                                                  | Count | Launch groups                                               |
+| ------------------------------------------------------------------------- | ----: | ----------------------------------------------------------- |
+| Review, extraction and normalization                                      |    18 | Review, fixture and configured resume-canary workflows      |
+| Preparation and finalization                                              |     2 | Review and configured resume-canary workflows               |
+| Fixture preparation, fixture finalization and fixture launch-failure task |     3 | Fixture workflow                                            |
+| Provider sign-in                                                          |     5 | The provider's connection workflow or direct hosted sign-in |
+| Provider model catalog                                                    |     5 | Model catalog workflow                                      |
+| Lifecycle SQL                                                             |     1 | Application stack during provisioning, including updates    |
+
+For review, extraction and normalization, the writer first stores or verifies
+the immutable STOPPED receipt. The other families write the log line only and
+include the configured `task_definition_family`. For a task without a review
+run, use the family and `task_arn` to identify it. The line also carries the
+writer component, timestamp, level, `lambda_request_id`, screened `stop_code`
+and numeric `exit_code` when available. Review identifiers, raw groups,
+overrides and AWS's original reason text are omitted. Use `task_arn` to join
+the line to container logs and to `target_task_arn` on a stop request.
+
+A stop carrying MAR's exact workflow cleanup reason is a Warning with
+`stopped_reason=workflow_ended`. Direct hosted sign-in cleanup is a Warning with
+`stopped_reason=sign_in_ended`. Other qualifying stops are Error.
+An abandoned browser sign-in normally ends inside its task: the sign-in stage
+stops itself after 15 minutes, before its connection workflow's 20-minute
+limit, and that ordinary exit writes no kill line. A catalog task likewise ends
+its discovery when its job's 10-minute window, which starts before the
+workflow, expires. If a sign-in or catalog workflow times out or is stopped
+while its task still runs, the task can be stopped by MAR's lifecycle cleanup,
+which is a Warning with `stopped_reason=workflow_ended`, or by Step Functions.
+A Step Functions stop carries text MAR does not set and is an Error. AWS
+documentation does not state the stop code or reason that stop gives the task;
+the real event awaits proof on an installation.
+`stopped_reason` and `container_reason` can identify `out_of_memory` when the
+event establishes that cause. An external stop with no recognized reason
+carries the stop code alone for its cause. An ordinary exit, a generic exit code
+of 137 or a failure before the workload starts produces no kill line. Use the
+container and workflow evidence in those cases. A delivery failure can leave a
+native STOPPED receipt without a corresponding line.
 
 Select the container, STOPPED writer, and relevant lifecycle log groups in
 CloudWatch Logs Insights. Where heartbeat logging is available, the first
@@ -785,7 +807,8 @@ heartbeat in this descending timeline is the last one received for the task.
 
 ```text
 fields @timestamp, component, msg, level, task_arn, target_task_arn, reason,
-       output_saved, stop_code, exit_code, stopped_reason, container_reason
+       task_definition_family, output_saved, stop_code, exit_code,
+       stopped_reason, container_reason
 | filter task_arn = "TASK_ARN" or target_task_arn = "TASK_ARN"
 | filter msg in ["stop_requested", "task_killed", "heartbeat"]
 | sort @timestamp desc

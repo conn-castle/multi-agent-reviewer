@@ -913,6 +913,7 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	handler, err := newHandler("ecs-stopped", env(map[string]string{
 		"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["pinned"],"definitions":[{"name":"review:1","stage":"review","image":0}]}`,
 		"MAR_COMPLETION_EXECUTIONS":  `["arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"]`,
+		"MAR_STOP_ONLY_TASKS":        `{"prefix":"MultiAgentReviewer","workflows":[{"families":["PrepareTask"],"machines":["ReviewMachine"]}],"auth":{"CodexConnection":"CodexAuthTask"},"sql":{"family":"multi-agent-reviewer-lifecycle-sql","stack":"arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/a10ca680-74aa-11ed-afa5-12a876543210"}}`,
 		"MAR_CLUSTER_ARN":            cluster,
 		"MAR_BUCKET":                 testBucket,
 	}), awsClients{S3: store})
@@ -934,5 +935,220 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	logctxtest.RequireCommon(t, lines, "ecs-stopped")
 	if len(lines) != 1 || lines[0]["msg"] != "task_killed" || lines[0]["level"] != "ERROR" || lines[0]["lambda_request_id"] != "synthetic-invocation" || lines[0]["task_arn"] != task {
 		t.Fatalf("got %v", lines)
+	}
+	if _, present := lines[0]["task_definition_family"]; present {
+		t.Fatalf("native kill fields changed: %v", lines[0])
+	}
+}
+
+func TestECSStoppedLogOnlyInvocations(t *testing.T) {
+	const (
+		cluster         = "arn:aws:ecs:us-east-1:123456789012:cluster/MultiAgentReviewer-Cluster-AbCdEf"
+		task            = "arn:aws:ecs:us-east-1:123456789012:task/MultiAgentReviewer-Cluster-AbCdEf/a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3"
+		familyPrefix    = "arn:aws:ecs:us-east-1:123456789012:task-definition/"
+		reviewGroup     = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-j2EExb6HMc0p:review-31"
+		canaryGroup     = "arn:aws:states:us-east-1:123456789012:execution:ResumeCanaryMachine9EC194D0-CaNaRy:canary-31"
+		fixtureGroup    = "arn:aws:states:us-east-1:123456789012:execution:FixtureMachine4389872B-FiXtUrE:fixture-31"
+		connectionGroup = "arn:aws:states:us-east-1:123456789012:execution:CodexConnectionA0BDCA1D-CoNnEcT:connection-31"
+		catalogGroup    = "arn:aws:states:us-east-1:123456789012:execution:ModelCatalogMachine1E2D3C4B-CaTaLoG:catalog-31"
+		stackGroup      = "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/a10ca680-74aa-11ed-afa5-12a876543210"
+		prepareFamily   = "MultiAgentReviewerPrepareTask07F4C9F1"
+		finalizeFamily  = "MultiAgentReviewerFinalizeTaskC1F747AA"
+		authFamily      = "MultiAgentReviewerCodexAuthTaskB8995914"
+		directGroup     = "family:" + authFamily
+		sqlFamily       = "multi-agent-reviewer-lifecycle-sql"
+	)
+	settings := map[string]string{
+		"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["sha256:pinned"],"definitions":[{"name":"review:25","stage":"review","image":0}]}`,
+		"MAR_COMPLETION_EXECUTIONS":  `["arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-","arn:aws:states:us-east-1:123456789012:execution:ResumeCanaryMachine9EC194D0-","arn:aws:states:us-east-1:123456789012:execution:FixtureMachine4389872B-"]`,
+		"MAR_STOP_ONLY_TASKS": `{"prefix":"MultiAgentReviewer","workflows":[
+			{"families":["PrepareTask07F4C9F1","FinalizeTaskC1F747AA"],"machines":["ReviewMachine49B6703C","ResumeCanaryMachine9EC194D0"]},
+			{"families":["FixturePrepareTaskE83DB92B","FixtureFinalizeTaskCD0CA361","FixtureLaunchFailedTask1E917135"],"machines":["FixtureMachine4389872B"]},
+			{"families":["CodexCatalogTask5D3B3E9F"],"machines":["ModelCatalogMachine1E2D3C4B"]}],
+			"auth":{"CodexConnectionA0BDCA1D":"CodexAuthTaskB8995914","GrokConnection1E2D3C4B":"GrokAuthTaskA5ABA866"},
+			"sql":{"family":"multi-agent-reviewer-lifecycle-sql","stack":"` + stackGroup + `"}}`,
+		"MAR_CLUSTER_ARN": cluster,
+		"MAR_BUCKET":      testBucket,
+	}
+	// An attempted S3 operation panics on the embedded nil client, even if the
+	// handler would swallow an ordinary storage error.
+	handler, err := newHandler("ecs-stopped", env(settings), awsClients{S3: struct{ objectClient }{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoke := invocation("ecs-stopped", handler, aws.Config{}, "")
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "synthetic-stop-invocation"})
+	host := func(fields map[string]any) []any {
+		container := map[string]any{"name": "host", "lastStatus": "STOPPED"}
+		for key, value := range fields {
+			container[key] = value
+		}
+		return []any{container}
+	}
+	detail := func(family, group string) map[string]any {
+		return map[string]any{
+			"clusterArn": cluster, "taskArn": task, "group": group,
+			"taskDefinitionArn": familyPrefix + family + ":3",
+			"lastStatus":        "STOPPED", "desiredStatus": "STOPPED",
+			"stopCode": "UserInitiated", "stoppedReason": "PRIVATE_OPERATOR_REASON",
+			"stoppedAt":  "2026-11-20T20:57:43Z",
+			"containers": host(map[string]any{"exitCode": 143}),
+			"overrides": map[string]any{"containerOverrides": []any{map[string]any{
+				"name": "host", "environment": []any{
+					map[string]any{"name": "MAR_CLOUD_REQUEST", "value": `{"run_id":"PRIVATE_OVERRIDE","task_definition_family":"FORGED"}`},
+				},
+			}}},
+		}
+	}
+	deliver := func(t *testing.T, fields map[string]any) {
+		t.Helper()
+		response, err := logctxtest.Invoke(t, ctx, invoke, map[string]any{
+			"version": "0", "id": "b486c563-7f87-49e1-a116-f83b31ca2338",
+			"source": "aws.ecs", "detail-type": "ECS Task State Change", "account": "123456789012",
+			"time": "2026-11-20T20:57:44Z", "region": "us-east-1", "resources": []string{task}, "detail": fields,
+		})
+		if err != nil || string(response) != "null" {
+			t.Fatalf("response=%q err=%v", response, err)
+		}
+	}
+	for _, tc := range []struct {
+		name, family, group, reason, level, stoppedReason string
+	}{
+		{name: "live preparation", family: prepareFamily, group: reviewGroup},
+		{name: "canary preparation", family: prepareFamily, group: canaryGroup},
+		{name: "fixture preparation", family: "MultiAgentReviewerFixturePrepareTaskE83DB92B", group: fixtureGroup},
+		{name: "live finalization", family: finalizeFamily, group: reviewGroup, reason: "MAR: workflow review-31 has ended", level: "WARN", stoppedReason: "workflow_ended"},
+		{name: "canary finalization", family: finalizeFamily, group: canaryGroup},
+		{name: "fixture finalization", family: "MultiAgentReviewerFixtureFinalizeTaskCD0CA361", group: fixtureGroup},
+		{name: "fixture launch-failure task that started", family: "MultiAgentReviewerFixtureLaunchFailedTask1E917135", group: fixtureGroup},
+		{name: "browser sign-in", family: authFamily, group: connectionGroup, reason: "hosted authentication aborted"},
+		{name: "direct sign-in ended", family: authFamily, group: directGroup, reason: "hosted authentication aborted", level: "WARN", stoppedReason: "sign_in_ended"},
+		{name: "near miss direct sign-in reason", family: authFamily, group: directGroup, reason: "hosted authentication aborted "},
+		{name: "catalog", family: "MultiAgentReviewerCodexCatalogTask5D3B3E9F", group: catalogGroup},
+		{name: "SQL", family: sqlFamily, group: stackGroup},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			event := detail(tc.family, tc.group)
+			if tc.reason != "" {
+				event["stoppedReason"] = tc.reason
+			}
+			deliver(t, event)
+			lines := logctxtest.Lines(t, logs.Bytes())
+			logctxtest.RequireCommon(t, lines, "review-status")
+			if len(lines) != 1 || lines[0]["msg"] != "task_killed" {
+				t.Fatalf("got %v", lines)
+			}
+			line := lines[0]
+			level := tc.level
+			if level == "" {
+				level = "ERROR"
+			}
+			for key, want := range map[string]any{
+				"level": level, "task_arn": task, "task_definition_family": tc.family,
+				"lambda_request_id": "synthetic-stop-invocation", "stop_code": "UserInitiated", "exit_code": float64(143),
+			} {
+				if line[key] != want {
+					t.Fatalf("%s=%v, want %v: %v", key, line[key], want, line)
+				}
+			}
+			if got, present := line["stopped_reason"]; (tc.stoppedReason == "" && present) || (tc.stoppedReason != "" && got != tc.stoppedReason) {
+				t.Fatalf("unexpected stopped_reason: %v", line)
+			}
+			for _, key := range []string{"group", "run_id", "execution_arn", "pr", "stoppedReason", "overrides", "container_reason"} {
+				if _, present := line[key]; present {
+					t.Fatalf("unexpected %s: %v", key, line)
+				}
+			}
+			if strings.Contains(logs.String(), "PRIVATE_") || strings.Contains(logs.String(), "FORGED") ||
+				(tc.reason != "" && strings.Contains(logs.String(), tc.reason)) {
+				t.Fatalf("untrusted text in log: %s", logs)
+			}
+		})
+	}
+
+	t.Run("redelivery after an incomplete event", func(t *testing.T) {
+		logs := captureLogs(t)
+		event := detail(authFamily, directGroup)
+		event["stopCode"] = "EssentialContainerExited"
+		event["containers"] = host(map[string]any{"exitCode": 137})
+		deliver(t, event)
+		if logs.Len() != 0 {
+			t.Fatalf("generic 137: %s", logs)
+		}
+		event["containers"] = host(map[string]any{"exitCode": 137, "reason": "OutOfMemoryError: PRIVATE_DIAGNOSIS"})
+		for range 2 {
+			deliver(t, event)
+		}
+		lines := logctxtest.Lines(t, logs.Bytes())
+		if len(lines) != 2 {
+			t.Fatalf("expected one line per qualifying delivery: %s", logs)
+		}
+		for _, line := range lines {
+			if line["msg"] != "task_killed" || line["level"] != "ERROR" || line["container_reason"] != "out_of_memory" || line["exit_code"] != float64(137) || line["task_arn"] != task {
+				t.Fatalf("unexpected OOM log: %v", line)
+			}
+		}
+		if strings.Contains(logs.String(), "PRIVATE_") {
+			t.Fatalf("untrusted text in log: %s", logs)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, stopCode string
+		containers     []any
+	}{
+		{name: "no host", stopCode: "TerminationNotice", containers: []any{map[string]any{"name": "sidecar", "lastStatus": "STOPPED", "exitCode": 137}}},
+		{name: "no start", stopCode: "UserInitiated", containers: host(nil)},
+		{name: "ordinary success", stopCode: "EssentialContainerExited", containers: host(map[string]any{"exitCode": 0})},
+		{name: "failure before launch", stopCode: "TaskFailedToStart", containers: host(map[string]any{"exitCode": 137, "reason": "OutOfMemoryError"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			event := detail("MultiAgentReviewerFixtureLaunchFailedTask1E917135", fixtureGroup)
+			event["stopCode"], event["containers"] = tc.stopCode, tc.containers
+			deliver(t, event)
+			if logs.Len() != 0 {
+				t.Fatalf("unexpected kill: %s", logs)
+			}
+		})
+	}
+
+	for _, tc := range []struct{ name, field, value string }{
+		{"foreign event source", "source", "mar.custom"},
+		{"wrong event type", "detail-type", "ECS Container Instance State Change"},
+		{"foreign cluster", "clusterArn", cluster + "-foreign"},
+		{"foreign task ARN", "taskArn", strings.Replace(task, "123456789012", "987654321098", 1)},
+		{"noncanonical task ARN", "taskArn", strings.ToUpper(task)},
+		{"foreign definition account", "taskDefinitionArn", strings.Replace(familyPrefix, "123456789012", "987654321098", 1) + authFamily + ":3"},
+		{"foreign definition Region", "taskDefinitionArn", strings.Replace(familyPrefix, "us-east-1", "us-west-2", 1) + authFamily + ":3"},
+		{"adjacent family", "taskDefinitionArn", familyPrefix + authFamily + "Other:3"},
+		{"absent revision", "taskDefinitionArn", familyPrefix + authFamily},
+		{"zero revision", "taskDefinitionArn", familyPrefix + authFamily + ":0"},
+		{"noncanonical revision", "taskDefinitionArn", familyPrefix + authFamily + ":03"},
+		{"signed revision", "taskDefinitionArn", familyPrefix + authFamily + ":+3"},
+		{"foreign workflow", "group", reviewGroup},
+		{"another provider's group", "group", "family:MultiAgentReviewerGrokAuthTaskA5ABA866"},
+		{"another provider's workflow", "group", "arn:aws:states:us-east-1:123456789012:execution:GrokConnection1E2D3C4B-GrOk:connection-31"},
+		{"malformed execution group", "group", connectionGroup + ":forged"},
+		{"foreign workflow account", "group", strings.Replace(connectionGroup, "123456789012", "987654321098", 1)},
+		{"missing stop time", "stoppedAt", ""},
+		{"running task", "lastStatus", "RUNNING"},
+		{"not stopped", "desiredStatus", "RUNNING"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			fields := detail(authFamily, connectionGroup)
+			event := map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": fields}
+			if _, inEnvelope := event[tc.field]; inEnvelope {
+				event[tc.field] = tc.value
+			} else {
+				fields[tc.field] = tc.value
+			}
+			_, err := logctxtest.Invoke(t, ctx, invoke, event)
+			if err == nil || len(records(t, logs, "task_killed")) != 0 {
+				t.Fatalf("untrusted event produced a kill or succeeded: err=%v logs=%s", err, logs)
+			}
+		})
 	}
 }
