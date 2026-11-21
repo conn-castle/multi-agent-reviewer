@@ -5,14 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
@@ -455,4 +460,69 @@ func TestCatalogFailuresAreEachLoggedOnceForEveryCaller(t *testing.T) {
 			logs.excludes("private catalog dependency text")
 		})
 	}
+}
+
+func TestManagementLogVolume(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	store := addCatalog(f, cloud)
+	logs := captureLogs(t)
+	cookie := f.login(t)
+	if cookie.Value == "" {
+		t.Fatal("OAuth flow produced no session")
+	}
+	logbudgettest.Shared(t, "management GitHub sign-in", 1, 2, logs.buf.Bytes())
+	logs.buf.Reset()
+
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+	handler := logctx.Lambda(FunctionURL(f.h))
+	getPage := func() events.LambdaFunctionURLResponse {
+		t.Helper()
+		var response events.LambdaFunctionURLResponse
+		event := events.LambdaFunctionURLRequest{
+			RawPath: "/connections/codex", Cookies: []string{cookie.Name + "=" + cookie.Value},
+			RequestContext: events.LambdaFunctionURLRequestContext{
+				RequestID: logbudget.RequestID,
+				HTTP:      events.LambdaFunctionURLRequestContextHTTPDescription{Method: http.MethodGet},
+			},
+		}
+		raw, err := logctxtest.Invoke(t, ctx, handler, event)
+		if err != nil || json.Unmarshal(raw, &response) != nil {
+			t.Fatalf("management response=%s err=%v", raw, err)
+		}
+		return response
+	}
+	page := getPage()
+	if page.StatusCode != 200 || !strings.Contains(page.Body, "Connect Codex") || len(cloud.starts) != 0 {
+		t.Fatalf("connection page: status=%d, starts=%d", page.StatusCode, len(cloud.starts))
+	}
+	logbudgettest.Shared(t, "management page load", 10, 1, logs.buf.Bytes())
+
+	token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
+	logs.buf.Reset()
+	if w := f.request("POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); w.Code != 303 || len(cloud.starts) != 1 {
+		t.Fatalf("provider sign-in: status=%d, starts=%d", w.Code, len(cloud.starts))
+	}
+	logbudgettest.Shared(t, "management provider sign-in start", 1, 1, logs.buf.Bytes())
+	attempt := currentAttempt(t, f)
+	handoff, err := f.h.Connections.handoff(attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs.buf.Reset()
+	poll := getPage()
+	if poll.StatusCode != 200 || !strings.Contains(poll.Body, `data-poll="true"`) || len(cloud.starts) != 1 {
+		t.Fatalf("provider poll: status=%d, starts=%d", poll.StatusCode, len(cloud.starts))
+	}
+	// One two-minute sign-in tab per day, polling at the UI's 2s interval.
+	logbudgettest.Shared(t, "management connection poll", 60, 1, logs.buf.Bytes())
+
+	if err := handoff.PublishConnected(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	logs.buf.Reset()
+	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(Invocation(f.h)), map[string]string{"operation": "catalog_refresh"}); err != nil ||
+		store.rows["codex"].Pending == nil || len(cloud.starts) != 2 {
+		t.Fatalf("catalog refresh: pending=%v starts=%d err=%v", store.rows["codex"].Pending, len(cloud.starts), err)
+	}
+	logbudgettest.Shared(t, "scheduled catalog refresh with one connected provider", 1, 1, logs.buf.Bytes())
 }

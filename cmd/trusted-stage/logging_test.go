@@ -18,6 +18,8 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
@@ -121,7 +123,7 @@ func TestFixturePreparationCompletionInLambda(t *testing.T) {
 				}
 				return nil
 			}}
-			ctx := lambdacontext.NewContext(runtimeContext(t), &lambdacontext.LambdaContext{AwsRequestID: "fixture-invocation"})
+			ctx := lambdacontext.NewContext(runtimeContext(t), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 			scratch := t.TempDir()
 			handler := logctx.Lambda(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
 				return handlePreparation(ctx, input, "fixture-prepare", scratch, store,
@@ -138,6 +140,7 @@ func TestFixturePreparationCompletionInLambda(t *testing.T) {
 			if err != nil || string(response) != `{"run_id":"abcdefghijklmnop","stage":"fixture-prepare","status":"recorded","classification":"success"}` {
 				t.Fatalf("fixture response = %s, %v", response, err)
 			}
+			firstLogs := bytes.Clone(logs.Bytes())
 			writes := memory.writes
 			response, err = logctxtest.Invoke(t, ctx, handler, input)
 			if err != nil || string(response) != `{"status":"recorded","classification":"success"}` || memory.writes != writes ||
@@ -153,7 +156,7 @@ func TestFixturePreparationCompletionInLambda(t *testing.T) {
 					t.Fatalf("Lambda ran a container heartbeat: %v", line)
 				case "preparation_completion":
 					completions++
-					if line["level"] != "INFO" || line["lambda_request_id"] != "fixture-invocation" ||
+					if line["level"] != "INFO" || line["lambda_request_id"] != logbudget.RequestID ||
 						line["run_id"] != "abcdefghijklmnop" || line["status"] != "recorded" {
 						t.Fatalf("fixture completion = %v", line)
 					}
@@ -165,6 +168,7 @@ func TestFixturePreparationCompletionInLambda(t *testing.T) {
 			if completions != 1 {
 				t.Fatalf("fixture commit and replay wrote %d completion lines", completions)
 			}
+			logbudgettest.Check(t, logbudget.PrepareLambda, firstLogs)
 		})
 	}
 }

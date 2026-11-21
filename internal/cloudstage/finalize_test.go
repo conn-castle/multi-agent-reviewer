@@ -19,6 +19,8 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -473,7 +475,7 @@ func TestFinalizeDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 	t.Setenv(postgres.DatabaseURLEnv, "postgres://mar:PRIVATE_PASSWORD@"+rejectingPostgres(t)+"/mar?sslmode=disable")
 	var logs bytes.Buffer
 	prior := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "finalize"))
+	slog.SetDefault(logctx.New(&logs, "finalize").With(logctx.TaskARN, logbudget.TaskARN))
 	defer slog.SetDefault(prior)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 
@@ -517,6 +519,7 @@ func TestFinalizeDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 	if strings.Contains(logs.String(), "PRIVATE_") {
 		t.Fatal("server text or credentials leaked into logs")
 	}
+	logbudgettest.Check(t, logbudget.FinalizeStage, logs.Bytes())
 }
 
 func TestFinalizationOutcomeReportsAcceptedReviewAsPublished(t *testing.T) {

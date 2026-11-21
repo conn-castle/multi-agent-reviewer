@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
@@ -45,6 +47,7 @@ func (s *catalogFixtureStore) Complete(ctx context.Context, _ modelcatalog.Job, 
 func TestCatalogWorkerChecksClaimAndConnectionBeforeCredentials(t *testing.T) {
 	for _, scenario := range []string{"stale claim", "reconnected", "success", "failed discovery", "canceled", "completion conflict", "completion failed"} {
 		t.Run(scenario, func(t *testing.T) {
+			logs := logbudgettest.Capture(t, "catalog", logctx.TaskARN, logbudget.TaskARN)
 			job := modelcatalog.Job{Provider: "codex", ID: strings.Repeat("a", 32), Image: "sha256:" + strings.Repeat("b", 64), Connection: modelcatalog.ConnectionHash("original"), Started: time.Now().Unix(), Expires: time.Now().Add(modelcatalog.RefreshWindow).Unix()}
 			store := &catalogFixtureStore{current: modelcatalog.Catalog{Pending: &job}, connection: "original"}
 			if scenario == "stale claim" {
@@ -101,6 +104,9 @@ func TestCatalogWorkerChecksClaimAndConnectionBeforeCredentials(t *testing.T) {
 				if err == nil || calls != 1 || store.completions != 1 || store.result != nil || store.reason != "discovery_failed" {
 					t.Fatal(calls, store.completions, err)
 				}
+			}
+			if scenario == "success" {
+				logbudgettest.Shared(t, "catalog worker refresh per provider", 5, 0, logs.Bytes())
 			}
 		})
 	}

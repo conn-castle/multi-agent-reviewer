@@ -11,12 +11,17 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const (
@@ -283,6 +288,7 @@ func TestExtractCommitsFailedManifestForUnverifiableSource(t *testing.T) {
 }
 
 func TestExtractWithoutDurableStorageFailsLoudly(t *testing.T) {
+	logs := logbudgettest.Capture(t, "extract", logctx.TaskARN, logbudget.TaskARN)
 	store := &failStore{err: errors.New("PRIVATE_STORAGE_ERROR")}
 	raw, _ := json.Marshal(extractRequest(ProviderWork{Provider: "codex", ReviewerID: "codex", ProviderAttemptID: "codexattempt0001"}))
 	out, err := Extract(context.Background(), raw, Host{Store: store})
@@ -292,6 +298,7 @@ func TestExtractWithoutDurableStorageFailsLoudly(t *testing.T) {
 	if strings.Contains(string(EncodeOutcome(out)), "PRIVATE_") {
 		t.Fatalf("unsafe outcome: %s", EncodeOutcome(out))
 	}
+	logbudgettest.Check(t, logbudget.ExtractFailed, logs.Bytes())
 }
 
 func TestDecodeExtractAcceptsIdentitiesOnly(t *testing.T) {
@@ -363,4 +370,123 @@ func TestStageDeadlineIsDistinguishedFromTaskCancellation(t *testing.T) {
 	if !strings.Contains(logs.String(), `"deadline":"stage_deadline"`) {
 		t.Fatalf("stage deadline was not identified: %s", logs.String())
 	}
+}
+
+func TestExtractionAndGroupingLogBudget(t *testing.T) {
+	// logbudgettest measures work_dir at the deployed work root.
+	if logbudget.WorkRoot != WorkRoot {
+		t.Fatalf("budget work root %q, stage containers use %q", logbudget.WorkRoot, WorkRoot)
+	}
+	useTaskWorkRoot(t)
+	var enabled []string
+	for _, instance := range reviewsettings.Defaults().ReviewerInstances() {
+		if instance.Reviewer.Enabled {
+			enabled = append(enabled, instance.Provider)
+		}
+	}
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "four completed extractions", true: "missing extraction"}[fail], func(t *testing.T) {
+			store, providers := fixtureRun(t, enabled...)
+			for _, p := range providers {
+				reviewBranch(t, store, p, "")
+			}
+			logs := logbudgettest.Capture(t, "extract", logctx.TaskARN, logbudget.TaskARN)
+			extractions := providers
+			if fail {
+				extractions = providers[:len(providers)-1]
+			}
+			for _, p := range extractions {
+				logs.Reset()
+				out, err := runStage(t, Extract, store, extractRequest(p))
+				m, ok := extractionManifest(t, store, p.ReviewerID)
+				if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) || !ok || m.Outcome != "success" {
+					t.Fatalf("extract %s: %+v, %v, manifest %+v", p.ReviewerID, out, err, m)
+				}
+				logbudgettest.Check(t, logbudget.Extract, logs.Bytes())
+			}
+			group := logbudgettest.Capture(t, "normalize", logctx.TaskARN, logbudget.TaskARN)
+			out, err := runStage(t, Normalize, store, NormalizeRequest{
+				RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true,
+			})
+			if err != nil || out.Status != StatusRecorded {
+				t.Fatalf("normalize: %+v, %v", out, err)
+			}
+			m := normalizationManifest(t, store)
+			if fail {
+				if m.Outcome != "failed" || m.NormalizedOutput != nil || !strings.Contains(m.Failure, providers[len(providers)-1].ReviewerID) {
+					t.Fatalf("missing extraction did not fail grouping: %+v", m)
+				}
+				logbudgettest.Check(t, logbudget.Group, group.Bytes())
+				return
+			}
+			if m.Outcome != "success" || m.NormalizedOutput == nil || len(m.Input.Providers) != len(providers) {
+				t.Fatalf("grouping lost extraction outcomes: %+v", m)
+			}
+			for _, p := range m.Input.Providers {
+				if p.Extraction == nil {
+					t.Fatalf("missing linked extraction for %s", p.ReviewerKey())
+				}
+			}
+			logbudgettest.Check(t, logbudget.Group, group.Bytes())
+		})
+	}
+}
+
+func TestGroupingDeadlineLogBudget(t *testing.T) {
+	var lifetime time.Duration
+	for _, workload := range logbudget.Workloads(1) {
+		for _, task := range workload.Tasks {
+			if task.Stage == logbudget.GroupFailed {
+				lifetime = task.Duration
+			}
+		}
+	}
+	if lifetime <= logbudget.CompletionReserve {
+		t.Fatalf("no modeled grouping lifetime past the completion reserve: %s", lifetime)
+	}
+	// The bubble's clock moves only while every goroutine in it waits, so
+	// the timing cutoff and the deadline pass after grouping waits for them.
+	synctest.Test(t, func(t *testing.T) {
+		// Stored timing events carry the clock with nanoseconds, as on a host.
+		time.Sleep(123456789 * time.Nanosecond)
+		useTaskWorkRoot(t)
+		store, providers := fixtureRun(t, "codex")
+		reviewBranch(t, store, providers[0], "")
+		if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusRecorded || out.Classification != "success" {
+			t.Fatalf("extraction: %+v, %v", out, err)
+		}
+		// cmd/reviewer bounds stage work as below: the original execution
+		// deadline, then ecscompletion.Begin's timing cutoff before it. Grouping
+		// starts the modeled lifetime before the deadline, waits for it, and
+		// logs the timing events that follow the cutoff instead of storing them.
+		deadline := time.Now().Add(lifetime)
+		ctx, cancel, err := ExecutionContext(context.Background(), deadline.Format(time.RFC3339Nano))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cancel()
+		ctx = telemetry.WithDiagnosticDeadline(ctx, deadline.Add(-logbudget.CompletionReserve))
+		raw, err := json.Marshal(NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs := logbudgettest.Capture(t, "normalize", logctx.TaskARN, logbudget.TaskARN)
+		out, err := Normalize(ctx, raw, Host{Store: store, Schemas: func() (normalize.OperationSchemas, error) {
+			schemas, err := repoSchemas()
+			<-ctx.Done()
+			return schemas, err
+		}})
+		if out.Classification == "success" || !strings.Contains(logs.String(), `"msg":"stage_deadline_ended_work"`) ||
+			!strings.Contains(logs.String(), `"deadline":"execution_deadline"`) {
+			t.Fatalf("deadline did not end grouping: %+v, %v", out, err)
+		}
+		if !strings.Contains(logs.String(), `"msg":"stage_timing_storage_failed"`) || !strings.Contains(logs.String(), `"reason":"diagnostic_budget_exhausted"`) {
+			t.Fatalf("timing events after the completion reserve were not logged: %s", logs)
+		}
+		// cmd/reviewer's grouping-deadline budget case writes this outcome.
+		if want := (Outcome{RunID: fixtureRunID, Stage: "normalize", Status: StatusRecorded, Classification: "timed_out", Message: "stage deadline exceeded", DiagnosticsIncomplete: true}); out != want || err != nil {
+			t.Fatalf("deadline outcome = %+v, %v; the command budget case assumes %+v", out, err, want)
+		}
+		logbudgettest.Check(t, logbudget.GroupFailed, logs.Bytes())
+	})
 }

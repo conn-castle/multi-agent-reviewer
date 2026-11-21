@@ -18,6 +18,8 @@ import (
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -174,6 +176,7 @@ func TestBrokerPublicBoundary(t *testing.T) {
 			case "delivery failure":
 				api.sendErr = errors.New("TaskTimedOut PRIVATE_SYNTHETIC_TOKEN")
 			}
+			logs := logbudgettest.Capture(t, "ecs-completion")
 			result, err := b.Handle(context.Background(), r)
 			if name == "valid" {
 				if err != nil || result.TaskARN != r.TaskARN || result.ResultSHA256 != r.ResultSHA256 || api.calls != 1 {
@@ -182,6 +185,7 @@ func TestBrokerPublicBoundary(t *testing.T) {
 				if strings.Contains(api.output, "PRIVATE_SYNTHETIC_TOKEN") || strings.Contains(api.output, r.Capability) {
 					t.Fatal("callback output leaked secret")
 				}
+				logbudgettest.Check(t, logbudget.Completion, logs.Bytes())
 				if _, err := b.Handle(context.Background(), r); err == nil {
 					t.Fatal("duplicate callback accepted")
 				}

@@ -23,6 +23,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -810,4 +812,41 @@ func invokeDelivery(t *testing.T, ctx context.Context, h Handler, request events
 	}
 	err = json.Unmarshal(raw, &out)
 	return out, err
+}
+
+func TestReviewDeliveryLogBudget(t *testing.T) {
+	logs := logbudgettest.Capture(t, "webhook")
+	starter := &fakeStarter{}
+	h := testHandler(starter)
+	h.SFN = arnStarter{fakeStarter: starter, arn: "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-j2EExb6HMc0p:abcdefghijklmnop"}
+	h.Logger = slog.Default()
+	h.Settings = settingsStore{doc: reviewsettings.Empty()}
+	store := &recordingStore{objects: map[string][]byte{}}
+	h.Store, h.Deployment = store, testDeployment
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+	deliver := func(unit logbudget.Unit, action, decision string, status, starts int) {
+		t.Helper()
+		logs.Reset()
+		req := signedRequest(action)
+		req.Headers["x-github-delivery"] = "f1e0c42b-d116-11e7-9047-86d1d5f2a408"
+		req.RequestContext.RequestID = logbudget.RequestID
+		out, err := invokeDelivery(t, ctx, h, req)
+		if err != nil || out.StatusCode != status || len(starter.calls) != starts {
+			t.Fatalf("%s: response=%+v err=%v starts=%d", unit, out, err, len(starter.calls))
+		}
+		if got := lastRecord(t, logs, "webhook_decision"); got["decision"] != decision {
+			t.Fatalf("%s: decision = %v", unit, got)
+		}
+		logbudgettest.Check(t, unit, logs.Bytes())
+	}
+	deliver(logbudget.WebhookAccepted, "opened", "accepted", 202, 1)
+	if len(store.objects) != 2 {
+		t.Fatalf("accepted request retained %d objects", len(store.objects))
+	}
+	deliver(logbudget.WebhookIgnored, "edited", "ignored", 200, 1)
+	starter.err = &types.ExecutionAlreadyExists{}
+	deliver(logbudget.WebhookReplay, "opened", "already_accepted", 200, 2)
+	if *starter.calls[0].Name != *starter.calls[1].Name || *starter.calls[0].Input != *starter.calls[1].Input {
+		t.Fatal("redelivery changed the original execution")
+	}
 }

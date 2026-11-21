@@ -16,9 +16,13 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // oneRecord decodes the production handler's JSON log lines and returns the
@@ -458,5 +462,60 @@ func TestRetainedWorkflowHistoryNamesGateWithoutPayloads(t *testing.T) {
 		if got.Events[6].State != "ReviewMachineReconciliationGate" {
 			t.Fatalf("gate state name missing: %s", raw)
 		}
+	}
+}
+
+func TestFourReviewerJoinLogBudget(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "passed", true: "blocked"}[blocked], func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.input.Providers = nil
+			var results []BranchResult
+			for _, instance := range reviewsettings.Defaults().ReviewerInstances() {
+				if !instance.Reviewer.Enabled {
+					continue
+				}
+				// A 16-character attempt ID for any provider name length.
+				attempt := (instance.Provider + strings.Repeat("0", 16))[:16]
+				h.input.Providers = append(h.input.Providers, cloudstage.ProviderWork{
+					Provider: instance.Provider, ReviewerID: instance.ID, ProviderAttemptID: attempt,
+				})
+				results = append(results, BranchResult{
+					Provider: instance.Provider, ReviewerID: instance.ID, ProviderAttemptID: attempt,
+					Reconciliation: ReconciliationRecorded, Extraction: manifests.ExtractionRecorded,
+				})
+			}
+			decision := "passed"
+			if blocked {
+				decision = "blocked"
+				results[0].Reconciliation = "unreconciled"
+				results[0].Extraction = manifests.ExtractionSkippedNativeFailure
+			}
+			input, err := json.Marshal(h.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.execution.description.Input = aws.String(string(input))
+			branches, err := json.Marshal(results)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var event Event
+			if err := json.Unmarshal([]byte(`{"execution_arn":"`+executionARN+`","join":{"decision":"`+decision+`","results":`+string(branches)+`}}`), &event); err != nil {
+				t.Fatal(err)
+			}
+			logs := captureLogs(t)
+			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), event); err != nil {
+				t.Fatal(err)
+			}
+			rec := oneRecord(t, logs, "review_join")
+			key, _ := rec["key"].(string)
+			if rec["decision"] != decision || rec["expected_count"] != float64(len(results)) || len(h.store.objects[key]) == 0 || len(h.checks) != 1 {
+				t.Fatalf("join did not retain its decision or update a Check: %v", rec)
+			}
+			logbudgettest.Check(t, logbudget.Join, logs.Bytes())
+		})
 	}
 }

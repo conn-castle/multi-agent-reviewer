@@ -22,6 +22,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -183,8 +185,12 @@ func usePrepareWorkRoot(t *testing.T) {
 func mintedToken(context.Context, string, string, bool) (string, error) { return "synthetic", nil }
 
 func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
+	if prepareDeadline != logbudget.PreparationLimit {
+		t.Fatalf("preparation work window is %s, budget assumes %s", prepareDeadline, logbudget.PreparationLimit)
+	}
 	usePrepareWorkRoot(t)
-	records := captureStageLogs(t)
+	logs := logbudgettest.Capture(t, "prepare", logctx.TaskARN, logbudget.TaskARN)
+	records := func() []map[string]any { return decodeLogRecords(t, logs.Bytes()) }
 	store := &memStore{objects: map[string][]byte{}}
 	raw := storeAdmission(t, store.objects, nil)
 	out, err := Prepare(context.Background(), raw, Host{Store: store, Mint: mintedToken, Prepare: stubSnapshot})
@@ -211,6 +217,7 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 			t.Fatalf("successful preparation logged a failure: %v", record)
 		}
 	}
+	logbudgettest.Check(t, logbudget.PrepareTask, logs.Bytes())
 }
 
 // Each Prepare failure reaches the outcome and stage_failure as its phase and

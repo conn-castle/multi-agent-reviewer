@@ -14,10 +14,12 @@ import (
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/smithy-go"
-
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -453,4 +455,31 @@ func TestAdmissionStallEndsBeforeLambdaDeadline(t *testing.T) {
 	if record["deadline_exceeded"] != true || record["deadline"] != "stage_deadline" {
 		t.Fatalf("deadline not named: %v", record)
 	}
+}
+
+func TestAdmissionLogBudget(t *testing.T) {
+	logs := logbudgettest.Capture(t, "admission")
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+	store := &admissionStore{}
+	progress := &admissionProgress{}
+	req := admissionRequest()
+	req.Automatic = true
+	host := Host{
+		Store: store, Progress: progress, Mint: mintedToken,
+		ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
+			return prepare.PullIdentity{RepositoryID: 42, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}, nil
+		},
+	}
+	response, err := logctxtest.Invoke(t, ctx, logctx.Lambda(func(ctx context.Context, raw json.RawMessage) (AdmissionResult, error) {
+		return Admit(ctx, raw, host)
+	}), req)
+	var result AdmissionResult
+	if err != nil || json.Unmarshal(response, &result) != nil || result.Decision != "accepted" || progress.calls != 1 {
+		t.Fatalf("admission = %s, %v, calls = %d", response, err, progress.calls)
+	}
+	req.Admission = &result.Handoff
+	if saved, err := loadAdmission(ctx, store, req); err != nil || saved.Admission.RunID != req.RunID {
+		t.Fatalf("preparation could not load admission: %+v, %v", saved, err)
+	}
+	logbudgettest.Check(t, logbudget.Admission, logs.Bytes())
 }

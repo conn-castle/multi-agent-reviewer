@@ -12,9 +12,10 @@ import (
 	"time"
 
 	"github.com/aws/smithy-go"
-
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -38,7 +39,7 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			previous := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "auth"))
+			slog.SetDefault(logctx.New(&logs, "auth").With(logctx.TaskARN, logbudget.TaskARN))
 			defer slog.SetDefault(previous)
 			root := t.TempDir()
 			path := filepath.Join(root, "claude")
@@ -146,6 +147,9 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 				if strings.Contains(v, token) {
 					t.Fatal("durable token leaked into handoff")
 				}
+			}
+			if err == nil {
+				logbudgettest.Shared(t, "native provider sign-in (Claude)", 1, 0, logs.Bytes())
 			}
 		})
 	}

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -200,9 +201,21 @@ func TestRootTimingLeavesCompletionBudget(t *testing.T) {
 			if err = trace.Finish(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if store.calls != 1 || store.deadline.After(effective.Add(-15*time.Second-time.Second)) {
-				t.Fatalf("timing consumed callback/exit reserve: uploads=%d deadline=%s effective=%s", store.calls, store.deadline, effective)
+			// The log budget's grouping-deadline fixture installs this cutoff.
+			if store.calls != 1 || !store.deadline.Equal(effective.Add(-logbudget.CompletionReserve)) {
+				t.Fatalf("timing cutoff is not the bound minus logbudget.CompletionReserve (%s): uploads=%d deadline=%s effective=%s",
+					logbudget.CompletionReserve, store.calls, store.deadline, effective)
 			}
 		})
+	}
+}
+
+// TestRootTimingLeavesCompletionBudget ties the cutoff Begin installs to
+// logbudget.CompletionReserve exactly, but runs only as root. This test runs
+// everywhere and detects a change to completionBudget; it cannot detect a
+// change to the one-second exit margin Begin adds, which is a literal in Begin.
+func TestBudgetUsesProductionCompletionReserve(t *testing.T) {
+	if completionBudget+time.Second != logbudget.CompletionReserve {
+		t.Fatalf("Begin reserves %s before its bound, budget assumes %s", completionBudget+time.Second, logbudget.CompletionReserve)
 	}
 }

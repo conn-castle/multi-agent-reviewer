@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +17,11 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func TestPreparationFallsBackOnlyForRealLocalPreuploadCapacity(t *testing.T) {
@@ -27,7 +30,8 @@ func TestPreparationFallsBackOnlyForRealLocalPreuploadCapacity(t *testing.T) {
 			usePrepareWorkRoot(t)
 			store := &probingStore{memStore: &memStore{objects: map[string][]byte{}}}
 			raw := storeAdmission(t, store.objects, nil)
-			ctx := context.Background()
+			logs := logbudgettest.Capture(t, "prepare")
+			ctx := logctx.With(context.Background(), logctx.LambdaRequestID, logbudget.RequestID)
 			host := Host{Store: store, PrepareRoot: t.TempDir(), Mint: mintedToken, TokenRunner: func(string) prepare.Runner { return githubcli.Run }, CapacityCheck: IsStorageExhausted}
 			host.Prepare = func(ctx context.Context, r prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 				if kind == "ordinary" {
@@ -64,6 +68,9 @@ func TestPreparationFallsBackOnlyForRealLocalPreuploadCapacity(t *testing.T) {
 			}
 			if _, ok := store.objects["runs/abcdefghijklmnop/run-manifest.json"]; ok {
 				t.Fatal("failed preparation committed manifest")
+			}
+			if kind == "capacity" {
+				logbudgettest.Check(t, logbudget.PrepareCapacity, logs.Bytes())
 			}
 		})
 	}

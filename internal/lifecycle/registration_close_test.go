@@ -25,6 +25,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
@@ -364,11 +366,11 @@ func TestRunningWorkflowIsLeftAlone(t *testing.T) {
 // Group and tasks in another cluster are never stopped and do not keep the
 // registration open.
 func TestLeftoverTaskOfEndedWorkflowIsStoppedAndAwaited(t *testing.T) {
+	r := newCloseRig(t)
 	stream := &stopLogStream{}
 	old := slog.Default()
 	slog.SetDefault(logctx.New(stream, "update"))
 	defer slog.SetDefault(old)
-	r := newCloseRig(t)
 	execution := executionNamed("ended")
 	w := r.workflow(t, execution, "launched", "FAILED")
 	leftover, stopping := taskNamed("leftover"), taskNamed("stopping")
@@ -415,6 +417,7 @@ func TestLeftoverTaskOfEndedWorkflowIsStoppedAndAwaited(t *testing.T) {
 		stops[0]["level"] != "WARN" || stops[0]["target_task_arn"] != leftover || stops[0]["output_saved"] != nil {
 		t.Fatalf("unexpected stop logs: %v", stops)
 	}
+	logbudgettest.Check(t, logbudget.StopRequest, stream.Bytes())
 }
 
 type stopLogStream struct {

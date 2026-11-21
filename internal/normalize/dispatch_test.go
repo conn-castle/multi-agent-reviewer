@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -822,7 +824,7 @@ func TestDispatchCloseLogsStopReasonKnownAfterInspectOrOnLaterClose(t *testing.T
 		t.Run(ends, func(t *testing.T) {
 			var logs bytes.Buffer
 			old := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "normalize"))
+			slog.SetDefault(logctx.New(&logs, "normalize").With(logctx.TaskARN, logbudget.TaskARN))
 			defer slog.SetDefault(old)
 			cause := errors.New("stop")
 			parent, end := context.WithCancelCause(context.Background())
@@ -869,6 +871,7 @@ func TestDispatchCloseLogsStopReasonKnownAfterInspectOrOnLaterClose(t *testing.T
 			if len(stops) != 1 || stops[0]["reason"] != "task_canceled" || stops[0]["target"] != "native_process" || stops[0]["level"] != "WARN" {
 				t.Fatalf("want one task_canceled stop line, got %v", stops)
 			}
+			logbudgettest.Check(t, logbudget.StopRequest, logs.Bytes())
 		})
 	}
 }

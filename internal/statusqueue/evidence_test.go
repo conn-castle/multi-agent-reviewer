@@ -43,14 +43,14 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 			t.Cleanup(func() { slog.SetDefault(previous) })
 			w, store, cb, calls := setup()
 			e := envelope()
-			key := ReceiptKey(queueARN, "one", "")
+			key := ReceiptKey(queueARN, messageID, "")
 			if strings.HasPrefix(kind, "claim_") {
 				key = strings.TrimSuffix(key, "result.json") + "claim.json"
 			}
 			raw := []byte(`{`)
 			switch kind {
 			case "receipt_identity", "receipt_timestamp":
-				r := Receipt{Version: Version, MessageID: "one", Digest: payloadDigest(e), CompletedAt: time.Now().Format(time.RFC3339Nano)}
+				r := Receipt{Version: Version, MessageID: messageID, Digest: payloadDigest(e), CompletedAt: time.Now().Format(time.RFC3339Nano)}
 				if kind == "receipt_identity" {
 					r.MessageID = "another"
 				} else {
@@ -60,7 +60,7 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 			case "claim_identity":
 				raw, _ = json.Marshal(map[string]any{"version": Version, "MessageID": "another", "Digest": payloadDigest(e)})
 			case "claim_version":
-				raw, _ = json.Marshal(map[string]any{"version": Version + 1, "MessageID": "one", "Digest": payloadDigest(e)})
+				raw, _ = json.Marshal(map[string]any{"version": Version + 1, "MessageID": messageID, "Digest": payloadDigest(e)})
 			case "receipt_oversized":
 				raw = []byte(strings.Repeat("x", MaxBytes+1))
 			case "claim_oversized":
@@ -130,7 +130,7 @@ func TestRepeatedIngressNonceReusesDeliveryEvidenceAcrossSQSIDs(t *testing.T) {
 				if *calls != 1 || (kind == "resume" && resolves != 1) {
 					t.Fatalf("duplicate ingress repeated effects: reports=%d resolves=%d", *calls, resolves)
 				}
-				r, err := LoadReceipt(context.Background(), store, w.Bucket, ReceiptKey(queueARN, "one", e.RequestID))
+				r, err := LoadReceipt(context.Background(), store, w.Bucket, ReceiptKey(queueARN, messageID, e.RequestID))
 				if err != nil || r == nil || !r.Matches("after-dedup-window", payloadDigest(e), e.RequestID) {
 					t.Fatalf("same acknowledged work rejected: %v %+v", err, r)
 				}
@@ -155,8 +155,8 @@ func TestExistingClaimPreservesDeadlineFailureClassification(t *testing.T) {
 		w, store, cb, calls := setup()
 		e := envelope()
 		e.Deadline = tc.deadline
-		claim, _ := json.Marshal(map[string]any{"version": Version, "MessageID": "one", "Digest": payloadDigest(e)})
-		key := strings.TrimSuffix(ReceiptKey(queueARN, "one", ""), "result.json") + "claim.json"
+		claim, _ := json.Marshal(map[string]any{"version": Version, "MessageID": messageID, "Digest": payloadDigest(e)})
+		key := strings.TrimSuffix(ReceiptKey(queueARN, messageID, ""), "result.json") + "claim.json"
 		store.objects[key] = claim
 		if err := w.Handle(context.Background(), message(e)); err != nil || cb.kind != tc.want || *calls != 0 {
 			t.Fatalf("deadline classification lost: err=%v kind=%s reports=%d", err, cb.kind, *calls)

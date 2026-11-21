@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -23,6 +24,10 @@ import (
 	sfnTypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -449,4 +454,48 @@ func TestSDKCancellationImmediatelyBeforeTransportRetainsNoSendProof(t *testing.
 	if e != nil || len(writers) != 0 {
 		t.Fatalf("SDK's explicit no-send attempt remained uncertain: %+v %v", writers, e)
 	}
+}
+
+func TestIdleReplayLogVolume(t *testing.T) {
+	var queries, checks, metadata atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch target := r.Header.Get("X-Amz-Target"); {
+		case strings.HasSuffix(target, ".GetItem"):
+			var in struct{ Key map[string]map[string]string }
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Error(err)
+			}
+			if strings.HasSuffix(in.Key["sk"]["S"], "cursor") {
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			checks.Add(1)
+			fmt.Fprint(w, `{"Item":{"data":{"S":"{\"admission_open\":true}"},"admission_open":{"BOOL":true}}}`)
+		case strings.HasSuffix(target, ".Query"):
+			queries.Add(1)
+			fmt.Fprint(w, `{"Items":[]}`)
+		case strings.HasSuffix(target, ".GetParameter"):
+			fmt.Fprint(w, `{"Parameter":{"Value":"{\"lifecycleReplayFunction\":\"replay\",\"lifecycleStatusFunction\":\"status\",\"settingsTable\":\"app\"}"}}`)
+		default:
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["operation"] != "lifecycle_metadata" {
+				t.Errorf("unexpected idle invocation: %v, %v", body, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			metadata.Add(1)
+			fmt.Fprint(w, `{}`)
+		}
+	}))
+	defer server.Close()
+	cfg := syntheticConfig(server.URL)
+	a := &AWS{Store: Store{API: dynamodb.NewFromConfig(cfg), Table: "fixture"}, SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg)}
+	logs := logbudgettest.Capture(t, "lifecycle-replay")
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(a.Replay), nil); err != nil || queries.Load() != 2 || checks.Load() < 2 || metadata.Load() != 1 {
+		t.Fatalf("Replay: intent and status queries=%d gate reads=%d metadata invocations=%d err=%v", queries.Load(), checks.Load(), metadata.Load(), err)
+	}
+	// ReplaySchedule runs every minute. The metadata handler's MAR bytes
+	// remain an installation measurement; its invocation consumes a reserve.
+	logbudgettest.Shared(t, "idle Replay timer", 24*60, 1+int(metadata.Load()), logs.Bytes())
 }

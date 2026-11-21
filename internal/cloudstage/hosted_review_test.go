@@ -12,6 +12,9 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -114,7 +117,7 @@ func hostedReviewRun(t *testing.T, runner reviewer.Runner) (*memStore, []byte, H
 
 func TestHostedReviewCommitsVerifiedNativeOutput(t *testing.T) {
 	store, raw, host := hostedReviewRun(t, nil)
-	records := captureStageLogs(t)
+	logs := logbudgettest.Capture(t, "review", logctx.TaskARN, logbudget.TaskARN)
 	out, err := Review(context.Background(), raw, host)
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
@@ -132,10 +135,11 @@ func TestHostedReviewCommitsVerifiedNativeOutput(t *testing.T) {
 	if size == 0 || size != m.NativeOutput.SizeBytes || sum != m.NativeOutput.SHA256 {
 		t.Fatalf("native output %d/%s does not match its manifest identity", size, sum)
 	}
-	record := onlyRecord(t, records(), "review_completion")
+	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "review_completion")
 	if record["level"] != "INFO" || record["committed"] != true || record["classification"] != "success" || record["evidence_status"] != "complete" {
 		t.Fatalf("review_completion=%v", record)
 	}
+	logbudgettest.Check(t, logbudget.Review, logs.Bytes())
 }
 
 // mutatingRunner stands in for a native reviewer that writes into the

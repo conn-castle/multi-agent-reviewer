@@ -13,12 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
@@ -32,7 +36,7 @@ import (
 
 const runID = "testrun000000001"
 const normID = "testnorm00000001"
-const executionARN = "arn:aws:states:us-east-1:123456789012:execution:review:test"
+const executionARN = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-j2EExb6HMc0p:testrun000000001"
 
 // evidenceStore is the artifact store boundary: writes land in objects under
 // full keys; reads also see the harness's run-relative artifacts.
@@ -473,12 +477,75 @@ func TestOperationalOutcomes(t *testing.T) {
 			h.normalized(tc.norm)
 			h.execution.description.Status = tc.status
 			h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, tc.final)}
-			c := h.report(t)
+			logs := captureLogs(t)
+			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN}); err != nil {
+				t.Fatal(err)
+			}
+			if len(h.checks) != 1 {
+				t.Fatalf("expected one Check update, got %d", len(h.checks))
+			}
+			c := h.checks[0]
 			if c.Conclusion != tc.want || !strings.Contains(c.Output.Summary+c.Output.Title, tc.detail) {
 				t.Fatalf("check = %+v", c)
 			}
+			logbudgettest.Check(t, logbudget.Report, logs.Bytes())
 		})
 	}
+}
+
+// A completed report reads every default reviewer's review and extraction
+// evidence, so the report allowance is measured at the qualified reviewer count.
+func TestFourReviewerCompletedReportLogBudget(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.input.Providers = nil
+	var selected []string
+	for _, instance := range reviewsettings.Defaults().ReviewerInstances() {
+		if !instance.Reviewer.Enabled {
+			continue
+		}
+		selected = append(selected, instance.ID)
+		h.input.Providers = append(h.input.Providers, cloudstage.ProviderWork{
+			Provider: instance.Provider, ReviewerID: instance.ID,
+			ProviderAttemptID: instance.Provider + strings.Repeat("0", 16-len(instance.Provider)),
+		})
+	}
+	if len(h.input.Providers) != 4 {
+		t.Fatalf("qualification specifies four default reviewers, got %d", len(h.input.Providers))
+	}
+	var run prepare.Manifest
+	if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
+		t.Fatal(err)
+	}
+	run.SelectedReviewers = selected
+	h.put("run-manifest.json", run)
+	input, err := json.Marshal(h.input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.execution.description.Input = aws.String(string(input))
+	for i := range h.input.Providers {
+		h.provider(i, "success")
+		h.extraction(i, nil)
+	}
+	h.normalized("success")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
+	logs := captureLogs(t)
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN}); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.checks) != 1 || h.checks[0].Conclusion != "success" {
+		t.Fatalf("four-reviewer report did not complete successfully: %+v", h.checks)
+	}
+	for _, p := range h.input.Providers {
+		if !strings.Contains(h.checks[0].Output.Summary, p.ReviewerID) {
+			t.Fatalf("report omitted reviewer %s: %s", p.ReviewerID, h.checks[0].Output.Summary)
+		}
+	}
+	logbudgettest.Check(t, logbudget.Report, logs.Bytes())
 }
 
 // PR 31: the shared Codex subscription limit failed the Codex review and every
@@ -1062,7 +1129,12 @@ func TestReportCompletionCarriesObservedExecution(t *testing.T) {
 			h.prepared()
 			h.execution.description.Status = tc.executionStatus
 			logs := captureLogs(t)
-			result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: tc.failed})
+			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+			var result Result
+			raw, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN, Failed: tc.failed})
+			if err == nil {
+				err = json.Unmarshal(raw, &result)
+			}
 			if err != nil || result.Status != tc.wantStatus {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
@@ -1077,6 +1149,10 @@ func TestReportCompletionCarriesObservedExecution(t *testing.T) {
 			if line["duration_ms"] == nil || strings.Contains(logs.String(), `"msg":"review_report_execution"`) {
 				t.Fatalf("report completion=%v", line)
 			}
+			if len(h.checks) != 1 {
+				t.Fatalf("report did not update a Check: %d", len(h.checks))
+			}
+			logbudgettest.Check(t, logbudget.Report, logs.Bytes())
 		})
 	}
 	t.Run("rejected before execution observation", func(t *testing.T) {

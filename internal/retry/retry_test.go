@@ -11,6 +11,8 @@ import (
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
@@ -48,7 +50,7 @@ func TestRetryRecordsCarryCallerCorrelation(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(logctx.New(&buf, "prepare"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop")
+	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop", logctx.TaskARN, logbudget.TaskARN)
 	calls := 0
 	err := retry.Do(ctx, "s3_upload", func() error {
 		calls++
@@ -80,6 +82,7 @@ func TestRetryRecordsCarryCallerCorrelation(t *testing.T) {
 	if len(seen) != 2 {
 		t.Fatalf("missing retry records: %s", buf.String())
 	}
+	logbudgettest.Check(t, logbudget.Retry, buf.Bytes())
 }
 
 // Only the attempt Do will not repeat is reported as final, so an operation

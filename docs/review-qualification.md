@@ -436,6 +436,101 @@ proceed through extraction, grouping and publication; the failed reviewer is exp
 identified by the existing availability summary. If no reviewer succeeds, the
 run remains failed. This contains the native rendering defect; it does not fix it.
 
+## Review log-volume qualification
+
+Rule 10 caps ingestion and storage at $1 per 10,000 reviews. The working
+ceiling is **169,000 bytes per review** at the plan's first-tier ingestion
+and storage prices, allowing up to 90 days of retention. Run the offline
+composition with `go test -v ./internal/logbudget`. Its totals multiply caps
+on real boundary-test output by scenario counts and include 1,500 provisional
+bytes per Lambda invocation. An interim overage means the cost gate still
+needs evidence. Offline stage and function tests cover selected workloads and
+fake external services. They lack live orchestration, provider and publication
+traffic, exact delivery counts, platform logs and log-driver behavior. The
+default tests use fixture preparation in the Lambda wrapper and measure the
+live preparation stage through its snapshot upload and capacity-failure
+paths. They use a fake native CLI for review and retained fixture artifacts
+for extraction and grouping. Finalization combines a measured stage setup
+through a classified database failure with a successful publication and
+history write using fake services. The normal and full-hour ticker tests
+exercise the real command, including its outcome stdout, with controlled
+stage work. Installed qualification covers successful live preparation and
+finalizer setup, native extraction and grouping, and the complete container
+and Lambda log streams.
+
+Use an explicitly approved development installation and a dedicated canary
+repository. Confirm the destination and its data custody before preparing a
+fixture. Record the build and deployment identity, region, retention, log
+groups, exact repository and PR, and fixture settings. Use four reviewer
+instances and a small fixed diff. Schedule a quiet window per case and a
+matched no-review window for background traffic. Keep unrelated activity out
+of those windows, including other reviews and operator polling.
+
+| Case            | Workload and completion evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Normal          | Send a signed delivery, ignored deliveries and a redelivery with the original delivery ID. Verify one admitted run, four committed native results and extractions, a passed join, successful grouping and terminal publication or equivalent canary evidence.                                                                                                                                                                                                                                                                                                          |
+| Slow, full hour | Use a controlled fixture that delays work at real stage boundaries. Use one clock with roughly 10 minutes for admission and preparation, four parallel 28-minute reviewers, four parallel 17-minute extractions and grouping to minute 60. Include orchestration in those windows. Observe the original execution timeout, task stop evidence, whether grouping wrote its own outcome and final resource summary before it was stopped, and whether finalization ran. Record actual timing and any capacity fallback. A short run cannot establish the one-hour total. |
+| Retrying        | Inject a transient first reviewer launch failure and extraction image-pull failure in the fixture, retry dependency calls and redeliver a status operation. Verify a subsequent launch starts, a sibling succeeds and the final result arrives. Count each attempt and verify the redelivery reuses its retained result.                                                                                                                                                                                                                                               |
+| Failing         | In an owned development task induce a reviewer memory kill and a terminal extraction, grouping, storage or reporting failure. Verify the ECS reason, sibling outcomes, retained artifacts and the actual terminal join/publication result. Include repeated STOPPED delivery if exercised.                                                                                                                                                                                                                                                                             |
+
+The hosted fixture and resume canary can exercise deployed orchestration and
+retained artifacts for controlled reviewer outcomes. Supplement them with an
+actual signed webhook and admission path, queue and Check updates, and
+publication in the canary repository where the fixture bypasses those paths.
+Use test-only controls on the chosen fixture. Keep the deployed timeout,
+retry, reporting and log-delivery settings for each measured case.
+
+1. Open a capture window before the first delivery and keep it open through
+   the terminal execution, late STOPPED and status reports, and ingestion
+   settling. Record delivery IDs and outcomes, the run ID, execution ARN and
+   recovery generation, reviewer and task attempt IDs, Lambda request IDs
+   and ECS task ARNs and container streams. Use the workflow history and
+   receipts to count admission and preparation invocations, native
+   completions, extraction status calls, reconciliation, retries, queue
+   messages and worker invocations, the join and terminal reports. Include
+   review-caused lifecycle calls such as ECS, execution and database events.
+   Record each task start and lifetime, actual heartbeat and resource
+   snapshot counts, and whether any stream lost records near a kill.
+2. Retrieve every event in the corresponding CloudWatch Logs streams and
+   window. Join MAR records by correlation fields and ECS stream. Join
+   runtime records by Lambda request ID, using the invocation's stream and
+   timing for init and other lines lacking an ID. Sum uncompressed UTF-8
+   bytes of the stored message fields. Include ECS stdout outcomes,
+   MAR-authored child stderr, partial records, Lambda runtime text and errors,
+   and native platform records. Keep unmatched bytes in the isolated case
+   total until explained. Report per group and boundary the MAR,
+   platform and unmatched bytes, plus event counts.
+3. Cross-check against the per-log-group sums of `IncomingBytes` and
+   `IncomingLogEvents` in `AWS/Logs`, aligned to metric periods and all late
+   deliveries. Show both counters and the matched idle window. Use an
+   isolated repeat if unrelated traffic prevents attribution. The offline
+   26-byte per-event reserve comes from API batch sizing with unconfirmed
+   applicability to billing. Compare message totals with and without that
+   reserve, and use the service's `IncomingBytes` directly. Record warm,
+   cold, handler-error and timeout/crash platform samples. Use the greater
+   of the observed platform bytes and the provisional allowance for the
+   development projection until a representative sample validates a new
+   bound.
+   [CloudWatch Logs metrics](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch-Logs-Monitoring-CloudWatch-Metrics.html).
+   [PutLogEvents batch sizing](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutLogEvents.html).
+4. Compare each attributed ingestion total with the ceiling and report the
+   difference and largest component totals. Confirm assumptions about delivery
+   fan-out, retry counts, provider and task timing, and startup/termination
+   behavior. Record the actual retention and the installation's ingestion
+   and storage prices with the evidence, and from them compute each case's
+   cost per 10,000 reviews: ingestion plus storage for the retained months.
+   The byte ceiling assumes the plan's prices and 90 days, so compare the
+   computed cost with $1 as well. Report a breach of either as a failed
+   cost gate.
+5. In separate quiet windows, measure idle Replay including downstream
+   metadata calls, queued Replay, wakes with and without a parked update,
+   management page loads and polling, one scheduled catalog refresh
+   including its workers, and one sign-in including provider work and
+   event-only auth timing. Also report installer and update build logs and
+   their platform records. Count invocations, messages and bytes per unit.
+   Extrapolate bytes per day using the actual schedules and stated operator
+   rates. Move calls caused by the measured review into that review's total.
+
 ## Resume review qualification
 
 The offline recovery tests chain reporter, signed Check action, webhook,

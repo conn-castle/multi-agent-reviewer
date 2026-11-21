@@ -17,6 +17,9 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
@@ -997,4 +1000,16 @@ func postgresRun(fx *fixture, id *int64) postgres.RunRow {
 		GitHubReviewID: id, GitHubReviewURL: "https://example.test",
 		GitHubReviewCommit: strings.Repeat("b", 40), PublisherLogin: "publisher",
 	}
+}
+
+func TestPublicationLogBudget(t *testing.T) {
+	fx := newFixture(t)
+	db := NewMemoryDB()
+	pub := &FakePublisher{Login: "publisher"}
+	logs := logbudgettest.Capture(t, "finalize", logctx.TaskARN, logbudget.TaskARN)
+	result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub})
+	if err != nil || !result.Created || result.Publication == nil || pub.Creates != 1 || len(db.Runs) != 1 {
+		t.Fatalf("publication=%+v created=%d history=%d err=%v", result, pub.Creates, len(db.Runs), err)
+	}
+	logbudgettest.Check(t, logbudget.FinalizeRun, logs.Bytes())
 }

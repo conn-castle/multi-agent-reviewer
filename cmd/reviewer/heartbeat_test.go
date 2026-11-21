@@ -3,17 +3,26 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -39,7 +48,7 @@ func awaitHeartbeatTest[T any](t *testing.T, from <-chan T) T {
 	}
 }
 
-func heartbeatStage(t *testing.T, stage string, run func(context.Context, []byte, cloudstage.Host) (cloudstage.Outcome, error)) (chan time.Time, <-chan []byte, <-chan struct{}) {
+func heartbeatStage(t *testing.T, stage string, run func(context.Context, []byte, cloudstage.Host) (cloudstage.Outcome, error), capture ...io.Writer) (chan time.Time, <-chan []byte, <-chan struct{}) {
 	t.Helper()
 	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop","unknown":"PRIVATE_REQUEST_BODY"}`)
 	t.Setenv("MAR_LIFECYCLE_TABLE", "")
@@ -50,7 +59,11 @@ func heartbeatStage(t *testing.T, stage string, run func(context.Context, []byte
 	lines, ticks, stopped := make(heartbeatLines, 10), make(chan time.Time, 10), make(chan struct{})
 	cloudStages[stage] = run
 	newHeartbeatTicker = func() (<-chan time.Time, func()) { return ticks, func() { close(stopped) } }
-	slog.SetDefault(logctx.New(lines, stage))
+	var writer io.Writer = lines
+	if len(capture) > 0 {
+		writer = io.MultiWriter(capture[0], lines)
+	}
+	slog.SetDefault(logctx.New(writer, stage))
 	t.Cleanup(func() {
 		cloudStages[stage], newHeartbeatTicker = oldRun, oldTicker
 		slog.SetDefault(oldLogger)
@@ -119,6 +132,7 @@ func TestCloudStageHeartbeatTracksLiveReviewAndStops(t *testing.T) {
 	if r["task_arn"] != taskARN || r["agent_output_bytes"] != nil || r["memory_bytes"] != nil || r["cpu_percent"] != nil {
 		t.Fatalf("startup observations: %v", r)
 	}
+	var longest []byte
 	for i := range 3 {
 		awaitHeartbeatTest(t, ready)
 		ticks <- time.Now()
@@ -128,11 +142,10 @@ func TestCloudStageHeartbeatTracksLiveReviewAndStops(t *testing.T) {
 		}
 		raw := awaitHeartbeatTest(t, lines)
 		r = heartbeatRecord(t, raw, "review", i+2, part)
-		if n := len(raw); n > 550 {
-			t.Fatalf("heartbeat exceeds 550 bytes (%d): %s", n, raw)
-		} else if i == 0 {
-			t.Logf("heartbeat with a 128-byte task ARN and live fields: %d bytes", n)
+		if len(raw) > len(longest) {
+			longest = raw
 		}
+
 		if r["task_arn"] != taskARN || r["agent_output_bytes"] != float64(min(i+1, 2)*8) || r["memory_bytes"] != float64(^uint64(0)) || r["cpu_percent"] != 100.1 ||
 			bytes.Contains(raw, []byte("PRIVATE_REQUEST_BODY")) {
 			t.Fatalf("live observations: %v", r)
@@ -153,6 +166,7 @@ func TestCloudStageHeartbeatTracksLiveReviewAndStops(t *testing.T) {
 		t.Fatalf("heartbeat after return: %s", raw)
 	case <-time.After(25 * time.Millisecond):
 	}
+	logbudgettest.Check(t, logbudget.Heartbeat, longest)
 }
 
 func TestReviewStartupHeartbeatCarriesReviewerIdentity(t *testing.T) {
@@ -355,4 +369,171 @@ func channelClosed(done <-chan struct{}) bool {
 	default:
 		return false
 	}
+}
+
+func TestReviewClockLogBudget(t *testing.T) {
+	for _, workload := range logbudget.Workloads(reviewsettings.Defaults().EnabledReviewers()) {
+		if workload.Name != "normal" && workload.Elapsed != time.Hour {
+			continue
+		}
+		t.Run(workload.Name, func(t *testing.T) {
+			// Exercise one representative live review ticker for each distinct
+			// duration in the parallel branch model. Inject ticks and
+			// keep the whole command stream observable.
+			for _, task := range workload.Tasks {
+				stage := map[logbudget.Unit]string{
+					logbudget.Review: "review", logbudget.Extract: "extract",
+					logbudget.Group: "normalize", logbudget.GroupFailed: "normalize", logbudget.FinalizeStage: "finalize",
+				}[task.Stage]
+				if stage == "" {
+					t.Fatalf("no command fixture for %s", task.Stage)
+				}
+				t.Run(stage, func(t *testing.T) {
+					if task.Stage != logbudget.GroupFailed {
+						measureStageClock(t, stage, task.Duration, false)
+						return
+					}
+					// os/signal starts its process-wide watcher goroutine on
+					// first use. Start it here, outside the bubble, because a
+					// goroutine waiting for signals inside it would never exit.
+					signals := make(chan os.Signal, 1)
+					signal.Notify(signals, syscall.SIGTERM)
+					signal.Stop(signals)
+					synctest.Test(t, func(t *testing.T) {
+						measureStageClock(t, stage, task.Duration, true)
+					})
+				})
+			}
+		})
+	}
+}
+
+// measureStageClock runs the stage command with injected heartbeat ticks for
+// duration. It replaces the process-wide logger, stage table, ticker and
+// os.Stdout, so tests that use it must not run in parallel. With deadline set,
+// the original execution deadline ends the stage's work, as when grouping
+// reaches the end of the execution hour; the caller runs it in a synctest
+// bubble, whose clock moves only while every goroutine in it waits, so the
+// deadline passes after the stage is waiting for it however slowly the
+// command starts. The completion root, whose hard exit shares that deadline
+// in production, needs uid 0 and exits the process, so it is not exercised
+// here.
+func measureStageClock(t *testing.T, stage string, duration time.Duration, deadline bool) {
+	t.Helper()
+	// The part each stage's longest step marks in production heartbeats.
+	part := map[string]string{"review": "native_review", "extract": "extract_source", "normalize": "group_extractions", "finalize": "finalize"}[stage]
+	var logs bytes.Buffer
+	ready, finished := make(chan struct{}), make(chan struct{})
+	ticks, lineWritten, _ := heartbeatStage(t, stage, func(ctx context.Context, _ []byte, _ cloudstage.Host) (cloudstage.Outcome, error) {
+		defer telemetry.MarkPart(ctx, part)()
+		cpu := 100.1
+		stageprogress.From(ctx).Resources.Store(&stageprogress.ResourceSample{
+			Accepted: time.Now(), MemoryBytes: ^uint64(0), CPUPercent: &cpu,
+		})
+		close(ready)
+		<-finished
+		if !deadline {
+			return cloudstage.Outcome{RunID: "abcdefghijklmnop", Stage: stage, Status: cloudstage.StatusRecorded, Classification: "success"}, nil
+		}
+		<-ctx.Done()
+		if !errors.Is(context.Cause(ctx), cloudstage.ErrExecutionDeadline) {
+			return cloudstage.Outcome{}, context.Cause(ctx)
+		}
+		// The outcome grouping commits at the execution deadline, asserted by
+		// internal/cloudstage TestGroupingDeadlineLogBudget.
+		return cloudstage.Outcome{RunID: "abcdefghijklmnop", Stage: stage, Status: cloudstage.StatusRecorded, Classification: "timed_out", Message: "stage deadline exceeded", DiagnosticsIncomplete: true}, nil
+	}, &logs)
+	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"antigravity","reviewer_id":"antigravity","provider_attempt_id":"providerattempt0","normalization_attempt_id":"normalattempt001"}`)
+	t.Setenv("MAR_ECS_COMPLETION_BROKER", "")
+	if deadline {
+		// The bubble's clock stands still until the stage waits for the deadline.
+		t.Setenv("MAR_EXECUTION_DEADLINE", time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano))
+	}
+	out, err := os.CreateTemp(t.TempDir(), "outcome")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOut := os.Stdout
+	os.Stdout = out
+	t.Cleanup(func() { os.Stdout = oldOut; out.Close() })
+	expected := 1 + int(duration/logbudget.HeartbeatInterval)
+	result := make(chan int, 1)
+	go func() {
+		result <- runCloudStage([]string{stage}, &taskIdentity{read: func(context.Context) (string, error) { return logbudget.TaskARN, nil }})
+	}()
+	defer func() {
+		if !channelClosed(finished) {
+			close(finished)
+			awaitHeartbeatTest(t, result)
+		}
+	}()
+	awaitHeartbeatTest(t, ready)
+	awaitHeartbeatTest(t, lineWritten)
+	for sequence := 2; sequence <= expected; sequence++ {
+		select {
+		case ticks <- time.Now():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("ticker exited before heartbeat %d", sequence)
+		}
+		awaitHeartbeatTest(t, lineWritten)
+	}
+	close(finished)
+	if code := awaitHeartbeatTest(t, result); code != 0 {
+		t.Fatalf("%s command exit = %d", stage, code)
+	}
+	raw, err := os.ReadFile(out.Name())
+	var got cloudstage.Outcome
+	if err != nil || json.Unmarshal(raw, &got) != nil || got.Status != cloudstage.StatusRecorded ||
+		got.RunID != "abcdefghijklmnop" || got.Stage != stage || deadline != (got.Classification == "timed_out") || deadline != got.DiagnosticsIncomplete {
+		t.Fatalf("command outcome=%q err=%v", raw, err)
+	}
+	var heartbeats [][]byte
+	var other [][]byte
+	for _, line := range bytes.SplitAfter(logs.Bytes(), []byte{10}) {
+		if len(line) == 0 {
+			continue
+		}
+		var rec struct {
+			Message  string `json:"msg"`
+			Sequence int    `json:"sequence"`
+			TaskARN  string `json:"task_arn"`
+			Part     string `json:"part"`
+		}
+		if json.Unmarshal(line, &rec) == nil && rec.Message == "heartbeat" {
+			if rec.Sequence != len(heartbeats)+1 || rec.TaskARN != logbudget.TaskARN {
+				t.Fatalf("uncorrelated heartbeat or sequence gap: %s", line)
+			}
+			if rec.Sequence > 1 && rec.Part != part {
+				t.Fatalf("heartbeat part = %q, want %q", rec.Part, part)
+			}
+			heartbeats = append(heartbeats, line)
+		} else {
+			other = append(other, line)
+		}
+	}
+	if len(heartbeats) != expected {
+		t.Fatalf("production ticker wrote %d heartbeats, want %d after %s", len(heartbeats), expected, duration)
+	}
+	var largest []byte
+	for _, line := range heartbeats {
+		if len(line) > len(largest) {
+			largest = line
+		}
+	}
+	logbudgettest.Check(t, logbudget.Heartbeat, largest)
+	logbudgettest.Check(t, logbudget.TaskCommand, append(other, raw)...)
+}
+
+func TestBudgetUsesProductionHeartbeatInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ticks, stop := newHeartbeatTicker()
+		defer stop()
+		start := time.Now()
+		if first := <-ticks; first.Sub(start) != logbudget.HeartbeatInterval {
+			t.Fatalf("first tick after %s, budget assumes %s", first.Sub(start), logbudget.HeartbeatInterval)
+		}
+		if second := <-ticks; second.Sub(start) != 2*logbudget.HeartbeatInterval {
+			t.Fatalf("second tick after %s", second.Sub(start))
+		}
+	})
 }

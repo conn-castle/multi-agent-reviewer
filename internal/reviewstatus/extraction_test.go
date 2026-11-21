@@ -10,11 +10,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -76,10 +80,7 @@ func TestBranchExtractionResultIsDerivedFromArtifacts(t *testing.T) {
 			tc.setup(h)
 			logs := captureLogs(t)
 			providerBefore := string(h.objects[manifests.ProviderAttemptPath("codex", "codexattempt0001")])
-			result, err := h.r.ReportResult(context.Background(), branchEvent("codex", "codexattempt0001", tc.failure))
-			if err != nil {
-				t.Fatal(err)
-			}
+			result := invokeBudgetedBranch(t, h, branchEvent("codex", "codexattempt0001", tc.failure))
 			want := BranchResult{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001", Reconciliation: ReconciliationRecorded, Extraction: tc.want}
 			if result.Branch == nil || *result.Branch != want || result.RunID != runID || result.Status != "" {
 				t.Fatalf("branch result = %+v", result)
@@ -116,6 +117,7 @@ func TestBranchExtractionResultIsDerivedFromArtifacts(t *testing.T) {
 			if tc.want == manifests.ExtractionSkippedNativeFailure && recorded {
 				t.Fatal("skipped extraction wrote a record")
 			}
+			logbudgettest.Check(t, logbudget.ExtractStatus, logs.Bytes())
 		})
 	}
 }
@@ -142,9 +144,10 @@ func TestBranchExtractionRetriesOnlyProvenPrestartPull(t *testing.T) {
 	})
 	event := branchEvent("codex", "codexattempt0001", &TaskFailure{Error: "States.TaskFailed", Cause: string(cause)})
 	event.Extraction.RetryProbe = probe
-	result, err := h.r.ReportResult(context.Background(), event)
-	if err != nil || result.ExtractionRetry == nil || !*result.ExtractionRetry || result.Branch != nil {
-		t.Fatalf("pre-start retry verdict = %+v %v", result, err)
+	logs := captureLogs(t)
+	result := invokeBudgetedBranch(t, h, event)
+	if result.ExtractionRetry == nil || !*result.ExtractionRetry || result.Branch != nil {
+		t.Fatalf("pre-start retry verdict = %+v", result)
 	}
 	if _, recorded := h.store.objects[extractionKey("codex")]; recorded {
 		t.Fatal("retry probe recorded a terminal extraction failure")
@@ -152,6 +155,36 @@ func TestBranchExtractionRetriesOnlyProvenPrestartPull(t *testing.T) {
 	if h.requests != 0 {
 		t.Fatal("retry probe contacted GitHub")
 	}
+
+	logbudgettest.Check(t, logbudget.ExtractRetry, logs.Bytes())
+
+	// A started extraction that exited non-zero is probed too, and refused.
+	cause, _ = json.Marshal(map[string]any{
+		"TaskArn": taskARN, "ClusterArn": probe.ClusterARN, "TaskDefinitionArn": probe.TaskDefinitionARN,
+		"CreatedAt": 1789184759913, "StartedAt": 1789184771234, "StoppedAt": 1789184824142, "StopCode": "EssentialContainerExited",
+		"StoppedReason": "Essential container in task exited",
+		"Containers":    []any{map[string]any{"Name": "host", "Image": probe.Image, "LastStatus": "STOPPED", "ExitCode": 1}},
+		"Overrides":     map[string]any{"ContainerOverrides": []any{map[string]any{"Name": "host", "Environment": []any{map[string]any{"Name": "MAR_CLOUD_REQUEST", "Value": string(request)}}}}},
+	})
+	event = branchEvent("codex", "codexattempt0001", &TaskFailure{Error: "States.TaskFailed", Cause: string(cause)})
+	event.Extraction.RetryProbe = probe
+	logs.Reset()
+	result = invokeBudgetedBranch(t, h, event)
+	if result.ExtractionRetry == nil || *result.ExtractionRetry || result.Branch != nil {
+		t.Fatalf("started-task retry verdict = %+v", result)
+	}
+	logbudgettest.Check(t, logbudget.ExtractRetry, logs.Bytes())
+}
+
+func invokeBudgetedBranch(t *testing.T, h *harness, event Event) Result {
+	t.Helper()
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+	raw, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), event)
+	var result Result
+	if err != nil || json.Unmarshal(raw, &result) != nil {
+		t.Fatalf("branch response = %s, %v", raw, err)
+	}
+	return result
 }
 
 func TestBranchExtractionReportFailsClosed(t *testing.T) {

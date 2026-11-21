@@ -37,10 +37,13 @@ func StartTaskResources(ctx context.Context, attrs ...any) func() {
 		logger.Info("task_resource_usage_unavailable", "reason", "metadata_endpoint_unavailable")
 		return func() {}
 	}
-	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, 5*time.Minute, stageprogress.From(ctx))
+	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, taskResourceSummaryInterval, stageprogress.From(ctx))
 }
 
 const taskResourceInterval = 10 * time.Second
+
+// taskResourceSummaryInterval is the period of periodic task_resource_usage summaries.
+const taskResourceSummaryInterval = 5 * time.Minute
 
 // taskResourceFreshness bounds the age of a usable heartbeat observation.
 const taskResourceFreshness = 2 * taskResourceInterval

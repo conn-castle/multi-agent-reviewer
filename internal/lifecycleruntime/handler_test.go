@@ -15,9 +15,12 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
@@ -388,6 +391,47 @@ func TestAnUnrecordedEventIsNamedAndWritesNoWakeLine(t *testing.T) {
 			}
 			if _, has := line["released"]; has {
 				t.Fatalf("unrecorded event reports a wake: %v", line)
+			}
+		})
+	}
+}
+
+func TestWakeLogVolume(t *testing.T) {
+	_, fixtures := readEvents(t)
+	for _, tc := range []struct {
+		name, event string
+		released    bool
+	}{
+		{"review delivery", "review-task-stopped", false},
+		{"released wait", "review-task-stopped", true},
+		{"shared delivery with no wait", "stack-application-updated", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureFailureLogs(t)
+			event, ok := fixtures[tc.event]
+			if !ok {
+				t.Fatalf("missing %s fixture", tc.event)
+			}
+			event.Time = time.Now().Add(-5 * time.Second)
+			r := &recorder{released: tc.released}
+			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+			handler := logctx.Lambda(func(ctx context.Context, event events.CloudWatchEvent) error {
+				return onFailureEvent(ctx, updateMachine, r.target(), event)
+			})
+			if _, err := logctxtest.Invoke(t, ctx, handler, event); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"wake"}
+			if event.Source == "aws.ecs" {
+				want = []string{"native aws.ecs", "wake"}
+			}
+			if !slices.Equal(r.calls, want) {
+				t.Fatalf("handled event with %v, want %v", r.calls, want)
+			}
+			if tc.event == "stack-application-updated" {
+				logbudgettest.Shared(t, "wake with no update waiting", 1, 1, logs.Bytes()) // illustrative stack/backup event per day
+			} else {
+				logbudgettest.Check(t, logbudget.Wake, logs.Bytes())
 			}
 		})
 	}

@@ -13,17 +13,27 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
-const queueARN = "arn:aws:sqs:us-east-1:123456789012:status.fifo"
+// queueARN has the width of the deployed status queue's ARN: the stack
+// (infrastructure/lib/stack.ts) leaves the FIFO queue's name to
+// CloudFormation, which names it <stack>-<logical ID>-<random suffix>.fifo.
+const queueARN = "arn:aws:sqs:us-east-1:123456789012:MultiAgentReviewer-ReviewStatusQueue0123ABCD-0123456789ABC.fifo"
+
+// messageID has the width of an SQS message ID.
+const messageID = "059f36b4-87a3-44ab-83d2-661975830a7d"
 
 type memory struct {
 	objects                                map[string][]byte
@@ -102,7 +112,7 @@ func envelope() Envelope {
 }
 func message(e Envelope) json.RawMessage {
 	body, _ := json.Marshal(e)
-	raw, _ := json.Marshal(events.SQSEvent{Records: []events.SQSMessage{{MessageId: "one", EventSource: "aws:sqs", EventSourceARN: queueARN, Body: string(body), Attributes: map[string]string{"MessageGroupId": Group, "ApproximateReceiveCount": "2", "SentTimestamp": "1"}}}})
+	raw, _ := json.Marshal(events.SQSEvent{Records: []events.SQSMessage{{MessageId: messageID, EventSource: "aws:sqs", EventSourceARN: queueARN, Body: string(body), Attributes: map[string]string{"MessageGroupId": Group, "ApproximateReceiveCount": "2", "SentTimestamp": "1"}}}})
 	return raw
 }
 func setup() (Worker, *memory, *callbacks, *int) {
@@ -122,19 +132,33 @@ func setup() (Worker, *memory, *callbacks, *int) {
 	return w, store, cb, calls
 }
 
+// deliver runs the worker through the wrappers the deployed function uses
+// (cmd/review-status invocation), so its lines carry the invocation's request
+// ID and a failed delivery writes what those wrappers add. Without a table the
+// writer registration is skipped; it writes a line only when its cleanup fails.
+func deliver(t *testing.T, w Worker, raw json.RawMessage) error {
+	t.Helper()
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+	_, err := logctxtest.Invoke(t, ctx, logctx.Lambda(maintenance.WrapWriter(w.Handle, aws.Config{}, "")), raw)
+	return err
+}
+
 func TestFinishedDeliveryReplaysOnlyCallbackAfterLostAcknowledgment(t *testing.T) {
+	logs := captureQueueLogs(t)
 	w, store, cb, calls := setup()
 	e := envelope()
 	raw := message(e)
 	cb.sendError = errors.New("lost acknowledgment")
-	if err := w.Handle(context.Background(), raw); err == nil {
+	if err := deliver(t, w, raw); err == nil {
 		t.Fatal("unconfirmed callback acknowledged")
 	}
 	if *calls != 1 || len(store.objects) != 2 {
 		t.Fatalf("calls=%d evidence=%d", *calls, len(store.objects))
 	}
+	first := bytes.Clone(logs.Bytes())
+	logs.Reset()
 	cb.sendError = nil
-	if err := w.Handle(context.Background(), raw); err != nil {
+	if err := deliver(t, w, raw); err != nil {
 		t.Fatal(err)
 	}
 	if *calls != 1 || cb.success != 2 || strings.Contains(cb.output, "Payload") {
@@ -145,6 +169,18 @@ func TestFinishedDeliveryReplaysOnlyCallbackAfterLostAcknowledgment(t *testing.T
 			t.Fatal("token retained")
 		}
 	}
+
+	logbudgettest.Check(t, logbudget.QueueFailed, first)
+	logbudgettest.Check(t, logbudget.QueueReplay, logs.Bytes())
+}
+
+func TestStatusQueueDeliveryLogBudget(t *testing.T) {
+	logs := captureQueueLogs(t)
+	w, store, cb, calls := setup()
+	if err := deliver(t, w, message(envelope())); err != nil || *calls != 1 || cb.success != 1 || len(store.objects) != 2 {
+		t.Fatalf("queue delivery: reports=%d callbacks=%d receipts=%d error=%v", *calls, cb.success, len(store.objects), err)
+	}
+	logbudgettest.Check(t, logbudget.Queue, logs.Bytes())
 }
 func TestClaimWithoutResultAndAmbiguousClaimNeverReplayReport(t *testing.T) {
 	for _, ambiguous := range []bool{true, false} {
@@ -235,7 +271,7 @@ func checkQueueReportFailure(t *testing.T, logs *bytes.Buffer, code string) {
 	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
 		if line["msg"] == "status_queue_report_failed" {
 			found++
-			if line["level"] != "ERROR" || line["message_id"] != "one" || line["error_type"] != code {
+			if line["level"] != "ERROR" || line["message_id"] != messageID || line["error_type"] != code {
 				t.Fatalf("queue report failure=%v", line)
 			}
 		}
@@ -399,7 +435,7 @@ func TestPrivateTransportTextNeverReachesLogsOrReceipt(t *testing.T) {
 	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
 		if line["msg"] == "status_queue_delivery_incomplete" {
 			found = true
-			if line["level"] != "ERROR" || line["message_id"] != "one" || line["aws_service"] != "StepFunctions" ||
+			if line["level"] != "ERROR" || line["message_id"] != messageID || line["aws_service"] != "StepFunctions" ||
 				line["aws_operation"] != "SendTaskSuccess" || line["error_code"] != "ThrottlingException" ||
 				line["failure"] != nil || line["error_types"] == nil {
 				t.Fatalf("delivery failure lost its diagnosis: %v", line)

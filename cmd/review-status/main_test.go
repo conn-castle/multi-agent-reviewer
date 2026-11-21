@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -883,9 +886,12 @@ func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T)
 	}
 }
 
+// stopReceiptS3 keeps written receipts and, like S3 with If-None-Match "*",
+// refuses a write to an existing key with 412 PreconditionFailed.
 type stopReceiptS3 struct {
 	objectStub
 	key, body string
+	conflicts int
 }
 
 func (s *stopReceiptS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
@@ -896,7 +902,16 @@ func (s *stopReceiptS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ..
 	if err != nil {
 		return nil, err
 	}
-	s.key, s.body = aws.ToString(in.Key), string(body)
+	key := aws.ToString(in.Key)
+	if _, ok := s.bodies[key]; ok {
+		s.conflicts++
+		return nil, apiError{code: "PreconditionFailed", status: 412}
+	}
+	if s.bodies == nil {
+		s.bodies = map[string][]byte{}
+	}
+	s.bodies[key] = body
+	s.key, s.body = key, string(body)
 	return &s3.PutObjectOutput{}, nil
 }
 
@@ -905,22 +920,21 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	old := slog.Default()
 	slog.SetDefault(logctx.New(&logs, "ecs-stopped"))
 	defer slog.SetDefault(old)
-	const (
-		cluster = "arn:aws:ecs:us-east-1:123456789012:cluster/review"
-		task    = "arn:aws:ecs:us-east-1:123456789012:task/review/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	)
+	// Deployed-width identity: the stack's cluster name and a 32-hex task ID.
+	task := logbudget.TaskARN
+	cluster := strings.Replace(task[:strings.LastIndexByte(task, '/')], ":task/", ":cluster/", 1)
 	store := &stopReceiptS3{}
 	handler, err := newHandler("ecs-stopped", env(map[string]string{
 		"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["pinned"],"definitions":[{"name":"review:1","stage":"review","image":0}]}`,
 		"MAR_COMPLETION_EXECUTIONS":  `["arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"]`,
-		"MAR_STOP_ONLY_TASKS":        `{"prefix":"MultiAgentReviewer","workflows":[{"families":["PrepareTask"],"machines":["ReviewMachine"]}],"auth":{"CodexConnection":"CodexAuthTask"},"sql":{"family":"multi-agent-reviewer-lifecycle-sql","stack":"arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/a10ca680-74aa-11ed-afa5-12a876543210"}}`,
+		"MAR_STOP_ONLY_TASKS":        `{"prefix":"MultiAgentReviewer","workflows":[{"families":["PrepareTask07F4C9F1","FinalizeTaskC1F747AA"],"machines":["ReviewMachine"]}],"auth":{"CodexConnection":"CodexAuthTask"},"sql":{"family":"multi-agent-reviewer-lifecycle-sql","stack":"arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/a10ca680-74aa-11ed-afa5-12a876543210"}}`,
 		"MAR_CLUSTER_ARN":            cluster,
 		"MAR_BUCKET":                 testBucket,
 	}), awsClients{S3: store})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "synthetic-invocation"})
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 	event := map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": map[string]any{
 		"clusterArn": cluster, "taskArn": task, "group": "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-Test:run",
 		"taskDefinitionArn": "arn:aws:ecs:us-east-1:123456789012:task-definition/review:1", "lastStatus": "STOPPED", "desiredStatus": "STOPPED",
@@ -933,12 +947,79 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	}
 	lines := logctxtest.Lines(t, logs.Bytes())
 	logctxtest.RequireCommon(t, lines, "ecs-stopped")
-	if len(lines) != 1 || lines[0]["msg"] != "task_killed" || lines[0]["level"] != "ERROR" || lines[0]["lambda_request_id"] != "synthetic-invocation" || lines[0]["task_arn"] != task {
+	if len(lines) != 1 || lines[0]["msg"] != "task_killed" || lines[0]["level"] != "ERROR" || lines[0]["lambda_request_id"] != logbudget.RequestID || lines[0]["task_arn"] != task {
 		t.Fatalf("got %v", lines)
 	}
 	if _, present := lines[0]["task_definition_family"]; present {
 		t.Fatalf("native kill fields changed: %v", lines[0])
 	}
+	logbudgettest.Check(t, logbudget.TaskKilled, logs.Bytes())
+
+	logs.Reset()
+	detail := event["detail"].(map[string]any)
+	otherTask := task[:len(task)-1] + "b"
+	detail["taskArn"] = otherTask
+	detail["stopCode"] = "EssentialContainerExited"
+	response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
+	if err != nil || string(response) != "null" || store.key != taskproof.Key(otherTask) || store.body == "" {
+		t.Fatalf("ordinary STOPPED did not retain a receipt: response=%q err=%v key=%q", response, err, store.key)
+	}
+	logbudgettest.Check(t, logbudget.TaskStopped, logs.Bytes())
+	detail["taskArn"] = task[:len(task)-1] + "c"
+	detail["stopCode"] = "EssentialContainerExited"
+	detail["stoppedReason"] = "Essential container in task exited"
+	detail["containers"] = []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 137, "reason": "OutOfMemoryError: Container killed due to memory usage"}}
+	// The redelivery finds the receipt already stored: S3 refuses the
+	// conditional write, the stored receipt is verified, and the kill is
+	// reported again.
+	for delivery, c := range []struct {
+		unit logbudget.Unit
+		want []string
+	}{{logbudget.TaskKilled, []string{"task_killed"}}, {logbudget.KillReplay, []string{"artifact_upload_reconciled", "task_killed"}}} {
+		logs.Reset()
+		response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
+		if err != nil || string(response) != "null" || store.key != taskproof.Key(detail["taskArn"].(string)) || store.body == "" || store.conflicts != delivery {
+			t.Fatalf("OOM STOPPED delivery %d did not retain evidence: response=%q err=%v conflicts=%d", delivery+1, response, err, store.conflicts)
+		}
+		lines := logctxtest.Lines(t, logs.Bytes())
+		var got []string
+		for _, line := range lines {
+			got = append(got, line["msg"].(string))
+		}
+		if !slices.Equal(got, c.want) {
+			t.Fatalf("OOM STOPPED delivery %d wrote %v, want %v: %v", delivery+1, got, c.want, lines)
+		}
+		if last := lines[len(lines)-1]; last["exit_code"] != float64(137) || last["level"] != "ERROR" {
+			t.Fatalf("OOM STOPPED delivery %d kill record: %v", delivery+1, last)
+		}
+		logbudgettest.Check(t, c.unit, logs.Bytes())
+	}
+
+	// Preparation and finalization tasks reach the same writer log-only: no
+	// receipt is stored. An ordinary stop writes nothing; the workflow-ended
+	// cleanup's stop writes a kill record that also names the family.
+	receipts := len(store.bodies)
+	detail["taskArn"] = task[:len(task)-1] + "d"
+	detail["taskDefinitionArn"] = "arn:aws:ecs:us-east-1:123456789012:task-definition/MultiAgentReviewerFinalizeTaskC1F747AA:3"
+	detail["stopCode"] = "EssentialContainerExited"
+	detail["stoppedReason"] = "Essential container in task exited"
+	detail["containers"] = []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 0}}
+	logs.Reset()
+	response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
+	if err != nil || string(response) != "null" || len(store.bodies) != receipts || logs.Len() != 0 {
+		t.Fatalf("log-only ordinary STOPPED: response=%q err=%v receipts=%d logs=%s", response, err, len(store.bodies), logs.Bytes())
+	}
+	detail["stopCode"] = "UserInitiated"
+	detail["stoppedReason"] = "MAR: workflow run has ended"
+	detail["containers"] = []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 143}}
+	logs.Reset()
+	response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
+	lines = logctxtest.Lines(t, logs.Bytes())
+	if err != nil || string(response) != "null" || len(store.bodies) != receipts || len(lines) != 1 || lines[0]["msg"] != "task_killed" ||
+		lines[0]["level"] != "WARN" || lines[0]["task_definition_family"] != "MultiAgentReviewerFinalizeTaskC1F747AA" {
+		t.Fatalf("log-only kill STOPPED: response=%q err=%v receipts=%d lines=%v", response, err, len(store.bodies), lines)
+	}
+	logbudgettest.Check(t, logbudget.TaskKilled, logs.Bytes())
 }
 
 func TestECSStoppedLogOnlyInvocations(t *testing.T) {

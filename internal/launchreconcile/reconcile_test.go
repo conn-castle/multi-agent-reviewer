@@ -23,6 +23,8 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -710,7 +712,7 @@ func TestHandleRawLogsLaunchAttemptOnlyWhenStated(t *testing.T) {
 }
 
 func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
-	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-3"})
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 	invoke := func(t *testing.T, r Reconciler, event Event) map[string]any {
 		t.Helper()
 		logs := captureReconcileLogs(t)
@@ -720,8 +722,9 @@ func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 		}
 		record := logs.one(t, "provider_launch_reconciliation")
 		assertFields(t, record, map[string]any{"run_id": event.RunID, "reviewer_id": event.Provider, "provider": event.Provider, "provider_attempt_id": event.ProviderAttemptID,
-			"execution_arn": event.ExecutionARN, "workflow_error": event.Error, "lambda_request_id": "lambda-request-3"})
+			"execution_arn": event.ExecutionARN, "workflow_error": event.Error, "lambda_request_id": logbudget.RequestID})
 		assertFields(t, record, map[string]any{"launch_attempt": float64(event.LaunchAttempt)})
+		logbudgettest.Check(t, logbudget.Reconcile, logs.buf.Bytes())
 		return record
 	}
 	probeStatus := func(record map[string]any) any {
