@@ -18,9 +18,9 @@
       "payload_sha256": "b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0"
     },
     "claude": {
-      "version": "2.1.329",
-      "url": "https://downloads.claude.ai/claude-code-releases/2.1.329/linux-x64/claude",
-      "sha256": "30e2724e2aecb1bf5dc9f3130901afb71c5fa229051c190a6d7ad9aff6378d6d",
+      "version": "2.1.330",
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.330/linux-x64/claude",
+      "sha256": "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/claude/claude",
@@ -49,9 +49,9 @@
       "payload_sha256": "c3fd2c848abf88a243936f33e25bf5970802a7651840b5199318fcd8eb3fdb65"
     },
     "grok": {
-      "version": "1.0.89",
-      "url": "https://x.ai/cli/grok-1.0.89-linux-x86_64",
-      "sha256": "a3dface51d9bdc71fd121e0481dd02d9b46a721f7a6b892f756480e9666eba1f",
+      "version": "1.0.92",
+      "url": "https://x.ai/cli/grok-1.0.92-linux-x86_64",
+      "sha256": "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/grok/grok",

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -67,7 +68,9 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, path, "setup-token")
-	cmd.Env, cmd.Dir = env, work
+	// Request the full sign-in URL with the OAuth state and PKCE parameters
+	// required by the browser approval handoff.
+	cmd.Env, cmd.Dir = append(slices.Clip(env), "CLAUDE_CODE_FULL_SIGN_IN_LINK=1"), work
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: credential}
 	cmd.WaitDelay = authWaitHangDelay
 	cmd.Cancel = func() error {

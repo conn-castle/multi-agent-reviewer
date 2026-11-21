@@ -44,7 +44,8 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 			if strings.HasPrefix(test.exit, "sleep") {
 				end = test.exit
 			}
-			body := "#!/bin/sh\nprintf '%s\\n' '" + approval + "'\nread code\nprintf '%s\\n' '" + test.output + "'\n" + end + "\n"
+			// Claude prints the full approval link only when the sign-in run asks for it.
+			body := "#!/bin/sh\n[ \"$CLAUDE_CODE_FULL_SIGN_IN_LINK\" = 1 ] || exit 3\nprintf '%s\\n' '" + approval + "'\nread code\nprintf '%s\\n' '" + test.output + "'\n" + end + "\n"
 			if err := os.WriteFile(path, []byte(body), 0700); err != nil {
 				t.Fatal(err)
 			}
