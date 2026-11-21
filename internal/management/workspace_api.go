@@ -91,11 +91,11 @@ func workspaceOverride(o reviewsettings.Override, effective reviewsettings.Setti
 	return out
 }
 
-func workspaceJSON(w http.ResponseWriter, status int, value any) {
+func workspaceJSON(ctx context.Context, w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(value); err != nil {
-		slog.Error("workspace_response_failed", "reason", "response_write_failed")
+		slog.ErrorContext(ctx, "workspace_response_failed", "reason", "response_write_failed")
 	}
 }
 
@@ -109,7 +109,7 @@ func workspaceError(r *http.Request, w http.ResponseWriter, status int, reason, 
 	} else {
 		rejected(r.Context(), status, reason)
 	}
-	workspaceJSON(w, status, struct {
+	workspaceJSON(r.Context(), w, status, struct {
 		Error   string `json:"error"`
 		Message string `json:"message"`
 	}{reason, message})
@@ -168,7 +168,7 @@ func (h Handler) workspaceSnapshot(w http.ResponseWriter, r *http.Request, c Con
 		workspaceError(r, w, failed.status, failed.reason, failed.message, failed.err)
 		return
 	}
-	workspaceJSON(w, 200, view)
+	workspaceJSON(r.Context(), w, 200, view)
 }
 
 // workspaceState builds the snapshot from readiness already computed into p,
@@ -361,7 +361,7 @@ func (h Handler) workspaceSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.InfoContext(r.Context(), "workspace_settings_saved", "revision", revision+1, "repository_id", id)
-	workspaceJSON(w, 200, struct {
+	workspaceJSON(r.Context(), w, 200, struct {
 		Revision int64           `json:"revision"`
 		Config   workspaceConfig `json:"config"`
 	}{revision + 1, *submitted})
@@ -422,5 +422,5 @@ func (h Handler) workspaceConnection(w http.ResponseWriter, r *http.Request) {
 		workspaceError(r, w, 503, "workspace_connection_unavailable", "The connection status could not be confirmed. Retry shortly.", err)
 		return
 	}
-	workspaceJSON(w, 200, view)
+	workspaceJSON(r.Context(), w, 200, view)
 }

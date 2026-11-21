@@ -32,8 +32,7 @@ type Trace struct {
 	runID, stage                    string
 	invocationID                    string
 	provider, reviewerID, attemptID string
-	// ctx retains stage cancellation so Finish uses the short tail after work
-	// ends. record detaches only the bounded diagnostic upload.
+	// ctx retains the original stage deadline for the bounded diagnostic tail.
 	ctx context.Context
 }
 type Event struct {
@@ -65,14 +64,14 @@ type Event struct {
 
 // Local starts structured log evidence before storage is available. Production
 // container logs are retained by CloudWatch; no S3 availability is assumed.
-// The returned context also carries run_id, stage and lambda_request_id as
-// logctx correlation attributes for every record logged with it.
+// The context carries run_id for logs. Stage and invocation identity are also
+// retained for the stored timing event.
 func Local(ctx context.Context, stage, runID string) context.Context {
 	t := &Trace{start: time.Now(), stage: stage, runID: runID}
 	if invocation, ok := lambdacontext.FromContext(ctx); ok {
 		t.invocationID = invocation.AwsRequestID
 	}
-	ctx = logctx.With(ctx, "run_id", runID, "stage", stage, "lambda_request_id", t.invocationID)
+	ctx = logctx.With(ctx, logctx.RunID, runID)
 	return context.WithValue(ctx, key{}, t)
 }
 
@@ -85,19 +84,19 @@ func BindRun(ctx context.Context, runID string) context.Context {
 		defer t.mu.Unlock()
 		t.runID = runID
 	}
-	return logctx.With(ctx, "run_id", runID)
+	return logctx.With(ctx, logctx.RunID, runID)
 }
 
 // Reviewer binds the validated instance identity before any reviewer I/O.
 // Records logged with the returned context carry provider, reviewer_id and
-// attempt_id.
+// provider_attempt_id.
 func Reviewer(ctx context.Context, provider, reviewerID, attemptID string) context.Context {
 	if t, _ := ctx.Value(key{}).(*Trace); t != nil {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		t.provider, t.reviewerID, t.attemptID = provider, reviewerID, attemptID
 	}
-	return logctx.With(ctx, "provider", provider, "reviewer_id", reviewerID, "attempt_id", attemptID)
+	return logctx.With(ctx, logctx.Provider, provider, logctx.ReviewerID, reviewerID, logctx.ProviderAttemptID, attemptID)
 }
 
 // With creates a unique stage attempt so finalization retries cannot overwrite
@@ -206,8 +205,8 @@ func (t *Trace) record(ctx context.Context, event Event) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = logctx.With(ctx, "run_id", t.runID, "stage", t.stage, "lambda_request_id", t.invocationID,
-		"provider", t.provider, "reviewer_id", t.reviewerID, "attempt_id", t.attemptID)
+	ctx = logctx.With(ctx, logctx.RunID, t.runID,
+		logctx.Provider, t.provider, logctx.ReviewerID, t.reviewerID, logctx.ProviderAttemptID, t.attemptID)
 	slog.InfoContext(context.WithoutCancel(ctx), "stage_timing", "event", json.RawMessage(body), "prefix", t.prefix)
 	if t.store == nil || t.err != nil {
 		return
@@ -230,7 +229,7 @@ func (t *Trace) record(ctx context.Context, event Event) {
 	}
 	if err := t.putTiming(ctx, fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), body); err != nil {
 		t.err = failure.Wrap("stage timing evidence could not be retained", err)
-		attrs := []any{"run_id", t.runID, "stage", t.stage, "prefix", t.prefix, "sequence", t.seq, "error_type", fmt.Sprintf("%T", err)}
+		attrs := []any{logctx.RunID, t.runID, "prefix", t.prefix, "sequence", t.seq, "error_type", fmt.Sprintf("%T", err)}
 		if errors.Is(err, errDiagnosticBudgetExhausted) {
 			attrs = append(attrs, "reason", "diagnostic_budget_exhausted")
 		}
@@ -290,8 +289,10 @@ func safeIdentifier(s string) bool {
 	return true
 }
 
-func (t *Trace) Finish() error {
-	t.record(t.ctx, Event{Name: "stage", Phase: "completed"})
+// Finish uses the stage's current context so the last timing line carries
+// correlation discovered after the trace was created.
+func (t *Trace) Finish(ctx context.Context) error {
+	t.record(ctx, Event{Name: "stage", Phase: "completed"})
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.err

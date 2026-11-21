@@ -38,7 +38,7 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	slog.SetDefault(logctx.New(&buf, "containerrun"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &buf
 }

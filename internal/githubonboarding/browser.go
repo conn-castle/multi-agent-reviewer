@@ -388,7 +388,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p := browserPage{Kind: "User", Region: os.Getenv("AWS_REGION"), GitHubReturned: r.URL.Query().Get("github") == "returned"}
 	for _, attr := range logctx.Attrs(r.Context()) {
-		if attr.Key == "request_id" {
+		if attr.Key == logctx.HTTPRequestID {
 			p.RequestID = attr.Value.String()
 		}
 	}

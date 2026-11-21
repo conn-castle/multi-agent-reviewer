@@ -19,6 +19,7 @@ func ReplayPreparation(ctx context.Context, raw []byte, host Host) (bool, error)
 	if err != nil {
 		return false, err
 	}
+	fromStoredInput := req.StoredInput != nil
 	host = host.defaults()
 	store, err := host.loadStore(ctx)
 	if err != nil {
@@ -49,6 +50,7 @@ func ReplayPreparation(ctx context.Context, raw []byte, host Host) (bool, error)
 	if err = req.hydrate(ctx, store); err != nil {
 		return false, err
 	}
+	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
 	loaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
 	if err != nil {
 		return false, err

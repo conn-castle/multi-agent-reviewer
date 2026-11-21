@@ -20,6 +20,8 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -90,7 +92,7 @@ func TestReportingFailuresAreClassifiedAndAuthored(t *testing.T) {
 func TestReportTimingLossDoesNotFailCommittedReports(t *testing.T) {
 	assertIncomplete := func(t *testing.T, logs *bytes.Buffer, failed bool) {
 		t.Helper()
-		if record := oneRecord(t, logs, "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != "report" {
+		if record := oneRecord(t, logs, "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != nil {
 			t.Fatalf("timing storage failure record = %v", record)
 		}
 		completed := oneRecord(t, logs, "review_report_completed")
@@ -246,11 +248,11 @@ func TestReportingServiceFailuresCarryCorrelation(t *testing.T) {
 		h.provider(0, "success")
 		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{extractionKey("codex"): true}}
 		logs := captureLogs(t)
-		if _, err := h.r.ReportResult(ctx, Event{ExecutionARN: executionARN}); err == nil {
+		if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN}); err == nil {
 			t.Fatal("denied listing succeeded")
 		}
 		record := oneRecord(t, logs, "service_failure")
-		for key, want := range map[string]any{"run_id": runID, "execution_arn": executionARN, "lambda_request_id": "report-request-1", "stage": "report", "operation": "ListObjectsV2"} {
+		for key, want := range map[string]any{"run_id": runID, "execution_arn": executionARN, "lambda_request_id": "report-request-1", "operation": "ListObjectsV2"} {
 			if record[key] != want {
 				t.Fatalf("service_failure %s = %v, want %v: %v", key, record[key], want, record)
 			}
@@ -262,7 +264,7 @@ func TestReportingServiceFailuresCarryCorrelation(t *testing.T) {
 		h.provider(0, "success")
 		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{extractionKey("codex"): true}}
 		logs := captureLogs(t)
-		if _, err := h.r.ReportResult(ctx, branchEvent("codex", "codexattempt0001", nil)); err == nil {
+		if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), branchEvent("codex", "codexattempt0001", nil)); err == nil {
 			t.Fatal("denied listing succeeded")
 		}
 		record := oneRecord(t, logs, "service_failure")

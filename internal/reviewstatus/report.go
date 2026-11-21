@@ -230,7 +230,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 			// result (a recorded extraction, an updated Check) would
 			// misreport it.
 			defer func() {
-				if trace.Finish() != nil {
+				if trace.Finish(ctx) != nil {
 					*diagnosticsIncomplete = true
 				}
 			}()
@@ -585,7 +585,7 @@ func (s *checkSummary) addText(ctx context.Context, label, class, text string) {
 	if failed {
 		level = slog.LevelError
 	}
-	slog.Log(ctx, level, "review_report_outcome", "run_id", s.runID, "component", label, "classification", class)
+	slog.Log(ctx, level, "review_report_outcome", "run_id", s.runID, "label", label, "classification", class)
 	fmt.Fprintf(s, "- **%s:** %s\n", label, text)
 	if failed {
 		s.failures++

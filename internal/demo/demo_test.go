@@ -382,7 +382,7 @@ esac
 
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "demo"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	result, err := run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),
@@ -499,7 +499,7 @@ esac
 
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "demo"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	result, err := run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),

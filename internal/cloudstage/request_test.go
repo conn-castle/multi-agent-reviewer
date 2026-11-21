@@ -227,7 +227,7 @@ func TestStageFailureKeepsFinalizerCauseDetail(t *testing.T) {
 			records := captureStageLogs(t)
 			runErr := tc.err
 			out := Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed}
-			describeStage("finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			describeStage(context.Background(), "finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			record := onlyRecord(t, records(), "stage_failure")
 			for _, want := range tc.want {
 				if !strings.Contains(out.Message, want) || !strings.Contains(fmt.Sprint(record["message"]), want) {

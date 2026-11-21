@@ -28,6 +28,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
@@ -66,7 +67,7 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "review-status"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logs
 }
@@ -187,7 +188,7 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 	events = append(events, reviewstatus.Event{ExecutionARN: arn, Extraction: branch, Normalization: normalization}, reviewstatus.Event{ExecutionARN: arn, Extraction: branch, Finalization: finalization}, reviewstatus.Event{ExecutionARN: arn, Normalization: normalization, Finalization: finalization})
 	for _, event := range events {
 		ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "extraction-rejection-request"})
-		if _, err := report(ctx, event); invokeError(t, err).Type != "ReportFailed.invalid_request" {
+		if _, err := logctxtest.Invoke(t, ctx, invocation("extraction", report, aws.Config{}, ""), event); invokeError(t, err).Type != "ReportFailed.invalid_request" {
 			t.Fatalf("Check-writing event accepted: %+v: %v", event, err)
 		}
 	}
@@ -447,7 +448,7 @@ func TestReportServiceFailuresAreFinal(t *testing.T) {
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request-2"})
 	reporter := reviewstatus.Reporter{SFN: executionStub{input: reportInput(t)}, ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"], Bucket: testBucket, Read: statusReader(stub, testBucket)}
 	r := reportHandler{report: reporter.ReportResult}
-	if _, err := r.handle(ctx, event); err == nil {
+	if _, err := logctxtest.Invoke(t, ctx, invocation("", r.handle, aws.Config{}, ""), event); err == nil {
 		t.Fatal("storage failure succeeded")
 	}
 	got := records(t, logs, "service_failure")
@@ -514,7 +515,7 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 			t.Fatal(err)
 		}
 		report := handler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))
-		_, err = report(reporting, reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run", Failed: true})
+		_, err = logctxtest.Invoke(t, reporting, invocation("", report, aws.Config{}, ""), reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run", Failed: true})
 		if err == nil || parameters.calls == 0 {
 			t.Fatalf("reporter did not reach the private key: calls=%d err=%v", parameters.calls, err)
 		}
@@ -534,7 +535,7 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 			t.Fatal(err)
 		}
 		admit := handler.(func(context.Context, json.RawMessage) (cloudstage.AdmissionResult, error))
-		_, err = admit(ctx, input)
+		_, err = invocation("admission", admit, aws.Config{}, "").Invoke(ctx, input)
 		var response messages.InvokeResponse_Error
 		if !errors.As(err, &response) || response.Type != "AdmissionFailed.mint_github_token_failed" || response.Message != "admission GitHub App private key could not be read; check SSM permissions" {
 			t.Fatalf("admission error = %v", err)
@@ -743,7 +744,10 @@ func testOperationHandler(mode string, env func(string) string, c awsClients) (a
 }
 
 func TestDeployedReporterAcceptsOnlySQS(t *testing.T) {
-	logs := captureLogs(t)
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "report"))
+	defer slog.SetDefault(old)
 	values := map[string]string{}
 	for key, value := range githubEnv {
 		values[key] = value
@@ -754,13 +758,21 @@ func TestDeployedReporterAcceptsOnlySQS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := handler.(func(context.Context, json.RawMessage) error)
+	entry := invocation("", handler, aws.Config{}, "")
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-invocation"})
 	// A valid execution identity on the old direct boundary must never reach
 	// even DescribeExecution (the nil storage dependencies would fail later).
-	if err := raw(context.Background(), json.RawMessage(`{"execution_arn":"arn:aws:states:us-east-1:123456789012:execution:review:one","task_token":"PRIVATE_CALLBACK"}`)); err != nil {
+	if _, err := entry.Invoke(ctx, []byte(`{"execution_arn":"arn:aws:states:us-east-1:123456789012:execution:review:one","task_token":"PRIVATE_CALLBACK"}`)); err != nil {
 		t.Fatal(err)
 	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	logctxtest.RequireCommon(t, lines, "report")
+	for _, line := range lines {
+		if line["lambda_request_id"] != "report-invocation" {
+			t.Errorf("lost reporter invocation identity: %v", line)
+		}
+	}
 	if !strings.Contains(logs.String(), "status_queue_rejected") || strings.Contains(logs.String(), "PRIVATE_CALLBACK") {
-		t.Fatalf("unsafe rejection logging: %s", logs)
+		t.Fatalf("unsafe rejection logging: %s", &logs)
 	}
 }

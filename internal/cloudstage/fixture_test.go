@@ -178,7 +178,7 @@ func TestFixturePrepareFailuresAreStructuredPreparationFailures(t *testing.T) {
 				t.Fatalf("outcome=%+v err=%v", out, err)
 			}
 			record := onlyRecord(t, records(), "stage_failure")
-			if record["level"] != "ERROR" || record["stage"] != "fixture-prepare" || record["phase"] != tc.phase || record["message"] != tc.message {
+			if record["level"] != "ERROR" || record["stage"] != nil || record["phase"] != tc.phase || record["message"] != tc.message {
 				t.Fatalf("stage_failure=%v", record)
 			}
 			timed := false
@@ -210,7 +210,7 @@ func TestFixtureReviewWritesReviewTimingAndStartEvent(t *testing.T) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	started := onlyRecord(t, records(), "review_started")
-	if started["run_id"] != "abcdefghijklmnop" || started["attempt_id"] != "codexattempt0001" {
+	if started["run_id"] != "abcdefghijklmnop" || started["provider_attempt_id"] != "codexattempt0001" {
 		t.Fatalf("review_started=%v", started)
 	}
 	prefix := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/timing/"

@@ -22,7 +22,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const (
@@ -49,7 +48,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	// Every record logged with ctx from here on (SSM handoff service
 	// failures, native progress) carries the validated attempt's correlation.
 	ctx = logctx.With(ctx, "provider", req.Provider, "attempt_id", req.AttemptID)
-	if taskARN, metadataErr := telemetry.TaskARN(ctx); metadataErr != nil {
+	if taskARN, metadataErr := host.defaults().TaskIdentity(ctx); metadataErr != nil {
 		slog.WarnContext(ctx, "auth_task_identity_unavailable", "reason", "metadata_unavailable", "detail", reviewer.FailureMessage(metadataErr))
 	} else if taskARN != "" {
 		ctx = logctx.With(ctx, "task_arn", taskARN)
@@ -127,7 +126,7 @@ func finishAuthTask(ctx context.Context, req AuthRequest, started time.Time, out
 	}
 	err = authFailure(req.Provider, err)
 	out = authFailedOutcome(req.Provider, err)
-	attrs = append(attrs, "stage", out.Stage, "status", out.Status, "classification", out.Classification, "phase", out.Phase, "message", out.Message)
+	attrs = append(attrs, "status", out.Status, "classification", out.Classification, "phase", out.Phase, "message", out.Message)
 	// A crashed or killed login CLI stays distinguishable from a rejected or
 	// expired approval by its exit code or signal.
 	if out.ExitCode != nil {
@@ -149,7 +148,7 @@ func rejectAuthRequest(ctx context.Context, err error) (Outcome, error) {
 	}
 	err = authClass("", reviewer.InvalidRequest, "request", message, err)
 	out := authFailedOutcome("", err)
-	slog.ErrorContext(ctx, "provider_auth_failed", "reason", "invalid_request", "stage", out.Stage, "status", out.Status,
+	slog.ErrorContext(ctx, "provider_auth_failed", "reason", "invalid_request", "status", out.Status,
 		"classification", out.Classification, "phase", out.Phase, "message", out.Message, "error_types", artifacts.CauseTypes(err))
 	return out, err
 }

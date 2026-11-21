@@ -473,7 +473,7 @@ func TestFinalizeDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 	t.Setenv(postgres.DatabaseURLEnv, "postgres://mar:PRIVATE_PASSWORD@"+rejectingPostgres(t)+"/mar?sslmode=disable")
 	var logs bytes.Buffer
 	prior := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "finalize"))
 	defer slog.SetDefault(prior)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 
@@ -482,7 +482,7 @@ func TestFinalizeDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 		t.Fatalf("phase=%q", out.Phase)
 	}
 	stageFailure := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "stage_failure")
-	if stageFailure["level"] != "ERROR" || stageFailure["stage"] != "finalize" || stageFailure["run_id"] != "abcdefghijklmnop" || stageFailure["phase"] != "database_connect_resume" || stageFailure["message"] != out.Message {
+	if stageFailure["level"] != "ERROR" || stageFailure["stage"] != nil || stageFailure["run_id"] != "abcdefghijklmnop" || stageFailure["phase"] != "database_connect_resume" || stageFailure["message"] != out.Message {
 		t.Fatalf("stage_failure=%v", stageFailure)
 	}
 	var pgErr *pgconn.PgError
@@ -493,13 +493,13 @@ func TestFinalizeDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 		t.Fatalf("outcome=%+v", out)
 	}
 	var attempt struct {
-		Level    string `json:"level"`
-		RunID    string `json:"run_id"`
-		Stage    string `json:"stage"`
-		Attempt  int    `json:"attempt"`
-		Retry    bool   `json:"retry"`
-		Reason   string `json:"reason"`
-		SQLState string `json:"sqlstate"`
+		Level     string `json:"level"`
+		RunID     string `json:"run_id"`
+		Component string `json:"component"`
+		Attempt   int    `json:"attempt"`
+		Retry     bool   `json:"retry"`
+		Reason    string `json:"reason"`
+		SQLState  string `json:"sqlstate"`
 	}
 	found := false
 	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
@@ -510,7 +510,7 @@ func TestFinalizeDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 			found = json.Unmarshal(line, &attempt) == nil
 		}
 	}
-	if !found || attempt.Level != "WARN" || attempt.RunID != "abcdefghijklmnop" || attempt.Stage != "finalize" || attempt.Attempt != 1 || attempt.Retry || attempt.Reason != "authentication_failed" || attempt.SQLState != "28P01" {
+	if !found || attempt.Level != "WARN" || attempt.RunID != "abcdefghijklmnop" || attempt.Component != "finalize" || attempt.Attempt != 1 || attempt.Retry || attempt.Reason != "authentication_failed" || attempt.SQLState != "28P01" {
 		t.Fatalf("attempt record=%+v found=%v logs=%s", attempt, found, logs.String())
 	}
 	if strings.Contains(logs.String(), "PRIVATE_") {
@@ -620,7 +620,7 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			prior := slog.Default()
-			slog.SetDefault(logctx.NewJSONLogger(&logs))
+			slog.SetDefault(logctx.New(&logs, "cloudstage"))
 			defer slog.SetDefault(prior)
 			req, err := RequestFromExactKeys(context.Background(), store, finalizeRequestFor("aggregatenorm000"))
 			if tc.message == "" {
@@ -731,7 +731,7 @@ func TestFinalizePreRunFailuresNamePhase(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			prior := slog.Default()
-			slog.SetDefault(logctx.NewJSONLogger(&logs))
+			slog.SetDefault(logctx.New(&logs, "cloudstage"))
 			defer slog.SetDefault(prior)
 			out, err := Finalize(context.Background(), []byte(tc.raw), host)
 			if err == nil || out.Status != StatusFinalizerFailed || out.Phase != tc.phase || out.DiagnosticsIncomplete != tc.diagnosticsIncomplete {
@@ -744,7 +744,7 @@ func TestFinalizePreRunFailuresNamePhase(t *testing.T) {
 				t.Fatalf("unauthored message=%q err=%v", out.Message, err)
 			}
 			record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "stage_failure")
-			if record["level"] != "ERROR" || record["stage"] != "finalize" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != tc.phase || record["message"] != out.Message {
+			if record["level"] != "ERROR" || record["stage"] != nil || record["run_id"] != "abcdefghijklmnop" || record["phase"] != tc.phase || record["message"] != out.Message {
 				t.Fatalf("stage_failure=%v", record)
 			}
 		})
@@ -785,7 +785,7 @@ func TestFinalizeRecordsHistoryForAllFailedRun(t *testing.T) {
 	store, runID := uniqueFailedProviderRun(t)
 	var logs bytes.Buffer
 	prior := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "cloudstage"))
 	defer slog.SetDefault(prior)
 	raw := []byte(`{"run_id":"` + runID + `","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Finalize(context.Background(), raw, Host{Store: store})
@@ -794,7 +794,7 @@ func TestFinalizeRecordsHistoryForAllFailedRun(t *testing.T) {
 	}
 	records := decodeLogRecords(t, logs.Bytes())
 	summary := onlyRecord(t, records, "finalization_completed")
-	if summary["level"] != "INFO" || summary["run_id"] != runID || summary["stage"] != "finalize" || summary["history_recorded"] != true || summary["failed"] != false {
+	if summary["level"] != "INFO" || summary["run_id"] != runID || summary["stage"] != nil || summary["history_recorded"] != true || summary["failed"] != false {
 		t.Fatalf("summary=%v", summary)
 	}
 	for _, record := range records {
@@ -827,7 +827,7 @@ func TestFinalizeTimingLossAfterCommitKeepsRecordedOutcome(t *testing.T) {
 	store, runID := uniqueFailedProviderRun(t)
 	var logs bytes.Buffer
 	prior := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "cloudstage"))
 	defer slog.SetDefault(prior)
 	raw := []byte(`{"run_id":"` + runID + `","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Finalize(context.Background(), raw, Host{Store: lostFinalTiming{store}})
@@ -836,7 +836,7 @@ func TestFinalizeTimingLossAfterCommitKeepsRecordedOutcome(t *testing.T) {
 	}
 	records := decodeLogRecords(t, logs.Bytes())
 	lost := onlyRecord(t, records, "stage_timing_storage_failed")
-	if lost["level"] != "ERROR" || lost["run_id"] != runID || lost["stage"] != "finalize" {
+	if lost["level"] != "ERROR" || lost["run_id"] != runID || lost["stage"] != nil {
 		t.Fatalf("timing loss record=%v", lost)
 	}
 	if summary := onlyRecord(t, records, "finalization_completed"); summary["history_recorded"] != true {
@@ -892,7 +892,7 @@ func TestFinalizeRecordsPublishedFixtureReview(t *testing.T) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	summary := onlyRecord(t, records(), "finalization_completed")
-	if summary["level"] != "INFO" || summary["run_id"] != runID || summary["stage"] != "finalize" || summary["failed"] != false ||
+	if summary["level"] != "INFO" || summary["run_id"] != runID || summary["stage"] != nil || summary["failed"] != false ||
 		summary["publication_created"] != true || summary["review_id"] != float64(fixtureReviewID(runID)) || summary["history_recorded"] != true {
 		t.Fatalf("summary=%v", summary)
 	}

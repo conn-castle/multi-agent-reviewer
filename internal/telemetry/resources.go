@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 // StartTaskResources measures the workload container (including native children).
@@ -22,8 +24,8 @@ import (
 // AWS v4 /stats uses Docker's cumulative Linux CPU nanoseconds and read time:
 // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-examples.html
 // https://docs.docker.com/reference/api/engine/version/v1.51.yaml
-func StartTaskResources(stage string, attrs ...any) func() {
-	logger := slog.Default().With("stage", stage, "task_type", os.Getenv("MAR_TASK_TYPE"), "stage_agent", os.Getenv("MAR_STAGE_AGENT"))
+func StartTaskResources(attrs ...any) func() {
+	logger := slog.Default().With("task_type", os.Getenv("MAR_TASK_TYPE"), "stage_agent", os.Getenv("MAR_STAGE_AGENT"))
 	logger = logger.With(attrs...)
 	endpoint, err := taskMetadataEndpoint()
 	if err != nil {
@@ -113,8 +115,13 @@ func (u *resourceUsage) emit(logger *slog.Logger, started time.Time, final bool)
 	}
 	attrs := []any{"summary_type", summaryType, "duration_seconds", time.Since(started).Seconds(), "sample_count", u.samples,
 		"cpu_sample_count", len(u.cpu), "sampled_seconds", u.observed.Seconds(), "sample_error_count", u.errors}
+	// The process logger carries task_arn when the startup read succeeded;
+	// otherwise this sampler's own read supplies it.
+	if u.task.TaskARN != "" {
+		attrs = append(attrs, logctx.TaskARN, u.task.TaskARN)
+	}
 	if u.task.Family != "" {
-		attrs = append(attrs, "task_arn", u.task.TaskARN, "task_definition_family", u.task.Family, "task_definition_revision", u.task.Revision,
+		attrs = append(attrs, "task_definition_family", u.task.Family, "task_definition_revision", u.task.Revision,
 			"allocated_vcpu", u.task.Limits.CPU, "allocated_memory_mib", u.task.Limits.Memory)
 	}
 	if u.samples > 0 {

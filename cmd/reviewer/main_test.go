@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,10 +27,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 // buildReviewer compiles the production binary for executable-boundary tests.
@@ -74,7 +78,7 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	slog.SetDefault(logctx.New(&buf, "reviewer"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &buf
 }
@@ -84,7 +88,12 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 	for _, stage := range []string{"review", "extract"} {
 		t.Run(stage, func(t *testing.T) {
 			cmd := exec.Command(bin, "cloud-stage", stage)
-			cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`)
+			cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`,
+				"MAR_LIFECYCLE_TABLE=", "MAR_ECS_COMPLETION_TOKEN=", "MAR_ECS_COMPLETION_BROKER=", "ECS_CONTAINER_METADATA_URI_V4=",
+				"MAR_EXECUTION_DEADLINE="+time.Now().Add(time.Minute).Format(time.RFC3339Nano))
+			if stage == "extract" {
+				cmd.Env = append(cmd.Env, "ECS_CONTAINER_METADATA_URI_V4=http://127.0.0.1/metadata")
+			}
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			if err := cmd.Run(); err == nil {
@@ -115,8 +124,25 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 			if !found {
 				t.Fatalf("production stderr lacks structured timing: %s", stderr.String())
 			}
-			// The raw error chain is no longer printed next to the records.
-			jsonRecords(t, stderr.Bytes())
+			lines := logctxtest.Lines(t, stderr.Bytes())
+			logctxtest.RequireCommon(t, lines, stage)
+			warnings := 0
+			for _, line := range lines {
+				if _, ok := line["task_arn"]; ok {
+					t.Fatalf("unknown task ARN was written: %v", line)
+				}
+				if line["msg"] == "task_identity_unavailable" && line["level"] == "WARN" {
+					warnings++
+				}
+				for _, key := range []string{"stage", "attempt_id", "request_id"} {
+					if _, present := line[key]; present {
+						t.Errorf("legacy field %s in %v", key, line)
+					}
+				}
+			}
+			if stage == "extract" && warnings != 1 || stage == "review" && warnings != 0 {
+				t.Fatalf("unexpected identity warnings: %v", lines)
+			}
 		})
 	}
 }
@@ -362,7 +388,7 @@ func TestFinalizeNamesWhyTheRequestCannotBeRead(t *testing.T) {
 
 func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 	logs := captureLogs(t)
-	if code := runCloudStage(nil); code != 2 {
+	if code := runCloudStage(nil, &taskIdentity{read: telemetry.TaskARN}); code != 2 {
 		t.Fatalf("missing command exit=%d", code)
 	}
 	if record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_command_invalid"); record["level"] != "ERROR" || record["reason"] != "missing_command" {
@@ -370,22 +396,22 @@ func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 	}
 	logs.Reset()
 	t.Setenv("MAR_CLOUD_REQUEST", "")
-	if code := runCloudStage([]string{"prepare"}); code != 2 {
+	if code := runCloudStage([]string{"prepare"}, &taskIdentity{read: telemetry.TaskARN}); code != 2 {
 		t.Fatalf("missing request exit=%d", code)
 	}
 	record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_request_invalid")
-	if record["level"] != "ERROR" || record["stage"] != "prepare" || record["detail"] == "" || record["detail"] == "execution failed; inspect correlated stage diagnostics" {
+	if record["level"] != "ERROR" || record["stage"] != nil || record["detail"] == "" || record["detail"] == "execution failed; inspect correlated stage diagnostics" {
 		t.Fatalf("record=%v", record)
 	}
 	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop"}`)
-	if code := runCloudStage([]string{"auth"}); code != 1 {
+	if code := runCloudStage([]string{"auth"}, &taskIdentity{read: telemetry.TaskARN}); code != 1 {
 		t.Fatalf("invalid auth request exit=%d", code)
 	}
-	if code := runCloudStage([]string{"fixture-prepare"}); code != 1 {
+	if code := runCloudStage([]string{"fixture-prepare"}, &taskIdentity{read: telemetry.TaskARN}); code != 1 {
 		t.Fatalf("invalid fixture request exit=%d", code)
 	}
 	logs.Reset()
-	if code := runCloudStage([]string{"unknown-stage"}); code != 2 {
+	if code := runCloudStage([]string{"unknown-stage"}, &taskIdentity{read: telemetry.TaskARN}); code != 2 {
 		t.Fatalf("unknown command exit=%d", code)
 	}
 	if record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_command_invalid"); record["reason"] != "unknown_command" {
@@ -901,4 +927,123 @@ func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestContainerStartupReadsTaskIdentityOnce(t *testing.T) {
+	const arn = "arn:aws:ecs:us-east-1:123456789012:task/cluster/task"
+	if command := os.Getenv("MAR_TEST_TASK_COMMAND"); command != "" {
+		os.Args = append([]string{"reviewer"}, strings.Fields(command)...)
+		reads := 0
+		startupFails := os.Getenv("MAR_TEST_TASK_STARTUP_FAILS") != ""
+		exit := runMain(func(context.Context) (string, error) {
+			reads++
+			if startupFails && reads == 1 {
+				return "", errors.New("metadata endpoint unavailable")
+			}
+			return arn, nil
+		})
+		// A wrong read count gets its own exit code, which no command uses.
+		if want := os.Getenv("MAR_TEST_TASK_READS"); strconv.Itoa(reads) != want {
+			fmt.Fprintf(os.Stderr, "task identity read %d times, want %s\n", reads, want)
+			os.Exit(97)
+		}
+		os.Exit(exit)
+	}
+	// The sign-in stage logs its task identity too. Its request is valid. It
+	// reuses a successful startup read; after a failed one it reads again.
+	auth := `{"provider":"codex","attempt_id":"aaaaaaaaaaaaaaaa","handoff_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/test/checkpoint"}`
+	for _, tc := range []struct {
+		name, command, component, request string
+		startupFails                      bool
+		exit                              int
+	}{
+		{"review", "cloud-stage review", "review", "", false, 2},
+		{"auth", "cloud-stage auth", "auth", auth, false, 1},
+		{"auth after failed startup read", "cloud-stage auth", "auth", auth, true, 1},
+		{"lifecycle-sql", "lifecycle-sql", "lifecycle-sql", "", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestContainerStartupReadsTaskIdentityOnce$")
+			reads, failing := "1", ""
+			if tc.startupFails {
+				reads, failing = "2", "1"
+			}
+			cmd.Env = append(os.Environ(), "MAR_TEST_TASK_COMMAND="+tc.command, "MAR_CLOUD_REQUEST="+tc.request,
+				"MAR_TEST_TASK_READS="+reads, "MAR_TEST_TASK_STARTUP_FAILS="+failing,
+				"ECS_CONTAINER_METADATA_URI_V4=http://127.0.0.1/metadata", "MAR_ECS_COMPLETION_TOKEN=", "MAR_ECS_COMPLETION_BROKER=",
+				"AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null", "AWS_PROFILE=absent", "AWS_EC2_METADATA_DISABLED=true")
+			stdout, err := cmd.Output()
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != tc.exit || len(stdout) != 0 && tc.component != "auth" {
+				t.Fatalf("unexpected command result (want exit %d): %q %v %s", tc.exit, stdout, err, exitStderr(err))
+			}
+			lines := logctxtest.Lines(t, exit.Stderr)
+			logctxtest.RequireCommon(t, lines, tc.component)
+			// Every line carries the ARN once a read has found it: from startup,
+			// or after a failed startup read from the sign-in read onward.
+			// Before that no line carries any task_arn.
+			entered, warnings := !tc.startupFails, 0
+			for _, line := range lines {
+				entered = entered || line["msg"] == "provider_auth_progress"
+				got, present := line["task_arn"]
+				if entered && got != arn || !entered && present {
+					t.Errorf("task_arn=%v present=%v (known=%v): %v", got, present, entered, line)
+				}
+				if line["msg"] == "task_identity_unavailable" {
+					warnings++
+				}
+				if line["msg"] == "auth_task_identity_unavailable" {
+					t.Errorf("sign-in identity was unavailable: %v", line)
+				}
+			}
+			if tc.component == "auth" && !slices.ContainsFunc(lines, func(line map[string]any) bool { return line["msg"] == "provider_auth_progress" }) {
+				t.Fatalf("sign-in stage did not start: %v", lines)
+			}
+			if want := map[bool]int{false: 0, true: 1}[tc.startupFails]; warnings != want {
+				t.Fatalf("task_identity_unavailable written %d times, want %d: %v", warnings, want, lines)
+			}
+		})
+	}
+}
+
+// The container's one task identity reader keeps the first successful read:
+// later callers (sign-in, completion) never repeat it, and process lines from
+// then on carry the ARN even when the startup read failed.
+func TestTaskIdentityKeepsFirstSuccessfulRead(t *testing.T) {
+	const arn = "arn:aws:ecs:us-east-1:123456789012:task/cluster/task"
+	logs := captureLogs(t)
+	reads := 0
+	identity := &taskIdentity{read: func(context.Context) (string, error) {
+		reads++
+		if reads == 1 {
+			return "", errors.New("metadata endpoint unavailable")
+		}
+		return arn, nil
+	}}
+	if got, err := identity.Read(context.Background()); err == nil || got != "" {
+		t.Fatalf("failed read returned %q, %v", got, err)
+	}
+	slog.Info("before")
+	for range 2 {
+		if got, err := identity.Read(context.Background()); err != nil || got != arn {
+			t.Fatalf("read returned %q, %v", got, err)
+		}
+	}
+	slog.Info("after")
+	if reads != 2 {
+		t.Fatalf("metadata read %d times, want 2", reads)
+	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if _, present := lines[0]["task_arn"]; present || lines[1]["task_arn"] != arn {
+		t.Fatalf("task_arn not attached after the successful read: %v", lines)
+	}
+}
+
+func exitStderr(err error) []byte {
+	if exit, ok := err.(*exec.ExitError); ok {
+		return exit.Stderr
+	}
+	return nil
 }

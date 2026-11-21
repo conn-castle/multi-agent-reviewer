@@ -50,72 +50,81 @@ func (e *startupError) Error() string { return e.message }
 func (e *startupError) Unwrap() error { return e.cause }
 
 func main() {
-	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	mode := os.Getenv("MAR_HANDLER_MODE")
+	slog.SetDefault(logctx.New(os.Stdout, loggingComponent(mode)))
 	slog.SetLogLoggerLevel(slog.LevelError)
-	if strings.HasPrefix(os.Getenv("MAR_HANDLER_MODE"), "lifecycle-") {
+	handler, err := invocation(mode)
+	if err != nil {
+		logStartupFailure(slog.Default(), err)
+		os.Exit(1)
+	}
+	lambda.Start(handler)
+}
+
+func loggingComponent(mode string) string {
+	switch mode {
+	case "lifecycle-http", "lifecycle-worker", "lifecycle-failure", "lifecycle-replay", "lifecycle-schema-provision",
+		"model-catalog-result", "authorize-review", "history-reader-provision":
+		return mode
+	default:
+		return "management"
+	}
+}
+
+func invocation(mode string) (lambda.Handler, error) {
+	if strings.HasPrefix(mode, "lifecycle-") {
 		cfg, e := awsbody.LoadConfig(context.Background())
 		if e != nil {
-			logStartupFailure(slog.Default(), &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: e})
-			os.Exit(1)
+			return nil, &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: e}
 		}
-		handler, e := lifecycleruntime.Handler(os.Getenv("MAR_HANDLER_MODE"), cfg, os.Getenv)
+		handler, e := lifecycleruntime.Handler(mode, cfg, os.Getenv)
 		if e != nil {
-			logStartupFailure(slog.Default(), e)
-			os.Exit(1)
+			return nil, e
 		}
-		lambda.Start(handler)
-		return
+		return logctx.Lambda(handler), nil
 	}
-	if os.Getenv("MAR_HANDLER_MODE") == "model-catalog-result" {
+	if mode == "model-catalog-result" {
 		cfg, err := awsbody.LoadConfig(context.Background())
 		if err != nil {
-			logStartupFailure(slog.Default(), err)
-			os.Exit(1)
+			return nil, err
 		}
-		lambda.Start(maintenance.Wrap(management.CatalogFailure(modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), Table: os.Getenv("MAR_AUTH_TABLE")}), cfg, os.Getenv("MAR_LIFECYCLE_TABLE")))
-		return
+		return logctx.Lambda(maintenance.Wrap(management.CatalogFailure(modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), Table: os.Getenv("MAR_AUTH_TABLE")}), cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), nil
 	}
-	if os.Getenv("MAR_HANDLER_MODE") == "history-reader-provision" {
+	if mode == "history-reader-provision" {
 		cfg, err := awsbody.LoadConfig(context.Background())
 		if err != nil {
-			logStartupFailure(slog.Default(), err)
-			os.Exit(1)
+			return nil, err
 		}
 		p := readerProvisioning{Secrets: secretsmanager.NewFromConfig(cfg), ReaderSecret: os.Getenv("MAR_HISTORY_READER_SECRET_ARN"), Provisioner: postgres.ReaderProvisioner{
 			API: rdsdata.NewFromConfig(cfg), Cluster: os.Getenv("MAR_HISTORY_CLUSTER_ARN"), MasterSecret: os.Getenv("MAR_HISTORY_MASTER_SECRET_ARN"), Database: "mar",
 		}}
-		lambda.Start(cfn.LambdaWrap(p.handle))
-		return
+		return logctx.Lambda(cfn.LambdaWrap(p.handle)), nil
 	}
-	if os.Getenv("MAR_HANDLER_MODE") == "authorize-review" {
+	if mode == "authorize-review" {
 		cfg, err := awsbody.LoadConfig(context.Background())
 		if err != nil {
-			logStartupFailure(slog.Default(), err)
-			os.Exit(1)
+			return nil, err
 		}
 		p := ssm.NewFromConfig(cfg)
 		store := management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")}
-		lambda.Start(func(ctx context.Context, req management.PaidAuthorization) (management.PaidAuthorizationResult, error) {
+		return logctx.Lambda(func(ctx context.Context, req management.PaidAuthorization) (management.PaidAuthorizationResult, error) {
 			c, err := management.LoadConfig(ctx, p)
 			if err != nil {
 				return management.PaidAuthorizationResult{}, err
 			}
 			allowed, err := management.AuthorizePaid(ctx, c, store, req.SenderID)
 			return management.PaidAuthorizationResult{Allowed: allowed}, err
-		})
-		return
+		}), nil
 	}
 	h, err := load(context.Background())
 	if err != nil {
-		logStartupFailure(slog.Default(), err)
-		os.Exit(1)
+		return nil, err
 	}
 	rawConfig, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
-		logStartupFailure(slog.Default(), &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: err})
-		os.Exit(1)
+		return nil, &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: err}
 	}
-	lambda.Start(maintenance.Wrap(management.Invocation(h), rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
+	return logctx.Lambda(maintenance.Wrap(management.Invocation(h), rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE"))), nil
 }
 
 func load(ctx context.Context) (management.Handler, error) {

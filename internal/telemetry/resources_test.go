@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 const resourceMetadata = `{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","Family":"mar-codex","Revision":"42","Limits":{"CPU":0.5,"Memory":512}}`
@@ -43,69 +45,79 @@ func awaitResourceRequest(t *testing.T, ch <-chan struct{}) {
 }
 
 func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
-	// Unequal intervals prove the average weights time; 0.5 allocated vCPU
-	// proves utilization is normalized by the task allocation, not host CPUs.
-	stats := []string{
-		statsJSON(0, 1_000_000_000, 64<<20, `,"max_usage":134217728`),
-		statsJSON(10, 3_500_000_000, 128<<20, `,"max_usage":268435456,"stats":{"total_inactive_file":100663296}`),
-		statsJSON(30, 13_500_000_000, 96<<20, `,"max_usage":209715200`),
-	}
-	var count atomic.Int32
-	ready := make(chan struct{}, 10)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/task":
-			fmt.Fprint(w, resourceMetadata)
-		case "/stats":
-			n := int(count.Add(1)) - 1
-			fmt.Fprint(w, stats[min(n, len(stats)-1)])
-			select {
-			case ready <- struct{}{}:
-			default:
+	// The task ARN is on the summary whether the container's startup read
+	// attached it to the process logger or only this sampler read it.
+	for name, startupARN := range map[string]bool{"startup identity": true, "startup read failed": false} {
+		t.Run(name, func(t *testing.T) {
+			// Unequal intervals prove the average weights time; 0.5 allocated vCPU
+			// proves utilization is normalized by the task allocation, not host CPUs.
+			stats := []string{
+				statsJSON(0, 1_000_000_000, 64<<20, `,"max_usage":134217728`),
+				statsJSON(10, 3_500_000_000, 128<<20, `,"max_usage":268435456,"stats":{"total_inactive_file":100663296}`),
+				statsJSON(30, 13_500_000_000, 96<<20, `,"max_usage":209715200`),
 			}
-		default:
-			t.Errorf("unexpected path %s", r.URL.Path)
-			w.WriteHeader(404)
-		}
-	}))
-	defer server.Close()
-	var logs bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logs, nil)).With("stage", "review", "task_type", "CodexReviewTask", "run_id", "abcdefghijklmnop", "provider", "codex", "attempt_id", "codexattempt0001")
-	stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, time.Hour)
-	defer stop()
-	for range 3 {
-		awaitResourceRequest(t, ready)
-	}
-	stop()
-	stop() // Exit cleanup is idempotent.
-	records := resourceRecords(t, &logs)
-	if len(records) != 1 {
-		t.Fatalf("expected one exit summary: %s", &logs)
-	}
-	r := records[0]
-	for key, want := range map[string]any{
-		"msg": "task_resource_usage", "summary_type": "final", "stage": "review", "task_type": "CodexReviewTask",
-		"run_id": "abcdefghijklmnop", "provider": "codex", "attempt_id": "codexattempt0001",
-		"task_arn":               "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id",
-		"task_definition_family": "mar-codex", "task_definition_revision": "42",
-		"allocated_vcpu": 0.5, "allocated_memory_mib": float64(512),
-		"sample_count": float64(3), "cpu_sample_count": float64(2), "sampled_seconds": float64(30),
-		"memory_peak_bytes": float64(256 << 20), "memory_peak_fraction": 0.5,
-		"memory_working_set_peak_bytes": float64(32 << 20), "memory_working_set_peak_fraction": 0.0625, "memory_working_set_sample_count": float64(1),
-		"cpu_p95_fraction": float64(1), "cpu_peak_fraction": float64(1), "sample_error_count": float64(0),
-	} {
-		if r[key] != want {
-			t.Errorf("%s = %v, want %v", key, r[key], want)
-		}
-	}
-	if got, ok := r["cpu_average_fraction"].(float64); !ok || math.Abs(got-5.0/6) > 1e-9 {
-		t.Errorf("average = %v", r["cpu_average_fraction"])
-	}
-	if r["duration_seconds"].(float64) <= 0 {
-		t.Fatal("duration missing")
-	}
-	if logs.Len() > 2048 {
-		t.Fatalf("summary exceeds cost estimate: %d bytes", logs.Len())
+			var count atomic.Int32
+			ready := make(chan struct{}, 10)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/task":
+					fmt.Fprint(w, resourceMetadata)
+				case "/stats":
+					n := int(count.Add(1)) - 1
+					fmt.Fprint(w, stats[min(n, len(stats)-1)])
+					select {
+					case ready <- struct{}{}:
+					default:
+					}
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+			}))
+			defer server.Close()
+			var logs bytes.Buffer
+			logger := logctx.New(&logs, "review")
+			if startupARN {
+				logger = logger.With(logctx.TaskARN, "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id")
+			}
+			logger = logger.With("task_type", "CodexReviewTask", "run_id", "abcdefghijklmnop", "provider", "codex", "provider_attempt_id", "codexattempt0001")
+			stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, time.Hour)
+			defer stop()
+			for range 3 {
+				awaitResourceRequest(t, ready)
+			}
+			stop()
+			stop() // Exit cleanup is idempotent.
+			records := resourceRecords(t, &logs)
+			if len(records) != 1 {
+				t.Fatalf("expected one exit summary: %s", &logs)
+			}
+			r := records[0]
+			for key, want := range map[string]any{
+				"msg": "task_resource_usage", "summary_type": "final", "component": "review", "task_type": "CodexReviewTask",
+				"run_id": "abcdefghijklmnop", "provider": "codex", "provider_attempt_id": "codexattempt0001",
+				"task_arn":               "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id",
+				"task_definition_family": "mar-codex", "task_definition_revision": "42",
+				"allocated_vcpu": 0.5, "allocated_memory_mib": float64(512),
+				"sample_count": float64(3), "cpu_sample_count": float64(2), "sampled_seconds": float64(30),
+				"memory_peak_bytes": float64(256 << 20), "memory_peak_fraction": 0.5,
+				"memory_working_set_peak_bytes": float64(32 << 20), "memory_working_set_peak_fraction": 0.0625, "memory_working_set_sample_count": float64(1),
+				"cpu_p95_fraction": float64(1), "cpu_peak_fraction": float64(1), "sample_error_count": float64(0),
+			} {
+				if r[key] != want {
+					t.Errorf("%s = %v, want %v", key, r[key], want)
+				}
+			}
+			if got, ok := r["cpu_average_fraction"].(float64); !ok || math.Abs(got-5.0/6) > 1e-9 {
+				t.Errorf("average = %v", r["cpu_average_fraction"])
+			}
+			if r["duration_seconds"].(float64) <= 0 {
+				t.Fatal("duration missing")
+			}
+			if logs.Len() > 2048 {
+				t.Fatalf("summary exceeds cost estimate: %d bytes", logs.Len())
+			}
+		})
 	}
 }
 
@@ -164,7 +176,7 @@ func TestTaskResourceMissingEndpoint(t *testing.T) {
 	defer slog.SetDefault(old)
 	var logs bytes.Buffer
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	StartTaskResources("prepare")()
+	StartTaskResources()()
 	r := resourceRecords(t, &logs)
 	if len(r) != 1 || r[0]["msg"] != "task_resource_usage_unavailable" || r[0]["level"] != "INFO" {
 		t.Fatal(r)

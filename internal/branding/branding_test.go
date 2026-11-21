@@ -19,7 +19,7 @@ func captureRecords(t *testing.T) func() []map[string]any {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	slog.SetDefault(logctx.New(&buf, "branding"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return func() []map[string]any {
 		var records []map[string]any
@@ -41,12 +41,12 @@ func TestRejectedMethodIsLoggedWithRequestCorrelation(t *testing.T) {
 	records := captureRecords(t)
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/favicon.ico", nil)
-	r = r.WithContext(logctx.With(r.Context(), "request_id", "req-1"))
+	r = r.WithContext(logctx.With(r.Context(), "http_request_id", "req-1"))
 	if !ServeHTTP(w, r) || w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status %d", w.Code)
 	}
 	got := records()
-	if len(got) != 1 || got[0]["level"] != "WARN" || got[0]["msg"] != "brand_request_rejected" || got[0]["reason"] != "method_not_allowed" || got[0]["response_status"] != float64(405) || got[0]["path"] != "/favicon.ico" || got[0]["request_id"] != "req-1" {
+	if len(got) != 1 || got[0]["level"] != "WARN" || got[0]["msg"] != "brand_request_rejected" || got[0]["reason"] != "method_not_allowed" || got[0]["response_status"] != float64(405) || got[0]["path"] != "/favicon.ico" || got[0]["http_request_id"] != "req-1" {
 		t.Fatalf("rejection record: %v", got)
 	}
 }

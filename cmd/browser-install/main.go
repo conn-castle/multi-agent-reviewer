@@ -24,8 +24,17 @@ func main() {
 		}
 		return
 	}
-	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
-	if os.Getenv("MAR_BROWSER_PHASE") == "lifecycle" {
+	phase := os.Getenv("MAR_BROWSER_PHASE")
+	component := "browser-install"
+	if phase == "lifecycle" {
+		component = "lifecycle-prepare"
+	}
+	logger := logctx.New(os.Stdout, component)
+	if build := os.Getenv("CODEBUILD_BUILD_ID"); build != "" {
+		logger = logger.With(logctx.CodeBuildBuildID, build)
+	}
+	slog.SetDefault(logger)
+	if phase == "lifecycle" {
 		// Ends inside the update's 15-minute CodeBuild timeout with its own error.
 		ctx, cancel := context.WithTimeout(context.Background(), 14*time.Minute)
 		defer cancel()
@@ -55,7 +64,7 @@ func main() {
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	err = browserinstall.Run(ctx, browserinstall.Options{Installation: os.Getenv("MAR_INSTALLATION_ID"), CacheBucket: os.Getenv("MAR_INSTALL_CACHE_BUCKET"), Account: os.Getenv("MAR_EXPECTED_ACCOUNT"), Region: os.Getenv("AWS_REGION"), AdminID: id, ReleaseID: os.Getenv("MAR_RELEASE_ID"), Token: os.Getenv("MAR_DOWNLOAD_TOKEN"), SetupToken: os.Getenv("MAR_SETUP_TOKEN"), ReleaseSHA: os.Getenv("MAR_RELEASE_SHA256"), WorkerSHA: os.Getenv("MAR_WORKER_SHA256"), Phase: os.Getenv("MAR_BROWSER_PHASE"), Callback: browserinstall.Callback{RequestID: os.Getenv("MAR_CFN_REQUEST_ID")}})
+	err = browserinstall.Run(ctx, browserinstall.Options{Installation: os.Getenv("MAR_INSTALLATION_ID"), CacheBucket: os.Getenv("MAR_INSTALL_CACHE_BUCKET"), Account: os.Getenv("MAR_EXPECTED_ACCOUNT"), Region: os.Getenv("AWS_REGION"), AdminID: id, ReleaseID: os.Getenv("MAR_RELEASE_ID"), Token: os.Getenv("MAR_DOWNLOAD_TOKEN"), SetupToken: os.Getenv("MAR_SETUP_TOKEN"), ReleaseSHA: os.Getenv("MAR_RELEASE_SHA256"), WorkerSHA: os.Getenv("MAR_WORKER_SHA256"), Phase: phase, Callback: browserinstall.Callback{RequestID: os.Getenv("MAR_CFN_REQUEST_ID")}})
 	if err != nil {
 		slog.Error("browser_install_failed", "reason", "installation_failed", "message", err.Error())
 		os.Exit(1)

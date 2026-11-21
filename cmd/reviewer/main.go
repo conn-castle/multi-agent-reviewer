@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,23 +41,25 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-func main() { os.Exit(runMain()) }
+func main() { os.Exit(runMain(telemetry.TaskARN)) }
 
-func runMain() int {
+func runMain(readTaskARN func(context.Context) (string, error)) int {
+	identity := &taskIdentity{read: readTaskARN}
 	if len(os.Args) < 2 || (os.Args[1] != "findings" && os.Args[1] != "groups") {
 		// Structured diagnostics go to stderr; stdout stays reserved for
 		// machine or human output. The submission tools' stderr is read by the
 		// model and stays plain.
-		slog.SetDefault(logctx.NewJSONLogger(os.Stderr))
+		slog.SetDefault(logctx.New(os.Stderr, loggingComponent(os.Args[1:])))
 	}
 	if len(os.Args) < 2 {
 		return commandInvalid("", usageFailure("missing_command", "a command is required; run 'reviewer help' for usage"))
 	}
 	switch os.Args[1] {
 	case "lifecycle-sql":
-		defer telemetry.StartTaskResources(os.Args[1])()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		attachTaskIdentity(ctx, identity)
+		defer telemetry.StartTaskResources()()
 		ctx, cancel := lifecycle.SQLDeadline(ctx)
 		defer cancel()
 		cfg, e := awsbody.LoadConfig(ctx)
@@ -84,7 +87,7 @@ func runMain() int {
 	case "finalize":
 		return runFinalize(os.Args[2:])
 	case "cloud-stage":
-		return runCloudStage(os.Args[2:])
+		return runCloudStage(os.Args[2:], identity)
 	case "hosted-start":
 		return runHostedStart(os.Args[2:])
 	case "hosted-auth":
@@ -597,29 +600,89 @@ type reviewStatus struct {
 	Signal          string                  `json:"signal,omitempty"`
 }
 
+// cloudStages dispatches `reviewer cloud-stage <stage>`. Its keys are also the
+// process components, so every dispatched stage names itself in its logs.
+var cloudStages = map[string]func(context.Context, []byte, cloudstage.Host) (cloudstage.Outcome, error){
+	"prepare":         cloudstage.Prepare,
+	"review":          cloudstage.Review,
+	"extract":         cloudstage.Extract,
+	"normalize":       cloudstage.Normalize,
+	"finalize":        cloudstage.Finalize,
+	"auth":            cloudstage.Authenticate,
+	"catalog":         cloudstage.RefreshCatalog,
+	"fixture-prepare": cloudstage.FixturePrepare,
+}
+
+// Only known commands can supply a process component.
+func loggingComponent(args []string) string {
+	if len(args) > 0 && args[0] == "lifecycle-sql" {
+		return args[0]
+	}
+	if len(args) > 1 && args[0] == "cloud-stage" {
+		if _, ok := cloudStages[args[1]]; ok {
+			return args[1]
+		}
+	}
+	return "reviewer"
+}
+
+// taskIdentity owns the container's task ARN. Read returns the ARN once any
+// read has found it and reads ECS metadata again, within the caller's context,
+// only while none has. The first successful read also adds task_arn to the
+// process logger, so lines written through it from then on carry the ARN.
+type taskIdentity struct {
+	read func(context.Context) (string, error)
+	mu   sync.Mutex
+	arn  string
+}
+
+func (t *taskIdentity) Read(ctx context.Context) (string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.arn != "" {
+		return t.arn, nil
+	}
+	arn, err := t.read(ctx)
+	if err == nil && arn != "" {
+		t.arn = arn
+		slog.SetDefault(slog.Default().With(logctx.TaskARN, arn))
+	}
+	return arn, err
+}
+
+// attachTaskIdentity makes the best-effort startup read and warns once when
+// ECS metadata is configured but the read fails.
+func attachTaskIdentity(ctx context.Context, identity *taskIdentity) (string, error) {
+	arn, err := identity.Read(ctx)
+	if err != nil && os.Getenv("ECS_CONTAINER_METADATA_URI_V4") != "" {
+		slog.WarnContext(ctx, "task_identity_unavailable", "reason", "metadata_read_failed", "error_type", fmt.Sprintf("%T", err))
+	}
+	return arn, err
+}
+
 // runCloudStage writes only the outcome JSON to stdout. Every diagnostic,
 // including the classified stage_failure record, is a JSON log on stderr
 // (installed by main); the error chain itself is never printed.
-func runCloudStage(args []string) int {
+func runCloudStage(args []string, identity *taskIdentity) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	taskARN, taskErr := attachTaskIdentity(ctx, identity)
 	if len(args) < 1 {
 		slog.Error("stage_command_invalid", "reason", "missing_command")
 		return 2
 	}
 	raw, err := cloudstage.RequestFromEnv()
-	defer telemetry.StartTaskResources(args[0], cloudstage.StageLogAttrs(raw)...)()
+	defer telemetry.StartTaskResources(cloudstage.StageLogAttrs(raw)...)()
 	if err != nil {
-		slog.Error("stage_request_invalid", append([]any{"stage", args[0]}, failureAttrs(err)...)...)
+		slog.Error("stage_request_invalid", failureAttrs(err)...)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if table := os.Getenv("MAR_LIFECYCLE_TABLE"); table != "" {
 		cfg, gateErr := awsbody.LoadConfig(ctx)
 		if gateErr == nil {
-			var arn string
-			arn, gateErr = telemetry.TaskARN(ctx)
+			gateErr = taskErr
 			if gateErr == nil {
-				gateErr = (maintenance.Store{API: dynamodb.NewFromConfig(cfg), Table: table}).AuthorizeTask(ctx, ecs.NewFromConfig(cfg), os.Getenv("MAR_LIFECYCLE_PARENT"), os.Getenv("MAR_LIFECYCLE_WRITER"), arn)
+				gateErr = (maintenance.Store{API: dynamodb.NewFromConfig(cfg), Table: table}).AuthorizeTask(ctx, ecs.NewFromConfig(cfg), os.Getenv("MAR_LIFECYCLE_PARENT"), os.Getenv("MAR_LIFECYCLE_WRITER"), taskARN)
 			}
 		}
 		if gateErr != nil {
@@ -637,9 +700,9 @@ func runCloudStage(args []string) int {
 			// outcome before callback setup can reject the same expired bound.
 			_ = os.Unsetenv(ecscompletion.TokenEnv)
 			out = cloudstage.Outcome{Stage: args[0], Status: args[0] + "_failed", Classification: string(reviewer.Classify(err)), Phase: "execution_deadline", Message: reviewer.FailureMessage(err)}
-			slog.Error("stage_failure", "stage", args[0], "classification", out.Classification, "phase", out.Phase, "message", out.Message)
+			slog.Error("stage_failure", "classification", out.Classification, "phase", out.Phase, "message", out.Message)
 			if _, writeErr := os.Stdout.Write(cloudstage.EncodeOutcome(out)); writeErr != nil {
-				slog.Error("stage_outcome_write_failed", "stage", args[0], "reason", "stdout_write_failed")
+				slog.Error("stage_outcome_write_failed", "reason", "stdout_write_failed")
 			}
 			return 1
 		}
@@ -650,35 +713,22 @@ func runCloudStage(args []string) int {
 		return 1
 	}
 	defer finishCompletion()
-	switch args[0] {
-	case "prepare":
-		out, err = cloudstage.Prepare(ctx, raw, cloudstage.Host{})
-	case "review":
-		out, err = cloudstage.Review(ctx, raw, cloudstage.Host{})
-	case "extract":
-		out, err = cloudstage.Extract(ctx, raw, cloudstage.Host{})
-	case "normalize":
-		out, err = cloudstage.Normalize(ctx, raw, cloudstage.Host{})
-	case "finalize":
-		out, err = cloudstage.Finalize(ctx, raw, cloudstage.Host{})
-	case "auth":
-		out, err = cloudstage.Authenticate(ctx, raw, cloudstage.Host{})
-	case "catalog":
-		out, err = cloudstage.RefreshCatalog(ctx, raw, cloudstage.Host{})
-	case "fixture-prepare":
-		out, err = cloudstage.FixturePrepare(ctx, raw, cloudstage.Host{})
-	default:
+	run, ok := cloudStages[args[0]]
+	if !ok {
 		slog.Error("stage_command_invalid", "reason", "unknown_command")
 		return 2
 	}
+	// Sign-in and completion use the same identity: neither repeats a read
+	// that already succeeded, and each reads again while none has.
+	out, err = run(ctx, raw, cloudstage.Host{TaskIdentity: identity.Read})
 	if err == nil && completion != nil {
-		if completionErr := completion.Complete(ctx, args[0], raw); completionErr != nil {
+		if completionErr := completion.Complete(ctx, identity.Read, args[0], raw); completionErr != nil {
 			slog.Error("stage_completion_failed", "reason", "trusted_completion_unavailable", "failure", completionErr.Error())
 			err = completionErr
 		}
 	}
 	if _, writeErr := os.Stdout.Write(cloudstage.EncodeOutcome(out)); writeErr != nil {
-		slog.Error("stage_outcome_write_failed", append([]any{"stage", args[0], "status", out.Status, "reason", "stdout_write_failed"}, cloudstage.StageLogAttrs(raw)...)...)
+		slog.Error("stage_outcome_write_failed", append([]any{"status", out.Status, "reason", "stdout_write_failed"}, cloudstage.StageLogAttrs(raw)...)...)
 		return 1
 	}
 	if err != nil {

@@ -340,7 +340,7 @@ func TestStageDeadlineIsDistinguishedFromTaskCancellation(t *testing.T) {
 	ctx, cancel := withStageTimeout(context.Background(), time.Nanosecond)
 	defer cancel()
 	<-ctx.Done()
-	logEndedDeadline(ctx, "extract")
+	logEndedDeadline(ctx)
 	if !strings.Contains(logs.String(), `"deadline":"stage_deadline"`) {
 		t.Fatalf("stage deadline was not identified: %s", logs.String())
 	}

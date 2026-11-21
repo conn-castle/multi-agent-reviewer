@@ -19,7 +19,6 @@ import (
 
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-lambda-go/lambda/messages"
-	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
@@ -94,10 +93,10 @@ func (e *startupError) Error() string { return "review-status startup failed: " 
 func (e *startupError) Unwrap() error { return e.Cause }
 
 func main() {
-	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	mode := os.Getenv("MAR_HANDLER_MODE")
+	slog.SetDefault(logctx.New(os.Stdout, loggingComponent(mode)))
 	// aws-lambda-go reports handler failures through the standard log bridge.
 	slog.SetLogLoggerLevel(slog.LevelError)
-	mode := os.Getenv("MAR_HANDLER_MODE")
 	cfg, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
 		logStartupFailure(mode, &startupError{Reason: "aws_config_load_failed", Cause: err})
@@ -113,11 +112,25 @@ func main() {
 		logStartupFailure(mode, err)
 		os.Exit(1)
 	}
-	if mode == "ecs-completion" || mode == "ecs-stopped" {
-		lambda.Start(maintenance.Wrap(handler, rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
-	} else {
-		lambda.Start(maintenance.WrapWriter(handler, rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
+	lambda.Start(invocation(mode, handler, rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
+}
+
+func loggingComponent(mode string) string {
+	switch mode {
+	case "extraction", "reconcile-launch", "admission", "ecs-completion", "ecs-stopped":
+		return mode
+	case "":
+		return "report"
+	default:
+		return "review-status"
 	}
+}
+
+func invocation(mode string, handler any, cfg aws.Config, table string) lambda.Handler {
+	if mode == "ecs-completion" || mode == "ecs-stopped" {
+		return logctx.Lambda(maintenance.Wrap(handler, cfg, table))
+	}
+	return logctx.Lambda(maintenance.WrapWriter(handler, cfg, table))
 }
 
 // logStartupFailure records the classified reason and the cause's type, never
@@ -192,7 +205,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		b := ecscompletion.Broker{Tasks: c.ECS, Store: &artifacts.S3{Client: c.S3}, Cluster: env("MAR_CLUSTER_ARN"), Bucket: env("MAR_BUCKET"), Definitions: definitions, ExecutionPrefixes: prefixes, CanaryPrefix: canaryPrefix}
 		if mode == "ecs-stopped" {
 			return func(ctx context.Context, raw json.RawMessage) error {
-				if err := b.RetainStopped(withInvocation(ctx), raw); err != nil {
+				if err := b.RetainStopped(ctx, raw); err != nil {
 					return messages.InvokeResponse_Error{Type: "ECSStoppedFailed", Message: "trusted ECS STOPPED evidence unavailable"}
 				}
 				return nil
@@ -208,7 +221,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 			if len(raw) > 4096 || json.Unmarshal(raw, &req) != nil {
 				return ecscompletion.Result{}, messages.InvokeResponse_Error{Type: "ECSCompletionFailed", Message: "trusted ECS completion request invalid"}
 			}
-			result, err := b.Handle(withInvocation(ctx), req)
+			result, err := b.Handle(ctx, req)
 			if err != nil {
 				return result, messages.InvokeResponse_Error{Type: "ECSCompletionFailed", Message: err.Error()}
 			}
@@ -254,7 +267,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 				}
 			}
 			if modes != 1 || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "" {
-				slog.ErrorContext(withInvocation(ctx), "review_extraction_request_rejected", "handler_mode", "extraction", "classification", string(reviewer.InvalidRequest), "reason", "mixed_or_missing_extraction")
+				slog.ErrorContext(ctx, "review_extraction_request_rejected", "handler_mode", "extraction", "classification", string(reviewer.InvalidRequest), "reason", "mixed_or_missing_extraction")
 				return reviewstatus.Result{}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "extraction handler accepts only an extraction report or aggregate retry probe"}
 			}
 			return handler.handle(ctx, event)
@@ -302,7 +315,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 				return cloudstage.AdmissionResult{}, stageOperationError(err, "AdmissionFailed")
 			}
 			defer cancel()
-			result, err := cloudstage.Admit(withInvocation(ctx), raw, host)
+			result, err := cloudstage.Admit(ctx, raw, host)
 			if invocationExecutionTimeout(ctx, err) {
 				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 			}
@@ -384,15 +397,6 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 	return reportHandler{report: reporter.ReportResult, resolve: resolve}, nil
 }
 
-// withInvocation attaches the Lambda request ID so records logged by shared
-// code (service_failure) join this invocation.
-func withInvocation(ctx context.Context) context.Context {
-	if invocation, ok := lambdacontext.FromContext(ctx); ok {
-		return logctx.With(ctx, "lambda_request_id", invocation.AwsRequestID)
-	}
-	return ctx
-}
-
 // statusReader reads one reporting artifact of at most maxStatusRead bytes. It
 // returns nil only when an exact-key listing proves the object absent: under
 // the prefix-conditioned ListBucket grant S3 answers GetObject for an absent
@@ -431,7 +435,6 @@ type reportHandler struct {
 }
 
 func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
-	ctx = withInvocation(ctx)
 	if arn := reportedExecution(event); arn != "" {
 		ctx = logctx.With(ctx, "execution_arn", arn)
 	}
@@ -653,9 +656,6 @@ func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result revi
 			secondary = append(secondary, reviewer.FailureMessage(other))
 		}
 		attrs = append(attrs, "secondary_failures", secondary)
-	}
-	if invocation, ok := lambdacontext.FromContext(ctx); ok {
-		attrs = append(attrs, "lambda_request_id", invocation.AwsRequestID)
 	}
 	if service, ok := artifacts.ServiceDetails(primary); ok {
 		attrs = append(attrs, slog.Any("service", service))

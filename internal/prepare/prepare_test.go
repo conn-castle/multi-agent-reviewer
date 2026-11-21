@@ -608,11 +608,11 @@ func writeTar(t *testing.T, path string, header tar.Header, body []byte) {
 func TestPrepareInvalidPullResponseLogCarriesRunCorrelation(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "prepare"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	_, _, head := localRepo(t)
 	stub := githubStub(t, head, head) // base == head is an unusable pull response
-	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "stage", "prepare")
+	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop")
 	_, err := Prepare(ctx, Request{
 		Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: t.TempDir(),
 	}, Deps{Run: stub})
@@ -626,7 +626,7 @@ func TestPrepareInvalidPullResponseLogCarriesRunCorrelation(t *testing.T) {
 			continue
 		}
 		found = true
-		if record["level"] != "WARN" || record["run_id"] != "abcdefghijklmnop" || record["stage"] != "prepare" || record["endpoint"] != "repos/acme/widget/pulls/1" {
+		if record["level"] != "WARN" || record["run_id"] != "abcdefghijklmnop" || record["component"] != "prepare" || record["endpoint"] != "repos/acme/widget/pulls/1" {
 			t.Fatalf("record=%v", record)
 		}
 	}

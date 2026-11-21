@@ -31,37 +31,52 @@ import (
 )
 
 func main() {
-	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
-	slog.SetLogLoggerLevel(slog.LevelError)
-	if os.Getenv("MAR_BOOTSTRAP") == "1" {
-		lambda.Start(func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
-			return events.LambdaFunctionURLResponse{StatusCode: 503, Body: "Installation setup is incomplete. Finish setup in the customer dashboard.", Headers: map[string]string{"Cache-Control": "no-store", "Retry-After": "60"}}, nil
-		})
-		return
-	}
-	handler, err := configure(context.Background(), os.Getenv, func(ctx context.Context) (aws.Config, error) {
+	os.Exit(run(func(ctx context.Context) (aws.Config, error) {
 		return awsbody.LoadConfig(ctx)
-	})
-	if err != nil {
-		os.Exit(1)
-	}
-	rawConfig, err := awsbody.LoadConfig(context.Background())
-	if err != nil {
-		os.Exit(1)
-	}
-	lambda.Start(maintenance.Wrap(handler.Handle, rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE")))
+	}))
 }
 
-// configure builds the handler from the Lambda environment. A startup failure
-// is logged with a stable reason and the cause type, never the SDK text.
+func run(loadConfig func(context.Context) (aws.Config, error)) int {
+	slog.SetDefault(logctx.New(os.Stdout, "webhook"))
+	slog.SetLogLoggerLevel(slog.LevelError)
+	handler, err := invocation(context.Background(), os.Getenv, loadConfig)
+	if err != nil {
+		return 1
+	}
+	lambda.Start(handler)
+	return 0
+}
+
+func invocation(ctx context.Context, getenv func(string) string, loadConfig func(context.Context) (aws.Config, error)) (lambda.Handler, error) {
+	if getenv("MAR_BOOTSTRAP") == "1" {
+		return logctx.Lambda(func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
+			return events.LambdaFunctionURLResponse{StatusCode: 503, Body: "Installation setup is incomplete. Finish setup in the customer dashboard.", Headers: map[string]string{"Cache-Control": "no-store", "Retry-After": "60"}}, nil
+		}), nil
+	}
+	handler, err := configure(ctx, getenv, loadConfig)
+	if err != nil {
+		return nil, err
+	}
+	rawConfig, err := loadConfig(ctx)
+	if err != nil {
+		return nil, startupFailure(ctx, "aws_config_unavailable", err)
+	}
+	return logctx.Lambda(maintenance.Wrap(handler.Handle, rawConfig, getenv("MAR_LIFECYCLE_TABLE"))), nil
+}
+
+func startupFailure(ctx context.Context, reason string, cause error) error {
+	attrs := []any{"reason", reason}
+	if cause != nil {
+		attrs = append(attrs, "error_type", fmt.Sprintf("%T", cause))
+	}
+	slog.ErrorContext(ctx, "webhook_startup_failed", attrs...)
+	return failure.Wrap("webhook startup failed: "+reason, cause)
+}
+
+// configure builds the handler from the Lambda environment.
 func configure(ctx context.Context, getenv func(string) string, loadConfig func(context.Context) (aws.Config, error)) (webhook.Handler, error) {
 	fail := func(reason string, cause error) (webhook.Handler, error) {
-		attrs := []any{"reason", reason}
-		if cause != nil {
-			attrs = append(attrs, "error_type", fmt.Sprintf("%T", cause))
-		}
-		slog.ErrorContext(ctx, "webhook_startup_failed", attrs...)
-		return webhook.Handler{}, failure.Wrap("webhook startup failed: "+reason, cause)
+		return webhook.Handler{}, startupFailure(ctx, reason, cause)
 	}
 	cfg, err := loadConfig(ctx)
 	if err != nil {

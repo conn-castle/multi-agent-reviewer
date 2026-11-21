@@ -11,6 +11,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -18,7 +19,7 @@ import (
 )
 
 func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
-	defer describeStage("review", raw, &outcome, &retErr)
+	defer func() { describeStage(ctx, "review", raw, &outcome, &retErr) }()
 	ctx = telemetry.Local(ctx, "review", stageRunID(raw))
 	host = host.defaults()
 	phase := telemetry.Start(ctx, "decode_request")
@@ -34,7 +35,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(reviewer.LaunchFailed)}
 		return out, failure.New("launch_failed fixture must not reach the review container")
 	}
-	slog.InfoContext(ctx, "review_started", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), "attempt_id", req.ProviderAttemptID)
+	slog.InfoContext(ctx, "review_started", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), logctx.ProviderAttemptID, req.ProviderAttemptID)
 	phase = telemetry.Start(ctx, "load_artifact_store")
 	store, err := host.loadStore(ctx)
 	phase(err)
@@ -54,7 +55,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		out.DiagnosticsIncomplete = true
 		return out, failure
 	}
-	defer finishStageTrace(&outcome, &retErr, trace)
+	defer finishStageTrace(ctx, &outcome, &retErr, trace)
 	// Fixture reviews share the start event and durable timing above, so the
 	// fixture proves the review timing write path that live reviews use.
 	if req.Fixture {
@@ -212,7 +213,7 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 	if !stage.ManifestCommitted(committed) || committed.Manifest.Outcome == "failed" || capture == "incomplete" {
 		level = slog.LevelError
 	}
-	attrs := []any{"run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), "attempt_id", req.ProviderAttemptID, "committed", stage.ManifestCommitted(committed), "classification", committed.Manifest.Classification, "phase", detail.Phase, "diagnostic", reviewer.FailureMessage(committed.Err), "exit_code", exitCode, "signal", detail.Signal, "evidence_status", capture, "evidence_gap", gap}
+	attrs := []any{"run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), logctx.ProviderAttemptID, req.ProviderAttemptID, "committed", stage.ManifestCommitted(committed), "classification", committed.Manifest.Classification, "phase", detail.Phase, "diagnostic", reviewer.FailureMessage(committed.Err), "exit_code", exitCode, "signal", detail.Signal, "evidence_status", capture, "evidence_gap", gap}
 	var primary *reviewer.Error
 	if errors.As(committed.Err, &primary) {
 		if primary.Reason != "" {

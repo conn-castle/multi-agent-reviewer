@@ -42,9 +42,9 @@ func TestCancellationDuringBackoff(t *testing.T) {
 func TestRetryRecordsCarryCallerCorrelation(t *testing.T) {
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	slog.SetDefault(logctx.New(&buf, "prepare"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "stage", "prepare")
+	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop")
 	calls := 0
 	err := retry.Do(ctx, "s3_upload", func() error {
 		calls++
@@ -69,7 +69,7 @@ func TestRetryRecordsCarryCallerCorrelation(t *testing.T) {
 			continue
 		}
 		seen[msg] = true
-		if record["level"] != level || record["operation"] != "s3_upload" || record["run_id"] != "abcdefghijklmnop" || record["stage"] != "prepare" {
+		if record["level"] != level || record["operation"] != "s3_upload" || record["run_id"] != "abcdefghijklmnop" || record["component"] != "prepare" {
 			t.Fatalf("uncorrelated %s record: %v", msg, record)
 		}
 	}

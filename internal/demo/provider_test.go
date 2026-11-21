@@ -104,7 +104,7 @@ func providerRun(t *testing.T, provider string) (providerResult, Manifest, *prov
 	}
 	output := &providerRunOutput{}
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&output.logs))
+	slog.SetDefault(logctx.New(&output.logs, "demo"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	result := runProvider(context.Background(), root, runDir, "provider-test", fixture, provider, false, &statePrinter{w: &output.printed})
 	raw, err := os.ReadFile(filepath.Join(runDir, "providers", provider, "output", "manifest.json"))
@@ -242,7 +242,7 @@ esac
 	t.Setenv("MAR_CLAUDE_SETUP_TOKEN_FILE", "")
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "demo"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
 	result, err := run(context.Background(), Options{RepoRoot: cancellationRepoRoot(t), Providers: []string{reviewer.Codex}}, prebuiltImages)

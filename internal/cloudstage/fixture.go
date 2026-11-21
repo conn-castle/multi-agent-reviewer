@@ -26,7 +26,7 @@ import (
 // the fixture workflow. It reports failures through the same stage_failure
 // record and phase timing as Prepare; a failure is never a finalizer failure.
 func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
-	defer describeStage("fixture-prepare", raw, &outcome, &retErr)
+	defer func() { describeStage(ctx, "fixture-prepare", raw, &outcome, &retErr) }()
 	ctx, outerCancel, err := preparationContext(ctx)
 	defer outerCancel()
 	if err != nil {
@@ -38,7 +38,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	defer func() {
 		if retErr != nil {
 			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
-				logEndedDeadline(ctx, "fixture-prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
+				logEndedDeadline(ctx, "run_id", stageRunID(raw), "phase", outcome.Phase)
 			}
 		}
 	}()
@@ -50,6 +50,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("decode_request", err)
 	}
+	fromStoredInput := req.StoredInput != nil
 	phase = telemetry.Start(ctx, "validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
 	err = preparationOperationError(ctx, err)
@@ -71,6 +72,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("load_execution_input", err)
 	}
+	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
 	phase = telemetry.Start(ctx, "create_workspace")
 	root := host.PrepareRoot
 	workDir, err := createPrepareWorkDir(root)

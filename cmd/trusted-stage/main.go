@@ -35,36 +35,55 @@ import (
 )
 
 func main() {
-	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	mode := os.Getenv("MAR_HANDLER_MODE")
+	component := "trusted-stage"
+	if mode == "prepare" || mode == "fixture-prepare" {
+		component = mode
+	}
+	slog.SetDefault(logctx.New(os.Stdout, component))
 	cfg, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
-		panic("trusted stage AWS configuration unavailable")
+		preparationStartupFailed("aws_config_unavailable", err)
+		os.Exit(1)
 	}
 	if cfg.Region == "" {
-		panic("AWS Region is not configured")
+		preparationStartupFailed("region_missing", nil)
+		os.Exit(1)
 	}
 	store, _, err := artifacts.LoadDefault(context.Background())
 	if err != nil {
-		panic("preparation artifact configuration unavailable")
+		preparationStartupFailed("artifact_config_unavailable", err)
+		os.Exit(1)
 	}
+	if component == "trusted-stage" {
+		preparationStartupFailed("handler_mode_invalid", nil)
+		os.Exit(1)
+	}
+	lambda.Start(invocation(mode, cfg, store, os.Getenv("MAR_LIFECYCLE_TABLE")))
+}
+
+func preparationStartupFailed(reason string, err error) {
+	attrs := []any{"reason", reason}
+	if err != nil {
+		attrs = append(attrs, "error_type", fmt.Sprintf("%T", err))
+	}
+	slog.Error("preparation_startup_failed", attrs...)
+}
+
+func invocation(mode string, cfg aws.Config, store artifacts.Store, table string) lambda.Handler {
 	workflows := sfn.NewFromConfig(cfg, func(o *sfn.Options) {
 		o.Retryer = retry.NewStandard(func(r *retry.StandardOptions) { r.MaxAttempts = 3; r.MaxBackoff = time.Second })
 	})
 	parameters := ssm.NewFromConfig(cfg)
-	mode := os.Getenv("MAR_HANDLER_MODE")
-	if mode == "prepare" || mode == "fixture-prepare" {
-		lambda.Start(maintenance.Wrap(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
-			ctx = maintenance.WithParent(ctx, input.Execution)
-			check := trustedworkflow.Checker{API: workflows, Identity: input.Identity()}.Check
-			return handlePreparation(ctx, input, mode, "/tmp", store, check, func(root string) cloudstage.Host {
-				return cloudstage.Host{PrepareRoot: root, CapacityCheck: cloudstage.IsStorageExhausted, TokenRunner: func(token string) prepare.Runner { return scopedRunner(token, root, githubcli.Run) }, Mint: func(ctx context.Context, owner, repo string, _ bool) (string, error) {
-					return mintGitHubToken(ctx, parameters, owner, repo)
-				}}
-			})
-		}, cfg, os.Getenv("MAR_LIFECYCLE_TABLE")))
-		return
-	}
-	panic("invalid preparation handler mode")
+	return logctx.Lambda(maintenance.Wrap(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
+		ctx = maintenance.WithParent(ctx, input.Execution)
+		check := trustedworkflow.Checker{API: workflows, Identity: input.Identity()}.Check
+		return handlePreparation(ctx, input, mode, "/tmp", store, check, func(root string) cloudstage.Host {
+			return cloudstage.Host{PrepareRoot: root, CapacityCheck: cloudstage.IsStorageExhausted, TokenRunner: func(token string) prepare.Runner { return scopedRunner(token, root, githubcli.Run) }, Mint: func(ctx context.Context, owner, repo string, _ bool) (string, error) {
+				return mintGitHubToken(ctx, parameters, owner, repo)
+			}}
+		})
+	}, cfg, table))
 }
 
 type preparationInput = trustedworkflow.StageInput

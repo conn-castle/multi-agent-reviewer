@@ -135,10 +135,10 @@ func (h Handler) acceptReview(w http.ResponseWriter, r *http.Request, s Record, 
 	defer cancel()
 	pending, e := h.Lifecycle.Store.PendingCount(countCtx)
 	if e != nil {
-		workspaceJSON(w, 202, map[string]any{"queued": true, "message": "Your review request is saved. Its current waiting count is unavailable."})
+		workspaceJSON(r.Context(), w, 202, map[string]any{"queued": true, "message": "Your review request is saved. Its current waiting count is unavailable."})
 		return true
 	}
-	workspaceJSON(w, 202, map[string]any{"queued": true, "pending": pending, "message": "Your review request is saved in your AWS account. MAR automatically checks the latest eligible PR revision, permissions and settings before starting it."})
+	workspaceJSON(r.Context(), w, 202, map[string]any{"queued": true, "pending": pending, "message": "Your review request is saved in your AWS account. MAR automatically checks the latest eligible PR revision, permissions and settings before starting it."})
 	return true
 }
 func (h Handler) ReplayIntent(ctx context.Context, i lifecycle.Intent, epoch int64) (lifecycle.ReplayResult, error) {

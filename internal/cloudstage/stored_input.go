@@ -8,6 +8,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 )
 
@@ -107,7 +108,7 @@ func (r *NormalizeRequest) hydrate(ctx context.Context, store artifacts.Store) e
 	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.NormalizationAttemptID != input.NormalizationAttemptID {
 		return failure.New("stored normalization identity differs from request")
 	}
-	r.Providers, r.StoredInput = input.Providers, nil
+	r.Providers, r.Recovery, r.StoredInput = input.Providers, input.Recovery, nil
 	return validateNormalize(*r)
 }
 func (r *FinalizeRequest) hydrate(ctx context.Context, store artifacts.Store) error {
@@ -121,7 +122,7 @@ func (r *FinalizeRequest) hydrate(ctx context.Context, store artifacts.Store) er
 	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.NormalizationAttemptID != input.NormalizationAttemptID {
 		return failure.New("stored finalization identity differs from request")
 	}
-	r.Providers, r.StoredInput = input.Providers, nil
+	r.Providers, r.Recovery, r.StoredInput = input.Providers, input.Recovery, nil
 	return validateFinalize(*r)
 }
 
@@ -132,4 +133,15 @@ func RecoveryInputPath(generation int64) string {
 // HydrateExecution verifies the exact immutable input selected by the schedule.
 func HydrateExecution(ctx context.Context, store artifacts.Store, req *PrepareRequest) error {
 	return req.hydrate(ctx, store)
+}
+
+// withRecoveryGeneration attaches the recovery generation after hydration,
+// and only when it came from the request's checked stored input. A Recovery
+// carried inline is not checked and the stages do not use it, so it is never
+// logged.
+func withRecoveryGeneration(ctx context.Context, recovery *RecoveryReference, fromStoredInput bool) context.Context {
+	if fromStoredInput && recovery != nil && recovery.Generation > 0 {
+		return logctx.With(ctx, logctx.Generation, recovery.Generation)
+	}
+	return ctx
 }

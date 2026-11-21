@@ -20,12 +20,13 @@ import (
 // and commits the published review. It never extracts: a successful native
 // review without a recorded extraction fails the aggregate.
 func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
-	defer describeStage("normalize", raw, &outcome, &retErr)
+	defer func() { describeStage(ctx, "normalize", raw, &outcome, &retErr) }()
 	host = host.defaults()
 	req, err := DecodeNormalize(raw)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	fromStoredInput := req.StoredInput != nil
 	ctx = telemetry.Local(ctx, "normalize", req.RunID)
 	ctx = logctx.With(ctx, "normalization_attempt_id", req.NormalizationAttemptID)
 	storePhase := telemetry.Start(ctx, "open_store")
@@ -40,6 +41,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	if err != nil {
 		return uncommittedNormalize(req.Agent, reviewer.InvalidRequest, "stored normalization input could not be verified: "+safeDetail(err))
 	}
+	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, normalize.DefaultTimeout)
 	defer cancel()
@@ -50,7 +52,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		out.DiagnosticsIncomplete = true
 		return out, failure
 	}
-	defer finishStageTrace(&outcome, &retErr, trace)
+	defer finishStageTrace(ctx, &outcome, &retErr, trace)
 	schemas, err := host.Schemas()
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Classification: string(reviewer.Classify(err))}, err
@@ -81,7 +83,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		WorkDir:                workDir,
 	})
 	phase(result.Err)
-	logEndedDeadline(ctx, "normalize", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID)
+	logEndedDeadline(ctx, "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID)
 	logNormalizationCompletion(ctx, req, result)
 	if result.Skipped {
 		return Outcome{Status: StatusNoop, Classification: string(reviewer.NativeFailed)}, nil

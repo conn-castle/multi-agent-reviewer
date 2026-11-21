@@ -96,7 +96,7 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 			fields = append(fields, "reason", profile.Error)
 		}
 		if regexp.MustCompile(`^[a-zA-Z0-9_-]{1,100}$`).MatchString(profile.RequestID) {
-			fields = append(fields, "request_id", profile.RequestID)
+			fields = append(fields, "service_request_id", profile.RequestID)
 		}
 		slog.WarnContext(ctx, "browser_setup_public_profile_failed", fields...)
 		message := "MAR public-profile lookup failed. Retry after service recovery; AWS setup is retained"

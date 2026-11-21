@@ -36,7 +36,7 @@ def log_aws(operation, error):
     request = error.response.get("ResponseMetadata", {}).get("RequestId", "unavailable")
     print(json.dumps({"event": "installer_aws_failed", "operation": operation,
         "error_code": code if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", code) else "unknown",
-        "request_id": request if re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request) else "unavailable"}))
+        "service_request_id": request if re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request) else "unavailable"}))
 
 
 def read(key):

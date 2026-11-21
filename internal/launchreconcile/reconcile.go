@@ -387,19 +387,24 @@ type retainedFailure struct {
 // off by the reserved handler deadline, are returned as an unwrapped
 // *ReconciliationTransient; every other failure is deterministic.
 func (r Reconciler) HandleRaw(ctx context.Context, raw json.RawMessage) (Result, error) {
-	var event Event
-	if err := manifests.DecodeJSON(raw, &event); err != nil {
+	var decoded statedEvent
+	if err := manifests.DecodeJSON(raw, &decoded); err != nil {
 		identity, detail := rejectedRequest(raw)
 		err = failure("request", "invalid_request", detail, nil)
 		r.recordFailure(ctx, identity, err, nil)
 		return Result{}, err
 	}
+	event := decoded.Event
+	event.LaunchAttempt = decoded.LaunchAttempt.value
 	// Records logged by shared code (service_failure) join this invocation.
 	// Only screened identifiers are attached; handle validates the event.
 	ctx = logctx.With(ctx, "run_id", safeID(event.RunID), "reviewer_id", safeReviewer(event), "provider", safeProvider(event.Provider),
-		"provider_attempt_id", safeID(event.ProviderAttemptID), "launch_attempt", event.LaunchAttempt, "execution_arn", safeExecution(event.ExecutionARN))
-	if id, ok := lambdaRequestID(ctx); ok {
-		ctx = logctx.With(ctx, "lambda_request_id", id)
+		logctx.ProviderAttemptID, safeID(event.ProviderAttemptID), "execution_arn", safeExecution(event.ExecutionARN))
+	// Every record of this invocation carries the launch attempt through ctx,
+	// but only for an event that validates and states it: 0 is the first
+	// launch, while a missing field also decodes as 0. handle validates again.
+	if validateEvent(event) == nil && decoded.LaunchAttempt.stated {
+		ctx = logctx.With(ctx, logctx.LaunchAttempt, event.LaunchAttempt)
 	}
 	work, cancel := workContext(ctx)
 	defer cancel()
@@ -415,6 +420,31 @@ func (r Reconciler) HandleRaw(ctx context.Context, raw json.RawMessage) (Result,
 	}
 	logOutcome(ctx, event, result, done)
 	return result, nil
+}
+
+// statedEvent is the strict decode of an Event that also records whether the
+// request stated launch_attempt. Its field shadows Event.LaunchAttempt, so the
+// value used and the logged value come from the same decode.
+type statedEvent struct {
+	Event
+	LaunchAttempt statedAttempt `json:"launch_attempt"`
+}
+
+type statedAttempt struct {
+	value  int
+	stated bool
+}
+
+// UnmarshalJSON decodes like an int field: null leaves the value unchanged.
+func (a *statedAttempt) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
+	if err := json.Unmarshal(data, &a.value); err != nil {
+		return err
+	}
+	a.stated = true
+	return nil
 }
 
 // rejectedRequest leniently recovers the identity fields of a request that
@@ -571,11 +601,8 @@ func logOutcome(ctx context.Context, event Event, result Result, done outcome) {
 	}
 	attrs := []any{"status", result.Status, "reason", done.reason, "run_id", event.RunID,
 		"reviewer_id", manifests.ReviewerKey(event.Provider, event.ReviewerID), "provider", event.Provider,
-		"provider_attempt_id", event.ProviderAttemptID, "launch_attempt", event.LaunchAttempt,
+		logctx.ProviderAttemptID, event.ProviderAttemptID,
 		"execution_arn", event.ExecutionARN, "workflow_error", diagnosticOrUnavailable(event.Error, 128)}
-	if id, ok := lambdaRequestID(ctx); ok {
-		attrs = append(attrs, "lambda_request_id", id)
-	}
 	if result.Status == "retry" {
 		attrs = append(attrs, "next_launch_attempt", result.LaunchAttempt)
 	}
@@ -632,11 +659,8 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 		record.Path = "providers/" + record.Provider + "/review/" + record.ProviderAttemptID + "/evidence/reconciliation-failures/" + strconv.Itoa(record.LaunchAttempt) + "-" + correlation + ".json"
 	}
 	attrs := []any{"run_id", record.RunID, "reviewer_id", safeReviewer(event), "provider", record.Provider,
-		"provider_attempt_id", record.ProviderAttemptID, "launch_attempt", record.LaunchAttempt,
+		logctx.ProviderAttemptID, record.ProviderAttemptID,
 		"execution_arn", record.ExecutionARN, "correlation_id", correlation, "workflow_error", record.WorkflowError}
-	if fromLambda {
-		attrs = append(attrs, "lambda_request_id", requestID)
-	}
 	body, marshalErr := json.Marshal(record)
 	if marshalErr != nil {
 		slog.ErrorContext(ctx, "provider_reconciliation_failure", append(attrs, "phase", "diagnostic_encoding", "code", "encoding_failed",

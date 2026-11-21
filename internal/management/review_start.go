@@ -251,7 +251,7 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 		h.Reviews.enrich(r.Context(), rows)
 		summary = rows[0]
 	}
-	workspaceJSON(w, 200, summary)
+	workspaceJSON(r.Context(), w, 200, summary)
 }
 
 // reviewStartAllowed reports whether a new review may be frozen. It reuses

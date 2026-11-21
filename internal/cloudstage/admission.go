@@ -10,8 +10,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/aws/aws-lambda-go/lambdacontext"
-
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
@@ -106,9 +104,6 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			level = slog.LevelError
 		}
 		attrs := []any{"run_id", req.RunID, "repository", req.Repository, "repository_id", identity.RepositoryID, "pull_number", req.PullNumber, "automatic", req.Automatic, "decision", decision, "operation", operation, "resolved_head", identity.Head, "resolved_base", identity.Base, "admitted_head", a.Head, "admitted_base", a.Base, "ordinal", a.Ordinal, "followups", a.Followups, "duration_ms", time.Since(started).Milliseconds()}
-		if invocation, ok := lambdacontext.FromContext(ctx); ok {
-			attrs = append(attrs, "lambda_request_id", invocation.AwsRequestID)
-		}
 		if result.Handoff.SHA256 != "" {
 			attrs = append(attrs, "handoff_sha256", result.Handoff.SHA256, "handoff_bytes", result.Handoff.SizeBytes)
 		}

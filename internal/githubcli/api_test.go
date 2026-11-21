@@ -261,19 +261,19 @@ func TestPostInvalidKeepsRequestIdentity(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "finalize"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	err = resp.Invalid(logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "stage", "finalize"), "GitHub review identity is invalid")
+	err = resp.Invalid(logctx.With(context.Background(), "run_id", "abcdefghijklmnop"), "GitHub review identity is invalid")
 	var record struct {
 		Level      string `json:"level"`
 		Msg        string `json:"msg"`
 		Operation  string `json:"operation"`
 		Endpoint   string `json:"endpoint"`
-		RequestID  string `json:"request_id"`
+		RequestID  string `json:"github_request_id"`
 		HTTPStatus int    `json:"http_status"`
 		Diagnostic string `json:"diagnostic"`
 		RunID      string `json:"run_id"`
-		Stage      string `json:"stage"`
+		Stage      string `json:"component"`
 	}
 	if json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record) != nil || record.Level != "WARN" || record.Msg != "github_invalid_response" ||
 		record.RunID != "abcdefghijklmnop" || record.Stage != "finalize" ||

@@ -66,7 +66,7 @@ func TestPrepareNamesTheBoundThatEndedWork(t *testing.T) {
 		t.Fatal("canceled preparation succeeded")
 	}
 	record := onlyRecord(t, records(), "stage_deadline_ended_work")
-	if record["level"] != "ERROR" || record["stage"] != "prepare" || record["deadline"] != "task_canceled" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != "acquire_github_credentials" {
+	if record["level"] != "ERROR" || record["stage"] != nil || record["deadline"] != "task_canceled" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != "acquire_github_credentials" {
 		t.Fatalf("deadline record=%v", record)
 	}
 }

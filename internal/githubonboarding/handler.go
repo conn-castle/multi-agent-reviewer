@@ -421,7 +421,7 @@ func knownRoute(p string) string {
 }
 
 // requestAttrs identifies the onboarding attempt. Request correlation
-// (request_id, lambda_request_id) comes from the management request context
+// (http_request_id, lambda_request_id) comes from the management request context
 // through logctx, since this handler is served under management.
 func requestAttrs(state string) []any {
 	if state == "" {

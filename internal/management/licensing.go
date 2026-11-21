@@ -436,7 +436,7 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 			view = licenseView{State: "Unable to confirm connection", Message: "Refresh shortly. Previously saved credentials, setup and your original trial are retained."}
 		}
 		if api {
-			workspaceJSON(w, 503, map[string]string{"error": "license_connection_failed", "message": view.Message})
+			workspaceJSON(r.Context(), w, 503, map[string]string{"error": "license_connection_failed", "message": view.Message})
 			return
 		}
 		render(r.Context(), w, 503, page{Title: "MAR account connection", User: s.User, Owner: c.Owner, CSRF: s.CSRF, License: &view})
@@ -446,9 +446,9 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 		if start {
 			// As with the HTML redirect, a separate GET performs the first
 			// claim/status read; POST never consumes the hosted poll gate.
-			workspaceJSON(w, http.StatusAccepted, licenseView{State: "Connecting your MAR account", Message: "Loading your approval page…", Poll: true})
+			workspaceJSON(r.Context(), w, http.StatusAccepted, licenseView{State: "Connecting your MAR account", Message: "Loading your approval page…", Poll: true})
 		} else {
-			workspaceJSON(w, http.StatusOK, view)
+			workspaceJSON(r.Context(), w, http.StatusOK, view)
 		}
 		return
 	}

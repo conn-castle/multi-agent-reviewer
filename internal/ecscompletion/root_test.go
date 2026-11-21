@@ -107,11 +107,11 @@ func TestRootTimingLeavesCompletionBudget(t *testing.T) {
 			}
 			effective, _ := ctx.Deadline()
 			store := &timingBudgetStore{}
-			_, trace, err := telemetry.With(ctx, store, "mar-test", "runs/abcdefghijklmnop/timing")
+			ctx, trace, err := telemetry.With(ctx, store, "mar-test", "runs/abcdefghijklmnop/timing")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = trace.Finish(); err != nil {
+			if err = trace.Finish(ctx); err != nil {
 				t.Fatal(err)
 			}
 			if store.calls != 1 || store.deadline.After(effective.Add(-15*time.Second-time.Second)) {

@@ -294,12 +294,56 @@ budget is its own failure, not the stage or work deadline. Exhausted event stora
 
 ## Operational logs
 
-Correlate by `run_id`, `execution_arn`, reviewer/attempt ID, task identity, and
-Lambda request ID. Key event families include `stage_failure`, `review_completion`,
+Go services and stage containers write one JSON object per log line. Lambda
+functions and the CodeBuild worker log to stdout. Stage containers log to
+stderr and reserve stdout for the stage outcome.
+
+| Field                      | Meaning                                                              |
+| -------------------------- | -------------------------------------------------------------------- |
+| `time`, `level`, `msg`     | UTC time, severity and event name                                    |
+| `component`                | Program role or stage that wrote the line                            |
+| `task_arn`                 | ECS task ARN, read at container startup or later (see below)         |
+| `lambda_request_id`        | Lambda invocation ID on records with invocation context              |
+| `codebuild_build_id`       | CodeBuild build ID for the install or update worker                  |
+| `http_request_id`          | Function URL request ID shown as the Support reference               |
+| `github_request_id`        | GitHub request ID                                                    |
+| `service_request_id`       | Upstream service request ID                                          |
+| `run_id`, `execution_arn`  | Review run and Step Functions execution                              |
+| `generation`               | Recovery generation when available to the stage                      |
+| `provider`, `reviewer_id`  | Review provider and reviewer instance                                |
+| `provider_attempt_id`      | Provider review attempt                                              |
+| `normalization_attempt_id` | Extraction and grouping attempt                                      |
+| `launch_attempt`           | Launch attempt a valid reconciliation request states; the first is 0 |
+| `attempt_id`               | Provider sign-in attempt                                             |
+
+If ECS metadata is configured and the startup read fails, the container warns
+once with `task_identity_unavailable`, and its lines carry no `task_arn` until a
+later read succeeds. When the lifecycle gate is configured
+(`MAR_LIFECYCLE_TABLE`), that failure ends the stage at the gate
+(`stage_maintenance_registration_failed`), so nothing reads again. Otherwise
+the sign-in stage and ECS completion read the ARN again while no read has
+succeeded; sign-in warns with `auth_task_identity_unavailable` if its read also
+fails. Once a read succeeds, the container keeps the ARN and later lines carry
+it, except the resource sampler's lines (`task_resource_usage` and
+`task_resource_usage_unavailable`), which use the logger captured at startup:
+they carry the ARN when the startup read succeeded, and otherwise only
+`task_resource_usage` carries it, from the sampler's own metadata read when
+that finds it. Lambda startup records and messages
+bridged from the Lambda runtime library may carry only the common fields.
+
+Older records use top-level `stage` and provider `attempt_id` until they
+expire. Older request records use `request_id` where current records use
+`http_request_id`, `github_request_id`, or `service_request_id`. The
+top-level `request_id` name is reserved for a future review request ID.
+On `review_report_outcome`, `label` names the part of the review being
+reported. Older records called it `component`. The nested event on
+`stage_timing` uses the stored timing schema's field names.
+
+Key event families include `stage_failure`, `review_completion`,
 `extraction_completion`, `normalization_completion`,
 `provider_reconciliation_failure`, `review_status_update_failed`, and
-`service_failure`. Records use MAR-authored context and allowlisted AWS/GitHub
-service codes, HTTP status, and request IDs, not raw service/native text.
+`service_failure`. These records can include MAR-authored context, allowlisted
+AWS or GitHub service codes, HTTP status, and upstream request IDs.
 
 S3 `service_failure` records also include `s3_phases`, `s3_last_phase`, elapsed
 time, requests written, connection reuse, deadline cause, and the verified-upload
@@ -373,8 +417,9 @@ working-set peaks, allowing headroom for unsampled bursts. See [AWS's v4 endpoin
 [example stats](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-examples.html)
 and [Docker's CPU/time and memory definitions](https://docs.docker.com/reference/api/engine/version/v1.51.yaml).
 
-Records carry `task_type`, `stage`, `stage_agent` for extraction/grouping,
-`run_id`, `provider`, reviewer/attempt and normalization attempt when applicable,
+Records carry `task_type`, `component`, `stage_agent` for extraction/grouping,
+`run_id`, `provider`, `reviewer_id`, `provider_attempt_id`,
+and `normalization_attempt_id` when applicable,
 plus task ARN, definition family/revision, allocated vCPU/MiB, `sample_count`,
 `cpu_sample_count`, `sampled_seconds` (valid CPU intervals), and
 `duration_seconds` (sampler lifetime). `provider` on extraction identifies the
@@ -407,7 +452,7 @@ filter msg = "task_resource_usage" and summary_type = "final"
 ```
 
 Add `filter run_id = "<run-id>"` for one review, or inspect records with
-`fields @timestamp, task_arn, run_id, stage, provider, attempt_id,
+`fields @timestamp, task_arn, run_id, component, provider, provider_attempt_id,
 normalization_attempt_id, task_definition_family, task_definition_revision`.
 The cross-task mean weights each task equally; the p95 column is the percentile
 of task p95s, not a pooled percentile of all underlying samples. Task counts

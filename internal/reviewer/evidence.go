@@ -40,7 +40,7 @@ type EvidenceConfig struct {
 // correlation returns the set identities as slog key/value pairs.
 func (c EvidenceConfig) correlation() []any {
 	var attrs []any
-	for _, id := range [][2]string{{"run_id", c.RunID}, {"reviewer_id", c.ReviewerID}, {"attempt_id", c.AttemptID}, {"normalization_attempt_id", c.NormalizationAttemptID}} {
+	for _, id := range [][2]string{{"run_id", c.RunID}, {"reviewer_id", c.ReviewerID}, {logctx.ProviderAttemptID, c.AttemptID}, {"normalization_attempt_id", c.NormalizationAttemptID}} {
 		if id[1] != "" {
 			attrs = append(attrs, id[0], id[1])
 		}

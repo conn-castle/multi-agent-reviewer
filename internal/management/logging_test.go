@@ -24,6 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -43,7 +44,7 @@ func captureLogs(t *testing.T) *logRecords {
 	t.Helper()
 	buf := &bytes.Buffer{}
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(buf))
+	slog.SetDefault(logctx.New(buf, "management"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logRecords{t: t, buf: buf}
 }
@@ -127,7 +128,11 @@ func (f *fixture) invoke(t *testing.T, method, target string, form url.Values, c
 		e.Cookies = append(e.Cookies, c.Name+"="+c.Value)
 	}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: testLambdaRequestID})
-	out, err := FunctionURL(f.h)(ctx, e)
+	raw, err := logctxtest.Invoke(t, ctx, logctx.Lambda(FunctionURL(f.h)), e)
+	var out events.LambdaFunctionURLResponse
+	if err == nil {
+		err = json.Unmarshal(raw, &out)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +152,7 @@ func (f *fixture) recordCount(prefix string) int {
 }
 
 func correlated() map[string]any {
-	return map[string]any{"request_id": testRequestID, "lambda_request_id": testLambdaRequestID}
+	return map[string]any{"http_request_id": testRequestID, "lambda_request_id": testLambdaRequestID}
 }
 
 func TestStoreFailureLogsReasonServiceCodeAndCorrelation(t *testing.T) {
@@ -190,7 +195,7 @@ func TestSecurityRejectionsAreLoggedWithoutSubmittedValues(t *testing.T) {
 	if out, _ := FunctionURL(f.h)(context.Background(), e); out.StatusCode != 403 {
 		t.Fatalf("origin status=%d", out.StatusCode)
 	}
-	assertFields(t, logs.find("management_request_rejected", "origin_mismatch"), map[string]any{"level": "WARN", "request_id": testRequestID})
+	assertFields(t, logs.find("management_request_rejected", "origin_mismatch"), map[string]any{"level": "WARN", "http_request_id": testRequestID})
 	logs.excludes("forged-csrf-value", owner.Value, "attacker.example")
 }
 
@@ -203,7 +208,7 @@ func TestFunctionURLRejectionIsLogged(t *testing.T) {
 	if out, _ := FunctionURL(f.h)(context.Background(), e); out.StatusCode != 400 {
 		t.Fatalf("status=%d", out.StatusCode)
 	}
-	assertFields(t, logs.find("management_request_rejected", "request_body_invalid"), map[string]any{"level": "WARN", "request_id": testRequestID})
+	assertFields(t, logs.find("management_request_rejected", "request_body_invalid"), map[string]any{"level": "WARN", "http_request_id": testRequestID})
 }
 
 func TestRejectedOAuthCodeIsClientErrorAndCreatesNoSession(t *testing.T) {

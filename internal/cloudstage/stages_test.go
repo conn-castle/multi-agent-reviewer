@@ -25,7 +25,7 @@ func TestLocalCeilingLogDoesNotClaimOriginalHour(t *testing.T) {
 	records := captureStageLogs(t)
 	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), ErrLocalExecutionCeiling)
 	defer cancel()
-	logEndedDeadline(ctx, "review")
+	logEndedDeadline(ctx)
 	record := onlyRecord(t, records(), "stage_deadline_ended_work")
 	if record["deadline"] != "local_execution_ceiling" || record["level"] != "ERROR" {
 		t.Fatalf("local safety cap mislabeled: %v", record)
@@ -208,7 +208,7 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 						failure = record
 					}
 				}
-				for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "stage": "prepare", "status": "prepare_failed", "phase": "initialize_durable_timing", "message": "task timing metadata endpoint is invalid", "diagnostics_incomplete": true} {
+				for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "status": "prepare_failed", "phase": "initialize_durable_timing", "message": "task timing metadata endpoint is invalid", "diagnostics_incomplete": true} {
 					if failure[key] != want {
 						t.Fatalf("stage_failure %s=%v want %v in %v", key, failure[key], want, failure)
 					}

@@ -64,7 +64,9 @@ func Begin(ctx context.Context) (context.Context, func(), *Root, error) {
 	return bounded, func() { timer.Stop(); cancel() }, &Root{capability: capability(token), broker: broker}, nil
 }
 
-func (r *Root) Complete(ctx context.Context, mode string, raw []byte) error {
+// Complete reports the committed result for this task. taskARN is the
+// container's task identity reader; Complete calls it within its own budget.
+func (r *Root) Complete(ctx context.Context, taskARN func(context.Context) (string, error), mode string, raw []byte) error {
 	if r == nil {
 		return nil
 	}
@@ -73,7 +75,7 @@ func (r *Root) Complete(ctx context.Context, mode string, raw []byte) error {
 	if err := reviewer.VerifyContainerNativeTerminated(); err != nil {
 		return errors.New("native termination proof failed before ECS completion")
 	}
-	arn, err := telemetry.TaskARN(work)
+	arn, err := taskARN(work)
 	if err != nil || arn == "" {
 		return errors.New("canonical task identity unavailable before ECS completion")
 	}

@@ -79,9 +79,6 @@ func logUnretainedJoin(ctx context.Context, arn string, observation *JoinObserva
 		return
 	}
 	attrs := []any{"execution_arn", arn, "decision", normalizedDecision(observation.Decision), "received_count", len(observation.Results), "reason", reason}
-	if invocation, ok := lambdacontext.FromContext(ctx); ok {
-		attrs = append(attrs, "lambda_request_id", invocation.AwsRequestID)
-	}
 	slog.ErrorContext(ctx, "review_join_unretained", attrs...)
 }
 
@@ -160,7 +157,7 @@ func (r Reporter) retainJoin(ctx context.Context, execution string, req cloudsta
 	size, hash := artifacts.HashBytes(body)
 	key := "runs/" + req.RunID + "/status/join/" + id + ".json"
 	if err := r.Evidence.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, hash, "application/json"); err != nil {
-		attrs := []any{"execution_arn", execution, "run_id", req.RunID, "lambda_request_id", requestID, "key", key, "error_type", fmt.Sprintf("%T", err)}
+		attrs := []any{"execution_arn", execution, "run_id", req.RunID, "key", key, "error_type", fmt.Sprintf("%T", err)}
 		if detail, ok := artifacts.ServiceDetails(err); ok {
 			attrs = append(attrs, slog.Any("service", detail))
 		}

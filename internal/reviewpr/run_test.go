@@ -208,7 +208,7 @@ func TestRunProviderKeepsNativeOutputWhenEvidenceMirrorFails(t *testing.T) {
 		t.Fatalf("gap does not name the mirror cause: %q", got)
 	}
 	record := logRecord(t, logs, "evidence_mirror_failed")
-	if record["level"] != "WARN" || record["detail"] != "local execution evidence upload failed" || record["run_id"] != "abcdefghijklmnop" || record["provider"] != reviewer.Codex || record["attempt_id"] != "codexattempt0001" {
+	if record["level"] != "WARN" || record["detail"] != "local execution evidence upload failed" || record["run_id"] != "abcdefghijklmnop" || record["provider"] != reviewer.Codex || record["provider_attempt_id"] != "codexattempt0001" {
 		t.Fatalf("record=%v", record)
 	}
 }
@@ -299,7 +299,7 @@ func TestRunProviderExplainsAntigravityAuthFailureWithoutSecret(t *testing.T) {
 	// The missing-secret reason is tied to this run and attempt.
 	record := logRecord(t, logs, "antigravity_secret_not_projected")
 	if record["level"] != "WARN" || record["reason"] != "python_missing" || record["provider"] != reviewer.Antigravity ||
-		record["run_id"] != "abcdefghijklmnop" || record["attempt_id"] != "agyattempt000001" {
+		record["run_id"] != "abcdefghijklmnop" || record["provider_attempt_id"] != "agyattempt000001" {
 		t.Fatalf("record=%v", record)
 	}
 }
@@ -453,7 +453,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 			continue
 		}
 		claudeLogged = true
-		if record["level"] != "WARN" || record["run_id"] != "abcdefghijklmnop" || record["attempt_id"] != "claudeattempt000" || record["classification"] != "native_failed" || record["phase"] != "docker-wait" || record["outcome"] != "failed" {
+		if record["level"] != "WARN" || record["run_id"] != "abcdefghijklmnop" || record["provider_attempt_id"] != "claudeattempt000" || record["classification"] != "native_failed" || record["phase"] != "docker-wait" || record["outcome"] != "failed" {
 			t.Fatalf("claude record=%v", record)
 		}
 	}
@@ -573,7 +573,7 @@ func TestRunReportsCreatedReviewWhenFinalizationFailsAfterGitHub(t *testing.T) {
 	}
 	// Container runs get the run and attempt correlation through their context,
 	// so every containerrun failure record carries it.
-	if got := attrMap(containerCorrelation); got["run_id"] != "abcdefghijklmnop" || got["attempt_id"] != "codexattempt0001" || got["provider"] != reviewer.Codex {
+	if got := attrMap(containerCorrelation); got["run_id"] != "abcdefghijklmnop" || got["provider_attempt_id"] != "codexattempt0001" || got["provider"] != reviewer.Codex {
 		t.Fatalf("provider container correlation=%v", got)
 	}
 	if got := attrMap(normalizeCorrelation); got["run_id"] != "abcdefghijklmnop" || got["normalization_attempt_id"] != "aggregatenorm000" {

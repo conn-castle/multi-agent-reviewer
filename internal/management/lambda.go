@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
-	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
@@ -44,14 +43,10 @@ func (w *response) Write(b []byte) (int, error) {
 // FunctionURL adapts only AWS's documented HTTP payload; callback origins never
 // come from request headers or the event domain name. Every record logged with
 // the request's context, by management or a dependency, carries the Function
-// URL request_id and the Lambda lambda_request_id (logctx).
+// URL http_request_id and, in Lambda, the invocation identity.
 func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
 	return func(ctx context.Context, event events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
-		fields := []any{"request_id", event.RequestContext.RequestID}
-		if invocation, ok := lambdacontext.FromContext(ctx); ok {
-			fields = append(fields, "lambda_request_id", invocation.AwsRequestID)
-		}
-		ctx = logctx.With(ctx, fields...)
+		ctx = logctx.With(ctx, logctx.HTTPRequestID, event.RequestContext.RequestID)
 		bad := func(reason string) (events.LambdaFunctionURLResponse, error) {
 			rejected(ctx, 400, reason)
 			return events.LambdaFunctionURLResponse{StatusCode: 400, Body: "Invalid request", Headers: map[string]string{"Cache-Control": "no-store"}}, nil

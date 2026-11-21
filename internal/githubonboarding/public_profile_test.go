@@ -1,10 +1,12 @@
 package githubonboarding
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +15,8 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -133,9 +137,27 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 	}
 	responseBody, readError = "", nil
 	status = 401
+	patch = map[string]any{"request_id": "profile-service-1"}
+	var logs bytes.Buffer
+	oldLogger := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "management"))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
 	if w := request("/setup/lookup", ""); !strings.Contains(w.Body.String(), "Renew download access") {
 		t.Fatal("vendor expiry has no renewal action")
 	}
+	found := false
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "browser_setup_public_profile_failed" {
+			if line["service_request_id"] != "profile-service-1" || line["request_id"] != nil {
+				t.Fatalf("lost service request identity: %v", line)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing failed public profile log")
+	}
+	patch = nil
 	status = 200
 	if w := request("/setup/owner", "999"); w.Code != 409 {
 		t.Fatal("changed numeric owner accepted")

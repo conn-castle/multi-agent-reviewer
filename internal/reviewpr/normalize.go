@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -204,7 +205,7 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 		// Mirror failures are fixed MAR messages naming the specific cause.
 		attrs := []any{"run_id", d.runID, "provider", agent, "container", job.Name, "detail", evidenceErr.Error()}
 		if req.Operation == normalize.OpExtract {
-			attrs = append(attrs, "reviewed_provider", d.reviewedProvider, "reviewer_id", d.reviewerID, "attempt_id", d.attemptID)
+			attrs = append(attrs, "reviewed_provider", d.reviewedProvider, "reviewer_id", d.reviewerID, logctx.ProviderAttemptID, d.attemptID)
 		}
 		slog.WarnContext(ctx, "evidence_mirror_failed", attrs...)
 		if req.Evidence != nil {

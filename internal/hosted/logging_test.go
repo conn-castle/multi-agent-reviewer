@@ -23,7 +23,7 @@ func captureServiceFailures(t *testing.T) func() []map[string]any {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	slog.SetDefault(logctx.New(&buf, "hosted"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return func() []map[string]any {
 		var records []map[string]any

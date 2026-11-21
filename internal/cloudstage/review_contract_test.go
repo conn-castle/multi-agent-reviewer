@@ -41,7 +41,7 @@ func TestReviewSnapshotFailureRecordsSafeCause(t *testing.T) {
 	}
 	record := onlyRecord(t, records(), "review_completion")
 	service, ok := record["service"].(map[string]any)
-	if !ok || record["reason"] != "snapshot_consumption_failed" || record["run_id"] != "abcdefghijklmnop" || record["attempt_id"] != "providerattempt1" || service["code"] != "AccessDenied" || service["operation"] != "GetObject" {
+	if !ok || record["reason"] != "snapshot_consumption_failed" || record["run_id"] != "abcdefghijklmnop" || record["provider_attempt_id"] != "providerattempt1" || service["code"] != "AccessDenied" || service["operation"] != "GetObject" {
 		t.Fatalf("snapshot failure record=%v", record)
 	}
 	if strings.Contains(record["snapshot_cause"].(string), "private SDK payload") {
@@ -107,7 +107,7 @@ func TestReviewCompletionLogsRecordedFailureAndIncompleteEvidence(t *testing.T) 
 				if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record); err != nil {
 					t.Fatalf("missing single structured completion: %v %s", err, logs.String())
 				}
-				for key, want := range map[string]string{"msg": "review_completion", "run_id": req.RunID, "provider": provider, "reviewer_id": req.ReviewerID, "attempt_id": req.ProviderAttemptID, "classification": wantClass, "evidence_status": wantEvidence, "level": "ERROR"} {
+				for key, want := range map[string]string{"msg": "review_completion", "run_id": req.RunID, "provider": provider, "reviewer_id": req.ReviewerID, "provider_attempt_id": req.ProviderAttemptID, "classification": wantClass, "evidence_status": wantEvidence, "level": "ERROR"} {
 					if record[key] != want {
 						t.Fatalf("%s=%v want %s", key, record[key], want)
 					}
@@ -154,7 +154,7 @@ func TestReviewStartupFailureHasCorrelatedTiming(t *testing.T) {
 	}
 	// The uncommitted startup failure names its branch and the specific cause.
 	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "stage_failure")
-	for key, want := range map[string]any{"run_id": "abcdefghijklmnop", "reviewer_id": "reviewer-one", "attempt_id": "providerattempt1", "message": "task timing metadata endpoint is invalid", "diagnostics_incomplete": true} {
+	for key, want := range map[string]any{"run_id": "abcdefghijklmnop", "reviewer_id": "reviewer-one", "provider_attempt_id": "providerattempt1", "message": "task timing metadata endpoint is invalid", "diagnostics_incomplete": true} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 		}

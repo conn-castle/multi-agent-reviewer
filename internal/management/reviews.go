@@ -566,7 +566,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 		data, _ := json.Marshal(next)
 		nextCursor = base64.RawURLEncoding.EncodeToString(data)
 	}
-	workspaceJSON(w, 200, struct {
+	workspaceJSON(r.Context(), w, 200, struct {
 		Reviews          []reviewSummary `json:"reviews"`
 		NextCursor       string          `json:"nextCursor"`
 		Message          string          `json:"message"`
@@ -701,7 +701,7 @@ func (h Handler) workspacePulls(w http.ResponseWriter, r *http.Request) {
 		workspaceError(r, w, 502, "pull_requests_unavailable", "GitHub pull requests could not be loaded. Retry shortly.")
 		return
 	}
-	workspaceJSON(w, 200, struct {
+	workspaceJSON(r.Context(), w, 200, struct {
 		Pulls []PullRequest `json:"pulls"`
 	}{pulls})
 }
@@ -793,7 +793,7 @@ func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 	rows := []reviewSummary{detail.Review}
 	h.Reviews.enrich(r.Context(), rows)
 	detail.Review = rows[0]
-	workspaceJSON(w, 200, detail)
+	workspaceJSON(r.Context(), w, 200, detail)
 }
 
 var errRunUnverified = errors.New("review run manifest could not be verified")
@@ -954,5 +954,5 @@ func (h Handler) workspaceActiveReview(w http.ResponseWriter, r *http.Request, i
 		}(i, p)
 	}
 	progress.Wait()
-	workspaceJSON(w, 200, detail)
+	workspaceJSON(r.Context(), w, 200, detail)
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -32,10 +33,15 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			prior := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			slog.SetDefault(logctx.New(&logs, "report"))
 			defer slog.SetDefault(prior)
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request"})
-			result, err := h.r.ReportResult(ctx, Event{ExecutionARN: executionARN, Failed: true})
+			var result Result
+			_, err := logctxtest.Invoke(t, ctx, logctx.Lambda(func(ctx context.Context, event Event) error {
+				var err error
+				result, err = h.r.ReportResult(ctx, event)
+				return err
+			}), Event{ExecutionARN: executionARN, Failed: true})
 			// Lost control history is diagnostics only; it never fails the report.
 			if (err == nil) != (kind == "review failure" || kind == "history retention failure") {
 				t.Fatalf("unexpected reporting error %v", err)
@@ -49,6 +55,14 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 				for _, text := range []string{"review_report_outcome", "execution_history_page", "github_check_update", "github_trigger_reaction"} {
 					if !strings.Contains(logs.String(), text) {
 						t.Fatalf("missing diagnostic %s", text)
+					}
+				}
+				for _, record := range logctxtest.Lines(t, logs.Bytes()) {
+					if record["msg"] != "review_report_outcome" {
+						continue
+					}
+					if label, ok := record["label"].(string); !ok || label == "" || record["component"] != "report" {
+						t.Fatalf("report outcome lost its label or process component: %v", record)
 					}
 				}
 				if result.Conclusion != "failure" {
@@ -101,7 +115,7 @@ func TestCaughtWorkflowFailureHasCorrelatedSafeRecord(t *testing.T) {
 			h.prepared()
 			var logs bytes.Buffer
 			prior := slog.Default()
-			slog.SetDefault(logctx.NewJSONLogger(&logs))
+			slog.SetDefault(logctx.New(&logs, "reviewstatus"))
 			defer slog.SetDefault(prior)
 			_, _ = h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: true,
 				WorkflowFailure: &WorkflowFailure{Stage: tc.stage, Error: tc.code}})

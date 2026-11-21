@@ -75,9 +75,9 @@ func TestProcessSequenceReportsIncompleteEvidenceAfterNativeSuccess(t *testing.T
 func TestProcessSequenceUploadFailuresCarryCallerCorrelation(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "reviewer"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx, cancel := context.WithCancel(logctx.With(context.Background(), "stage", "extraction", "lambda_request_id", "req-7"))
+	ctx, cancel := context.WithCancel(logctx.With(context.Background(), "lambda_request_id", "req-7"))
 	cfg := Config{}
 	if err := cfg.ConfigureEvidence(EvidenceConfig{Store: deniedEvidenceStore{}, Bucket: "mar-test", Prefix: "runs/abcdefghijklmnop/extraction/codex/normattempt00001/evidence", Provider: Codex, Operation: "extract", Result: &EvidenceReference{},
 		RunID: "abcdefghijklmnop", ReviewerID: "codex", AttemptID: "providerattempt1"}); err != nil {
@@ -96,7 +96,7 @@ func TestProcessSequenceUploadFailuresCarryCallerCorrelation(t *testing.T) {
 			continue
 		}
 		found++
-		for k, want := range map[string]any{"level": "ERROR", "stage": "extraction", "lambda_request_id": "req-7", "run_id": "abcdefghijklmnop", "reviewer_id": "codex", "provider": "codex"} {
+		for k, want := range map[string]any{"level": "ERROR", "lambda_request_id": "req-7", "run_id": "abcdefghijklmnop", "reviewer_id": "codex", "provider": "codex"} {
 			if record[k] != want {
 				t.Fatalf("%s=%v want %v in %v", k, record[k], want, record)
 			}

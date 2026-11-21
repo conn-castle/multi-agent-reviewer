@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
-	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
@@ -93,14 +92,9 @@ func newDelivery(ctx context.Context, logger *slog.Logger, req events.LambdaFunc
 	if d.logger == nil {
 		d.logger = slog.Default()
 	}
-	d.fields = []any{"request_id", req.RequestContext.RequestID}
 	// Correlation carried in ctx reaches records logged by shared code (the
 	// service_failure records of settings, deployment and input storage).
-	correlation := []any{"request_id", req.RequestContext.RequestID}
-	if invocation, ok := lambdacontext.FromContext(d.ctx); ok {
-		d.fields = append(d.fields, "lambda_request_id", invocation.AwsRequestID)
-		correlation = append(correlation, "lambda_request_id", invocation.AwsRequestID)
-	}
+	correlation := []any{logctx.HTTPRequestID, req.RequestContext.RequestID}
 	for key, value := range req.Headers {
 		if strings.EqualFold(key, "x-github-event") && safeLogIdentity(value) {
 			d.fields = append(d.fields, "event", value)

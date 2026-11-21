@@ -15,6 +15,8 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -87,7 +89,7 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "join-request"})
-			if err := h.r.Report(ctx, event); err != nil {
+			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), event); err != nil {
 				t.Fatal(err)
 			}
 			type joinRecord struct {
@@ -198,7 +200,7 @@ func TestJoinEvidenceFailureRemainsVisible(t *testing.T) {
 	h.r.Evidence = &evidenceStore{objects: map[string][]byte{}, failWith: artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "join-key", &smithy.GenericAPIError{Code: "SlowDown", Message: "backend secret payload"})}
 	logs := captureLogs(t)
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "join-request"})
-	err := h.r.Report(ctx, Event{ExecutionARN: executionARN, Join: &JoinObservation{Decision: "blocked", Results: []json.RawMessage{json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"unreconciled","extraction":"skipped_native_failure"}`)}}})
+	_, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), Event{ExecutionARN: executionARN, Join: &JoinObservation{Decision: "blocked", Results: []json.RawMessage{json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"unreconciled","extraction":"skipped_native_failure"}`)}}})
 	var classified *reviewer.Error
 	if !errors.As(err, &classified) || classified.Cause == nil || classified.Classification != reviewer.ArtifactTransfer {
 		t.Fatalf("lost transfer cause: %v", err)
@@ -242,7 +244,7 @@ func TestJoinDecisionLoggedWhenReportingStopsBeforeRetention(t *testing.T) {
 			tc.mutate(h, &event)
 			logs := captureLogs(t)
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "join-request"})
-			if err := h.r.Report(ctx, event); err == nil {
+			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), event); err == nil {
 				t.Fatal("reporting unexpectedly succeeded")
 			}
 			record := oneRecord(t, logs, "review_join_unretained")

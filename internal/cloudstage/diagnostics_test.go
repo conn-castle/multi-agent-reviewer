@@ -24,15 +24,15 @@ import (
 // the outcome is flagged diagnostics_incomplete and no stage_failure is logged.
 func TestPostCommitTelemetryFailureKeepsCommittedResult(t *testing.T) {
 	records := captureStageLogs(t)
-	_, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("storage unavailable")}, "bucket", "runs/abcdefghijklmnop/review/timing")
+	ctx, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("storage unavailable")}, "bucket", "runs/abcdefghijklmnop/review/timing")
 	if err != nil {
 		t.Fatal(err)
 	}
 	code := 2
 	var primary error
 	out := Outcome{Status: StatusRecorded, Classification: "native_failed", Phase: "review", Message: "native failed", ExitCode: &code, Signal: "SIGTERM"}
-	finishStageTrace(&out, &primary, trace)
-	describeStage("review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
+	finishStageTrace(ctx, &out, &primary, trace)
+	describeStage(context.Background(), "review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
 	if primary != nil || out.Status != StatusRecorded || !out.DiagnosticsIncomplete || out.CommittedStatus != "" {
 		t.Fatalf("committed result was failed by lost timing: %+v %v", out, primary)
 	}
@@ -50,14 +50,14 @@ func TestPostCommitTelemetryFailureKeepsCommittedResult(t *testing.T) {
 }
 
 func TestPostCommitTimingFailurePreservesCommittedFactAndPrimaryCause(t *testing.T) {
-	_, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("storage unavailable")}, "bucket", "runs/abcdefghijklmnop/review/timing")
+	ctx, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("storage unavailable")}, "bucket", "runs/abcdefghijklmnop/review/timing")
 	if err != nil {
 		t.Fatal(err)
 	}
 	primary := context.DeadlineExceeded
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
-	finishStageTrace(&out, &primary, trace)
-	describeStage("review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
+	finishStageTrace(ctx, &out, &primary, trace)
+	describeStage(context.Background(), "review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
 	if out.CommittedStatus != StatusRecorded || !out.DiagnosticsIncomplete || out.Status != "review_failed" || out.RunID != "abcdefghijklmnop" || !errors.Is(primary, context.DeadlineExceeded) || reviewer.Classify(primary) != reviewer.TimedOut {
 		t.Fatalf("lost outcome/cause: %+v %v", out, primary)
 	}
@@ -78,7 +78,7 @@ func captureStageLogs(t *testing.T) func() []map[string]any {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	slog.SetDefault(logctx.New(&buf, "cloudstage"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return func() []map[string]any { return decodeLogRecords(t, buf.Bytes()) }
 }
@@ -120,10 +120,10 @@ func TestStageFailureIsOneStructuredErrorRecord(t *testing.T) {
 	code := 3
 	runErr := error(&reviewer.Error{Provider: reviewer.Claude, Classification: reviewer.NativeFailed, Phase: "review", Message: "native process failed", ExitCode: &code, Signal: "SIGKILL"})
 	out := Outcome{Status: StatusFinalizerFailed, Provider: reviewer.Claude, Classification: string(reviewer.NativeFailed)}
-	describeStage("review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+	describeStage(context.Background(), "review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 	record := onlyRecord(t, records(), "stage_failure")
 	for key, want := range map[string]any{
-		"level": "ERROR", "run_id": "abcdefghijklmnop", "stage": "review", "status": "review_failed", "classification": "native_failed",
+		"level": "ERROR", "run_id": "abcdefghijklmnop", "status": "review_failed", "classification": "native_failed",
 		"reason": "native_failed", "deadline_exceeded": false, "cancelled": false,
 		"provider": "claude", "phase": "review", "message": "native process failed", "exit_code": float64(3), "signal": "SIGKILL",
 		"diagnostics_incomplete": false, "committed_status": "", "publication": "", "history": "",
@@ -144,7 +144,7 @@ func TestStageFailureNamesDeadlineWithoutRawErrorText(t *testing.T) {
 	records := captureStageLogs(t)
 	runErr := fmt.Errorf("PRIVATE_DEPENDENCY_TEXT: %w", context.DeadlineExceeded)
 	out := Outcome{Status: StatusFinalizerFailed}
-	describeStage("finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+	describeStage(context.Background(), "finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 	record := onlyRecord(t, records(), "stage_failure")
 	if record["reason"] != "stage_deadline" || record["deadline_exceeded"] != true || record["cancelled"] != false || strings.Contains(fmt.Sprint(record), "PRIVATE_DEPENDENCY_TEXT") {
 		t.Fatalf("stage failure = %v", record)
@@ -157,7 +157,7 @@ func TestPostStageLogIdentityScreensMalformedRequest(t *testing.T) {
 	for i := 0; i < len(attrs); i += 2 {
 		got[attrs[i].(string)] = attrs[i+1]
 	}
-	for key, want := range map[string]string{"run_id": "abcdefghijklmnop", "provider": "claude", "reviewer_id": "claude", "attempt_id": "qrstuvwxyzabcdef", "normalization_attempt_id": "fedcba9876543210"} {
+	for key, want := range map[string]string{"run_id": "abcdefghijklmnop", "provider": "claude", "reviewer_id": "claude", "provider_attempt_id": "qrstuvwxyzabcdef", "normalization_attempt_id": "fedcba9876543210"} {
 		if got[key] != want {
 			t.Fatalf("%s=%v, want %s", key, got[key], want)
 		}
@@ -181,7 +181,7 @@ func TestStageFailureKeepsAuthoredMessageAndNamesUnauthoredTypes(t *testing.T) {
 			records := captureStageLogs(t)
 			runErr := tc.err
 			out := Outcome{Status: StatusFinalizerFailed, Phase: "load_execution_input"}
-			describeStage("prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			describeStage(context.Background(), "prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			record := onlyRecord(t, records(), "stage_failure")
 			if record["message"] != tc.message || out.Message != tc.message || record["phase"] != "load_execution_input" || record["status"] != "prepare_failed" {
 				t.Fatalf("record=%v outcome=%+v", record, out)
@@ -208,19 +208,19 @@ func TestStageFailureCarriesBranchIdentity(t *testing.T) {
 		absent []string
 	}{
 		{stage: "review", raw: `{"run_id":"abcdefghijklmnop","provider":"codex","reviewer_id":"reviewer-one","provider_attempt_id":"providerattempt1"}`,
-			want: map[string]any{"reviewer_id": "reviewer-one", "attempt_id": "providerattempt1"}, absent: []string{"normalization_attempt_id"}},
+			want: map[string]any{"reviewer_id": "reviewer-one", "provider_attempt_id": "providerattempt1"}, absent: []string{"normalization_attempt_id"}},
 		{stage: "extract", raw: `{"run_id":"abcdefghijklmnop","provider":"grok","provider_attempt_id":"providerattempt1","normalization_attempt_id":"aggregatenorm000"}`,
-			want: map[string]any{"reviewer_id": "grok", "attempt_id": "providerattempt1", "normalization_attempt_id": "aggregatenorm000"}},
+			want: map[string]any{"reviewer_id": "grok", "provider_attempt_id": "providerattempt1", "normalization_attempt_id": "aggregatenorm000"}},
 		{stage: "normalize", raw: `{"run_id":"abcdefghijklmnop","normalization_attempt_id":"aggregatenorm000"}`,
-			want: map[string]any{"normalization_attempt_id": "aggregatenorm000"}, absent: []string{"reviewer_id", "attempt_id"}},
+			want: map[string]any{"normalization_attempt_id": "aggregatenorm000"}, absent: []string{"reviewer_id", "provider_attempt_id"}},
 		{stage: "review", raw: `{"run_id":"abcdefghijklmnop","provider":"PRIVATE provider","reviewer_id":"PRIVATE id","provider_attempt_id":"PRIVATE attempt"}`,
-			absent: []string{"reviewer_id", "attempt_id", "normalization_attempt_id"}},
+			absent: []string{"reviewer_id", "provider_attempt_id", "normalization_attempt_id"}},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
 			records := captureStageLogs(t)
 			runErr := failure.New("S3 store could not be opened")
 			out := Outcome{Status: StatusFinalizerFailed}
-			describeStage(tc.stage, []byte(tc.raw), &out, &runErr)
+			describeStage(context.Background(), tc.stage, []byte(tc.raw), &out, &runErr)
 			record := onlyRecord(t, records(), "stage_failure")
 			if record["run_id"] != "abcdefghijklmnop" || record["message"] != "S3 store could not be opened" {
 				t.Fatalf("record=%v", record)
@@ -244,14 +244,14 @@ func TestStageFailureCarriesBranchIdentity(t *testing.T) {
 
 func TestTimingLossKeepsAuthoredPrimaryMessageAndStagePhase(t *testing.T) {
 	records := captureStageLogs(t)
-	_, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("timing unavailable")}, "bucket", "runs/abcdefghijklmnop/preparation/timing")
+	ctx, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("timing unavailable")}, "bucket", "runs/abcdefghijklmnop/preparation/timing")
 	if err != nil {
 		t.Fatal(err)
 	}
 	primary := failure.New("independent token permission failure")
 	out := Outcome{Status: StatusFinalizerFailed, Phase: "acquire_github_credentials"}
-	finishStageTrace(&out, &primary, trace)
-	describeStage("prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
+	finishStageTrace(ctx, &out, &primary, trace)
+	describeStage(context.Background(), "prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
 	if !out.DiagnosticsIncomplete || out.Phase != "acquire_github_credentials" || out.Message != "independent token permission failure" || !strings.Contains(reviewer.FailureSummary(primary), out.Message) || reviewer.Classify(primary) != reviewer.NativeFailed {
 		t.Fatalf("primary diagnosis lost: %+v %v", out, primary)
 	}
@@ -304,15 +304,15 @@ func TestSecondaryTimingFailureDoesNotRelabelPrimary(t *testing.T) {
 		}, timing: storage("PutObject", "timing-request"), reason: "stage_deadline", deadline: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, trace, err := telemetry.With(context.Background(), &failStore{err: tc.timing}, "bucket", "runs/abcdefghijklmnop/extract/timing")
+			ctx, trace, err := telemetry.With(context.Background(), &failStore{err: tc.timing}, "bucket", "runs/abcdefghijklmnop/extract/timing")
 			if err != nil {
 				t.Fatal(err)
 			}
 			records := captureStageLogs(t)
 			runErr := tc.primary()
 			out := Outcome{Status: StatusFinalizerFailed}
-			finishStageTrace(&out, &runErr, trace)
-			describeStage("extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			finishStageTrace(ctx, &out, &runErr, trace)
+			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			if !errors.Is(runErr, tc.timing) || !out.DiagnosticsIncomplete {
 				t.Fatalf("timing failure was not retained as secondary: %+v %v", out, runErr)
 			}
@@ -345,7 +345,7 @@ func TestDeclaredSecondaryDoesNotRelabelPrimary(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			records := captureStageLogs(t)
 			out := Outcome{Status: StatusFinalizerFailed}
-			describeStage("extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			record := onlyRecord(t, records(), "stage_failure")
 			if record["reason"] != "output_failed" || record["deadline_exceeded"] != false || record["cancelled"] != false || record["service_request_id"] != nil {
 				t.Fatalf("declared secondary relabeled primary: %v", record)
@@ -373,8 +373,8 @@ func TestExhaustedTimingBudgetLeavesStageLabelsIntact(t *testing.T) {
 				runErr = &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
 				out = Outcome{Status: StatusFinalizerFailed}
 			}
-			finishStageTrace(&out, &runErr, trace)
-			describeStage("extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			finishStageTrace(ctx, &out, &runErr, trace)
+			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			if !out.DiagnosticsIncomplete || len(store.objects) != 0 || (runErr == nil) != committed {
 				t.Fatalf("outcome=%+v err=%v uploads=%d", out, runErr, len(store.objects))
 			}

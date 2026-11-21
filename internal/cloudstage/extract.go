@@ -19,7 +19,7 @@ import (
 // derived from the provider manifest. Every other outcome commits an
 // extraction manifest, or exits nonzero so orchestration records the failure.
 func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
-	defer describeStage("extract", raw, &outcome, &retErr)
+	defer func() { describeStage(ctx, "extract", raw, &outcome, &retErr) }()
 	ctx = telemetry.Local(ctx, "extract", stageRunID(raw))
 	host = host.defaults()
 	phase := telemetry.Start(ctx, "decode_request")
@@ -53,7 +53,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		out.DiagnosticsIncomplete = true
 		return out, failure
 	}
-	defer finishStageTrace(&outcome, &retErr, trace)
+	defer finishStageTrace(ctx, &outcome, &retErr, trace)
 	started := host.Now()
 	phase = telemetry.Start(ctx, "check_native_outcome")
 	loaded, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, []stage.ProviderAttemptIdentity{{Provider: req.Provider, AttemptID: req.ProviderAttemptID, ReviewerID: req.ReviewerID}})
@@ -61,7 +61,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	// An unverifiable provider attempt is not a native failure: preparation
 	// below classifies it and commits a failed extraction manifest.
 	if err == nil && stage.AllProvidersFailed(loaded) {
-		slog.InfoContext(ctx, "extraction_skipped", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, "attempt_id", req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "status", manifests.ExtractionSkippedNativeFailure)
+		slog.InfoContext(ctx, "extraction_skipped", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "status", manifests.ExtractionSkippedNativeFailure)
 		return Outcome{Status: StatusNoop, Provider: req.Provider, Classification: string(manifests.ExtractionSkippedNativeFailure)}, nil
 	}
 	phase = telemetry.Start(ctx, "prepare_extraction")
@@ -84,7 +84,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	phase = telemetry.Start(ctx, "extract_source")
 	result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, WorkDir: workDir, RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID}, work.Source)
 	phase(runErr)
-	logEndedDeadline(ctx, "extract", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, "attempt_id", req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
+	logEndedDeadline(ctx, "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
 	return commitExtract(ctx, host, store, req, work, started, result, runErr)
 }
 
@@ -113,7 +113,7 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 		level = slog.LevelError
 		failurePhase = withFailureDetail(Outcome{Phase: "commit_extraction"}, committed.Err).Phase
 	}
-	slog.Log(ctx, level, "extraction_completion", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerID, "attempt_id", req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID,
+	slog.Log(ctx, level, "extraction_completion", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerID, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID,
 		"committed", stage.ExtractionCommitted(committed), "status", committed.Status, "classification", manifest.Classification, "phase", failurePhase, "diagnostic", reviewer.FailureMessage(committed.Err),
 		"call_count", len(result.Log), "finding_count", len(committed.Findings), "evidence_status", capture, "evidence_gap", gap)
 	if !stage.ExtractionCommitted(committed) {

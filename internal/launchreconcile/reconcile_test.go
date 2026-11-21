@@ -492,7 +492,7 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 			raw, _ := json.Marshal(event)
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-1"})
 			logs := captureReconcileLogs(t)
-			_, err := (Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw(ctx, raw)
+			_, err := logctx.Lambda((Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw).Invoke(ctx, raw)
 			if err == nil {
 				t.Fatal("failure unexpectedly succeeded")
 			}
@@ -510,6 +510,10 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 				want["execution_arn"] = ""
 			}
 			assertFields(t, record, want)
+			// Only a validated event's launch attempt is logged.
+			if attempt, logged := record["launch_attempt"]; tc.phase == "request" && logged || tc.phase != "request" && attempt != float64(event.LaunchAttempt) {
+				t.Fatalf("launch_attempt=%v logged=%v for phase %s", attempt, logged, tc.phase)
+			}
 			if strings.Contains(logs.raw(), "secret-value") || strings.Contains(logs.raw(), "registryToken") {
 				t.Fatalf("unsafe failure log: %s", logs.raw())
 			}
@@ -629,7 +633,12 @@ func TestHandleRawCorrelatesRejectedRequests(t *testing.T) {
 			store.objects = map[string][]byte{"runs/" + event.RunID + "/run-manifest.json": store.objects["runs/"+event.RunID+"/run-manifest.json"]}
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-2"})
 			logs := captureReconcileLogs(t)
-			_, err := (Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw(ctx, json.RawMessage(tc.raw))
+			_, err := logctx.Lambda(func(ctx context.Context) error {
+				// Lambda rejects malformed JSON before dispatch. Pass the inner
+				// request to the reconciler to exercise its own rejection path.
+				_, err := (Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw(ctx, json.RawMessage(tc.raw))
+				return err
+			}).Invoke(ctx, nil)
 			if err == nil || err.Error() != tc.detail {
 				t.Fatalf("wrong rejection: %v", err)
 			}
@@ -638,10 +647,14 @@ func TestHandleRawCorrelatesRejectedRequests(t *testing.T) {
 				for k, v := range map[string]any{"run_id": event.RunID, "provider": event.Provider, "provider_attempt_id": event.ProviderAttemptID, "execution_arn": event.ExecutionARN, "workflow_error": event.Error} {
 					want[k] = v
 				}
-			} else {
-				want["run_id"] = ""
 			}
-			assertFields(t, logs.one(t, "provider_reconciliation_failure"), want)
+			record := logs.one(t, "provider_reconciliation_failure")
+			assertFields(t, record, want)
+			for _, key := range []string{"launch_attempt", "run_id"} {
+				if _, present := record[key]; present && (key == "launch_attempt" || !tc.identity) {
+					t.Fatalf("untrusted %s was written: %v", key, record)
+				}
+			}
 			if strings.Contains(logs.raw(), "secret-value") {
 				t.Fatalf("rejected request leaked: %s", logs.raw())
 			}
@@ -659,18 +672,57 @@ func TestHandleRawCorrelatesRejectedRequests(t *testing.T) {
 	}
 }
 
+// The workflow always states the launch attempt. A request without it is
+// reconciled as attempt 0 but is not logged as the first launch; a stated
+// attempt is logged with the value the reconciler used, however it is spelled.
+func TestHandleRawLogsLaunchAttemptOnlyWhenStated(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		logged       bool
+		used         int
+	}{
+		{name: "omitted"},
+		{name: "null", fields: `"launch_attempt":null,`},
+		{name: "other case", fields: `"Launch_Attempt":1,`, logged: true, used: 1},
+		{name: "duplicate null", fields: `"launch_attempt":1,"launch_attempt":null,`, logged: true, used: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, event := fixture(t)
+			valid, _ := json.Marshal(event)
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(valid, &fields); err != nil || string(fields["launch_attempt"]) != "0" {
+				t.Fatalf("fixture does not state the first launch: %s", valid)
+			}
+			delete(fields, "launch_attempt")
+			rest, _ := json.Marshal(fields)
+			raw := "{" + tc.fields + string(rest[1:])
+			logs := captureReconcileLogs(t)
+			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-9"})
+			if _, err := logctx.Lambda((Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw).Invoke(ctx, json.RawMessage(raw)); err != nil {
+				t.Fatal(err)
+			}
+			record := logs.one(t, "provider_launch_reconciliation")
+			attempt, logged := record["launch_attempt"]
+			if logged != tc.logged || logged && attempt != float64(tc.used) || record["next_launch_attempt"] != float64(tc.used+1) {
+				t.Fatalf("launch attempt logged=%v %v, want logged=%v used=%d: %v", logged, attempt, tc.logged, tc.used, record)
+			}
+		})
+	}
+}
+
 func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-3"})
 	invoke := func(t *testing.T, r Reconciler, event Event) map[string]any {
 		t.Helper()
 		logs := captureReconcileLogs(t)
 		raw, _ := json.Marshal(event)
-		if _, err := r.HandleRaw(ctx, raw); err != nil {
+		if _, err := logctx.Lambda(r.HandleRaw).Invoke(ctx, raw); err != nil {
 			t.Fatal(err)
 		}
 		record := logs.one(t, "provider_launch_reconciliation")
 		assertFields(t, record, map[string]any{"run_id": event.RunID, "reviewer_id": event.Provider, "provider": event.Provider, "provider_attempt_id": event.ProviderAttemptID,
-			"launch_attempt": float64(event.LaunchAttempt), "execution_arn": event.ExecutionARN, "workflow_error": event.Error, "lambda_request_id": "lambda-request-3"})
+			"execution_arn": event.ExecutionARN, "workflow_error": event.Error, "lambda_request_id": "lambda-request-3"})
+		assertFields(t, record, map[string]any{"launch_attempt": float64(event.LaunchAttempt)})
 		return record
 	}
 	probeStatus := func(record map[string]any) any {
@@ -766,7 +818,7 @@ func captureReconcileLogs(t *testing.T) capturedLogs {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	slog.SetDefault(logctx.New(&buf, "launchreconcile"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return capturedLogs{&buf}
 }

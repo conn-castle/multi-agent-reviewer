@@ -16,7 +16,7 @@ func TestFinishRetainsFiveSecondTailAfterStageCancellation(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	stage, cancel := context.WithCancel(context.Background())
 	store := &canceledTimingStore{}
-	_, trace, err := With(stage, store, "mar-test", "runs/abcdefghijklmnop/timing")
+	ctx, trace, err := With(stage, store, "mar-test", "runs/abcdefghijklmnop/timing")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func TestFinishRetainsFiveSecondTailAfterStageCancellation(t *testing.T) {
 	// The store blocks through the PUT deadline. A fresh reconciliation budget
 	// after it would accept the fake Store's read and falsely return success.
 	started := time.Now()
-	err = trace.Finish()
+	err = trace.Finish(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) || store.calls != 1 || time.Since(started) > 7*time.Second {
 		t.Fatalf("Finish lost its cancelled-stage budget: calls=%d err=%v", store.calls, err)
 	}
@@ -74,7 +74,7 @@ func TestCompletionReturnsBeforeRuntimeDeadline(t *testing.T) {
 			if mode == "operation_completed" {
 				Start(ctx, "read_artifact")(nil)
 			}
-			err = trace.Finish()
+			err = trace.Finish(ctx)
 			if !errors.Is(err, context.DeadlineExceeded) || store.completed != 1 || !time.Now().Before(runtimeDeadline) || store.deadline.After(runtimeDeadline.Add(-time.Second)) {
 				t.Fatalf("completion overran runtime or lost its diagnostic budget: completed=%d upload_deadline=%s runtime_deadline=%s err=%v", store.completed, store.deadline, runtimeDeadline, err)
 			}
@@ -87,7 +87,7 @@ func TestExpiredDiagnosticBudgetSkipsCompletionUpload(t *testing.T) {
 	runtime, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	store := &runtimeTailStore{}
-	_, trace, err := With(WithDiagnosticDeadline(runtime, time.Now().Add(-time.Second)), store, "mar-test", "runs/abcdefghijklmnop/timing")
+	ctx, trace, err := With(WithDiagnosticDeadline(runtime, time.Now().Add(-time.Second)), store, "mar-test", "runs/abcdefghijklmnop/timing")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestExpiredDiagnosticBudgetSkipsCompletionUpload(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	// The reserve is not the stage's deadline: callers must not relabel it as one.
-	if err = trace.Finish(); !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || store.completed != 0 {
+	if err = trace.Finish(ctx); !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || store.completed != 0 {
 		t.Fatalf("expired runtime still attempted storage: writes=%d err=%v", store.completed, err)
 	}
 	if !strings.Contains(logs.String(), `"msg":"stage_timing_storage_failed"`) || !strings.Contains(logs.String(), `"reason":"diagnostic_budget_exhausted"`) || !strings.Contains(logs.String(), `"error_type":"telemetry.diagnosticBudgetExhausted"`) {
@@ -152,7 +152,7 @@ func TestLiveCompletionTailEndsWithinCancelledTailOfStageDeadline(t *testing.T) 
 	if want := stageDeadline.Add(5 * time.Second); store.attempts != 2 || !store.retry.Equal(want) {
 		t.Fatalf("retry upload deadline=%s after %d attempts, want shared cap %s", store.retry, store.attempts, want)
 	}
-	if err := trace.Finish(); err != nil {
+	if err := trace.Finish(ctx); err != nil {
 		t.Fatalf("recovered completion was reported as lost: %v", err)
 	}
 }

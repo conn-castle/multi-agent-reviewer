@@ -22,6 +22,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type Host struct {
@@ -47,6 +48,10 @@ type Host struct {
 	// AuthorizeWrite defaults to the lifecycle check of MAR_LIFECYCLE_TABLE,
 	// the same check maintenance.Configure gives the task's AWS clients.
 	AuthorizeWrite func(context.Context) error
+	// TaskIdentity returns this task's ARN. The container supplies its one
+	// identity reader, which reads ECS metadata only until a read succeeds. It
+	// defaults to telemetry.TaskARN.
+	TaskIdentity func(context.Context) (string, error)
 }
 
 // writeCheck returns the lifecycle check for writes outside the AWS SDK, or
@@ -103,6 +108,9 @@ func (h Host) defaults() Host {
 	}
 	if h.PrepareRuntime == nil {
 		h.PrepareRuntime = PrepareNativeRuntime
+	}
+	if h.TaskIdentity == nil {
+		h.TaskIdentity = telemetry.TaskARN
 	}
 	return h
 }
@@ -202,7 +210,7 @@ func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context
 
 // logEndedDeadline records which bound ended model work, if any: the stage
 // deadline, or cancellation by the task runtime (orchestration timeout/stop).
-func logEndedDeadline(ctx context.Context, stage string, attrs ...any) {
+func logEndedDeadline(ctx context.Context, attrs ...any) {
 	if ctx.Err() == nil {
 		return
 	}
@@ -214,7 +222,7 @@ func logEndedDeadline(ctx context.Context, stage string, attrs ...any) {
 	} else if errors.Is(context.Cause(ctx), ErrLocalExecutionCeiling) {
 		ended = "local_execution_ceiling"
 	}
-	slog.ErrorContext(ctx, "stage_deadline_ended_work", append([]any{"stage", stage, "deadline", ended}, attrs...)...)
+	slog.ErrorContext(ctx, "stage_deadline_ended_work", append([]any{"deadline", ended}, attrs...)...)
 }
 
 func loadNormalizationSchemas() (normalize.OperationSchemas, error) {

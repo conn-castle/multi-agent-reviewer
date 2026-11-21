@@ -92,6 +92,18 @@ class Controls(unittest.TestCase):
         self.starter.handler(self.event,None)
         return self.starter.control()
 
+    def test_aws_failure_logs_service_request_id(self):
+        error = ClientError("AccessDenied", "private service detail")
+        error.response["ResponseMetadata"] = {"RequestId": "installer-service-1"}
+        output = io.StringIO()
+        with patch.object(self.aws, "get_parameter", side_effect=error), contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, "Installer state could not be read"):
+                self.starter.read("control")
+        self.assertEqual(json.loads(output.getvalue()), {
+            "event": "installer_aws_failed", "operation": "SSM.GetParameter",
+            "error_code": "AccessDenied", "service_request_id": "installer-service-1",
+        })
+
     def test_old_saved_control_is_rejected_and_preserved_without_start_or_repin(self):
         self.create()
         key = self.starter.PREFIX + "control"

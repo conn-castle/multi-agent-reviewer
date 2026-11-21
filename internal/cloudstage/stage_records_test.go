@@ -51,7 +51,7 @@ func TestCommittedStagesSucceedWhenTimingStorageFails(t *testing.T) {
 			if _, ok := store.objects["runs/"+fixtureRunID+"/"+tc.manifest]; !ok {
 				t.Fatalf("%s manifest was not committed", tc.name)
 			}
-			if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != tc.name || record["run_id"] != fixtureRunID {
+			if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != nil || record["run_id"] != fixtureRunID {
 				t.Fatalf("timing loss record=%v", record)
 			}
 			for _, record := range records() {
@@ -78,7 +78,7 @@ func TestCommittedPreparationSucceedsWhenTimingStorageFails(t *testing.T) {
 	if _, ok := store.objects["runs/abcdefghijklmnop/preparation.json"]; !ok {
 		t.Fatal("preparation result was not committed")
 	}
-	if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != "prepare" || record["run_id"] != "abcdefghijklmnop" {
+	if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != nil || record["run_id"] != "abcdefghijklmnop" {
 		t.Fatalf("timing loss record=%v", record)
 	}
 	for _, record := range records() {
@@ -102,7 +102,7 @@ func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
 		t.Fatal("uncommitted fixture wrote a completion manifest")
 	}
 	record := onlyRecord(t, records(), "stage_failure")
-	if record["message"] != "completion manifest was not committed" || record["attempt_id"] != p.ProviderAttemptID || record["reviewer_id"] != p.ReviewerID {
+	if record["message"] != "completion manifest was not committed" || record["provider_attempt_id"] != p.ProviderAttemptID || record["reviewer_id"] != p.ReviewerID {
 		t.Fatalf("stage_failure=%v", record)
 	}
 }
@@ -113,7 +113,7 @@ func TestExtractionCompletionAndSkipRecords(t *testing.T) {
 	useTaskWorkRoot(t)
 	identity := func(record map[string]any, p ProviderWork) {
 		t.Helper()
-		for key, want := range map[string]any{"run_id": fixtureRunID, "provider": p.Provider, "reviewer_id": p.ReviewerID, "attempt_id": p.ProviderAttemptID, "normalization_attempt_id": fixtureNorm} {
+		for key, want := range map[string]any{"run_id": fixtureRunID, "provider": p.Provider, "reviewer_id": p.ReviewerID, "provider_attempt_id": p.ProviderAttemptID, "normalization_attempt_id": fixtureNorm} {
 			if record[key] != want {
 				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 			}
@@ -188,8 +188,8 @@ func TestStageServiceFailuresCarryBranchCorrelation(t *testing.T) {
 		req   any
 		want  map[string]any
 	}{
-		{"extract", Extract, extractRequest(p), map[string]any{"stage": "extract", "reviewer_id": p.ReviewerID, "attempt_id": p.ProviderAttemptID, "normalization_attempt_id": fixtureNorm}},
-		{"normalize", Normalize, NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true}, map[string]any{"stage": "normalize", "normalization_attempt_id": fixtureNorm}},
+		{"extract", Extract, extractRequest(p), map[string]any{"reviewer_id": p.ReviewerID, "provider_attempt_id": p.ProviderAttemptID, "normalization_attempt_id": fixtureNorm}},
+		{"normalize", Normalize, NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true}, map[string]any{"normalization_attempt_id": fixtureNorm}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			records := captureStageLogs(t)
@@ -247,14 +247,14 @@ func TestEvidenceGapRecordsCarryTheStageBranchIdentity(t *testing.T) {
 		want map[string]any
 	}{
 		{name: "review", run: func() error { _, err := Review(context.Background(), hostedRaw, hostedHost); return err },
-			want: map[string]any{"run_id": "abcdefghijklmnop", "stage": "review", "reviewer_id": "codex", "attempt_id": "codexattempt0001", "provider": "codex", "operation": "review"}},
+			want: map[string]any{"run_id": "abcdefghijklmnop", "reviewer_id": "codex", "provider_attempt_id": "codexattempt0001", "provider": "codex", "operation": "review"}},
 		{name: "extract", run: func() error {
 			req := extractRequest(branch)
 			req.NormalizationAttemptID = "extractgap000001"
 			raw, _ := json.Marshal(req)
 			_, err := Extract(context.Background(), raw, Host{Store: evidenceLossStore{store}, Schemas: repoSchemas})
 			return err
-		}, want: map[string]any{"run_id": fixtureRunID, "reviewer_id": branch.ReviewerID, "attempt_id": branch.ProviderAttemptID, "normalization_attempt_id": "extractgap000001", "operation": "extract"}},
+		}, want: map[string]any{"run_id": fixtureRunID, "reviewer_id": branch.ReviewerID, "provider_attempt_id": branch.ProviderAttemptID, "normalization_attempt_id": "extractgap000001", "operation": "extract"}},
 		{name: "normalize", run: func() error {
 			raw, _ := json.Marshal(NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
 			_, err := Normalize(context.Background(), raw, Host{Store: evidenceLossStore{store}, Schemas: repoSchemas})

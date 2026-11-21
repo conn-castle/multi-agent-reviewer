@@ -686,7 +686,7 @@ func TestRejectedResumeCanaryTargetOpensNoCheck(t *testing.T) {
 		t.Fatalf("rejection record = %v", rejected)
 	}
 	completed := oneRecord(t, logs, "review_report_completed")
-	if completed["run_id"] != "" || completed["status"] != "ignored" || completed["reporting_failed"] != false {
+	if completed["run_id"] != nil || completed["status"] != "ignored" || completed["reporting_failed"] != false {
 		t.Fatalf("completion record = %v", completed)
 	}
 	if strings.Contains(logs.String(), "review_join_unretained") {

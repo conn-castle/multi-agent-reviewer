@@ -114,7 +114,7 @@ func TestRunGroupingRejectsRenderLimitOverflow(t *testing.T) {
 func TestPipelineRecordsCarryRunAndNormalizationAttempt(t *testing.T) {
 	var logs bytes.Buffer
 	prior := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "normalize"))
 	defer slog.SetDefault(prior)
 	source := "Rarely, a retry could double-charge the customer.\n"
 	n := &coreAgent{

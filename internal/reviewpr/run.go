@@ -257,7 +257,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		wg.Add(1)
 		go func(i int, provider, attemptID string) {
 			defer wg.Done()
-			ctx := logctx.With(ctx, "provider", provider, "attempt_id", attemptID)
+			ctx := logctx.With(ctx, "provider", provider, logctx.ProviderAttemptID, attemptID)
 			reviewCtx, cancelReview := context.WithTimeout(ctx, opts.Timeout)
 			attempt := runProvider(reviewCtx, opts, env, agg, prepared, provider, attemptID)
 			cancelReview()
@@ -422,7 +422,7 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 			}
 			return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, class, "auth-source", "subscription secret could not be projected"))
 		}
-		secret.LogUnavailable("run_id", agg.RunID, "attempt_id", attemptID)
+		secret.LogUnavailable("run_id", agg.RunID, logctx.ProviderAttemptID, attemptID)
 		if secret.Cleanup != nil {
 			defer secret.Cleanup()
 		}
@@ -439,7 +439,7 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	manifest.ExecutionEvidence = reviewer.LocalEvidenceReference(filepath.Join(outputDir, "evidence"), strings.TrimPrefix(prefix, artifacts.RunPrefix(agg.RunID)+"/")+"/evidence/native/index.json")
 	if evidenceErr := finishEvidence(); evidenceErr != nil {
 		// Mirror failures are fixed MAR messages naming the specific cause.
-		slog.WarnContext(ctx, "evidence_mirror_failed", "run_id", agg.RunID, "provider", provider, "attempt_id", attemptID, "detail", evidenceErr.Error())
+		slog.WarnContext(ctx, "evidence_mirror_failed", "run_id", agg.RunID, "provider", provider, logctx.ProviderAttemptID, attemptID, "detail", evidenceErr.Error())
 		manifest.ExecutionEvidence.Complete = false
 		manifest.ExecutionEvidence.Gap = "local evidence mirror failed: " + evidenceErr.Error()
 		if containerFailed {
@@ -497,7 +497,7 @@ func logProviderCompleted(runID string, attempt ProviderAttempt) {
 	attrs := []any{
 		"run_id", runID,
 		"provider", attempt.Provider,
-		"attempt_id", attempt.AttemptID,
+		logctx.ProviderAttemptID, attempt.AttemptID,
 		"outcome", attempt.Manifest.Outcome,
 		"classification", attempt.Manifest.Classification,
 		"committed", providerCommitted(attempt),

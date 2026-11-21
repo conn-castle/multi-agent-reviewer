@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 // fakeS3 is the SDK surface beneath the production artifacts.S3 store, so these
@@ -112,7 +112,7 @@ func invokeLambda(ctx context.Context, r Reconciler, event Event) (Result, error
 	if err != nil {
 		panic(err)
 	}
-	out, err := lambda.NewHandler(r.HandleRaw).Invoke(ctx, raw)
+	out, err := logctx.Lambda(r.HandleRaw).Invoke(ctx, raw)
 	if err != nil {
 		return Result{}, err
 	}
@@ -362,7 +362,7 @@ func TestHandleRawRejectsOversizedRequest(t *testing.T) {
 	if err == nil || err.Error() != "launch reconciliation request exceeds the size limit" {
 		t.Fatalf("oversized request: %v", err)
 	}
-	assertFields(t, logs.one(t, "provider_reconciliation_failure"), map[string]any{"level": "ERROR", "phase": "request", "code": "invalid_request", "detail": "launch reconciliation request exceeds the size limit", "run_id": ""})
+	assertFields(t, logs.one(t, "provider_reconciliation_failure"), map[string]any{"level": "ERROR", "phase": "request", "code": "invalid_request", "detail": "launch reconciliation request exceeds the size limit"})
 }
 
 // A service_failure logged by the store joins the reconciliation it served.
@@ -376,6 +376,9 @@ func TestServiceFailureRecordsCarryReconciliationCorrelation(t *testing.T) {
 	if _, err := invokeLambda(ctx, Reconciler{Store: &artifacts.S3{Client: client}, ECR: fakeECR{}}, event); err == nil {
 		t.Fatal("denied evidence write succeeded")
 	}
-	assertFields(t, logs.one(t, "service_failure"), map[string]any{"level": "ERROR", "operation": "PutObject", "key": evidenceKey, "error_code": "AccessDenied", "run_id": event.RunID, "reviewer_id": event.Provider,
-		"provider": event.Provider, "provider_attempt_id": event.ProviderAttemptID, "launch_attempt": float64(event.LaunchAttempt), "execution_arn": event.ExecutionARN, "lambda_request_id": "lambda-request-7"})
+	record := logs.one(t, "service_failure")
+	assertFields(t, record, map[string]any{"level": "ERROR", "operation": "PutObject", "key": evidenceKey, "error_code": "AccessDenied", "run_id": event.RunID, "reviewer_id": event.Provider,
+		"provider": event.Provider, "provider_attempt_id": event.ProviderAttemptID, "execution_arn": event.ExecutionARN, "lambda_request_id": "lambda-request-7",
+		"launch_attempt": float64(0)})
+	assertFields(t, logs.one(t, "provider_reconciliation_failure"), map[string]any{"run_id": event.RunID, "launch_attempt": float64(0)})
 }

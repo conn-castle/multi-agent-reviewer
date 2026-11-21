@@ -34,10 +34,10 @@ The browser installer uses interface5 with customer-owned AWS controls, protecte
 Installation ends at this completed page. The working application and its first-launch experience are separate design work; their current UI is not approved. Entering the workspace is a deliberate installer-to-application transition, although both are already hosted in the customer’s AWS account.
 
 Current application behavior, outside installation: in that same AWS-hosted workspace, connect the providers marked Required for
-   the selected agents. The original MAR account already shows Connected.
-   Agent customization is optional; after required sign-ins, open a pull request
-   in an authorized repository for the first review. Connection checks alone do
-   not start a review or prove remaining provider usage.
+the selected agents. The original MAR account already shows Connected.
+Agent customization is optional; after required sign-ins, open a pull request
+in an authorized repository for the first review. Connection checks alone do
+not start a review or prove remaining provider usage.
 
 Website resume, explicit account reconnection, optional agent settings, abandoned
 setup cleanup and failure recovery are alternate routes, not additional required
@@ -126,21 +126,22 @@ The initial qualified release metadata is saved with new installation reservatio
 so publishing a newer release cannot silently change a retry's images or checksums.
 The current distribution readiness gate still applies: pausing or disabling
 distribution prevents new grants for both new installations and retries.
+
 ## Distribution interface and data
 
 Private runtime distribution was approved on 2026-10-16. Reuse Clerk; introduce
 no separate identity service or lasting vendor download credential in customer AWS.
 
-| Operation                                  | Request                                                                                                                                  | Response and authority                                                                                                                              |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /api/account/install/administrator`  | Signed-in same-origin request, `{login}`                                                                                                 | Public numeric GitHub user ID and login; not stored or logged as an account association                                                             |
-| `POST /api/account/install`                | Signed-in same-origin request, `{use, confirmed: true, admin_id, aws_account_id, region}`                                             | Installation ID, qualified release identity, public non-secret starter-template URL, worker/release-metadata checksums and eight-hour limited download bearer |
-| `GET /api/installation-downloads/worker`   | Temporary bearer in Authorization header                                                                                                 | Five-minute private S3 object-version download URL, checksum and size                                                                               |
-| `GET /api/installation-downloads/release`   | Same limited bearer                                                                                                                      | Pinned original release.json object-version download URL, checksum and size                                                                                |
-| `POST /api/installation-downloads/profile` | Unexpired download bearer; original admin ID or public organization login. Initial preflight also supplies `connection_hash` and signed `aws_identity` headers. | Verified public profile and grant binding/expiry; optional private proof registration as described below. |
-| `POST /api/installation-downloads/connect` | Private AWS-generated setup secret and bound signed AWS identity; installation/release/private attempt IDs. | Initial-only approval for the canonical original MAR account; no credential returned. |
-| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (interface5); later private claim secret | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry                           |
-| `GET/POST /api/account/download-renewal`   | Normal MAR session; same-origin explicit owner approval with request/installation revisions                                              | Safe preview/status only; atomically saves one encrypted grant delivery and download ledger entry                                                   |
+| Operation                                  | Request                                                                                                                                                         | Response and authority                                                                                                                                        |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/account/install/administrator`  | Signed-in same-origin request, `{login}`                                                                                                                        | Public numeric GitHub user ID and login; not stored or logged as an account association                                                                       |
+| `POST /api/account/install`                | Signed-in same-origin request, `{use, confirmed: true, admin_id, aws_account_id, region}`                                                                       | Installation ID, qualified release identity, public non-secret starter-template URL, worker/release-metadata checksums and eight-hour limited download bearer |
+| `GET /api/installation-downloads/worker`   | Temporary bearer in Authorization header                                                                                                                        | Five-minute private S3 object-version download URL, checksum and size                                                                                         |
+| `GET /api/installation-downloads/release`  | Same limited bearer                                                                                                                                             | Pinned original release.json object-version download URL, checksum and size                                                                                   |
+| `POST /api/installation-downloads/profile` | Unexpired download bearer; original admin ID or public organization login. Initial preflight also supplies `connection_hash` and signed `aws_identity` headers. | Verified public profile and grant binding/expiry; optional private proof registration as described below.                                                     |
+| `POST /api/installation-downloads/connect` | Private AWS-generated setup secret and bound signed AWS identity; installation/release/private attempt IDs.                                                     | Initial-only approval for the canonical original MAR account; no credential returned.                                                                         |
+| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (interface5); later private claim secret                         | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry                                     |
+| `GET/POST /api/account/download-renewal`   | Normal MAR session; same-origin explicit owner approval with request/installation revisions                                                                     | Safe preview/status only; atomically saves one encrypted grant delivery and download ledger entry                                                             |
 
 The durable download ledger contains **MAR account, release, request time**.
 The expiring authorization stores only a hash of the bearer and immutable
@@ -628,7 +629,8 @@ the token, without redeeming or validating it. The unsigned bootstrap dashboard
 shows Connect GitHub as complete only once the GitHub App installation is
 verified.
 Request logs correlate setup responses, workflow starts/reuse and HTTP outcomes
-with the AWS request IDs shown as support references. They exclude query strings,
+with the Function URL request IDs (`http_request_id`) shown as Support
+references. They exclude query strings,
 setup cookies, OAuth codes and private onboarding links.
 
 ## Abandoned setups and guided cleanup

@@ -37,7 +37,7 @@ func serviceFailureRecord(t *testing.T, commit func()) map[string]any {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	slog.SetDefault(logctx.New(&buf, "report"))
 	defer slog.SetDefault(previous)
 	commit()
 	var found map[string]any
@@ -71,7 +71,7 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 		Bucket:   testBucket, Error: "States.TaskFailed", ExecutionARN: execution,
 	}
 	correlated := func() context.Context {
-		return logctx.With(context.Background(), "run_id", testRun, "execution_arn", execution, "stage", "status")
+		return logctx.With(context.Background(), "run_id", testRun, "execution_arn", execution)
 	}
 	for _, tc := range []struct {
 		name     string
@@ -124,7 +124,7 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 			ctx, cancel := context.WithCancel(correlated())
 			cancel()
 			record := serviceFailureRecord(t, func() { tc.commit(ctx) })
-			if record["level"] != tc.level || record["operation"] != "PutObject" || record["run_id"] != testRun || record["stage"] != "status" || record["execution_arn"] != execution {
+			if record["level"] != tc.level || record["operation"] != "PutObject" || record["run_id"] != testRun || record["component"] != "report" || record["execution_arn"] != execution {
 				t.Fatalf("record lacks the caller's correlation or level: %v", record)
 			}
 			if got, _ := record["expected_failure"].(bool); got != tc.expected {

@@ -60,7 +60,7 @@ func invalidResponse(ctx context.Context, operation, path string, resp response,
 	status := resp.statusOr(200)
 	e.Diagnostic = Diagnostic{Status: status, Code: "invalid_response", Message: reason}
 	e.Transport = "response_validation"
-	slog.WarnContext(ctx, "github_invalid_response", "operation", operation, "endpoint", e.Endpoint, "request_id", e.RequestID, "http_status", status, "diagnostic", e.Error())
+	slog.WarnContext(ctx, "github_invalid_response", "operation", operation, "endpoint", e.Endpoint, "github_request_id", e.RequestID, "http_status", status, "diagnostic", e.Error())
 	return e
 }
 func (e *RequestError) Unwrap() error { return e.Cause }

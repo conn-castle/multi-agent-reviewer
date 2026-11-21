@@ -31,7 +31,7 @@ var prepareDeadline = 12 * time.Minute
 var prepareWorkRoot = WorkRoot
 
 func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
-	defer describeStage("prepare", raw, &outcome, &retErr)
+	defer func() { describeStage(ctx, "prepare", raw, &outcome, &retErr) }()
 	ctx, outerCancel, err := preparationContext(ctx)
 	defer outerCancel()
 	if err != nil {
@@ -43,7 +43,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	defer func() {
 		if retErr != nil {
 			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
-				logEndedDeadline(ctx, "prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
+				logEndedDeadline(ctx, "run_id", stageRunID(raw), "phase", outcome.Phase)
 			}
 		}
 	}()
@@ -55,6 +55,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("decode_request", err)
 	}
+	fromStoredInput := req.StoredInput != nil
 	phase = telemetry.Start(ctx, "validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
 	err = preparationOperationError(ctx, err)
@@ -76,7 +77,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Phase: "initialize_durable_timing", DiagnosticsIncomplete: true}, err
 	}
-	defer finishStageTrace(&outcome, &retErr, trace)
+	defer func() { finishStageTrace(ctx, &outcome, &retErr, trace) }()
 	phase = telemetry.Start(ctx, "acquire_github_credentials")
 	token, err := host.mintToken(ctx, owner, name, false)
 	err = preparationOperationError(ctx, err)
@@ -103,6 +104,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("load_execution_input", err)
 	}
+	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
 	phase = telemetry.Start(ctx, "verify_admission")
 	handoff, err := loadAdmission(ctx, store, req)
 	err = preparationOperationError(ctx, err)

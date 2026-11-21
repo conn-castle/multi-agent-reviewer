@@ -13,9 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -247,7 +249,7 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			old := slog.Default()
-			slog.SetDefault(logctx.NewJSONLogger(&logs))
+			slog.SetDefault(logctx.New(&logs, "githubonboarding"))
 			defer slog.SetDefault(old)
 			// Saving credentials isn't finished: the status page reports it.
 			if w := icon("GET", true); !toStatus(w) {
@@ -342,7 +344,7 @@ func TestBrowserSetupClaimUsesOneExpirationSnapshot(t *testing.T) {
 func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	var logs bytes.Buffer
 	old := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "githubonboarding"))
 	defer slog.SetDefault(old)
 	now := time.Now()
 	token := strings.Repeat("s", 43)
@@ -370,7 +372,6 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 			body = "retry=yes"
 		}
 		r := httptest.NewRequest(method, "https://customer.example"+path, strings.NewReader(body))
-		r = r.WithContext(logctx.With(r.Context(), "request_id", "setup-regression-request"))
 		r.Header.Set("Origin", "https://customer.example")
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
@@ -500,9 +501,31 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "confirm_installation", Message: "GitHub is connected"}, true); err != nil {
 		t.Fatal(err)
 	}
-	connected := request("GET").Body.String()
-	if strings.Contains(logs.String(), token) || !strings.Contains(logs.String(), `"request_id":"setup-regression-request"`) || !strings.Contains(logs.String(), `"github_link_ready":true`) || !strings.Contains(connected, "setup-regression-request") {
-		t.Fatal("Setup diagnostics lack correlation or exposed private authorization")
+	if strings.Contains(logs.String(), token) {
+		t.Fatal("setup logs exposed private authorization")
+	}
+	logs.Reset()
+	var event events.LambdaFunctionURLRequest
+	event.RawPath = "/setup"
+	event.RequestContext.HTTP.Method = "GET"
+	event.RequestContext.RequestID = "setup-regression-request"
+	event.Cookies = []string{setupCookie + "=" + token}
+	response, err := management.FunctionURL(h)(context.Background(), event)
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("setup response: HTTP %d, %v", response.StatusCode, err)
+	}
+	connected := response.Body
+	var loggedReference string
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
+		if record["msg"] == "browser_setup_response" && record["github_link_ready"] == true {
+			loggedReference, _ = record["http_request_id"].(string)
+			if _, legacy := record["request_id"]; legacy {
+				t.Fatalf("legacy request_id on setup response: %v", record)
+			}
+		}
+	}
+	if loggedReference != event.RequestContext.RequestID || !strings.Contains(connected, loggedReference) || strings.Contains(logs.String(), token) {
+		t.Fatalf("Support reference and log do not correlate, or setup logs exposed private authorization: %s", &logs)
 	}
 
 	if !strings.Contains(connected, `href="/">Continue →`) || strings.Contains(connected, "Install GitHub App") {

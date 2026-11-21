@@ -47,7 +47,7 @@ func TestStartupAndStorageFailureRemainObservable(t *testing.T) {
 	}
 	Start(ctx, "acquire_github_credentials")(errors.New("PRIVATE_TOKEN"))
 	Start(ctx, "load_execution_input")(nil)
-	if err := trace.Finish(); err == nil || failure.Message(err) != "stage timing evidence could not be retained" || strings.Contains(err.Error(), "secret") {
+	if err := trace.Finish(ctx); err == nil || failure.Message(err) != "stage timing evidence could not be retained" || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("unsafe or absent capture failure: %v", err)
 	}
 	got := logs.String()
@@ -93,7 +93,7 @@ func TestFailureTimingsRetainSafeCauseAndInvocationIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	Start(ctx, "dependency")(errors.Join(context.DeadlineExceeded, &smithy.GenericAPIError{Code: "AccessDenied", Message: "SECRET_PROVIDER_BODY"}))
-	if err := trace.Finish(); err != nil {
+	if err := trace.Finish(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(logs.String(), "SECRET_PROVIDER_BODY") {
@@ -153,7 +153,7 @@ func TestTraceMeasuresOperationAndDoesNotStoreErrorPayload(t *testing.T) {
 	end := Start(ctx, "controlled_operation")
 	time.Sleep(20 * time.Millisecond)
 	end(errors.New("secret native payload"))
-	if err := trace.Finish(); err != nil {
+	if err := trace.Finish(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.events) != 3 || s.events[1].DurationMS == nil || *s.events[1].DurationMS < 20 || s.events[1].Outcome != "failed" {
@@ -196,21 +196,25 @@ func TestFailureTimingRetainsAuthoredMessageOnly(t *testing.T) {
 func TestTraceIdentityCorrelatesRecordsLoggedWithItsContext(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "report"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-req-1"})
-	ctx = Local(ctx, "report", "")
-	ctx = BindRun(ctx, "abcdefghijklmnop")
-	ctx = Reviewer(ctx, "codex", "codex", "codexattempt0001")
+	if _, err := logctx.Lambda(func(ctx context.Context) {
+		ctx = Local(ctx, "report", "")
+		ctx = BindRun(ctx, "abcdefghijklmnop")
+		ctx = Reviewer(ctx, "codex", "codex", "codexattempt0001")
 
-	// A record from shared code that knows nothing about the trace.
-	slog.WarnContext(ctx, "operation_failed", "operation", "s3_download")
+		// A record from shared code that knows nothing about the trace.
+		slog.WarnContext(ctx, "operation_failed", "operation", "s3_download")
+	}).Invoke(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	var record map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record); err != nil {
 		t.Fatalf("want one JSON record: %v %q", err, logs.String())
 	}
-	for key, want := range map[string]string{"level": "WARN", "msg": "operation_failed", "run_id": "abcdefghijklmnop", "stage": "report", "lambda_request_id": "lambda-req-1", "provider": "codex", "reviewer_id": "codex", "attempt_id": "codexattempt0001"} {
+	for key, want := range map[string]string{"level": "WARN", "msg": "operation_failed", "run_id": "abcdefghijklmnop", "component": "report", "lambda_request_id": "lambda-req-1", "provider": "codex", "reviewer_id": "codex", "provider_attempt_id": "codexattempt0001"} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %s in %v", key, record[key], want, record)
 		}
@@ -231,19 +235,23 @@ func (*serviceFailureStore) PutImmutable(ctx context.Context, _, key string, _ i
 func TestTimingStorageFailuresCarryStageCorrelation(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "review"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-one"})
-	ctx = Local(ctx, "review", "abcdefghijklmnop")
-	ctx, trace, err := With(ctx, &serviceFailureStore{}, "bucket", "run/review")
-	if err != nil {
+	if _, err := logctx.Lambda(func(ctx context.Context) {
+		ctx = Local(ctx, "review", "abcdefghijklmnop")
+		ctx, trace, err := With(ctx, &serviceFailureStore{}, "bucket", "run/review")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The identity is bound after the durable trace starts, as review does.
+		ctx = Reviewer(ctx, "claude", "claude-high", "attempt00000001")
+		Start(ctx, "dependency")(nil)
+		if err := trace.Finish(ctx); err == nil {
+			t.Fatal("failed timing storage reported success")
+		}
+	}).Invoke(ctx, nil); err != nil {
 		t.Fatal(err)
-	}
-	// The identity is bound after the durable trace starts, as review does.
-	ctx = Reviewer(ctx, "claude", "claude-high", "attempt00000001")
-	Start(ctx, "dependency")(nil)
-	if err := trace.Finish(); err == nil {
-		t.Fatal("failed timing storage reported success")
 	}
 	counts := map[string]int{}
 	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
@@ -256,7 +264,7 @@ func TestTimingStorageFailuresCarryStageCorrelation(t *testing.T) {
 			continue
 		}
 		counts[msg]++
-		for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "stage": "review", "lambda_request_id": "lambda-one", "provider": "claude", "reviewer_id": "claude-high", "attempt_id": "attempt00000001"} {
+		for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "component": "review", "lambda_request_id": "lambda-one", "provider": "claude", "reviewer_id": "claude-high", "provider_attempt_id": "attempt00000001"} {
 			if record[key] != want {
 				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 			}

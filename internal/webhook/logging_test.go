@@ -24,6 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
@@ -113,7 +114,7 @@ func TestWebhookIdentityRejectionsHaveDistinctStableCodes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			h := testHandler(&fakeStarter{})
-			h.Logger = logctx.NewJSONLogger(&logs)
+			h.Logger = logctx.New(&logs, "webhook")
 			r := signedRequest("opened")
 			tc.mutate(&h, &r)
 			if _, err := h.Handle(context.Background(), r); err != nil {
@@ -165,7 +166,7 @@ func TestAcceptedWebhookLogsEveryDependency(t *testing.T) {
 func TestWebhookLogsOperationBeforeDependencyReturns(t *testing.T) {
 	var logs bytes.Buffer
 	h := testHandler(&fakeStarter{})
-	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	h.Logger = logctx.New(&logs, "webhook")
 	h.Secret = func(context.Context) ([]byte, error) {
 		// Observe while the dependency is running, before any terminal log exists.
 		if !strings.Contains(logs.String(), `"msg":"webhook_operation_started"`) || !strings.Contains(logs.String(), `"operation":"load_webhook_secret"`) || strings.Contains(logs.String(), `"msg":"webhook_decision"`) {
@@ -174,7 +175,7 @@ func TestWebhookLogsOperationBeforeDependencyReturns(t *testing.T) {
 		return nil, context.DeadlineExceeded
 	}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "invocation-123"})
-	out, err := h.Handle(ctx, signedRequest("opened"))
+	out, err := invokeDelivery(t, ctx, h, signedRequest("opened"))
 	if err != nil || out.StatusCode != 503 {
 		t.Fatalf("response=%+v err=%v", out, err)
 	}
@@ -315,7 +316,7 @@ func TestRosterOverTheLimitIsRefusedBeforeAnyWork(t *testing.T) {
 			var logs bytes.Buffer
 			starter := &fakeStarter{}
 			h := testHandler(starter)
-			h.Logger = logctx.NewJSONLogger(&logs)
+			h.Logger = logctx.New(&logs, "webhook")
 			store := &recordingStore{objects: map[string][]byte{}}
 			h.Store = store
 			h.Deployment = testDeployment
@@ -392,7 +393,7 @@ func productionLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "webhook"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logs
 }
@@ -416,7 +417,7 @@ func TestServiceFailureRecordsCarryDeliveryCorrelation(t *testing.T) {
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "invocation-9"})
 	request := signedRequest("synchronize")
 	request.RequestContext.RequestID = "url-request-1"
-	out, err := h.Handle(ctx, request)
+	out, err := invokeDelivery(t, ctx, h, request)
 	if err != nil || out.StatusCode != 503 {
 		t.Fatalf("response=%+v err=%v", out, err)
 	}
@@ -424,7 +425,7 @@ func TestServiceFailureRecordsCarryDeliveryCorrelation(t *testing.T) {
 	runID := hex.EncodeToString(id[:])[:16]
 	record := lastRecord(t, logs, "service_failure")
 	want := map[string]any{"level": "ERROR", "service": "DynamoDB", "operation": "GetItem", "error_code": "ThrottlingException",
-		"request_id": "url-request-1", "lambda_request_id": "invocation-9", "delivery_id": "delivery-1", "run_id": runID, "execution_name": fmt.Sprintf("github-%x", id[:])}
+		"http_request_id": "url-request-1", "lambda_request_id": "invocation-9", "delivery_id": "delivery-1", "run_id": runID, "execution_name": fmt.Sprintf("github-%x", id[:])}
 	for key, value := range want {
 		if record[key] != value {
 			t.Fatalf("service_failure %s = %v, want %v: %v", key, record[key], value, record)
@@ -473,7 +474,7 @@ func TestRejectionDecisionsNameTheFailedCheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			h := testHandler(&fakeStarter{})
-			h.Logger = logctx.NewJSONLogger(&logs)
+			h.Logger = logctx.New(&logs, "webhook")
 			out, err := h.Handle(context.Background(), tc.request)
 			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason {
 				t.Fatalf("response=%+v err=%v", out, err)
@@ -501,7 +502,7 @@ func TestMisconfigurationDecisionNamesTheSetting(t *testing.T) {
 			var logs bytes.Buffer
 			starter := &fakeStarter{}
 			h := testHandler(starter)
-			h.Logger = logctx.NewJSONLogger(&logs)
+			h.Logger = logctx.New(&logs, "webhook")
 			tc.mutate(&h)
 			out, err := h.Handle(context.Background(), signedRequest("synchronize"))
 			if err != nil || out.StatusCode != 503 || len(starter.calls) != 0 {
@@ -521,7 +522,7 @@ func TestInvalidStoredReviewerSelectionIsRefusedBeforeInputCreation(t *testing.T
 	var logs bytes.Buffer
 	starter := &fakeStarter{}
 	h := testHandler(starter)
-	h.Logger = logctx.NewJSONLogger(&logs)
+	h.Logger = logctx.New(&logs, "webhook")
 	d := reviewsettings.Empty()
 
 	d.Defaults.Instances = []reviewsettings.Instance{{ID: "claude", Label: "Claude", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "claude-opus", Reasoning: "high"}}}}
@@ -541,7 +542,7 @@ func TestDecisionCountsEnabledReviewerInstances(t *testing.T) {
 	var logs bytes.Buffer
 	starter := &fakeStarter{}
 	h := testHandler(starter)
-	h.Logger = logctx.NewJSONLogger(&logs)
+	h.Logger = logctx.New(&logs, "webhook")
 	h.Store = &recordingStore{objects: map[string][]byte{}}
 	h.Deployment = testDeployment
 	d := reviewsettings.Empty()
@@ -566,7 +567,7 @@ func TestUnscreenedServiceErrorCodeIsNotLogged(t *testing.T) {
 	var logs bytes.Buffer
 	starter := &fakeStarter{err: &smithy.GenericAPIError{Code: "bad code\n<x>", Message: "raw-service-text"}}
 	h := testHandler(starter)
-	h.Logger = logctx.NewJSONLogger(&logs)
+	h.Logger = logctx.New(&logs, "webhook")
 	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
 	if err != nil || out.StatusCode != 503 {
 		t.Fatalf("response=%+v err=%v", out, err)
@@ -782,4 +783,15 @@ func TestStoreRejectionIsNotAcknowledged(t *testing.T) {
 	if decision["decision"] != "failed" || decision["reason"] != reason || decision["operation"] != "store_execution_input" || decision["error_code"] != "unavailable" || decision["detail"] != "execution input could not be stored" {
 		t.Fatalf("decision = %v", decision)
 	}
+}
+
+func invokeDelivery(t *testing.T, ctx context.Context, h Handler, request events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
+	t.Helper()
+	raw, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.Handle), request)
+	var out events.LambdaFunctionURLResponse
+	if err != nil {
+		return out, err
+	}
+	err = json.Unmarshal(raw, &out)
+	return out, err
 }

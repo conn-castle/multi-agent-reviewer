@@ -19,7 +19,7 @@ import (
 )
 
 func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
-	defer describeStage("finalize", raw, &outcome, &retErr)
+	defer func() { describeStage(ctx, "finalize", raw, &outcome, &retErr) }()
 	host = host.defaults()
 	ctx = telemetry.Local(ctx, "finalize", stageRunID(raw))
 	phase := telemetry.Start(ctx, "decode_request")
@@ -28,6 +28,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	if err != nil {
 		return finalizerFailed("decode_request", err)
 	}
+	fromStoredInput := req.StoredInput != nil
 	if req.SkipGitHub {
 		defer func() { outcome.Publication = "skipped_fixture" }()
 	}
@@ -46,6 +47,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	if err != nil {
 		return finalizerFailed("hydrate_input", err)
 	}
+	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
 	phase = telemetry.Start(ctx, "initialize_durable_timing")
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/finalization/timing")
 	phase(err)
@@ -54,7 +56,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 		out.DiagnosticsIncomplete = true
 		return out, failed
 	}
-	defer finishStageTrace(&outcome, &retErr, trace)
+	defer finishStageTrace(ctx, &outcome, &retErr, trace)
 	phase = telemetry.Start(ctx, "resolve_finalization_artifacts")
 	finalReq, err := RequestFromExactKeys(ctx, store, req)
 	phase(err)

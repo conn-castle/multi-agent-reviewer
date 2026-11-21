@@ -338,7 +338,7 @@ func TestEvidenceGapRecordCarriesBranchIdentity(t *testing.T) {
 			continue
 		}
 		found = true
-		for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "reviewer_id": "grok-fast", "attempt_id": "providerattempt1", "normalization_attempt_id": "normalattempt001", "operation": "extract", "provider": "codex"} {
+		for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "reviewer_id": "grok-fast", "provider_attempt_id": "providerattempt1", "normalization_attempt_id": "normalattempt001", "operation": "extract", "provider": "codex"} {
 			if record[key] != want {
 				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 			}
@@ -363,9 +363,9 @@ func (deniedEvidenceStore) PutImmutable(ctx context.Context, _, key string, _ io
 func TestEvidenceUploadFailuresCarryCallerAndBranchCorrelation(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "reviewer"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx := logctx.With(context.Background(), "stage", "review", "lambda_request_id", "req-1")
+	ctx := logctx.With(context.Background(), "lambda_request_id", "req-1")
 	ref := &EvidenceReference{}
 	cfg := &EvidenceConfig{Store: deniedEvidenceStore{}, Bucket: "mar-test", Prefix: "runs/abcdefghijklmnop/providers/codex/review/providerattempt1/evidence/native", Provider: Codex, Operation: "review", Result: ref,
 		RunID: "abcdefghijklmnop", ReviewerID: "codex", AttemptID: "providerattempt1"}
@@ -382,7 +382,7 @@ func TestEvidenceUploadFailuresCarryCallerAndBranchCorrelation(t *testing.T) {
 		}
 		key, _ := record["key"].(string)
 		operations = append(operations, filepath.Base(key))
-		for k, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "reviewer_id": "codex", "attempt_id": "providerattempt1", "provider": "codex", "stage": "review", "lambda_request_id": "req-1"} {
+		for k, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "reviewer_id": "codex", "provider_attempt_id": "providerattempt1", "provider": "codex", "lambda_request_id": "req-1"} {
 			if record[k] != want {
 				t.Fatalf("%s=%v want %v in %v", k, record[k], want, record)
 			}

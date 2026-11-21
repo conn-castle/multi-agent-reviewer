@@ -620,7 +620,7 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "install"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logs
 }

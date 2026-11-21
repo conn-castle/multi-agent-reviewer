@@ -17,6 +17,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -225,7 +226,7 @@ func TestInvalidAdmissionInputCannotBecomeLogCorrelation(t *testing.T) {
 		}
 	}
 	decision := onlyRecord(t, records(), "admission_decision")
-	if decision["reason"] != "decode_input_failed" || decision["run_id"] != "" || decision["repository"] != "" {
+	if decision["reason"] != "decode_input_failed" || decision["run_id"] != nil || decision["repository"] != "" {
 		t.Fatalf("invalid identity not rejected: %v", decision)
 	}
 }
@@ -235,7 +236,7 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 		t.Run(map[bool]string{false: "accepted", true: "timeout"}[fail], func(t *testing.T) {
 			var logs bytes.Buffer
 			previous := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			slog.SetDefault(logctx.New(&logs, "admission"))
 			t.Cleanup(func() { slog.SetDefault(previous) })
 			raw, _ := json.Marshal(admissionRequest())
 			host := Host{Store: &admissionStore{}, Progress: &admissionProgress{}, Mint: func(context.Context, string, string, bool) (string, error) {
@@ -250,7 +251,12 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 				return prepare.PullIdentity{RepositoryID: 42, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}, nil
 			}}
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "invocation-one"})
-			out, err := Admit(ctx, raw, host)
+			var out AdmissionResult
+			_, err := logctx.Lambda(func(ctx context.Context, event json.RawMessage) error {
+				var err error
+				out, err = Admit(ctx, event, host)
+				return err
+			}).Invoke(ctx, raw)
 			if (err != nil) != fail {
 				t.Fatal(out, err)
 			}

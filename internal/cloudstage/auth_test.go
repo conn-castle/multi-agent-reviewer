@@ -506,7 +506,7 @@ func captureAuthLogs(t *testing.T) func() []map[string]any {
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "cloudstage"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return func() []map[string]any {
 		var records []map[string]any
@@ -564,7 +564,7 @@ func TestAuthenticateFailureReportsClassifiedOutcomeAndErrorLog(t *testing.T) {
 	}
 	for key, value := range map[string]any{
 		"level": "ERROR", "msg": "provider_auth_progress", "provider": "grok", "attempt_id": "grokattempt00001",
-		"success": false, "deadline_exceeded": false, "stage": "auth", "status": "auth_failed",
+		"success": false, "deadline_exceeded": false, "status": "auth_failed",
 		"classification": "authentication_required", "phase": "auth-source", "message": "subscription auth source is absent",
 	} {
 		if finished[key] != value {

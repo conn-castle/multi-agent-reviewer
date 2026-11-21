@@ -16,10 +16,10 @@ import (
 )
 
 // Management records are JSON under the Lambda's default handler
-// (logctx.NewJSONLogger). msg is a stable event name, and every failure
+// (logctx.New). msg is a stable event name, and every failure
 // carries a stable reason so operators can tell problems apart. Records never
 // contain raw SDK or GitHub text, cookies, OAuth state or codes, or provider
-// responses. Request correlation (request_id, lambda_request_id and, once
+// responses. Request correlation (http_request_id, lambda_request_id and, once
 // signed in, actor_id) travels in the request context through logctx, so
 // records that dependencies log with that context carry it too.
 

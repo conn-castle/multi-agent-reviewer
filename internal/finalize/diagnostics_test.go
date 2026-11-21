@@ -234,7 +234,7 @@ func finalizationSummary(t *testing.T, run func(ctx context.Context)) map[string
 	t.Helper()
 	var logs bytes.Buffer
 	prior := slog.Default()
-	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	slog.SetDefault(logctx.New(&logs, "finalize"))
 	defer slog.SetDefault(prior)
 	run(telemetry.Local(context.Background(), "finalize", "abcdefghijklmnop"))
 	var summary map[string]any
@@ -269,7 +269,7 @@ func TestPublicationLookupFailureIsADatabaseFailure(t *testing.T) {
 	if !errors.As(err, &fe) || fe.Phase != "database" || fe.Message != "stored publication lookup failed" || !errors.Is(err, cause) {
 		t.Fatalf("err=%v", err)
 	}
-	if summary["level"] != "ERROR" || summary["phase"] != "database" || summary["sqlstate"] != "57014" || summary["run_id"] != fx.runID || summary["stage"] != "finalize" ||
+	if summary["level"] != "ERROR" || summary["phase"] != "database" || summary["sqlstate"] != "57014" || summary["run_id"] != fx.runID || summary["component"] != "finalize" || summary["stage"] != nil ||
 		!strings.Contains(summary["failure"].(string), "stored publication lookup failed") || strings.Contains(fmt.Sprint(summary), "PRIVATE_") {
 		t.Fatalf("summary=%v", summary)
 	}
