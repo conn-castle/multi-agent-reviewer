@@ -1,6 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const platformLogging = createRequire(import.meta.url)('../infrastructure/lib/platform-logging.json');
+
+function applyPlatformLogging(resources) {
+  for (const resource of Object.values(resources)) {
+    if (resource.Type === 'AWS::Lambda::Function') {
+      // The setup functions run Python, whose runtime turns an application log
+      // level into the root logger's level; the text format keeps today's output.
+      resource.Properties.LoggingConfig = {
+        ...resource.Properties.LoggingConfig,
+        ...platformLogging.pythonLambda,
+      };
+    } else if (resource.Type === 'AWS::StepFunctions::StateMachine') {
+      // A declared configuration is kept, and the packaging test, which
+      // requires the shared setting on every state machine, then fails.
+      resource.Properties.LoggingConfiguration ??= { ...platformLogging.stepFunctions };
+    }
+  }
+}
 
 export function browserStarter() {
   const asset = name => fs.readFileSync(new URL(`../internal/browserinstall/assets/${name}`, import.meta.url), 'utf8');
@@ -81,7 +101,7 @@ export function browserStarter() {
     return 'JOURNEY_CSS = ' + JSON.stringify(css) + '\nJOURNEY_LOGO = ' + JSON.stringify('data:image/svg+xml;base64,' + logo.toString('base64')) + '\n' + source;
   };
 
-  return {
+  const template = {
     AWSTemplateFormatVersion: '2010-09-09',
     Description: 'Install Multi-Agent Reviewer in your AWS account. Review the GitHub administrator and AWS permissions before creating this setup stack. Installation downloads use temporary private authorization.',
     Parameters: parameters,
@@ -185,6 +205,8 @@ export function browserStarter() {
     },
     Outputs:{Workflow:{Description:'View installation progress or recover setup in the MultiAgentReviewerInstaller workflow.',Value:sub('https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}')},ContinueSetup:{Description:'Open protected installation progress, wait or resume safely, and continue to GitHub when dashboard endpoints are verified. Controls ready does not mean MAR is installed. Setup access lasts 24 hours.',Value:get('Installation','SetupURL')},Builds:{Description:'View installation logs. Resume setup from your dashboard after correcting a failure.',Value:sub(`https://\${AWS::Region}.console.aws.amazon.com/codesuite/codebuild/projects/${installerName}/history?region=\${AWS::Region}`)}},
   };
+  applyPlatformLogging(template.Resources);
+  return template;
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const output=process.argv[2];if(!output)throw new Error('Supply a new output filename under .agent-layer/tmp');

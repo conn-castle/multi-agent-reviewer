@@ -4982,6 +4982,83 @@ test("log groups keep their documented retention", () => {
   }
 });
 
+test.each([false, true])(
+  "the application pins platform logging (canary: %s)",
+  (canary) => {
+    const template = canary ? synthCanary() : synth();
+    const groups = template.findResources("AWS::Logs::LogGroup");
+    expect(Object.keys(groups)).toHaveLength(48);
+    const logGroup = (construct: string) => {
+      const matches = Object.keys(groups).filter((id) =>
+        new RegExp(`^${construct}Logs[A-F0-9]{8}$`).test(id),
+      );
+      expect(matches).toHaveLength(1);
+      return { Ref: matches[0] };
+    };
+    const tasks = template.findResources("AWS::ECS::TaskDefinition");
+    expect(Object.keys(tasks)).toHaveLength(34);
+    for (const [id, task] of Object.entries(tasks)) {
+      const construct = id.replace(/[A-F0-9]{8}$/, "");
+      if (construct === "LifecycleSQL") {
+        expect(task.Properties.Family).toBe(
+          "multi-agent-reviewer-lifecycle-sql",
+        );
+      } else {
+        expect(task.Properties.Family).toMatch(
+          new RegExp(`^Test${construct}[A-F0-9]{8}$`),
+        );
+      }
+      expect(task.Properties.ContainerDefinitions.length).toBeGreaterThan(0);
+      for (const container of task.Properties.ContainerDefinitions) {
+        expect({
+          task: id,
+          container: container.Name,
+          logging: container.LogConfiguration,
+        }).toEqual({
+          task: id,
+          container: container.Name,
+          logging: {
+            LogDriver: "awslogs",
+            Options: {
+              "awslogs-group": logGroup(construct),
+              "awslogs-region": "us-east-1",
+              "awslogs-stream-prefix": construct.toLowerCase(),
+              mode: "non-blocking",
+              "max-buffer-size": "10485760b",
+            },
+          },
+        });
+      }
+    }
+    const functions = template.findResources("AWS::Lambda::Function");
+    expect(Object.keys(functions)).toHaveLength(13);
+    for (const [id, fn] of Object.entries(functions)) {
+      // MAR's Go images; Python functions must not get the JSON profile.
+      expect(fn.Properties.PackageType).toBe("Image");
+      expect(fn.Properties.Runtime).toBeUndefined();
+      expect(fn.Properties.LoggingConfig).toEqual({
+        LogFormat: "JSON",
+        ApplicationLogLevel: "DEBUG",
+        SystemLogLevel: "INFO",
+        LogGroup: logGroup(id.replace(/[A-F0-9]{8}$/, "")),
+      });
+    }
+    const machines = template.findResources("AWS::StepFunctions::StateMachine");
+    const roles = template.findResources("AWS::IAM::Role");
+    expect(Object.keys(machines)).toHaveLength(canary ? 9 : 8);
+    for (const machine of Object.values(machines)) {
+      expect(machine.Properties.LoggingConfiguration).toEqual({
+        Level: "OFF",
+        IncludeExecutionData: false,
+      });
+      const roleId = machine.Properties.RoleArn["Fn::GetAtt"][0];
+      expect(
+        JSON.stringify([roles[roleId], ...statementsForRole(template, roleId)]),
+      ).not.toMatch(/"logs:/i);
+    }
+  },
+);
+
 test("management outputs and the S3 gateway endpoint match their consumers", () => {
   const template = synth();
   const parameter = Object.values(

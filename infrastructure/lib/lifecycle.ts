@@ -11,6 +11,8 @@ import * as codebuild from "aws-cdk-lib/aws-codebuild";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as ssm from "aws-cdk-lib/aws-ssm";
+import { applyPlatformLogging } from "./platform-logging";
+import platformLogging from "./platform-logging.json";
 
 // The update system: the update page, the six-step workflow and the pre-update
 // backup vault. Updates change this stack last, with the same change-set rules.
@@ -19,6 +21,7 @@ export class LifecycleStack extends cdk.Stack {
     super(app, "MultiAgentReviewerLifecycle", {
       synthesizer: new cdk.BootstraplessSynthesizer(),
     });
+    applyPlatformLogging(this);
     const repository = new cdk.CfnParameter(this, "ImageRepositoryName", {
       type: "String",
       minLength: 1,
@@ -127,6 +130,9 @@ export class LifecycleStack extends cdk.Stack {
       MAR_AWS_ACCOUNT: this.account,
       MAR_CATALOG_URL: catalogURL.valueAsString,
     };
+    const logging = Object.entries(platformLogging.goLambda)
+      .map(([name, value]) => `${name}=${value}`)
+      .join(" ");
     const fn = (id: string, mode: string, seconds: number) => {
       const role = new iam.Role(this, `${id}Role`, {
         assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
@@ -153,11 +159,11 @@ export class LifecycleStack extends cdk.Stack {
       table.grantReadWriteData(role);
       key.grantEncryptDecrypt(role);
       f.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
-      // The digest in the description publishes a new version whenever an
-      // update changes the controller image, and the alias then moves to it.
+      // Published versions snapshot logging settings. Changing Description
+      // replaces the version when the digest or any logging setting changes.
       const version = new lambda.CfnVersion(this, `${id}InitialVersion`, {
         functionName: f.ref,
-        description: `Lifecycle controller ${digest.valueAsString}`,
+        description: `Lifecycle controller ${digest.valueAsString} (${logging})`,
       });
       version.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
       const active = new lambda.CfnAlias(this, `${id}Active`, {

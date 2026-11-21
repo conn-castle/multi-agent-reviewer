@@ -19,6 +19,7 @@ import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import { Construct } from "constructs";
+import { applyPlatformLogging } from "./platform-logging";
 
 export const DROPPED_CAPABILITIES = [
   "AUDIT_WRITE",
@@ -183,6 +184,7 @@ function githubIdString(id: number): string {
 export class ReviewerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ReviewerStackProps) {
     super(scope, id, props);
+    applyPlatformLogging(this);
     const catalogURL = new cdk.CfnParameter(this, "CatalogURL", {
       type: "String",
       minLength: 1,
@@ -2990,6 +2992,15 @@ interface ProviderOpts {
   authHandoff?: boolean;
 }
 
+function taskLogDriver(id: string, logGroup: logs.ILogGroup): ecs.LogDriver {
+  return ecs.LogDrivers.awsLogs({
+    logGroup,
+    streamPrefix: id.toLowerCase(),
+    mode: ecs.AwsLogDriverMode.NON_BLOCKING,
+    maxBufferSize: cdk.Size.mebibytes(10),
+  });
+}
+
 function trustedStage(
   scope: Construct,
   id: string,
@@ -3036,10 +3047,7 @@ function trustedStage(
   const container = task.addContainer("host", {
     image: opts.image,
     command: opts.command,
-    logging: ecs.LogDrivers.awsLogs({
-      logGroup,
-      streamPrefix: id.toLowerCase(),
-    }),
+    logging: taskLogDriver(id, logGroup),
     environment,
     secrets,
     linuxParameters: linux,
@@ -3134,10 +3142,7 @@ function providerStage(
       MAR_TASK_TYPE: id,
       ...(opts.stageAgent ? { MAR_STAGE_AGENT: opts.stageAgent } : {}),
     },
-    logging: ecs.LogDrivers.awsLogs({
-      logGroup,
-      streamPrefix: id.toLowerCase(),
-    }),
+    logging: taskLogDriver(id, logGroup),
     secrets,
     linuxParameters: linux,
     readonlyRootFilesystem: true,

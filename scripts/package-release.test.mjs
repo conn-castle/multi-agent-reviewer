@@ -322,6 +322,39 @@ test("packages browser metadata and matching checksums without public CLI archiv
 });
 
 
+test("the generated setup template pins platform logging", () => {
+  const { Resources } = browserStarter();
+  const byType = type => Object.entries(Resources).filter(([, r]) => r.Type === type);
+
+  assert.deepEqual(byType("AWS::ECS::TaskDefinition"), []);
+  assert.deepEqual(byType("AWS::Logs::LogGroup"), []);
+  const functions = byType("AWS::Lambda::Function");
+  assert.deepEqual(functions.map(([id]) => id).sort(), [
+    "ControlTask", "Progress", "Starter", "StatusReporter",
+  ]);
+  for (const [id, fn] of functions) {
+    // Today's text output, pinned: under JSON with a level, the Python runtime
+    // would open the root logger to the AWS SDK's debug records.
+    assert.match(fn.Properties.Runtime, /^python/, id);
+    assert.deepEqual(fn.Properties.LoggingConfig, { LogFormat: "Text" }, id);
+    const roleId = fn.Properties.Role["Fn::GetAtt"][0];
+    assert.ok(Resources[roleId].Properties.ManagedPolicyArns.some(
+      arn => arn["Fn::Sub"].endsWith("/AWSLambdaBasicExecutionRole"),
+    ), id);
+  }
+
+  const machines = byType("AWS::StepFunctions::StateMachine");
+  assert.deepEqual(machines.map(([id]) => id), ["InstallWorkflow"]);
+  for (const [id, machine] of machines) {
+    assert.deepEqual(machine.Properties.LoggingConfiguration, {
+      Level: "OFF",
+      IncludeExecutionData: false,
+    }, id);
+    const roleId = machine.Properties.RoleArn["Fn::GetAtt"][0];
+    assert.doesNotMatch(JSON.stringify(Resources[roleId]), /"logs:/i);
+  }
+});
+
 test("starter can deploy native tasks and a first failed install does not reserve its fixed project forever",()=>{
  const template=browserStarter();
  for(const key of ["InstallerProject","InstallerRole"])assert.equal(template.Resources[key].DeletionPolicy,"RetainExceptOnCreate");

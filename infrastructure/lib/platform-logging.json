@@ -1,0 +1,14 @@
+{
+  "goLambda": {
+    "LogFormat": "JSON",
+    "ApplicationLogLevel": "DEBUG",
+    "SystemLogLevel": "INFO"
+  },
+  "pythonLambda": {
+    "LogFormat": "Text"
+  },
+  "stepFunctions": {
+    "Level": "OFF",
+    "IncludeExecutionData": false
+  }
+}

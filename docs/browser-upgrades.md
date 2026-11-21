@@ -220,13 +220,19 @@ waits for it as described above.
 
 The lifecycle stack is updated last, by the same workflow, with the release's
 lifecycle template. Its Lambda functions run the release's management image
-from the private repository, selected by the `ControllerDigest` parameter. A new
-digest publishes a new Lambda version and moves each function's `active` alias
-to it; the workflow and event rules call `active`, so the following steps run the
-new code. A running workflow keeps the definition it started with, so the new
-code must also serve the installed release's workflow: its steps, their
-inputs and outputs, and the waiter record in the lifecycle table stay
-compatible. The Check step confirms the lifecycle stack reached the release too.
+from the private repository, selected by the `ControllerDigest` parameter. A
+change to the digest or the Lambda logging settings publishes a new Lambda version
+and moves each function's `active` alias to it. The workflow and event rules
+call `active`, so the following steps use the new version. A running workflow
+keeps the definition it started with, so the new code must also serve the
+installed release's workflow: its steps, their inputs and outputs, and the
+waiter record in the lifecycle table stay compatible. The Check step confirms
+the lifecycle stack reached the release too.
+
+In CloudWatch, the lifecycle functions' system events use JSON once `active`
+serves a version with the new logging configuration. Older entries keep their
+original format. See [Lambda platform logs](review-evidence.md#lambda-platform-logs)
+for request IDs and examples of both formats.
 
 Every change set runs under the lifecycle stack's deployment role, and because
 that stack is updated last, the assets and application stacks change under the

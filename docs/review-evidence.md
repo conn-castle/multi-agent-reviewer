@@ -394,6 +394,16 @@ A review heartbeat also carries the screened `provider`, `reviewer_id` and
 A stage attaches `generation` after checking stored recovery input. A missing
 sequence or final heartbeat does not identify the cause of an exit.
 
+Task containers send their lines to CloudWatch Logs through the `awslogs` driver
+without blocking: lines wait in a 10 MiB buffer, so a slow CloudWatch Logs never
+stalls a review. If CloudWatch Logs cannot accept lines for long enough to fill
+the buffer, further lines are dropped without notice. A gap in a task's
+heartbeat `sequence` shows that a heartbeat was dropped, because the task
+advances the sequence with every heartbeat it writes. Other lines can be
+dropped with no such sign, between two delivered heartbeats or after the last
+one, including the lines about how the task ended. How often either happens
+awaits measurement on an installation.
+
 `part` names the active top-level stage timing span. Finalization's main work
 and normalization's durable-timing setup have no such span, so heartbeats name
 them `finalize` and `initialize_durable_timing` without adding timing records
@@ -650,6 +660,48 @@ not observed (for example DNS/TLS can be skipped on a reused connection).
 These fields never contain request headers, URLs, network addresses, credentials
 or response bodies. `artifact_upload_reconciled` and `operation_recovered` show
 successful recovery; exhausted/permanent failures stay explicit.
+
+### Lambda platform logs
+
+The application and update templates set their Lambda functions, which run
+MAR's Go images, to JSON logs with system level `INFO` and application level
+`DEBUG`. MAR's writer emits `INFO` and above, and Lambda assigns `INFO` to
+application output without a level, so the application level filters none of
+MAR's lines. The writer's own level is what limits them: a line below `INFO`
+would need the writer changed, not only this setting. The browser setup template's Python functions keep text logs with
+no level setting, as before: on the Python runtime an application level also
+sets the root logger's level, which would let the AWS SDK's debug records,
+including response bodies, into the logs.
+
+After deployment, look for AWS system events by their `type` and use `time` for
+the event timestamp. The AWS schema describes `platform.start` and
+`platform.report` with the invocation ID at `record.requestId`. The report's
+`record.metrics` can include `durationMs`, `billedDurationMs`,
+`memorySizeMB`, `maxMemoryUsedMB` and `initDurationMs`. At system level
+`INFO`, AWS assigns `platform.start` and a successful `platform.report` to
+`INFO`, and an event with a non-success status, and `platform.logsDropped`, to
+`WARN`, so they are written. A successful `platform.runtimeDone` is `DEBUG` and
+is not written.
+[Lambda system log format](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-logformat.html),
+[system log levels](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-log-level.html),
+[platform event schema](https://docs.aws.amazon.com/lambda/latest/dg/telemetry-schema-reference.html).
+
+A log group can hold both formats. Entries written before the change keep
+their text format, and output a function writes that is not JSON can stay
+text after it. For an older invocation, look for `START` and
+`REPORT RequestId: <id>` in text where JSON has `platform.start` and
+`type = "platform.report"` with `record.requestId = "<id>"`. AWS documents no
+JSON counterpart of the text `END` line. Within MAR's Go logs, use
+`lambda_request_id` for the same invocation. Still awaiting verification on a
+development installation: the exact CloudWatch events for invocation end and
+failures, including timeouts; whether `platform.report` carries
+`initDurationMs` where the text `REPORT` line showed an init duration; whether
+`platform.initStart` for MAR's image functions carries a runtime version, which
+AWS assigns to `INFO`, or none, which AWS assigns to `DEBUG` and is then not
+written; the stored fields on MAR's Go logs; and the framing of Go runtime
+text.
+
+### Reporting and recovery
 
 Extraction branch reporting is in **ExtractionStatusLogs**; serialized Check
 publication and other reporting are in **ReviewStatusLogs**. Pre-handler invocation

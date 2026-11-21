@@ -5,11 +5,13 @@ import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 
-const synthRelease = () => {
+const synthRelease = (resumeCanaryRepository?: string) => {
   const app = new cdk.App({
     context: JSON.parse(readFileSync(resolve(__dirname, "../cdk.json"), "utf8"))
       .context,
   });
+  if (resumeCanaryRepository)
+    app.node.setContext("resumeCanaryRepository", resumeCanaryRepository);
   const { assets, reviewer } = releaseStacks(app);
   return {
     assets: Template.fromStack(assets).toJSON(),
@@ -59,6 +61,23 @@ test("no release template contains null, which CloudFormation refuses", () => {
     expect({ name, nulls: nulls(template, "") }).toEqual({ name, nulls: [] });
 });
 
+function projectBootstrap(application: any) {
+  return JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { readFileSync } from "node:fs";
+const { bootstrapTemplate } = await import(process.argv[1]);
+process.stdout.write(JSON.stringify(bootstrapTemplate(JSON.parse(readFileSync(0, "utf8")))));`,
+        resolve(__dirname, "../../scripts/browser-bootstrap.mjs"),
+      ],
+      { input: JSON.stringify(application), encoding: "utf8", timeout: 30000 },
+    ),
+  );
+}
+
 test("release catalog defaults stay in CloudFormation and every deployed consumer uses its parameter", () => {
   const { application, lifecycle } = release();
   for (const t of [application, lifecycle])
@@ -86,23 +105,108 @@ test("release catalog defaults stay in CloudFormation and every deployed consume
   });
   // Exercise the same transformation used by release packaging, so bootstrap
   // accepts the override before completion starts using the management consumer.
-  const bootstrap = JSON.parse(
-    execFileSync(
-      process.execPath,
-      [
-        "--input-type=module",
-        "-e",
-        `import { readFileSync } from "node:fs";
-const { bootstrapTemplate } = await import(process.argv[1]);
-process.stdout.write(JSON.stringify(bootstrapTemplate(JSON.parse(readFileSync(0, "utf8")))));`,
-        resolve(__dirname, "../../scripts/browser-bootstrap.mjs"),
-      ],
-      { input: JSON.stringify(application), encoding: "utf8", timeout: 30000 },
-    ),
-  );
+  const bootstrap = projectBootstrap(application);
   expect(bootstrap.Parameters.CatalogURL).toEqual(
     application.Parameters.CatalogURL,
   );
+});
+
+test.each([false, true])(
+  "bootstrap retains both endpoint log configurations (canary: %s)",
+  (canary) => {
+    const { application } = canary ? synthRelease("acme/canary") : release();
+    const bootstrap = projectBootstrap(application);
+    const template = Template.fromJSON(bootstrap);
+    template.resourceCountIs("AWS::Lambda::Function", 2);
+    template.resourceCountIs("AWS::Logs::LogGroup", 2);
+    template.resourceCountIs("AWS::ECS::TaskDefinition", 0);
+    template.resourceCountIs("AWS::StepFunctions::StateMachine", 0);
+
+    const endpointFnIds = ["ManagementUrl", "WebhookUrl"].map((output) => {
+      const urlId = application.Outputs[output].Value["Fn::GetAtt"][0];
+      return application.Resources[urlId].Properties.TargetFunctionArn[
+        "Fn::GetAtt"
+      ][0];
+    });
+    const functions = template.findResources("AWS::Lambda::Function");
+    expect(Object.keys(functions).sort()).toEqual(endpointFnIds.sort());
+    for (const [id, resource] of Object.entries(functions)) {
+      const fullConfig = application.Resources[id].Properties.LoggingConfig;
+      expect(resource.Properties.PackageType).toBe("Image");
+      expect(resource.Properties.LoggingConfig).toEqual({
+        LogFormat: "JSON",
+        ApplicationLogLevel: "DEBUG",
+        SystemLogLevel: "INFO",
+        LogGroup: fullConfig.LogGroup,
+      });
+      expect(bootstrap.Resources[fullConfig.LogGroup.Ref]).toEqual(
+        application.Resources[fullConfig.LogGroup.Ref],
+      );
+      expect(bootstrap.Resources[fullConfig.LogGroup.Ref].Type).toBe(
+        "AWS::Logs::LogGroup",
+      );
+    }
+  },
+);
+
+test("the update stack pins function and state machine logging", () => {
+  const { assets, lifecycle } = release();
+  const update = Template.fromJSON(lifecycle);
+  update.resourceCountIs("AWS::ECS::TaskDefinition", 0);
+  update.resourceCountIs("AWS::Logs::LogGroup", 4);
+
+  const groups = Object.keys(update.findResources("AWS::Logs::LogGroup"));
+  const functions = update.findResources("AWS::Lambda::Function");
+  expect(Object.keys(functions).sort()).toEqual([
+    "ControlHTTP",
+    "Failure",
+    "PhaseWorker",
+    "Replay",
+  ]);
+  for (const [id, fn] of Object.entries(functions)) {
+    const groupIds = groups.filter((group) =>
+      new RegExp(`^${id}Logs[A-F0-9]{8}$`).test(group),
+    );
+    expect(groupIds).toHaveLength(1);
+    // MAR's Go image; a Python function must not get the JSON profile.
+    expect(fn.Properties.PackageType).toBe("Image");
+    expect(fn.Properties.Runtime).toBeUndefined();
+    expect(fn.Properties.LoggingConfig).toEqual({
+      LogFormat: "JSON",
+      ApplicationLogLevel: "DEBUG",
+      SystemLogLevel: "INFO",
+      LogGroup: { Ref: groupIds[0] },
+    });
+  }
+
+  const machines = update.findResources("AWS::StepFunctions::StateMachine");
+  expect(Object.keys(machines)).toEqual(["Workflow"]);
+  for (const machine of Object.values(machines)) {
+    expect(machine.Properties.LoggingConfiguration).toEqual({
+      Level: "OFF",
+      IncludeExecutionData: false,
+    });
+    const roleId = machine.Properties.RoleArn["Fn::GetAtt"][0];
+    expect(
+      JSON.stringify([
+        lifecycle.Resources[roleId],
+        ...policiesFor(lifecycle.Resources, roleId),
+      ]),
+    ).not.toMatch(/"logs:/i);
+  }
+
+  const assetsTemplate = Template.fromJSON(assets);
+  assetsTemplate.resourceCountIs("AWS::ECS::TaskDefinition", 0);
+  assetsTemplate.resourceCountIs("AWS::StepFunctions::StateMachine", 0);
+  assetsTemplate.resourceCountIs("AWS::Logs::LogGroup", 0);
+  // The CDK notification provider belongs to MarAssets, outside these stacks.
+  const [notification] = Object.values(
+    assetsTemplate.findResources("Custom::S3BucketNotifications"),
+  );
+  const handlerId = notification.Properties.ServiceToken["Fn::GetAtt"][0];
+  const helpers = assetsTemplate.findResources("AWS::Lambda::Function");
+  expect(Object.keys(helpers)).toEqual([handlerId]);
+  expect(helpers[handlerId].Properties.LoggingConfig).toBeUndefined();
 });
 
 test("update resources retain data and the update page has one URL", () => {
@@ -1642,6 +1746,45 @@ test("each controller image publishes a new version and moves the active alias t
     expect(JSON.stringify(resources[fn].Properties.Code)).toContain(
       "ControllerDigest",
     );
+  }
+});
+
+// A published version snapshots the function's configuration, logging
+// included, and CloudFormation replaces an AWS::Lambda::Version whose
+// Description changes ("Update requires: Replacement",
+// https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-lambda-version.html).
+// So every logging setting in the description publishes a new version when it
+// changes, even at an unchanged image digest, and the alias moves to it.
+test("every controller's logging settings are part of its active version's description", () => {
+  const resources = template().Resources;
+  const functions = Object.entries<any>(resources).filter(
+    ([, r]) => r.Type === "AWS::Lambda::Function",
+  );
+  expect(functions.map(([id]) => id).sort()).toEqual([
+    "ControlHTTP",
+    "Failure",
+    "PhaseWorker",
+    "Replay",
+  ]);
+  for (const [id, fn] of functions) {
+    const alias = resources[`${id}Active`];
+    expect(alias.Properties).toEqual({
+      Name: "active",
+      FunctionName: { Ref: id },
+      FunctionVersion: { "Fn::GetAtt": [`${id}InitialVersion`, "Version"] },
+    });
+    const version = resources[`${id}InitialVersion`];
+    expect(version.Type).toBe("AWS::Lambda::Version");
+    expect(version.Properties.FunctionName).toEqual({ Ref: id });
+    const { LogGroup, ...settings } = fn.Properties.LoggingConfig;
+    expect(LogGroup).toBeDefined();
+    expect(Object.keys(settings).length).toBeGreaterThan(0);
+    const description = JSON.stringify(version.Properties.Description);
+    for (const [name, value] of Object.entries(settings))
+      expect({ id, description }).toEqual({
+        id,
+        description: expect.stringContaining(`${name}=${value}`),
+      });
   }
 });
 
