@@ -758,11 +758,11 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/setup/owner" && r.PostForm.Get("retry") == "yes" && h.Start != nil {
 			if p.Active {
 				// A stale page offered Resume; show the running setup instead.
-				slog.InfoContext(r.Context(), "browser_setup_resume_skipped", "reason", "workflow_running", "phase", p.Progress.Phase)
+				slog.InfoContext(r.Context(), "browser_setup_resume_requested", "result", "skipped", "reason", "workflow_running", "phase", p.Progress.Phase)
 				http.Redirect(w, r, "/setup", 303)
 				return
 			}
-			slog.InfoContext(r.Context(), "browser_setup_resume_requested", "phase", p.Progress.Phase)
+			slog.InfoContext(r.Context(), "browser_setup_resume_requested", "result", "requested", "phase", p.Progress.Phase)
 			if err := h.Start(r.Context()); err != nil {
 				failed(err)
 				return

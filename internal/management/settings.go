@@ -170,10 +170,7 @@ func checkSettingsPost(ctx context.Context, w http.ResponseWriter, r *http.Reque
 func (h Handler) loadModelChoices(ctx context.Context, v *settingsView) {
 	v.options = reviewerOptionCatalog
 	if h.Catalog != nil {
-		views, catalogErr := h.Catalog.Views(ctx, false, false)
-		if catalogErr != nil {
-			slog.ErrorContext(ctx, "model_catalog_settings_unavailable", "reason", "catalog_unavailable")
-		}
+		views, _ := h.Catalog.Views(ctx, false, false)
 		v.Catalog = views
 		v.options = make(map[string]reviewerChoices)
 		for _, view := range views {

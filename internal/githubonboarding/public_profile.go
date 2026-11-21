@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -83,9 +84,20 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 		RequestID    string `json:"request_id"`
 	}
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, 16385))
-	if readErr != nil || len(body) > 16384 || json.Unmarshal(body, &profile) != nil {
+	var decodeErr error
+	if readErr == nil && len(body) <= 16384 {
+		decodeErr = json.Unmarshal(body, &profile)
+	}
+	if readErr != nil || len(body) > 16384 || decodeErr != nil {
 		if readErr != nil || response.StatusCode >= 500 {
-			slog.WarnContext(ctx, "browser_setup_public_profile_unavailable", "service_http_status", response.StatusCode)
+			reason, cause := "profile_response_invalid", decodeErr
+			switch {
+			case readErr != nil:
+				reason, cause = "profile_body_read_failed", readErr
+			case len(body) > 16384:
+				reason = "profile_response_too_large"
+			}
+			slog.WarnContext(ctx, "browser_setup_public_profile_failed", "service_http_status", response.StatusCode, "reason", reason, logctx.CauseOf(cause).Attr())
 			return management.User{}, recovery, errors.New("MAR public-profile lookup is temporarily unavailable. Retry shortly; AWS setup is retained")
 		}
 		return management.User{}, recovery, errors.New("MAR returned an invalid public profile; contact MAR support")

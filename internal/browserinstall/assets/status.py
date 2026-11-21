@@ -20,6 +20,7 @@ ACTIVE = {"starting", "verifying_administrator", "downloading", "installing", "c
 
 
 def deliver():
+    delivery_status = None
     try:
         # The schedule may fire before the private starter creates its records.
         if read("control") is None:
@@ -63,14 +64,12 @@ def deliver():
                 handoff = True
             status, response, _headers = vendor("status", report, key)
             if status != 200 or not isinstance(response.get("accepted"), bool):
-                # Do not print provider responses, credentials or arbitrary state.
-                print(json.dumps({"event": "installation_status_delivery_failed", "level": "ERROR", "service_http_status": status, "action": "Automatic retry is scheduled. If authorization remains rejected, renew download access through ContinueSetup; installation work is retained."}))
+                delivery_status = status
                 raise RuntimeError("Limited status delivery failed; automatic retry is scheduled")
             if response["accepted"] is not True:
                 # MAR already holds a newer sequence (an overlapping invocation
                 # or a newer phase). Nothing was stored for this snapshot: keep
                 # the receipt and schedule, and report the newest state next.
-                print(json.dumps({"event": "installation_status_superseded", "sequence": sequence}))
                 return {"status": "superseded", "fast": True}
             if not receipt or receipt["sequence"] < sequence:
                 write("status-delivery", {"release": c["release"], "sequence": sequence}, True)
@@ -90,7 +89,11 @@ def deliver():
         fast = state["phase"] in ACTIVE or awaiting_link
         return {"status": "complete" if state["phase"] == "complete" else "delivered", "fast": fast}
     except Exception as error:
-        print(json.dumps({"event": "installation_status_reporter_failed", "level": "ERROR", "error_type": type(error).__name__, "action": "Inspect the status reporter and retained progress; the next scheduled run retries delivery. Installation work is independent."}))
+        record = {"event": "installation_status_reporter_failed", "level": "ERROR", "error_type": type(error).__name__, "action": "Inspect the status reporter and retained progress; the next scheduled run retries delivery. Installation work is independent."}
+        if delivery_status is not None:
+            record["service_http_status"] = delivery_status
+            record["delivery_action"] = "Automatic retry is scheduled. If authorization remains rejected, renew download access through ContinueSetup; installation work is retained."
+        print(json.dumps(record))
         raise RuntimeError("Installation status could not be delivered; inspect the reporter logs. Existing installation work is retained.") from None
 
 

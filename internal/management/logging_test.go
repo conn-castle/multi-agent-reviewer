@@ -9,6 +9,7 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -364,11 +365,17 @@ func TestAccessRemovalAuditsOnlyActualRevocations(t *testing.T) {
 	owner := f.login(t)
 	token := csrf(t, f.request("GET", "/", nil, owner))
 	remove := url.Values{"csrf": {token}, "id": {"20"}}
-	if w := f.request("POST", "/access/remove", remove, owner); w.Code != 303 {
-		t.Fatalf("no-op remove status=%d", w.Code)
+	if w := f.invoke(t, "POST", "/access/remove", remove, owner); w.StatusCode != 303 || w.Headers["Location"] != "/" {
+		t.Fatalf("no-op remove: status=%d location=%q", w.StatusCode, w.Headers["Location"])
 	}
-	assertFields(t, logs.find("management_access_remove_noop", "grant_absent"), map[string]any{"level": "INFO", "actor_id": 10, "subject_id": 20})
+	noop := logs.find("management_access_remove_noop", "grant_absent")
+	assertFields(t, noop, correlated())
+	assertFields(t, noop, map[string]any{"level": "INFO", "actor_id": 10, "subject_id": 20})
+	logs.none("management_http_response")
 	logs.none("management_access_removed")
+	if grants := f.recordCount(grantsKey(f.config) + "/"); grants != 0 {
+		t.Fatalf("no-op remove left %d grants", grants)
+	}
 	if w := f.request("POST", "/access/add", url.Values{"csrf": {token}, "username": {"alice"}, "id": {"20"}}, owner); w.Code != 303 {
 		t.Fatal("grant failed")
 	}
@@ -376,6 +383,9 @@ func TestAccessRemovalAuditsOnlyActualRevocations(t *testing.T) {
 		t.Fatal("remove failed")
 	}
 	assertFields(t, logs.find("management_access_removed", ""), map[string]any{"level": "INFO", "actor_id": 10, "subject_id": 20})
+	if grants := f.recordCount(grantsKey(f.config) + "/"); grants != 0 {
+		t.Fatalf("revocation left %d grants", grants)
+	}
 }
 
 func TestConnectionOutcomesAreClassifiedAndCorrelated(t *testing.T) {
@@ -509,18 +519,22 @@ func TestSubmittedAuthorizationResponseIsLoggedWithoutTheCode(t *testing.T) {
 	}
 	assertFields(t, stored[0], correlated())
 	assertFields(t, stored[0], map[string]any{"actor_id": 10, "attempt_id": req.AttemptID})
-	// A repeated submit (double click) stores nothing and says so.
-	if out := f.invoke(t, "POST", "/connections/claude", form, cookie); out.StatusCode != 303 {
-		t.Fatalf("repeated respond status=%d", out.StatusCode)
+	// A repeated submit (double click) returns to the existing attempt without a write.
+	writes := cloud.writes
+	if out := f.invoke(t, "POST", "/connections/claude", form, cookie); out.StatusCode != 303 || out.Headers["Location"] != "/connections/claude" {
+		t.Fatalf("repeated respond: status=%d headers=%v", out.StatusCode, out.Headers)
 	}
-	noop := logs.find("connection_respond_noop", "response_already_submitted")
-	assertFields(t, noop, correlated())
-	assertFields(t, noop, map[string]any{"level": "INFO", "provider": "claude", "attempt_id": req.AttemptID, "actor_id": 10})
+	current, err := f.h.Connections.forProvider("claude").current(context.Background())
+	if err != nil || current.Connection == nil || current.Connection.ID != req.AttemptID || !current.Connection.Submitted || cloud.writes != writes {
+		t.Fatalf("repeated submit changed the attempt or handoff: %v, %v, writes %d -> %d", current.Connection, err, writes, cloud.writes)
+	}
+	logs.find("connection_response_submitted", "")
+	logs.none("connection_respond_noop")
+	logs.none("management_operation_failed")
 	logs.excludes("synthetic-authorization-code")
 }
 
-// raceStore records a concurrent submit's connection attempt first, so every
-// Create of a connection record loses the race.
+// raceStore simulates a conditional conflict on each connection record create.
 type raceStore struct{ *memoryStore }
 
 func (s raceStore) Create(ctx context.Context, pk, sk string, r Record) error {
@@ -536,7 +550,7 @@ func (s submitRaceStore) Replace(context.Context, string, string, Record, Record
 	return ErrExists
 }
 
-func TestSubmittedResponseRaceIsLogged(t *testing.T) {
+func TestSubmittedResponseRaceRetainsHandoffAndRedirect(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	f.h.Connections.Machines = map[string]string{"claude": "arn:aws:states:us-east-1:123456789012:stateMachine:claude"}
 	cookie := f.login(t)
@@ -554,27 +568,35 @@ func TestSubmittedResponseRaceIsLogged(t *testing.T) {
 	f.h.Connections.Store = submitRaceStore{f.store}
 	logs := captureLogs(t)
 	form := url.Values{"csrf": {token}, "action": {"respond"}, "attempt": {req.AttemptID}, "response": {"synthetic-authorization-code"}}
-	if out := f.request("POST", "/connections/claude", form, cookie); out.Code != 303 {
-		t.Fatalf("respond status=%d", out.Code)
+	if out := f.request("POST", "/connections/claude", form, cookie); out.Code != 303 || out.Header().Get("Location") != "/connections/claude" {
+		t.Fatalf("respond: status=%d location=%q", out.Code, out.Header().Get("Location"))
 	}
-	assertFields(t, logs.find("connection_respond_noop", "submit_race_lost"), map[string]any{"provider": "claude", "attempt_id": req.AttemptID, "level": "INFO"})
+	assertFields(t, logs.find("connection_response_submitted", ""), map[string]any{"provider": "claude", "attempt_id": req.AttemptID, "level": "INFO"})
+	current, err := f.h.Connections.forProvider("claude").current(context.Background())
+	if err != nil || current.Connection == nil || current.Connection.ID != req.AttemptID || current.Connection.Submitted || cloud.values[req.ResponseParameter] == "" {
+		t.Fatalf("CAS loser did not retain the attempt and stored handoff: %v, %v", current.Connection, err)
+	}
+	logs.none("connection_respond_noop")
+	logs.none("management_operation_failed")
 	logs.excludes("synthetic-authorization-code")
 }
 
-func TestBenignConnectionStartNoopsAreLogged(t *testing.T) {
+func TestBenignConnectionStartNoopsKeepExistingState(t *testing.T) {
 	t.Run("execution already started", func(t *testing.T) {
 		f, cloud := connectionFixture(t)
 		cookie := f.login(t)
 		token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
 		cloud.startExists = true
 		logs := captureLogs(t)
-		if out := f.invoke(t, "POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); out.StatusCode != 303 {
-			t.Fatalf("start status=%d", out.StatusCode)
+		if out := f.invoke(t, "POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); out.StatusCode != 303 || out.Headers["Location"] != "/connections/codex" {
+			t.Fatalf("start: status=%d headers=%v", out.StatusCode, out.Headers)
 		}
-		r := logs.find("connection_start_noop", "execution_already_exists")
-		assertFields(t, r, correlated())
-		assertFields(t, r, map[string]any{"level": "INFO", "provider": "codex", "attempt_id": currentAttempt(t, f).ID, "actor_id": 10})
+		if attempt := currentAttempt(t, f); len(cloud.starts) != 1 || aws.ToString(cloud.starts[0].Name) != attempt.ID {
+			t.Fatal("start did not submit the saved attempt exactly once")
+		}
+		logs.none("connection_start_noop")
 		logs.none("connection_started")
+		logs.none("management_operation_failed")
 	})
 	t.Run("concurrent submit recorded first", func(t *testing.T) {
 		f, cloud := connectionFixture(t)
@@ -582,17 +604,15 @@ func TestBenignConnectionStartNoopsAreLogged(t *testing.T) {
 		cookie := f.login(t)
 		token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
 		logs := captureLogs(t)
-		if out := f.invoke(t, "POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); out.StatusCode != 303 {
-			t.Fatalf("start status=%d", out.StatusCode)
+		if out := f.invoke(t, "POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); out.StatusCode != 303 || out.Headers["Location"] != "/connections/codex" {
+			t.Fatalf("start: status=%d headers=%v", out.StatusCode, out.Headers)
 		}
-		r := logs.find("connection_start_noop", "start_race_lost")
-		assertFields(t, r, map[string]any{"level": "INFO", "provider": "codex", "actor_id": 10})
-		if id, _ := r["attempt_id"].(string); id == "" {
-			t.Fatalf("losing attempt not named: %v", r)
+		if len(cloud.starts) != 0 || f.recordCount("connection:codex/") != 0 {
+			t.Fatal("the losing attempt was recorded or started")
 		}
-		if len(cloud.starts) != 0 {
-			t.Fatal("the losing attempt was started")
-		}
+		logs.none("connection_start_noop")
+		logs.none("connection_started")
+		logs.none("management_operation_failed")
 	})
 }
 
@@ -904,23 +924,26 @@ func TestSettingsClientOutcomesAreLoggedAsRejections(t *testing.T) {
 	logs.excludes("--submitted-invalid", "not-a-revision", token)
 }
 
-func TestStaleConnectionStartRedirectsAndIsLogged(t *testing.T) {
+func TestStaleOrUnofferedConnectionStartRedirectsToCurrentAttempt(t *testing.T) {
 	logs := captureLogs(t)
-	f, _ := connectionFixture(t)
+	f, cloud := connectionFixture(t)
 	cookie := f.login(t)
 	token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
 	if w := f.request("POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); w.Code != 303 {
 		t.Fatalf("start status=%d", w.Code)
 	}
 	a := currentAttempt(t, f)
-	// A second tab still showing "start" (no attempt) submits after the first.
-	if w := f.request("POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); w.Code != 303 || w.Header().Get("Location") != "/connections/codex" {
-		t.Fatalf("stale start: %d %s", w.Code, w.Header().Get("Location"))
+	// A second tab can submit an old form or the current attempt while it runs.
+	for _, attempt := range []string{"", a.ID} {
+		if w := f.request("POST", "/connections/codex", url.Values{"csrf": {token}, "attempt": {attempt}}, cookie); w.Code != 303 || w.Header().Get("Location") != "/connections/codex" {
+			t.Fatalf("no-op start: %d %s", w.Code, w.Header().Get("Location"))
+		}
+		if currentAttempt(t, f).ID != a.ID || len(cloud.starts) != 1 {
+			t.Fatal("no-op start replaced the current attempt or launched another execution")
+		}
 	}
-	if currentAttempt(t, f).ID != a.ID {
-		t.Fatal("stale start replaced the current attempt")
-	}
-	assertFields(t, logs.find("connection_start_noop", "attempt_stale"), map[string]any{"level": "INFO", "provider": "codex", "attempt_id": a.ID, "actor_id": 10})
+	logs.find("connection_started", "")
+	logs.none("connection_start_noop")
 	logs.none("management_request_rejected")
 }
 
@@ -1016,19 +1039,78 @@ func TestProviderReadinessGradesTransientAndPermissionFailures(t *testing.T) {
 	}
 }
 
-// A management page served before browser GitHub setup is setup in progress:
-// one correlated INFO record, never an ERROR.
 func TestLockedPageLogsSetupIncomplete(t *testing.T) {
-	f := newFixture(t)
-	f.h.Config = func(context.Context) (Config, error) { return Config{}, ErrMissing }
-	logs := captureLogs(t)
-	if out := f.invoke(t, "GET", "/", nil); out.StatusCode != 503 || !strings.Contains(out.Body, "installation is locked") {
-		t.Fatalf("locked page: %d", out.StatusCode)
+	for _, path := range []string{"/", "/settings"} {
+		t.Run(path, func(t *testing.T) {
+			f := newFixture(t)
+			f.h.Config = func(context.Context) (Config, error) { return Config{}, ErrMissing }
+			logs := captureLogs(t)
+			if out := f.invoke(t, "GET", path, nil); out.StatusCode != 503 || !strings.Contains(out.Body, "installation is locked") {
+				t.Fatalf("locked page: %d", out.StatusCode)
+			}
+			r := logs.find("management_setup_incomplete", "config_missing")
+			assertFields(t, r, correlated())
+			assertFields(t, r, map[string]any{"level": "INFO", "response_status": 503})
+			if path == "/" {
+				r := logs.find("management_http_response", "")
+				assertFields(t, r, correlated())
+				assertFields(t, r, map[string]any{"level": "INFO", "route": "workspace", "method": "GET", "response_status": 503, "redirected": false})
+			} else {
+				logs.none("management_http_response")
+			}
+			logs.none("management_operation_failed")
+		})
 	}
-	r := logs.find("management_setup_incomplete", "config_missing")
-	assertFields(t, r, correlated())
-	assertFields(t, r, map[string]any{"level": "INFO", "response_status": 503})
-	logs.none("management_operation_failed")
+}
+
+type failingResponseWriter struct {
+	*httptest.ResponseRecorder
+	attempted bytes.Buffer
+}
+
+func (w *failingResponseWriter) Write(p []byte) (int, error) {
+	_, _ = w.attempted.Write(p)
+	return 0, errors.New("private response write failure")
+}
+
+func TestWorkspaceTemplateFailureLogsPageAndCause(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		page       any
+		actor      any
+		status     int
+		legacyMsg  string
+	}{
+		{"workspace-sign-in", "/", "workspace-sign-in", nil, 200, "workspace_sign_in_render_failed"},
+		{"workspace-shell", "/", "workspace-shell", 10, 200, "workspace_page_render_failed"},
+		{"failure page", "/missing", "general", 10, 404, ""},
+		{"bootstrap", "/", "bootstrap", nil, 200, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.h.Bootstrap = tc.name == "bootstrap"
+			r := httptest.NewRequest("GET", f.config.Origin+tc.path, nil)
+			if tc.actor != nil {
+				r.AddCookie(f.login(t))
+			}
+			r = r.WithContext(logctx.With(r.Context(), logctx.HTTPRequestID, testRequestID))
+			w := &failingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+			logs := captureLogs(t)
+			f.h.ServeHTTP(w, r)
+			if w.Code != tc.status || w.Result().Header.Get("Content-Type") != "text/html; charset=utf-8" || w.attempted.Len() == 0 {
+				t.Fatalf("render response: status=%d headers=%v attempted bytes=%d", w.Code, w.Result().Header, w.attempted.Len())
+			}
+			record := logs.find("management_page_render_failed", "")
+			assertFields(t, record, map[string]any{"level": "ERROR", "reason": "template_execution_failed", "page": tc.page, "response_status": tc.status, "http_request_id": testRequestID, "actor_id": tc.actor})
+			if got := fmt.Sprint(record["error_types"]); got != "[*errors.errorString]" {
+				t.Fatalf("render cause = %s", got)
+			}
+			if tc.legacyMsg != "" {
+				logs.none(tc.legacyMsg)
+			}
+			logs.excludes("private response write failure")
+		})
+	}
 }
 
 // A verified installation whose repository list is not usable logs its own

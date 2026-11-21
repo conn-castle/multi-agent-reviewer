@@ -78,7 +78,7 @@ func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, 
 		}
 		switch execution.Status {
 		case types.ExecutionStatusRunning, types.ExecutionStatusSucceeded:
-			slog.InfoContext(ctx, "browser_setup_workflow_reused", "phase", phase, "execution_arn", saved.ID, "workflow_status", string(execution.Status))
+			slog.InfoContext(ctx, "browser_setup_workflow_started", "phase", phase, "execution_arn", saved.ID, "reused", true, "workflow_status", string(execution.Status))
 			return nil
 		case types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
 		default:
@@ -123,7 +123,7 @@ func submitBuild(ctx context.Context, client BrowserBuilds, machine string, reco
 	if response == nil || aws.ToString(response.ExecutionArn) != saved.ID {
 		return fail("setup_start_unconfirmed", "AWS did not confirm the intended installation execution. Retry this same step", nil)
 	}
-	slog.InfoContext(ctx, "browser_setup_workflow_started", "phase", saved.Phase, "execution_arn", saved.ID)
+	slog.InfoContext(ctx, "browser_setup_workflow_started", "phase", saved.Phase, "execution_arn", saved.ID, "reused", false)
 	return nil
 }
 

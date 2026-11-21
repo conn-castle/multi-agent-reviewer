@@ -4,13 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"fmt"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 type catalogMemory struct {
@@ -183,6 +189,56 @@ func TestCatalogImageReadFailureRetainsEveryProvidersCachedChoices(t *testing.T)
 		}
 	}
 }
+
+func TestCatalogResponseWriteFailureUsesWorkspaceLog(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		status        int
+		imagesErr     error
+	}{
+		{"readable catalog", "Model choices are refreshed automatically each day.", 200, nil},
+		{"unavailable images", "Deployment model metadata could not be read. Previous choices are retained; retry shortly.", 503, errors.New("private image dependency failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, cloud := connectionFixture(t)
+			store := addCatalog(f, cloud)
+			var providers []string
+			for _, provider := range reviewsettings.Providers {
+				store.rows[provider] = modelcatalog.Catalog{Updated: 1, Choices: modelcatalog.Choices{Models: []string{provider + "-cached"}, Efforts: []string{"high"}}}
+				providers = append(providers, fmt.Sprintf(`{"provider":%q,"models":[%q],"efforts":["high"],"updated":1,"refreshing":false,"message":%q,"failed":%t}`, provider, provider+"-cached", tc.message, tc.status == 503))
+			}
+			f.h.Catalog.Images = func(context.Context) (map[string]string, error) { return nil, tc.imagesErr }
+			cookie := f.login(t)
+			r := httptest.NewRequest("GET", f.config.Origin+"/settings/models", nil)
+			r.AddCookie(cookie)
+			r = r.WithContext(logctx.With(r.Context(), logctx.HTTPRequestID, testRequestID))
+			w := &failingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+			logs := captureLogs(t)
+			f.h.ServeHTTP(w, r)
+			wantBody := "{\"providers\":[" + strings.Join(providers, ",") + "]}\n"
+			if w.Code != tc.status || w.Result().Header.Get("Content-Type") != "application/json" || w.attempted.String() != wantBody {
+				t.Fatalf("catalog response: status=%d headers=%v attempted=%s", w.Code, w.Result().Header, w.attempted.String())
+			}
+			record := logs.find("workspace_response_failed", "")
+			assertFields(t, record, map[string]any{"level": "ERROR", "reason": "response_write_failed", "route": "model_catalog", "http_request_id": testRequestID, "actor_id": 10})
+			if got := fmt.Sprint(record["error_types"]); got != "[*errors.errorString]" {
+				t.Fatalf("write cause = %s", got)
+			}
+			logs.none("model_catalog_response_failed")
+			if tc.imagesErr != nil {
+				record := logs.find("model_catalog_request_failed", "")
+				assertFields(t, record, map[string]any{"level": "ERROR", "reason": "catalog_unavailable", "http_request_id": testRequestID})
+				if got := fmt.Sprint(record["error_types"]); got != "[*errors.errorString]" {
+					t.Fatalf("images cause = %s", got)
+				}
+			} else {
+				logs.none("model_catalog_request_failed")
+			}
+			logs.excludes("private response write failure", "private image dependency failure")
+		})
+	}
+}
+
 func TestCatalogStartResponseLossRetriesExactInputAndCachedChoicesSurvive(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	store := addCatalog(f, cloud)
@@ -318,5 +374,85 @@ func TestOldImageClaimDoesNotLeaveFalseRefreshingMessage(t *testing.T) {
 	views, err := f.h.Catalog.Views(context.Background(), false, false)
 	if err != nil || views[0].Refreshing || !views[0].Failed || strings.Contains(views[0].Message, "Refreshing") || !strings.Contains(views[0].Message, "Use Refresh models") {
 		t.Fatal(views, err)
+	}
+}
+
+// A request the models endpoint rejects before reading the catalog is logged
+// under the endpoint's route: a signed-in POST to the read path, and any
+// request when the deployment has no catalog.
+func TestModelChoicesRejectionNamesItsRoute(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	addCatalog(f, cloud)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
+	logs := captureLogs(t)
+	if w := f.request("POST", "/settings/models", url.Values{"csrf": {token}}, cookie); w.Code != 405 {
+		t.Fatalf("status %d", w.Code)
+	}
+	assertFields(t, logs.find("management_request_rejected", "method_not_allowed"), map[string]any{"route": "model_catalog", "response_status": 405})
+	f.h.Catalog = nil
+	if w := f.request("GET", "/settings/models", nil, cookie); w.Code != 503 {
+		t.Fatalf("status %d", w.Code)
+	}
+	assertFields(t, logs.find("management_request_rejected", "model_catalog_unconfigured"), map[string]any{"route": "model_catalog", "response_status": 503})
+}
+
+// Every caller of Views gets one ERROR record per failure: the deployment-wide
+// image failure without a provider, and each unreadable provider cache under
+// its provider, so a second failure keeps its own cause.
+func TestCatalogFailuresAreEachLoggedOnceForEveryCaller(t *testing.T) {
+	for _, caller := range []string{"/settings", "/settings/models", "/api/workspace", "catalog_refresh"} {
+		t.Run(caller, func(t *testing.T) {
+			f, cloud := connectionFixture(t)
+			f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
+			store := addCatalog(f, cloud)
+			f.h.Catalog.Store = catalogWithUnreadableProvider{store, "grok"}
+			failure := &smithy.GenericAPIError{Code: "ImagesUnavailable", Message: "private catalog dependency text"}
+			f.h.Catalog.Images = func(context.Context) (map[string]string, error) { return nil, failure }
+			cookie := f.login(t)
+			logs := captureLogs(t)
+			switch caller {
+			case "catalog_refresh":
+				if _, err := logctxtest.Invoke(t, context.Background(), logctx.Lambda(Invocation(f.h)), map[string]string{"operation": "catalog_refresh"}); !errors.Is(err, failure) {
+					t.Fatalf("refresh error = %v", err)
+				}
+				logs.none("invocation_failed")
+			case "/settings/models":
+				if w := f.request("GET", caller, nil, cookie); w.Code != 503 {
+					t.Fatalf("status %d", w.Code)
+				}
+			default:
+				if w := f.request("GET", caller, nil, cookie); w.Code != 200 {
+					t.Fatalf("status %d", w.Code)
+				}
+			}
+			var records []map[string]any
+			for _, record := range logs.all() {
+				if record["level"] == "ERROR" {
+					records = append(records, record)
+				}
+			}
+			if len(records) != 2 {
+				t.Fatalf("want two ERROR records, got %v", records)
+			}
+			for i, want := range []map[string]any{
+				{"msg": "model_catalog_request_failed", "reason": "catalog_unavailable", "error_code": "ImagesUnavailable"},
+				{"msg": "model_catalog_request_failed", "reason": "catalog_unavailable", "error_code": "CatalogReadFailed", "provider": "grok"},
+			} {
+				if caller == "/settings/models" {
+					// The endpoint's own route names its catalog failures.
+					want["route"] = "model_catalog"
+				}
+				assertFields(t, records[i], want)
+				if got := fmt.Sprint(records[i]["error_types"]); got != "[*smithy.GenericAPIError]" {
+					t.Fatalf("cause = %s", got)
+				}
+			}
+			if _, ok := records[0]["provider"]; ok {
+				t.Fatalf("deployment-wide failure named a provider: %v", records[0])
+			}
+			logs.excludes("private catalog dependency text")
+		})
 	}
 }

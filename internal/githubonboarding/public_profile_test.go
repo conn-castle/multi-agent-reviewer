@@ -1,12 +1,10 @@
 package githubonboarding
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,7 +14,6 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -75,9 +72,11 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 	})
 	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Start: func(context.Context) error { starts++; return nil }}
 	owner := "Example-Org"
+	const requestID = "setup-profile-request"
 	request := func(path, id string) *httptest.ResponseRecorder {
 		form := url.Values{"owner": {owner}, "kind": {"Organization"}, "id": {id}}
 		r := httptest.NewRequest("POST", "https://customer.example"+path, strings.NewReader(form.Encode()))
+		r = r.WithContext(logctx.With(r.Context(), logctx.HTTPRequestID, requestID))
 		r.Header.Set("Origin", "https://customer.example")
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
@@ -111,51 +110,67 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 		}
 	}
 	patch = map[string]any{}
+	logs := captureLogs(t)
+	progress := p.values[SetupPrefix+"progress"]
 	for _, test := range []struct {
 		status int
 		body   string
 		err    error
-		retry  bool
+		reason string
+		cause  string
 	}{
-		{502, "<html>private upstream detail</html>", nil, true},
-		{504, "<html>private upstream detail</html>", nil, true},
-		{503, strings.Repeat("x", 16385), nil, true},
-		{200, "", errors.New("private upstream detail"), true},
-		{200, "<html>private upstream detail</html>", nil, false},
+		{502, "<html>private upstream detail</html>", nil, "profile_response_invalid", "*json.SyntaxError"},
+		{504, "<html>private upstream detail</html>", nil, "profile_response_invalid", "*json.SyntaxError"},
+		{503, "<html>private upstream detail</html>", nil, "profile_response_invalid", "*json.SyntaxError"},
+		{503, strings.Repeat("x", 16385), nil, "profile_response_too_large", ""},
+		{200, "", errors.New("private upstream detail"), "profile_body_read_failed", "*errors.errorString"},
+		{200, "<html>private upstream detail</html>", nil, "", ""},
 	} {
+		logs.Reset()
 		status, responseBody, readError = test.status, test.body, test.err
 		w := request("/setup/lookup", "")
-		if w.Code != 502 || strings.Contains(w.Body.String(), "private upstream detail") || p.values[SetupPrefix+"selection"] != "" || starts != 0 {
+		if w.Code != 502 || strings.Contains(w.Body.String(), "private upstream detail") || p.values[SetupPrefix+"selection"] != "" || p.values[SetupPrefix+"progress"] != progress || starts != 0 {
 			t.Fatalf("unsafe vendor failure: %d %s", w.Code, w.Body.String())
 		}
-		if test.retry && (!strings.Contains(w.Body.String(), "temporarily unavailable. Retry shortly") || strings.Contains(w.Body.String(), "contact MAR support")) {
-			t.Fatalf("transient vendor failure has no retry guidance: %s", w.Body.String())
-		}
-		if !test.retry && !strings.Contains(w.Body.String(), "invalid public profile; contact MAR support") {
+		records := logRecords(t, logs, "browser_setup_public_profile_failed")
+		if test.reason != "" {
+			if !strings.Contains(w.Body.String(), "temporarily unavailable. Retry shortly") || strings.Contains(w.Body.String(), "contact MAR support") || !strings.Contains(w.Body.String(), "Support reference: "+requestID) {
+				t.Fatalf("transient vendor failure has no correlated retry guidance: %s", w.Body.String())
+			}
+			if len(records) != 1 {
+				t.Fatalf("want one profile warning, got %v", records)
+			}
+			line := records[0]
+			if line["level"] != "WARN" || line["service_http_status"] != float64(test.status) || line["reason"] != test.reason || line["http_request_id"] != requestID {
+				t.Fatalf("wrong profile warning: %v", line)
+			}
+			for _, name := range []string{"service_request_id", "github_request_id"} {
+				if _, exists := line[name]; exists {
+					t.Fatalf("profile warning has an unknown %s: %v", name, line)
+				}
+			}
+			cause, exists := line["error_types"]
+			types, _ := cause.([]any)
+			if test.cause == "" && exists || test.cause != "" && (len(types) != 1 || types[0] != test.cause) {
+				t.Fatalf("wrong profile warning cause: %v", line)
+			}
+		} else if !strings.Contains(w.Body.String(), "invalid public profile; contact MAR support") || len(records) != 0 {
 			t.Fatalf("invalid success response no longer fails closed: %s", w.Body.String())
+		}
+		if strings.Contains(logs.String(), "private upstream detail") || len(logRecords(t, logs, "browser_setup_public_profile_unavailable")) != 0 {
+			t.Fatalf("unexpected profile log: %s", logs)
 		}
 	}
 	responseBody, readError = "", nil
 	status = 401
 	patch = map[string]any{"request_id": "profile-service-1"}
-	var logs bytes.Buffer
-	oldLogger := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "management"))
-	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+	logs.Reset()
 	if w := request("/setup/lookup", ""); !strings.Contains(w.Body.String(), "Renew download access") {
 		t.Fatal("vendor expiry has no renewal action")
 	}
-	found := false
-	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
-		if line["msg"] == "browser_setup_public_profile_failed" {
-			if line["service_request_id"] != "profile-service-1" || line["request_id"] != nil || line["service_http_status"] != float64(401) || line["status"] != nil {
-				t.Fatalf("lost service request identity: %v", line)
-			}
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("missing failed public profile log")
+	line := onlyRecord(t, logs, "browser_setup_public_profile_failed", token)
+	if line["service_request_id"] != "profile-service-1" || line["request_id"] != nil || line["service_http_status"] != float64(401) || line["status"] != nil {
+		t.Fatalf("lost service request identity: %v", line)
 	}
 	patch = nil
 	status = 200

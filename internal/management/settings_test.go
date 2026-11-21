@@ -14,6 +14,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -737,29 +738,29 @@ func TestSettingsMalformedBlocksAreNotSaved(t *testing.T) {
 func TestSettingsModelChoicesFollowTheCatalog(t *testing.T) {
 	packaged := reviewerOptionCatalog["codex"].Models[0]
 	for _, tc := range []struct {
-		name            string
+		name, provider  string
 		images          error
 		offered, absent []string
-		logged          bool
 	}{
 		{name: "refreshed catalog", offered: []string{"codex-discovered", "gpt-5.6-luna"}, absent: []string{packaged}},
-		{name: "unreadable catalog", images: errors.New("images unavailable"), offered: []string{"codex-discovered", "gpt-5.6-luna"}, absent: []string{packaged}, logged: true},
+		{name: "unreadable images", images: &smithy.GenericAPIError{Code: "ImagesUnavailable", Message: "private catalog dependency text"}, offered: []string{"codex-discovered", "gpt-5.6-luna"}, absent: []string{packaged}},
+		{name: "unreadable provider", provider: "grok", offered: []string{"codex-discovered", "gpt-5.6-luna"}, absent: []string{packaged}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 			f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
 			rows := map[string]modelcatalog.Catalog{"codex": {Updated: 1, Choices: modelcatalog.Choices{Models: []string{"codex-discovered"}, Efforts: []string{"low"}}}}
-			f.h.Catalog = &ModelCatalog{Store: &catalogMemory{rows: rows}, Now: func() time.Time { return f.now }, Images: func(context.Context) (map[string]string, error) {
+			f.h.Catalog = &ModelCatalog{Store: catalogWithUnreadableProvider{&catalogMemory{rows: rows}, tc.provider}, Now: func() time.Time { return f.now }, Images: func(context.Context) (map[string]string, error) {
 				return map[string]string{}, tc.images
 			}}
 			cookie := f.login(t)
 
 			logs := captureLogs(t)
-			w := f.request("GET", "/settings", nil, cookie)
-			body := w.Body.String()
-			if w.Code != 200 || !hasOption(body, "claude_model", "opus") {
-				t.Fatalf("status %d or packaged Claude choices missing:\n%s", w.Code, body)
+			w := f.invoke(t, "GET", "/settings", nil, cookie)
+			body := w.Body
+			if w.StatusCode != 200 || !hasOption(body, "claude_model", "opus") {
+				t.Fatalf("status %d or packaged Claude choices missing:\n%s", w.StatusCode, body)
 			}
 			for _, model := range tc.offered {
 				if !hasOption(body, "codex_model", model) {
@@ -771,11 +772,47 @@ func TestSettingsModelChoicesFollowTheCatalog(t *testing.T) {
 					t.Fatalf("codex model %q offered", model)
 				}
 			}
-			if tc.logged {
-				assertFields(t, logs.find("model_catalog_settings_unavailable", "catalog_unavailable"), map[string]any{"level": "ERROR"})
-			} else {
-				logs.none("model_catalog_settings_unavailable")
+			switch {
+			case tc.images != nil:
+				record := logs.find("model_catalog_request_failed", "")
+				assertFields(t, record, correlated())
+				assertFields(t, record, map[string]any{"level": "ERROR", "reason": "catalog_unavailable", "actor_id": 10, "error_code": "ImagesUnavailable"})
+				if _, ok := record["provider"]; ok {
+					t.Fatalf("deployment-wide failure named a provider: %v", record)
+				}
+				if got := fmt.Sprint(record["error_types"]); got != "[*smithy.GenericAPIError]" {
+					t.Fatalf("images cause = %s", got)
+				}
+				if !strings.Contains(body, "Deployment model metadata could not be read. Previous choices are retained; retry shortly.") {
+					t.Fatal("settings lost the deployment failure message")
+				}
+			case tc.provider != "":
+				record := logs.find("model_catalog_request_failed", "")
+				assertFields(t, record, correlated())
+				assertFields(t, record, map[string]any{"level": "ERROR", "reason": "catalog_unavailable", "actor_id": 10, "provider": tc.provider, "error_code": "CatalogReadFailed"})
+				if got := fmt.Sprint(record["error_types"]); got != "[*smithy.GenericAPIError]" {
+					t.Fatalf("provider cause = %s", got)
+				}
+				if !strings.Contains(body, "Model choices could not be read or refreshed. Retry shortly.") {
+					t.Fatal("settings lost the provider failure message")
+				}
+			default:
+				logs.none("model_catalog_request_failed")
 			}
+			logs.none("model_catalog_settings_unavailable")
+			logs.excludes("private catalog dependency text")
 		})
 	}
+}
+
+type catalogWithUnreadableProvider struct {
+	*catalogMemory
+	unreadable string
+}
+
+func (c catalogWithUnreadableProvider) Load(ctx context.Context, provider string) (modelcatalog.Catalog, error) {
+	if provider == c.unreadable {
+		return modelcatalog.Catalog{}, &smithy.GenericAPIError{Code: "CatalogReadFailed", Message: "private catalog dependency text"}
+	}
+	return c.catalogMemory.Load(ctx, provider)
 }

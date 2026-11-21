@@ -628,10 +628,12 @@ build logs. Opening a setup link after completion redirects to `/setup` without
 the token, without redeeming or validating it. The unsigned bootstrap dashboard
 shows Connect GitHub as complete only once the GitHub App installation is
 verified.
-Request logs correlate setup responses, workflow starts/reuse and HTTP outcomes
+Request logs correlate setup responses, workflow starts and HTTP outcomes
 with the Function URL request IDs (`http_request_id`) shown as Support
-references. They exclude query strings,
-setup cookies, OAuth codes and private onboarding links.
+references. The `browser_setup_workflow_started` record sets `reused` to `true`
+or `false` and includes the observed `workflow_status` for a reused execution.
+Request logs exclude query strings, setup cookies, OAuth codes and private
+onboarding links.
 
 ## Abandoned setups and guided cleanup
 

@@ -357,27 +357,15 @@ func (c *Connections) Start(ctx context.Context, expected string, now time.Time)
 	// A start that is stale, not offered or already done by a concurrent
 	// submit is a no-op: the handler redirects to the connection page, which
 	// shows the current attempt.
-	noop := func(reason, attempt string) error {
-		attrs := []any{"provider", c.provider(), "reason", reason}
-		if attempt != "" {
-			attrs = append(attrs, "attempt_id", attempt)
-		}
-		slog.InfoContext(ctx, "connection_start_noop", attrs...)
-		return nil
-	}
-	currentID := ""
-	if current.Connection != nil {
-		currentID = current.Connection.ID
-	}
 	if current.Connection != nil && current.Connection.ID != expected || current.Connection == nil && expected != "" {
-		return noop("attempt_stale", currentID)
+		return nil
 	}
 	v, err := c.status(ctx, current, now)
 	if err != nil {
 		return err
 	}
 	if !v.Start {
-		return noop("start_not_offered", currentID)
+		return nil
 	}
 	name := providerNames[c.provider()]
 	// Retry an uncertain StartExecution with exactly the original name/input.
@@ -417,7 +405,7 @@ func (c *Connections) Start(ctx context.Context, expected string, now time.Time)
 		if errors.Is(err, ErrExists) {
 			// A concurrent submit recorded its own attempt first; this one
 			// (next) was never recorded or started.
-			return noop("start_race_lost", id)
+			return nil
 		}
 		if err != nil {
 			return failAttempt("connection_record_write_failed", name+" connection attempt could not be recorded", id, err)
@@ -430,7 +418,7 @@ func (c *Connections) Start(ctx context.Context, expected string, now time.Time)
 	if errors.As(err, &exists) {
 		// An earlier submit already started this attempt; the status on the
 		// redirected GET is authoritative.
-		return noop("execution_already_exists", attempt)
+		return nil
 	}
 	if err != nil {
 		return failAttempt("connection_start_unconfirmed", name+" start was not confirmed. Return to the connection page and retry the same attempt", attempt, err)
@@ -511,7 +499,6 @@ func (c *Connections) respond(ctx context.Context, expected, response string, no
 	}
 	if r.Connection.Submitted {
 		// A repeated submit (double click or resubmitted form) stores nothing.
-		slog.InfoContext(ctx, "connection_respond_noop", "provider", c.provider(), "reason", "response_already_submitted", "attempt_id", r.Connection.ID)
 		return nil
 	}
 	v, err := c.status(ctx, r, now)
@@ -537,7 +524,6 @@ func (c *Connections) respond(ctx context.Context, expected, response string, no
 	next.Connection = &a
 	err = c.Store.Replace(ctx, c.key(), "current", r, next)
 	if errors.Is(err, ErrExists) {
-		slog.InfoContext(ctx, "connection_respond_noop", "provider", c.provider(), "reason", "submit_race_lost", "attempt_id", attempt)
 		return nil
 	}
 	if err != nil {

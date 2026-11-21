@@ -40,14 +40,28 @@ class Status(unittest.TestCase):
         self.fixture.starter.progress(phase,"Private message never sent",self.c["release"])
         self.versions[self.mod.PREFIX+"progress"] = version
 
+    def assert_delivery_failures(self, output, status, count=1):
+        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()], [{
+            "event": "installation_status_reporter_failed",
+            "level": "ERROR",
+            "error_type": "RuntimeError",
+            "action": "Inspect the status reporter and retained progress; the next scheduled run retries delivery. Installation work is independent.",
+            "service_http_status": status,
+            "delivery_action": "Automatic retry is scheduled. If authorization remains rejected, renew download access through ContinueSetup; installation work is retained.",
+        }] * count)
+
     def test_narrow_delivery_survives_lost_response_and_expired_download_access(self):
         self.state("connect_github", 9)
         self.mod.write("download-authorization", {"installation_id": self.c["installation"], "release_id": self.c["release"], "token": "e"*43,"expires_at": 1}, True)
-        self.vendor.side_effect = [(503, {"error":"unavailable"}, {}),(200,{"accepted":True},{}),(200,{"accepted":True},{})]
+        self.vendor.side_effect = [(503, {"error":"private upstream detail"}, {}),(200,{"accepted":True},{}),(200,{"accepted":True},{})]
         output = io.StringIO()
-        with self.assertRaises(RuntimeError), contextlib.redirect_stdout(output): self.mod.handler({},None)
-        failed = [json.loads(line) for line in output.getvalue().splitlines() if '"installation_status_delivery_failed"' in line]
-        self.assertEqual([(event["service_http_status"], "http_status" in event) for event in failed], [(503, False)])
+        with self.assertRaises(RuntimeError) as exc, contextlib.redirect_stdout(output):
+            self.mod.handler({}, None)
+        self.assertEqual(str(exc.exception), "Installation status could not be delivered; inspect the reporter logs. Existing installation work is retained.")
+        self.assertTrue(exc.exception.__suppress_context__)
+        self.assertIsNone(exc.exception.__cause__)
+        self.assertEqual(str(exc.exception.__context__), "Limited status delivery failed; automatic retry is scheduled")
+        self.assert_delivery_failures(output, 503)
         self.assertIsNone(self.mod.read("status-delivery"))
         self.mod.handler({},None)
         first = self.vendor.call_args_list[0]
@@ -62,6 +76,7 @@ class Status(unittest.TestCase):
         self.mod.handler({},None)
         self.assertEqual(self.vendor.call_count,3)
         self.assertEqual(self.disabled,[])
+        self.assertEqual(self.mod.read("status-delivery"), {"release": self.c["release"], "sequence": 9})
         # The verified outcome arrives after the phase write: the same version
         # now carries only its opaque browser-key envelope, never the URL.
         handoff = "v1." + "A"*80
@@ -74,6 +89,24 @@ class Status(unittest.TestCase):
         self.mod.write("bootstrap-outcome", {"installation": self.c["installation"], "release": "b"*64, "handoff": handoff}, True)
         self.mod.handler({},None)
         self.assertNotIn("handoff", self.vendor.call_args.args[1])
+
+    def test_malformed_acceptance_retries_on_the_same_schedule(self):
+        self.state("installing", 7)
+        self.vendor.return_value = (200, {"accepted": "private upstream detail"}, {})
+        output = io.StringIO()
+        clock = [0]
+        def sleep(delay):
+            clock[0] += delay
+        context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 70000 - clock[0] * 1000)
+        with patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]), patch.object(self.mod.time, "sleep", side_effect=sleep):
+            with self.assertRaises(RuntimeError) as exc, contextlib.redirect_stdout(output):
+                self.mod.handler({"source": "aws.events"}, context)
+        self.assertEqual(str(exc.exception), "Status delivery is unconfirmed; the next scheduled invocation retries it")
+        self.assert_delivery_failures(output, 200, count=6)
+        self.assertEqual(clock[0], 50)
+        self.assertEqual(self.vendor.call_args_list, [self.vendor.call_args_list[0]] * 6)
+        self.assertIsNone(self.mod.read("status-delivery"))
+        self.assertEqual(self.disabled, [])
 
     def test_native_preparation_reports_only_approved_messages(self):
         for message in ("Preparing review tools", "Download interrupted. Retrying automatically."):
@@ -127,7 +160,15 @@ class Status(unittest.TestCase):
             self.state(phase,4)
             if phase == "complete":
                 self.fixture.starter.progress("complete","private","wrong-release")
-            with self.assertRaises(RuntimeError):self.mod.handler({},None)
+            output = io.StringIO()
+            with self.assertRaises(RuntimeError), contextlib.redirect_stdout(output):
+                self.mod.handler({}, None)
+            self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()], [{
+                "event": "installation_status_reporter_failed",
+                "level": "ERROR",
+                "error_type": "RuntimeError",
+                "action": "Inspect the status reporter and retained progress; the next scheduled run retries delivery. Installation work is independent.",
+            }])
         self.vendor.assert_not_called()
         self.assertEqual(self.disabled,[])
         del self.aws.parameters[self.mod.PREFIX+"control"]
@@ -195,7 +236,11 @@ class Status(unittest.TestCase):
         self.vendor.assert_not_called()
         self.state("complete", 12)
         self.vendor.return_value = (200, {"accepted": False}, {})
-        self.assertEqual(self.mod.handler({}, None)["status"], "superseded")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.mod.handler({}, None), {"status": "superseded", "fast": True})
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(self.vendor.call_args.args[1]["sequence"], 12)
         self.assertEqual(self.mod.read("status-delivery")["sequence"], 11)
         self.assertEqual(self.disabled, [])
         # Canonical progress moves on while an accepted completion is in flight.

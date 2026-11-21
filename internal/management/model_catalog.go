@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -165,13 +165,17 @@ func catalogStatus(provider string, cached modelcatalog.Catalog, now time.Time) 
 	return view
 }
 
+// Views logs each failure it returns as its own model_catalog_request_failed
+// record, so callers do not log the returned error again.
 func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalogView, error) {
 	images, err := c.Images(ctx)
 	if err != nil {
+		slog.ErrorContext(ctx, "model_catalog_request_failed", "reason", "catalog_unavailable", logctx.CauseOf(err).Attr())
 		var views []catalogView
 		for _, p := range reviewsettings.Providers {
 			cached, readErr := c.Store.Load(ctx, p)
 			if readErr != nil && !errors.Is(readErr, modelcatalog.ErrMissing) {
+				slog.ErrorContext(ctx, "model_catalog_request_failed", "provider", p, "reason", "catalog_unavailable", logctx.CauseOf(readErr).Attr())
 				err = errors.Join(err, readErr)
 			}
 			views = append(views, catalogView{Provider: p, Models: cached.Choices.Models, Efforts: cached.Choices.Efforts, Updated: cached.Updated, Failed: true, Message: "Deployment model metadata could not be read. Previous choices are retained; retry shortly."})
@@ -183,7 +187,7 @@ func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalo
 	for _, p := range reviewsettings.Providers {
 		view, err := c.provider(ctx, p, images[p], force, trigger)
 		if err != nil {
-			slog.ErrorContext(ctx, "model_catalog_request_failed", "provider", p, "reason", "catalog_unavailable", "error_types", []string{fmt.Sprintf("%T", err)})
+			slog.ErrorContext(ctx, "model_catalog_request_failed", "provider", p, "reason", "catalog_unavailable", logctx.CauseOf(err).Attr())
 			view.Provider = p
 			view.Failed = true
 			view.Message = "Model choices could not be read or refreshed. Retry shortly."
@@ -194,24 +198,21 @@ func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalo
 	return views, errors.Join(failures...)
 }
 func (h Handler) modelChoices(w http.ResponseWriter, r *http.Request) {
+	ctx := logctx.With(r.Context(), "route", "model_catalog")
 	if h.Catalog == nil {
-		reject(r.Context(), w, 503, "model_catalog_unconfigured", "Automatic model choices are unavailable in this deployment.")
+		reject(ctx, w, 503, "model_catalog_unconfigured", "Automatic model choices are unavailable in this deployment.")
 		return
 	}
 	if (r.Method != "GET" && r.Method != "POST") || (r.Method == "POST" && r.URL.Path != "/settings/models/refresh") {
-		reject(r.Context(), w, 405, "method_not_allowed", "Method not allowed.")
+		reject(ctx, w, 405, "method_not_allowed", "Method not allowed.")
 		return
 	}
-	views, err := h.Catalog.Views(r.Context(), r.Method == "POST", r.Method == "POST")
+	views, err := h.Catalog.Views(ctx, r.Method == "POST", r.Method == "POST")
 	status := 200
 	if err != nil {
 		status = 503
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(struct {
+	writeWorkspaceJSON(ctx, w, status, "application/json", struct {
 		Providers []catalogView `json:"providers"`
-	}{views}); err != nil {
-		slog.ErrorContext(r.Context(), "model_catalog_response_failed", "reason", "response_write_failed")
-	}
+	}{views})
 }

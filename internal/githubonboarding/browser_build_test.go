@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -52,13 +53,14 @@ type buildAPI struct {
 	executions                     map[string]*sfn.DescribeExecutionOutput
 	history                        []types.ExecutionListItem
 	listError                      error
-	names                          []string
+	names, inputs                  []string
 	failResponse, beforeAcceptance bool
 }
 
 func (b *buildAPI) StartExecution(_ context.Context, in *sfn.StartExecutionInput, _ ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
 	name := aws.ToString(in.Name)
 	b.names = append(b.names, name)
+	b.inputs = append(b.inputs, aws.ToString(in.Input))
 	if b.beforeAcceptance {
 		b.beforeAcceptance = false
 		return nil, errors.New("request was not delivered")
@@ -110,6 +112,7 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 	raw, _ := json.Marshal(testInstallMachine)
 	p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, failResponse: true}
+	logs := captureLogs(t)
 	if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err == nil {
 		t.Fatal("lost response reported success")
 	}
@@ -129,6 +132,25 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 	}
 	if len(api.names) != 1 || len(api.executions) != 1 {
 		t.Fatal("retry duplicated accepted work")
+	}
+	api.executions[accepted].Status = types.ExecutionStatusSucceeded
+	if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.names) != 1 || len(api.executions) != 1 {
+		t.Fatal("completed work started again")
+	}
+	records := logRecords(t, logs, "browser_setup_workflow_started")
+	if len(records) != 2 {
+		t.Fatalf("want two reuse records, got %v", records)
+	}
+	for i, status := range []string{"RUNNING", "SUCCEEDED"} {
+		if r := records[i]; r["level"] != "INFO" || r["phase"] != "github" || r["execution_arn"] != accepted || r["reused"] != true || r["workflow_status"] != status {
+			t.Fatalf("wrong reuse record: %v", r)
+		}
+	}
+	if legacy := logRecords(t, logs, "browser_setup_workflow_reused"); len(legacy) != 0 {
+		t.Fatalf("legacy reuse record: %v", legacy)
 	}
 	for _, execution := range api.executions {
 		execution.Status = types.ExecutionStatusFailed
@@ -150,6 +172,7 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	raw, _ := json.Marshal(testInstallMachine)
 	p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, beforeAcceptance: true}
+	logs := captureLogs(t)
 	if err := StartBrowserBuild(ctx, api, p, store, release, "complete"); err == nil {
 		t.Fatal("undelivered request reported success")
 	}
@@ -163,8 +186,16 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	if err := StartBrowserBuild(ctx, api, p, store, release, "complete"); err != nil {
 		t.Fatal(err)
 	}
-	if len(api.names) != 2 || api.names[0] != api.names[1] || len(api.executions) != 1 {
+	if len(api.names) != 2 || api.names[0] != api.names[1] || api.inputs[0] != api.inputs[1] || len(api.executions) != 1 {
 		t.Fatal("retry failed to join the immutable named workflow")
+	}
+	records := logRecords(t, logs, "browser_setup_workflow_started")
+	if len(records) != 1 {
+		t.Fatalf("want one confirmed workflow start, got %v", records)
+	}
+	r := records[0]
+	if _, hasStatus := r["workflow_status"]; hasStatus || r["level"] != "INFO" || r["phase"] != "complete" || r["execution_arn"] != record.InstallationBuild.ID || r["reused"] != false {
+		t.Fatalf("wrong fresh start record: %v", r)
 	}
 }
 
@@ -274,21 +305,42 @@ func TestUnconfirmedBrowserStartReconcilesSameExecutionThroughHTTP(t *testing.T)
 		t.Fatal("test did not leave an unconfirmed request")
 	}
 	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Start: start, Status: func(ctx context.Context) (BuildStatus, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
+	const requestID = "setup-retry-request"
 	get := httptest.NewRequest("GET", "https://customer.example/setup", nil)
+	get = get.WithContext(logctx.With(get.Context(), logctx.HTTPRequestID, requestID))
 	get.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
 	view := httptest.NewRecorder()
 	h.ServeHTTP(view, get)
-	if view.Code != 200 || !strings.Contains(view.Body.String(), "Reconcile GitHub setup") || strings.Contains(view.Body.String(), "Installation work stopped") {
+	if view.Code != 200 || !strings.Contains(view.Body.String(), "Reconcile GitHub setup") || strings.Contains(view.Body.String(), "Installation work stopped") || !strings.Contains(view.Body.String(), "Support reference: "+requestID) {
 		t.Fatalf("unconfirmed request lacks safe reconciliation: %s", view.Body.String())
 	}
-	post := httptest.NewRequest("POST", "https://customer.example/setup/owner", strings.NewReader("retry=yes"))
-	post.Header.Set("Origin", "https://customer.example")
-	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	post.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
-	result := httptest.NewRecorder()
-	h.ServeHTTP(result, post)
-	if result.Code != 303 || len(api.executions) != 1 || len(api.names) != 2 || api.names[0] != api.names[1] {
-		t.Fatalf("reconciliation did not reuse the same immutable execution: HTTP %d, names %v", result.Code, api.names)
+	logs := captureLogs(t)
+	for _, want := range []struct{ result, reason string }{
+		{"requested", ""},
+		{"skipped", "workflow_running"},
+	} {
+		logs.Reset()
+		post := httptest.NewRequest("POST", "https://customer.example/setup/owner", strings.NewReader("retry=yes"))
+		post = post.WithContext(logctx.With(post.Context(), logctx.HTTPRequestID, requestID))
+		post.Header.Set("Origin", "https://customer.example")
+		post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		post.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		result := httptest.NewRecorder()
+		h.ServeHTTP(result, post)
+		if result.Code != 303 || result.Header().Get("Location") != "/setup" || len(api.executions) != 1 || len(api.names) != 2 || api.names[0] != api.names[1] || api.inputs[0] != api.inputs[1] {
+			t.Fatalf("%s reconciliation changed the redirect or immutable execution: HTTP %d, names %v", want.result, result.Code, api.names)
+		}
+		r := onlyRecord(t, logs, "browser_setup_resume_requested", token)
+		if r["level"] != "INFO" || r["http_request_id"] != requestID || r["phase"] != "connecting_github" || r["result"] != want.result {
+			t.Fatalf("wrong resume record: %v", r)
+		}
+		reason, hasReason := r["reason"]
+		if hasReason != (want.reason != "") || hasReason && reason != want.reason {
+			t.Fatalf("wrong resume reason: %v", r)
+		}
+		if legacy := logRecords(t, logs, "browser_setup_resume_skipped"); len(legacy) != 0 {
+			t.Fatalf("legacy resume record: %v", legacy)
+		}
 	}
 }
 

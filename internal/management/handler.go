@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	_ "embed"
 	"errors"
-	"fmt"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"html/template"
 	"log/slog"
@@ -75,7 +74,7 @@ func renderBootstrap(ctx context.Context, w http.ResponseWriter, c Config, s Rec
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(200)
 	if err := bootstrapTemplate.Execute(w, p); err != nil {
-		slog.ErrorContext(ctx, "management_page_render_failed", "reason", "template_execution_failed", "response_status", 200, "error_types", []string{fmt.Sprintf("%T", err)})
+		slog.ErrorContext(ctx, "management_page_render_failed", "page", "bootstrap", "reason", "template_execution_failed", "response_status", 200, logctx.CauseOf(err).Attr())
 	}
 }
 
@@ -167,19 +166,19 @@ func render(ctx context.Context, w http.ResponseWriter, status int, p page) {
 	if p.SignIn {
 		p.WorkspaceVersion = workspaceVersion
 		if err := workspaceTemplate.ExecuteTemplate(w, "workspace-sign-in", p); err != nil {
-			slog.ErrorContext(ctx, "workspace_sign_in_render_failed", "reason", "template_execution_failed")
+			slog.ErrorContext(ctx, "management_page_render_failed", "page", "workspace-sign-in", "reason", "template_execution_failed", "response_status", status, logctx.CauseOf(err).Attr())
 		}
 		return
 	}
 	if p.User.ID != 0 && p.Settings == nil && p.Connection == nil && p.License == nil && p.Message == "" && p.Candidate == nil {
 		p.WorkspaceVersion = workspaceVersion
 		if err := workspaceTemplate.ExecuteTemplate(w, "workspace-shell", p); err != nil {
-			slog.ErrorContext(ctx, "workspace_page_render_failed", "reason", "template_execution_failed")
+			slog.ErrorContext(ctx, "management_page_render_failed", "page", "workspace-shell", "reason", "template_execution_failed", "response_status", status, logctx.CauseOf(err).Attr())
 		}
 		return
 	}
 	if err := pageTemplate.Execute(w, p); err != nil {
-		slog.ErrorContext(ctx, "management_page_render_failed", "reason", "template_execution_failed", "response_status", status, "error_types", []string{fmt.Sprintf("%T", err)})
+		slog.ErrorContext(ctx, "management_page_render_failed", "page", "general", "reason", "template_execution_failed", "response_status", status, logctx.CauseOf(err).Attr())
 	}
 }
 

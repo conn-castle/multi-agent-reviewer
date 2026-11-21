@@ -14,6 +14,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -92,10 +93,14 @@ func workspaceOverride(o reviewsettings.Override, effective reviewsettings.Setti
 }
 
 func workspaceJSON(ctx context.Context, w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	writeWorkspaceJSON(ctx, w, status, "application/json; charset=utf-8", value)
+}
+
+func writeWorkspaceJSON(ctx context.Context, w http.ResponseWriter, status int, contentType string, value any) {
+	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(value); err != nil {
-		slog.ErrorContext(ctx, "workspace_response_failed", "reason", "response_write_failed")
+		slog.ErrorContext(ctx, "workspace_response_failed", "reason", "response_write_failed", logctx.CauseOf(err).Attr())
 	}
 }
 
