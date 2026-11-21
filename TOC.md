@@ -17,6 +17,7 @@
 - [Proposed user experience](docs/user-experience.md)
 - [Account and installation implementation plan](docs/account-and-installation-plan.md)
 - [Customer-installation licensing API specification](docs/licensing-api.md)
+- [Data design (agreed target)](docs/data-design.md)
 - [Historical reports](docs/history/README.md)
 - [North Star](NORTH_STAR.md) — user-owned product direction
 

@@ -47,6 +47,10 @@ maps those remaining delivery and validation gates; the
 [licensing API specification](licensing-api.md) distinguishes implemented
 linking and trial storage from remaining Stripe access states and review admission.
 
+[Data design](data-design.md) is the agreed target for what MAR keeps as data,
+what it logs, and how review history becomes queryable. It is not yet
+implemented.
+
 ## Historical evidence
 
 [Run retrospectives and investigations](history/README.md) preserve dated timing
