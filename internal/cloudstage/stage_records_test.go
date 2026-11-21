@@ -51,14 +51,7 @@ func TestCommittedStagesSucceedWhenTimingStorageFails(t *testing.T) {
 			if _, ok := store.objects["runs/"+fixtureRunID+"/"+tc.manifest]; !ok {
 				t.Fatalf("%s manifest was not committed", tc.name)
 			}
-			if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != nil || record["run_id"] != fixtureRunID {
-				t.Fatalf("timing loss record=%v", record)
-			}
-			for _, record := range records() {
-				if record["msg"] == "stage_failure" {
-					t.Fatalf("committed %s logged stage_failure: %v", tc.name, record)
-				}
-			}
+			assertCommittedStageTimingFallback(t, records(), tc.name)
 		})
 	}
 }
@@ -78,13 +71,44 @@ func TestCommittedPreparationSucceedsWhenTimingStorageFails(t *testing.T) {
 	if _, ok := store.objects["runs/abcdefghijklmnop/preparation.json"]; !ok {
 		t.Fatal("preparation result was not committed")
 	}
-	if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != nil || record["run_id"] != "abcdefghijklmnop" {
-		t.Fatalf("timing loss record=%v", record)
+	assertCommittedStageTimingFallback(t, records(), "prepare")
+}
+
+func assertCommittedStageTimingFallback(t *testing.T, records []map[string]any, stage string) {
+	t.Helper()
+	loss := onlyRecord(t, records, "stage_timing_storage_failed")
+	if loss["level"] != "ERROR" || loss["stage"] != nil || loss["run_id"] != fixtureRunID || loss["sequence"] != float64(1) {
+		t.Fatalf("timing loss record=%v", loss)
 	}
-	for _, record := range records() {
-		if record["msg"] == "stage_failure" {
-			t.Fatalf("committed preparation logged stage_failure: %v", record)
+	var afterLoss []map[string]any
+	failedWrite := false
+	for _, line := range records {
+		switch line["msg"] {
+		case "stage_failure":
+			t.Fatalf("committed %s logged stage_failure: %v", stage, line)
+		case "stage_timing_storage_failed":
+			failedWrite = true
+		case "stage_timing":
+			if failedWrite {
+				afterLoss = append(afterLoss, line)
+			} else if line["prefix"] == loss["prefix"] {
+				t.Fatalf("fallback preceded storage failure: %v", line)
+			}
 		}
+	}
+	if len(afterLoss) < 2 {
+		t.Fatalf("missing fallback events: %v", afterLoss)
+	}
+	for _, line := range afterLoss {
+		event, _ := line["event"].(map[string]any)
+		if line["level"] != "INFO" || line["prefix"] != loss["prefix"] || event["run_id"] != fixtureRunID || event["stage"] != stage {
+			t.Fatalf("wrong fallback correlation: %v", line)
+		}
+	}
+	start, _ := afterLoss[0]["event"].(map[string]any)
+	finish, _ := afterLoss[len(afterLoss)-1]["event"].(map[string]any)
+	if start["phase"] != "started" || finish["name"] != "stage" || finish["phase"] != "completed" {
+		t.Fatalf("wrong first or last fallback event: %v, %v", start, finish)
 	}
 }
 

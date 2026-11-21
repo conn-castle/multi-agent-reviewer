@@ -7,9 +7,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 func TestFinishRetainsFiveSecondTailAfterStageCancellation(t *testing.T) {
@@ -93,14 +95,19 @@ func TestExpiredDiagnosticBudgetSkipsCompletionUpload(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	slog.SetDefault(logctx.New(&logs, "report"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	// The reserve is not the stage's deadline: callers must not relabel it as one.
 	if err = trace.Finish(ctx); !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || store.completed != 0 {
 		t.Fatalf("expired runtime still attempted storage: writes=%d err=%v", store.completed, err)
 	}
-	if !strings.Contains(logs.String(), `"msg":"stage_timing_storage_failed"`) || !strings.Contains(logs.String(), `"reason":"diagnostic_budget_exhausted"`) || !strings.Contains(logs.String(), `"error_type":"telemetry.diagnosticBudgetExhausted"`) {
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 2 || lines[0]["msg"] != "stage_timing_storage_failed" || lines[0]["reason"] != "diagnostic_budget_exhausted" || lines[0]["error_type"] != "telemetry.diagnosticBudgetExhausted" {
 		t.Fatalf("exhausted host budget was not named: %s", logs.String())
+	}
+	event, _ := lines[1]["event"].(map[string]any)
+	if lines[1]["msg"] != "stage_timing" || lines[1]["level"] != "INFO" || lines[1]["prefix"] != lines[0]["prefix"] || event["name"] != "stage" || event["phase"] != "completed" {
+		t.Fatalf("missing completion fallback: %s", logs.String())
 	}
 }
 

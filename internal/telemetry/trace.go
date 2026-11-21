@@ -202,8 +202,9 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	}
 }
 
-// record logs even after cancellation, but ordinary uploads respect the stage
-// deadline. Completion events and already-ended work have diagnostic tails.
+// record logs events without confirmed storage, even after cancellation.
+// Ordinary uploads respect the stage deadline. Completion events and
+// already-ended work have diagnostic tails.
 func (t *Trace) record(ctx context.Context, event Event) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -227,34 +228,32 @@ func (t *Trace) record(ctx context.Context, event Event) {
 		t.err = failure.Wrap("stage timing event could not be encoded", err)
 		return
 	}
-	// Keep logging even if the evidence store fails; subsequent phase boundaries
-	// must not disappear along with the first S3 write failure.
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx = logctx.With(ctx, logctx.RunID, t.runID,
 		logctx.Provider, t.provider, logctx.ReviewerID, t.reviewerID, logctx.ProviderAttemptID, t.attemptID)
-	slog.InfoContext(context.WithoutCancel(ctx), "stage_timing", "event", json.RawMessage(body), "prefix", t.prefix)
-	if t.store == nil || t.err != nil {
-		return
-	}
-	// Completion is diagnostic work after the operation has returned. Keep its
-	// separate bounded tail even when the caller's deadline expires mid-upload;
-	// never detach a live operation's started event or its retries. A live
-	// completion never outlasts the stage deadline by more than the cancelled
-	// tail, so hosts without a diagnostic deadline keep their exit margin.
-	if ctx.Err() != nil || event.Phase == "completed" {
-		end := time.Now().Add(20 * time.Second)
-		if ctx.Err() != nil {
-			end = time.Now().Add(cancelledTail)
-		} else if stage, ok := t.stageDeadline(); ok && stage.Add(cancelledTail).Before(end) {
-			end = stage.Add(cancelledTail)
+	if t.store != nil && t.err == nil {
+		// Completion is diagnostic work after the operation has returned. Keep its
+		// separate bounded tail even when the caller's deadline expires mid-upload;
+		// never detach a live operation's started event or its retries. A live
+		// completion never outlasts the stage deadline by more than the cancelled
+		// tail, so hosts without a diagnostic deadline keep their exit margin.
+		if ctx.Err() != nil || event.Phase == "completed" {
+			end := time.Now().Add(20 * time.Second)
+			if ctx.Err() != nil {
+				end = time.Now().Add(cancelledTail)
+			} else if stage, ok := t.stageDeadline(); ok && stage.Add(cancelledTail).Before(end) {
+				end = stage.Add(cancelledTail)
+			}
+			tailCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
+			defer cancel()
+			ctx = tailCtx
 		}
-		tailCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
-		defer cancel()
-		ctx = tailCtx
-	}
-	if err := t.putTiming(ctx, fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), body); err != nil {
+		err := t.putTiming(ctx, fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), body)
+		if err == nil {
+			return
+		}
 		t.err = failure.Wrap("stage timing evidence could not be retained", err)
 		attrs := []any{logctx.RunID, t.runID, "prefix", t.prefix, "sequence", t.seq, "error_type", fmt.Sprintf("%T", err)}
 		if errors.Is(err, errDiagnosticBudgetExhausted) {
@@ -265,6 +264,16 @@ func (t *Trace) record(ctx context.Context, event Event) {
 		}
 		slog.ErrorContext(context.WithoutCancel(ctx), "stage_timing_storage_failed", attrs...)
 	}
+	// Keep the event visible when it has no durable copy confirmed by this trace.
+	// On a durable trace, sequence is the event's number in its object key
+	// <prefix>/<sequence>.json. Only an event whose PUT just reached S3
+	// unconfirmed can have left that object: an event past the diagnostic
+	// budget, and every later event on the trace, is not uploaded.
+	attrs := []any{"event", json.RawMessage(body), "prefix", t.prefix}
+	if t.store != nil {
+		attrs = append(attrs, "sequence", t.seq)
+	}
+	slog.InfoContext(context.WithoutCancel(ctx), "stage_timing", attrs...)
 }
 
 // All attempts, readback and backoff share this budget. Each network phase gets
@@ -316,7 +325,7 @@ func safeIdentifier(s string) bool {
 	return true
 }
 
-// Finish uses the stage's current context so the last timing line carries
+// Finish uses the stage's current context so a fallback log carries
 // correlation discovered after the trace was created.
 func (t *Trace) Finish(ctx context.Context) error {
 	t.record(ctx, Event{Name: "stage", Phase: "completed"})

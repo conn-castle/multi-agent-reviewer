@@ -166,7 +166,10 @@ preparation, fixture preparation, and finalization, the failing phase. A stage
 that completed but could not store its own timing evidence still succeeds
 (exit 0) with `diagnostics_incomplete=true` and an ERROR
 `stage_timing_storage_failed` record; see
-[operational logs](review-evidence.md#operational-logs). Native review, extraction, and
+[operational logs](review-evidence.md#operational-logs). INFO `stage_timing`
+lines cover local spans and events without confirmed storage. After the first
+failed upload on a trace, the Error precedes the fallback line and later events
+go straight to the log. Native review, extraction, and
 grouping each have a 30-minute deadline. Preparation and fixture preparation
 retain their 12-minute work deadline. Hosted preparation now invokes the
 existing trusted image through `/opt/mar/trusted-stage` in a non-VPC Lambda
@@ -209,7 +212,6 @@ groups and its status poller before returning. AWS execution status is eventuall
 consistent; an ECS inventory alone does not prove immediate Lambda
 quiescence. Browser updates pause admission and drain active work without
 force-stopping it. Local/container preparation keeps its existing entrypoint and paths.
-
 
 Hosted finalization runs `cloud-stage finalize` in the existing trusted ECS task.
 It verifies exact S3 artifacts, holds the PostgreSQL publication lock, checks

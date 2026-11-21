@@ -175,7 +175,8 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			if tc.storedInput {
 				raw = []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","stored_input":{"size_bytes":100,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`)
 			}
-			var store artifacts.Store = &memStore{objects: map[string][]byte{}}
+			mem := &memStore{objects: map[string][]byte{}}
+			var store artifacts.Store = mem
 			if tc.failedStorage {
 				store = &failStore{err: errors.New("PRIVATE_STORAGE_ERROR")}
 			}
@@ -196,6 +197,18 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 				}
 				if json.Unmarshal(line, &record) == nil && record.Event.Name == tc.phase && record.Event.Phase == "completed" && record.Event.Outcome == "failed" && record.Event.RunID == "abcdefghijklmnop" {
 					found = true
+				}
+			}
+			for key, body := range mem.objects {
+				if !strings.Contains(key, "/preparation/timing/") {
+					continue
+				}
+				var event telemetry.Event
+				if json.Unmarshal(body, &event) == nil && event.Name == tc.phase && event.Phase == "completed" && event.Outcome == "failed" && event.RunID == "abcdefghijklmnop" {
+					found = true
+				}
+				if bytes.Contains(body, []byte("PRIVATE_")) {
+					t.Fatalf("unsafe stored phase evidence at %s", key)
 				}
 			}
 			if !found || strings.Contains(logs.String(), "PRIVATE_") {
@@ -394,22 +407,27 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 	if err == nil || out.Status != "normalize_failed" || out.Stage != "normalize" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	for _, phase := range []string{"open_store", "hydrate_input", "download_provider_results"} {
+	for _, phase := range []string{"open_store", "hydrate_input"} {
 		if !strings.Contains(logs.String(), `"name":"`+phase+`"`) {
 			t.Fatalf("missing diagnostic phase %s", phase)
 		}
-	}
-	if !strings.Contains(logs.String(), `"run_id":"abcdefghijklmnop"`) || !strings.Contains(logs.String(), `"outcome":"failed"`) {
-		t.Fatal("missing failure correlation")
 	}
 	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "normalization_completion")
 	if record["level"] != "ERROR" || record["committed"] != false || record["normalization_attempt_id"] != "aggregatenorm000" || record["classification"] == "" {
 		t.Fatalf("uncommitted normalization_completion=%v", record)
 	}
-	for key := range store.objects {
+	found := false
+	for key, body := range store.objects {
 		if !strings.Contains(key, "/timing/") {
 			t.Fatalf("missing input produced a result: %s", key)
 		}
+		var event telemetry.Event
+		if json.Unmarshal(body, &event) == nil && event.Name == "download_provider_results" && event.Phase == "completed" && event.RunID == "abcdefghijklmnop" && event.Outcome == "failed" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing durable download failure correlation")
 	}
 }
 

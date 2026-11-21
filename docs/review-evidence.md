@@ -260,11 +260,54 @@ Grouping's protected warning artifact can be empty; reasons stay private while
 warning identities are visible. Advisory fidelity warnings do not block otherwise
 valid publication.
 
-Trusted stage/task timing is in S3, including available image-pull/container
-lifecycle timestamps. Authentication has its own scoped timing; device/browser
-approval remains a separate human interval. Canonical timing/capture sources are
+S3 holds numbered stage timing events and separate task metadata with available
+image-pull and container lifecycle timestamps. Authentication has its own
+scoped timing. Device and browser approval remain a separate human interval.
+Canonical timing and capture sources are
 [telemetry](../internal/telemetry/), [process diagnostics](../internal/reviewer/process_diagnostics.go),
 and the [collector](../scripts/review-diagnostics.mjs).
+
+Look under the stage attempt's timing prefix or the report invocation's timing
+prefix for stored events. A sibling `task.json`, when present, identifies the
+container task for those events. Local events write INFO `stage_timing` lines,
+including both boundaries of a span started before the durable trace opens.
+For each event on a durable trace, MAR writes a fallback `stage_timing` line
+only if it cannot confirm the numbered object. If the upload fails, MAR first
+logs ERROR `stage_timing_storage_failed` and then the fallback. Later events on
+that trace go straight to the log. An event for failed work still goes to S3
+alone if the upload succeeds. A start and its completion can end up in
+different sources.
+
+A fallback line on a durable trace carries `prefix` and `sequence`, the event's
+number on that trace. The numbered object for that event is
+`<prefix>/<sequence>.json`, with the sequence padded to four digits
+(`0003.json` for sequence 3). At most one object on a trace can match a
+fallback line: the one for the first fallback line, whose storage Error names
+the same `sequence`. That object exists only if an upload reached S3 before it
+failed, so the event can appear in both sources; match the line to the object
+by this key and count it once. `reason=diagnostic_budget_exhausted` on the
+storage Error confirms that MAR skipped the upload and no object exists. Later
+fallback lines on that trace were never uploaded, so they have no storage
+Error and no object. Local lines carry no `sequence`.
+
+Order timing events by `event.time`, not by the log record's timestamp. A
+fallback line is written after its upload attempt ends, which can be up to
+the 20-second upload budget after `event.time`, so it can sort after records
+written later.
+
+If a task or Lambda invocation is killed during an upload, the event being
+uploaded can be missing from both S3 and the log. The process can die before
+S3 receives the object and before MAR can log the fallback. MAR accepts this
+loss rather than logging every event before its upload, which would repeat
+most stored events in the log. A kill is diagnosed from other lines. In
+container stages, the heartbeat's `part` shows the top-level span in progress
+when the heartbeat was sent; heartbeats come from a timer that does not wait
+for that work. The span's completion upload can still be in progress after
+that part has cleared.
+For the tasks it covers, `task_killed` at Warning records a requested stop
+whose reason is the one MAR gives when it stops a task after its workflow
+ended. At Error it records every other kill it logs: a stop by AWS, out of
+memory, or any other requested stop.
 
 Timing uploads use immutable conditional writes with verified recovery: at most
 three attempts, five seconds per PUT or reconciliation, and a shared 20-second
@@ -276,20 +319,19 @@ five-second tail. Host-provided diagnostic deadlines preserve mandatory
 post-stage work: preparation's final liveness check, the ECS completion callback
 and process-exit time. Reporting leaves one second before its hard stage deadline
 to return the typed result. These caps apply to all timing uploads, including
-both tails, without shortening native work deadlines. Work that runs into the
-host's diagnostic deadline (for example an ECS stage that reaches its
-completion bound) therefore retains its final events only in `stage_timing`
-logs: no upload is attempted, `stage_timing_storage_failed` has
-`reason=diagnostic_budget_exhausted`, and the stage reports
-`diagnostics_incomplete`. A normal upload still makes one PUT. Recovery probes the exact
+both tails, without shortening native work deadlines. An event reached after
+the host's diagnostic deadline goes straight to the log. MAR skips its PUT,
+sets `reason=diagnostic_budget_exhausted` on the storage Error if it is the
+first timing write failure, and reports `diagnostics_incomplete` for the
+stage. A normal upload makes one PUT. Recovery probes the exact
 key and verifies size and SHA-256 before accepting an ambiguous upload. Denied
 access or different bytes fail explicitly; ownership/claim writes do not use
 this replay policy. Startup task metadata remains mandatory, so a stage that
 starts inside its host's completion reserve fails durable-timing initialization
 with "stage started inside the host completion reserve" rather than spending
 that reserve; the metadata read also stops when the reserve begins, failing
-with "host completion reserve began during startup". An exhausted diagnostic
-budget is its own failure, not the stage or work deadline. Exhausted event storage failures retain the existing
+with "host completion reserve began during startup". The diagnostic budget
+has its own deadline and failure reason. Exhausted event storage failures retain the existing
 `diagnostics_incomplete` contract.
 
 ## Operational logs
@@ -382,8 +424,8 @@ expire. Older request records use `request_id` where current records use
 `http_request_id`, `github_request_id`, or `service_request_id`. The
 top-level `request_id` name is reserved for a future review request ID.
 On `review_report_outcome`, `label` names the part of the review being
-reported. Older records called it `component`. The nested event on
-`stage_timing` uses the stored timing schema's field names.
+reported. Older records called it `component`. Local and fallback
+`stage_timing` lines use the stored timing schema's field names in `event`.
 
 Key event families include `stage_failure`, `review_completion`,
 `extraction_completion`, `normalization_completion`,
@@ -458,8 +500,8 @@ Each HTTP status a record carries is named for whose status it is:
 
 No log record covered here writes `http_status` as its own field. A stored
 record embedded in a log record keeps its stored names: the `event` field of a
-`stage_timing` record (`stage_timing.event`) is the stored `stage-timing.v1`
-event, so it can still carry `http_status`, and a stored service diagnosis
+local or fallback `stage_timing` record uses the `stage-timing.v1` schema,
+so it can still carry `http_status`, and a stored service diagnosis
 also names its status `http_status`. The embedded event is screened by the
 stored record's own rule (a GitHub request ID is kept when it has no whitespace
 or credential and is at most 128 bytes), not by the stricter screen applied to
