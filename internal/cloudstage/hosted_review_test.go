@@ -35,6 +35,13 @@ func buildReviewerFakeCLI(t *testing.T) string {
 // hostedSnapshot retains a verified two-commit run snapshot selecting codex.
 func hostedSnapshot(t *testing.T) *memStore {
 	t.Helper()
+	return hostedSnapshotFor(t, reviewer.Codex, "codexattempt0001")
+}
+
+// hostedSnapshotFor retains a verified two-commit run snapshot selecting one
+// provider attempt.
+func hostedSnapshotFor(t *testing.T, provider, attempt string) *memStore {
+	t.Helper()
 	ctx := context.Background()
 	work := t.TempDir()
 	repo := filepath.Join(work, "git")
@@ -64,7 +71,7 @@ func hostedSnapshot(t *testing.T) *memStore {
 	if err := os.WriteFile(filepath.Join(work, "diff.patch"), []byte(fixtureDiff), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	req := PrepareRequest{RunID: "abcdefghijklmnop", PullNumber: 1, Providers: []ProviderWork{{Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}}}
+	req := PrepareRequest{RunID: "abcdefghijklmnop", PullNumber: 1, Providers: []ProviderWork{{Provider: provider, ProviderAttemptID: attempt}}}
 	result, err := fixturePrepared(req, work, "acme", "widget", head, time.Now())
 	if err != nil {
 		t.Fatal(err)

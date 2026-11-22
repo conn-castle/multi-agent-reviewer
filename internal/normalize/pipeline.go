@@ -17,6 +17,9 @@ import (
 // NormalizationAttemptID are MAR-validated identities that correlate its
 // operational records; they may be empty outside a workflow run.
 type PipelineWork struct {
+	// NativeWork, if set, bounds the model invocation. The pipeline's own
+	// context still governs timing, input preparation, and result handling.
+	NativeWork             context.Context
 	Agent                  string
 	Model                  string
 	Reasoning              string
@@ -98,6 +101,12 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	if ctx.Err() != nil {
 		return InspectedRaw{}, ctx.Err()
 	}
+	nativeCtx := work.NativeWork
+	if nativeCtx == nil {
+		nativeCtx = ctx
+	} else if reviewer.ReserveEnded(nativeCtx) {
+		return InspectedRaw{}, reviewer.NativeDeadlineError(nativeCtx, "normalizer")
+	}
 	if len(input) > ModelInputLimitBytes {
 		return InspectedRaw{}, classified(reviewer.InvalidRequest, "input", "composed model input exceeds the 13 MiB size limit")
 	}
@@ -157,7 +166,7 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	started := time.Now()
 	record.Started = started.UTC()
 	evidence := &reviewer.EvidenceReference{}
-	runErr := n.Normalize(ctx, Request{
+	runErr := n.Normalize(nativeCtx, Request{
 		Agent:      work.Agent,
 		Evidence:   evidence,
 		InputPath:  inputPath,
@@ -167,6 +176,11 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 		Reasoning:  work.Reasoning,
 		Operation:  op,
 	})
+	// Once the reserve's bound has fired the stage is out of time, so no
+	// other classification of a failure matters; secondary failures remain.
+	if runErr != nil && reviewer.ReserveEnded(nativeCtx) {
+		runErr = reviewer.ReserveFailure(nativeCtx, "normalizer", runErr)
+	}
 	if evidence.Path != "" {
 		record.ExecutionEvidence = evidence
 	}

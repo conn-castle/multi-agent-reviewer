@@ -373,7 +373,6 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi
 cat >/dev/null
 printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
 echo 'provider-started' >&2
-touch provider-ready
 sleep 60
 `
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
@@ -384,7 +383,7 @@ sleep 60
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ctx = logctx.WithStopCause(ctx, "task_canceled", context.Canceled)
-	ctx, _ = stageprogress.With(ctx, false)
+	ctx, progress := stageprogress.With(ctx, false)
 	var work string
 	var requests []string
 	cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
@@ -404,14 +403,18 @@ sleep 60
 			}
 		}
 		if spec.Args[1] == "wait" && ctx.Err() == nil {
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				if _, err := os.Stat(filepath.Join(work, "provider-ready")); err == nil {
-					cancel()
-					break
+			// The provider can write before MAR's file follower sees the bytes.
+			// Cancel only after the observer that drives output_saved sees them.
+			ticks := time.NewTicker(25 * time.Millisecond)
+			defer ticks.Stop()
+			for progress.AgentOutputBytes.Load() == 0 {
+				select {
+				case <-ctx.Done():
+					t.Fatal("MAR never observed the provider output")
+				case <-ticks.C:
 				}
-				time.Sleep(10 * time.Millisecond)
 			}
+			cancel()
 		}
 		return (reviewer.NativeRunner{}).Run(ctx, spec)
 	})

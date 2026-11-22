@@ -1,0 +1,215 @@
+package cloudstage
+
+import (
+	"context"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+func stageRaw(t *testing.T, req any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+type runnerFunc func(context.Context, reviewer.ProcessSpec) (reviewer.ProcessResult, error)
+
+func (f runnerFunc) Run(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+	return f(ctx, spec)
+}
+
+func endedWork(records []map[string]any) []any {
+	var deadlines []any
+	for _, record := range records {
+		if record["msg"] == "stage_deadline_ended_work" {
+			deadlines = append(deadlines, record["deadline"])
+		}
+	}
+	return deadlines
+}
+
+// A stage that reaches its agent boundary inside the reserve records one
+// timeout outcome with the reserve's stop reason and starts no agent. Its
+// stage context is live, so no stage deadline is logged as ending work.
+func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
+	want := Outcome{Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "native work deadline exceeded"}
+	passed := func() context.Context { return WithNativeDeadline(context.Background(), time.Now().Add(-time.Second)) }
+	for _, kind := range []struct {
+		name string
+		run  func(t *testing.T) Outcome
+	}{
+		{"review", func(t *testing.T) Outcome {
+			_, raw, host := hostedReviewRun(t, runnerFunc(func(context.Context, reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				t.Error("native review started inside the reserve")
+				return reviewer.ProcessResult{}, nil
+			}))
+			out, err := Review(passed(), raw, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}},
+		{"extraction", func(t *testing.T) Outcome {
+			store, providers := fixtureRun(t, "codex")
+			reviewBranch(t, store, providers[0], "")
+			useTaskWorkRoot(t)
+			req := extractRequest(providers[0])
+			req.Fixture = false
+			out, err := Extract(passed(), stageRaw(t, req), Host{Store: store, Schemas: repoSchemas})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m, ok := extractionManifest(t, store, "codex"); !ok || m.ExecutionEvidence != nil {
+				t.Fatalf("extraction started an agent: %+v", m)
+			}
+			return out
+		}},
+		{"grouping", func(t *testing.T) Outcome {
+			store, providers := fixtureRun(t, "codex")
+			reviewBranch(t, store, providers[0], "")
+			if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Classification != "success" {
+				t.Fatalf("extraction: %+v, %v", out, err)
+			}
+			useTaskWorkRoot(t)
+			req := NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Agent: "codex"}
+			out, err := Normalize(passed(), stageRaw(t, req), Host{Store: store, Schemas: repoSchemas})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for key := range store.objects {
+				if strings.HasPrefix(key, "runs/"+fixtureRunID+"/normalization/"+fixtureNorm+"/evidence/") {
+					t.Fatalf("grouping started an agent: %s", key)
+				}
+			}
+			return out
+		}},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			out := kind.run(t)
+			if got := (Outcome{Status: out.Status, Classification: out.Classification, Phase: out.Phase, Message: out.Message}); got != want {
+				t.Fatalf("outcome = %+v, want %+v", out, want)
+			}
+			all := records()
+			// Review records the stop reason; extraction and combining record
+			// the phase, which only the cutoff produces.
+			completion := onlyRecord(t, all, map[string]string{"review": "review_completion", "extraction": "extraction_completion", "grouping": "normalization_completion"}[kind.name])
+			if completion["phase"] != "native_work" || kind.name == "review" && completion["reason"] != "deadline_reserve" {
+				t.Fatalf("completion record = %v, want phase native_work and, for review, reason deadline_reserve", completion)
+			}
+			if got := endedWork(all); len(got) != 0 {
+				t.Fatalf("stage_deadline_ended_work = %v, want none", got)
+			}
+		})
+	}
+}
+
+// hostedReview is what a hosted review leaves behind: its outcome, stored
+// manifest, completion record, ended-work lines, and the stop reason its
+// native process sees when its bound ends it (the reason the native runner
+// logs in stop_requested).
+type hostedReview struct {
+	Outcome    Outcome
+	Manifest   []byte
+	Completion map[string]any
+	Ended      []any
+	Reason     string
+}
+
+// hostedReviews runs hosted reviews of one verified snapshot. Each review's
+// native process runs until its bound ends it, under the stage context bound
+// returns, on a fake clock so bounds fire at exact, repeatable times.
+func hostedReviews(t *testing.T) func(bound func(context.Context) context.Context) hostedReview {
+	t.Helper()
+	base, raw, host := hostedReviewRun(t, nil)
+	snapshot := map[string][]byte{}
+	for key, body := range base.objects {
+		snapshot[key] = body
+	}
+	configure := host.ReviewerConfig
+	return func(bound func(context.Context) context.Context) hostedReview {
+		t.Helper()
+		var r hostedReview
+		store := &memStore{objects: map[string][]byte{}}
+		for key, body := range snapshot {
+			store.objects[key] = body
+		}
+		useTaskWorkRoot(t)
+		restoreWritable(t, taskWorkRoot)
+		run := host
+		run.Store = store
+		run.ReviewerConfig = func(provider string) (reviewer.Config, error) {
+			cfg, err := configure(provider)
+			cfg.Runtime = t.TempDir()
+			cfg.Runner = runnerFunc(func(ctx context.Context, _ reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				<-ctx.Done()
+				r.Reason = logctx.StopReason(ctx)
+				// NativeRunner's result when its context ends.
+				return reviewer.ProcessResult{}, ctx.Err()
+			})
+			return cfg, err
+		}
+		records := captureStageLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			out, err := Review(bound(context.Background()), raw, run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Outcome = out
+		})
+		key, _ := artifacts.AttemptKey("abcdefghijklmnop", reviewer.Codex, "codexattempt0001", "manifest.json")
+		r.Manifest = store.objects[key]
+		all := records()
+		r.Completion = onlyRecord(t, all, "review_completion")
+		r.Ended = endedWork(all)
+		return r
+	}
+}
+
+// nativeTimeout bounds work as main's native timeout does. Its timer fires
+// inside the fake-clock test, so the cancel function is not needed.
+func nativeTimeout(after time.Duration) func(context.Context) context.Context {
+	return func(ctx context.Context) context.Context {
+		bounded, cancel := context.WithTimeout(ctx, after)
+		_ = cancel
+		return logctx.WithDeadlineStopReason(bounded, ctx, "native_timeout")
+	}
+}
+
+// A native timeout that comes before the cutoff binds exactly as without one.
+func TestNativeTimeoutBeforeCutoffIsUnchanged(t *testing.T) {
+	reviewUnder := hostedReviews(t)
+	timeout := reviewUnder(nativeTimeout(time.Minute))
+	both := reviewUnder(func(ctx context.Context) context.Context {
+		return nativeTimeout(time.Minute)(WithNativeDeadline(ctx, time.Now().Add(2*time.Minute)))
+	})
+	if !reflect.DeepEqual(timeout, both) || both.Reason != "native_timeout" {
+		t.Fatalf("a later cutoff changed the native timeout:\nwithout cutoff: %+v\nwith cutoff:    %+v", timeout, both)
+	}
+}
+
+// Fixture extraction and combining run no agent, so the cutoff does not bound
+// them: inside the reserve they complete as they do without it.
+func TestFixtureWorkInsideReserveCompletes(t *testing.T) {
+	passed := WithNativeDeadline(context.Background(), time.Now().Add(-time.Second))
+	store, providers := fixtureRun(t, "codex")
+	reviewBranch(t, store, providers[0], "")
+	if out, err := Extract(passed, stageRaw(t, extractRequest(providers[0])), Host{Store: store, Schemas: repoSchemas}); err != nil || out.Classification != "success" {
+		t.Fatalf("fixture extraction inside the reserve: %+v, %v", out, err)
+	}
+	req := NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true}
+	if out, err := Normalize(passed, stageRaw(t, req), Host{Store: store, Schemas: repoSchemas}); err != nil || out.Classification != "success" {
+		t.Fatalf("fixture combining inside the reserve: %+v, %v", out, err)
+	}
+}

@@ -904,7 +904,7 @@ reason is known at that point. If the reason becomes known later and the cancel
 is retried, the line's write starts before that retry, after the first cancel.
 
 - `reason` identifies the observed bound or action. Child processes can report
-  `native_timeout`, `stage_deadline`, `execution_deadline`,
+  `native_timeout`, `deadline_reserve`, `stage_deadline`, `execution_deadline`,
   `local_execution_ceiling`, `completion_deadline`, or `task_canceled`. A
   catalog refresh reports
   `job_expired` for its job's expiry, and preparation reports
@@ -912,8 +912,8 @@ is retried, the line's write starts before that retry, after the first cancel.
   stage limit. Sign-in stops report `sign_in_ended`, update cleanup reports
   `workflow_ended`, Antigravity's first stall signal reports `renderer_stall`,
   and the preparation guard reports `liveness_lost`. The ECS completion
-  wrapper's deadline reports `completion_deadline` for a child process it
-  stops and again for the wrapper's hard exit, with `target` `own_process`.
+  wrapper reports `completion_deadline` for its hard exit, with `target`
+  `own_process`.
 - `target` is `native_process`, `own_process`, or `task`. An ECS stop request
   includes `target_task_arn` when it is a canonical ECS task ARN.
 - `output_saved` is false when the stage's heartbeat counter has observed
@@ -921,6 +921,36 @@ is retried, the line's write starts before that retry, after the first cancel.
   applies to native review and detached extraction and normalization workers.
   Other stop sites and invocations without the counter omit the field. Output
   can still be retained after the stop request.
+
+Hosted review, extraction, and combining cut off native work 211 seconds before
+the first of the execution deadline, the ECS completion deadline and the local
+execution ceiling, or at the native timeout if it comes first. The cutoff stops
+native processes through the native timeout's path, with the stop reason
+`deadline_reserve`. Once the cutoff has fired the stage is out of time, so no
+other classification matters: when hosted review or a model call of extraction
+or combining fails after it, or would start after it, the stage records a
+timeout in phase `native_work`, whatever the agent returned. The timeout
+replaces only the primary failure; secondary failures stay attached and are
+recorded as before. Native work that succeeds after the cutoff records its
+success. An adapter's own deadline checks see the native-work bound, so near the
+cutoff they can end work slightly before it with their own classification, such
+as Antigravity declining a continuation with
+`continuation_deadline_insufficient`. A native process's retained `started`
+event records that bound as its deadline. Review records the reason
+`deadline_reserve` in `review_completion`; extraction and combining record only
+the phase, which nothing else produces, in `extraction_completion` and
+`normalization_completion`. Work that runs no agent, such as fixture extraction
+and combining, or combining with no findings, completes as usual. A detached
+dispatch launch in flight runs to its existing 30-second bound, which the
+reserve counts, and its agent is then stopped. The reserve covers one successful
+pass through the steps that retain agent output, commit the timeout result, and
+send the completion callback; `internal/reviewer/deadline.go` gives its
+arithmetic. It excludes launch recovery, a second detached close, timing writes,
+and credential release. Diagnostic follower joins, detached dispatch file copies
+to EOF, and the capture drain's wait for its uploader after the drain timer
+cancels it have no deadline of their own and are expected to take well under a
+second on local disk. If shutdown overruns the reserve, the existing hard exit
+ends the process. Saving on a signal follows the existing path.
 
 The `ecs-stopped` Lambda writes `task_killed` when an ECS STOPPED event
 establishes that the workload started and was stopped externally or ran out of

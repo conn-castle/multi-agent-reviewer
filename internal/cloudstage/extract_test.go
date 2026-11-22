@@ -441,11 +441,20 @@ func TestGroupingDeadlineLogBudget(t *testing.T) {
 			}
 		}
 	}
-	if lifetime <= logbudget.CompletionReserve {
-		t.Fatalf("no modeled grouping lifetime past the completion reserve: %s", lifetime)
+	if want := 4*time.Minute + 31*time.Second; lifetime != want {
+		t.Fatalf("modeled grouping lifetime = %s, want %s for one minute of native work plus the reserve", lifetime, want)
 	}
-	// The bubble's clock moves only while every goroutine in it waits, so
-	// the timing cutoff and the deadline pass after grouping waits for them.
+	for _, overrun := range []bool{false, true} {
+		name := "native_cutoff"
+		if overrun {
+			name = "hard_deadline"
+		}
+		t.Run(name, func(t *testing.T) { measureGroupingDeadline(t, lifetime, overrun) })
+	}
+}
+
+func measureGroupingDeadline(t *testing.T, lifetime time.Duration, overrun bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		// Stored timing events carry the clock with nanoseconds, as on a host.
 		time.Sleep(123456789 * time.Nanosecond)
@@ -455,37 +464,61 @@ func TestGroupingDeadlineLogBudget(t *testing.T) {
 		if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusRecorded || out.Classification != "success" {
 			t.Fatalf("extraction: %+v, %v", out, err)
 		}
-		// cmd/reviewer bounds stage work as below: the original execution
-		// deadline, then ecscompletion.Begin's timing cutoff before it. Grouping
-		// starts the modeled lifetime before the deadline, waits for it, and
-		// logs the timing events that follow the cutoff instead of storing them.
+		// Reproduce the deadlines installed by Begin in the unprivileged suite.
+		// Delay entry to the grouping pipeline until its cutoff or the hard
+		// deadline. The latter keeps the worst case for diagnostic log bytes.
 		deadline := time.Now().Add(lifetime)
+		cutoff := deadline.Add(-logbudget.CompletionReserve)
 		ctx, cancel, err := ExecutionContext(context.Background(), deadline.Format(time.RFC3339Nano))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer cancel()
-		ctx = telemetry.WithDiagnosticDeadline(ctx, deadline.Add(-logbudget.CompletionReserve))
-		raw, err := json.Marshal(NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
+		ctx = telemetry.WithDiagnosticDeadline(ctx, deadline.Add(-logbudget.DiagnosticReserve))
+		ctx = WithNativeDeadline(ctx, cutoff)
+		// The fixture runs no agent, so only the hard deadline ends it; the
+		// cutoff is measured on hosted grouping, which it stops before an agent.
+		req := NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true}
+		if !overrun {
+			req.Fixture, req.Agent = false, "codex"
+			// A fixture-shaped root lets the measurement give work_dir its
+			// deployed width.
+			root, err := os.MkdirTemp("", "mar-fixture-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(root)
+			taskWorkRoot = root
+		}
+		raw, err := json.Marshal(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		logs := logbudgettest.Capture(t, "normalize", logctx.TaskARN, logbudget.TaskARN)
 		out, err := Normalize(ctx, raw, Host{Store: store, Schemas: func() (normalize.OperationSchemas, error) {
 			schemas, err := repoSchemas()
-			<-ctx.Done()
+			if overrun {
+				<-ctx.Done()
+			} else {
+				<-time.After(time.Until(cutoff))
+			}
 			return schemas, err
 		}})
-		if out.Classification == "success" || !strings.Contains(logs.String(), `"msg":"stage_deadline_ended_work"`) ||
-			!strings.Contains(logs.String(), `"deadline":"execution_deadline"`) {
-			t.Fatalf("deadline did not end grouping: %+v, %v", out, err)
+		// Only the hard deadline ends the stage context; the cutoff ends native work.
+		if out.Classification == "success" || strings.Contains(logs.String(), `"msg":"stage_deadline_ended_work"`) != overrun ||
+			overrun && !strings.Contains(logs.String(), `"deadline":"execution_deadline"`) {
+			t.Fatalf("deadline did not end grouping: %+v, %v\n%s", out, err, logs)
 		}
-		if !strings.Contains(logs.String(), `"msg":"stage_timing_storage_failed"`) || !strings.Contains(logs.String(), `"reason":"diagnostic_budget_exhausted"`) {
-			t.Fatalf("timing events after the completion reserve were not logged: %s", logs)
+		if got := strings.Contains(logs.String(), `"reason":"diagnostic_budget_exhausted"`); got != overrun {
+			t.Fatalf("unexpected diagnostic cutoff state for overrun=%t: %s", overrun, logs)
 		}
-		// cmd/reviewer's grouping-deadline budget case writes this outcome.
-		if want := (Outcome{RunID: fixtureRunID, Stage: "normalize", Status: StatusRecorded, Classification: "timed_out", Message: "stage deadline exceeded", DiagnosticsIncomplete: true}); out != want || err != nil {
-			t.Fatalf("deadline outcome = %+v, %v; the command budget case assumes %+v", out, err, want)
+		// cmd/reviewer's grouping-deadline budget case writes the overrun outcome.
+		want := Outcome{RunID: fixtureRunID, Stage: "normalize", Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "native work deadline exceeded"}
+		if overrun {
+			want.Phase, want.Message, want.DiagnosticsIncomplete = "", "stage deadline exceeded", true
+		}
+		if out != want || err != nil {
+			t.Fatalf("deadline outcome = %+v, %v, want %+v", out, err, want)
 		}
 		logbudgettest.Check(t, logbudget.GroupFailed, logs.Bytes())
 	})

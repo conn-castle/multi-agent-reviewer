@@ -21,7 +21,9 @@ import (
 type GroupingRequest struct {
 	Agent string
 	// BeforeCommit proves hosted native termination after the AL session completes.
-	BeforeCommit           func() error
+	BeforeCommit func() error
+	// NativeWork is optional. The caller's context still governs input and commit.
+	NativeWork             context.Context
 	Store                  artifacts.Store
 	Now                    func() time.Time
 	Bucket                 string
@@ -151,7 +153,7 @@ func ExecuteGrouping(ctx context.Context, req GroupingRequest) NormalizationResu
 		return commitNormalization(ctx, work, normalize.PipelineResult{}, nil, err)
 	}
 	piped, runErr := normalize.RunGrouping(ctx, req.Normalizer, normalize.PipelineWork{
-		Agent: selection.Agent,
+		NativeWork: req.NativeWork, Agent: selection.Agent,
 		Model: model, Reasoning: reasoning, Diff: diff, WorkDir: req.WorkDir, Schemas: req.Schemas,
 		RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID,
 	}, sources, findings)

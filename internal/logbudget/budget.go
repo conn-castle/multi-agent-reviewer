@@ -1,7 +1,11 @@
 // Package logbudget defines the review log budget used by offline boundary tests.
 package logbudget
 
-import "time"
+import (
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
 
 // $1 / 10,000 reviews at $0.50 per decimal GB for ingestion plus
 // 3 x $0.03 per GB-month for 90 days of storage gives 169,491 bytes/review.
@@ -21,11 +25,9 @@ const (
 	HeartbeatInterval = time.Minute
 	ResourceInterval  = 5 * time.Minute
 	PreparationLimit  = 12 * time.Minute
-	// CompletionReserve is how long before a stage task's completion bound
-	// ecscompletion.Begin stops timing uploads (its callback budget plus one
-	// second); events after that are logged in full instead of stored. A test
-	// in internal/ecscompletion fails when production uses another reserve.
-	CompletionReserve = 16 * time.Second
+	CompletionReserve = reviewer.CompletionReserve
+	// DiagnosticReserve is the existing cutoff for durable timing uploads.
+	DiagnosticReserve = 16 * time.Second
 
 	// Synthetic deployed-width identities for boundary tests.
 	RequestID = "00000000-0000-4000-8000-000000000001"
@@ -106,7 +108,7 @@ var allocations = map[Unit]Allocation{
 	Extract:         {Target: 850, Observed: 5_204, Reason: "stage 2 step timing and retained extraction diagnostics (reference §10)"},
 	ExtractFailed:   {Target: 850, Observed: 12_611, Reason: "stage 2 step timing and retained extraction diagnostics (reference §10)"},
 	Group:           {Target: 1_600, Observed: 3_184, Reason: "stage 2 step timing and retained grouping diagnostics (reference §10)"},
-	GroupFailed:     {Target: 1_600, Observed: 12_699, Reason: "stage 2 step records replace the timing events logged after the completion reserve (reference §10)"},
+	GroupFailed:     {Target: 1_600, Observed: 12_699, Reason: "stage 2 step records replace the timing events logged after the diagnostic upload cutoff (reference §10)"},
 	FinalizeStage:   {Target: 1_500, Observed: 5_509, Reason: "stage 2 step timing for the setup and database failure (reference §10)"},
 	FinalizeRun:     {Target: 1_500},
 	TaskCommand:     {Target: 450, Observed: 711, Reason: "owner decision after measuring healthy ECS stdout and metadata availability"},
@@ -226,40 +228,27 @@ func Workloads(reviewers int) []Workload {
 	}
 	typical := normal("normal", 12*time.Minute+30*time.Second, 3*time.Minute, 3*time.Minute)
 
-	// The full hour has one 60-minute clock: 10 minutes for admission and
-	// preparation, 28 for reviews, 17 for extractions, 5 for grouping.
-	// Reporting and launch overhead are included in those windows. Grouping
-	// reaches the execution deadline, so the normalized and complete reports
-	// and finalization never happen. Grouping's stage returns its timed-out
-	// outcome without error, so the command calls its completion root
-	// (cmd/reviewer runCloudStage), but the root's context ended at that
-	// deadline, so it cannot invoke the broker: no completion is charged. It
-	// writes stage_completion_failed instead. Its timing uploads stop
-	// CompletionReserve before that deadline, so every later timing event is
-	// logged in full and the outcome reports diagnostics_incomplete. The
-	// grouping measurement waits for the deadline before its grouping steps
-	// start, so it also counts as logged the steps a deployed task finishes
-	// and stores before the cutoff. The task's work context and its
-	// completion root's hard exit (ecscompletion.Begin) end at that same
-	// deadline: whether the task writes its failure outcome,
-	// stage_completion_failed and final resource summary before the exit is a
-	// race only an installation can settle. Charge the larger: all are written
-	// (not HardKilled), and Step Functions or MAR's ended-workflow cleanup
-	// stops the task first, adding a kill STOPPED record and a stop request.
-	// The stage command's allowance is measured without the completion root,
-	// which needs uid 0: in place of stage_completion_failed it holds a
-	// task_resource_usage_unavailable record that a deployed task does not
-	// write. Only an installation can measure the difference.
-	tasks := 2*r + 1
-	reports := 1 + r + tasks + 1 // prepared, providers, RUNNING, terminal
+	// The full hour has one clock: 10 minutes for admission and preparation,
+	// 28 for reviews, then extractions and grouping. Grouping gets a minute
+	// of native time before the reserve. Charge the whole shutdown window,
+	// a broker invocation, and the stop/kill records possible if it overruns.
+	// The grouping boundary test measures both a timeout at the native cutoff
+	// and one that reaches the hard deadline and logs the late timing events.
+	// A shutdown that ends at the cutoff lets the workflow report the
+	// normalized result and run finalization in the rest of the reserve;
+	// charge those too, with finalization at its two-minute work limit.
+	groupStart := time.Hour - CompletionReserve - time.Minute
+	tasks := 2*r + 2                     // reviews, extractions, grouping, finalization
+	reports := 1 + r + 1 + 1 + tasks + 1 // prepared, providers, normalized, complete, RUNNING, terminal
 	hour := Workload{"slow / full hour", time.Hour, 10 * time.Minute, []TaskGroup{
 		{Review, r, 10 * time.Minute, 28 * time.Minute, false},
-		{Extract, r, 38 * time.Minute, 17 * time.Minute, false},
-		{GroupFailed, 1, 55 * time.Minute, 5 * time.Minute, false},
+		{Extract, r, 38 * time.Minute, groupStart - 38*time.Minute, false},
+		{GroupFailed, 1, groupStart, time.Hour - groupStart, false},
+		{FinalizeStage, 1, time.Hour - 2*time.Minute, 2 * time.Minute, false},
 	}, review(map[Unit]int{
 		Report: reports, Queue: reports + 1, ExtractStatus: r,
-		Completion: 2 * r, TaskStopped: tasks - 1, TaskKilled: 1, StopRequest: 1,
-		Wake: tasks + 1 + 2,
+		Completion: tasks - 1, TaskStopped: tasks - 1, TaskKilled: 1, StopRequest: 2,
+		Wake: tasks + 1 + 2, FinalizeRun: 1,
 	})}
 
 	// One review launch and one extraction launch fail before their containers

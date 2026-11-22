@@ -67,6 +67,8 @@ func Begin(ctx context.Context) (context.Context, func(), *Root, error) {
 	} else {
 		bounded = logctx.WithDeadlineStopReason(bounded, ctx, "completion_deadline")
 	}
+	// Native work ends a reserve before the bound, so its shutdown can finish.
+	bounded = cloudstage.WithNativeDeadline(bounded, effective.Add(-reviewer.CompletionReserve))
 	timer := time.AfterFunc(time.Until(deadline), func() {
 		logctx.StopRequested(bounded, "completion_deadline", "own_process")
 		os.Exit(1)

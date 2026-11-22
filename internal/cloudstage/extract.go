@@ -82,9 +82,15 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	}
 	defer cleanup()
 	phase = telemetry.StartStage(ctx, "extract_source")
-	result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, WorkDir: workDir, RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID}, work.Source)
+	nativeCtx, stopWork := nativeWorkContext(ctx, !req.Fixture)
+	defer stopWork()
+	result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{
+		NativeWork: nativeCtx, Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning,
+		WorkDir: workDir, RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID,
+	}, work.Source)
 	phase(runErr)
 	logEndedDeadline(ctx, "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
+	stopWork()
 	return commitExtract(ctx, host, store, req, work, started, result, runErr)
 }
 

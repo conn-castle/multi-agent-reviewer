@@ -202,20 +202,20 @@ func TestRootTimingLeavesCompletionBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The log budget's grouping-deadline fixture installs this cutoff.
-			if store.calls != 1 || !store.deadline.Equal(effective.Add(-logbudget.CompletionReserve)) {
-				t.Fatalf("timing cutoff is not the bound minus logbudget.CompletionReserve (%s): uploads=%d deadline=%s effective=%s",
-					logbudget.CompletionReserve, store.calls, store.deadline, effective)
+			if store.calls != 1 || !store.deadline.Equal(effective.Add(-logbudget.DiagnosticReserve)) {
+				t.Fatalf("timing cutoff is not the bound minus logbudget.DiagnosticReserve (%s): uploads=%d deadline=%s effective=%s",
+					logbudget.DiagnosticReserve, store.calls, store.deadline, effective)
 			}
 		})
 	}
 }
 
 // TestRootTimingLeavesCompletionBudget ties the cutoff Begin installs to
-// logbudget.CompletionReserve exactly, but runs only as root. This test runs
+// logbudget.DiagnosticReserve exactly, but runs only as root. This test runs
 // everywhere and detects a change to completionBudget; it cannot detect a
 // change to the one-second exit margin Begin adds, which is a literal in Begin.
-func TestBudgetUsesProductionCompletionReserve(t *testing.T) {
-	if completionBudget+time.Second != logbudget.CompletionReserve {
-		t.Fatalf("Begin reserves %s before its bound, budget assumes %s", completionBudget+time.Second, logbudget.CompletionReserve)
+func TestBudgetUsesProductionDiagnosticReserve(t *testing.T) {
+	if completionBudget+time.Second != logbudget.DiagnosticReserve {
+		t.Fatalf("Begin reserves %s for callback and exit, budget assumes %s", completionBudget+time.Second, logbudget.DiagnosticReserve)
 	}
 }

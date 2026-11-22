@@ -128,15 +128,27 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	}
 	outputPath := filepath.Join(outputDir, "native-output")
 	phase = telemetry.StartStage(ctx, "native_review")
-	reviewErr := adapter.Review(ctx, reviewer.ReviewRequest{
-		CheckoutPath:    checkoutDir,
-		BaseCommit:      loaded.Manifest.ReviewBase(),
-		HeadCommit:      loaded.Manifest.HeadCommit,
-		OutputPath:      outputPath,
-		Model:           selection.Model,
-		Reasoning:       selection.Reasoning,
-		ReviewIntensity: selection.ReviewIntensity,
-	})
+	work, stopWork := nativeWorkContext(ctx, true)
+	defer stopWork()
+	var reviewErr error
+	ran := !reviewer.ReserveEnded(work)
+	if ran {
+		reviewErr = adapter.Review(work, reviewer.ReviewRequest{
+			CheckoutPath:    checkoutDir,
+			BaseCommit:      loaded.Manifest.ReviewBase(),
+			HeadCommit:      loaded.Manifest.HeadCommit,
+			OutputPath:      outputPath,
+			Model:           selection.Model,
+			Reasoning:       selection.Reasoning,
+			ReviewIntensity: selection.ReviewIntensity,
+		})
+	}
+	// Once the reserve's bound has fired the stage is out of time, so no
+	// other classification of a failure matters; secondary failures remain.
+	if (!ran || reviewErr != nil) && reviewer.ReserveEnded(work) {
+		reviewErr = reviewer.ReserveFailure(work, req.Provider, reviewErr)
+	}
+	stopWork()
 	phase(reviewErr)
 	if evidence.Path != "" {
 		evidence.Path = strings.TrimPrefix(evidence.Path, artifacts.RunPrefix(req.RunID)+"/")
