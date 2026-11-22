@@ -97,9 +97,18 @@ func Confirm(ctx context.Context, store artifacts.Store, bucket, cluster, task, 
 		}
 		return nil
 	}
+	_, err = DecodeStopped(body.Bytes(), cluster, task, group)
+	return err
+}
+
+// DecodeStopped validates the original v1 receipt against its expected identity.
+func DecodeStopped(body []byte, cluster, task, group string) (Stopped, error) {
 	var s Stopped
-	if json.Unmarshal(body.Bytes(), &s) != nil {
-		return errors.New("retained ECS stop evidence invalid")
+	if json.Unmarshal(body, &s) != nil {
+		return Stopped{}, errors.New("retained ECS stop evidence invalid")
 	}
-	return s.validate(cluster, task, group)
+	if err := s.validate(cluster, task, group); err != nil {
+		return Stopped{}, err
+	}
+	return s, nil
 }

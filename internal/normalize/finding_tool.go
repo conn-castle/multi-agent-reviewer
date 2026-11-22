@@ -769,17 +769,8 @@ func ValidateExtractionForInstruction(source ProviderSource, raw []byte, instruc
 }
 
 func validateExtractionVersion(source ProviderSource, raw []byte, version string) ([]SourceFinding, error) {
-	if err := validateSource(source.Body); err != nil {
-		return nil, err
-	}
-	if reviewer.ContainsCredential(raw) || credentialInModelJSON(raw) {
-		return nil, classified(reviewer.CredentialDetected, "extract", "extraction result withheld for credential safety")
-	}
-	var doc FindingDocument
-	if err := strictFindingJSON(raw, &doc); err != nil {
-		return nil, err
-	}
-	if err := validateFindingDocumentVersion(source.Body, doc, true, version); err != nil {
+	doc, err := validateExtractionDocument(source, raw, version)
+	if err != nil {
 		return nil, err
 	}
 	var findings []SourceFinding
@@ -796,4 +787,30 @@ func validateExtractionVersion(source ProviderSource, raw []byte, version string
 		findings = append(findings, f)
 	}
 	return findings, nil
+}
+
+// ValidateExtractionDocumentForInstruction verifies the retained document,
+// including context selections, under the current instruction contract.
+func ValidateExtractionDocumentForInstruction(source ProviderSource, raw []byte, instructionVersion string) (FindingDocument, error) {
+	if instructionVersion != ExtractionInstructionVersion {
+		return FindingDocument{}, classified(reviewer.InvalidOutput, "extract", "extraction instruction version is unsupported")
+	}
+	return validateExtractionDocument(source, raw, ExtractionSchemaVersion)
+}
+
+func validateExtractionDocument(source ProviderSource, raw []byte, version string) (FindingDocument, error) {
+	if err := validateSource(source.Body); err != nil {
+		return FindingDocument{}, err
+	}
+	if reviewer.ContainsCredential(raw) || credentialInModelJSON(raw) {
+		return FindingDocument{}, classified(reviewer.CredentialDetected, "extract", "extraction result withheld for credential safety")
+	}
+	var doc FindingDocument
+	if err := strictFindingJSON(raw, &doc); err != nil {
+		return FindingDocument{}, err
+	}
+	if err := validateFindingDocumentVersion(source.Body, doc, true, version); err != nil {
+		return FindingDocument{}, err
+	}
+	return doc, nil
 }

@@ -479,11 +479,11 @@ func LocalEvidenceReference(dir, key string) *EvidenceReference {
 		return ref
 	}
 	body, err := io.ReadAll(io.LimitReader(f, (8<<20)+1))
-	if err != nil || len(body) > 8<<20 || !SafeDiagnostic(body) {
+	if err != nil {
 		return ref
 	}
-	var index EvidenceIndex
-	if json.Unmarshal(body, &index) != nil || index.Version != "execution-evidence.v1" {
+	index, err := DecodeEvidenceIndex(body)
+	if err != nil {
 		return ref
 	}
 	ref.SHA256 = sha256Hex(body)
@@ -494,6 +494,16 @@ func LocalEvidenceReference(dir, key string) *EvidenceReference {
 		ref.Gap = "capture incomplete"
 	}
 	return ref
+}
+
+// DecodeEvidenceIndex reads the host-owned terminal evidence summary.
+func DecodeEvidenceIndex(body []byte) (EvidenceIndex, error) {
+	var index EvidenceIndex
+	if len(body) > 8<<20 || !SafeDiagnostic(body) ||
+		json.Unmarshal(body, &index) != nil || index.Version != "execution-evidence.v1" {
+		return EvidenceIndex{}, errors.New("terminal evidence index invalid")
+	}
+	return index, nil
 }
 
 // CheckOutput prevents known invocation credentials from reaching source

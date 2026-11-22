@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -55,7 +56,9 @@ type LoadedRun struct {
 type ManifestView = prepare.Manifest
 
 // LoadRunManifest downloads the completion marker and derives its size and digest.
-func LoadRunManifest(ctx context.Context, store artifacts.Store, bucket, runID string) (LoadedRun, error) {
+func LoadRunManifest(ctx context.Context, store interface {
+	GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error)
+}, bucket, runID string) (LoadedRun, error) {
 	key, err := artifacts.ManifestKey(runID)
 	if err != nil {
 		return LoadedRun{}, err

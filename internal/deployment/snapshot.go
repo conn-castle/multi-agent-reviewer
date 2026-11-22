@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"strings"
 
@@ -132,7 +133,9 @@ func Retain(ctx context.Context, store artifacts.Store, bucket string, snapshot 
 	return &ref, nil
 }
 
-func Load(ctx context.Context, store artifacts.Store, bucket string, ref manifests.FixedObjectIdentity) (Snapshot, error) {
+func Load(ctx context.Context, store interface {
+	GetVerified(context.Context, string, string, io.Writer, int64, string) error
+}, bucket string, ref manifests.FixedObjectIdentity) (Snapshot, error) {
 	key, err := Key(ref)
 	if err != nil {
 		return Snapshot{}, err

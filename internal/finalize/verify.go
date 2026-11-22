@@ -467,19 +467,28 @@ func verifyWarnings(ctx context.Context, store artifacts.Store, req Request, nor
 		}
 	}
 	for _, w := range doc.Warnings {
-		key := manifests.ReviewerKey(w.Provider, w.ReviewerID)
-		item, ok := extractions[key]
-		if !ok || item.Provider != w.Provider || item.ReviewerID != w.ReviewerID || item.ProviderAttemptID != w.ProviderAttemptID || *item.Extraction != w.Extraction {
-			return nil, fail("verify", "fidelity warning is not linked to a verified extraction")
-		}
-		if findings[w.FindingID] != key {
-			return nil, fail("verify", "fidelity warning names an unknown finding")
-		}
-		if _, ok := findings[w.GroupRepresentative]; !ok {
-			return nil, fail("verify", "fidelity warning names an unknown group representative")
+		if err := ValidateWarningLinks(w, extractions, findings); err != nil {
+			return nil, err
 		}
 	}
 	return doc.Warnings, nil
+}
+
+// ValidateWarningLinks verifies one warning against the verified extractions
+// and findings of its normalization attempt.
+func ValidateWarningLinks(w manifests.FidelityWarningRecord, extractions map[string]manifests.NormalizationProviderInput, findings map[string]string) error {
+	key := manifests.ReviewerKey(w.Provider, w.ReviewerID)
+	item, ok := extractions[key]
+	if !ok || item.Extraction == nil || item.Provider != w.Provider || item.ReviewerID != w.ReviewerID || item.ProviderAttemptID != w.ProviderAttemptID || *item.Extraction != w.Extraction {
+		return fail("verify", "fidelity warning is not linked to a verified extraction")
+	}
+	if findings[w.FindingID] != key {
+		return fail("verify", "fidelity warning names an unknown finding")
+	}
+	if _, ok := findings[w.GroupRepresentative]; !ok {
+		return fail("verify", "fidelity warning names an unknown group representative")
+	}
+	return nil
 }
 
 func sameObject(link manifests.LinkedObject, ident manifests.ObjectIdentity) bool {

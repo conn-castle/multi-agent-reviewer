@@ -175,6 +175,11 @@ func selectionFor(provider string) containerrun.Selection {
 }
 
 func runSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (containerrun.Selection, error) {
+	return RunSelection(manifest, provider, expectedProvider...)
+}
+
+// RunSelection verifies and returns the reviewer's frozen selection.
+func RunSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (containerrun.Selection, error) {
 	if !slices.Contains(manifest.ReviewerIDs(), provider) {
 		return containerrun.Selection{}, failure.New("reviewer is not selected for this run")
 	}

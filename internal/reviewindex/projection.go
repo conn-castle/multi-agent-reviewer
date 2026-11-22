@@ -1,0 +1,731 @@
+package reviewindex
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"maps"
+	"path"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+)
+
+const (
+	missing   = "missing_object"
+	invalid   = "invalid_record"
+	mismatch  = "hash_mismatch"
+	unknown   = "unknown_version"
+	ambiguous = "ambiguous_attempt"
+	layout    = "not_recorded_in_layout"
+	// loadFailed names a run whose index transaction failed and rolled back.
+	loadFailed = "load_failed"
+)
+
+type sourceRef struct {
+	Key    string `json:"key"`
+	SHA256 string `json:"sha256"`
+}
+
+type object struct {
+	size        int64
+	sum, reason string
+}
+
+type row struct {
+	values  map[string]any
+	reasons map[string]string
+	sources map[string]string
+}
+
+func newRow(keys map[string]any) *row {
+	return &row{keys, map[string]string{}, map[string]string{}}
+}
+
+func (r *row) mark(reason, columns string) {
+	for _, column := range strings.Fields(columns) {
+		delete(r.values, column)
+		r.reasons[column] = reason
+	}
+}
+
+func (r *row) set(column string, value any) {
+	r.values[column] = value
+	delete(r.reasons, column)
+}
+
+func (r *row) text(column, value string) {
+	if value != "" {
+		r.set(column, value)
+	}
+}
+
+func fact[T any](r *row, column string, value *T, reason string) {
+	if value != nil {
+		r.set(column, *value)
+	} else if reason != "" {
+		r.mark(reason, column)
+	}
+}
+
+func (r *row) json() map[string]any {
+	refs := make([]sourceRef, 0, len(r.sources))
+	for _, key := range slices.Sorted(maps.Keys(r.sources)) {
+		refs = append(refs, sourceRef{key, r.sources[key]})
+	}
+	values := maps.Clone(r.values)
+	values["unavailable"], values["sources"] = r.reasons, refs
+	return values
+}
+
+type Issue struct {
+	RunID        string `json:"run_id,omitempty"`
+	Key          string `json:"key"`
+	Reason       string `json:"reason"`
+	unrecognized bool
+	EventIDs     []int64 `json:"event_ids,omitempty"`
+	// Detail names the failed database action, SQLSTATE and identifiers.
+	Detail string `json:"detail,omitempty"`
+}
+
+type projection struct {
+	ctx            context.Context
+	source         directory
+	run, prefix    string
+	objects        map[string]object
+	issues         []Issue
+	pending        map[string]bool
+	stops          map[[2]string]stopEvidence
+	rows           map[string][]*row
+	review         *row
+	manifest       stage.LoadedRun
+	manifestReason string
+	admissionOnly  bool
+	generations    map[int64]*execution
+	latest         int64
+}
+
+type execution struct {
+	input        *cloudstage.PrepareRequest
+	inputReason  string
+	inputSources []string
+	raw          map[string]json.RawMessage
+	ends         []endRecord
+	endReason    string
+	segmentGaps  map[int32]string
+	rejectedEnds bool
+	fixture      *bool
+	machine      string
+}
+
+type endRecord struct {
+	key     string
+	redrive int32
+	record  recorder.ExecutionEnd
+}
+
+func (p *projection) add(table string, r *row) {
+	p.rows[table] = append(p.rows[table], r)
+}
+
+func (p *projection) sourceFor(r *row, keys ...string) {
+	for _, key := range keys {
+		if o := p.objects[key]; o.sum != "" && o.reason == "" {
+			r.sources[key] = o.sum
+		}
+	}
+}
+
+func (p *projection) key(rel string) string { return p.prefix + rel }
+
+func (p *projection) issue(key, reason string) {
+	p.issues = append(p.issues, Issue{RunID: p.run, Key: key, Reason: reason})
+}
+
+func (p *projection) read(key string, max int64) ([]byte, string) {
+	var b bytes.Buffer
+	size, sum, err := p.source.GetExact(p.ctx, "", key, &b, max)
+	result := object{size: size, sum: sum}
+	if errors.Is(err, fs.ErrNotExist) {
+		result.reason = missing
+	} else if err != nil {
+		result.reason = invalid
+	}
+	p.objects[key] = result
+	return b.Bytes(), result.reason
+}
+
+func (p *projection) linked(key string, size int64, sum string, max int64) ([]byte, string) {
+	body, reason := p.read(key, max)
+	o := p.objects[key]
+	if reason == "" && (o.size != size || o.sum != sum) || reason == invalid && o.size > max && size <= max {
+		reason = mismatch
+	}
+	if reason != "" {
+		p.issue(key, reason)
+	}
+	return body, reason
+}
+
+func (p *projection) checkLink(key string, size int64, sum string) string {
+	o, found := p.objects[key]
+	if !found {
+		_, _ = p.read(key, artifacts.MaxManifestBytes)
+		o = p.objects[key]
+	}
+	if o.reason != "" {
+		return o.reason
+	}
+	if o.size != size || o.sum != sum {
+		return mismatch
+	}
+	return ""
+}
+
+func (p *projection) digest() string {
+	h := sha256.New()
+	part := func(value string) {
+		_ = binary.Write(h, binary.BigEndian, uint64(len(value)))
+		_, _ = io.WriteString(h, value)
+	}
+	for _, key := range slices.Sorted(maps.Keys(p.objects)) {
+		o := p.objects[key]
+		part(key)
+		part(o.reason)
+		part(strconv.FormatInt(o.size, 10))
+		part(o.sum)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (p *projection) generation(n int64) *execution {
+	if p.generations[n] == nil {
+		p.generations[n] = &execution{inputReason: missing, endReason: missing}
+	}
+	p.latest = max(p.latest, n)
+	return p.generations[n]
+}
+
+func fields(body []byte) map[string]json.RawMessage {
+	var m map[string]json.RawMessage
+	_ = json.Unmarshal(body, &m)
+	return m
+}
+
+func present(m map[string]json.RawMessage, name string) bool {
+	value := m[name]
+	return len(value) > 0 && !bytes.Equal(value, []byte("null"))
+}
+
+func version(body []byte, field, want string) string {
+	m := fields(body)
+	if m == nil || !present(m, field) {
+		return invalid
+	}
+	var got string
+	if json.Unmarshal(m[field], &got) != nil || got == "" {
+		return invalid
+	}
+	if got != want {
+		return unknown
+	}
+	return ""
+}
+
+func (p *projection) identity(key string) manifests.ObjectIdentity {
+	o := p.objects[p.key(key)]
+	return manifests.ObjectIdentity{Path: key, SizeBytes: o.size, SHA256: o.sum}
+}
+
+func (p *projection) reject(key string, reason string) string {
+	p.issue(key, reason)
+	return reason
+}
+
+func (p *projection) readManifest() {
+	key := p.key("run-manifest.json")
+	body, reason := p.read(key, artifacts.MaxManifestBytes)
+	if reason == "" {
+		reason = version(body, "schema_version", manifests.RunManifestSchema)
+	}
+	if reason == "" {
+		var err error
+		p.manifest, err = stage.LoadRunManifest(p.ctx, p.source, "", p.run)
+		if err != nil || p.manifest.Size != p.objects[key].size || p.manifest.SHA256 != p.objects[key].sum {
+			reason = invalid
+		}
+	}
+	p.manifestReason = reason
+}
+
+func (p *projection) readInput(g int64, rel string) {
+	x := p.generation(g)
+	key := p.key(rel)
+	body, reason := p.read(key, artifacts.MaxManifestBytes)
+	if reason != "" {
+		x.inputReason = p.reject(key, reason)
+		return
+	}
+	i, err := cloudstage.DecodeExecutionInput(body)
+	raw := fields(body)
+	_, compact := raw["stored_input"]
+	if err != nil || compact || i.RunID != p.run ||
+		(g == 0 && (i.Recovery != nil || i.StoredInputPath != "" && i.StoredInputPath != rel)) ||
+		(g > 0 && (i.Recovery == nil || i.Recovery.Generation != g || i.StoredInputPath != rel)) {
+		x.inputReason = p.reject(key, invalid)
+		return
+	}
+	x.inputSources = []string{key}
+	if g > 0 {
+		original := p.key(cloudstage.StoredInputPath)
+		previous := cloudstage.StoredInputPath
+		if g > 1 {
+			previous = cloudstage.RecoveryInputPath(g - 1)
+		}
+		if i.Recovery.PreviousInput.Path != previous {
+			x.inputReason = p.reject(key, invalid)
+			return
+		}
+		for _, link := range []manifests.ObjectIdentity{
+			{Path: cloudstage.StoredInputPath, SizeBytes: i.Recovery.OriginalInput.SizeBytes, SHA256: i.Recovery.OriginalInput.SHA256},
+			i.Recovery.PreviousInput,
+		} {
+			if link.SizeBytes < 1 || link.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(link.SHA256) {
+				x.inputReason = p.reject(key, invalid)
+				return
+			}
+			linkedKey := p.key(link.Path)
+			if reason := p.checkLink(linkedKey, link.SizeBytes, link.SHA256); reason != "" {
+				p.issue(linkedKey, reason)
+				x.inputReason = p.reject(key, reason)
+				return
+			}
+			x.inputSources = append(x.inputSources, linkedKey)
+		}
+		root := p.generations[0]
+		prior := p.generations[g-1]
+		if root == nil || root.input == nil || prior == nil || prior.input == nil {
+			x.inputReason = p.reject(key, invalid)
+			return
+		}
+		if root.input.Bucket != i.Bucket || prior.input.Bucket != i.Bucket ||
+			!strings.EqualFold(root.input.Repository, i.Repository) || root.input.PullNumber != i.PullNumber ||
+			!reflect.DeepEqual(root.input.Settings, i.Settings) || !sameRecoveryRoster(prior.input.Providers, i.Providers) {
+			x.inputReason = p.reject(key, invalid)
+			return
+		}
+		for number, earlier := range p.generations {
+			if number >= g || earlier.input == nil {
+				continue
+			}
+			if earlier.input.NormalizationAttemptID == i.NormalizationAttemptID {
+				x.inputReason = p.reject(key, invalid)
+				return
+			}
+			for idx, provider := range i.Providers {
+				if !provider.ReuseNative && provider.ProviderAttemptID == earlier.input.Providers[idx].ProviderAttemptID {
+					x.inputReason = p.reject(key, invalid)
+					return
+				}
+			}
+		}
+		x.inputSources = append(x.inputSources, original)
+	}
+	if p.manifestReason == "" {
+		m := p.manifest.Manifest
+		if !strings.EqualFold(m.Repository.Owner+"/"+m.Repository.Name, i.Repository) || m.PullRequest != i.PullNumber {
+			x.inputReason = p.reject(key, invalid)
+			return
+		}
+		x.inputSources = append(x.inputSources, p.key("run-manifest.json"))
+	}
+	x.input, x.inputReason, x.raw = &i, "", raw
+}
+
+func sameRecoveryRoster(previous, next []cloudstage.ProviderWork) bool {
+	if len(previous) != len(next) {
+		return false
+	}
+	for i, item := range next {
+		if item.ReviewerKey() != previous[i].ReviewerKey() || item.Provider != previous[i].Provider ||
+			(item.ProviderAttemptID == previous[i].ProviderAttemptID) != item.ReuseNative {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *projection) readEnd(g int64, redrive int32, key string) {
+	x := p.generation(g)
+	body, reason := p.read(key, recorder.MaxExecutionEndBytes)
+	if reason == "" {
+		reason = version(body, "schema_version", recorder.ExecutionEndSchema)
+	}
+	if reason == "" {
+		e, err := recorder.DecodeExecutionEnd(body, p.run, g, redrive)
+		if err != nil || !endName(e.ExecutionARN, p.run, g) {
+			reason = invalid
+		} else {
+			x.ends = append(x.ends, endRecord{key, redrive, e})
+			return
+		}
+	}
+	x.endReason = p.reject(key, reason)
+	// A rejected end's segment is missing for completeness.
+	x.rejectedEnds = true
+}
+
+func endName(arn, run string, g int64) bool {
+	name := arn[strings.LastIndexByte(arn, ':')+1:]
+	if g > 0 {
+		return name == "resume-"+run+"-"+strconv.FormatInt(g, 10)
+	}
+	hash, legacy := strings.CutPrefix(name, "github-")
+	return name == run || legacy && strings.HasPrefix(hash, run) && artifacts.ValidSHA256(hash)
+}
+
+func (p *projection) describe() {
+	r := p.review
+	key := p.key(reviewrecord.DescriptionPath)
+	body, reason := p.read(key, reviewrecord.MaxDescriptionBytes)
+	if reason == missing && (p.admissionOnly || p.generations[0].machine == "FixtureMachine") {
+		r.mark(layout, "title author_id author_login head_ref base_ref pr_metadata_source pr_metadata_observed_at")
+		return
+	}
+	if reason == "" {
+		reason = version(body, "schema_version", reviewrecord.DescriptionVersion)
+	}
+	if reason == "" {
+		d, err := reviewrecord.DecodeDescription(body)
+		switch {
+		case err != nil:
+			reason = invalid
+		case p.manifestReason != "":
+			reason = p.manifestReason
+		default:
+			reason = p.checkLink(p.key(d.RunManifest.Path), d.RunManifest.SizeBytes, d.RunManifest.SHA256)
+			if reason == "" {
+				fact(r, "title", d.Title, d.Unavailable["title"])
+				fact(r, "author_id", d.AuthorID, d.Unavailable["author_id"])
+				fact(r, "author_login", d.AuthorLogin, d.Unavailable["author_login"])
+				fact(r, "head_ref", d.HeadRef, d.Unavailable["head_ref"])
+				fact(r, "base_ref", d.BaseRef, d.Unavailable["base_ref"])
+				r.set("pr_metadata_source", d.Source)
+				r.set("pr_metadata_observed_at", d.ObservedAt)
+				p.sourceFor(r, key, p.key(d.RunManifest.Path))
+				return
+			}
+		}
+	}
+	p.issue(key, reason)
+	r.mark(reason, "title author_id author_login head_ref base_ref pr_metadata_source pr_metadata_observed_at")
+}
+
+func (p *projection) projectReview() {
+	r := newRow(map[string]any{"run_id": p.run})
+	p.review = r
+	reason := orLayout(p.manifestReason)
+	if p.admissionOnly && reason == missing {
+		reason = layout
+	}
+	r.mark(reason, "repository_id repository_name pull_number base_commit head_commit merge_base_commit prepared_at selected_reviewers")
+	if p.manifestReason == "" {
+		m := p.manifest.Manifest
+		r.set("repository_id", m.Repository.ID)
+		r.set("repository_name", m.Repository.Owner+"/"+m.Repository.Name)
+		r.set("pull_number", m.PullRequest)
+		r.set("base_commit", m.BaseCommit)
+		r.set("head_commit", m.HeadCommit)
+		r.set("merge_base_commit", m.MergeBaseCommit)
+		if t := timestamp(m.PreparedAt); t != nil {
+			r.set("prepared_at", *t)
+		}
+		if m.SelectedReviewers != nil {
+			r.set("selected_reviewers", m.SelectedReviewers)
+		}
+		p.sourceFor(r, p.key("run-manifest.json"))
+	}
+	r.mark(missing, "automatic fixture")
+	x := p.generations[0]
+	if x != nil {
+		r.mark(orLayout(x.inputReason), "automatic")
+		switch {
+		case x.machine == invalid:
+			r.mark(invalid, "fixture")
+		case len(x.ends) == 0:
+			r.mark(firstText(x.endReason, orLayout(x.inputReason)), "fixture")
+		default:
+			r.mark(orLayout(x.inputReason), "fixture")
+		}
+		if x.input != nil {
+			if _, known := r.values["repository_name"]; !known {
+				r.set("repository_name", x.input.Repository)
+				r.set("pull_number", x.input.PullNumber)
+				p.sourceFor(r, x.inputSources...)
+			}
+			if present(x.raw, "automatic") {
+				r.set("automatic", x.input.Automatic)
+				p.sourceFor(r, x.inputSources...)
+			}
+		}
+	}
+	for _, g := range slices.Sorted(maps.Keys(p.generations)) {
+		x := p.generations[g]
+		if x.fixture == nil {
+			continue
+		}
+		if have, ok := r.values["fixture"]; ok && have != *x.fixture {
+			r.mark(invalid, "fixture")
+			p.issue(p.prefix, invalid)
+			break
+		}
+		r.set("fixture", *x.fixture)
+		p.sourceFor(r, x.inputSources...)
+		for _, end := range x.ends {
+			p.sourceFor(r, end.key)
+		}
+	}
+	if p.manifestReason != "" && !(p.admissionOnly && p.manifestReason == missing) {
+		p.issue(p.key("run-manifest.json"), p.manifestReason)
+	}
+	p.describe()
+	p.add("reviews", r)
+}
+
+func orLayout(reason string) string {
+	if reason == "" {
+		return layout
+	}
+	return reason
+}
+
+func timestamp(raw string) *time.Time {
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil || t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+func (p *projection) projectExecution(g int64, x *execution) {
+	if x.input == nil && len(x.ends) == 0 {
+		return
+	}
+	r := newRow(map[string]any{"run_id": p.run, "generation": g})
+	r.mark(orLayout(x.endReason), "execution_arn state_machine_arn started_at stopped_at status error redrive_count admission_outcome ran record_complete")
+	r.mark(orLayout(x.inputReason), "requested_by deployment_sha256")
+	if x.input != nil {
+		p.sourceFor(r, x.inputSources...)
+		if x.input.Recovery != nil && x.input.Recovery.RequestedBy > 0 {
+			r.set("requested_by", x.input.Recovery.RequestedBy)
+		}
+		if ref := x.input.Deployment; ref != nil {
+			key, _ := deployment.Key(*ref)
+			body, reason := p.linked(key, ref.SizeBytes, ref.SHA256, artifacts.MaxManifestBytes)
+			if reason == "" {
+				var wire int
+				if json.Unmarshal(fields(body)["schema_version"], &wire) != nil || wire < 1 {
+					reason = p.reject(key, invalid)
+				} else if wire != 1 {
+					reason = p.reject(key, unknown)
+				} else if _, err := deployment.Load(p.ctx, p.source, x.input.Bucket, *ref); err != nil {
+					reason = p.reject(key, invalid)
+				}
+			}
+			if reason == "" {
+				r.set("deployment_sha256", ref.SHA256)
+				p.sourceFor(r, key)
+			} else {
+				r.mark(reason, "deployment_sha256")
+			}
+		}
+	}
+	if len(x.ends) > 0 {
+		e := x.ends[len(x.ends)-1].record
+		r.set("execution_arn", e.ExecutionARN)
+		r.set("status", e.Status)
+		fact(r, "state_machine_arn", e.MachineARN, e.Unavailable["state_machine_arn"])
+		fact(r, "started_at", e.StartedAt, e.Unavailable["started_at"])
+		fact(r, "stopped_at", e.StoppedAt, e.Unavailable["stopped_at"])
+		fact(r, "error", e.Error, e.Unavailable["error"])
+		fact(r, "redrive_count", e.RedriveCount, e.Unavailable["redrive_count"])
+		fact(r, "admission_outcome", e.Admission, e.Unavailable["admission_outcome"])
+		r.set("ran", true)
+		r.set("record_complete", len(x.segmentGaps) == 0 && !x.rejectedEnds && !slices.ContainsFunc(x.ends, func(end endRecord) bool {
+			return end.record.History == nil || end.record.Tasks == nil || end.record.ControlStates == nil
+		}))
+		for _, end := range x.ends {
+			p.sourceFor(r, end.key)
+		}
+	}
+	p.add("executions", r)
+}
+
+func generationNumber(raw string) (int64, bool) {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	return n, err == nil && n >= 0 && strconv.FormatInt(n, 10) == raw
+}
+
+func endNumbers(rel string) (int64, int32, bool) {
+	left, right, ok := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(rel, "execution-end/"), ".json"), "-")
+	g, gok := generationNumber(left)
+	r, rok := generationNumber(right)
+	return g, int32(r), ok && gok && rok && r <= 1<<31-1 && strings.HasSuffix(rel, ".json")
+}
+
+func attemptKind(rel string) string {
+	parts := strings.Split(rel, "/")
+	switch {
+	case len(parts) == 5 && parts[0] == "providers" && reviewsettings.Known(parts[1]) && parts[2] == "review" && artifacts.ValidID(parts[3]) && parts[4] == "manifest.json":
+		return "review"
+	case len(parts) == 4 && parts[0] == "extraction" && (reviewsettings.ValidInstanceID(parts[1]) || reviewsettings.Known(parts[1])) && artifacts.ValidID(parts[2]) && parts[3] == "manifest.json":
+		return "extract"
+	case len(parts) == 3 && parts[0] == "normalization" && artifacts.ValidID(parts[1]) && parts[2] == "manifest.json":
+		return "normalize"
+	}
+	return ""
+}
+
+func malformedAttemptKey(rel string) bool {
+	parts := strings.Split(rel, "/")
+	if path.Base(rel) != "manifest.json" {
+		return false
+	}
+	switch parts[0] {
+	case "providers":
+		return len(parts) == 5 && reviewsettings.Known(parts[1]) && parts[2] == "review" && !artifacts.ValidID(parts[3])
+	case "extraction":
+		return len(parts) == 4 && (!reviewsettings.ValidInstanceID(parts[1]) || !artifacts.ValidID(parts[2]))
+	case "normalization":
+		return len(parts) == 3 && !artifacts.ValidID(parts[1])
+	}
+	return false
+}
+
+// fileKey reports whether the layout places a file at a mirror key under a
+// run.
+func fileKey(key string) bool {
+	_, rel, ok := strings.Cut(strings.TrimPrefix(key, "runs/"), "/")
+	if !ok {
+		return false
+	}
+	switch {
+	case rel == "run-manifest.json", rel == reviewrecord.DescriptionPath, rel == cloudstage.StoredInputPath, auxiliaryFiles[rel],
+		attemptKind(rel) != "", strings.HasPrefix(rel, "execution-end/"),
+		strings.HasPrefix(rel, "recovery/") && path.Base(rel) == cloudstage.StoredInputPath:
+		return true
+	}
+	parent, name := path.Split(rel)
+	if folder, capture, ok := strings.Cut(rel, "/evidence/"); ok && attemptKind(folder+"/manifest.json") != "" {
+		// An attempt's pinned execution evidence index.
+		return path.Base(capture) == "index.json"
+	}
+	return attemptFiles[name] && attemptKind(parent+"manifest.json") != ""
+}
+
+var auxiliaryFiles = map[string]bool{"checkout.tar.gz": true, "diff.patch": true, "admission.json": true, "head.json": true, "preparation.json": true}
+
+var attemptFiles = map[string]bool{"native-output": true, "instruction": true, "output-schema": true, "normalized-output": true,
+	"warnings": true, "call-log": true, "extraction-output": true, "launch-evidence": true}
+
+func auxiliary(rel string) bool {
+	if auxiliaryFiles[rel] {
+		return true
+	}
+	parts := strings.Split(rel, "/")
+	switch parts[0] {
+	case "timing", "call-logs", "preparation", "finalization":
+		return len(parts) > 1
+	case "status":
+		return len(parts) == 3 && parts[1] == "join" && strings.HasSuffix(parts[2], ".json")
+	}
+	for i := 1; i < len(parts); i++ {
+		if attemptKind(strings.Join(parts[:i], "/")+"/manifest.json") == "" {
+			continue
+		}
+		if i == len(parts)-1 && attemptFiles[parts[i]] {
+			return true
+		}
+		return parts[i] == "evidence" || parts[i] == "timing"
+	}
+	return false
+}
+
+func (p *projection) collect(keys []string) map[string]string {
+	inputs := map[int64]string{0: cloudstage.StoredInputPath}
+	attempts := map[string]string{}
+	p.readManifest()
+	for _, key := range keys {
+		rel := strings.TrimPrefix(key, p.prefix)
+		if rel == "" || rel == "run-manifest.json" || rel == reviewrecord.DescriptionPath || rel == cloudstage.StoredInputPath {
+			continue
+		}
+		switch {
+		case artifacts.ValidRelativePath(rel) != nil:
+			p.objects[key] = object{reason: invalid}
+			p.issue(key, invalid)
+		case strings.HasPrefix(rel, "execution-end/"):
+			if g, r, ok := endNumbers(rel); ok && recorder.ExecutionEndKey(p.run, g, r) == key {
+				p.readEnd(g, r, key)
+			} else {
+				p.objects[key] = object{reason: invalid}
+				p.issue(key, invalid)
+			}
+		case strings.HasPrefix(rel, "recovery/") && path.Base(rel) == cloudstage.StoredInputPath:
+			parts := strings.Split(rel, "/")
+			g, ok := generationNumber(parts[1])
+			if !ok || g == 0 || rel != cloudstage.RecoveryInputPath(g) {
+				p.objects[key] = object{reason: invalid}
+				p.issue(key, invalid)
+			} else {
+				inputs[g] = rel
+			}
+		case attemptKind(rel) != "":
+			attempts[rel] = attemptKind(rel)
+		case malformedAttemptKey(rel):
+			p.objects[key] = object{reason: invalid}
+			p.issue(key, invalid)
+		case auxiliary(rel):
+			if p.source.unsafe[key] {
+				p.objects[key] = object{reason: invalid}
+				p.issue(key, invalid)
+			}
+			// Excluded objects contribute no contents to the source digest.
+		case p.source.unsafe[key]:
+			// A wrong type is a fact about the key before its name is.
+			p.objects[key] = object{reason: invalid}
+			p.issue(key, invalid)
+		default:
+			// Unknown names contribute to the digest without opening their files.
+			p.objects[key] = object{reason: unknown}
+			p.issues = append(p.issues, Issue{RunID: p.run, Key: key, Reason: unknown, unrecognized: true})
+		}
+	}
+	// A generation known only from its end record still expects its input.
+	for g := range p.generations {
+		if _, listed := inputs[g]; !listed {
+			inputs[g] = cloudstage.RecoveryInputPath(g)
+		}
+	}
+	for _, g := range slices.Sorted(maps.Keys(inputs)) {
+		p.readInput(g, inputs[g])
+	}
+	return attempts
+}

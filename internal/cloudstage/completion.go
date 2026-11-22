@@ -112,6 +112,11 @@ func (c Completion) Result(ctx context.Context, store artifacts.Store) (string, 
 			refs = append(refs, manifests.ObjectIdentity{Path: e.ManifestPath, SizeBytes: e.ManifestSize, SHA256: e.ManifestSHA256})
 		}
 	}
+	return CompletionResultDigest(refs)
+}
+
+// CompletionResultDigest hashes the ordered committed object identities.
+func CompletionResultDigest(refs []manifests.ObjectIdentity) (string, error) {
 	body, err := json.Marshal(refs)
 	if err != nil {
 		return "", err

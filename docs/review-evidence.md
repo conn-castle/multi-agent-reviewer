@@ -31,6 +31,83 @@ Keep private text/credentials out of public issues. Inspect safe failure records
 and retained invocation bytes locally. Use CloudWatch/workflow history for bytes
 or outcomes that were never committed; the collector cannot reconstruct them.
 
+## Index a local mirror
+
+Build `cmd/review-index` and run `review-index load --source-dir DIR` with
+`MAR_DATABASE_URL` set to a local PostgreSQL 16 database. Use a working copy
+rooted above `runs/`, `deployments/`, `ecs-stop-reports/` and `ecs-stopped/`.
+The loader preserves the mirror's paths and indexes current stored record
+formats in `mar_index` with file provenance. Older layouts are reported as
+`unknown_version` or `invalid_record` pending historical decoders. It refuses
+symlinks, including symlinked components of `--source-dir`. It reports
+unrecognized file keys as `unknown_version` and leaves their contents unread.
+The source directory must contain a `runs/` directory, or the sweep stops, and
+must not change during a load. Three outcomes are facts about stored data. A
+file or directory that does not exist at any lookup is `missing_object`, or is
+simply not listed. An entry of the wrong type (a symlink, a special file, or a
+directory where the layout places a file) is `invalid_record` for its key,
+before any `unknown_version`, and is never read; its type comes from file
+system metadata before and after opening. Content that fails its size, hash or
+decoding costs its dependent facts. Any other operating system error while
+listing, inspecting, opening or reading a file or directory, including
+permission denied, stops the sweep with exit 1. The error names the operation
+and the mirror-relative key of the file or directory that failed (for a listing,
+the directory being listed), and nothing is recorded about any run because of
+it.
+
+An unavailable fact carries its producer's reason as stored or one of the
+loader's: `missing_object`, `invalid_record`, `hash_mismatch`,
+`unknown_version`, `ambiguous_attempt` or `not_recorded_in_layout`. Whenever the
+verified run manifest is available, an attempt's reviewer and provider must be
+in its roster; an attempt that conflicts is `invalid_record`. Each step records
+the agent, model, reasoning and intensity that the verified attempt manifest
+says ran (for a native review, the agent is the provider); whether they match
+the run's settings is the finalizer's publish gate, not a condition for
+indexing.
+
+After a failed save the run's transaction is rolled back. The sweep stops with
+exit 1 when the load's context is cancelled or expired, the rollback fails, the
+connection is closed or not idle after the rollback, or PostgreSQL returns an
+SQLSTATE outside class 22 (data exception), class 23 (integrity constraint
+violation) and 57014. The error names the condition and keeps the save error.
+Otherwise the failure is that run's and is reported as `load_failed`. This
+includes SQLSTATE 57014 for a statement timeout or a statement cancelled, for
+example by `pg_cancel_backend`, while the load's own context is still live, and
+a client-side error such as encoding a value. The detail names the PostgreSQL
+SQLSTATE and the quoted schema, table and constraint names when present. The
+run's earlier rows stay committed but are not counted in coverage, and later
+runs still load.
+
+An unchanged run keeps its existing row versions. The loader refuses a
+concurrent load and requires `--rebuild` to replace a missing or incompatible
+schema version; a version it cannot read is reported as a database error.
+`mar_index` is the loader's own schema. Rebuild replaces it in one transaction
+and refuses when `mar_index` holds a relation or function the embedded schema
+does not create, or when something outside it depends on it, including an
+object outside `mar_index` that PostgreSQL would drop automatically with the
+loader's tables, such as extended statistics in another schema. Rebuild never
+drops anything outside `mar_index`. It does not compare definitions: anything
+inside `mar_index` attached to the loader's own tables is dropped with them.
+PostgreSQL 16 is the supported version. The index is
+derived data, and `--rebuild` does not guarantee that the previous index
+survives a failed rebuild. The loader enumerates the mirror before replacing
+the schema, only as a cheap precheck. A rebuild that stops part-way leaves a
+partial index and exits 1; running the load again completes it.
+
+The coverage report lists missing or unreadable evidence, recorded capture gaps
+with their producer's reason, unsupported layouts, and open runs. Use
+`--report-json FILE` for the same coverage in JSON; the command resolves FILE's
+directory once, as the kernel would, through symlinks and parent components,
+refuses it inside the source directory, since the loader never writes into its
+source, and writes the report into that resolved directory.
+Exit 0 means the sweep
+completed without coverage issues, exit 2 means it completed with gaps or open
+runs, and exit 1 means it failed to complete or write the report. A sweep with
+a `load_failed` run writes its report and exits 1. A run stays open while its
+latest generation lacks an end record, an earlier redrive segment lacks its own
+valid end, or a known task lacks a valid full stop report. A recorded
+admission-only end explains an absent manifest and review description.
+
 ## Interpret the failure
 
 | Observation                                        | Meaning / next evidence                                                                                 |

@@ -1,0 +1,636 @@
+package reviewindex
+
+import (
+	"encoding/json"
+	"maps"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+type attempt struct {
+	kind, rel, reason                               string
+	raw                                             map[string]json.RawMessage
+	provider                                        *manifests.ProviderAttempt
+	extract                                         *manifests.ExtractionAttempt
+	normalize                                       *manifests.NormalizationAttempt
+	sources                                         []string
+	launchKey, executionARN, taskARN, workflowError string
+	ordinal                                         *int
+}
+
+func (p *projection) loadAttempts(candidates map[string]string) map[string]*attempt {
+	result := map[string]*attempt{}
+	for _, kind := range []string{"review", "extract", "normalize"} {
+		for _, rel := range slices.Sorted(maps.Keys(candidates)) {
+			if candidates[rel] != kind {
+				continue
+			}
+			a := &attempt{kind: kind, rel: rel, sources: []string{p.key(rel)}}
+			a.reason = p.readAttempt(a, result)
+			if a.reason != "" {
+				p.issue(p.key(rel), a.reason)
+			}
+			result[rel] = a
+		}
+	}
+	return result
+}
+
+func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
+	key := p.key(a.rel)
+	body, reason := p.read(key, artifacts.MaxManifestBytes)
+	if reason != "" {
+		return reason
+	}
+	a.raw = fields(body)
+	switch a.kind {
+	case "review":
+		if reason = version(body, "schema_version", manifests.ProviderAttemptSchema); reason != "" {
+			return reason
+		}
+		m, err := manifests.DecodeProviderAttempt(body)
+		if err != nil || m.RunID != p.run || a.rel != manifests.ProviderAttemptPath(m.Provider, m.ProviderAttemptID) ||
+			containsNUL(m.Model, m.Reasoning, m.ReviewIntensity, m.NativeSignal) {
+			return invalid
+		}
+		if !p.inRoster(m.ReviewerKey(), m.Provider) {
+			return invalid
+		}
+		if !m.UnverifiedInput() {
+			if reason = p.manifestLink(a, m.Input.RunManifestPath, m.Input.RunManifestSizeBytes, m.Input.RunManifestSHA256); reason != "" {
+				return reason
+			}
+		}
+		if m.LaunchEvidence != nil {
+			a.launchKey = p.key(m.LaunchEvidence.Path)
+			raw, reason := p.linked(a.launchKey, m.LaunchEvidence.SizeBytes, m.LaunchEvidence.SHA256, artifacts.MaxManifestBytes)
+			if reason != "" {
+				return reason
+			}
+			if reason = version(raw, "schema_version", manifests.LaunchEvidenceSchema); reason != "" {
+				return p.reject(a.launchKey, reason)
+			}
+			if manifests.VerifyProviderLaunchEvidence(raw, m) != nil {
+				return p.reject(a.launchKey, invalid)
+			}
+			var e manifests.ProviderLaunchEvidence
+			if manifests.DecodeJSON(raw, &e) != nil {
+				return p.reject(a.launchKey, invalid)
+			}
+			a.executionARN, a.ordinal, a.workflowError = e.ExecutionARN, &e.LaunchAttempt, e.Error
+			if e.Task != nil {
+				if !taskBelongs(e.Task.TaskARN, e.ExecutionARN) || taskCluster(e.Task.TaskARN) != e.Task.ClusterARN ||
+					e.Task.ClusterARN != e.ExpectedCluster || e.Task.TaskDefinitionARN != e.ExpectedTaskDefinition {
+					return p.reject(a.launchKey, invalid)
+				}
+				a.taskARN = e.Task.TaskARN
+			}
+			a.sources = append(a.sources, a.launchKey)
+		}
+		a.provider = &m
+	case "extract":
+		if reason = version(body, "schema_version", manifests.ExtractionAttemptSchema); reason != "" {
+			return reason
+		}
+		m, err := manifests.DecodeExtractionAttempt(body)
+		if err != nil || m.RunID != p.run || a.rel != manifests.ExtractionAttemptPath(m.ReviewerKey(), m.NormalizationAttemptID) ||
+			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
+			return invalid
+		}
+		if !p.inRoster(m.ReviewerKey(), m.Provider) {
+			return invalid
+		}
+		if m.Input != nil {
+			in := m.Input
+			if reason = p.manifestLink(a, in.RunManifest.Path, in.RunManifest.SizeBytes, in.RunManifest.SHA256); reason != "" {
+				return reason
+			}
+			provider, reason := p.providerLink(a, in.ProviderAttempt, all)
+			if reason != "" {
+				return reason
+			}
+			if provider.ReviewerID != m.ReviewerID || provider.Provider != m.Provider || provider.ProviderAttemptID != m.ProviderAttemptID ||
+				!nativeLink(provider, in.Source) {
+				return invalid
+			}
+		}
+		if m.LaunchEvidence != nil {
+			a.launchKey = p.key(m.LaunchEvidence.Path)
+			raw, reason := p.linked(a.launchKey, m.LaunchEvidence.SizeBytes, m.LaunchEvidence.SHA256, artifacts.MaxManifestBytes)
+			if reason != "" {
+				return reason
+			}
+			if reason = version(raw, "schema_version", manifests.ExtractionLaunchEvidenceSchema); reason != "" {
+				return p.reject(a.launchKey, reason)
+			}
+			if manifests.VerifyExtractionLaunchEvidence(raw, m) != nil {
+				return p.reject(a.launchKey, invalid)
+			}
+			var e manifests.ExtractionLaunchEvidence
+			if manifests.DecodeJSON(raw, &e) != nil {
+				return p.reject(a.launchKey, invalid)
+			}
+			if !executionARNPattern.MatchString(e.ExecutionARN) || (e.TaskARN != "" && !taskBelongs(e.TaskARN, e.ExecutionARN)) {
+				return p.reject(a.launchKey, invalid)
+			}
+			a.executionARN, a.taskARN, a.workflowError = e.ExecutionARN, e.TaskARN, e.Error
+			a.sources = append(a.sources, a.launchKey)
+		}
+		a.extract = &m
+	case "normalize":
+		if reason = version(body, "schema_version", manifests.NormalizationAttemptSchema); reason != "" {
+			return reason
+		}
+		m, err := manifests.DecodeNormalizationAttempt(body)
+		if err != nil || m.RunID != p.run || a.rel != manifests.NormalizationAttemptPath(m.NormalizationAttemptID) ||
+			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
+			return invalid
+		}
+		if m.Input != nil {
+			in := m.Input
+			if reason = p.manifestLink(a, in.RunManifest.Path, in.RunManifest.SizeBytes, in.RunManifest.SHA256); reason != "" {
+				return reason
+			}
+			found := false
+			for _, art := range p.manifest.Manifest.Artifacts {
+				if art.Path == in.Diff.Path && art.SizeBytes == in.Diff.SizeBytes && art.SHA256 == in.Diff.SHA256 {
+					found = true
+				}
+			}
+			if !found {
+				return mismatch
+			}
+			if _, reason = p.linked(p.key(in.Diff.Path), in.Diff.SizeBytes, in.Diff.SHA256, normalize.DiffLimitBytes); reason != "" {
+				return reason
+			}
+			a.sources = append(a.sources, p.key(in.Diff.Path))
+			for _, item := range in.Providers {
+				provider, reason := p.providerLink(a, item.AttemptManifest, all)
+				if reason != "" {
+					return reason
+				}
+				if provider.Provider != item.Provider || provider.ReviewerID != item.ReviewerID || provider.ProviderAttemptID != item.ProviderAttemptID ||
+					(item.NativeOutput == nil) != (provider.NativeOutput == nil) || item.NativeOutput != nil && !nativeLink(provider, *item.NativeOutput) {
+					return invalid
+				}
+				if item.Extraction == nil {
+					continue
+				}
+				if reason = p.attemptLink(a, *item.Extraction, all); reason != "" {
+					return reason
+				}
+				e := all[item.Extraction.Path].extract
+				if e == nil || e.ReviewerID != item.ReviewerID || e.Provider != item.Provider || e.ProviderAttemptID != item.ProviderAttemptID ||
+					e.NormalizationAttemptID != m.NormalizationAttemptID {
+					return invalid
+				}
+			}
+		}
+		a.normalize = &m
+	}
+	return ""
+}
+
+// inRoster requires an attempt's reviewer to be in the verified run
+// manifest's roster with this provider, whenever that manifest is available.
+// What model ran is recorded as stored; whether it matches the run's settings
+// is the finalizer's publish gate.
+func (p *projection) inRoster(reviewer, provider string) bool {
+	if p.manifestReason != "" {
+		return true
+	}
+	_, err := cloudstage.RunSelection(p.manifest.Manifest, reviewer, provider)
+	return err == nil
+}
+
+func (p *projection) manifestLink(a *attempt, rel string, size int64, sum string) string {
+	if p.manifestReason != "" {
+		return p.manifestReason
+	}
+	key := p.key(rel)
+	if reason := p.checkLink(key, size, sum); reason != "" {
+		return p.reject(key, reason)
+	}
+	a.sources = append(a.sources, key)
+	return ""
+}
+
+func (p *projection) attemptLink(a *attempt, ref manifests.LinkedObject, all map[string]*attempt) string {
+	if reason := p.checkLink(p.key(ref.Path), ref.SizeBytes, ref.SHA256); reason != "" {
+		return p.reject(p.key(ref.Path), reason)
+	}
+	link := all[ref.Path]
+	if link == nil {
+		return p.reject(p.key(ref.Path), invalid)
+	}
+	if link.reason != "" {
+		return link.reason
+	}
+	a.sources = append(a.sources, link.sources...)
+	return ""
+}
+
+func (p *projection) providerLink(a *attempt, ref manifests.LinkedObject, all map[string]*attempt) (*manifests.ProviderAttempt, string) {
+	if reason := p.attemptLink(a, ref, all); reason != "" {
+		return nil, reason
+	}
+	m := all[ref.Path].provider
+	if m == nil {
+		return nil, invalid
+	}
+	return m, ""
+}
+
+func nativeLink(m *manifests.ProviderAttempt, ref manifests.LinkedObject) bool {
+	return m.NativeOutput != nil && ref.Path == manifests.ProviderOutputPath(m.Provider, m.ProviderAttemptID) &&
+		ref.SizeBytes == m.NativeOutput.SizeBytes && ref.SHA256 == m.NativeOutput.SHA256
+}
+
+func (a *attempt) matches(x *execution, l *launch) bool {
+	if x.input == nil {
+		return false
+	}
+	if a.provider != nil {
+		m := a.provider
+		return m.Provider == l.work.Provider && m.ReviewerKey() == l.work.ReviewerKey() && m.ProviderAttemptID == l.work.ProviderAttemptID
+	}
+	if a.extract != nil {
+		m := a.extract
+		return m.Provider == l.work.Provider && m.ReviewerKey() == l.work.ReviewerKey() && m.ProviderAttemptID == l.work.ProviderAttemptID &&
+			m.NormalizationAttemptID == x.input.NormalizationAttemptID
+	}
+	if a.normalize != nil {
+		m := a.normalize
+		if m.NormalizationAttemptID != x.input.NormalizationAttemptID {
+			return false
+		}
+		if m.Input == nil {
+			return true
+		}
+		if len(m.Input.Providers) != len(x.input.Providers) {
+			return false
+		}
+		for _, expected := range x.input.Providers {
+			if !slices.ContainsFunc(m.Input.Providers, func(item manifests.NormalizationProviderInput) bool {
+				return item.Provider == expected.Provider && item.ReviewerKey() == expected.ReviewerKey() && item.ProviderAttemptID == expected.ProviderAttemptID
+			}) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (p *projection) callback(x *execution, l *launch, a *attempt, all map[string]*attempt) (bool, []string) {
+	if l.terminal.ResultSHA256 == "" {
+		return false, nil
+	}
+	if l.terminal.TaskARN == "" || l.task != l.terminal.TaskARN || p.manifestReason != "" {
+		return false, nil
+	}
+	refs := []manifests.ObjectIdentity{p.identity("run-manifest.json")}
+	sources := []string{p.key("run-manifest.json")}
+	addProvider := func(work cloudstage.ProviderWork) (*manifests.ProviderAttempt, bool) {
+		rel := manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)
+		stored := all[rel]
+		if stored == nil || stored.reason != "" || stored.provider == nil || stored.provider.ReviewerKey() != work.ReviewerKey() {
+			return nil, false
+		}
+		refs = append(refs, p.identity(rel))
+		sources = append(sources, stored.sources...)
+		return stored.provider, true
+	}
+	switch l.kind {
+	case "review", "extract":
+		m, ok := addProvider(l.work)
+		if !ok || m.RecordedBy == "orchestration" || m.UnverifiedInput() {
+			return false, nil
+		}
+		if l.kind == "extract" {
+			// A failed native review commits a skipped extraction: its result
+			// has no extraction manifest (cloudstage.Extract).
+			if a == nil {
+				if m.Outcome != "failed" {
+					return false, nil
+				}
+			} else if m.Outcome != "success" {
+				return false, nil
+			} else {
+				refs = append(refs, p.identity(a.rel))
+			}
+		}
+	case "normalize":
+		anySuccess := false
+		for _, work := range x.input.Providers {
+			m, ok := addProvider(work)
+			if !ok {
+				return false, nil
+			}
+			anySuccess = anySuccess || m.Outcome == "success"
+		}
+		if anySuccess {
+			refs = append(refs, p.identity(a.rel))
+		} else {
+			return false, nil // The committed result did not contain this manifest.
+		}
+	}
+	digest, err := cloudstage.CompletionResultDigest(refs)
+	return err == nil && digest == l.terminal.ResultSHA256, sources
+}
+
+func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*launch, all map[string]*attempt) {
+	if x.input == nil {
+		return
+	}
+	for _, work := range x.input.Providers {
+		extractRel := manifests.ExtractionAttemptPath(work.ReviewerKey(), x.input.NormalizationAttemptID)
+		if a := all[extractRel]; a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
+			if (len(x.ends) == 0 || x.ends[0].record.ExecutionARN == a.executionARN) &&
+				a.matches(x, &launch{work: work}) {
+				p.stop(a.taskARN, a.executionARN, a.launchKey)
+			} else {
+				p.issue(a.launchKey, invalid)
+			}
+		}
+		if work.ReuseNative {
+			continue
+		}
+		rel := manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)
+		a := all[rel]
+		if a == nil || a.reason != "" || a.ordinal == nil || !endName(a.executionARN, p.run, g) {
+			continue
+		}
+		if !executionARNPattern.MatchString(a.executionARN) || len(x.ends) > 0 && x.ends[0].record.ExecutionARN != a.executionARN {
+			p.issue(a.launchKey, invalid)
+			continue
+		}
+		id := slot{path.Dir(rel), *a.ordinal}
+		l := &launch{slot: id, kind: "review", work: work, execution: a.executionARN, launchKey: a.launchKey}
+		if !a.matches(x, l) {
+			p.issue(a.launchKey, invalid)
+			continue
+		}
+		if a.taskARN != "" {
+			if taskBelongs(a.taskARN, a.executionARN) {
+				l.task = a.taskARN
+				p.stop(l.task, l.execution, a.launchKey)
+			} else {
+				p.issue(a.launchKey, invalid)
+			}
+		}
+		if len(slots[id]) == 0 {
+			slots[id] = append(slots[id], l)
+		} else if len(slots[id]) == 1 && l.task != "" {
+			existing := slots[id][0]
+			if existing.task == "" && existing.taskReason != invalid {
+				existing.task, existing.taskReason = l.task, ""
+				existing.launchKey = a.launchKey
+			} else if existing.task != l.task {
+				p.issue(a.launchKey, invalid)
+				existing.task, existing.taskReason = "", invalid
+			}
+		}
+	}
+}
+
+func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[string]*attempt, used map[string]bool) map[slot]*attempt {
+	type candidate struct {
+		l       *launch
+		bound   bool
+		sources []string
+	}
+	choices := map[string][]candidate{}
+	unverified := map[string]bool{}
+	for _, group := range slots {
+		for _, l := range group {
+			rel := l.folder + "/manifest.json"
+			a := all[rel]
+			if a == nil || a.reason != "" || !a.matches(x, l) {
+				continue
+			}
+			if len(group) > 1 {
+				used[rel] = true
+				continue
+			}
+			if a.launchKey != "" {
+				if a.executionARN != l.execution || a.ordinal != nil && *a.ordinal != l.ordinal ||
+					a.taskARN != "" && l.task != "" && a.taskARN != l.task ||
+					l.terminal.Error != "" && l.terminal.Error != a.workflowError || l.terminal.Type == "TaskSucceeded" {
+					continue
+				}
+				if a.ordinal != nil || a.taskARN != "" && a.taskARN == l.task {
+					choices[rel] = append(choices[rel], candidate{l, true, nil})
+				} else if l.terminal.ID != 0 && taskTerminal(l.terminal.Type) {
+					choices[rel] = append(choices[rel], candidate{l, false, nil})
+				}
+				continue
+			}
+			if l.terminal.ResultSHA256 != "" {
+				if ok, sources := p.callback(x, l, a, all); ok {
+					choices[rel] = append(choices[rel], candidate{l, true, sources})
+				} else {
+					unverified[rel] = true
+					p.issue(p.key(rel), mismatch)
+					used[rel] = true
+				}
+				continue
+			}
+			if l.taskReason != invalid && (l.terminal.Type == "TaskSucceeded" || l.submitted.ID != 0 && l.task != "") {
+				choices[rel] = append(choices[rel], candidate{l, false, nil})
+			}
+		}
+	}
+	bindings := map[slot]*attempt{}
+	for rel, group := range choices {
+		proved := slices.DeleteFunc(slices.Clone(group), func(c candidate) bool { return !c.bound })
+		if len(proved) == 0 {
+			if unverified[rel] {
+				continue
+			}
+			proved = group
+		}
+		if len(proved) != 1 {
+			p.issue(p.key(rel), ambiguous)
+			used[rel] = true
+			continue
+		}
+		c := proved[0]
+		a := *all[rel]
+		a.sources = append(slices.Clone(a.sources), c.sources...)
+		if a.taskARN != "" && c.l.task == "" && c.l.taskReason != invalid && taskBelongs(a.taskARN, c.l.execution) {
+			c.l.task, c.l.taskReason, c.l.launchKey = a.taskARN, "", a.launchKey
+			p.stop(a.taskARN, c.l.execution, a.launchKey)
+		}
+		bindings[c.l.slot] = &a
+		used[rel] = true
+	}
+	return bindings
+}
+
+func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launch, all map[string]*attempt, used map[string]bool) {
+	bindings := p.attribute(x, slots, all, used)
+	ids := slices.SortedFunc(maps.Keys(slots), func(a, b slot) int {
+		if a.folder != b.folder {
+			return strings.Compare(a.folder, b.folder)
+		}
+		return a.ordinal - b.ordinal
+	})
+	for _, id := range ids {
+		group := slots[id]
+		l := group[0]
+		r := newRow(map[string]any{"run_id": p.run, "generation": g, "step_folder": id.folder, "launch_ordinal": id.ordinal, "kind": l.kind})
+		r.mark(layout, "reviewer_id provider agent fixture schedule_event_id task_arn task_definition_arn workflow_error outcome classification requested_model reasoning native_version review_intensity native_exit_code container_exit_code native_signal stop_code stop_reason container_reason capture_complete capture_gaps")
+		if l.work.Provider != "" {
+			r.set("reviewer_id", l.work.ReviewerKey())
+			r.set("provider", l.work.Provider)
+		}
+		p.sourceFor(r, x.inputSources...)
+		for _, candidate := range group {
+			p.sourceFor(r, candidate.endKeys...)
+		}
+		p.stepFixture(r, x, l.kind)
+		if len(group) > 1 {
+			p.ambiguousStep(r, group)
+			if task, ok := r.values["task_arn"].(string); ok {
+				p.projectStop(r, g, l, p.stop(task, l.execution, firstEnd(l.endKeys)), false)
+			}
+			p.add("steps", r)
+			continue
+		}
+		p.sourceFor(r, l.launchKey)
+		if l.event.ID != 0 {
+			r.set("schedule_event_id", l.event.ID)
+			keys := slices.Clone(l.endKeys)
+			keys = append(keys, x.inputSources...)
+			p.timing(g, &id, "workflow/"+strconv.FormatInt(l.event.ID, 10), "workflow", l.event.Time, l.terminal.Time, nil, l.event.Unavailable["time"], l.terminal.Unavailable["time"], firstEnd(l.endKeys), keys...)
+		}
+		fact(r, "task_arn", nilString(l.task), l.taskReason)
+		fact(r, "workflow_error", nilString(l.terminal.Error), l.terminal.Unavailable["error"])
+		a := bindings[id]
+		if a != nil {
+			p.projectAttempt(r, g, id, a, all)
+			if l.terminal.Error == "" && recorder.SafeExecutionError(a.workflowError) {
+				r.set("workflow_error", a.workflowError)
+			}
+		} else if l.kind == "review" || l.kind == "extract" || l.kind == "normalize" {
+			rel := id.folder + "/manifest.json"
+			known := all[rel]
+			reason := layout
+			if known != nil {
+				reason = firstText(known.reason, ambiguous)
+				if l.terminal.ResultSHA256 != "" && known.reason == "" {
+					reason = mismatch
+				}
+			} else if p.skippedExtraction(r, x, l, all) {
+				// A designed skip leaves no attempt facts to record.
+			} else if l.terminal.Type == "TaskSucceeded" && !(l.kind == "normalize" && l.terminal.ResultSHA256 != "") {
+				_, reason = p.read(p.key(rel), artifacts.MaxManifestBytes)
+				reason = firstText(reason, invalid)
+				p.issue(p.key(rel), reason)
+			}
+			r.mark(reason, "agent outcome classification requested_model reasoning native_version review_intensity native_exit_code container_exit_code native_signal capture_complete capture_gaps")
+			if l.taskReason == invalid {
+				r.mark(invalid, "task_definition_arn stop_code stop_reason container_reason")
+			}
+		}
+		if l.task != "" {
+			p.projectStop(r, g, l, p.stop(l.task, l.execution, firstText(l.launchKey, firstEnd(l.endKeys))), true)
+		} else if l.taskReason == missing {
+			r.mark(missing, "task_definition_arn stop_code stop_reason container_reason")
+			if _, known := r.values["container_exit_code"]; !known {
+				r.mark(missing, "container_exit_code")
+			}
+		}
+		p.add("steps", r)
+	}
+}
+
+// skippedExtraction reports whether the callback committed an extraction
+// skipped after its native review failed.
+func (p *projection) skippedExtraction(r *row, x *execution, l *launch, all map[string]*attempt) bool {
+	if l.kind != "extract" {
+		return false
+	}
+	skipped, sources := p.callback(x, l, nil, all)
+	if skipped {
+		p.sourceFor(r, sources...)
+	}
+	return skipped
+}
+
+func nilString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func firstEnd(keys []string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	return keys[0]
+}
+
+func (p *projection) stepFixture(r *row, x *execution, kind string) {
+	if x.fixture == nil {
+		return
+	}
+	switch kind {
+	case "review", "extract", "normalize":
+		r.set("fixture", *x.fixture)
+	default:
+		switch x.machine {
+		case "FixtureMachine":
+			r.set("fixture", true)
+		case "ReviewMachine", "ResumeCanaryMachine":
+			r.set("fixture", false)
+		}
+	}
+}
+
+func (p *projection) ambiguousStep(r *row, group []*launch) {
+	r.mark(ambiguous, "schedule_event_id task_definition_arn agent outcome classification requested_model reasoning native_version review_intensity native_exit_code container_exit_code native_signal stop_code stop_reason container_reason capture_complete capture_gaps")
+	for _, field := range []struct {
+		column string
+		pick   func(*launch) (string, string)
+	}{
+		{"task_arn", func(l *launch) (string, string) { return l.task, l.taskReason }},
+		{"workflow_error", func(l *launch) (string, string) { return l.terminal.Error, l.terminal.Unavailable["error"] }},
+	} {
+		value, reason := field.pick(group[0])
+		for _, l := range group[1:] {
+			if v, s := field.pick(l); v != value || s != reason {
+				value, reason = "", ambiguous
+				break
+			}
+		}
+		fact(r, field.column, nilString(value), orLayout(reason))
+	}
+	ids := make([]int64, 0, len(group))
+	for _, c := range group {
+		ids = append(ids, c.event.ID)
+	}
+	slices.Sort(ids)
+	p.issues = append(p.issues, Issue{RunID: p.run, Key: p.key(group[0].folder), Reason: ambiguous, EventIDs: ids})
+}
+
+func evidenceFor(a *attempt) (*reviewer.EvidenceReference, string, string) {
+	switch {
+	case a.provider != nil:
+		return a.provider.ExecutionEvidence, a.provider.Provider, "review"
+	case a.extract != nil:
+		return a.extract.ExecutionEvidence, a.extract.Agent, string(normalize.OpExtract)
+	}
+	return nil, "", ""
+}
