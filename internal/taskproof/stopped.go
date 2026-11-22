@@ -16,6 +16,7 @@ import (
 )
 
 const Prefix = "ecs-stopped/"
+const maxStoppedBytes = 16 << 10
 
 type Stopped struct {
 	Version    string    `json:"version"`
@@ -36,12 +37,19 @@ func (s Stopped) validate(cluster, task, group string) error {
 	if s.Version != "ecs-stopped.v1" || s.Cluster != cluster || s.Task != task || s.Group != group || s.StoppedAt.IsZero() || !strings.Contains(s.Definition, ":task-definition/") {
 		return errors.New("retained ECS STOPPED evidence identity invalid")
 	}
-	switch s.StopCode {
-	case "EssentialContainerExited", "TaskFailedToStart", "UserInitiated", "ServiceSchedulerInitiated", "SpotInterruption", "TerminationNotice":
-	default:
+	if !validStopCode(s.StopCode) {
 		return errors.New("retained ECS stop code invalid")
 	}
 	return nil
+}
+
+func validStopCode(code string) bool {
+	switch code {
+	case "EssentialContainerExited", "TaskFailedToStart", "UserInitiated", "ServiceSchedulerInitiated", "SpotInterruption", "TerminationNotice":
+		return true
+	default:
+		return false
+	}
 }
 
 func Write(ctx context.Context, store artifacts.Store, bucket string, s Stopped) error {
@@ -67,9 +75,27 @@ func Confirm(ctx context.Context, store artifacts.Store, bucket, cluster, task, 
 		return errors.New("retained ECS STOPPED evidence missing")
 	}
 	var body bytes.Buffer
-	_, _, err = store.GetExact(ctx, bucket, Key(task), &body, 16<<10)
+	_, _, err = store.GetExact(ctx, bucket, Key(task), &body, maxStoppedBytes)
 	if err != nil {
 		return err
+	}
+	var version struct {
+		SchemaVersion json.RawMessage `json:"schema_version"`
+	}
+	if json.Unmarshal(body.Bytes(), &version) != nil {
+		return errors.New("retained ECS stop evidence invalid")
+	}
+	if version.SchemaVersion != nil {
+		report, err := DecodeStoppedV2(body.Bytes(), cluster, task, group)
+		if err != nil {
+			return err
+		}
+		// A valid v2 report can name any fact unavailable. Proof still needs
+		// the stop time and stop code that every v1 report carries.
+		if report.StoppedAt == nil || report.StopCode == nil {
+			return errors.New("retained ECS stop report lacks the stop time or stop code")
+		}
+		return nil
 	}
 	var s Stopped
 	if json.Unmarshal(body.Bytes(), &s) != nil {

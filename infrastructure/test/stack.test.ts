@@ -1553,6 +1553,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/extraction/*/*/call-log",
       "runs/*/extraction/*/*/launch-evidence",
       "runs/*/extraction/*/*/evidence/*/index.json",
+      "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
       "runs/*/normalization/*/manifest.json",
       "runs/*/normalization/*/warnings",
       "runs/*/status/timing/*",
@@ -3630,6 +3631,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   const extraction = [
     "runs/*/extraction/*/*/call-log",
     "runs/*/extraction/*/*/evidence/*/index.json",
+    "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
     "runs/*/extraction/*/*/extraction-output",
     "runs/*/extraction/*/*/instruction",
     "runs/*/extraction/*/*/launch-evidence",
@@ -4340,6 +4342,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     "call-log",
     "launch-evidence",
     "evidence/*/index.json",
+    "evidence/agent-output/*/*/*.gz",
   ]
     .map((name) => `runs/*/extraction/*/*/${name}`)
     .sort();
@@ -4354,6 +4357,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       "call-log",
       "launch-evidence",
       "evidence/*/index.json",
+      "evidence/agent-output/*/*/*.gz",
     ].map((name) => `runs/*/extraction/*/*/${name}`),
   ].sort();
   const finalizeProbes = [
@@ -4591,6 +4595,13 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   const template = synth();
   // Keys built by the production Go path builders.
   const keys = reportContract(["keys"], {}) as Record<string, string>;
+  const task = Buffer.from(
+    "arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef",
+  ).toString("base64url");
+  keys.extraction_agent_output = keys.extraction_manifest.replace(
+    /manifest\.json$/,
+    `evidence/agent-output/0/${task}/000001-${"a".repeat(64)}.gz`,
+  );
   const native = [
     "provider_manifest",
     "native_output",
@@ -4603,6 +4614,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     "extraction_call_log",
     "extraction_launch_evidence",
     "extraction_evidence_index",
+    "extraction_agent_output",
   ];
   const prepared = ["checkout", "diff", "run_manifest"];
   const normalization = ["normalization_manifest", "normalization_warnings"];

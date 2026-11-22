@@ -4,6 +4,7 @@ import { readFileSync, opendirSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, relative, dirname, basename, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { outputStep, inspectOutput, checkOutputReference } from './review-agent-output.mjs';
 
 const digest = body => createHash('sha256').update(body).digest('hex');
 const identity = value => typeof value === 'string' && /^[a-zA-Z0-9_./:+@ -]{1,250}$/.test(value) ? value : undefined;
@@ -99,6 +100,15 @@ export function inspectRun(directory) {
       report.gaps.push({path:source, reason:'referenced evidence index missing'});
       return;
     }
+    if (outputStep(ref.path) !== undefined) {
+      let path = ref.path;
+      if (path.startsWith('runs/') && /^[a-z0-9]{16}$/.test(runDoc?.run_id ?? '') && path.startsWith('runs/'+runDoc.run_id+'/')) {
+        path = path.slice(('runs/'+runDoc.run_id+'/').length);
+      }
+      const reason = checkOutputReference(ref, path, dirname(source).split(sep).join('/'), readOutputPart, identity(ref.gap) ?? 'capture incomplete');
+      if (reason) report.gaps.push({path:source, reason});
+      return;
+    }
     if (ref.complete !== true) {
       report.gaps.push({path:source, reason:identity(ref.gap) ?? 'capture incomplete'});
       if (!(Number.isInteger(ref.size_bytes) && ref.size_bytes > 0 && typeof ref.sha256 === 'string' && /^[a-f0-9]{64}$/.test(ref.sha256))) {
@@ -175,6 +185,8 @@ export function inspectRun(directory) {
     }
   }
   const maxTraversalDepth = 128, maxTraversalEntries = 100000;
+  const outputPaths = [];
+  const readOutputPart = (path, limit) => read(join(root, path), limit);
   let traversalEntries = 0, traversalStopped = false;
   function visit(dir, depth) {
     if(traversalStopped) return;
@@ -203,9 +215,13 @@ export function inspectRun(directory) {
     for (const entry of entries) {
       if(traversalStopped) return;
       const file=join(dir,entry.name), path=relative(root,file);
+      const canonicalPath=path.split(sep).join('/');
       if(entry.isSymbolicLink()) { report.gaps.push({path,reason:'symlink refused'});continue; }
       if(entry.isDirectory()) {visit(file, depth + 1);continue;}
-      const canonicalPath=path.split(sep).join('/');
+      if (outputStep(canonicalPath) !== undefined) {
+        outputPaths.push(canonicalPath);
+        continue;
+      }
       const reconciliationFile=/^providers\/(codex|claude|antigravity|grok|muse)\/review\/[a-z0-9]{16}\/evidence\/reconciliation-failures\/[^/]+\.json$/.test(canonicalPath);
       const statusFile=/^status\/(history|join)\/[a-z0-9]{16}\.json$/.exec(canonicalPath);
       if(!reconciliationFile && !statusFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
@@ -323,6 +339,7 @@ export function inspectRun(directory) {
     }
   }
   visit(root, 0);
+  inspectOutput(outputPaths, readOutputPart, report);
   for(const failure of report.reconciliations) {
     const completed=Boolean(runIdentity) && report.attempts.some(attempt=>attempt.run===runIdentity && attempt.provider===failure.provider && attempt.attempt===failure.attempt && ['success','failed'].includes(attempt.outcome));
     if(!completed) report.gaps.push({path:failure.path,reason:'provider completion missing after reconciliation failure'});

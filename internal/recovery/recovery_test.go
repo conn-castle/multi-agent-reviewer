@@ -233,12 +233,18 @@ type fixture struct {
 	action     reviewstatus.CheckActionRequest
 	native     map[string]int
 	published  bool
+	capture    string
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWithCapture(t, "")
+}
+
+func newFixtureWithCapture(t *testing.T, capture string) *fixture {
+	t.Helper()
 	ctx := context.Background()
-	f := &fixture{s: &memory{objects: map[string][]byte{}}, native: map[string]int{}, tasks: &tasks{}}
+	f := &fixture{s: &memory{objects: map[string][]byte{}}, native: map[string]int{}, tasks: &tasks{}, capture: capture}
 	settings := reviewsettings.Defaults()
 	settings.Instances = []reviewsettings.Instance{}
 	var work []cloudstage.ProviderWork
@@ -317,10 +323,21 @@ func (f *fixture) nativeReview(t *testing.T, p cloudstage.ProviderWork, outcome 
 	if _, e := cloudstage.Review(context.Background(), encoded(r), cloudstage.Host{Store: f.s}); e != nil {
 		t.Fatal(e)
 	}
+	if f.capture != "" && outcome == "success" {
+		path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
+		key := "runs/" + runID + "/" + path
+		var manifest manifests.ProviderAttempt
+		if err := json.Unmarshal(f.s.objects[key], &manifest); err != nil {
+			t.Fatal(err)
+		}
+		manifest.ExecutionEvidence = f.captureReference(t, strings.TrimSuffix(path, "/manifest.json"), "evidence/native/index.json")
+		manifest.ExecutionEvidence.Path = strings.TrimPrefix(manifest.ExecutionEvidence.Path, "runs/"+runID+"/")
+		f.s.objects[key] = encoded(manifest)
+	}
 }
 
 type model struct {
-	evidence string
+	evidence *reviewer.EvidenceReference
 	calls    *int
 }
 
@@ -357,7 +374,7 @@ func (m model) Normalize(_ context.Context, r normalize.Request) error {
 		out = encoded(grouping)
 	}
 	if r.Evidence != nil {
-		*r.Evidence = reviewer.EvidenceReference{Path: m.evidence, Gap: "controlled model has no native process"}
+		*r.Evidence = *m.evidence
 	}
 	return os.WriteFile(r.OutputPath, out, 0600)
 }
@@ -373,12 +390,8 @@ func (f *fixture) extract(t *testing.T, p cloudstage.ProviderWork, norm string, 
 	if limit {
 		e = &reviewer.Error{Classification: reviewer.UsageLimit, Message: "fixture quota exhausted"}
 	} else {
-		result, e = normalize.RunExtraction(ctx, model{evidence: "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), norm, "evidence/index.json")}, normalize.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
-		for i := range result.Log {
-			if result.Log[i].ExecutionEvidence != nil {
-				result.Log[i].ExecutionEvidence.Path = "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), norm, "evidence/index.json")
-			}
-		}
+		ref := f.captureReference(t, manifests.ExtractionPath(p.ReviewerKey(), norm, "manifest.json"), "evidence/index.json")
+		result, e = normalize.RunExtraction(ctx, model{evidence: ref}, normalize.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
 	}
 	r := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: f.s, Work: work, Started: time.Now(), Result: result, RunErr: e})
 	if !stage.ExtractionCommitted(r) {
@@ -398,7 +411,8 @@ func (f *fixture) group(t *testing.T, ps []cloudstage.ProviderWork, norm string)
 	if e != nil {
 		t.Fatal(e)
 	}
-	r := stage.ExecuteGrouping(context.Background(), stage.GroupingRequest{Store: f.s, Bucket: bucket, RunID: runID, NormalizationAttemptID: norm, Providers: ids, Schemas: schemas, Normalizer: model{evidence: "runs/" + runID + "/normalization/" + norm + "/evidence/index.json"}, WorkDir: t.TempDir()})
+	ref := f.captureReference(t, "normalization/"+norm, "evidence/index.json")
+	r := stage.ExecuteGrouping(context.Background(), stage.GroupingRequest{Store: f.s, Bucket: bucket, RunID: runID, NormalizationAttemptID: norm, Providers: ids, Schemas: schemas, Normalizer: model{evidence: ref}, WorkDir: t.TempDir()})
 	if !stage.ManifestCommittedNormalization(r) {
 		t.Fatal(r.Err)
 	}
@@ -516,7 +530,12 @@ func TestOfferRetriesUntilOriginalCheckExists(t *testing.T) {
 }
 
 func TestResumePR31Corpus(t *testing.T) {
-	f := newFixture(t)
+	t.Run("legacy", func(t *testing.T) { testResumePR31Corpus(t, "") })
+	t.Run("legacy reviewer reused with new stages", func(t *testing.T) { testResumePR31Corpus(t, "legacy") })
+}
+
+func testResumePR31Corpus(t *testing.T, layout string) {
+	f := newFixtureWithCapture(t, layout)
 	ctx := context.Background()
 	original := append([]byte(nil), f.s.objects["runs/"+runID+"/execution-input.json"]...)
 	arn, e := f.controller.Handle(ctx, f.action)
@@ -530,6 +549,9 @@ func TestResumePR31Corpus(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	if layout == "legacy" {
+		f.capture = "parts"
+	}
 	reruns := 0
 	for _, p := range req.Providers {
 		if !p.ReuseNative {
@@ -537,6 +559,14 @@ func TestResumePR31Corpus(t *testing.T) {
 			f.nativeReview(t, p, "success")
 		}
 		f.extract(t, p, req.NormalizationAttemptID, false)
+		if layout == "legacy" {
+			// Use the same exact-artifact boundary as the completion broker.
+			raw := encoded(cloudstage.ExtractRequest{RunID: runID, Bucket: bucket, Provider: p.Provider, ReviewerID: p.ReviewerID,
+				ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID})
+			if sum, err := cloudstage.CompletionResult(ctx, "extract", raw, f.s); err != nil || sum == "" {
+				t.Fatalf("new-layout extraction completion: digest=%q error=%v", sum, err)
+			}
+		}
 	}
 	if reruns != 1 {
 		t.Fatalf("native reruns=%d", reruns)
@@ -557,6 +587,24 @@ func TestResumePR31Corpus(t *testing.T) {
 	finalReq, e := cloudstage.RequestFromExactKeys(ctx, f.s, cloudstage.FinalizeRequest{RunID: runID, Bucket: bucket, Providers: req.Providers, NormalizationAttemptID: req.NormalizationAttemptID})
 	if e != nil {
 		t.Fatal(e)
+	}
+	if layout == "legacy" {
+		var part string
+		for key := range f.s.objects {
+			if strings.HasPrefix(key, "runs/"+runID+"/extraction/") && strings.Contains(key, "/"+req.NormalizationAttemptID+"/evidence/agent-output/") {
+				part = key
+				break
+			}
+		}
+		if part == "" {
+			t.Fatal("resumed extraction stored no capture")
+		}
+		body := f.s.objects[part]
+		f.s.objects[part] = []byte("corrupt compressed body")
+		if err := finalize.VerifyArtifacts(ctx, finalReq, f.s); err == nil || !errors.Is(err, artifacts.ErrIntegrity) {
+			t.Fatalf("finalizer accepted the corrupt extraction terminal object: %v", err)
+		}
+		f.s.objects[part] = body
 	}
 	pub := &publisher{}
 	db := &database{}

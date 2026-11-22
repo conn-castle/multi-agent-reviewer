@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -680,7 +681,7 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 	for _, provider := range req.Providers {
 		raw, err := r.readRunArtifact(ctx, req.RunID, manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID))
 		class := missingOutcome(states[provider.ReviewerKey()], finished)
-		incomplete, nativeSuccess := false, false
+		incomplete, nativeSuccess := "", false
 		detail := ""
 		if err != nil {
 			evidenceErr = joinFailures(evidenceErr, evidenceFailure("reviewer "+provider.ReviewerKey()+" completion record could not be read", err))
@@ -699,7 +700,7 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 			} else {
 				class = m.Classification
 				detail = m.Failure
-				incomplete = m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete
+				incomplete = incompleteCapture(m.ExecutionEvidence)
 				if m.Outcome == "success" {
 					successes++
 					nativeSuccess = runRaw != nil
@@ -717,8 +718,8 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 		if detail != "" {
 			fmt.Fprintf(s, "  Diagnostic: %s\n", normalize.LiteralMarkdown(detail))
 		}
-		if incomplete {
-			fmt.Fprintf(s, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
+		if incomplete != "" {
+			fmt.Fprintf(s, "- **%s diagnostics:** incomplete capture; inspect the private %s for this attempt.\n", label, incomplete)
 		}
 		if nativeSuccess {
 			missing := missingOutcome(states[provider.ReviewerKey()+extractSuffix], finished)
@@ -761,11 +762,21 @@ func (r Reporter) extractionOutcome(ctx context.Context, s *checkSummary, req cl
 		if m.RecordedBy == "orchestration" {
 			s.WriteString("  Recorded by the workflow after the extraction task ended without a completion record; inspect the retained launch evidence.\n")
 		}
-		if m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete {
-			fmt.Fprintf(s, "- **%s extraction diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
+		if incomplete := incompleteCapture(m.ExecutionEvidence); incomplete != "" {
+			fmt.Fprintf(s, "- **%s extraction diagnostics:** incomplete capture; inspect the private %s for this attempt.\n", label, incomplete)
 		}
 	}
 	return evidenceErr
+}
+
+func incompleteCapture(ref *reviewer.EvidenceReference) string {
+	if ref == nil || ref.Complete {
+		return ""
+	}
+	if strings.Contains(ref.Path, "/"+agentoutput.Folder) {
+		return "agent output parts"
+	}
+	return "evidence index"
 }
 
 // recordCheckpoint advances the PR's reviewed-commit checkpoint when a reviewer succeeded on a prepared,

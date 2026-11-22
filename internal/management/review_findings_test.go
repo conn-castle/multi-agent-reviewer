@@ -45,7 +45,7 @@ func (p publishedRun) put(t *testing.T, run, path string, body []byte) (int64, s
 // manifest, normalization manifest, canonical published review and, unless
 // withoutAttribution, its grouping call log. Empty groups is a run whose
 // extractions found nothing, so grouping made no model call.
-func publishRun(t *testing.T, store *memoryArtifacts, run string, prepared time.Time, review normalize.Review, groups string, withoutAttribution bool) postgres.Record {
+func publishRun(t *testing.T, store *memoryArtifacts, run string, prepared time.Time, review normalize.Review, groups string, withoutAttribution bool, capture ...reviewer.EvidenceReference) postgres.Record {
 	t.Helper()
 	p := publishedRun{store: store}
 	hash := func(seed string) string { return strings.Repeat(seed, 64) }
@@ -65,7 +65,11 @@ func publishRun(t *testing.T, store *memoryArtifacts, run string, prepared time.
 	input := `{"findings":[{"id":"codex-entry-1","source":"The session survives revocation.","comment":"Expire revoked sessions."},{"id":"claude-entry-1","source":"Revoked administrators keep their session.","comment":"Recheck access for existing sessions."},{"id":"claude-entry-2","source":"The logout button is unlabeled.","comment":"Label the logout button."}]}`
 	_, outputSum := artifacts.HashBytes([]byte(groups))
 	_, inputSum := artifacts.HashBytes([]byte(input))
-	calls, _ := json.Marshal([]normalize.CallRecord{{Operation: string(normalize.OpGroup), Classification: "success", Input: input, InputSHA256: inputSum, Output: groups, OutputSHA256: outputSum}})
+	call := normalize.CallRecord{Operation: string(normalize.OpGroup), Classification: "success", Input: input, InputSHA256: inputSum, Output: groups, OutputSHA256: outputSum}
+	if len(capture) != 0 {
+		call.ExecutionEvidence = &capture[0]
+	}
+	calls, _ := json.Marshal([]normalize.CallRecord{call})
 	if groups == "" {
 		outputSum, calls = "", []byte("[]")
 	}
@@ -191,6 +195,26 @@ func TestReviewDetailLocatesFindingsOnlyFromTheirOwnInlineComment(t *testing.T) 
 		if value.Findings[2].File != tc.file || value.Findings[2].Line != tc.line {
 			t.Fatalf("%s: location %s:%d, want %q:%d", tc.name, value.Findings[2].File, value.Findings[2].Line, tc.file, tc.line)
 		}
+	}
+}
+
+func TestReviewDetailAttributesGroupingWithEitherCaptureLayout(t *testing.T) {
+	task := base64.RawURLEncoding.EncodeToString([]byte("arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef"))
+	for _, path := range []string{"evidence/call-01/index.json", "evidence/agent-output/0/" + task + "/"} {
+		t.Run(path, func(t *testing.T) {
+			f, history, _, store, _, detail := findingsFixture(t)
+			const run = "aaaaaaaaaaaaaaaa"
+			ref := reviewer.EvidenceReference{
+				Path: "runs/" + run + "/normalization/normattemptaaaaa/" + path,
+				Gap:  "terminal capture unavailable",
+			}
+			history.records = []postgres.Record{publishRun(t, store, run, f.now, publishedReview, twoGroups, false, ref)}
+			code, result := detail(run)
+			if code != 200 || result.Review.Findings == nil || *result.Review.Findings != 2 ||
+				len(result.Findings) != 3 || len(result.Findings[1].Sources) != 2 {
+				t.Fatalf("status = %d, detail = %+v", code, result)
+			}
+		})
 	}
 }
 

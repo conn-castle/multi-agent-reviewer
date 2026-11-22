@@ -87,6 +87,112 @@ or unknown secret; evidence remains private. Publication independently screens
 findings fail-closed rather than rewriting a secret-bearing finding. There is
 no automatic artifact expiration/deletion policy.
 
+## Agent output parts
+
+Readers accept the legacy capture and the part layout per attempt. A rollout
+can keep a legacy reviewer result and use parts for its resumed extraction
+and combining attempts. The current capture writer still writes the legacy
+layout. The later writer will use the same screened stream bytes and store
+one ordered sequence per launched task.
+
+The key is
+`<step>/evidence/agent-output/<ordinal>/<task>/<number>-<sha256>.gz`. Here
+`<step>` is the existing provider, extraction or normalization attempt folder
+under `runs/<run-id>/`. The ordinal is the zero-based launch attempt (0 to 2).
+The task component is the full ECS task ARN encoded as unpadded Base64URL.
+Part numbers start at 1 and are six zero-padded decimal digits. SHA-256 is the
+lowercase hexadecimal digest of the compressed object bytes.
+
+Each gzip object contains up to 4 MiB of LF-terminated JSON lines. The compressed
+read limit is 4 MiB plus 64 KiB. Ordinary lines describe the screened bytes and
+their source.
+
+- `stream` is the existing capture stream name.
+- `data` is the exact screened bytes in standard padded Base64. The old capture
+  stores those bytes directly in stream-specific chunks. Base64 preserves them
+  when the bytes are binary or aren't valid UTF-8. Join data for the same
+  stream, call and invocation in part and line order, including when a screened
+  record is larger than the space left in a part.
+- `call` and `invocation` are the existing one-based numbers when applicable.
+  Omission or zero means the line has no such identity.
+- `redacted` is true when screening changed these bytes. Omission and false
+  both indicate no redaction.
+
+An example line is `{"stream":"stdout","data":"dGVzdAo=","invocation":1}`.
+The last part ends with exactly one terminal line. Its fields are
+`schema_version` (`agent-output.v1`), `parts` (an array of
+`{"number":1,"sha256":"…","size_bytes":123}` entries), `kept_bytes` and
+`dropped_bytes`. Kept bytes are the sum of decoded `data` lengths. Dropped
+bytes count measured screened stream bytes discarded by capture. Bytes from
+a source the task could never read are outside these counts. The terminal
+lists every part in number order. Entries before the last describe
+the entire compressed object. The last entry describes its uncompressed
+record lines, including their LFs, before the terminal line. This lets the
+terminal describe the last part without hashing itself. The last key still
+attests its full compressed object. A terminal-only part uses the SHA-256 and
+length of the empty byte string for that last entry.
+
+The Go reader lists the part prefix with only the step folder. It orders each
+task's parts, verifies the bytes named by each key, and checks the terminal
+table and kept byte count. It returns verified records and the missing part
+ranges, missing terminal or integrity failures for each launch. A denied or
+failed read, corrupt object or unknown terminal schema is an error. A key
+belongs to a sequence when its ordinal and task components are valid. A key
+in a sequence whose remainder is not a part name, such as a folder marker or
+a name with a control character, is an `invalid_part_key` gap of that
+sequence. A key outside any sequence is an error for the step. In both cases
+the other sequences are still read and reported. The declared kept
+total can't be less than the bytes of the listed parts that verified. Each
+listed part that didn't verify can add at most 4 MiB. With every part
+verified, the total must match exactly. A sequence is complete when its
+terminal is present and every listed part was found and verified with no
+other gap. A verified terminal with a nonzero dropped count still describes a
+complete sequence, with capture loss. The Go reader and the diagnostics
+command list sequences by launch ordinal and then task ARN. Each sequence
+lists its whole-sequence gaps first, then the others by part number. The
+diagnostics command then adds a `capture dropped bytes` gap for a terminal
+with dropped bytes, without exposing output.
+An empty listing provides no captured sequence to assess.
+
+The later capture writer will use this format for the reviewer, extraction and
+combining tasks. It will seal each part at 4 MiB or after 10 minutes, cap retained
+stream data at 128 MiB and close the sequence on completion or a drained stop. The writer
+logs an error when its bounded attempts to save fail. A missing terminal
+leaves the sequence incomplete and the reader can still inspect verified
+parts. The step's product classification remains visible alongside the capture
+gap. This release only reads these objects.
+
+### Capture references and readers
+
+Provider and extraction manifests keep `execution_evidence` and their existing
+schema versions. A legacy reference continues to name its index. A parts
+reference with a terminal names the last compressed object with its full
+`sha256` and `size_bytes`. A reference without a terminal names the exact
+launch folder with a trailing slash and a `gap`, sets `complete:false`, and
+omits the digest and size. A terminal that reports dropped bytes also requires
+`complete:false` and a gap. A reference check reads only the referenced
+terminal part, as the legacy check reads only the index. Discovery verifies
+the earlier parts. Manifest references are run-relative. References
+in the existing extraction and combining call logs can also use a full key
+within the same run. Parts references always stay within their own step.
+
+| Consumer                                      | Capture checks                                                                                                                                                                                                                                           |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Provider and extraction manifest readers      | Strict decoding keeps the existing fields and versions. Reference validation accepts either the legacy index path or a part reference within the exact owning attempt.                                                                                   |
+| Extraction and grouping                       | Extraction preparation reads the reviewer manifest and verified native result. Grouping's shared extraction loader keeps its exact index check for legacy complete captures and verifies a referenced terminal part's digest, size and schema for parts. |
+| Finalization                                  | Verifies the extraction reference and the existing product artifacts and call-log linkage. A compressed reference is verified and decoded as a terminal part. Full prefix discovery stays outside publication.                                           |
+| Status reporter and extraction status handler | Read provider capture completeness from the manifest and derive extraction status through the shared loader. The Check points to the evidence index or agent output parts when a recorded capture is incomplete.                                         |
+| Management                                    | Progress reads the provider manifest. Published finding attribution reads the verified combining call log, including its existing inline input/output, and has no capture-body dependency.                                                               |
+| Resume and recovery                           | Reuse verified native results independently of the capture format. Extraction outcomes use the shared loader and retained ECS stop proof accepts either stop report.                                                                                     |
+| Launch reconciler                             | Reads the existing attempt manifest and launch evidence where applicable. A capture reference does not replace launch or completion proof.                                                                                                               |
+| Completion broker                             | Uses the shared loaders and finalization artifact verification. The committed result digest continues to depend on the manifest identities.                                                                                                              |
+| Hosted CLI verification                       | Decodes the committed provider manifests. Fixture verification also uses the shared extraction loader to check an injected extraction outcome.                                                                                                           |
+| Offline diagnostics and local mirror          | Diagnostics checks each legacy index and its chunks or discovers and verifies all parts even when no attempt manifest was committed. The local mirror continues to transfer the legacy capture made by its local writer.                                 |
+
+Extraction and combining AI call logs keep their existing body, lookup and
+integrity checks. The offline diagnostics reader understands a part reference
+when one appears in a call log.
+
 ## Codex native reviewer usage
 
 Codex review retains only the invocation-local parent and its direct review-child
@@ -813,6 +919,43 @@ fields @timestamp, component, msg, level, task_arn, target_task_arn, reason,
 | filter msg in ["stop_requested", "task_killed", "heartbeat"]
 | sort @timestamp desc
 ```
+
+### Retained ECS stop reports
+
+Resume uses `ecs-stopped/<sha256-of-task-arn>.json` as durable stop proof when
+Step Functions history lacks stop evidence and ECS no longer retains the task.
+The trusted EventBridge writer currently stores `version:"ecs-stopped.v1"`
+with the cluster ARN, task ARN, group, task definition ARN, stop time and stop
+code. Resume still checks workflow termination and the active task inventory.
+
+The reader also accepts `schema_version:"ecs-stopped.v2"` at the same key.
+The required identity fields are `cluster_arn`, `task_arn`, `group` and
+`task_definition_arn`. The following fields describe the stop.
+
+- `exit_code` is the host container's integer exit code, including known zero.
+- `stop_code` is the existing ECS stop code.
+- `stopped_reason` and `container_reason` carry the recognized `task_killed`
+  classifications. Task reasons can be `workflow_ended`, `sign_in_ended` or
+  `out_of_memory`. The container reason can be `out_of_memory`.
+- `created_at`, `pull_started_at`, `pull_stopped_at`, `started_at`,
+  `stopping_at` and `stopped_at` carry ECS task timestamps in RFC 3339.
+
+For every omitted fact, `unavailable` maps its name to `not_reported`,
+`withheld` or `invalid`. Raw external reasons are withheld. The strict v2
+decoder rejects unknown fields, nulls, duplicate members and facts that are
+both present and unavailable. A v2 report proves a stop only with the facts
+v1 proof requires. Its cluster ARN, task ARN and group must match the
+expected task, and it must name a task definition ARN. It must also carry
+`stopped_at` and a recognized `stop_code`. A valid report that names either
+fact in `unavailable` is retained but cannot confirm a stop. An unsupported,
+unreadable or mismatched report cannot confirm a stop. Resume can still use
+independent trusted stop proof.
+
+A later release will extend the trusted STOPPED-event writer to retain v2 for
+review task families, using a task description only when the event was missed.
+Failure to retain the report after bounded retries is logged at Error and
+leaves Resume without that source of stop proof. This release continues to
+write v1.
 
 ## Fargate CPU and memory usage
 

@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -115,7 +116,9 @@ func validateProviderAttempt(m ProviderAttempt) error {
 		}
 	}
 	if e := m.ExecutionEvidence; e != nil {
-		if e.Path != strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "manifest.json")+"evidence/native/index.json" {
+		step := strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "/manifest.json")
+		parts, err := agentoutput.ValidateReference(step, e.Path, e.SHA256, e.SizeBytes, e.Complete, e.Gap)
+		if err != nil || (!parts && e.Path != step+"/evidence/native/index.json") {
 			return fmt.Errorf("provider evidence identity is invalid")
 		}
 		if e.SizeBytes < 0 || (e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1)) {

@@ -282,7 +282,7 @@ func TestStoppedCharacterization(t *testing.T) {
 }
 
 func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing.T) {
-	for _, kind := range []string{"trusted stopped", "missed event", "wrong group", "active inventory"} {
+	for _, kind := range []string{"trusted stopped", "trusted v2 report", "v2 task failed to start", "v2 without stop time", "v2 without stop code", "unknown version", "contradictory v2", "null v2 fact", "unknown v2 field", "duplicate v2 field", "missed event", "wrong group", "active inventory"} {
 		t.Run(kind, func(t *testing.T) {
 			ex, tasks := stoppedServices()
 			ex.pages[""].out.Events[1] = succeeded(`{"task_arn":"`+retainedTask+`","stage":"review","committed_result_sha256":"small-callback-payload"}`, false)
@@ -294,16 +294,49 @@ func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing
 			if kind == "wrong group" {
 				group = "other-execution"
 			}
-			if kind != "missed event" {
+			switch kind {
+			case "trusted stopped", "wrong group", "active inventory":
 				if err := taskproof.Write(context.Background(), store, "mar-dev-bucket", taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: "cluster", Task: retainedTask, Group: group, Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/native:1", StoppedAt: time.Now().Add(-4 * time.Hour), StopCode: "EssentialContainerExited"}); err != nil {
 					t.Fatal(err)
 				}
+			case "missed event":
+			default:
+				raw := `{"schema_version":"ecs-stopped.v2","cluster_arn":"cluster","task_arn":"` + retainedTask + `","group":"` + group +
+					`","task_definition_arn":"arn:aws:ecs:us-east-1:123456789012:task-definition/native:1","exit_code":0,` +
+					`"stop_code":"EssentialContainerExited","created_at":"2026-11-20T13:00:00Z","pull_started_at":"2026-11-20T13:01:00Z",` +
+					`"pull_stopped_at":"2026-11-20T13:02:00Z","started_at":"2026-11-20T13:03:00Z","stopping_at":"2026-11-20T13:04:00Z",` +
+					`"stopped_at":"2026-11-20T13:05:00Z","unavailable":{"stopped_reason":"withheld","container_reason":"not_reported"}}`
+				switch kind {
+				case "v2 task failed to start":
+					raw = `{"schema_version":"ecs-stopped.v2","cluster_arn":"cluster","task_arn":"` + retainedTask + `","group":"` + group +
+						`","task_definition_arn":"arn:aws:ecs:us-east-1:123456789012:task-definition/native:1","stop_code":"TaskFailedToStart",` +
+						`"created_at":"2026-11-20T13:00:00Z","stopped_at":"2026-11-20T13:05:00Z","unavailable":{"exit_code":"not_reported",` +
+						`"stopped_reason":"withheld","container_reason":"not_reported","pull_started_at":"not_reported",` +
+						`"pull_stopped_at":"not_reported","started_at":"not_reported","stopping_at":"not_reported"}}`
+				case "v2 without stop time":
+					raw = strings.Replace(raw, `,"stopped_at":"2026-11-20T13:05:00Z","unavailable":{`, `,"unavailable":{"stopped_at":"not_reported",`, 1)
+				case "v2 without stop code":
+					raw = strings.Replace(raw, `"stop_code":"EssentialContainerExited",`, ``, 1)
+					raw = strings.Replace(raw, `"unavailable":{`, `"unavailable":{"stop_code":"not_reported",`, 1)
+				case "unknown version":
+					raw = strings.Replace(raw, "ecs-stopped.v2", "ecs-stopped.v3", 1)
+				case "contradictory v2":
+					raw = strings.Replace(raw, `"exit_code":0`, `"container_reason":"out_of_memory","exit_code":0`, 1)
+				case "null v2 fact":
+					raw = strings.Replace(raw, `"exit_code":0`, `"exit_code":null`, 1)
+				case "unknown v2 field":
+					raw = strings.Replace(raw, `"exit_code":0`, `"something_else":0,"exit_code":0`, 1)
+				case "duplicate v2 field":
+					raw = strings.Replace(raw, `"exit_code":0`, `"exit_code":1,"exit_code":0`, 1)
+				}
+				store.objects[taskproof.Key(retainedTask)] = []byte(raw)
 			}
 			if kind == "active inventory" {
 				inventory(tasks, taskRequest("RUNNING", requestEnv("MAR_CLOUD_REQUEST", `{"run_id":"`+runID+`"}`)))
 			}
 			err := Stopped(context.Background(), ex, tasks, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: "mar-dev-bucket"})
-			if (err == nil) != (kind == "trusted stopped") {
+			wantStopped := kind == "trusted stopped" || kind == "trusted v2 report" || kind == "v2 task failed to start"
+			if (err == nil) != wantStopped {
 				t.Fatalf("recovery error=%v", err)
 			}
 		})

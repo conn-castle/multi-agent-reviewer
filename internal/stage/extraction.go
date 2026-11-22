@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -612,9 +613,22 @@ func loadExtraction(ctx context.Context, store artifacts.Store, bucket string, r
 			}
 		}
 	}
-	if e := m.ExecutionEvidence; e != nil && e.Complete {
-		if _, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}, artifacts.MaxManifestBytes); err != nil {
-			return unreadable("extraction execution evidence", err)
+	if e := m.ExecutionEvidence; e != nil {
+		parts := strings.HasPrefix(e.Path, id.path(agentoutput.Folder))
+		if e.Complete || (parts && e.SHA256 != "") {
+			limit := int64(artifacts.MaxManifestBytes)
+			if parts {
+				limit = agentoutput.MaxObjectBytes
+			}
+			body, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}, limit)
+			if err != nil {
+				return unreadable("extraction execution evidence", err)
+			}
+			if parts {
+				if err := agentoutput.VerifyTerminal(e.Path, body, e.Complete); err != nil {
+					return invalid(err)
+				}
+			}
 		}
 	}
 	if m.Outcome != "success" {

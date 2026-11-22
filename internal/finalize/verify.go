@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
@@ -400,8 +401,20 @@ func verifyExtractions(ctx context.Context, store artifacts.Store, req Request, 
 			return nil, err
 		}
 		if e := m.ExecutionEvidence; e != nil && e.SHA256 != "" {
-			if err := getDiscard(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}); err != nil {
+			ref := manifests.ObjectIdentity{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}
+			var body bytes.Buffer
+			parts := strings.HasPrefix(e.Path, objectPath(agentoutput.Folder))
+			var dest io.Writer = io.Discard
+			if parts {
+				dest = &body
+			}
+			if err := getVerified(ctx, store, req.Bucket, req.RunID, ref, dest); err != nil {
 				return nil, s3OrVerify(err, "extraction execution evidence could not be verified")
+			}
+			if parts {
+				if err := agentoutput.VerifyTerminal(e.Path, body.Bytes(), e.Complete); err != nil {
+					return nil, failCause("verify", "extraction execution evidence is invalid", err)
+				}
 			}
 		}
 		output, err := retainedBytes(ctx, store, req, m.ExtractionOutput, objectPath(manifests.ExtractionOutputName), normalize.OutputLimitBytes)

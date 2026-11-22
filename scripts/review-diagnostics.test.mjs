@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, readFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { inspectRun } from './review-diagnostics.mjs';
+import { inspectOutput } from './review-agent-output.mjs';
 
 function fixture() {
   mkdirSync('.agent-layer/tmp', {recursive:true});
@@ -694,4 +696,178 @@ test('invalid Codex summary preserves independent capture gap and details',()=>{
  assert.equal(report.captures[0].integrity,'verified');
  assert.ok(report.gaps.some(g=>g.reason==='Invalid Codex usage counters'));
  assert.deepEqual(report.gaps.find(g=>g.reason==='native diagnostic cumulative byte limit exceeded')?.details,[{reason:'native diagnostic cumulative byte limit exceeded',stream:'diagnostic-2',offset:123,invocation:0}]);
+});
+
+const outputTask='arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef';
+function outputFixture(root, step, schema='agent-output.v1', taskARN=outputTask) {
+  const task = Buffer.from(taskARN).toString('base64url');
+  const folder = step+'/evidence/agent-output/1/'+task+'/';
+  const raw = Buffer.from('{"stream":"stdout","data":"UFJJVkFURQo=","call":1,"invocation":1}\n');
+  const first = gzipSync(raw);
+  const finalLine = JSON.stringify({
+    schema_version:schema,
+    parts:[
+      { number:1, sha256:sha(first), size_bytes:first.length },
+      { number:2, sha256:sha(Buffer.alloc(0)), size_bytes:0 },
+    ],
+    kept_bytes:8, dropped_bytes:0,
+  })+'\n';
+  const final = gzipSync(finalLine);
+  return {
+    folder,
+    first:()=>put(root,folder+'000001-'+sha(first)+'.gz',first),
+    final:()=>put(root,folder+'000002-'+sha(final)+'.gz',final),
+  };
+}
+
+test('diagnostics verifies a pre-Resume index and new extraction and grouping parts in the same run', () => {
+  const {root,dir,manifest,write} = extractionRun();
+  const capture = outputFixture(root,dir);
+  capture.first();
+  manifest.execution_evidence = {...capture.final(),complete:true};
+  const calls = [{call_id:'call-01',operation:'extract',classification:'success',
+    execution_evidence:{...manifest.execution_evidence,path:'runs/'+run+'/'+manifest.execution_evidence.path}}];
+  const log = put(root,dir+'/call-log',calls);
+  manifest.call_log = {...log,path:'call-log'};
+  write();
+  const combining = 'normalization/'+norm;
+  const grouped = outputFixture(root,combining);
+  grouped.first();
+  const groupingRef = {...grouped.final(),complete:true};
+  const groupingLog = put(root,combining+'/call-log',[{call_id:'group-01',operation:'group',execution_evidence:groupingRef}]);
+  put(root,combining+'/manifest.json',{schema_version:'normalization-attempt-manifest.v7',call_log:{...groupingLog,path:'call-log'}});
+
+  const report = inspectRun(root);
+  assert.deepEqual(report.gaps, []);
+  assert.ok(report.captures.some(c=>c.path==='providers/codex/review/'+attempt+'/evidence/native/index.json' && c.integrity==='verified'));
+  const parts = report.captures.filter(c=>c.schema==='agent-output.v1');
+  assert.equal(parts.length, 2);
+  for (const capture of parts) {
+    assert.equal(capture.complete, true);
+    assert.equal(capture.verified_kept_bytes, 8);
+    assert.equal(capture.dropped_bytes, 0);
+  }
+  assert.ok(!JSON.stringify(report).includes('PRIVATE'));
+});
+
+test('diagnostics discovers killed, missing, tampered and unsupported parts without a manifest', () => {
+  for (const kind of ['killed','hole','digest mismatch','unknown version']) {
+    const {root} = fixture();
+    const step = 'normalization/'+norm;
+    const capture = outputFixture(root,step,kind==='unknown version'?'agent-output.v2':undefined);
+    if (kind!=='hole') {
+      const first = capture.first();
+      if (kind==='digest mismatch') writeFileSync(join(root,first.path),'wrong object body');
+    }
+    if (kind!=='killed') capture.final();
+    const report = inspectRun(root);
+    const [result] = report.captures;
+    assert.equal(result.complete, false, kind);
+    assert.equal(result.integrity, 'not_verified', kind);
+    const details = report.gaps.map(({reason,first_part,last_part})=>[reason,first_part,last_part]);
+    switch (kind) {
+      case 'killed': assert.deepEqual(details,[['missing_terminal',undefined,undefined]]); break;
+      case 'hole': assert.deepEqual(details,[['missing_part',1,1]]); break;
+      case 'digest mismatch': assert.deepEqual(details,[['digest_mismatch',1,1]]); break;
+      case 'unknown version': assert.deepEqual(details,[['missing_terminal',undefined,undefined],['unsupported_terminal_schema',2,2]]); break;
+    }
+  }
+});
+
+test('diagnostics reports a stray output key for its own sequence and still verifies the others', () => {
+  const {root} = fixture();
+  const step = 'normalization/'+norm;
+  const otherTask = outputTask.replace('task/review/0','task/review/4');
+  const verified = outputFixture(root,step);
+  verified.first();
+  verified.final();
+  const stray = outputFixture(root,step,undefined,otherTask);
+  put(root,stray.folder+'tmp.json','{}');
+  put(root,stray.folder+'x\u0001','{}');
+  put(root,step+'/evidence/agent-output/notes.txt','stray');
+  const report = inspectRun(root);
+  // Sequences follow launch ordinal and task ARN, not the encoded folder name.
+  assert.deepEqual(report.captures.map(c=>[c.task,c.complete,c.integrity]),[[outputTask,true,'verified'],[otherTask,false,'not_verified']]);
+  assert.deepEqual(report.gaps.map(({path,reason})=>[path,reason]),[
+    [step+'/evidence/agent-output/','invalid_part_key'],
+    [stray.folder,'invalid_part_key'],
+    [stray.folder,'invalid_part_key'],
+    [stray.folder,'missing_terminal'],
+  ]);
+});
+
+test('diagnostics refuses a symlinked output part', () => {
+  const {root} = fixture();
+  const step = 'normalization/'+norm;
+  const capture = outputFixture(root,step);
+  const first = capture.first();
+  const outside = mkdtempSync('.agent-layer/tmp/diagnostics-outside-');
+  writeFileSync(join(outside,'part.gz'),readFileSync(join(root,first.path)));
+  rmSync(join(root,first.path));
+  symlinkSync(join(process.cwd(),outside,'part.gz'),join(root,first.path));
+  capture.final();
+  const report = inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.path===first.path && g.reason==='symlink refused'));
+  assert.equal(report.captures[0].complete,false);
+});
+
+test('diagnostics keeps the gap text of an incomplete output reference', () => {
+  const {root,manifest,write} = extractionRun();
+  const capture = outputFixture(root,'extraction/codex/'+norm);
+  capture.first();
+  manifest.execution_evidence = {path:capture.folder,complete:false,gap:'writer drained before seal'};
+  write();
+  const report = inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.path==='extraction/codex/'+norm+'/manifest.json' && g.reason==='writer drained before seal'));
+});
+
+test('diagnostics bounds the declared kept bytes when a listed part is missing', () => {
+  const maxPlainBytes = 4*1024*1024;
+  for (const [kept,mismatch] of [[8+50,false],[8+maxPlainBytes,false],[7,true],[8+maxPlainBytes+1,true]]) {
+    const {root} = fixture();
+    const step = 'normalization/'+norm;
+    const capture = outputFixture(root,step);
+    const first = capture.first();
+    const line = JSON.stringify({schema_version:'agent-output.v1',parts:[
+      {number:1,sha256:first.sha256,size_bytes:first.size_bytes},
+      {number:2,sha256:sha('missing part'),size_bytes:100},
+      {number:3,sha256:sha(Buffer.alloc(0)),size_bytes:0},
+    ],kept_bytes:kept,dropped_bytes:0})+'\n';
+    const final = gzipSync(line);
+    put(root,capture.folder+'000003-'+sha(final)+'.gz',final);
+    const details = inspectRun(root).gaps.map(({reason,first_part,last_part})=>[reason,first_part,last_part]);
+    const expected = [['missing_part',2,2]];
+    if (mismatch) expected.push(['kept_size_mismatch',3,3]);
+    assert.deepEqual(details,expected,String(kept));
+  }
+});
+
+test('diagnostics reports every gap of a sequence with very many damaged parts', () => {
+  const task = Buffer.from(outputTask).toString('base64url');
+  const folder = 'normalization/'+norm+'/evidence/agent-output/0/'+task+'/';
+  const paths = [];
+  for (let n = 2; n <= 300000; n += 2) paths.push(folder+String(n).padStart(6,'0')+'-'+'0'.repeat(64)+'.gz');
+  const report = {captures:[],gaps:[]};
+  inspectOutput(paths,()=>Buffer.from('wrong'),report);
+  assert.equal(report.captures.length,1);
+  assert.equal(report.gaps.length,2*paths.length+1);
+  assert.deepEqual(report.gaps.at(-1),{path:folder,reason:'digest_mismatch',first_part:300000,last_part:300000});
+});
+
+test('diagnostics lists the dropped-bytes gap after the gaps of its sequence', () => {
+  const {root} = fixture();
+  const capture = outputFixture(root,'normalization/'+norm);
+  const first = gzipSync('{"stream":"stdout","data":"UFJJVkFURQo="}\n');
+  const line = JSON.stringify({schema_version:'agent-output.v1',parts:[
+    {number:1,sha256:sha(first),size_bytes:first.length},
+    {number:2,sha256:sha(Buffer.alloc(0)),size_bytes:0},
+  ],kept_bytes:8,dropped_bytes:5})+'\n';
+  const final = gzipSync(line);
+  put(root,capture.folder+'000002-'+sha(final)+'.gz',final);
+  const report = inspectRun(root);
+  assert.deepEqual(report.gaps.map(({path,reason,first_part})=>[path,reason,first_part]),[
+    [capture.folder,'missing_part',1],
+    [capture.folder,'capture dropped bytes',undefined],
+  ]);
+  assert.deepEqual([report.captures[0].complete,report.captures[0].dropped_bytes],[false,5]);
 });

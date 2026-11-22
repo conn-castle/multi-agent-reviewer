@@ -94,8 +94,8 @@ const NATIVE_SOURCE_OBJECTS = [
   "runs/*/providers/*/review/*/evidence/launch/*.json",
 ];
 
-// Objects the extraction reader verifies. Execution evidence chunks are not
-// read; only their index is checked.
+// Objects the extraction reader verifies, including the legacy capture index
+// or the referenced terminal agent-output part.
 const EXTRACTION_OBJECTS = [
   ...[
     "manifest.json",
@@ -105,6 +105,7 @@ const EXTRACTION_OBJECTS = [
     "launch-evidence",
   ].map((name) => `runs/*/extraction/*/*/${name}`),
   "runs/*/extraction/*/*/evidence/*/index.json",
+  "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
 ];
 
 // The only extraction objects trusted orchestration records for a branch whose

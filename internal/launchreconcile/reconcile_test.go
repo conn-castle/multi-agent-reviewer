@@ -3,6 +3,7 @@ package launchreconcile
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -187,6 +189,43 @@ func TestReconcilePreservesCommittedNativeFailureAfterProcessStarted(t *testing.
 	event.Error, event.Cause = "States.Timeout", ""
 	if _, err := (Reconciler{Store: store}).Handle(context.Background(), event); err == nil || len(store.objects) != 1 {
 		t.Fatalf("non-task failure synthesized an absent outcome: %v", err)
+	}
+}
+
+func TestReconcileKeepsManifestWithAnIncompleteOutputLaunch(t *testing.T) {
+	store, event := fixture(t)
+	runRaw := store.objects["runs/"+event.RunID+"/run-manifest.json"]
+	runSize, runSHA := artifacts.HashBytes(runRaw)
+	settings := reviewsettings.DefaultReviewer(event.Provider).Selection
+	task := base64.RawURLEncoding.EncodeToString([]byte("arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef"))
+	path := manifests.ProviderAttemptPath(event.Provider, event.ProviderAttemptID)
+	manifest := manifests.ProviderAttempt{
+		SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID,
+		Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID,
+		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: runSHA, RunManifestSizeBytes: runSize},
+		Model: settings.Model, Reasoning: settings.Reasoning,
+		Outcome: "failed", Classification: "native_failed",
+		StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:47:00Z", ElapsedMS: 60000,
+		ExecutionEvidence: &reviewer.EvidenceReference{
+			Path: strings.TrimSuffix(path, "manifest.json") + "evidence/agent-output/0/" + task + "/",
+			Gap:  "terminal part unavailable",
+		},
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := artifacts.RunKey(event.RunID, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.objects[key] = raw
+	_, want := artifacts.HashBytes(raw)
+	event.Error, event.Cause = "States.Timeout", ""
+	got, err := (Reconciler{Store: store}).Handle(context.Background(), event)
+	if err != nil || got.Status != "recorded" || got.ManifestSHA256 != want ||
+		len(store.objects) != 2 || string(store.objects[key]) != string(raw) {
+		t.Fatalf("reconcile = %+v, err = %v", got, err)
 	}
 }
 

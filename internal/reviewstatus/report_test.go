@@ -3,6 +3,7 @@ package reviewstatus
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -398,6 +399,17 @@ func (h *harness) report(t *testing.T) Check {
 }
 
 func TestIncompleteEvidenceNoteFollowsProviderStatus(t *testing.T) {
+	task := base64.RawURLEncoding.EncodeToString([]byte("arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef"))
+	for _, tc := range []struct{ path, location string }{
+		{"evidence/native/index.json", "evidence index"},
+		{"evidence/agent-output/0/" + task + "/", "agent output parts"},
+	} {
+		t.Run(tc.location, func(t *testing.T) { checkIncompleteEvidenceNote(t, tc.path, tc.location) })
+	}
+}
+
+func checkIncompleteEvidenceNote(t *testing.T, evidencePath, location string) {
+	t.Helper()
 	h := newHarness(t)
 	h.prepared()
 	h.provider(0, "success")
@@ -409,7 +421,7 @@ func TestIncompleteEvidenceNoteFollowsProviderStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.ExecutionEvidence = &reviewer.EvidenceReference{
-		Path:     strings.TrimSuffix(path, "manifest.json") + "evidence/native/index.json",
+		Path:     strings.TrimSuffix(path, "manifest.json") + evidencePath,
 		Complete: false,
 		Gap:      "capture incomplete",
 	}
@@ -421,7 +433,7 @@ func TestIncompleteEvidenceNoteFollowsProviderStatus(t *testing.T) {
 	status := "**" + p.Provider + ":**"
 	note := "**" + p.Provider + " diagnostics:**"
 	i, j := strings.Index(c.Output.Summary, status), strings.Index(c.Output.Summary, note)
-	if i < 0 || j < 0 || j < i {
+	if i < 0 || j < 0 || j < i || !strings.Contains(c.Output.Summary, "inspect the private "+location+" for this attempt") {
 		t.Fatalf("diagnostics note must follow provider status:\n%s", c.Output.Summary)
 	}
 }

@@ -49,8 +49,9 @@ func (c EvidenceConfig) correlation() []any {
 	return attrs
 }
 
-// EvidenceReference binds an immutable terminal index to its caller. Prefix
-// is attempt-relative or an exact private object key, never a public URL.
+// EvidenceReference binds capture to its caller by a terminal index, a
+// terminal agent-output part, or an incomplete agent-output launch folder.
+// Path is run-relative or an exact private object key.
 type EvidenceReference struct {
 	Path      string `json:"path"`
 	SHA256    string `json:"sha256,omitempty"`

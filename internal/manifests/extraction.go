@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -181,7 +182,9 @@ func validateExtractionAttempt(m ExtractionAttempt) error {
 	}
 	if e := m.ExecutionEvidence; e != nil {
 		prefix := ExtractionPath(key, norm, "evidence/")
-		if artifacts.ValidRelativePath(e.Path) != nil || !strings.HasPrefix(e.Path, prefix) || !strings.HasSuffix(e.Path, "/index.json") {
+		step := strings.TrimSuffix(prefix, "/evidence/")
+		parts, err := agentoutput.ValidateReference(step, e.Path, e.SHA256, e.SizeBytes, e.Complete, e.Gap)
+		if err != nil || (!parts && (artifacts.ValidRelativePath(e.Path) != nil || !strings.HasPrefix(e.Path, prefix) || !strings.HasSuffix(e.Path, "/index.json"))) {
 			return fmt.Errorf("extraction evidence identity is invalid")
 		}
 		if e.Complete && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1 || e.Gap != "") {
