@@ -1,5 +1,6 @@
 import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
+import * as ecr from "aws-cdk-lib/aws-ecr";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
@@ -50,4 +51,42 @@ test("a function that is not an image fails synthesis", () => {
   expect(() => Template.fromStack(stack)).toThrow(
     "Probe/Managed/Resource is not an image function",
   );
+});
+
+test("the recorder overrides the shared system level and preserves its log group", () => {
+  const stack = new cdk.Stack(new cdk.App(), "Probe");
+  applyPlatformLogging(stack);
+  const repository = ecr.Repository.fromRepositoryName(
+    stack,
+    "Images",
+    "mar-images",
+  );
+  const checks = [
+    ["ReviewRecorder", "WARN"],
+    ["OtherFunction", "INFO"],
+  ].map(([id, level]) => {
+    const logGroup = new logs.LogGroup(stack, `${id}Logs`);
+    const groupId = stack.getLogicalId(
+      logGroup.node.defaultChild as logs.CfnLogGroup,
+    );
+    const fn = new lambda.DockerImageFunction(stack, id, {
+      code: lambda.DockerImageCode.fromEcr(repository),
+      logGroup,
+    });
+    const logicalId = stack.getLogicalId(
+      fn.node.defaultChild as lambda.CfnFunction,
+    );
+    return { logicalId, groupId, level };
+  });
+  const functions = Template.fromStack(stack).findResources(
+    "AWS::Lambda::Function",
+  );
+  for (const { logicalId, groupId, level } of checks) {
+    expect(functions[logicalId].Properties.LoggingConfig).toEqual({
+      LogFormat: "JSON",
+      ApplicationLogLevel: "DEBUG",
+      SystemLogLevel: level,
+      LogGroup: { Ref: groupId },
+    });
+  }
 });

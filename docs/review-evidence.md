@@ -9,12 +9,15 @@ integrity, and user-visible publication.
 
 1. Obtain the Check's run ID and Step Functions execution ARN. Keep reviewer,
    attempt, task, and request identifiers from the affected failure.
-2. Download the complete private `runs/<run-id>/` artifact tree into
-   `.agent-layer/tmp/` using your authorized AWS tooling.
+2. Download the private evidence into `.agent-layer/tmp/<download>/` using your
+   authorized AWS tooling. Preserve the bucket paths for the complete
+   `runs/<run-id>/` tree and the affected tasks' stop objects, when present, at
+   `ecs-stopped/<sha256(task ARN)>.json` and
+   `ecs-stop-reports/<sha256(task ARN)>.json`.
 3. Run the read-only collector from the repository root:
 
 ```bash
-node scripts/review-diagnostics.mjs .agent-layer/tmp/<downloaded-run-directory>
+node scripts/review-diagnostics.mjs .agent-layer/tmp/<download>/runs/<run-id>
 ```
 
 The report inventories reviewer/extraction/grouping attempts, native outcomes,
@@ -767,9 +770,10 @@ successful recovery; exhausted/permanent failures stay explicit.
 
 ### Lambda platform logs
 
-The application and update templates set their Lambda functions, which run
-MAR's Go images, to JSON logs with system level `INFO` and application level
-`DEBUG`. MAR's writer emits `INFO` and above, and Lambda assigns `INFO` to
+The application and update templates configure JSON logs with application
+level `DEBUG` for their Go Lambda functions. The shared system level is
+`INFO`, with a `WARN` override for the review recorder. MAR's writer emits
+`INFO` and above, and Lambda assigns `INFO` to
 application output without a level, so the application level filters none of
 MAR's lines. The writer's own level is what limits them: a line below `INFO`
 would need the writer changed, not only this setting. The browser setup template's Python functions keep text logs with
@@ -1172,3 +1176,242 @@ unproven termination blocks admission. A new Check represents each attempt; the
 failed predecessor remains truthful. See the
 [hosted resume canary](review-qualification.md#hosted-resume-canary) for a repeatable
 qualification of that lifecycle and its synthetic-provider limitations.
+
+## Event-driven review recorder
+
+The recorder consumes raw ECS STOPPED and Step Functions terminal events from
+two EventBridge rules through a private, encrypted SQS queue. Coverage starts
+when the new rules receive events, including events for already running work.
+Queue bodies can contain execution inputs, outputs and ECS overrides. The
+recorder never logs or stores a queue body as evidence. Bodies over 256 KiB
+are refused and acknowledged.
+
+### ECS stop report
+
+The recorder writes `ecs-stop-report.v1` at
+`ecs-stop-reports/<sha256(task ARN)>.json` from a trusted STOPPED event.
+Report identity includes the cluster, task and task-definition ARNs, the
+workflow execution Group and the required AWS stop time. The rule selects
+the review cluster, both STOPPED statuses and review workflow Groups. The
+recorder validates the account, Region, canonical task identity and task
+family, accepting earlier revisions of the configured families. It covers
+review, extraction, normalization, preparation fallback, finalization, the
+fixture equivalents and the fixture launch-failure task.
+
+The report records the enumerated stop code, the host container's exit code
+and the AWS times for creation, image pull, start, stopping and stop.
+`stopped_reason` and `container_reason` hold reason categories. Exact known
+reasons map to fixed categories, including `workflow_ended` and
+`out_of_memory`. Other reasons contribute their prefix before the first colon
+only when it contains an alphanumeric character, uses ASCII letters, digits
+and spaces, is at most 64 characters long, and contains no recognized
+credential. The suffix is discarded.
+`unavailable` distinguishes `not_reported`, `invalid` and `not_categorised`
+facts. An unstarted task can legitimately lack optional host data. An
+untrusted identity or missing stop time is refused and acknowledged.
+
+### Execution end record
+
+The recorder writes `execution-end.v1` at
+`runs/<run-id>/execution-end/<generation>-<redrive count>.json` for each
+terminal attempt of a Review, Fixture or configured ResumeCanary execution.
+Generation is zero for the original execution and comes from the validated
+Resume input for a resumed execution. The redrive count is zero for an
+execution that was never redriven, so a redriven execution keeps one record
+per terminal attempt.
+The record identifies the run, execution and state machine, terminal status,
+start and stop times, redrive count, admission outcome, control-state
+intervals, history event ancestry and times, and ECS launch identities and
+ordinals. The recorder stores screened failure facts. `unavailable` records
+`not_reported`, `not_applicable`, `invalid`, `withheld` or
+`execution_data_truncated` for missing optional facts. A value that fails
+its screen is left out and named, never costing the record: a history event's
+reviewer or state name, or a launch's state name, that fails its screen is
+`withheld`.
+
+Two history facts exist nowhere else once Step Functions history expires, so
+each stored history event keeps them where it has them:
+
+- `error`: the error name of a task, Lambda, evaluation or execution failure,
+  timeout or abort event (`TaskFailed`, `TaskStartFailed`, `TaskSubmitFailed`,
+  `TaskTimedOut`, `LambdaFunctionFailed`, `LambdaFunctionScheduleFailed`,
+  `LambdaFunctionStartFailed`, `LambdaFunctionTimedOut`, `EvaluationFailed`,
+  `ExecutionFailed`, `ExecutionTimedOut` and `ExecutionAborted`). The name is stored only when it passes the same
+  screen as the execution's own error: a letter followed by at most 95
+  letters, digits, `_` or `.`, and no recognized credential. Otherwise
+  `unavailable.error` is `withheld`, or `not_reported` when the event has no
+  name. A `Cause` is never stored.
+- `task_arn` and `committed_result_sha256`: the completion broker's result on
+  an ECS `TaskSucceeded` event. Its output is the broker's result when it is
+  a JSON object with any of the result's fields (`task_arn`, `run_id`,
+  `stage`, `committed_result_sha256`); native `runTask.sync` output uses
+  AWS's capitalized names and stores nothing, as does JSON that is not an
+  object (`null`, a string, an array or a number). The binding is stored only when the
+  output parses strictly as the result, the task is a canonical task of the
+  review cluster, the digest is a SHA-256 hex digest and `run_id` is the
+  record's run. A result that fails those checks, including another run's,
+  is `invalid`. An ECS `TaskSucceeded` whose output Step Functions truncated
+  (`execution_data_truncated`), omitted (`not_reported`) or that is not JSON
+  (`invalid`) cannot be told apart from a callback and names both fields
+  unavailable.
+
+These facts add no reads; they come from the history pages the recorder
+already requests with execution data. The largest local history test, with
+one of these facts on each of its 25,000 events, writes 5,678,105 bytes. With
+the longest possible task ARN the facts add at most about 460 bytes per
+event, about 11.5 MB for 25,000 events, which stays under the 32 MiB object
+cap. A record over the cap is refused with an Error and acknowledged, leaving
+a gap for that attempt.
+
+Each terminal event's record comes from the execution history alone, cut at
+that event's own terminal event. The history is append-only and keeps every
+attempt's terminal event, so a delivery made after a later redrive still
+records its own attempt. `DescribeExecution` confirms that the execution
+exists and supplies only the facts a redrive does not change: the name,
+state machine, input (bucket, run and generation) and start time. Its status,
+stop time and redrive fields decide nothing. The recorder reads the
+sequential history oldest first and stops at the first terminal event with
+the event's status and millisecond stop time; later pages are not requested.
+The 25,000-event cap counts the events through that terminal event. The
+request and byte caps count every page read, including all of the page that
+holds the terminal event, where a redrive can add later events, so a history
+within one page of a cap is refused with one Error. The
+attempt's redrive count is the number of `ExecutionRedriven` events before
+it. The record holds the history from `ExecutionStarted` at event 1 through
+that terminal event, with consecutive event IDs. A redrive may follow only a
+failed, aborted or timed-out attempt, no second terminal event comes before
+a redrive, and nothing follows a success. A control state's exit is the
+first exit of the same kind and state name in its own entry's previous-event
+chain. The derivation and the stored-record validator share these rules.
+
+The facts a record states about its attempt come from that attempt's own
+events after the last redrive in the cut: the error and cause recorded on its
+terminal event, its admission outcome, control states and ECS launches. A fact
+the attempt did not produce is marked unavailable, never taken from an earlier
+attempt. An execution's whole story is its attempts' records in order.
+
+A complete history without the event's terminal event is retried quietly while
+it may still be lagging, that is, while it has no terminal execution event at
+or after the event's stop time; the receive limit and dead-letter queue bound
+the wait. If it has one, or holds a success, after which nothing can follow,
+the event contradicts the history: an Error, acknowledged. A history whose
+page chain is incomplete produces an Error and is retried. An invalid history,
+invalid identity or exceeded cap is reported and acknowledged. The recorder
+requests 50 events per page and bounds what it reads to 25,000 events, 1,024
+HTTP attempts, 32 MiB per response, 512 MiB in aggregate and 95 seconds within
+the invocation. The five-second bound on each record's store calls starts
+after the record is encoded, validated and hashed. The end object is capped at
+32 MiB and the stop report at 16 KiB.
+
+### Delivery, recovery and operations
+
+Both records use conditional S3 creates. The first valid body wins.
+Redelivery accepts a stored record only after the strict reader validates
+it. For an execution end, the reader establishes the schema, identity, stop
+instant and attempt order, and the lineage and screening of every fact the
+body supplies. It does not establish that the derived lists, `tasks` and
+`control_states`, are complete: a body that leaves out a launch or interval
+its history implies is accepted. Only the recorder writes these keys, with a
+conditional create.
+Conflicting or invalid stored records produce an Error and are
+acknowledged. Failed or uncertain writes produce one
+`review_recorder_failed` Error per attempt and keep the message retryable.
+A failed writer cleanup can add a separate Error. Unexpected AWS errors
+also produce an Error and keep the message retryable. The recorder quietly
+retries a closed maintenance writer gate or a throttled, timed-out or
+unavailable AWS read, including HTTP 503 and 504 responses. It also quietly
+retries a missing execution description. A read that
+keeps failing eventually sends the message to the dead-letter queue after
+the receive limit. A successful delivery produces zero
+application and platform log bytes. The recorder uses the same seven-day log
+retention as the application's review status function.
+
+At system level `WARN`, Lambda filters out ordinary startup, invocation start
+and successful completion records. AWS maps failed initialization, restore,
+runtime, report and extension events, as well as dropped-log notices, to
+`WARN`. A handled item error returns a valid batch response and writes one
+application Error. A failed writer cleanup writes its own Error. The budget
+also reserves space for platform warnings on failed deliveries. [AWS Lambda
+system log
+levels](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-log-level.html#monitoring-cloudwatchlogs-log-level-mapping)
+·
+[AWS partial batch responses](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
+
+The recorder registers immediately before the conditional PUT and can create a
+writer registration only while the gate is open. A leftover recorder
+registration can hold the drain for at most about four minutes after the gate
+closes (the two-minute Lambda timeout plus two minutes), compared with up to
+16 minutes for existing Lambda writers. If a lost registration response or
+failed cleanup leaves a writer registered late in a slow drain, the update can
+exhaust its 15-minute drain limit and abort before Apply, after which it can
+be restarted.
+
+The 15-minute SQS visibility timeout and 40 receives give roughly 9 hours
+45 minutes between the first and fortieth ordinary receives. The intake
+retains messages for seven days and the dead-letter queue retains them for
+up to fourteen days. The two EventBridge targets use the default retry
+policy and share that dead-letter queue with SQS. After resolving a failure,
+redrive to the intake queue as a **custom destination** using controlled SQS
+access. Both kinds of dead letter carry the raw event as the message body.
+[SQS redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/troubleshooting-dlq-redrive.html)
+
+For operations monitoring, the application stack exposes the physical name of
+the dead-letter queue as `ReviewRecorderDLQName` and both rules as
+`ReviewRecorderECSRuleName` and `ReviewRecorderExecutionRuleName`. Use
+`AWS/SQS ApproximateNumberOfMessagesVisible` dimensioned by `QueueName` and
+`AWS/Events InvocationsFailedToBeSentToDlq` dimensioned by `RuleName`.
+[EventBridge CloudWatch metrics](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-monitoring.html)
+
+An event AWS never delivers leaves an evidence gap. A permanently refused
+event, exhausted or expired message, or lost history can also leave a gap.
+Rollback removes the recorder's rules and consumer and retains both queues
+and previously committed objects. Pending events can expire without a
+consumer, and events generated while there is no matching rule may be lost.
+During installation or rollback, a rule can briefly exist without its queue
+policies, so an event can miss both queues.
+
+Once a new recorder intake queue is available, recover pending events from
+the old intake queue within its retention period. Allow any in-flight messages
+to become visible again, then use `ReceiveMessage` on the old queue and
+`SendMessage` to copy each unchanged body to the new queue. After a successful
+send, use `DeleteMessage` on the old queue with the latest receipt handle.
+A retry between send and delete may deliver a duplicate, which the recorder's
+immutable writes handle.
+[SQS ReceiveMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html) ·
+[SQS SendMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html) ·
+[SQS DeleteMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_DeleteMessage.html)
+
+The older release uses its original evidence paths, including the
+`ecs-stopped/` receipts that Resume uses. Offline diagnostics can read both
+recorder records and the original receipts. For an execution end, the local
+run identity must match the run manifest or the downloaded `runs/<run-id>`
+path, and its execution must be the run's execution for its generation:
+the run's own (or legacy webhook) execution for generation 0 and
+`resume-<run-id>-<generation>` after it. Other records are reported as gaps.
+Execution ends are listed by generation and then by attempt. When the run
+identity is known, only stop reports whose workflow Group names one of the
+run's executions are listed; `unrelated_stop_reports` counts the others.
+Without a run identity, stop reports are listed with a gap that says they
+were not matched to the run.
+
+### Recorder cost
+
+A typical four-reviewer review with Lambda preparation produces ten ECS stop
+reports and one execution end. At 512 MiB and estimated runtimes of 0.25
+seconds per stop and 2.5 seconds per end, the US East estimate per 10,000
+reviews is about **$1.45** for Lambda, S3 PUTs, SQS requests and DynamoDB
+maintenance activity. Successful deliveries add no CloudWatch log volume.
+The estimate assumes small SQS messages and no redelivery, idle polls or
+free-tier credits. S3 object retention is additional. Preparation fallback,
+additional launches and retries increase request and compute costs. Failure
+logs incur ingestion and seven-day storage charges.
+[Lambda pricing](https://aws.amazon.com/lambda/pricing/) ·
+[S3 pricing](https://aws.amazon.com/s3/pricing/) ·
+[SQS pricing](https://aws.amazon.com/sqs/pricing/) ·
+[DynamoDB pricing](https://aws.amazon.com/dynamodb/pricing/on-demand/)
+
+The log budget adds zero bytes for successful recorder deliveries. It
+allocates 1,536 bytes for the item and possible cleanup Errors and conservatively
+reserves another 1,500 bytes for possible platform warnings on a failed delivery.
+The retrying scenario totals 159,726 bytes against the 169,000-byte target. Actual billed
+volume remains a development-installation measurement.

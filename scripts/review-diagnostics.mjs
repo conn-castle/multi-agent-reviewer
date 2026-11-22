@@ -14,6 +14,86 @@ const safeErrorCode = error => { const value=error?.code ?? error?.name; return 
 // MAR-authored prose (for example a retained failure detail): a bounded string
 // without control characters, otherwise withheld.
 const authoredText = value => typeof value === 'string' && value.length >= 1 && value.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
+const unavailableReasons = new Set(['not_reported','not_applicable','withheld','invalid','execution_data_truncated','not_categorised']);
+function unavailable(value, fields) {
+  if (!value || typeof value !== 'object') return undefined;
+  return Object.fromEntries(fields.filter(key=>unavailableReasons.has(value[key])).map(key=>[key,value[key]]));
+}
+
+const ecsTaskARN = value => typeof value === 'string' && /^arn:aws[a-z-]*:ecs:[a-z0-9-]+:[0-9]{12}:task\/[A-Za-z0-9_-]+\/[A-Za-z0-9]+$/.test(value);
+const stopCodes = new Set(['TaskFailedToStart','EssentialContainerExited','UserInitiated','ServiceSchedulerInitiated','SpotInterruption','TerminationNotice','InfrastructureHealth']);
+const fixedCategories = new Set(['essential_container_exited','out_of_memory','sign_in_ended','workflow_ended']);
+const reasonCategory = value => typeof value==='string' && (fixedCategories.has(value) || /^[A-Za-z0-9 ]{1,64}$/.test(value) && /[A-Za-z0-9]/.test(value)) ? value : undefined;
+// A failure event's error name and a callback's result digest as the
+// recorder stores them.
+const executionError = value => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_.]{0,95}$/.test(value) ? value : undefined;
+const sha256Digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+// Step Functions state names as the recorder stores them.
+const stateName = value => typeof value === 'string' && /^[A-Za-z0-9_ .#()-]{1,80}$/.test(value) ? value : undefined;
+// The run's executions, as the recorder admits them: the original (or legacy
+// webhook) execution for generation 0 and resume-<run>-<generation> after it.
+// An undefined generation admits any of them.
+function runExecution(arn, run, generation) {
+  const name = typeof arn === 'string' && run ? arn.slice(arn.lastIndexOf(':')+1) : '';
+  const original = name === run || /^github-[a-f0-9]{64}$/.test(name) && name.startsWith('github-'+run);
+  if (!name) return false;
+  if (generation === undefined) return original || new RegExp(`^resume-${run}-[1-9]\\d*$`).test(name);
+  return generation === 0 ? original : name === `resume-${run}-${generation}`;
+}
+const stopTimes = ['created_at','pull_started_at','pull_stopped_at','started_at','stopping_at','stopped_at'];
+const stopFacts = ['stop_code','exit_code','stopped_reason','container_reason',...stopTimes];
+const endFacts = ['execution_name','state_machine_arn','started_at','stopped_at','error','cause','redrive_count','admission_outcome','history','tasks','control_states'];
+
+function stopReport(path, obj) {
+  const v1=obj?.version==='ecs-stopped.v1', full=obj?.schema_version==='ecs-stop-report.v1';
+  if ((!v1 && !full) || !ecsTaskARN(obj.task_arn) || path !== `${v1 ? 'ecs-stopped' : 'ecs-stop-reports'}/${digest(obj.task_arn)}.json` ||
+      !identity(obj.cluster_arn) || !identity(obj.group) || !identity(obj.task_definition_arn)) return undefined;
+  // Both writers store a stop time; a record without a valid one is not a stop.
+  const stoppedAt=timestamp(obj.stopped_at);
+  if (!stoppedAt || Number.isNaN(Date.parse(stoppedAt))) return undefined;
+  const common={path,task_arn:obj.task_arn,cluster_arn:obj.cluster_arn,group:obj.group,task_definition_arn:obj.task_definition_arn,
+    stop_code:identity(obj.stop_code),stopped_at:stoppedAt};
+  if (v1) return {...common,version:obj.version};
+  const reasons=Object.fromEntries(['stopped_reason','container_reason'].map(key=>[key,reasonCategory(obj[key])]));
+  if (Object.keys(reasons).some(key=>Object.hasOwn(obj,key) && reasons[key]===undefined) ||
+      (Object.hasOwn(obj,'stop_code') && !stopCodes.has(obj.stop_code))) return undefined;
+  const gaps=unavailable(obj.unavailable,stopFacts) ?? {};
+  return {...common,schema_version:obj.schema_version,exit_code:Number.isInteger(obj.exit_code) ? obj.exit_code : undefined,
+    ...reasons,...Object.fromEntries(stopTimes.map(key=>[key,timestamp(obj[key])])),
+    unavailable:Object.keys(gaps).length ? gaps : undefined};
+}
+
+// A callback binding is whole, both fields valid or both named unavailable
+// for the same reason, as the recorder's reader requires; anything else is a gap.
+const partialBinding = e => (e?.task_arn!==undefined || e?.committed_result_sha256!==undefined ||
+    e?.unavailable?.task_arn!==undefined || e?.unavailable?.committed_result_sha256!==undefined) &&
+  !(ecsTaskARN(e.task_arn) && sha256Digest(e.committed_result_sha256) && e.unavailable?.task_arn===undefined && e.unavailable?.committed_result_sha256===undefined) &&
+  !(e.task_arn===undefined && e.committed_result_sha256===undefined && unavailableReasons.has(e.unavailable?.task_arn) &&
+    e.unavailable.task_arn===e.unavailable.committed_result_sha256);
+
+function executionEnd(path, generation, attempt, run, obj) {
+  if (obj?.schema_version!=='execution-end.v1' || obj.generation!==generation || !Number.isSafeInteger(generation) ||
+      !Number.isSafeInteger(attempt) || (obj.redrive_count!==undefined && obj.redrive_count!==attempt) ||
+      !Array.isArray(obj.history) || obj.history.filter(e=>e?.type==='ExecutionRedriven').length!==attempt || obj.history.some(partialBinding) ||
+      typeof obj.run_id!=='string' || !/^[a-z0-9]{16}$/.test(obj.run_id) || (!run || run!==obj.run_id) ||
+      !/^arn:[a-z0-9-]+:states:[a-z0-9-]+:[0-9]{12}:execution:[A-Za-z0-9_-]{1,80}:[A-Za-z0-9_-]{1,80}$/.test(obj.execution_arn ?? '') || !['SUCCEEDED','FAILED','TIMED_OUT','ABORTED'].includes(obj.status)) return undefined;
+  const cause=obj.error==='provider_reconciliation_failed' && obj.cause==='one or more provider outcomes could not be authoritatively reconciled' ? obj.cause : undefined;
+  return {path,schema_version:obj.schema_version,run_id:obj.run_id,generation,attempt,execution_arn:obj.execution_arn,
+    execution_name:identity(obj.execution_name),state_machine_arn:identity(obj.state_machine_arn),status:obj.status,
+    started_at:timestamp(obj.started_at),stopped_at:timestamp(obj.stopped_at),error:identity(obj.error),cause,
+    redrive_count:number(obj.redrive_count),admission_outcome:identity(obj.admission_outcome),
+    history:Array.isArray(obj.history) ? obj.history.map(e=>({id:number(e.id),previous:number(e.previous),type:identity(e.type),
+      time:timestamp(e.time),state:stateName(e.state),reviewer:identity(e.reviewer),error:executionError(e.error),
+      task_arn:ecsTaskARN(e.task_arn) ? e.task_arn : undefined,committed_result_sha256:sha256Digest(e.committed_result_sha256),
+      unavailable:unavailable(e.unavailable,['time','state','reviewer','error','task_arn','committed_result_sha256'])})) : undefined,
+    tasks:Array.isArray(obj.tasks) ? obj.tasks.map(e=>({submitted_event_id:number(e.submitted_event_id),
+      task_arn:ecsTaskARN(e.task_arn) ? e.task_arn : undefined,state:stateName(e.state),launch_ordinal:number(e.launch_ordinal),
+      unavailable:unavailable(e.unavailable,['task_arn','state','launch_ordinal'])})) : undefined,
+    control_states:Array.isArray(obj.control_states) ? obj.control_states.map(e=>({state:stateName(e.state),
+      entered_event_id:number(e.entered_event_id),entered_at:timestamp(e.entered_at),exited_at:timestamp(e.exited_at),
+      unavailable:unavailable(e.unavailable,['entered_at','exited_at'])})) : undefined,
+    unavailable:unavailable(obj.unavailable,endFacts)};
+}
 const reconciliationFailureSchemas = ['provider-reconciliation-failure.v2'];
 const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagnostic-\d+|muse-(?:trace|session)-\d+|finding-artifact|group-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
 
@@ -72,12 +152,12 @@ function nativeUsageSummary(index, provider) {
 export function inspectRun(directory) {
   const root = resolve(directory);
   if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) throw Error('Run root must be a real directory');
-  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], launches: [], reconciliations: [], stages: [], tasks: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in task.json.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
+  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], launches: [], reconciliations: [], stages: [], tasks: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in task.json.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
   let workflow;
-  function read(file, limit) {
-    const p = resolve(file), rel = relative(root, p);
+  function read(file, limit, base = root) {
+    const p = resolve(file), rel = relative(base, p);
     if (rel.startsWith('..'+sep) || rel === '..' || !rel) throw Error('Evidence path escapes run');
-    const actual=relative(realpathSync(root),realpathSync(p));
+    const actual=relative(realpathSync(base),realpathSync(p));
     if(actual==='..' || actual.startsWith('..'+sep)) throw Error('Evidence path escapes run');
     const st = lstatSync(p);
     if (!st.isFile() || st.isSymbolicLink() || st.size > limit) throw Error('Evidence is not a bounded regular file');
@@ -94,6 +174,10 @@ export function inspectRun(directory) {
   }
   const runDoc=loadJSON(join(root,'run-manifest.json'));
   const runIdentity=identity(runDoc?.run_id);
+  const pathRun=basename(dirname(root))==='runs' && /^[a-z0-9]{16}$/.test(basename(root)) ? basename(root) : undefined;
+  const manifestRun=runDoc?.schema_version==='run-manifest.v2' && /^[a-z0-9]{16}$/.test(runDoc.run_id) &&
+    /^[a-f0-9]{40}$/.test(runDoc.head_commit) ? runDoc.run_id : undefined;
+  const endRun=manifestRun && pathRun && manifestRun!==pathRun ? undefined : manifestRun ?? pathRun;
   function referencedIndex(ref, source) {
     if (!ref || typeof ref !== 'object') return;
     if (typeof ref.path !== 'string' || !ref.path) {
@@ -188,7 +272,7 @@ export function inspectRun(directory) {
   const outputPaths = [];
   const readOutputPart = (path, limit) => read(join(root, path), limit);
   let traversalEntries = 0, traversalStopped = false;
-  function visit(dir, depth) {
+  function visit(dir, depth, stopPrefix = '') {
     if(traversalStopped) return;
     if(depth > maxTraversalDepth) {
       report.gaps.push({path:relative(root,dir),reason:'evidence traversal depth limit reached'});
@@ -202,7 +286,7 @@ export function inspectRun(directory) {
         const entry=handle.readSync();
         if(entry===null) break;
         if(traversalEntries>=maxTraversalEntries) {
-          report.gaps.push({path:relative(root,dir),reason:'evidence traversal entry limit reached'});
+          report.gaps.push({path:stopPrefix || relative(root,dir),reason:'evidence traversal entry limit reached'});
           traversalStopped=true;
           return;
         }
@@ -211,23 +295,38 @@ export function inspectRun(directory) {
       }
     } finally { handle.closeSync(); }
     const hasChunks=entries.some(e=>evidenceChunkName.test(e.name));
-    if(hasChunks && !entries.some(e=>e.name==='index.json')) report.gaps.push({path:relative(root,dir),reason:'terminal evidence index missing; retained chunks may be partial'});
+    if(!stopPrefix && hasChunks && !entries.some(e=>e.name==='index.json')) report.gaps.push({path:relative(root,dir),reason:'terminal evidence index missing; retained chunks may be partial'});
     for (const entry of entries) {
       if(traversalStopped) return;
-      const file=join(dir,entry.name), path=relative(root,file);
+      const file=join(dir,entry.name), path=stopPrefix ? join(stopPrefix,entry.name) : relative(root,file);
       const canonicalPath=path.split(sep).join('/');
       if(entry.isSymbolicLink()) { report.gaps.push({path,reason:'symlink refused'});continue; }
-      if(entry.isDirectory()) {visit(file, depth + 1);continue;}
+      if(entry.isDirectory()) {if(!stopPrefix) visit(file, depth + 1);continue;}
+      if(stopPrefix && !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
       if (outputStep(canonicalPath) !== undefined) {
         outputPaths.push(canonicalPath);
         continue;
       }
       const reconciliationFile=/^providers\/(codex|claude|antigravity|grok|muse)\/review\/[a-z0-9]{16}\/evidence\/reconciliation-failures\/[^/]+\.json$/.test(canonicalPath);
       const statusFile=/^status\/(history|join)\/[a-z0-9]{16}\.json$/.exec(canonicalPath);
-      if(!reconciliationFile && !statusFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
+      const stopFile=/^ecs-stop(ped|-reports)\/[a-f0-9]{64}\.json$/.test(canonicalPath);
+      const endFile=/^execution-end\/(0|[1-9]\d*)-(0|[1-9]\d*)\.json$/.exec(canonicalPath);
+      if(!stopFile && !endFile && !reconciliationFile && !statusFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
       try {
-        const obj=JSON.parse(read(file,32*1024*1024));
-        if(statusFile?.[1]==='history') {
+        const obj=JSON.parse(read(file,stopFile ? 16*1024 : 32*1024*1024,stopPrefix ? dir : root));
+        if(stopFile) {
+          const stop=stopReport(canonicalPath,obj);
+          if(stop && endRun && !runExecution(stop.group,endRun)) report.unrelated_stop_reports++;
+          else if(stop) {
+            report.stop_reports.push(stop);
+            if(!endRun) report.gaps.push({path:canonicalPath,reason:'run identity unknown; ECS stop report not matched to the run'});
+          } else report.gaps.push({path:canonicalPath,reason:'ECS stop report identity or schema invalid'});
+        } else if(endFile) {
+          const end=executionEnd(canonicalPath,Number(endFile[1]),Number(endFile[2]),endRun,obj);
+          if(end && !runExecution(end.execution_arn,end.run_id,end.generation)) report.gaps.push({path:canonicalPath,reason:'execution end record names another execution than its run and generation'});
+          else if(end) report.execution_ends.push(end);
+          else report.gaps.push({path:canonicalPath,reason:'execution end record identity or schema invalid'});
+        } else if(statusFile?.[1]==='history') {
           if(obj.version!=='workflow-timing.v2' || !Array.isArray(obj.events)) { report.gaps.push({path,reason:'workflow timing evidence invalid'}); continue; }
           // Each report retains a full snapshot; the longest is the latest.
           if(!workflow || obj.events.length>workflow.events.length) workflow={path,events:obj.events};
@@ -339,6 +438,15 @@ export function inspectRun(directory) {
     }
   }
   visit(root, 0);
+  // Stop evidence is keyed by task ARN at the bucket root.
+  if(pathRun && !lstatSync(dirname(root)).isSymbolicLink()) {
+    const download=dirname(dirname(root));
+    for(const prefix of ['ecs-stop-reports','ecs-stopped']) {
+      const dir=join(download,prefix), stat=lstatSync(dir,{throwIfNoEntry:false});
+      if(stat?.isSymbolicLink()) report.gaps.push({path:prefix,reason:'symlink refused'});
+      else if(stat?.isDirectory()) visit(dir,0,prefix);
+    }
+  }
   inspectOutput(outputPaths, readOutputPart, report);
   for(const failure of report.reconciliations) {
     const completed=Boolean(runIdentity) && report.attempts.some(attempt=>attempt.run===runIdentity && attempt.provider===failure.provider && attempt.attempt===failure.attempt && ['success','failed'].includes(attempt.outcome));
@@ -368,6 +476,7 @@ export function inspectRun(directory) {
   }
   if(!report.head) report.gaps.push({path:'run-manifest.json',reason:'No verified preparation snapshot in downloaded evidence'});
   report.stages.sort((a,b)=>(a.time??'').localeCompare(b.time??''));
+  report.execution_ends.sort((a,b)=>a.generation-b.generation || a.attempt-b.attempt);
   report.calls.sort((a,b)=>(a.started??'').localeCompare(b.started??''));
   // Wall-clock envelopes, not sums of nested/parallel spans. Native vendor
   // internals remain unknown; these intervals identify where to inspect next.

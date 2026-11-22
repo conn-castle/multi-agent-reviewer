@@ -27,6 +27,12 @@ func TestReviewLogBudget(t *testing.T) {
 		Group: normalize.DefaultTimeout, GroupFailed: normalize.DefaultTimeout, FinalizeStage: finalize.DefaultTimeout,
 	}
 	for unit, a := range allocations {
+		if unit == Recorder {
+			if a != (Allocation{}) {
+				t.Errorf("successful recorder deliveries must budget zero log bytes: %+v", a)
+			}
+			continue
+		}
 		if a.Target <= 0 || (a.Reason != "") != (a.Observed > a.Target) || a.Observed > 0 && a.Observed <= a.Target {
 			t.Errorf("invalid allocation for %s: %+v", unit, a)
 		}
@@ -95,6 +101,8 @@ func TestReviewLogBudget(t *testing.T) {
 			}
 			t.Logf("%s wall, %s task time, %d heartbeats: %d bytes at current caps (%+d vs limit %d), %d at target allocations. Largest contributors: %s",
 				workload.Elapsed, taskTime, counts[Heartbeat], total, total-Limit, Limit, target, strings.Join(largest, ", "))
+			recorder := counts[RecorderError] * (PlatformBytes + Allowance(RecorderError).Target)
+			t.Logf("existing allocations: %d bytes. Recorder adds %d bytes (%d successful deliveries, %d failures)", target-recorder, recorder, counts[Recorder], counts[RecorderError])
 			if target > Limit {
 				t.Fatalf("target allocations exceed the limit by %d bytes", target-Limit)
 			}

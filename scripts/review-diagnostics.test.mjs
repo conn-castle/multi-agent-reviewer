@@ -8,13 +8,15 @@ import { gzipSync } from 'node:zlib';
 import { inspectRun } from './review-diagnostics.mjs';
 import { inspectOutput } from './review-agent-output.mjs';
 
-function fixture() {
+function fixture(bucketLayout = false) {
   mkdirSync('.agent-layer/tmp', {recursive:true});
-  const root=mkdtempSync('.agent-layer/tmp/diagnostics-test-');
+  const download=mkdtempSync('.agent-layer/tmp/diagnostics-test-');
+  const root=bucketLayout ? join(download,'runs','abcdefghijklmnop') : download;
+  mkdirSync(root,{recursive:true});
   writeFileSync(join(root,'run-manifest.json'),JSON.stringify({run_id:'abcdefghijklmnop',head_commit:'a'.repeat(40)}));
   const dir=join(root,'providers/grok/review/abcdefghijklmnop/evidence/native');
   mkdirSync(dir,{recursive:true});
-  return {root,dir};
+  return {root,dir,download};
 }
 
 test('superseded attempt manifest schemas are explicit gaps, never decoded attempts',()=>{
@@ -870,4 +872,173 @@ test('diagnostics lists the dropped-bytes gap after the gaps of its sequence', (
     [capture.folder,'capture dropped bytes',undefined],
   ]);
   assert.deepEqual([report.captures[0].complete,report.captures[0].dropped_bytes],[false,5]);
+});
+
+test('offline diagnostics shows each execution ending and joins ECS stop facts by ARN',()=>{
+  const {root,download}=fixture(true);
+  put(root,'run-manifest.json',{schema_version:'run-manifest.v2',run_id:'abcdefghijklmnop',head_commit:'a'.repeat(40)});
+  const task='arn:aws:ecs:us-east-1:123456789012:task/review/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const machine='arn:aws:states:us-east-1:123456789012:stateMachine:review';
+  const execution='arn:aws:states:us-east-1:123456789012:execution:review:resume-abcdefghijklmnop-2';
+  const taskDigest=createHash('sha256').update(task).digest('hex');
+  const stopPath='ecs-stop-reports/'+taskDigest+'.json';
+  const reportWithout=inspectRun(root);
+  assert.deepEqual(reportWithout.stop_reports,[]);
+  assert.deepEqual(reportWithout.execution_ends,[]);
+  put(download,stopPath,{schema_version:'ecs-stop-report.v1',cluster_arn:'arn:aws:ecs:us-east-1:123456789012:cluster/review',task_arn:task,
+    task_definition_arn:'arn:aws:ecs:us-east-1:123456789012:task-definition/host:1',group:execution,
+    stop_code:'EssentialContainerExited',exit_code:0,stopped_reason:'essential_container_exited',container_reason:'CannotPullContainerError',
+    created_at:'2026-11-20T11:00:00Z',started_at:'2026-11-20T11:01:00Z',pull_started_at:'2026-11-20T11:00:15Z',
+    pull_stopped_at:'2026-11-20T11:00:45Z',stopping_at:'2026-11-20T11:02:00Z',stopped_at:'2026-11-20T11:02:01Z',overrides:'PRIVATE_TOKEN'});
+  const ending={schema_version:'execution-end.v1',run_id:'abcdefghijklmnop',execution_arn:execution,execution_name:'resume-abcdefghijklmnop-2',
+    state_machine_arn:machine,status:'SUCCEEDED',redrive_count:0,started_at:'2026-11-20T11:00:00Z',stopped_at:'2026-11-20T11:02:02Z',
+    history:[{id:1,previous:0,type:'TaskStateEntered',state:'Step (retry) #2',time:'2026-11-20T11:00:00Z',input:'PRIVATE_TOKEN'},
+      {id:2,previous:1,type:'TaskSubmitted',time:'2026-11-20T11:00:01Z',unavailable:{reviewer:'withheld',state:'withheld'}},
+      {id:3,previous:2,type:'TaskFailed',time:'2026-11-20T11:00:02Z',error:'States.TaskFailed'},
+      {id:4,previous:2,type:'TaskSucceeded',time:'2026-11-20T11:00:03Z',task_arn:task,committed_result_sha256:'ab'.repeat(32)},
+      {id:5,previous:2,type:'TaskSucceeded',time:'2026-11-20T11:00:04Z',
+        unavailable:{task_arn:'execution_data_truncated',committed_result_sha256:'execution_data_truncated'}}],
+    tasks:[{task_arn:task,state:'ReviewMachineFinalize',launch_ordinal:0,submitted_event_id:2}],control_states:[],
+    unavailable:{error:'not_reported',cause:'not_reported',admission_outcome:'not_applicable'}};
+  put(root,'execution-end/2-0.json',{...ending,generation:2});
+  // A redriven execution keeps one record per terminal attempt.
+  const original={...ending,execution_arn:'arn:aws:states:us-east-1:123456789012:execution:review:abcdefghijklmnop',execution_name:'abcdefghijklmnop'};
+  put(root,'execution-end/0-1.json',{...original,generation:0,redrive_count:1,
+    history:[...ending.history,{id:6,previous:5,type:'ExecutionRedriven',time:'2026-11-20T11:01:30Z'}]});
+  put(root,'execution-end/0-0.json',{...original,generation:0,status:'FAILED',error:'ReleaseInterrupted',cause:'PRIVATE_TOKEN'});
+  // An attempt number its history does not reach, and a record naming
+  // another execution than its generation's, are gaps rather than endings.
+  put(root,'execution-end/0-3.json',{...original,generation:0,redrive_count:undefined});
+  put(root,'execution-end/1-0.json',{...ending,generation:1});
+  // Half a callback binding is a gap, as in the recorder's reader.
+  const half=(row,index)=>{
+    const history=structuredClone(ending.history);
+    history[index]={...history[index],...row};
+    return {...ending,generation:2,redrive_count:1,history:[...history,{id:6,previous:5,type:'ExecutionRedriven',time:'2026-11-20T11:01:30Z'}]};
+  };
+  put(root,'execution-end/2-1.json',half({task_arn:undefined},3));
+  put(root,'execution-end/2-2.json',{...half({unavailable:{task_arn:'not_reported'}},4),redrive_count:2,
+    history:[...half({unavailable:{task_arn:'not_reported'}},4).history,{id:7,previous:6,type:'ExecutionRedriven',time:'2026-11-20T11:01:40Z'}]});
+  // A stop report from another run's execution is not this run's task.
+  const foreignTask='arn:aws:ecs:us-east-1:123456789012:task/review/dddddddddddddddddddddddddddddddd';
+  put(download,'ecs-stop-reports/'+createHash('sha256').update(foreignTask).digest('hex')+'.json',{schema_version:'ecs-stop-report.v1',
+    cluster_arn:'arn:aws:ecs:us-east-1:123456789012:cluster/review',task_arn:foreignTask,
+    task_definition_arn:'arn:aws:ecs:us-east-1:123456789012:task-definition/host:1',
+    group:'arn:aws:states:us-east-1:123456789012:execution:review:resume-ponmlkjihgfedcba-2',stopped_at:'2026-11-20T11:02:01Z',
+    unavailable:{stop_code:'not_reported',exit_code:'not_reported',container_reason:'not_reported',stopped_reason:'not_reported'}});
+  const report=inspectRun(root);
+  assert.deepEqual(report.execution_ends.map(e=>[e.generation,e.attempt,e.status]),[[0,0,'FAILED'],[0,1,'SUCCEEDED'],[2,0,'SUCCEEDED']]);
+  assert.equal(report.stop_reports.length,1);
+  assert.equal(report.unrelated_stop_reports,1);
+  assert.equal(report.execution_ends[2].tasks[0].task_arn,report.stop_reports[0].task_arn);
+  assert.equal(report.execution_ends[2].tasks[0].launch_ordinal,0);
+  assert.equal(report.execution_ends[2].history[0].previous,0);
+  assert.equal(report.execution_ends[2].history[0].state,'Step (retry) #2');
+  assert.equal(report.execution_ends[2].history[2].error,'States.TaskFailed');
+  assert.deepEqual([report.execution_ends[2].history[3].task_arn,report.execution_ends[2].history[3].committed_result_sha256],[task,'ab'.repeat(32)]);
+  assert.deepEqual(report.execution_ends[2].history[4].unavailable,{task_arn:'execution_data_truncated',committed_result_sha256:'execution_data_truncated'});
+  assert.equal(report.execution_ends[2].redrive_count,0);
+  assert.equal(report.stop_reports[0].exit_code,0);
+  assert.equal(report.stop_reports[0].container_reason,'CannotPullContainerError');
+  assert.equal(report.stop_reports[0].pull_stopped_at,'2026-11-20T11:00:45Z');
+  assert.equal(report.stop_reports[0].stopping_at,'2026-11-20T11:02:00Z');
+  assert.ok(!('unavailable' in JSON.parse(JSON.stringify(report.stop_reports[0]))),'a report with every fact names no gaps');
+  assert.ok(!JSON.stringify(report).includes('PRIVATE_TOKEN'));
+  assert.deepEqual(report.execution_ends[2].history[1].unavailable,{reviewer:'withheld',state:'withheld'});
+  assert.deepEqual([...report.gaps].sort((a,b)=>a.path.localeCompare(b.path)),[{path:'execution-end/0-3.json',reason:'execution end record identity or schema invalid'},
+    {path:'execution-end/1-0.json',reason:'execution end record names another execution than its run and generation'},
+    {path:'execution-end/2-1.json',reason:'execution end record identity or schema invalid'},
+    {path:'execution-end/2-2.json',reason:'execution end record identity or schema invalid'}]);
+  for (const name of ['0-3','1-0','2-1','2-2']) rmSync(join(root,'execution-end/'+name+'.json'));
+
+  const uncategorised='arn:aws:ecs:us-east-1:123456789012:task/review/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const other='ecs-stop-reports/'+createHash('sha256').update(uncategorised).digest('hex')+'.json';
+  const base={schema_version:'ecs-stop-report.v1',cluster_arn:'arn:aws:ecs:us-east-1:123456789012:cluster/review',
+    task_arn:uncategorised,task_definition_arn:'arn:aws:ecs:us-east-1:123456789012:task-definition/host:1',group:execution,
+    stopped_at:'2026-11-20T11:02:01Z',unavailable:{container_reason:'not_categorised'}};
+  put(download,other,base);
+  assert.equal(inspectRun(root).stop_reports.find(stop=>stop.path===other).unavailable.container_reason,'not_categorised');
+  const invalid=fixture().root;
+  put(invalid,other,{...base,container_reason:'CannotPullContainerError: PRIVATE'});
+  assert.deepEqual(inspectRun(invalid).stop_reports,[]);
+
+  // The v1 receipt beside the report is still read; neither schema is read at
+  // the other's key.
+  const receipt={version:'ecs-stopped.v1',cluster_arn:'arn:aws:ecs:us-east-1:123456789012:cluster/review',task_arn:task,group:execution,
+    task_definition_arn:'arn:aws:ecs:us-east-1:123456789012:task-definition/host:1',stopped_at:'2026-11-20T11:02:01Z',stop_code:'EssentialContainerExited'};
+  put(download,'ecs-stopped/'+taskDigest+'.json',receipt);
+  const both=inspectRun(root);
+  const v1=both.stop_reports.find(stop=>stop.path==='ecs-stopped/'+taskDigest+'.json');
+  assert.deepEqual(v1,{path:'ecs-stopped/'+taskDigest+'.json',task_arn:task,cluster_arn:receipt.cluster_arn,group:execution,
+    task_definition_arn:receipt.task_definition_arn,stop_code:'EssentialContainerExited',stopped_at:'2026-11-20T11:02:01Z',version:'ecs-stopped.v1'});
+  assert.equal(both.stop_reports.find(stop=>stop.path===stopPath).schema_version,'ecs-stop-report.v1');
+  assert.deepEqual(both.gaps,[]);
+  const swapped=fixture().root;
+  put(swapped,'ecs-stop-reports/'+taskDigest+'.json',receipt);
+  put(swapped,'ecs-stopped/'+taskDigest+'.json',{...receipt,version:undefined,schema_version:'ecs-stop-report.v1'});
+  const misplaced=inspectRun(swapped);
+  assert.deepEqual(misplaced.stop_reports,[]);
+  assert.deepEqual(misplaced.gaps.map(gap=>gap.reason),['ECS stop report identity or schema invalid','ECS stop report identity or schema invalid']);
+});
+
+test('offline diagnostics lists a stop report with a gap when the run identity is unknown',()=>{
+  const task='arn:aws:ecs:us-east-1:123456789012:task/review/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+  const path='ecs-stop-reports/'+createHash('sha256').update(task).digest('hex')+'.json';
+  const {root}=fixture();
+  put(root,path,{schema_version:'ecs-stop-report.v1',cluster_arn:'arn:aws:ecs:us-east-1:123456789012:cluster/review',task_arn:task,
+    task_definition_arn:'arn:aws:ecs:us-east-1:123456789012:task-definition/host:1',
+    group:'arn:aws:states:us-east-1:123456789012:execution:review:ponmlkjihgfedcba',stopped_at:'2026-11-20T11:02:01Z'});
+  const report=inspectRun(root);
+  assert.deepEqual(report.stop_reports.map(stop=>stop.task_arn),[task]);
+  assert.equal(report.unrelated_stop_reports,0);
+  assert.ok(report.gaps.some(gap=>gap.path===path && gap.reason==='run identity unknown; ECS stop report not matched to the run'));
+});
+
+test('offline diagnostics refuses symlinked bucket-level stop prefixes',()=>{
+  const {root,download}=fixture(true);
+  symlinkSync('runs',join(download,'ecs-stop-reports'),'dir');
+  const report=inspectRun(root);
+  assert.deepEqual(report.stop_reports,[]);
+  assert.deepEqual(report.gaps,[{path:'ecs-stop-reports',reason:'symlink refused'}]);
+});
+
+test('offline diagnostics refuses an ECS stop report or receipt without a valid stop time',()=>{
+  const task='arn:aws:ecs:us-east-1:123456789012:task/review/cccccccccccccccccccccccccccccccc';
+  const taskDigest=createHash('sha256').update(task).digest('hex');
+  const identityFields={cluster_arn:'arn:aws:ecs:us-east-1:123456789012:cluster/review',task_arn:task,
+    group:'arn:aws:states:us-east-1:123456789012:execution:review:abcdefghijklmnop',task_definition_arn:'arn:aws:ecs:us-east-1:123456789012:task-definition/host:1',
+    stop_code:'EssentialContainerExited'};
+  const kinds={'ecs-stop-reports':{schema_version:'ecs-stop-report.v1',...identityFields},'ecs-stopped':{version:'ecs-stopped.v1',...identityFields}};
+  for(const [prefix,body] of Object.entries(kinds)) {
+    const path=prefix+'/'+taskDigest+'.json';
+    const {root:valid}=fixture();
+    put(valid,'run-manifest.json',{schema_version:'run-manifest.v2',run_id:'abcdefghijklmnop',head_commit:'a'.repeat(40)});
+    put(valid,path,{...body,stopped_at:'2026-11-20T11:02:01Z'});
+    assert.deepEqual(inspectRun(valid).stop_reports.map(stop=>stop.stopped_at),['2026-11-20T11:02:01Z'],prefix+' control');
+    for(const [name,stoppedAt] of [['absent',undefined],['empty',''],['not a time','yesterday'],['impossible date','2026-13-45T99:99:99Z'],['not a string',1763636521]]) {
+      const {root}=fixture();
+      put(root,path,{...body,stopped_at:stoppedAt});
+      const report=inspectRun(root);
+      assert.deepEqual(report.stop_reports,[],prefix+' '+name);
+      assert.deepEqual(report.gaps,[{path,reason:'ECS stop report identity or schema invalid'}],prefix+' '+name);
+    }
+  }
+});
+
+test('execution ends require a manifest or a matching downloaded run path',()=>{
+  const version='execution-end.v1', run='abcdefghijklmnop', foreign='ponmlkjihgfedcba';
+  const {root}=fixture(), downloaded=join(root,'runs',run), arbitrary=join(root,'arbitrary');
+  function body(run_id) {
+    return {schema_version:version,run_id,generation:0,status:'SUCCEEDED',history:[],
+      execution_arn:'arn:aws:states:us-east-1:123456789012:execution:Review:'+run_id};
+  }
+  put(arbitrary,'execution-end/0-0.json',body(run));
+  assert.deepEqual(inspectRun(arbitrary).execution_ends,[]);
+  put(downloaded,'execution-end/0-0.json',body(foreign));
+  assert.deepEqual(inspectRun(downloaded).execution_ends,[]);
+  put(downloaded,'execution-end/0-0.json',body(run));
+  assert.equal(inspectRun(downloaded).execution_ends[0].run_id,run);
+  // The record's redrive count must name the attempt in its key.
+  put(downloaded,'execution-end/0-1.json',{...body(run),redrive_count:0});
+  assert.deepEqual(inspectRun(downloaded).execution_ends.map(e=>e.attempt),[0]);
 });

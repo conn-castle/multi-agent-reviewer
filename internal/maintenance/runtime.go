@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"reflect"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
 )
 
@@ -41,20 +43,30 @@ type scope struct {
 	registered bool
 	id         string
 	store      Store
+
+	notBefore           int64
+	cleanupRegistration bool
 }
 
 // Wrap establishes invocation ownership; registration is lazy, immediately
 // before the first durable AWS write. Pure reads keep working while quiesced.
 func Wrap(handler any, cfg aws.Config, table string) lambda.Handler {
-	return wrap(handler, cfg, table, false)
+	return wrap(handler, cfg, table, false, false)
 }
 
 // WrapWriter registers internal mutating invocations before external effects,
 // including GitHub status mutations that precede their AWS receipts.
 func WrapWriter(handler any, cfg aws.Config, table string) lambda.Handler {
-	return wrap(handler, cfg, table, true)
+	return wrap(handler, cfg, table, true, false)
 }
-func wrap(handler any, cfg aws.Config, table string, eager bool) lambda.Handler {
+
+// WrapWithWriterDeadline keeps lazy writer registration and retires abandoned
+// registrations after the hard Lambda deadline plus a two-minute margin.
+func WrapWithWriterDeadline(handler any, cfg aws.Config, table string) lambda.Handler {
+	return wrap(handler, cfg, table, false, true)
+}
+
+func wrap(handler any, cfg aws.Config, table string, eager, useDeadline bool) lambda.Handler {
 	h := lambda.NewHandler(handler)
 	raw := dynamodb.NewFromConfig(cfg)
 	store := Store{API: raw, Table: table}
@@ -74,6 +86,13 @@ func wrap(handler any, cfg aws.Config, table string, eager bool) lambda.Handler 
 			return nil, fmt.Errorf("Lambda writer attempt identity unavailable: %w", e)
 		}
 		sc := &scope{id: invocation.AwsRequestID + "-" + hex.EncodeToString(attempt[:]), store: store}
+		if useDeadline {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				return nil, errors.New("bounded Lambda invocation deadline is required")
+			}
+			sc.notBefore = deadline.Add(2 * time.Minute).Unix()
+		}
 		ctx = context.WithValue(ctx, scopeKey{}, sc)
 		if eager && statusDLQ(payload) {
 			saved, e := store.DeferStatus(ctx, payload)
@@ -98,7 +117,7 @@ func wrap(handler any, cfg aws.Config, table string, eager bool) lambda.Handler 
 			sc.registered = true
 		}
 		defer func() {
-			if sc.registered {
+			if sc.registered || sc.cleanupRegistration {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 				defer cancel()
 				if e := store.Finish(cleanup, sc.id); e != nil {
@@ -176,7 +195,14 @@ func (s Store) AuthorizeWrite(ctx context.Context) error {
 		if sc.registered {
 			return nil
 		}
-		if e := s.Register(ctx, LambdaWriter(sc.id, time.Now()), false); e != nil {
+		writer := LambdaWriter(sc.id, time.Now())
+		if sc.notBefore != 0 {
+			writer.NotBefore = sc.notBefore
+		}
+		if e := s.Register(ctx, writer, false); e != nil {
+			if sc.notBefore != 0 && registrationUnknown(e) {
+				sc.cleanupRegistration = true
+			}
 			return e
 		}
 		sc.registered = true
@@ -209,6 +235,21 @@ func (s Store) AuthorizeWrite(ctx context.Context) error {
 		return s.VerifyTask(ctx, id, "")
 	}
 	return refusal("durable mutation has no bounded invocation/native workflow owner")
+}
+
+// A timed-out or in-progress transaction may have created the writer row.
+func registrationUnknown(err error) bool {
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		switch api.ErrorCode() {
+		case "RequestTimeout", "RequestTimeoutException", "TransactionInProgressException":
+			return true
+		}
+	}
+	var response interface{ HTTPStatusCode() int }
+	return !errors.Is(err, ErrPaused) && !errors.Is(err, ErrConflict) &&
+		(!errors.As(err, &response) || response.HTTPStatusCode() < 400 ||
+			response.HTTPStatusCode() >= 500 || response.HTTPStatusCode() == http.StatusRequestTimeout)
 }
 
 // RegisterTask persists a deterministic request before ECS receives it. The

@@ -4,6 +4,11 @@ import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import { IConstruct } from "constructs";
 import platformLogging from "./platform-logging.json";
 
+const goLambdaOverrides: Record<
+  string,
+  Partial<typeof platformLogging.goLambda>
+> = platformLogging.goLambdaOverrides;
+
 // The functions of the application and update stacks run MAR's Go images.
 export function applyPlatformLogging(stack: cdk.Stack): void {
   cdk.Aspects.of(stack).add({
@@ -16,7 +21,11 @@ export function applyPlatformLogging(stack: cdk.Stack): void {
             `${node.node.path} is not an image function; the shared Lambda logging settings are only for MAR's Go images`,
           );
         // Set the leaves so an existing LogGroup reference survives.
-        for (const [name, value] of Object.entries(platformLogging.goLambda))
+        const functionId = node.node.scope?.node.id ?? "";
+        for (const [name, value] of Object.entries({
+          ...platformLogging.goLambda,
+          ...goLambdaOverrides[functionId],
+        }))
           node.addPropertyOverride(`LoggingConfig.${name}`, value);
       } else if (node instanceof sfn.CfnStateMachine) {
         if (node.loggingConfiguration !== undefined)

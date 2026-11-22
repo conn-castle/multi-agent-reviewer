@@ -545,7 +545,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(13);
+  expect(functions).toHaveLength(14);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -836,7 +836,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 13);
+  template.resourceCountIs("AWS::Lambda::Function", 14);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -5016,6 +5016,7 @@ test("log groups keep their documented retention", () => {
   const retention: Array<[RegExp, number, string]> = [
     [/^Webhook/, 30, "Retain"],
     [/^ReviewStatus/, 7, "Retain"],
+    [/^ReviewRecorder/, 7, "Retain"],
     [/^ExtractionStatus/, 7, "Retain"],
     [/^ReviewAuthorizer/, 7, "Retain"],
     [/^Management/, 7, "Retain"],
@@ -5029,7 +5030,7 @@ test("log groups keep their documented retention", () => {
     [/Task|^LifecycleSQL|^LifecycleEFS/, 14, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 14);
+  expect(groups).toHaveLength(tasks.length + 15);
   for (const [id, resource] of groups) {
     const rule = retention.find(([pattern]) => pattern.test(id));
     expect({
@@ -5056,7 +5057,7 @@ test.each([false, true])(
   (canary) => {
     const template = canary ? synthCanary() : synth();
     const groups = template.findResources("AWS::Logs::LogGroup");
-    expect(Object.keys(groups)).toHaveLength(48);
+    expect(Object.keys(groups)).toHaveLength(49);
     const logGroup = (construct: string) => {
       const matches = Object.keys(groups).filter((id) =>
         new RegExp(`^${construct}Logs[A-F0-9]{8}$`).test(id),
@@ -5100,16 +5101,17 @@ test.each([false, true])(
       }
     }
     const functions = template.findResources("AWS::Lambda::Function");
-    expect(Object.keys(functions)).toHaveLength(13);
+    expect(Object.keys(functions)).toHaveLength(14);
     for (const [id, fn] of Object.entries(functions)) {
       // MAR's Go images; Python functions must not get the JSON profile.
       expect(fn.Properties.PackageType).toBe("Image");
       expect(fn.Properties.Runtime).toBeUndefined();
+      const construct = id.replace(/[A-F0-9]{8}$/, "");
       expect(fn.Properties.LoggingConfig).toEqual({
         LogFormat: "JSON",
         ApplicationLogLevel: "DEBUG",
-        SystemLogLevel: "INFO",
-        LogGroup: logGroup(id.replace(/[A-F0-9]{8}$/, "")),
+        SystemLogLevel: construct === "ReviewRecorder" ? "WARN" : "INFO",
+        LogGroup: logGroup(construct),
       });
     }
     const machines = template.findResources("AWS::StepFunctions::StateMachine");

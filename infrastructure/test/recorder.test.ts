@@ -1,0 +1,241 @@
+import * as cdk from "aws-cdk-lib";
+import { Template } from "aws-cdk-lib/assertions";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { releaseStacks } from "../lib/release";
+
+const productionContext = JSON.parse(
+  readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
+).context;
+
+// Fingerprints of every non-recorder resource synthesized from main 806b127.
+// Generated with the release packaging flags, including its digest parameters;
+// sort by logical ID while preserving each resource's original JSON bytes.
+const baseline = {
+  default: "4790cc600ce00a513d511aa6336b35ffd2709e8d1ee8d53f82c3f5c3185d61bc",
+  canary: "1277c03fb35ca492c16747392f5d4f6664412c49a79d2831a59839621efb0ea6",
+};
+
+function synth(canary: boolean) {
+  const app = new cdk.App({
+    analyticsReporting: false,
+    context: {
+      ...productionContext,
+      "aws:cdk:enable-path-metadata": false,
+      "aws:cdk:enable-asset-metadata": false,
+      ...(canary ? { resumeCanaryRepository: "owner/name" } : {}),
+    },
+  });
+  return Template.fromStack(releaseStacks(app).reviewer).toJSON();
+}
+
+test.each([false, true])(
+  "existing application resources equal main and recorder routing is isolated (canary=%s)",
+  (canary) => {
+    const { Resources: resources } = synth(canary);
+    const ids = Object.keys(resources).sort();
+    const existing = ids
+      .filter((id) => !id.startsWith("ReviewRecorder"))
+      .map((id) => [id, resources[id]]);
+    expect(
+      createHash("sha256").update(JSON.stringify(existing)).digest("hex"),
+    ).toBe(baseline[canary ? "canary" : "default"]);
+    const added = ids.filter((id) => id.startsWith("ReviewRecorder"));
+    expect(added).toHaveLength(10);
+    const get = (prefix: string, type: string) => {
+      const found = added.filter(
+        (id) => id.startsWith(prefix) && resources[id].Type === type,
+      );
+      expect(found).toHaveLength(1);
+      return [found[0], resources[found[0]]] as const;
+    };
+    const [queueID, queue] = get("ReviewRecorderQueue", "AWS::SQS::Queue");
+    const [dlqID, dlq] = get("ReviewRecorderDLQ", "AWS::SQS::Queue");
+    const arn = (id: string) => ({ "Fn::GetAtt": [id, "Arn"] });
+    expect(queue).toEqual({
+      Type: "AWS::SQS::Queue",
+      DeletionPolicy: "Retain",
+      UpdateReplacePolicy: "Retain",
+      Properties: {
+        VisibilityTimeout: 900,
+        MessageRetentionPeriod: 604800,
+        SqsManagedSseEnabled: true,
+        RedrivePolicy: { maxReceiveCount: 40, deadLetterTargetArn: arn(dlqID) },
+      },
+    });
+    expect(dlq).toEqual({
+      Type: "AWS::SQS::Queue",
+      DeletionPolicy: "Retain",
+      UpdateReplacePolicy: "Retain",
+      Properties: {
+        MessageRetentionPeriod: 1209600,
+        SqsManagedSseEnabled: true,
+      },
+    });
+    const [fnID, fn] = get("ReviewRecorder", "AWS::Lambda::Function");
+    const [logID, log] = get("ReviewRecorderLogs", "AWS::Logs::LogGroup");
+    expect(log.Properties.RetentionInDays).toBe(7);
+    expect(fn.Properties).toMatchObject({
+      Architectures: ["x86_64"],
+      ImageConfig: { EntryPoint: ["/var/runtime/review-recorder"] },
+      LoggingConfig: {
+        LogGroup: { Ref: logID },
+        LogFormat: "JSON",
+        ApplicationLogLevel: "DEBUG",
+        SystemLogLevel: "WARN",
+      },
+      MemorySize: 512,
+      Timeout: 120,
+    });
+    expect(fn.Properties).not.toHaveProperty("ReservedConcurrentExecutions");
+    expect(JSON.stringify(fn.Properties.Code)).toContain("ReviewStatusDigest");
+    const [, mapping] = get(
+      "ReviewRecorderQueue",
+      "AWS::Lambda::EventSourceMapping",
+    );
+    expect(mapping.Properties).toEqual({
+      BatchSize: 1,
+      EventSourceArn: arn(queueID),
+      FunctionName: { Ref: fnID },
+      FunctionResponseTypes: ["ReportBatchItemFailures"],
+      MaximumBatchingWindowInSeconds: 0,
+      ScalingConfig: { MaximumConcurrency: 2 },
+    });
+
+    const [stopID, stop] = get("ReviewRecorderECSStopped", "AWS::Events::Rule");
+    const [endID, end] = get(
+      "ReviewRecorderExecutionEnded",
+      "AWS::Events::Rule",
+    );
+    for (const rule of [stop, end]) {
+      expect(rule.Properties.Targets).toEqual([
+        {
+          Arn: arn(queueID),
+          DeadLetterConfig: { Arn: arn(dlqID) },
+          Id: "RecorderQueue",
+        },
+      ]);
+    }
+    const machineIds = [
+      "ReviewMachine",
+      "FixtureMachine",
+      ...(canary ? ["ResumeCanaryMachine"] : []),
+    ].map((prefix) =>
+      ids.find(
+        (id) =>
+          id.startsWith(prefix) &&
+          resources[id].Type === "AWS::StepFunctions::StateMachine",
+      ),
+    );
+    const stopPattern = stop.Properties.EventPattern;
+    expect(stopPattern).toMatchObject({
+      source: ["aws.ecs"],
+      "detail-type": ["ECS Task State Change"],
+      detail: {
+        clusterArn: [fn.Properties.Environment.Variables.MAR_CLUSTER_ARN],
+        lastStatus: ["STOPPED"],
+        desiredStatus: ["STOPPED"],
+      },
+    });
+    expect(Object.keys(stopPattern.detail).sort()).toEqual([
+      "clusterArn",
+      "desiredStatus",
+      "group",
+      "lastStatus",
+    ]);
+    expect(stopPattern.detail.group).toHaveLength(machineIds.length);
+    for (const machine of machineIds)
+      expect(JSON.stringify(stopPattern.detail.group)).toContain(
+        `:execution:${machine}-`,
+      );
+    expect(end.Properties.EventPattern).toEqual({
+      source: ["aws.states"],
+      "detail-type": ["Step Functions Execution Status Change"],
+      detail: {
+        stateMachineArn: machineIds.map((id) => ({ Ref: id })),
+        status: ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"],
+      },
+    });
+
+    for (const [prefix, id] of [
+      ["ReviewRecorderQueue", queueID],
+      ["ReviewRecorderDLQ", dlqID],
+    ]) {
+      const [, policy] = get(prefix, "AWS::SQS::QueuePolicy");
+      expect(policy.Properties.PolicyDocument.Statement).toEqual([
+        {
+          Action: "sqs:*",
+          Condition: { Bool: { "aws:SecureTransport": "false" } },
+          Effect: "Deny",
+          Principal: { AWS: "*" },
+          Resource: arn(id),
+        },
+        {
+          Action: "sqs:SendMessage",
+          Condition: {
+            ArnEquals: { "aws:SourceArn": [arn(stopID), arn(endID)] },
+          },
+          Effect: "Allow",
+          Principal: { Service: "events.amazonaws.com" },
+          Resource: arn(id),
+        },
+      ]);
+    }
+    const [, role] = get("ReviewRecorderRole", "AWS::IAM::Role");
+    const statements = role.Properties.Policies[0].PolicyDocument.Statement;
+    expect(
+      statements.flatMap((s: { Action: string | string[] }) => s.Action).sort(),
+    ).toEqual(
+      [
+        "s3:GetObject",
+        "s3:PutObject",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:ReceiveMessage",
+        "states:DescribeExecution",
+        "states:GetExecutionHistory",
+        "dynamodb:ConditionCheckItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "kms:Decrypt",
+        "kms:Encrypt",
+        "kms:GenerateDataKey",
+        "kms:DescribeKey",
+      ].sort(),
+    );
+    expect(statements).toContainEqual(
+      expect.objectContaining({
+        Action: "s3:PutObject",
+        Condition: { StringEquals: { "s3:if-none-match": "*" } },
+      }),
+    );
+    const namespaceParts =
+      fn.Properties.Environment.Variables.MAR_RECORDER_NAMESPACE["Fn::Join"][1];
+    const namespace = JSON.parse(
+      namespaceParts
+        .map((p: string | { Ref: string }) =>
+          typeof p === "string" ? p : p.Ref,
+        )
+        .join(""),
+    );
+    expect(namespace.machines).toEqual(machineIds);
+    expect(Object.keys(namespace.families)).toHaveLength(23);
+    for (const family of ids
+      .filter((id) => resources[id].Type === "AWS::ECS::TaskDefinition")
+      .map((id) => resources[id].Properties.Family)) {
+      if (/ReviewTask|ExtractTask|NormalizeTask/.test(family))
+        expect(namespace.families[family]).toBe(canary ? 7 : 3);
+      else if (
+        /Fixture(PrepareTask|FinalizeTask|LaunchFailedTask)/.test(family)
+      )
+        expect(namespace.families[family]).toBe(2);
+      else if (/PrepareTask|FinalizeTask/.test(family))
+        expect(namespace.families[family]).toBe(canary ? 5 : 1);
+      else expect(namespace.families[family]).toBeUndefined();
+    }
+  },
+);

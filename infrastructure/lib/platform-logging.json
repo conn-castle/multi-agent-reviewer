@@ -4,6 +4,9 @@
     "ApplicationLogLevel": "DEBUG",
     "SystemLogLevel": "INFO"
   },
+  "goLambdaOverrides": {
+    "ReviewRecorder": { "SystemLogLevel": "WARN" }
+  },
   "pythonLambda": {
     "LogFormat": "Text"
   },

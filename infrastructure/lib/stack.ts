@@ -20,6 +20,7 @@ import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import { Construct } from "constructs";
 import { applyPlatformLogging } from "./platform-logging";
+import { reviewRecorder } from "./recorder";
 
 export const DROPPED_CAPABILITIES = [
   "AUDIT_WRITE",
@@ -2632,6 +2633,39 @@ export class ReviewerStack extends cdk.Stack {
         sql: { family: sql.families[0], stack: this.stackId },
       }),
     );
+    const recorderMachines = [
+      reviewMachine,
+      fixtureMachine,
+      ...(canaryMachine ? [canaryMachine] : []),
+    ];
+    const allRecorderMachines = (1 << recorderMachines.length) - 1;
+    const fixtureRecorderMachine =
+      1 << recorderMachines.indexOf(fixtureMachine);
+    const reviewRecorderMachines = allRecorderMachines ^ fixtureRecorderMachine;
+    const recorder = reviewRecorder(this, {
+      bucket,
+      repository,
+      digest: props.imageDigests["review-status"],
+      clusterArn: cluster.clusterArn,
+      groupPrefixes: completionPrefixes,
+      machines: recorderMachines,
+      families: Object.fromEntries([
+        ...nativeStages.map(({ task }) => [
+          task.definition.family,
+          allRecorderMachines,
+        ]),
+        ...workflows[0].families.map((family) => [
+          familyPrefix + family,
+          reviewRecorderMachines,
+        ]),
+        ...workflows[1].families.map((family) => [
+          familyPrefix + family,
+          fixtureRecorderMachine,
+        ]),
+      ]),
+      lifecycleTable,
+      lifecycleKey,
+    });
     catalogMachine.grantStartExecution(management);
     management.addEnvironment(
       "MAR_CATALOG_MACHINE",
@@ -2865,7 +2899,11 @@ export class ReviewerStack extends cdk.Stack {
     });
     new cdk.CfnOutput(this, "ClusterName", { value: cluster.clusterName });
     for (const child of this.node.findAll()) {
-      if (child instanceof lambda.DockerImageFunction && child !== authorizer) {
+      if (
+        child instanceof lambda.DockerImageFunction &&
+        child !== authorizer &&
+        child !== recorder
+      ) {
         child.addEnvironment("MAR_LIFECYCLE_TABLE", lifecycleTable);
         if (child === management) {
           child.addEnvironment(

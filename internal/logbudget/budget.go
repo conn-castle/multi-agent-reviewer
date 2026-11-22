@@ -57,6 +57,8 @@ const (
 	Heartbeat       Unit = "heartbeat"
 	ResourceSample  Unit = "resource usage snapshot"
 	Completion      Unit = "completion broker"
+	Recorder        Unit = "recorder delivery"
+	RecorderError   Unit = "recorder failed delivery"
 	TaskStopped     Unit = "ordinary STOPPED"
 	TaskKilled      Unit = "kill STOPPED"
 	KillReplay      Unit = "kill STOPPED redelivery"
@@ -115,20 +117,25 @@ var allocations = map[Unit]Allocation{
 	Heartbeat:       {Target: 120, Observed: 469, Reason: "owner decision on heartbeat interval or allocation after AWS measurement (reference §7.6)"},
 	ResourceSample:  {Target: 100, Observed: 1_140, Reason: "stage 2 CPU and memory step records (reference §10)"},
 	Completion:      {Target: 100, Lambda: true},
-	TaskStopped:     {Target: 100, Lambda: true},
-	TaskKilled:      {Target: 600, Lambda: true},
-	KillReplay:      {Target: 600, Observed: 797, Reason: "owner decision on the upload reconciliation record a redelivered receipt writes", Lambda: true},
-	StopRequest:     {Target: 500},
-	Report:          {Target: 350, Observed: 7_152, Reason: "owner decision on report spans and retained diagnostics (reference §10)"},
-	Join:            {Target: 2_200, Observed: 6_002, Reason: "owner decision on report spans and deduplication of retained join (reference §10)"},
-	Queue:           {Target: 100, Lambda: true},
-	QueueFailed:     {Target: 750, Observed: 826, Reason: "owner decision on logging an AWS failure only where it is handled (reference question 9)", Lambda: true},
-	QueueReplay:     {Target: 150, Lambda: true},
-	ExtractStatus:   {Target: 400, Observed: 3_638, Reason: "owner decision on report spans and retained branch diagnostics (reference §10)", Lambda: true},
-	ExtractRetry:    {Target: 700, Observed: 3_353, Reason: "owner decision on report spans (reference §10)", Lambda: true},
-	Reconcile:       {Target: 1_300, Lambda: true},
-	Retry:           {Target: 900},
-	Wake:            {Target: 350, Lambda: true},
+	// Successful recorder invocations emit no app lines or system logs at WARN.
+	Recorder: {},
+	// An item error costs one app line. Budget the full platform reserve
+	// for a failed delivery in case of WARN-level Lambda failures.
+	RecorderError: {Target: 2 * 768, Lambda: true}, // Item Error and possible writer cleanup Error.
+	TaskStopped:   {Target: 100, Lambda: true},
+	TaskKilled:    {Target: 600, Lambda: true},
+	KillReplay:    {Target: 600, Observed: 797, Reason: "owner decision on the upload reconciliation record a redelivered receipt writes", Lambda: true},
+	StopRequest:   {Target: 500},
+	Report:        {Target: 350, Observed: 7_152, Reason: "owner decision on report spans and retained diagnostics (reference §10)"},
+	Join:          {Target: 2_200, Observed: 6_002, Reason: "owner decision on report spans and deduplication of retained join (reference §10)"},
+	Queue:         {Target: 100, Lambda: true},
+	QueueFailed:   {Target: 750, Observed: 826, Reason: "owner decision on logging an AWS failure only where it is handled (reference question 9)", Lambda: true},
+	QueueReplay:   {Target: 150, Lambda: true},
+	ExtractStatus: {Target: 400, Observed: 3_638, Reason: "owner decision on report spans and retained branch diagnostics (reference §10)", Lambda: true},
+	ExtractRetry:  {Target: 700, Observed: 3_353, Reason: "owner decision on report spans (reference §10)", Lambda: true},
+	Reconcile:     {Target: 1_300, Lambda: true},
+	Retry:         {Target: 900},
+	Wake:          {Target: 350, Lambda: true},
 }
 
 func Allowance(unit Unit) Allocation {
@@ -177,6 +184,9 @@ func (w Workload) Counts() map[Unit]int {
 			counts[ResourceSample] += task.Count
 		}
 	}
+	// Each STOPPED delivery and the execution's terminal event reaches
+	// the recorder. A replay is another platform invocation.
+	counts[Recorder] = counts[TaskStopped] + counts[TaskKilled] + counts[KillReplay] + 1
 	return counts
 }
 
@@ -262,6 +272,8 @@ func Workloads(reviewers int) []Workload {
 	retrying.Units[TaskStopped] += 2
 	retrying.Units[Wake] += 2
 	retrying.Units[Retry] = 5
+	// One recorder PUT fails before the successful delivery already counted.
+	retrying.Units[RecorderError] = 1
 	retrying.Units[Queue]-- // that delivery is charged as QueueFailed
 	retrying.Units[QueueFailed], retrying.Units[QueueReplay] = 1, 1
 
