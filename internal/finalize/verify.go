@@ -22,7 +22,10 @@ type verified struct {
 	Providers     []manifests.ProviderAttempt
 	Normalization *manifests.NormalizationAttempt
 	Review        *normalize.Review
-	Publishable   bool
+	// Attribution is what verification holds about the normalization
+	// attempt: its ID and, when extraction was verified, its findings.
+	Attribution normalize.Attribution
+	Publishable bool
 	// Warnings are advisory fidelity judgments linked to verified findings.
 	// They never block publication.
 	Warnings []manifests.FidelityWarningRecord
@@ -141,7 +144,11 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if reviewer.ContainsCredential(normalized) {
 		return verified{}, fail("verify", "normalized output contained a credential and was discarded")
 	}
-	review, err := normalize.Revalidate(normalized)
+	out.Attribution = normalize.Attribution{AttemptID: norm.NormalizationAttemptID}
+	if findings != nil {
+		out.Attribution.IsFinding = func(id string) bool { _, ok := findings[id]; return ok }
+	}
+	review, err := normalize.RevalidateAttempt(normalized, out.Attribution)
 	if err != nil {
 		return verified{}, fail("verify", "normalized output failed canonical revalidation")
 	}

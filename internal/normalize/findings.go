@@ -266,7 +266,7 @@ func RunGrouping(ctx context.Context, n Normalizer, work PipelineWork, sources [
 	}
 	result.Groups, result.Warnings = grouping.Groups, grouping.Warnings
 	logFidelityWarnings(ctx, work, result.Findings, grouping)
-	review, err := renderGroups(result.Findings, grouping.Groups, sources)
+	review, err := renderGroups(result.Findings, grouping.Groups, sources, work.attribution(result.Findings))
 	if err != nil {
 		return result, err
 	}
@@ -397,7 +397,7 @@ func strictFindingJSON(raw []byte, dest any) error {
 
 // renderGroups publishes each group's selected normalized comment with its
 // own resolved location, plus deterministic host attribution and summary.
-func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []ProviderSource) (Review, error) {
+func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []ProviderSource, attribution Attribution) (Review, error) {
 	byID := map[string]SourceFinding{}
 	for _, f := range findings {
 		byID[f.ID] = f
@@ -473,7 +473,7 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 	if err := validateReview(review, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
 		return Review{}, err
 	}
-	if ContainsMarkerSentinel(review) {
+	if ContainsReservedText(review, attribution) {
 		return Review{}, classified(reviewer.InvalidOutput, "output", "source includes reserved publication marker")
 	}
 	return review, nil

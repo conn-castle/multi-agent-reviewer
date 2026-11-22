@@ -827,6 +827,67 @@ publication; repeated finalization must reconcile it rather than post another.
 Detailed event/field contracts are maintained in the boundary implementations,
 [finalizer](../internal/finalize/), and [status sources](../infrastructure/lib/stack.ts).
 
+### Hidden attribution lines
+
+An inline comment's body may begin with one hidden line that identifies the
+normalization attempt and the findings behind the comment:
+
+```text
+<!-- mar-review-comment n="<normalization attempt id>" f="<finding id>[ <finding id>...]" -->
+```
+
+The line is followed by a newline and the comment's visible content, which
+must not be blank. The attempt is the attempt whose output holds the body. The
+finding IDs (`<reviewer key>-entry-<n>`, at most 90 bytes each) are the
+findings the comment stands for: at least one, distinct, separated by one
+space. The line is at most 8,192 bytes including its newline, and it counts
+toward the body's existing size limit like any other content. It is a Markdown
+HTML block of its own, so no content after it can make it render. GitHub does
+not display HTML comments, but anyone who reads the raw Markdown (for example
+by quoting or editing the comment, or through the API) sees the line. It
+carries identities only. The summary carries no such line.
+
+This release only accepts the line; nothing writes it yet. Normalization,
+which decides the groups and renders the bodies, will write it in a later
+release, after this one is installed, so that a release rolled back to this
+one can still read that output. Until then the finalizer posts byte for byte
+what the previous release posts. Every reader of normalized output accepts
+exactly one well-formed line as the first line of an inline body and rejects
+any other use of the reserved `<!-- mar-review` prefix exactly as before: a
+malformed, misplaced, repeated or over-long line, a line naming another
+attempt, a line with nothing after it, and, where the reader already holds the
+attempt's findings, a line naming any other finding.
+
+These readers hold the attempt's findings and check that every finding the
+line names is one of them:
+
+- finalization's verification of the stored output, against the findings of
+  the extractions it verified, after which the body is posted unchanged;
+- normalization's own check of the review it renders, against the findings it
+  grouped (today every body it renders begins with the visible attribution
+  header, so none begins with the line);
+- the review detail page, against its verified grouping evidence; it then
+  locates findings in the body after the line and shows a body without it;
+- the local review preview, against the verified findings of the run's
+  extractions; it prints a body without the line.
+
+These readers check only the line's attempt and the form of its finding IDs,
+because they hold no findings without a new read:
+
+- finalization's verification of output whose normalization manifest records
+  no input, so no extraction is verified;
+- the review detail page when the grouping evidence cannot be read, where it
+  falls back to listing each inline comment, shown without the line.
+
+`normalize.Revalidate`, `normalize.Canonicalize` and `finalize.Render` know no
+attempt and accept no line. The offline diagnostics script verifies the
+normalized output's size and digest and never displays its content. The
+finding tool still rejects the prefix in a reviewer's comment: the line is
+written by MAR, never by a model.
+
+The receipt that joins GitHub comment IDs to these findings belongs to the
+later response stage; this release writes no receipt.
+
 ### Stop requests and killed tasks
 
 `stop_requested` is a Warning for a recognized stop reason. MAR starts its

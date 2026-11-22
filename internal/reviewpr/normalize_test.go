@@ -1020,7 +1020,7 @@ func TestPreviewReportsRenderFailure(t *testing.T) {
 	if !strings.Contains(detail, "review commit is invalid") {
 		t.Fatalf("render failure is not MAR-authored: %q", detail)
 	}
-	if got := previewOrReason("abcdefghijklmnop", "aggregatenorm000", "not-a-commit", review); got != "preview unavailable: "+detail {
+	if got := previewOrReason("abcdefghijklmnop", normalize.Attribution{AttemptID: "aggregatenorm000"}, "not-a-commit", review); got != "preview unavailable: "+detail {
 		t.Fatalf("preview=%q", got)
 	}
 	record := logRecord(t, logs, "preview_render_failed")

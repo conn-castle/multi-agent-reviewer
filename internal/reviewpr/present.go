@@ -23,17 +23,36 @@ func printPreviews(print func(string), agg Result) {
 
 // previewOrReason is the printed preview. A render failure is logged and
 // takes the preview's place as its MAR-authored reason, so it is never silent.
-func previewOrReason(runID, normalizationAttemptID, head string, review normalize.Review) string {
-	preview, err := renderPreview(runID, head, review)
+func previewOrReason(runID string, a normalize.Attribution, head string, review normalize.Review) string {
+	preview, err := renderAttemptPreview(runID, a, head, review)
 	if err == nil {
 		return preview
 	}
-	slog.Error("preview_render_failed", "run_id", runID, "normalization_attempt_id", normalizationAttemptID, "phase", failurePhase(err), "detail", reviewer.FailureMessage(err))
+	slog.Error("preview_render_failed", "run_id", runID, "normalization_attempt_id", a.AttemptID, "phase", failurePhase(err), "detail", reviewer.FailureMessage(err))
 	return "preview unavailable: " + reviewer.FailureMessage(err)
 }
 
+// renderPreview knows no normalization attempt, so it accepts no attribution
+// line.
 func renderPreview(runID, head string, review normalize.Review) (string, error) {
-	rendered, err := finalize.Render(runID, head, review)
+	return renderAttemptPreview(runID, normalize.Attribution{}, head, review)
+}
+
+// previewAttribution is what the local run already holds about its
+// normalization attempt: grouping ran over exactly the verified findings of
+// its extractions, so an attribution line may name only those.
+func previewAttribution(normalizationAttemptID string, attempts []ProviderAttempt) normalize.Attribution {
+	known := map[string]bool{}
+	for _, attempt := range attempts {
+		for _, finding := range attempt.Extraction.Findings {
+			known[finding.ID] = true
+		}
+	}
+	return normalize.Attribution{AttemptID: normalizationAttemptID, IsFinding: func(id string) bool { return known[id] }}
+}
+
+func renderAttemptPreview(runID string, a normalize.Attribution, head string, review normalize.Review) (string, error) {
+	rendered, err := finalize.RenderAttempt(runID, head, a, review)
 	if err != nil {
 		return "", err
 	}
@@ -55,7 +74,8 @@ func writePreviewComments(b *strings.Builder, heading string, comments []finaliz
 	b.WriteString(heading + ":\n")
 	for i, comment := range comments {
 		fmt.Fprintf(b, "%d. %s %s:%d\n", i+1, strconv.Quote(comment.Path), comment.Side, comment.Line)
-		b.WriteString(strings.TrimRight(comment.Body, "\n"))
+		// As GitHub shows it: without the hidden attribution line.
+		b.WriteString(strings.TrimRight(normalize.CommentContent(comment.Body), "\n"))
 		b.WriteByte('\n')
 	}
 }

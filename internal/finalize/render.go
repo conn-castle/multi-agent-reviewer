@@ -30,8 +30,16 @@ func MarkerLine(runID string) string {
 }
 
 // Render builds the GitHub review request. Preview must use this same struct.
+// It knows no normalization attempt, so it accepts no attribution line.
 func Render(runID, headCommit string, review normalize.Review, manifests ...prepare.Manifest) (ReviewRequest, error) {
-	if normalize.ContainsMarkerSentinel(review) {
+	return RenderAttempt(runID, headCommit, normalize.Attribution{}, review, manifests...)
+}
+
+// RenderAttempt is Render for the output of the attempt a names: an inline
+// body may begin with one attribution line that a accepts, and is posted
+// unchanged.
+func RenderAttempt(runID, headCommit string, a normalize.Attribution, review normalize.Review, manifests ...prepare.Manifest) (ReviewRequest, error) {
+	if normalize.ContainsReservedText(review, a) {
 		return ReviewRequest{}, fail("render", "normalized output contains the publication marker sentinel")
 	}
 	if !validCommit(headCommit) {

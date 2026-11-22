@@ -144,7 +144,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 			return Result{}, err
 		}
 		phase = telemetry.Start(ctx, "render_publication")
-		rendered, err := Render(req.RunID, verified.Run.HeadCommit, *verified.Review, verified.Run)
+		rendered, err := RenderAttempt(req.RunID, verified.Run.HeadCommit, verified.Attribution, *verified.Review, verified.Run)
 		phase(err)
 		if err != nil {
 			return Result{}, err

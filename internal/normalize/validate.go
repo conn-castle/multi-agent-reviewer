@@ -32,7 +32,7 @@ func Canonicalize(raw []byte) (CanonicalResult, error) {
 	if result.InlineComments == nil {
 		result.InlineComments = []InlineComment{}
 	}
-	if ContainsMarkerSentinel(result) {
+	if ContainsReservedText(result, Attribution{}) {
 		return CanonicalResult{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
 	}
 	canonical, err := encodeReview(result)
@@ -139,22 +139,16 @@ func validateMarkdown(value, field string) error {
 	return nil
 }
 
-// ContainsMarkerSentinel reports whether review text includes the fixed marker prefix.
-func ContainsMarkerSentinel(review Review) bool {
-	if strings.Contains(review.OverallMarkdown, MarkerSentinel) {
-		return true
-	}
-	for _, comment := range review.InlineComments {
-		if strings.Contains(comment.Body, MarkerSentinel) {
-			return true
-		}
-	}
-	return false
+// Revalidate validates a stored published review and requires canonical bytes
+// without changing the requested comment locations. It knows no attempt, so
+// it accepts no attribution line.
+func Revalidate(canonical []byte) (Review, error) {
+	return RevalidateAttempt(canonical, Attribution{})
 }
 
-// Revalidate validates a stored published review and requires canonical bytes
-// without changing the requested comment locations.
-func Revalidate(canonical []byte) (Review, error) {
+// RevalidateAttempt is Revalidate for the output of the attempt a names: an
+// inline body may also begin with one attribution line that a accepts.
+func RevalidateAttempt(canonical []byte, a Attribution) (Review, error) {
 	if reviewer.ContainsCredential(canonical) {
 		return Review{}, classified(reviewer.CredentialDetected, "output", "normalized output contained a credential and was discarded")
 	}
@@ -166,7 +160,7 @@ func Revalidate(canonical []byte) (Review, error) {
 	if err := validateReview(decoded, MaxInlineComments, GitHubReviewBodyLimit-128); err != nil {
 		return Review{}, err
 	}
-	if ContainsMarkerSentinel(decoded) {
+	if ContainsReservedText(decoded, a) {
 		return Review{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
 	}
 	encoded, err := encodeReview(decoded)

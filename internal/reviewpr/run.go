@@ -284,7 +284,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	if !norm.Skipped {
 		agg.Normalization = &norm
 		if norm.Review != nil {
-			agg.Preview = previewOrReason(agg.RunID, norm.AttemptID, prepared.HeadCommit, *norm.Review)
+			agg.Preview = previewOrReason(agg.RunID, previewAttribution(norm.AttemptID, attempts), prepared.HeadCommit, *norm.Review)
 		}
 	}
 	finalizeRun(ctx, opts, env, &agg)

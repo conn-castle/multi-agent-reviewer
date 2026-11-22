@@ -857,19 +857,33 @@ func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Recor
 	}
 	var review normalize.Review
 	if err == nil {
-		review, err = normalize.Revalidate(raw)
+		review, err = normalize.RevalidateAttempt(raw, normalize.Attribution{AttemptID: attempt.AttemptID})
 	}
 	if err != nil {
 		return out, err
 	}
+	evidence, attributionErr := s.groupingEvidence(ctx, out.Manifest, norm)
+	if attributionErr == nil {
+		// The verified grouping evidence holds every finding of the attempt:
+		// a hidden line naming any other is rejected as the finalizer rejects
+		// it. Without that evidence the attempt check above is all it has.
+		if _, err := normalize.RevalidateAttempt(raw, evidenceAttribution(attempt.AttemptID, evidence)); err != nil {
+			return out, err
+		}
+	}
 	if review.OverallMarkdown != "" {
 		out.Findings = append(out.Findings, reviewFinding{ID: "overall", Title: "Review summary", Body: review.OverallMarkdown, Sources: []reviewSource{}})
 	}
-	groups, attributionErr := s.groupedFindings(ctx, out.Manifest, norm, review)
+	var groups []reviewFinding
+	if attributionErr == nil {
+		groups, attributionErr = groupedFindings(out.Manifest, evidence, review)
+	}
 	if attributionErr != nil {
 		out.AttributionErr = attributionErr
 		for i, comment := range review.InlineComments {
-			out.Findings = append(out.Findings, reviewFinding{ID: strconv.Itoa(i + 1), Title: "Review finding", File: comment.Path, Line: comment.Line, Body: comment.Body, Sources: []reviewSource{}})
+			// The page shows the body as GitHub does, without its hidden
+			// attribution line.
+			out.Findings = append(out.Findings, reviewFinding{ID: strconv.Itoa(i + 1), Title: "Review finding", File: comment.Path, Line: comment.Line, Body: normalize.CommentContent(comment.Body), Sources: []reviewSource{}})
 		}
 		return out, nil
 	}

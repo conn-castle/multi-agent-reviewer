@@ -27,6 +27,16 @@ type PipelineWork struct {
 	NormalizationAttemptID string
 }
 
+// attribution is what grouping holds about its own attempt: its ID and the
+// findings it groups.
+func (w PipelineWork) attribution(findings []SourceFinding) Attribution {
+	ids := make(map[string]bool, len(findings))
+	for _, f := range findings {
+		ids[f.ID] = true
+	}
+	return Attribution{AttemptID: w.NormalizationAttemptID, IsFinding: func(id string) bool { return ids[id] }}
+}
+
 // correlation returns the run and normalization attempt identities that are
 // set, as slog key/value pairs.
 func (w PipelineWork) correlation() []any {

@@ -14,10 +14,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
-// Read attribution from the hash-bound grouping evidence. Never infer provider
-// agreement by parsing rendered Markdown or by assigning current reviewer
-// settings to a historical run.
-func (s *ReviewService) groupedFindings(ctx context.Context, run prepare.Manifest, norm manifests.NormalizationAttempt, review normalize.Review) ([]reviewFinding, error) {
+// groupingEvidence reads the attempt's hash-bound grouping evidence. It is
+// nil, with no error, for an attempt whose extractions found nothing, so
+// grouping made no model call.
+func (s *ReviewService) groupingEvidence(ctx context.Context, run prepare.Manifest, norm manifests.NormalizationAttempt) (*normalize.GroupingEvidence, error) {
 	if norm.CallLog == nil {
 		return nil, errors.New("grouping evidence is unavailable")
 	}
@@ -47,10 +47,32 @@ func (s *ReviewService) groupedFindings(ctx context.Context, run prepare.Manifes
 		evidence = &decoded
 	}
 	if evidence == nil && norm.RawModelOutputSHA256 == "" && len(calls) == 0 {
-		return []reviewFinding{}, nil
+		return nil, nil
 	}
 	if evidence == nil {
 		return nil, errors.New("grouping selection is unavailable")
+	}
+	return evidence, nil
+}
+
+// evidenceAttribution is what the verified grouping evidence holds about the
+// attempt: its ID and every finding it grouped (none without evidence).
+func evidenceAttribution(attempt string, evidence *normalize.GroupingEvidence) normalize.Attribution {
+	return normalize.Attribution{AttemptID: attempt, IsFinding: func(id string) bool {
+		if evidence == nil {
+			return false
+		}
+		_, ok := evidence.Findings[id]
+		return ok
+	}}
+}
+
+// Read attribution from the hash-bound grouping evidence. Never infer provider
+// agreement by parsing rendered Markdown or by assigning current reviewer
+// settings to a historical run.
+func groupedFindings(run prepare.Manifest, evidence *normalize.GroupingEvidence, review normalize.Review) ([]reviewFinding, error) {
+	if evidence == nil {
+		return []reviewFinding{}, nil
 	}
 	findings := make([]reviewFinding, 0, len(evidence.Groups))
 	for i, group := range evidence.Groups {
@@ -100,9 +122,10 @@ func (s *ReviewService) groupedFindings(ctx context.Context, run prepare.Manifes
 // publishesProse reports whether comment has the renderer's inline shape for
 // prose (internal/normalize/findings.go renderGroups): one attribution line,
 // then exactly the prose, then at most a location correction naming this
-// comment's own position. Prose embedded in another comment never matches.
+// comment's own position, after any hidden attribution line. Prose embedded in
+// another comment never matches.
 func publishesProse(comment normalize.InlineComment, prose string) bool {
-	header, body, ok := strings.Cut(comment.Body, "\n\n")
+	header, body, ok := strings.Cut(normalize.CommentContent(comment.Body), "\n\n")
 	if !ok || prose == "" || !strings.HasPrefix(header, "**") || strings.Contains(header, "\n") {
 		return false
 	}
