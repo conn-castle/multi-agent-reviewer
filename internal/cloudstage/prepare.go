@@ -158,6 +158,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	}
 	logPreparationCompletion(ctx, prepared.Manifest.ReviewRange)
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
+	prepare.CaptureDescription(ctx, prepared)
 	return out, nil
 }
 

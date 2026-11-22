@@ -65,11 +65,14 @@ type awsTransport struct {
 	stallPut, uncertainPut, rejectRegistration bool
 	loseRegistration, failPut, failFinish      bool
 	dropRegistration                           bool
+	stallObject                                string
 	raceBody                                   string
 	readBackError                              int
+	readBackCode                               string
 	notBefore                                  string
 	writer                                     string
 	operations                                 []string
+	objectPuts                                 []string
 	writes                                     int
 	objects                                    map[string][]byte
 	describe                                   func(int) (int, string)
@@ -180,6 +183,7 @@ func (f *awsTransport) object(req *http.Request) (*http.Response, error) {
 	switch req.Method {
 	case http.MethodPut:
 		f.operations = append(f.operations, "put")
+		f.objectPuts = append(f.objectPuts, key)
 		if !f.registered || !f.open {
 			f.t.Fatal("unguarded AWS PUT")
 		}
@@ -189,7 +193,7 @@ func (f *awsTransport) object(req *http.Request) (*http.Response, error) {
 		if f.failPut {
 			return response(403, "<Error><Code>AccessDenied</Code></Error>"), nil
 		}
-		if f.stallPut {
+		if f.stallPut || key == f.stallObject {
 			<-req.Context().Done()
 			return nil, req.Context().Err()
 		}
@@ -216,7 +220,11 @@ func (f *awsTransport) object(req *http.Request) (*http.Response, error) {
 	case http.MethodGet:
 		f.operations = append(f.operations, "read-back")
 		if f.readBackError != 0 {
-			return response(f.readBackError, "<Error><Code>SlowDown</Code><Message>PRIVATE</Message></Error>"), nil
+			code := f.readBackCode
+			if code == "" {
+				code = "SlowDown"
+			}
+			return response(f.readBackError, "<Error><Code>"+code+"</Code><Message>PRIVATE</Message></Error>"), nil
 		}
 		if f.objects[key] == nil {
 			f.t.Fatal("read back a missing object")

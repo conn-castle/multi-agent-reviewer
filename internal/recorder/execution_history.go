@@ -24,6 +24,9 @@ import (
 type ExecutionHistory struct {
 	// cluster is the review cluster a callback's task must belong to.
 	cluster string
+	// descriptions holds screened Lambda response candidates for attribution
+	// after the end record has been saved.
+	descriptions map[int64]descriptionCandidate
 	// status and stopMillis name the event's own terminal event.
 	status     types.ExecutionStatus
 	stopMillis int64
@@ -81,6 +84,7 @@ func (h *ExecutionHistory) Add(page *sfn.GetExecutionHistoryOutput) error {
 	}
 	h.observe(read)
 	for _, e := range read {
+		h.observeDescription(e)
 		if executionTerminal(string(e.Type)) && validExecutionTime(e.Timestamp) {
 			h.lastStop = max(h.lastStop, e.Timestamp.UnixMilli())
 		}

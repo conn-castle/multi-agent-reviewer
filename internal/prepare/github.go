@@ -81,6 +81,7 @@ func resolvePullRequest(ctx context.Context, hub githubcli.Client, owner, name s
 	if err != nil {
 		return resolvedPR{}, invalidRepo("GitHub repository response did not contain a canonical identity")
 	}
+	observePullDescription(ctx, pull)
 	return resolvedPR{
 		Owner:        canonicalOwner,
 		Name:         canonicalName,

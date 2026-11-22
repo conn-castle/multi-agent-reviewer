@@ -19,6 +19,32 @@ function fixture(bucketLayout = false) {
   return {root,dir,download};
 }
 
+test('offline diagnostics shows the review description bound to the original manifest',()=>{
+  const {root}=fixture(true);
+  const path='review-description.json';
+  const manifest=Buffer.from(JSON.stringify({schema_version:'run-manifest.v2',run_id:'abcdefghijklmnop',head_commit:'a'.repeat(40)}));
+  writeFileSync(join(root,'run-manifest.json'),manifest);
+  const description={schema_version:'review-description.v1',source:'github_preparation',observed_at:'2026-11-22T12:00:00Z',
+    run_manifest:{path:'run-manifest.json',size_bytes:manifest.length,sha256:createHash('sha256').update(manifest).digest('hex')},
+    title:'  Fork <change> ü  ',author_id:2**53,author_login:'octocat',head_ref:'topic/fork',base_ref:'main',
+    base_repository:'acme/widget',unavailable:{head_repository:'not_reported'}};
+  assert.equal(inspectRun(root).review_description,undefined);
+  writeFileSync(join(root,path),JSON.stringify(description));
+  let report=inspectRun(root);
+  assert.deepEqual(report.review_description,{path,...description});
+  assert.deepEqual(report.gaps,[]);
+  for(const invalid of [
+    {...description,title:'line\nbreak'},
+    {...description,unavailable:{head_repository:'made_up'}},
+    {...description,run_manifest:{...description.run_manifest,sha256:'b'.repeat(64)}},
+  ]) {
+    writeFileSync(join(root,path),JSON.stringify(invalid));
+    report=inspectRun(root);
+    assert.equal(report.review_description,undefined);
+    assert.ok(report.gaps.some(g=>g.path===path));
+  }
+});
+
 test('superseded attempt manifest schemas are explicit gaps, never decoded attempts',()=>{
   const {root}=fixture();
   writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v2',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'success'}));

@@ -213,6 +213,20 @@ test.each([false, true])(
         Condition: { StringEquals: { "s3:if-none-match": "*" } },
       }),
     );
+    for (const action of ["s3:GetObject", "s3:PutObject"]) {
+      const grant = statements.find(
+        (s: { Action: string }) => s.Action === action,
+      );
+      expect(
+        grant.Resource.map((arn: { "Fn::Join": [string, unknown[]] }) =>
+          arn["Fn::Join"][1].at(-1),
+        ),
+      ).toEqual([
+        "/ecs-stop-reports/*.json",
+        "/runs/*/execution-end/*.json",
+        "/runs/*/review-description.json",
+      ]);
+    }
     const namespaceParts =
       fn.Properties.Environment.Variables.MAR_RECORDER_NAMESPACE["Fn::Join"][1];
     const namespace = JSON.parse(

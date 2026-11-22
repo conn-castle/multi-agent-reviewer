@@ -1303,9 +1303,65 @@ the invocation. The five-second bound on each record's store calls starts
 after the record is encoded, validated and hashed. The end object is capped at
 32 MiB and the stop report at 16 KiB.
 
+### Review description
+
+Fresh live Lambda preparation can include a screened `review_description`
+in its successful response, using the GitHub pull request already fetched
+by preparation. The workflow discards the response when producing its next
+state input. Step Functions keeps the response in execution history for 90
+days, where principals with `states:GetExecutionHistory` can read it.
+
+After saving the execution end for generation 0, the recorder uses that
+same history to attribute the Lambda success to the machine's Prepare state
+and its run. It conditionally creates
+`runs/<run-id>/review-description.json` (`review-description.v1`) with the
+first valid body for the run. The record names `github_preparation` as its
+source, the UTC start-of-read time as `observed_at` and the path, size and
+SHA-256 of `run-manifest.json`. It carries the title, author ID and login,
+head and base refs, and head and base repositories as observed. These facts
+describe the pull request at `observed_at`, which can be later than the
+commits the run reviewed; the run manifest names those commits. Missing
+facts are named in `unavailable` as `not_reported`, `invalid` or `withheld`.
+Text must be valid UTF-8 and pass the control-character and credential
+screen. Byte limits are 1,024 for the title and each ref, 100 for the login
+and 250 for each repository. Author IDs are decoded whole numbers from 1
+through 2^53. The description is capped at 32 KiB.
+
+The description write uses the recorder's five-second store window and the
+writer registration of the end record's write, which always comes first in
+the same invocation. A maintenance writer gate that is closed when the
+delivery starts therefore stops it quietly before or at the end record's
+write. A gate that closes after that write has registered the invocation
+does not stop the description write in the same invocation; the update
+waits for registered writers. A throttled or timed-out read-back of an existing
+description retries quietly; if that never clears, the message reaches the
+dead-letter queue without an Error, as for the end record. A failed or
+stalled write, or any other read-back failure, emits one Error and retries
+the delivery. An invalid or oversized stored description or an encoding
+failure emits one Error and is acknowledged. Each of these Errors names the
+description and the failed step in `operation`, for example
+`save_review_description/put_record`. On redelivery, the recorder validates
+the existing end record before retrying the description. The recorder
+considers attributed Prepare successes oldest first and saves the first
+valid description, so a valid success in a later redrive attempt is saved
+after an earlier malformed one. If none is valid and at least one is
+malformed, the delivery emits one `validate_review_description` Error and is
+acknowledged after the end record is saved.
+
+The ECS capacity fallback produces no description, which the loader derives
+as `not_reported`. Synthetic fixtures have no description. Failed, stopped
+or skipped preparation produces none. A Prepare retry that replays an
+already committed preparation, for example after the first attempt's
+response was lost, reads nothing from GitHub and returns no description. A
+run prepared by an earlier release also has none. Missing, unreadable or
+truncated Lambda output cannot establish a description. Resume generations
+use the original run's description. Offline diagnostics reads the downloaded
+description alongside the original manifest and reports a gap if their size
+and digest binding fails.
+
 ### Delivery, recovery and operations
 
-Both records use conditional S3 creates. The first valid body wins.
+Recorder records use conditional S3 creates. The first valid body wins.
 Redelivery accepts a stored record only after the strict reader validates
 it. For an execution end, the reader establishes the schema, identity, stop
 instant and attempt order, and the lineage and screening of every fact the
@@ -1405,6 +1461,8 @@ The estimate assumes small SQS messages and no redelivery, idle polls or
 free-tier credits. S3 object retention is additional. Preparation fallback,
 additional launches and retries increase request and compute costs. Failure
 logs incur ingestion and seven-day storage charges.
+An eligible review description adds one S3 PUT in the same recorder
+invocation and writer registration.
 [Lambda pricing](https://aws.amazon.com/lambda/pricing/) ·
 [S3 pricing](https://aws.amazon.com/s3/pricing/) ·
 [SQS pricing](https://aws.amazon.com/sqs/pricing/) ·

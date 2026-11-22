@@ -1,5 +1,8 @@
 // Read-only, offline operator report from a downloaded runs/<run-id> S3 tree.
-// Never prints native text, prompts, invocation arguments or credential material.
+// Never prints native text, prompts or invocation arguments. It prints the
+// pull request title, author, branch and repository names from
+// review-description.json, which the recorder credential-screens before
+// writing; this script applies no credential screen to any record.
 import { readFileSync, opendirSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, relative, dirname, basename, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -43,6 +46,37 @@ function runExecution(arn, run, generation) {
 const stopTimes = ['created_at','pull_started_at','pull_stopped_at','started_at','stopping_at','stopped_at'];
 const stopFacts = ['stop_code','exit_code','stopped_reason','container_reason',...stopTimes];
 const endFacts = ['execution_name','state_machine_arn','started_at','stopped_at','error','cause','redrive_count','admission_outcome','history','tasks','control_states'];
+const descriptionPath = 'review-description.json';
+const descriptionTextLimits = {title:1024,author_login:100,head_ref:1024,base_ref:1024,head_repository:250,base_repository:250};
+const descriptionFields = [...Object.keys(descriptionTextLimits),'author_id'];
+const descriptionReasons = new Set(['not_reported','invalid','withheld']);
+
+function reviewDescription(obj) {
+  const observed=timestamp(obj?.observed_at), ref=obj?.run_manifest, missing=obj?.unavailable;
+  if(obj?.schema_version!=='review-description.v1' || obj.source!=='github_preparation' ||
+    !observed?.endsWith('Z') || !Number.isFinite(Date.parse(observed)) || ref?.path!=='run-manifest.json' ||
+    !Number.isSafeInteger(ref.size_bytes) || ref.size_bytes<=0 || !sha256Digest(ref.sha256) ||
+    !missing || typeof missing!=='object' || Array.isArray(missing) ||
+    Object.keys(missing).some(key=>!descriptionFields.includes(key))) return undefined;
+
+  const result={path:descriptionPath,schema_version:obj.schema_version,source:obj.source,observed_at:observed,
+    run_manifest:{path:ref.path,size_bytes:ref.size_bytes,sha256:ref.sha256},unavailable:{}};
+  for(const field of descriptionFields) {
+    if(!Object.hasOwn(obj,field)) {
+      if(!descriptionReasons.has(missing[field])) return undefined;
+      result.unavailable[field]=missing[field];
+      continue;
+    }
+    if(Object.hasOwn(missing,field)) return undefined;
+    const value=obj[field];
+    if(field==='author_id') {
+      if(!Number.isInteger(value) || value<=0 || value>2**53) return undefined;
+    } else if(typeof value!=='string' || Buffer.byteLength(value)>descriptionTextLimits[field] ||
+      /\p{Cc}|\p{Cs}/u.test(value)) return undefined;
+    result[field]=value;
+  }
+  return result;
+}
 
 function stopReport(path, obj) {
   const v1=obj?.version==='ecs-stopped.v1', full=obj?.schema_version==='ecs-stop-report.v1';
@@ -311,6 +345,20 @@ export function inspectRun(directory) {
       const statusFile=/^status\/(history|join)\/[a-z0-9]{16}\.json$/.exec(canonicalPath);
       const stopFile=/^ecs-stop(ped|-reports)\/[a-f0-9]{64}\.json$/.test(canonicalPath);
       const endFile=/^execution-end\/(0|[1-9]\d*)-(0|[1-9]\d*)\.json$/.exec(canonicalPath);
+      if(!stopPrefix && canonicalPath===descriptionPath) {
+        try {
+          const body=read(file,32*1024);
+          const description=reviewDescription(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body)));
+          if(!description) throw Error('Invalid review description');
+          const ref=description.run_manifest;
+          if(!manifestRun || manifestRun!==endRun) throw Error('Invalid run manifest identity');
+          checked(join(root,ref.path),ref.size_bytes,ref.sha256);
+          report.review_description=description;
+        } catch {
+          report.gaps.push({path,reason:'review description or its run manifest binding is invalid'});
+        }
+        continue;
+      }
       if(!stopFile && !endFile && !reconciliationFile && !statusFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
       try {
         const obj=JSON.parse(read(file,stopFile ? 16*1024 : 32*1024*1024,stopPrefix ? dir : root));

@@ -75,10 +75,9 @@ func invocation(mode string, cfg aws.Config, store artifacts.Store, table string
 		o.Retryer = retry.NewStandard(func(r *retry.StandardOptions) { r.MaxAttempts = 3; r.MaxBackoff = time.Second })
 	})
 	parameters := ssm.NewFromConfig(cfg)
-	return logctx.Lambda(maintenance.Wrap(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
-		ctx = maintenance.WithParent(ctx, input.Execution)
+	return logctx.Lambda(maintenance.Wrap(func(ctx context.Context, input preparationInput) (preparationResponse, error) {
 		check := trustedworkflow.Checker{API: workflows, Identity: input.Identity()}.Check
-		return handlePreparation(ctx, input, mode, "/tmp", store, check, func(root string) cloudstage.Host {
+		return preparationInvocation(ctx, input, mode, "/tmp", store, check, func(root string) cloudstage.Host {
 			return cloudstage.Host{PrepareRoot: root, CapacityCheck: cloudstage.IsStorageExhausted, TokenRunner: func(token string) prepare.Runner { return scopedRunner(token, root, githubcli.Run) }, Mint: func(ctx context.Context, owner, repo string, _ bool) (string, error) {
 				return mintGitHubToken(ctx, parameters, owner, repo)
 			}}

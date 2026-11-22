@@ -114,11 +114,15 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 	}
 	cancel()
 	redrive := *record.RedriveCount
-	return id, r.save(ctx, ExecutionEndKey(id.run, id.generation, redrive), MaxExecutionEndBytes, record, func(body []byte) bool {
+	saved := r.save(ctx, ExecutionEndKey(id.run, id.generation, redrive), MaxExecutionEndBytes, record, func(body []byte) bool {
 		first, err := DecodeExecutionEnd(body, id.run, id.generation, redrive)
 		return err == nil && first.ExecutionARN == e.Execution && first.Status == e.Status &&
 			first.StoppedAt != nil && first.StoppedAt.UnixMilli() == e.StopMillis
 	})
+	if saved != (outcome{}) {
+		return id, saved
+	}
+	return id, r.saveDescription(ctx, e.Machine, id, history)
 }
 
 // Older webhooks name the execution github-<delivery hash> and use its

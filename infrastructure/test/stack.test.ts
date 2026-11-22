@@ -6660,6 +6660,144 @@ test("preparation Lambda and capacity fallback share original identity and budge
   }
 });
 
+test("every Prepare discards the Lambda response before the report and Map", async () => {
+  const machines = [
+    ...Object.values(boundMachines(synth())),
+    canaryMachine(synthCanary()),
+  ];
+  expect(machines).toHaveLength(3);
+  const payload = {
+    run_id: "abcdefghijklmnop",
+    stage: "prepare",
+    status: "recorded",
+    classification: "success",
+  };
+  // The Go runtime HTML-escapes each of these characters as six bytes.
+  const maximum = {
+    ...payload,
+    review_description: {
+      schema_version: "review-description.v1",
+      source: "github_preparation",
+      observed_at: "2026-11-22T12:00:00Z",
+      run_manifest: {
+        path: "run-manifest.json",
+        size_bytes: 700,
+        sha256: "a".repeat(64),
+      },
+      title: "<".repeat(1024),
+      author_id: 2 ** 53,
+      author_login: "&".repeat(100),
+      head_ref: ">".repeat(1024),
+      base_ref: ">".repeat(1024),
+      head_repository: "<".repeat(250),
+      base_repository: "<".repeat(250),
+      unavailable: {},
+    },
+  };
+  const provider = {
+    provider: "codex",
+    provider_attempt_id: "pppppppppppppppp",
+  };
+  const input = {
+    run_id: payload.run_id,
+    repository: "acme/widget",
+    bucket: "review-artifacts",
+    pull_number: 7,
+    normalization_attempt_id: "nnnnnnnnnnnnnnnn",
+    providers: [provider],
+    padding: "x".repeat(255 * 1024),
+  };
+  const encoded = JSON.stringify(input);
+  expect(Buffer.byteLength(encoded)).toBeLessThan(256 * 1024);
+  const context = {
+    Execution: { Id: EXECUTION, StartTime: "2026-11-22T12:00:00Z" },
+    Task: { Token: "token" },
+    Map: { Item: { Value: provider } },
+  };
+  const compare = (left: unknown, right: unknown) =>
+    expect(JSON.stringify(left)).toBe(JSON.stringify(right));
+  for (const { States: states } of machines) {
+    const name = Object.keys(states).find((key) =>
+      key.endsWith("MachinePrepare"),
+    )!;
+    const prepare = states[name];
+    expect(prepare).toBeDefined();
+    for (const field of [
+      "Assign",
+      "ResultSelector",
+      "ResultPath",
+      "OutputPath",
+    ])
+      expect(prepare[field]).toBeUndefined();
+
+    const env = (Payload: unknown) => ({ Payload, StatusCode: 200 });
+    const bareInput = await evaluateField(prepare.Output, {
+      context,
+      input,
+      result: env(payload),
+    });
+    const enrichedInput = await evaluateField(prepare.Output, {
+      context,
+      input,
+      result: env(maximum),
+    });
+    compare(bareInput, input);
+    compare(enrichedInput, input);
+    const capacity = prepare.Catch.find((c: any) =>
+      c.ErrorEquals.includes("PrepareCapacity"),
+    );
+    compare(
+      await evaluateField(capacity.Output, {
+        context,
+        input,
+        errorOutput: { Error: "PrepareCapacity" },
+      }),
+      input,
+    );
+    const fallback = states[capacity.Next];
+    compare(
+      await evaluateField(fallback.Output, {
+        context,
+        input,
+        result: { Tasks: [{ TaskArn: "fixture" }] },
+      }),
+      input,
+    );
+    expect(fallback.Next).toBe(prepare.Next);
+
+    const next = states[prepare.Next];
+    let map = next;
+    let bareMapInput = bareInput;
+    let enrichedMapInput = enrichedInput;
+    if (next.Type === "Task") {
+      expect(prepare.Next).toBe(name.replace(/Prepare$/, "ReportPrepared"));
+      compare(
+        await evaluateField(next.Arguments, { context, input: bareInput }),
+        await evaluateField(next.Arguments, { context, input: enrichedInput }),
+      );
+      bareMapInput = await evaluateField(next.Output, {
+        context,
+        input: bareInput,
+      });
+      enrichedMapInput = await evaluateField(next.Output, {
+        context,
+        input: enrichedInput,
+      });
+      map = states[next.Next];
+    }
+    expect(map.Type).toBe("Map");
+    compare(bareMapInput, input);
+    compare(enrichedMapInput, input);
+    for (const field of ["Items", "ItemSelector"]) {
+      expect(map[field]).toBeDefined();
+      compare(
+        await evaluateField(map[field], { context, input: bareMapInput }),
+        await evaluateField(map[field], { context, input: enrichedMapInput }),
+      );
+    }
+  }
+});
+
 test("preparation Lambda reuses trusted digest with no VPC, database or provider authority", () => {
   const template = synth();
   const functions = template.findResources("AWS::Lambda::Function");
