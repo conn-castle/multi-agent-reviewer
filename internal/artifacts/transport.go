@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log/slog"
 	"net/http/httptrace"
 	"sync"
 	"time"
@@ -181,4 +182,16 @@ func transportAttrs(ctx context.Context) []any {
 		attrs = append(attrs, "upload_attempt", attempt)
 	}
 	return attrs
+}
+
+// transportSummary is transportAttrs without the per-phase detail.
+func transportSummary(ctx context.Context) slog.Attr {
+	attrs := transportAttrs(ctx)
+	summary := make([]any, 0, len(attrs))
+	for i := 0; i+1 < len(attrs); i += 2 {
+		if attrs[i] != "s3_phases" {
+			summary = append(summary, attrs[i], attrs[i+1])
+		}
+	}
+	return slog.Group("", summary...)
 }

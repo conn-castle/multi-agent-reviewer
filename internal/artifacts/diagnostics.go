@@ -108,6 +108,7 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 		err = errors.Join(err, context.Cause(ctx))
 	}
 	failure := newServiceFailure(service, operation, key, err)
+	failure.summary = transportSummary(ctx)
 	d := failure.diagnostic
 	level := slog.LevelError
 	if IsNotFound(err) {
@@ -246,6 +247,7 @@ type storageError struct {
 	cause      error
 	causes     []string
 	diagnostic ServiceDiagnostic
+	summary    slog.Attr
 }
 
 func (e *storageError) Error() string     { return e.message }
@@ -271,6 +273,17 @@ func ServiceDetails(err error) (ServiceDiagnostic, bool) {
 		return e.diagnostic, true
 	}
 	return ServiceDiagnostic{}, false
+}
+
+// ServiceTransportSummary returns the S3 request summary of a service
+// failure, for callers that log the outcome at their own boundary: elapsed
+// time, last phase, requests written, connection reuse and deadline cause.
+func ServiceTransportSummary(err error) slog.Attr {
+	var e *storageError
+	if errors.As(err, &e) && e != nil {
+		return e.summary
+	}
+	return slog.Attr{}
 }
 
 // IsNotFound reports only an authoritative S3 not-found response. In

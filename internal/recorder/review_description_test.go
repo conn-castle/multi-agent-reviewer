@@ -251,8 +251,8 @@ func TestRecorderDescriptionStallAndRedelivery(t *testing.T) {
 	if len(first) == 0 || f.writes != 1 || f.objects[descriptionKey] != nil {
 		t.Fatal("stalled description must leave the end record committed")
 	}
-	assertLog(t, logs, "save_review_description/put_record")
-	t.Logf("stalled description Error uses %d bytes", logs.Len())
+	assertDeliveryLog(t, logs, "save_review_description/put_record", true)
+	t.Logf("stalled description Warning uses %d bytes", logs.Len())
 
 	logs.Reset()
 	f.operations = nil

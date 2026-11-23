@@ -1255,14 +1255,20 @@ over a size bound is refused and leaves a gap for that record.
 
 A successful delivery produces zero application and platform log bytes.
 Conflicting or invalid stored records produce an Error and are acknowledged.
-Failed or uncertain writes produce one `review_recorder_failed` Error per
-attempt and keep the message retryable, as do unexpected AWS errors. The
-recorder quietly retries a closed maintenance writer gate, a throttled,
-timed-out or unavailable AWS read, a missing execution, and a history that
-may still be lagging behind its terminal event. A delivery that keeps retrying
-eventually reaches the dead-letter queue after the receive limit. The recorder
-uses the same seven-day log retention as the application's review status
-function.
+The recorder retries a failed write within the five-second record I/O bound; a
+write that stalls for the whole bound is redelivered by the queue. A delivery
+returned to the queue after a failure logs `review_recorder_failed` with
+bounded, screened cause fields and, for a failed S3 write, a summary of its
+request phases. It is an Error on the final receive, when the receive count is
+unknown, or when S3 answered with a 4xx refusal that is not a timeout, throttle
+or conflict (such as access denied); every other failure, including one with no
+response, is a Warning. The recorder quietly retries a closed maintenance
+writer gate, a throttled, timed-out or unavailable AWS read, a missing
+execution, and a history that may still be lagging behind its terminal event,
+and logs these at Error only on the final receive. A delivery that keeps
+retrying eventually reaches the dead-letter queue after the receive limit. The
+recorder uses the same seven-day log retention as the application's review
+status function.
 
 During an update, a leftover recorder registration can hold the drain for at
 most about four minutes after the gate closes. If a lost registration

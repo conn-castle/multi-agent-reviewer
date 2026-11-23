@@ -129,6 +129,13 @@ test.each([false, true])(
         ApplicationLogLevel: "DEBUG",
         SystemLogLevel: "WARN",
       },
+      Environment: {
+        Variables: {
+          MAR_RECORDER_MAX_RECEIVE_COUNT: String(
+            queue.Properties.RedrivePolicy.maxReceiveCount,
+          ),
+        },
+      },
       MemorySize: 512,
       Timeout: 120,
     });

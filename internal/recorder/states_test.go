@@ -252,7 +252,7 @@ func TestRecorderExecutionEndRefusalsAndRetries(t *testing.T) {
 			}
 			tc.setup(t, f, desc)
 			invoke(t, h, endEvent(t, review, executionARN, "SUCCEEDED"), time.Now().Add(time.Minute), tc.retry)
-			assertLog(t, logs, tc.operation)
+			assertDeliveryLog(t, logs, tc.operation, tc.retry)
 			if f.writes != 0 || slices.Contains(f.operations, "register") {
 				t.Fatalf("incomplete or invalid evidence reached the writer: %v", f.operations)
 			}
@@ -333,7 +333,7 @@ func TestRecorderQuietTransientDescriptionFailures(t *testing.T) {
 			h, f, logs := startHandler(t)
 			f.describe = func(int) (int, string) { return tc.status, fmt.Sprintf(`{"__type":%q}`, tc.code) }
 			invoke(t, h, endEvent(t, review, executionARN, "SUCCEEDED"), time.Now().Add(time.Minute), true)
-			assertLog(t, logs, tc.operation)
+			assertDeliveryLog(t, logs, tc.operation, true)
 			if f.descriptions != tc.attempts || f.pages != 0 || f.writes != 0 {
 				t.Fatalf("unexpected operations: %v", f.operations)
 			}

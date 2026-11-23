@@ -27,10 +27,11 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
     enforceSSL: true,
     removalPolicy: cdk.RemovalPolicy.RETAIN,
   });
+  const maxReceiveCount = 40;
   const queue = new sqs.Queue(scope, "ReviewRecorderQueue", {
     visibilityTimeout: cdk.Duration.minutes(15),
     retentionPeriod: cdk.Duration.days(7),
-    deadLetterQueue: { queue: dlq, maxReceiveCount: 40 },
+    deadLetterQueue: { queue: dlq, maxReceiveCount },
     encryption: sqs.QueueEncryption.SQS_MANAGED,
     enforceSSL: true,
     removalPolicy: cdk.RemovalPolicy.RETAIN,
@@ -139,6 +140,7 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
       MAR_CLUSTER_ARN: props.clusterArn,
       MAR_LIFECYCLE_TABLE: props.lifecycleTable,
       MAR_RECORDER_QUEUE_ARN: queue.queueArn,
+      MAR_RECORDER_MAX_RECEIVE_COUNT: String(maxReceiveCount),
       MAR_RECORDER_NAMESPACE: scope.toJsonString({
         machines: props.machines.map((machine) => machine.stateMachineArn),
         families: props.families,

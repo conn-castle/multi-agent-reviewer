@@ -101,7 +101,7 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 	switch {
 	case errors.Is(err, errTerminalPending):
 		// History can lag the event. The queue's receive limit bounds the wait.
-		return id, outcome{retry: true}
+		return id, wait("derive_execution_end", nil)
 	case errors.Is(err, errTerminalContradiction):
 		return id, refused("validate_history", "history ended at or after the stop time without the event's terminal event")
 	case errors.Is(err, errHistoryContradiction):
@@ -140,7 +140,7 @@ func (r *recorder) describe(ctx context.Context, e terminal) (*sfn.DescribeExecu
 	var absent *types.ExecutionDoesNotExist
 	switch {
 	case errors.As(err, &absent):
-		return nil, outcome{retry: true}
+		return nil, wait("describe_execution", err)
 	case err != nil:
 		return nil, readFailure("describe_execution", err)
 	case aws.ToString(ex.ExecutionArn) != e.Execution || aws.ToString(ex.StateMachineArn) != e.Machine:

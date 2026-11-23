@@ -8,17 +8,19 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"io"
 	"os"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
 // Client is the narrow AWS SDK v2 surface used by the store.
@@ -35,12 +37,10 @@ type listClient interface {
 }
 
 // S3 is the production Store. PutImmutable makes one conditional request;
-// replay-safe callers can opt into verified recovery with PutVerified.
+// replay-safe callers can opt into PutImmutableWithRetry or PutVerified.
 type S3 struct {
 	Client Client
 }
-
-var putRetryer = aws.NopRetryer{}
 
 // LoadDefault constructs an S3 store from the standard AWS configuration chain.
 // A non-empty Region is required.
@@ -71,6 +71,49 @@ func (s *S3) HeadBucket(ctx context.Context, bucket string) error {
 }
 
 func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error {
+	return s.putImmutable(ctx, bucket, key, body, size, sha256hex, contentType, nil)
+}
+
+// PutImmutableWithRetry uses the S3 client's retry policy and also retries
+// conditional conflicts, all within ctx. The caller must be able to reconcile
+// ErrAlreadyExists because an earlier attempt may have created the object.
+// When ctx ends the retries, the failure keeps the last S3 response.
+func (s *S3) PutImmutableWithRetry(ctx context.Context, bucket, key string, body io.ReadSeeker, size int64, sha256hex, contentType string) error {
+	return s.putImmutable(ctx, bucket, key, body, size, sha256hex, contentType, &lastResponse{})
+}
+
+// lastResponse runs below the SDK retry loop and keeps the last attempt
+// failure that carried an S3 response. When ctx ends during the backoff or a
+// later attempt, the SDK returns only the cancellation.
+type lastResponse struct{ err error }
+
+func (l *lastResponse) configure(o *s3.Options) {
+	o.Retryer = retry.AddWithErrorCodes(o.Retryer, "ConditionalRequestConflict")
+	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+		return stack.Finalize.Insert(l, "Retry", middleware.After)
+	})
+}
+
+func (*lastResponse) ID() string { return "MARLastResponse" }
+
+func (l *lastResponse) HandleFinalize(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+	out, metadata, err := next.HandleFinalize(ctx, in)
+	if hasResponse(err) {
+		l.err = err
+	}
+	return out, metadata, err
+}
+
+// hasResponse reports a real HTTP status. The SDK reports a request that got
+// no response with status 0.
+func hasResponse(err error) bool {
+	var response interface{ HTTPStatusCode() int }
+	return errors.As(err, &response) && response.HTTPStatusCode() >= 100 && response.HTTPStatusCode() <= 599
+}
+
+// putImmutable makes one conditional request, or uses the client's retry
+// policy when last is set.
+func (s *S3) putImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string, last *lastResponse) error {
 	if err := validatePut(bucket, key, size, sha256hex, contentType); err != nil {
 		return err
 	}
@@ -80,6 +123,10 @@ func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reade
 	raw, err := hex.DecodeString(sha256hex)
 	if err != nil || len(raw) != sha256.Size {
 		return failure.New(fmt.Sprintf("S3 upload of %s failed", key))
+	}
+	configure := func(o *s3.Options) { o.Retryer = aws.NopRetryer{} }
+	if last != nil {
+		configure = last.configure
 	}
 	ctx, observe := observeS3(ctx)
 	_, err = s.Client.PutObject(ctx, &s3.PutObjectInput{
@@ -91,18 +138,21 @@ func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reade
 		ChecksumSHA256:       aws.String(base64.StdEncoding.EncodeToString(raw)),
 		ServerSideEncryption: types.ServerSideEncryptionAes256,
 		IfNoneMatch:          aws.String("*"),
-	}, observe, func(o *s3.Options) {
-		o.Retryer = putRetryer
-	})
+	}, observe, configure)
 	if err != nil {
 		if ctx.Err() == nil && isPreconditionFailure(err) {
 			return failure.Wrap(fmt.Sprintf("S3 object %s already exists", key), ErrAlreadyExists)
+		}
+		if last != nil && last.err != nil && ctx.Err() != nil && !hasResponse(err) {
+			err = errors.Join(&smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: last.err}, err)
 		}
 		var apiErr smithy.APIError
 		if ctx.Err() == nil && errors.As(err, &apiErr) && apiErr.ErrorCode() == "ConditionalRequestConflict" {
 			// A normal race outcome, so not logged here; it keeps its service
 			// metadata so callers can classify and diagnose the retryable 409.
-			return newServiceFailure("S3", "PutObject", key, fmt.Errorf("%w: %w", ErrConditionalConflict, err))
+			conflict := newServiceFailure("S3", "PutObject", key, fmt.Errorf("%w: %w", ErrConditionalConflict, err))
+			conflict.summary = transportSummary(ctx)
+			return conflict
 		}
 		return storageFailure(ctx, "PutObject", key, err)
 	}

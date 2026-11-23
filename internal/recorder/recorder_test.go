@@ -9,9 +9,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"path"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,28 +24,30 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ecs/types"
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 const (
-	account       = "123456789012"
-	region        = "us-east-1"
-	arnBase       = "arn:aws:"
-	regionAccount = region + ":" + account
-	cluster       = arnBase + "ecs:" + regionAccount + ":cluster/review"
-	taskPrefix    = arnBase + "ecs:" + regionAccount + ":task/review/"
-	familyPrefix  = arnBase + "ecs:" + regionAccount + ":task-definition/"
-	statePrefix   = arnBase + "states:" + regionAccount
-	testQueue     = arnBase + "sqs:" + regionAccount + ":review-recorder"
-	testBucket    = "test-artifacts"
-	review        = "ReviewMachine49B6703C-j2EExb6HMc0p"
-	fixture       = "FixtureMachine-123"
-	canary        = "ResumeCanaryMachine-456"
-	runID         = "abcdefghijklmnop"
-	executionARN  = statePrefix + ":execution:" + review + ":" + runID
-	task          = taskPrefix + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	testMessageID = "receive-1"
+	account         = "123456789012"
+	region          = "us-east-1"
+	arnBase         = "arn:aws:"
+	regionAccount   = region + ":" + account
+	cluster         = arnBase + "ecs:" + regionAccount + ":cluster/review"
+	taskPrefix      = arnBase + "ecs:" + regionAccount + ":task/review/"
+	familyPrefix    = arnBase + "ecs:" + regionAccount + ":task-definition/"
+	statePrefix     = arnBase + "states:" + regionAccount
+	testQueue       = arnBase + "sqs:" + regionAccount + ":review-recorder"
+	testBucket      = "test-artifacts"
+	review          = "ReviewMachine49B6703C-j2EExb6HMc0p"
+	fixture         = "FixtureMachine-123"
+	canary          = "ResumeCanaryMachine-456"
+	runID           = "abcdefghijklmnop"
+	executionARN    = statePrefix + ":execution:" + review + ":" + runID
+	task            = taskPrefix + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testMessageID   = "receive-1"
+	testMaxReceives = 7
 )
 
 var testFamilies = map[string]uint8{
@@ -74,6 +79,8 @@ type awsTransport struct {
 	operations                                 []string
 	objectPuts                                 []string
 	writes                                     int
+	putFault                                   func(*http.Request) (*http.Response, error)
+	losePutResponse                            bool
 	objects                                    map[string][]byte
 	describe                                   func(int) (int, string)
 	history                                    func(int) *http.Response
@@ -197,6 +204,11 @@ func (f *awsTransport) object(req *http.Request) (*http.Response, error) {
 			<-req.Context().Done()
 			return nil, req.Context().Err()
 		}
+		if f.putFault != nil {
+			if resp, err := f.putFault(req); resp != nil || err != nil {
+				return resp, err
+			}
+		}
 		if f.raceBody != "" {
 			f.objects[key] = []byte(f.raceBody)
 			f.raceBody = ""
@@ -212,6 +224,9 @@ func (f *awsTransport) object(req *http.Request) (*http.Response, error) {
 		}
 		f.writes++
 		f.objects[key] = body
+		if f.losePutResponse {
+			return nil, io.ErrUnexpectedEOF
+		}
 		if f.uncertainPut {
 			<-req.Context().Done()
 			return nil, context.DeadlineExceeded
@@ -257,7 +272,7 @@ func startHandler(t *testing.T) (lambda.Handler, *awsTransport, *bytes.Buffer) {
 	f := &awsTransport{t: t, open: true, objects: map[string][]byte{}}
 	env := map[string]string{
 		"MAR_BUCKET": testBucket, "MAR_CLUSTER_ARN": cluster, "MAR_RECORDER_QUEUE_ARN": testQueue,
-		"MAR_LIFECYCLE_TABLE": "test-table",
+		"MAR_LIFECYCLE_TABLE": "test-table", "MAR_RECORDER_MAX_RECEIVE_COUNT": strconv.Itoa(testMaxReceives),
 		"MAR_RECORDER_NAMESPACE": string(jsonBytes(t, map[string]any{
 			"machines": []string{machineARN(review), machineARN(fixture), machineARN(canary)},
 			"families": testFamilies,
@@ -279,12 +294,23 @@ func startHandler(t *testing.T) (lambda.Handler, *awsTransport, *bytes.Buffer) {
 
 func invoke(t *testing.T, h lambda.Handler, body string, deadline time.Time, retry bool) {
 	t.Helper()
+	invokeAtReceive(t, h, body, deadline, 3, retry)
+}
+
+// invokeAtReceive sends the message with receiveCount as its receive count,
+// or without the attribute when receiveCount is negative.
+func invokeAtReceive(t *testing.T, h lambda.Handler, body string, deadline time.Time, receiveCount int, retry bool) {
+	t.Helper()
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	ctx = lambdacontext.NewContext(ctx, &lambdacontext.LambdaContext{AwsRequestID: "lambda-attempt"})
+	attributes := map[string]string{}
+	if receiveCount >= 0 {
+		attributes["ApproximateReceiveCount"] = strconv.Itoa(receiveCount)
+	}
 	batch := events.SQSEvent{Records: []events.SQSMessage{{
 		MessageId: testMessageID, EventSource: "aws:sqs", EventSourceARN: testQueue,
-		Attributes: map[string]string{"ApproximateReceiveCount": "3"}, Body: body,
+		Attributes: attributes, Body: body,
 	}}}
 	out, err := h.Invoke(ctx, jsonBytes(t, batch))
 	if err != nil {
@@ -301,19 +327,42 @@ func invoke(t *testing.T, h lambda.Handler, body string, deadline time.Time, ret
 
 func assertLog(t *testing.T, logs *bytes.Buffer, operation string) {
 	t.Helper()
+	assertDeliveryLog(t, logs, operation, false)
+}
+
+func assertDeliveryLog(t *testing.T, logs *bytes.Buffer, operation string, retry bool) map[string]any {
+	t.Helper()
 	if operation == "" {
 		if logs.Len() != 0 {
 			t.Fatalf("expected zero application bytes, got %s", logs.String())
 		}
-		return
+		return nil
 	}
+	level := "ERROR"
+	if retry {
+		level = "WARN"
+	}
+	return assertFailureLog(t, logs, operation, level, 3)
+}
+
+// maxFailureLine bounds a review_recorder_failed line, which the queue can
+// repeat for every delivery of a message.
+const maxFailureLine = 1024
+
+// assertFailureLog wants one bounded line. A negative receiveCount wants no
+// receive_count field.
+func assertFailureLog(t *testing.T, logs *bytes.Buffer, operation, level string, receiveCount int) map[string]any {
+	t.Helper()
 	var entry map[string]any
-	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil || logs.Len() > 768 ||
-		entry["level"] != "ERROR" || entry["msg"] != "review_recorder_failed" ||
-		entry["operation"] != operation || entry["receive_count"] != float64(3) ||
+	err := json.Unmarshal(logs.Bytes(), &entry)
+	count, counted := entry["receive_count"]
+	if err != nil || logs.Len() > maxFailureLine ||
+		entry["level"] != level || entry["msg"] != "review_recorder_failed" ||
+		entry["operation"] != operation || (receiveCount < 0 && counted) || (receiveCount >= 0 && count != float64(receiveCount)) ||
 		strings.Contains(logs.String(), "PRIVATE") {
-		t.Fatalf("wanted one bounded Error for %s, got %s (%v)", operation, logs.String(), err)
+		t.Fatalf("wanted one bounded %s for %s, got %s (%v)", level, operation, logs.String(), err)
 	}
+	return entry
 }
 
 func machineARN(name string) string { return statePrefix + ":stateMachine:" + name }
@@ -339,6 +388,265 @@ func ecsDetail(name, family, taskARN string) map[string]any {
 
 func stopEvent(t *testing.T, detail map[string]any) string {
 	return renderEvent(t, "aws.ecs", "ECS Task State Change", detail)
+}
+
+func TestRecorderRetriesConditionalPut(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		committed bool
+		end       bool
+	}{
+		{name: "connection lost before commit"},
+		{name: "connection lost after commit", committed: true},
+		{name: "retryable service error on execution end", end: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f, logs := startHandler(t)
+			body, key := stopEvent(t, ecsDetail(review, "native-review", task)), ReportKey(task)
+			if tc.end {
+				describes(t, f, description(t, review, executionARN, "SUCCEEDED", testInput()))
+				f.history = func(int) *http.Response {
+					return page(t, 0, timedEvent(1, 0, "ExecutionStarted", endStart),
+						timedEvent(2, 1, "ExecutionSucceeded", wireEndStop))
+				}
+				body, key = endEvent(t, review, executionARN, "SUCCEEDED"), firstEndKey
+			}
+			var attemptedBody []byte
+			f.losePutResponse = tc.committed
+			f.putFault = func(req *http.Request) (*http.Response, error) {
+				if tc.committed || len(f.objectPuts) != 1 {
+					return nil, nil
+				}
+				var err error
+				if attemptedBody, err = io.ReadAll(req.Body); err != nil {
+					t.Fatal(err)
+				}
+				if tc.end {
+					return putError(http.StatusServiceUnavailable, "SlowDown"), nil
+				}
+				return nil, syscall.ECONNRESET
+			}
+
+			invokeAtReceive(t, h, body, time.Now().Add(time.Minute), 1, false)
+			if !reflect.DeepEqual(f.objectPuts, []string{key, key}) || f.writes != 1 || len(f.objects) != 1 ||
+				len(f.objects[key]) == 0 || (!tc.committed && !bytes.Equal(attemptedBody, f.objects[key])) {
+				t.Fatalf("retry did not preserve the write: calls=%v writes=%d objects=%d", f.operations, f.writes, len(f.objects))
+			}
+			wantReads := 0
+			if tc.committed {
+				wantReads = 1
+			}
+			if got := strings.Count(strings.Join(f.operations, ","), "read-back"); got != wantReads {
+				t.Fatalf("unexpected compare read-back: %v", f.operations)
+			}
+			assertLog(t, logs, "")
+		})
+	}
+}
+
+func putError(status int, code string) *http.Response {
+	r := response(status, "<Error><Code>"+code+"</Code><Message>PRIVATE S3 response</Message></Error>")
+	r.Header.Set("x-amz-request-id", "test-request-id")
+	return r
+}
+
+func TestRecorderLogsFailedConditionalPut(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, transport, phase, level string
+		err                                 error
+		status, receiveCount, attempts      int
+		// first answers the first attempt with status and code, then fails
+		// later attempts with err.
+		first bool
+	}{
+		{name: "persistent service failure", code: "SlowDown", status: http.StatusServiceUnavailable,
+			transport: "service", phase: "first_response_byte", level: "WARN", receiveCount: testMaxReceives - 1, attempts: 2},
+		{name: "final service failure", code: "SlowDown", status: http.StatusServiceUnavailable,
+			transport: "service", phase: "first_response_byte", level: "ERROR", receiveCount: testMaxReceives, attempts: 2},
+		{name: "persistent connection failure", err: syscall.ECONNRESET,
+			transport: "connection_reset", phase: "request_written", level: "WARN", receiveCount: 1, attempts: 2},
+		{name: "unknown receive count", code: "SlowDown", status: http.StatusServiceUnavailable,
+			transport: "service", phase: "first_response_byte", level: "ERROR", receiveCount: -1, attempts: 2},
+		{name: "access denied", code: "AccessDenied", status: http.StatusForbidden,
+			transport: "service", phase: "first_response_byte", level: "ERROR", receiveCount: 1, attempts: 1},
+		{name: "validation refusal", code: "InvalidArgument", status: http.StatusBadRequest,
+			transport: "service", phase: "first_response_byte", level: "ERROR", receiveCount: 1, attempts: 1},
+		// The SDK classes these 400 codes as a timeout and a throttle.
+		{name: "request timeout code", code: "RequestTimeoutException", status: http.StatusBadRequest,
+			transport: "service", phase: "first_response_byte", level: "WARN", receiveCount: 1, attempts: 2},
+		{name: "throttle code", code: "RequestThrottled", status: http.StatusBadRequest,
+			transport: "service", phase: "first_response_byte", level: "WARN", receiveCount: 1, attempts: 2},
+		{name: "too many requests", code: "TooManyRequests", status: http.StatusTooManyRequests,
+			transport: "service", phase: "first_response_byte", level: "WARN", receiveCount: 1, attempts: 1},
+		{name: "cancelled send", err: context.Canceled,
+			transport: "cancelled", phase: "request_written", level: "WARN", receiveCount: 1, attempts: 2},
+		// The context is still live, so the earlier 503 is not joined in.
+		{name: "service failure then connection reset", code: "SlowDown", status: http.StatusServiceUnavailable, err: syscall.ECONNRESET, first: true,
+			transport: "connection_reset", phase: "request_written", level: "WARN", receiveCount: 1, attempts: 2},
+		// The SDK does not retry 501, and it is not a 4xx refusal either.
+		{name: "not implemented", code: "NotImplemented", status: http.StatusNotImplemented,
+			transport: "service", phase: "first_response_byte", level: "WARN", receiveCount: 1, attempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f, logs := startHandler(t)
+			f.putFault = func(req *http.Request) (*http.Response, error) {
+				trace := httptrace.ContextClientTrace(req.Context())
+				trace.GotConn(httptrace.GotConnInfo{Reused: true})
+				trace.WroteRequest(httptrace.WroteRequestInfo{})
+				if tc.err != nil && (!tc.first || len(f.objectPuts) > 1) {
+					return nil, fmt.Errorf("PRIVATE transport detail: %w", tc.err)
+				}
+				trace.GotFirstResponseByte()
+				return putError(tc.status, tc.code), nil
+			}
+			invokeAtReceive(t, h, stopEvent(t, ecsDetail(review, "native-review", task)), time.Now().Add(time.Minute), tc.receiveCount, true)
+			entry := assertFailureLog(t, logs, "put_record", tc.level, tc.receiveCount)
+			types, _ := entry["error_types"].([]any)
+			if len(types) == 0 || len(types) > 8 ||
+				entry["transport"] != tc.transport || entry["aws_service"] != "S3" || entry["aws_operation"] != "PutObject" ||
+				entry["s3_connection_reused"] != true || entry["s3_last_phase"] != tc.phase ||
+				entry["s3_requests_written"] != float64(tc.attempts) || entry["s3_phases"] != nil ||
+				entry["s3_elapsed_ms"] == nil || entry["deadline_cause"] != "none" {
+				t.Fatalf("unexpected failure line: %s", logs)
+			}
+			if tc.status != 0 && !tc.first {
+				if entry["error_code"] != tc.code || entry["service_request_id"] != "test-request-id" ||
+					entry["service_http_status"] != float64(tc.status) {
+					t.Fatalf("missing service response metadata: %s", logs)
+				}
+			} else if entry["error_code"] != nil || entry["service_request_id"] != nil || entry["service_http_status"] != nil {
+				t.Fatalf("logged metadata without a service response: %s", logs)
+			}
+			if len(f.objectPuts) != tc.attempts || f.writes != 0 {
+				t.Fatalf("PUT attempts=%d, want %d, writes=%d", len(f.objectPuts), tc.attempts, f.writes)
+			}
+			t.Log(strings.TrimSpace(logs.String()))
+		})
+	}
+}
+
+// A delivery the SDK gave up on because the work deadline ended keeps the last
+// S3 response with the deadline, not the SDK's status-0 placeholder for an
+// attempt that got no response.
+func TestRecorderLogsServiceResponseLostToDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		status     int
+		work       time.Duration
+		late       bool
+	}{
+		// Answering just before the deadline ends the backoff or the next attempt.
+		{name: "deadline during backoff", code: "SlowDown", status: http.StatusServiceUnavailable, work: time.Second, late: true},
+		// The backoff is under two seconds, so the second attempt always starts.
+		{name: "deadline during the second attempt", code: "SlowDown", status: http.StatusServiceUnavailable, work: 3 * time.Second},
+		// A retried 4xx that then ran out of time is not a refusal.
+		{name: "deadline after a retried 4xx", code: "RequestTimeout", status: http.StatusBadRequest, work: 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f, logs := startHandler(t)
+			f.putFault = func(req *http.Request) (*http.Response, error) {
+				if len(f.objectPuts) > 1 {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				if tc.late {
+					deadline, _ := req.Context().Deadline()
+					time.Sleep(time.Until(deadline) - 50*time.Millisecond)
+				}
+				return putError(tc.status, tc.code), nil
+			}
+			invoke(t, h, stopEvent(t, ecsDetail(review, "native-review", task)), time.Now().Add(workReserve+tc.work), true)
+			entry := assertDeliveryLog(t, logs, "put_record", true)
+			if entry["error_code"] != tc.code || entry["service_http_status"] != float64(tc.status) ||
+				entry["service_request_id"] != "test-request-id" || entry["aws_service"] != "S3" ||
+				entry["transport"] != "timeout" || entry["deadline_cause"] != "caller_deadline" {
+				t.Fatalf("deadline failure lost the S3 response: %s", logs)
+			}
+			if !tc.late && len(f.objectPuts) != 2 {
+				t.Fatalf("second attempt did not run: %v", f.objectPuts)
+			}
+		})
+	}
+}
+
+// The line stays bounded whatever lengths a dependency's codes, request IDs
+// and error chain have.
+func TestRecorderFailureLineIsBounded(t *testing.T) {
+	h, f, logs := startHandler(t)
+	f.putFault = func(req *http.Request) (*http.Response, error) {
+		trace := httptrace.ContextClientTrace(req.Context())
+		for range 20 {
+			trace.GetConn("")
+			trace.DNSStart(httptrace.DNSStartInfo{})
+			trace.ConnectStart("", "")
+			trace.TLSHandshakeStart()
+		}
+		r := putError(http.StatusServiceUnavailable, strings.Repeat("C", 100))
+		r.Header.Set("x-amz-request-id", strings.Repeat("R", 128))
+		return r, nil
+	}
+	invoke(t, h, stopEvent(t, ecsDetail(review, "native-review", task)), time.Now().Add(time.Minute), true)
+	entry := assertDeliveryLog(t, logs, "put_record", true)
+	types, _ := entry["error_types"].([]any)
+	if entry["error_code"] != nil || entry["service_request_id"] != nil || len(types) == 0 || len(types) > maxLoggedTypes ||
+		entry["s3_phases"] != nil || entry["service_http_status"] != float64(http.StatusServiceUnavailable) {
+		t.Fatalf("unbounded failure line: %s", logs)
+	}
+	t.Logf("failure line uses %d bytes", logs.Len())
+}
+
+// Quiet retries stay silent until the final receive, which can move the
+// message to the dead-letter queue. An unknown receive count may be final.
+func TestRecorderLogsQuietRetryOnFinalReceive(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		receiveCount    int
+		end             bool
+		operation, code string
+		silent          bool
+	}{
+		{name: "closed writer gate before the final receive", receiveCount: testMaxReceives - 1, silent: true},
+		{name: "closed writer gate on the final receive", receiveCount: testMaxReceives, operation: "read_writer_gate"},
+		{name: "closed writer gate with an unknown receive count", receiveCount: -1, operation: "read_writer_gate"},
+		{name: "throttled description on the final receive", receiveCount: testMaxReceives, end: true,
+			operation: "describe_execution", code: "ThrottlingException"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f, logs := startHandler(t)
+			body := stopEvent(t, ecsDetail(review, "native-review", task))
+			if tc.end {
+				f.describe = func(int) (int, string) { return 400, `{"__type":"ThrottlingException"}` }
+				body = endEvent(t, review, executionARN, "SUCCEEDED")
+			} else {
+				f.open = false
+			}
+			invokeAtReceive(t, h, body, time.Now().Add(time.Minute), tc.receiveCount, true)
+			if tc.silent {
+				assertLog(t, logs, "")
+				return
+			}
+			entry := assertFailureLog(t, logs, tc.operation, "ERROR", tc.receiveCount)
+			if entry["error_code"] != nilIfEmpty(tc.code) {
+				t.Fatalf("unexpected cause on the final quiet retry: %s", logs)
+			}
+		})
+	}
+}
+
+func nilIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// A cancelled S3 request got no response, so it is never a refusal, although
+// the SDK does not retry it.
+func TestCancelledS3RequestIsNotARefusal(t *testing.T) {
+	err := &smithy.OperationError{ServiceID: "S3", OperationName: "PutObject", Err: &smithy.CanceledError{Err: context.Canceled}}
+	if s3Refusal(err, logctx.CauseOf(err)) {
+		t.Fatal("cancelled request counted as a refusal")
+	}
 }
 
 func TestRecorderMaintenance(t *testing.T) {
@@ -374,7 +682,13 @@ func TestRecorderMaintenance(t *testing.T) {
 			if f.notBefore != "" && f.notBefore != fmt.Sprint(deadline.Add(2*time.Minute).Unix()) {
 				t.Fatalf("registration retirement=%s, want %s", f.notBefore, deadline.Add(2*time.Minute))
 			}
-			assertLog(t, logs, tc.operation)
+			// A rejected registration is a refusal the SDK does not retry: Error.
+			entry := assertDeliveryLog(t, logs, tc.operation, tc.retry && !f.rejectRegistration)
+			if f.stallPut || f.uncertainPut {
+				if entry["transport"] != "timeout" || entry["deadline_cause"] != "caller_deadline" {
+					t.Fatalf("missing deadline diagnostics: %s", logs)
+				}
+			}
 			if f.uncertainPut {
 				logs.Reset()
 				f.uncertainPut = false
@@ -396,7 +710,7 @@ func TestRecorderCleansUpAfterLostRegistrationResponse(t *testing.T) {
 	if !reflect.DeepEqual(f.operations, want) || f.registered || f.writes != 0 {
 		t.Fatalf("lost response left an unconfirmed registration: %v, registered=%t, writes=%d", f.operations, f.registered, f.writes)
 	}
-	assertLog(t, logs, "put_record")
+	assertDeliveryLog(t, logs, "put_record", true)
 }
 
 func TestRecorderCleansUpAfterRegistrationRequestIsLost(t *testing.T) {
@@ -407,7 +721,7 @@ func TestRecorderCleansUpAfterRegistrationRequestIsLost(t *testing.T) {
 	if !reflect.DeepEqual(f.operations, want) || f.registered || f.writes != 0 {
 		t.Fatalf("unknown registration outcome was not cleaned up: %v, registered=%t, writes=%d", f.operations, f.registered, f.writes)
 	}
-	assertLog(t, logs, "put_record")
+	assertDeliveryLog(t, logs, "put_record", true)
 }
 
 func TestRecorderLogsWriteAndCleanupFailures(t *testing.T) {
@@ -420,9 +734,9 @@ func TestRecorderLogsWriteAndCleanupFailures(t *testing.T) {
 	}
 	lines := bytes.SplitAfterN(logs.Bytes(), []byte("\n"), 2)
 	if len(lines) != 2 || len(lines[1]) > 768 {
-		t.Fatalf("wanted two bounded Errors, got %s", logs)
+		t.Fatalf("wanted a bounded recorder Error and cleanup Error, got %s", logs)
 	}
-	assertLog(t, bytes.NewBuffer(lines[0]), "put_record")
+	assertDeliveryLog(t, bytes.NewBuffer(lines[0]), "put_record", false)
 	finish := lines[1]
 	var entry map[string]any
 	if err := json.Unmarshal(finish, &entry); err != nil || entry["level"] != "ERROR" ||

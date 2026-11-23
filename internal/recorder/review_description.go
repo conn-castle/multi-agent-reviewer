@@ -88,9 +88,8 @@ func (r *recorder) saveDescription(ctx context.Context, machine string, id item,
 			_, err := reviewrecord.DecodeDescription(body)
 			return err == nil
 		})
-		// Keep the end record's outcome classes: quiet retry, Error and
-		// retry, or Error and acknowledge.
-		if result.err != nil {
+		// Keep the end record's outcome and add the description step to the log.
+		if result.operation != "" {
 			result.operation = "save_review_description/" + result.operation
 		}
 		return result
