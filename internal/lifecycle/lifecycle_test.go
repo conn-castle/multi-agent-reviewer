@@ -29,6 +29,7 @@ func fixtureBundle() install.Bundle {
 	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
 		params[key] = map[string]string{"Type": "String"}
 	}
+	params["LogLevel"] = map[string]string{"Type": "String", "Default": "INFO"}
 	params["ReleaseID"] = map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}
 	images := map[string]string{}
 	for _, target := range install.Targets {
@@ -44,7 +45,7 @@ func fixtureBundle() install.Bundle {
 	for _, p := range install.NativeTargets {
 		b.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
 	}
-	b.LifecycleTemplate = json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"},"ControllerDigest":{"Type":"String"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Table":{"Type":"AWS::DynamoDB::Table"}}}`)
+	b.LifecycleTemplate = json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"},"ControllerDigest":{"Type":"String"},"LogLevel":{"Type":"String","Default":"INFO"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Table":{"Type":"AWS::DynamoDB::Table"}}}`)
 	b.Schema = "schema1"
 	return b
 }

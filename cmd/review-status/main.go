@@ -94,7 +94,7 @@ func (e *startupError) Unwrap() error { return e.Cause }
 
 func main() {
 	mode := os.Getenv("MAR_HANDLER_MODE")
-	slog.SetDefault(logctx.New(os.Stdout, loggingComponent(mode)))
+	logctx.Start(os.Stdout, loggingComponent(mode))
 	// aws-lambda-go reports handler failures through the standard log bridge.
 	slog.SetLogLoggerLevel(slog.LevelError)
 	cfg, err := awsbody.LoadConfig(context.Background())

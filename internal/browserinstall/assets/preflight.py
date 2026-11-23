@@ -191,7 +191,7 @@ def handler(event, _context):
         if state.get("phase") == "bootstrap" and current and current.get("release") == c["release"] and current.get("phase") in ["connect_github", "confirm_installation", "complete"]:
             code = state.get("build_error")
             allowed = ["CodeBuild.AccountLimitExceededException", "CodeBuild.AccessDeniedException", "CodeBuild.ResourceNotFoundException", "CodeBuild.InvalidInputException", "States.Timeout", "BuildStartFailed"]
-            print(json.dumps({"event": "installer_bootstrap_failure_preserved_later_progress", "error_code": code if code in allowed else "BuildStartFailed"}))
+            app_log.info(json.dumps({"event": "installer_bootstrap_failure_preserved_later_progress", "error_code": code if code in allowed else "BuildStartFailed"}))
             return {"status": "paused"}
         if execution and current and current.get("execution") == execution and current.get("release") == c["release"] and current.get("phase") in ["failed", "paused"] and isinstance(current.get("message"), str) and current["message"].strip():
             return {"status": "paused"}

@@ -10,7 +10,7 @@ import { applyPlatformLogging } from "../lib/platform-logging";
 // that declares its own logging is refused rather than silently switched off.
 const stackWith = (logging?: (scope: cdk.Stack) => sfn.LogOptions) => {
   const stack = new cdk.Stack(new cdk.App(), "Probe");
-  applyPlatformLogging(stack);
+  applyPlatformLogging(stack, "INFO");
   new sfn.StateMachine(stack, "Declared", {
     definitionBody: sfn.DefinitionBody.fromChainable(new sfn.Pass(stack, "Go")),
     logs: logging?.(stack),
@@ -42,7 +42,7 @@ test("a state machine that declares its own logging fails synthesis", () => {
 
 test("a function that is not an image fails synthesis", () => {
   const stack = new cdk.Stack(new cdk.App(), "Probe");
-  applyPlatformLogging(stack);
+  applyPlatformLogging(stack, "INFO");
   new lambda.Function(stack, "Managed", {
     runtime: lambda.Runtime.PYTHON_3_13,
     handler: "index.handler",
@@ -55,7 +55,7 @@ test("a function that is not an image fails synthesis", () => {
 
 test("the recorder overrides the shared system level and preserves its log group", () => {
   const stack = new cdk.Stack(new cdk.App(), "Probe");
-  applyPlatformLogging(stack);
+  applyPlatformLogging(stack, "INFO");
   const repository = ecr.Repository.fromRepositoryName(
     stack,
     "Images",

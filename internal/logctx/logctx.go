@@ -1,5 +1,5 @@
 // Package logctx writes structured logs with process identity and correlation
-// attributes. Entry points install New as their slog default. Use With to
+// attributes. Entry points install Start as their slog default. Use With to
 // attach identifiers where they become known and context-aware slog calls to
 // carry those identifiers into shared code. Use CauseOf to attach failure
 // facts. An error-valued attribute contributes its Go type.
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"slices"
 	"sync/atomic"
 )
@@ -109,14 +110,44 @@ type group struct {
 	attrs []slog.Attr // bound with With after the group was opened
 }
 
-// New writes JSON records with the given process component and context
-// correlation. Lambdas write to stdout. Containers log to stderr so stdout
-// stays reserved for their stage outcome.
+// Start installs the process logger using the installation's log level. Call
+// it before any logging and before the process starts work or registers
+// cleanup: an invalid level is logged at Error and the process exits with
+// status 2. Pass stderr for a process whose stdout carries a protocol.
+func Start(w io.Writer, component string, attrs ...any) {
+	var level slog.Level
+	value, set := os.LookupEnv("MAR_LOG_LEVEL")
+	switch {
+	case !set || value == "INFO":
+		level = slog.LevelInfo
+	case value == "DEBUG":
+		level = slog.LevelDebug
+	case value == "WARN":
+		level = slog.LevelWarn
+	case value == "ERROR":
+		level = slog.LevelError
+	default:
+		// The rejected value is screened: a credential set in the wrong
+		// variable must not reach the log.
+		newLogger(w, component, slog.LevelError).With(attrs...).Error("log_level_invalid",
+			"mar_log_level", Token(value), "allowed", "DEBUG INFO WARN ERROR")
+		os.Exit(2)
+	}
+	slog.SetDefault(newLogger(w, component, level).With(attrs...))
+}
+
+// New writes JSON records at INFO and above with the given process component
+// and context correlation. Use Start to configure a process logger.
 func New(w io.Writer, component string) *slog.Logger {
+	return newLogger(w, component, slog.LevelInfo)
+}
+
+func newLogger(w io.Writer, component string, level slog.Level) *slog.Logger {
 	if component == "" {
 		panic("log component must be set")
 	}
 	inner := slog.NewJSONHandler(w, &slog.HandlerOptions{
+		Level: level,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 			if len(groups) == 0 && a.Key == slog.TimeKey {
 				return slog.String(a.Key, a.Value.Time().UTC().Format("2006-01-02T15:04:05.000000000Z"))

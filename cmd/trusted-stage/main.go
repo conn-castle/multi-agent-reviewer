@@ -40,7 +40,7 @@ func main() {
 	if mode == "prepare" || mode == "fixture-prepare" {
 		component = mode
 	}
-	slog.SetDefault(logctx.New(os.Stdout, component))
+	logctx.Start(os.Stdout, component)
 	cfg, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
 		preparationStartupFailed("aws_config_unavailable", err)

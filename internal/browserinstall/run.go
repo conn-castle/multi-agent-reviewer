@@ -106,6 +106,7 @@ func logInstallFailure(ctx context.Context, attrs []any, result error) {
 }
 
 type Options struct {
+	LogLevel                                                                                               string
 	Installation, Account, Region, ReleaseID, Token, SetupToken, ReleaseSHA, WorkerSHA, Phase, CacheBucket string
 	AdminID                                                                                                int64
 	Callback                                                                                               Callback
@@ -389,7 +390,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			return err
 		}
 		failureReason = "dashboard_deployment_failed"
-		installOpts := install.Options{Account: opts.Account, Region: opts.Region, LifecycleTemplateBucket: opts.CacheBucket, NativeProgress: func(message string) error { return progress("installing", message) }}
+		installOpts := install.Options{Account: opts.Account, Region: opts.Region, LifecycleTemplateBucket: opts.CacheBucket, LogLevel: opts.LogLevel, NativeProgress: func(message string) error { return progress("installing", message) }}
 		if err = install.BrowserPhase(ctx, bundle, installOpts, true); err != nil {
 			var native *install.Error
 			if errors.As(err, &native) && (native.Reason == "native_tool_preparation_failed" || native.Reason == "native_runtime_mismatch" || native.Reason == "native_recipe_mismatch") {

@@ -5,15 +5,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const platformLogging = createRequire(import.meta.url)('../infrastructure/lib/platform-logging.json');
 
-function applyPlatformLogging(resources) {
+function applyPlatformLogging(resources, level) {
   for (const resource of Object.values(resources)) {
     if (resource.Type === 'AWS::Lambda::Function') {
-      // The setup functions run Python, whose runtime turns an application log
-      // level into the root logger's level; the text format keeps today's output.
+      // Python's own logger filters while Text keeps the existing JSON lines.
+      resource.Properties.Environment ??= { Variables: {} };
+      resource.Properties.Environment.Variables.MAR_LOG_LEVEL = level;
       resource.Properties.LoggingConfig = {
         ...resource.Properties.LoggingConfig,
         ...platformLogging.pythonLambda,
       };
+    } else if (resource.Type === 'AWS::CodeBuild::Project') {
+      (resource.Properties.Environment.EnvironmentVariables ??= []).push({ Name: 'MAR_LOG_LEVEL', Value: level, Type: 'PLAINTEXT' });
     } else if (resource.Type === 'AWS::StepFunctions::StateMachine') {
       // A declared configuration is kept, and the packaging test, which
       // requires the shared setting on every state machine, then fails.
@@ -44,13 +47,14 @@ export function browserStarter() {
     Description: description,
     ...(name.endsWith('Token') ? { AllowedPattern: '[A-Za-z0-9_-]{43}', ConstraintDescription: 'Use the temporary authorization supplied by MAR. Return to your saved installation to retry if it expired.' } : name==='ExpectedAWSAccount' ? { AllowedPattern: '[0-9]{12}', ConstraintDescription: 'Use the 12-digit destination account ID selected in MAR.' } : name==='InstallationID' ? { AllowedPattern: '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}', ConstraintDescription: 'Keep the installation identifier supplied by MAR.' } : name==='AdminID' ? { AllowedPattern: '[1-9][0-9]{0,15}', ConstraintDescription: 'Use the numeric GitHub user ID from the administrator you confirmed in MAR.' } : { AllowedPattern: '[a-f0-9]{64}', ConstraintDescription: 'Keep the release verification value supplied by MAR.' }),
   }]));
+  parameters.LogLevel = { ...platformLogging.logLevel };
   const environment = {
     MAR_INSTALLATION_ID: ref('InstallationID'), MAR_EXPECTED_ACCOUNT: ref('ExpectedAWSAccount'), MAR_INITIAL_ADMIN_ID: ref('AdminID'),
     MAR_RELEASE_ID: ref('ReleaseID'), MAR_DOWNLOAD_TOKEN: ref('DownloadToken'), MAR_SETUP_TOKEN: ref('SetupToken'),
     MAR_INSTALL_CACHE_BUCKET: ref('InstallerCache'), MAR_WORKER_SHA256: ref('WorkerSHA256'), MAR_RELEASE_SHA256: ref('ReleaseSHA256'), MAR_BROWSER_PHASE: 'bootstrap',
   };
   const buildspec = JSON.stringify({ version: '0.2', phases: { build: { commands: [
-    'set +x', "python3 - <<'MAR_WORKER'\n"+asset('download-worker.py')+'\nMAR_WORKER',
+    'set +x', "python3 - <<'MAR_WORKER'\n"+asset('app-logging.py')+'\n'+asset('download-worker.py')+'\nMAR_WORKER',
   ] } } });
   const lambdaRetry = [{ ErrorEquals: ['Lambda.ClientExecutionTimeoutException', 'Lambda.ServiceException', 'Lambda.AWSLambdaException', 'Lambda.SdkClientException', 'Lambda.TooManyRequestsException'], IntervalSeconds: 2, BackoffRate: 2, MaxAttempts: 3, MaxDelaySeconds: 8 }];
   const lambdaTask = (operation, next, extra = {}) => ({ Type: 'Task', Resource: 'arn:aws:states:::lambda:invoke', TimeoutSeconds: 55, Retry: lambdaRetry,
@@ -87,7 +91,7 @@ export function browserStarter() {
     Policies: [{ PolicyName: 'InstallerControls', PolicyDocument: { Version: '2012-10-17', Statement: statements } }],
   }});
   const code = name => {
-    const source = asset('control.py') + '\n' + asset(name);
+    const source = asset('app-logging.py') + '\n' + asset('control.py') + '\n' + asset(name);
     if (name === 'status.py') {
       const reasons = JSON.parse(fs.readFileSync(new URL('../internal/branding/assets/installation-failures.json', import.meta.url), 'utf8'));
       return 'PUBLIC_FAILURE_REASONS = set(' + JSON.stringify(Object.keys(reasons)) + ')\n' + source;
@@ -110,9 +114,13 @@ export function browserStarter() {
       'AWS::CloudFormation::Interface': {
         ParameterGroups: [
           { Label: { default: 'Installation administrator' }, Parameters: ['AdminID'] },
+          { Label: { default: 'Application logging' }, Parameters: ['LogLevel'] },
           { Label: { default: 'Prefilled installation details (leave unchanged)' }, Parameters: ['ExpectedAWSAccount', 'InstallationID', 'DownloadToken', 'SetupToken', 'ReleaseID', 'WorkerSHA256', 'ReleaseSHA256'] },
         ],
-        ParameterLabels: Object.fromEntries(Object.entries(fields).map(([name, [label]]) => [name, { default: label }])),
+        ParameterLabels: {
+          ...Object.fromEntries(Object.entries(fields).map(([name, [label]]) => [name, { default: label }])),
+          LogLevel: { default: 'Application log level' },
+        },
       },
     },
     Resources: {
@@ -205,7 +213,7 @@ export function browserStarter() {
     },
     Outputs:{Workflow:{Description:'View installation progress or recover setup in the MultiAgentReviewerInstaller workflow.',Value:sub('https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}')},ContinueSetup:{Description:'Open protected installation progress, wait or resume safely, and continue to GitHub when dashboard endpoints are verified. Controls ready does not mean MAR is installed. Setup access lasts 24 hours.',Value:get('Installation','SetupURL')},Builds:{Description:'View installation logs. Resume setup from your dashboard after correcting a failure.',Value:sub(`https://\${AWS::Region}.console.aws.amazon.com/codesuite/codebuild/projects/${installerName}/history?region=\${AWS::Region}`)}},
   };
-  applyPlatformLogging(template.Resources);
+  applyPlatformLogging(template.Resources, ref('LogLevel'));
   return template;
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {

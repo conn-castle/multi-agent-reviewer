@@ -319,7 +319,7 @@ test("release parameters match required installer inputs and the optional catalo
       .filter(([, p]: any) => !p.Type.startsWith("AWS::SSM::Parameter::Value"))
       .map(([k]) => k)
       .sort(),
-  ).toEqual([...installerParameters, "CatalogURL"].sort());
+  ).toEqual([...installerParameters, "CatalogURL", "LogLevel"].sort());
   const bindings = Object.values(template.Parameters).filter((p: any) =>
     p.Type.startsWith("AWS::SSM::Parameter::Value"),
   ) as any[];
@@ -615,6 +615,7 @@ function completionBindings(
         "AWS::StackId": stack,
         ArtifactsBucket: "a".repeat(63),
         ImageRepositoryName: "marassets-images2d38c313-9bbqcxrwvtjx",
+        LogLevel: "DEBUG",
       };
       if (constants[name]) return constants[name];
       if (resources[name]?.Type === "AWS::ECS::TaskDefinition") {
@@ -1728,6 +1729,7 @@ test("extraction reports use independent capacity without Check authority", () =
     MAR_LIFECYCLE_TABLE: "MultiAgentReviewerLifecycle",
     MAR_EXECUTION_PREFIX: expect.any(Object),
     MAR_BUCKET: "mar-v3-development-artifacts-333344445555",
+    MAR_LOG_LEVEL: expect.any(Object),
   });
   expect(functions[extractionId].Properties.Code).toEqual(
     functions[checkId].Properties.Code,
@@ -3707,24 +3709,14 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   );
   for (const prefix of ["ExtractTask", "FixtureExtractTask"]) {
     expect(container(prefix).Secrets).toBeUndefined();
-    expect(container(prefix).Environment).toEqual(
-      prefix === "ExtractTask"
-        ? [
-            { Name: "MAR_TASK_TYPE", Value: prefix },
-            { Name: "MAR_STAGE_AGENT", Value: "codex" },
-            {
-              Name: "MAR_LIFECYCLE_TABLE",
-              Value: "MultiAgentReviewerLifecycle",
-            },
-          ]
-        : [
-            { Name: "MAR_TASK_TYPE", Value: prefix },
-            {
-              Name: "MAR_LIFECYCLE_TABLE",
-              Value: "MultiAgentReviewerLifecycle",
-            },
-          ],
-    );
+    expect(container(prefix).Environment).toEqual([
+      { Name: "MAR_TASK_TYPE", Value: prefix },
+      ...(prefix === "ExtractTask"
+        ? [{ Name: "MAR_STAGE_AGENT", Value: "codex" }]
+        : []),
+      { Name: "MAR_LIFECYCLE_TABLE", Value: "MultiAgentReviewerLifecycle" },
+      { Name: "MAR_LOG_LEVEL", Value: expect.any(Object) },
+    ]);
   }
   expect(JSON.stringify(volumes("FixtureExtractTask"))).not.toContain(
     "EFSVolumeConfiguration",

@@ -50,7 +50,7 @@ func runMain(readTaskARN func(context.Context) (string, error)) int {
 		// Structured diagnostics go to stderr; stdout stays reserved for
 		// machine or human output. The submission tools' stderr is read by the
 		// model and stays plain.
-		slog.SetDefault(logctx.New(os.Stderr, loggingComponent(os.Args[1:])))
+		logctx.Start(os.Stderr, loggingComponent(os.Args[1:]))
 	}
 	if len(os.Args) < 2 {
 		return commandInvalid("", usageFailure("missing_command", "a command is required; run 'reviewer help' for usage"))

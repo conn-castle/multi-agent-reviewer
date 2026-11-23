@@ -15,6 +15,8 @@ from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError
 from botocore.config import Config
 
+progress_log = _app_logger(sys.stderr)
+
 PREFIX = "/multi-agent-reviewer/setup/"
 VENDOR = "https://multiagentreviewer.com"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
@@ -34,7 +36,7 @@ def log_aws(operation, error):
     detail = error.response.get("Error", {})
     code = detail.get("Code", "unknown")
     request = error.response.get("ResponseMetadata", {}).get("RequestId", "unavailable")
-    print(json.dumps({"event": "installer_aws_failed", "operation": operation,
+    app_log.error(json.dumps({"event": "installer_aws_failed", "operation": operation,
         "error_code": code if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", code) else "unknown",
         "service_request_id": request if re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request) else "unavailable"}))
 
@@ -81,7 +83,7 @@ def stamp():
 def progress(phase, message, release, **extra):
     updated = stamp()
     write("progress", dict(phase=phase, message=message, release=release, updated=updated, **extra), True)
-    print(json.dumps({"event": "installer_progress_updated", "phase": phase, "updated": updated}), file=sys.stderr)
+    progress_log.info(json.dumps({"event": "installer_progress_updated", "phase": phase, "updated": updated}))
 
 
 def validate_control(value):

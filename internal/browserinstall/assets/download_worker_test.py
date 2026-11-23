@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import runpy
 import sys
 import tempfile
 import types
@@ -49,7 +48,8 @@ class DownloadWorker(unittest.TestCase):
                 patch.dict(os.environ, self.environment, clear=True), \
                 patch("urllib.request.build_opener", return_value=self.opener), \
                 patch("os.execv", self.execute), contextlib.redirect_stdout(self.logs):
-            runpy.run_path(str(SCRIPT), run_name="__main__")
+            source = SCRIPT.with_name("app-logging.py").read_text() + "\n" + SCRIPT.read_text()
+            exec(compile(source, str(SCRIPT), "exec"), {"__name__": "__main__"})
 
     def test_verified_grant_download_executes_only_verified_private_worker(self):
         self.run_worker()

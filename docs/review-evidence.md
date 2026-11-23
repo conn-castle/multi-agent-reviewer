@@ -492,6 +492,15 @@ has its own deadline and failure reason. Exhausted event storage failures retain
 
 ## Operational logs
 
+Each MAR stack's CloudFormation `LogLevel` accepts `DEBUG`, `INFO`, `WARN` and
+`ERROR` and defaults to `INFO`. Change it only after setup has completed and
+while no review or update is running. Use one CloudFormation update per stack
+whose logging should change, keeping its current template and every other
+parameter's previous value. A review that is running or is admitted during an
+application-stack change can fail, and that change also reruns database schema
+provisioning. Older application and lifecycle stacks get `INFO` when their next
+MAR update introduces the parameter.
+
 Go services and stage containers write one JSON object per log line. Lambda
 functions and the CodeBuild worker log to stdout. Stage containers log to
 stderr and reserve stdout for the stage outcome.

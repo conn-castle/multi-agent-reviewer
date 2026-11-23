@@ -1,4 +1,3 @@
-import contextlib
 import io
 import json
 from datetime import datetime, timedelta, timezone
@@ -20,7 +19,7 @@ class Status(unittest.TestCase):
         base = Path(__file__).parent
         self.mod = types.ModuleType("status")
         self.mod.PUBLIC_FAILURE_REASONS = set(json.loads((base.parent.parent/"branding/assets/installation-failures.json").read_text()))
-        exec(compile((base/"control.py").read_text()+"\n"+(base/"status.py").read_text(), "status", "exec"), self.mod.__dict__)
+        exec(compile((base/"app-logging.py").read_text()+"\n"+(base/"control.py").read_text()+"\n"+(base/"status.py").read_text(), "status", "exec"), self.mod.__dict__)
         self.get = self.aws.get_parameter
         self.versions = {}
         def get(Name, **kwargs):
@@ -55,7 +54,7 @@ class Status(unittest.TestCase):
         self.mod.write("download-authorization", {"installation_id": self.c["installation"], "release_id": self.c["release"], "token": "e"*43,"expires_at": 1}, True)
         self.vendor.side_effect = [(503, {"error":"private upstream detail"}, {}),(200,{"accepted":True},{}),(200,{"accepted":True},{})]
         output = io.StringIO()
-        with self.assertRaises(RuntimeError) as exc, contextlib.redirect_stdout(output):
+        with self.assertRaises(RuntimeError) as exc, patch.object(self.mod.app_log.handlers[0], "stream", output):
             self.mod.handler({}, None)
         self.assertEqual(str(exc.exception), "Installation status could not be delivered; inspect the reporter logs. Existing installation work is retained.")
         self.assertTrue(exc.exception.__suppress_context__)
@@ -99,7 +98,7 @@ class Status(unittest.TestCase):
             clock[0] += delay
         context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 70000 - clock[0] * 1000)
         with patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]), patch.object(self.mod.time, "sleep", side_effect=sleep):
-            with self.assertRaises(RuntimeError) as exc, contextlib.redirect_stdout(output):
+            with self.assertRaises(RuntimeError) as exc, patch.object(self.mod.app_log.handlers[0], "stream", output):
                 self.mod.handler({"source": "aws.events"}, context)
         self.assertEqual(str(exc.exception), "Status delivery is unconfirmed; the next scheduled invocation retries it")
         self.assert_delivery_failures(output, 200, count=6)
@@ -161,7 +160,7 @@ class Status(unittest.TestCase):
             if phase == "complete":
                 self.fixture.starter.progress("complete","private","wrong-release")
             output = io.StringIO()
-            with self.assertRaises(RuntimeError), contextlib.redirect_stdout(output):
+            with self.assertRaises(RuntimeError), patch.object(self.mod.app_log.handlers[0], "stream", output):
                 self.mod.handler({}, None)
             self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()], [{
                 "event": "installation_status_reporter_failed",
@@ -237,7 +236,7 @@ class Status(unittest.TestCase):
         self.state("complete", 12)
         self.vendor.return_value = (200, {"accepted": False}, {})
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
+        with patch.object(self.mod.app_log.handlers[0], "stream", output):
             self.assertEqual(self.mod.handler({}, None), {"status": "superseded", "fast": True})
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(self.vendor.call_args.args[1]["sequence"], 12)

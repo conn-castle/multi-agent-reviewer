@@ -95,6 +95,8 @@ func prefixed(target string, err error) error {
 var accountPattern = regexp.MustCompile(`^[0-9]{12}$`)
 
 type Options struct {
+	// LogLevel seeds new stacks. Empty uses the template default.
+	LogLevel string
 	// CatalogURL overrides the release catalog only when creating fresh stacks.
 	// Empty uses the template default. A partial setup's retained lifecycle catalog
 	// also governs its missing application; completion and updates retain values.
@@ -217,6 +219,10 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	}
 	if existing == nil && opts.CatalogURL != "" && len(b.LifecycleTemplate) == 0 && !supportsCatalog {
 		return fail("catalog_override_unsupported", "selected application template does not declare CatalogURL; no application stack created", nil)
+	}
+	var initialLogging []cfntypes.Parameter
+	if opts.LogLevel != "" {
+		initialLogging = []cfntypes.Parameter{{ParameterKey: aws.String("LogLevel"), ParameterValue: aws.String(opts.LogLevel)}}
 	}
 	if opts.ApplicationBaseline != nil {
 		baseline := opts.ApplicationBaseline
@@ -385,7 +391,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			if opts.CatalogURL != "" {
 				parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(opts.CatalogURL)})
 			}
-			if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID(), false); err != nil {
+			if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID(), false, initialLogging...); err != nil {
 				return err
 			}
 		}
@@ -443,7 +449,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		StackName:   aws.String("MultiAgentReviewer"),
 		TemplateURL: aws.String(fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", assets["Bucket"], opts.Region, key)),
 		Parameters:  parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam},
-	}, applicationID, !bootstrap)
+	}, applicationID, !bootstrap, initialLogging...)
 	if err != nil {
 		return err
 	}

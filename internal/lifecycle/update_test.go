@@ -480,6 +480,72 @@ func (h *harness) input(step string) StepInput {
 	return StepInput{Operation: st.Operation.ID, Execution: st.Operation.Execution, Step: step}
 }
 
+func TestUpdatePlansPreserveStackLogLevelsAndUseTheDefaultForLegacyStacks(t *testing.T) {
+	for _, tc := range []struct {
+		name, app, lifecycle string
+	}{
+		{name: "legacy"},
+		{name: "configured independently", app: "DEBUG", lifecycle: "WARN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			configured := map[string]string{"MultiAgentReviewer": tc.app, LifecycleStack: tc.lifecycle}
+			// Model a completed parameter-only stack update. The app's stored
+			// revision still describes the last MAR release, and CloudFormation
+			// has moved the lifecycle alias to a newly published version.
+			app := h.cloud.stacks["MultiAgentReviewer"]
+			h.store.state.Binding.AppRevision = install.StackRevision(app)
+			for name, value := range configured {
+				if value == "" {
+					continue
+				}
+				stack := h.cloud.stacks[name]
+				stack.StackStatus = ct.StackStatusUpdateComplete
+				stack.LastUpdatedTime = aws.Time(h.clock.Add(-time.Minute))
+				stack.Parameters = append(stack.Parameters, ct.Parameter{
+					ParameterKey: aws.String("LogLevel"), ParameterValue: aws.String(value),
+				})
+			}
+			if tc.lifecycle != "" {
+				h.cloud.planned[LifecycleStack] = []ct.Change{
+					{ResourceChange: &ct.ResourceChange{LogicalResourceId: aws.String("PhaseWorkerInitialVersion"), ResourceType: aws.String("AWS::Lambda::Version"), Action: ct.ChangeActionModify, Replacement: ct.ReplacementTrue}},
+					{ResourceChange: &ct.ResourceChange{LogicalResourceId: aws.String("PhaseWorkerActive"), ResourceType: aws.String("AWS::Lambda::Alias"), Action: ct.ChangeActionModify, Replacement: ct.ReplacementFalse}},
+				}
+			}
+			h.start(t)
+			h.through(t, "prepare")
+			seen := map[string]bool{}
+			for _, set := range h.cloud.changeSets {
+				seen[set.stack] = true
+				found := false
+				for _, p := range set.parameters {
+					if aws.ToString(p.ParameterKey) != "LogLevel" {
+						continue
+					}
+					found = true
+					if !aws.ToBool(p.UsePreviousValue) || p.ParameterValue != nil {
+						t.Fatalf("%s update overrode its current LogLevel: %+v", set.stack, p)
+					}
+				}
+				if found != (configured[set.stack] != "") {
+					t.Fatalf("%s should send UsePreviousValue only for a deployed LogLevel, leaving the field absent for the template default on legacy stacks", set.stack)
+				}
+			}
+			for name := range configured {
+				if !seen[name] {
+					t.Errorf("update did not plan %s", name)
+				}
+			}
+			if err := h.runFrom(); err != nil {
+				t.Fatal(err)
+			}
+			if st := h.state(); st.Operation.Phase != "complete" || st.Binding.Installed != h.target.BundleID {
+				t.Fatalf("release update following a log level change did not complete: %+v", st.Operation)
+			}
+		})
+	}
+}
+
 func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)

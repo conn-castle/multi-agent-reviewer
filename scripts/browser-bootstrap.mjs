@@ -48,7 +48,13 @@ export function bootstrapTemplate(application) {
       // IAM requires a nonempty policy; deny all runtime orchestration.
       policy.Properties.PolicyDocument.Statement = [{ Effect: 'Deny', Action: ['states:*', 'ssm:*', 's3:*'], Resource: '*' }];
     }
-    fn.Properties.Environment = { Variables: management ? { MAR_AUTH_TABLE: { Ref: table }, MAR_BOOTSTRAP: '1', MAR_GITHUB_APP_ID: { Ref: 'GitHubAppId' }, MAR_GITHUB_INSTALLATION_ID: { Ref: 'GitHubInstallationId' } } : { MAR_BOOTSTRAP: '1' } };
+    const logLevel = fn.Properties.Environment?.Variables?.MAR_LOG_LEVEL;
+    if (logLevel == null) throw new Error(`Bootstrap requires MAR_LOG_LEVEL on ${fnID}`);
+    fn.Properties.Environment = { Variables: {
+      ...(management ? { MAR_AUTH_TABLE: { Ref: table }, MAR_GITHUB_APP_ID: { Ref: 'GitHubAppId' }, MAR_GITHUB_INSTALLATION_ID: { Ref: 'GitHubInstallationId' } } : {}),
+      MAR_BOOTSTRAP: '1',
+      MAR_LOG_LEVEL: logLevel,
+    } };
     fn.DependsOn = [role, policyID];
     for (const [id, r] of Object.entries(all)) {
       if (r.Type === 'AWS::Lambda::Permission' && (r.Properties.FunctionUrlAuthType === 'NONE' || r.Properties.InvokedViaFunctionUrl === true) && JSON.stringify(r.Properties.FunctionName).includes(fnID)) keep.add(id);

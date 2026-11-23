@@ -11,7 +11,7 @@ import * as codebuild from "aws-cdk-lib/aws-codebuild";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as ssm from "aws-cdk-lib/aws-ssm";
-import { applyPlatformLogging } from "./platform-logging";
+import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
 import platformLogging from "./platform-logging.json";
 
 // The update system: the update page, the six-step workflow and the pre-update
@@ -21,7 +21,8 @@ export class LifecycleStack extends cdk.Stack {
     super(app, "MultiAgentReviewerLifecycle", {
       synthesizer: new cdk.BootstraplessSynthesizer(),
     });
-    applyPlatformLogging(this);
+    const logLevel = applicationLogLevel(this);
+    applyPlatformLogging(this, logLevel);
     const repository = new cdk.CfnParameter(this, "ImageRepositoryName", {
       type: "String",
       minLength: 1,
@@ -163,7 +164,7 @@ export class LifecycleStack extends cdk.Stack {
       // replaces the version when the digest or any logging setting changes.
       const version = new lambda.CfnVersion(this, `${id}InitialVersion`, {
         functionName: f.ref,
-        description: `Lifecycle controller ${digest.valueAsString} (${logging})`,
+        description: `Lifecycle controller ${digest.valueAsString} (${logging} MAR_LOG_LEVEL=${logLevel})`,
       });
       version.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
       const active = new lambda.CfnAlias(this, `${id}Active`, {
@@ -243,6 +244,7 @@ export class LifecycleStack extends cdk.Stack {
         computeType: "BUILD_GENERAL1_SMALL",
         image: "aws/codebuild/standard:7.0",
         privilegedMode: false,
+        environmentVariables: [{ name: "MAR_LOG_LEVEL", value: logLevel }],
       },
       source: {
         type: "NO_SOURCE",

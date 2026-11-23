@@ -60,13 +60,13 @@ func checkStack(stack *types.Stack, bundleID string) error {
 	}
 }
 
-func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformation.CreateStackInput, bundleID string, completing bool) (map[string]string, error) {
-	return ensureStackObserved(ctx, api, input, bundleID, completing, nil)
+func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformation.CreateStackInput, bundleID string, completing bool, onCreate ...types.Parameter) (map[string]string, error) {
+	return ensureStackObserved(ctx, api, input, bundleID, completing, nil, onCreate...)
 }
 
 // Carry the browser's first observation into the join, including failures that
 // finish before this function takes its own snapshot.
-func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *cloudformation.CreateStackInput, bundleID string, completing bool, observed *types.Stack) (map[string]string, error) {
+func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *cloudformation.CreateStackInput, bundleID string, completing bool, observed *types.Stack, onCreate ...types.Parameter) (map[string]string, error) {
 	if !releaseidentity.Valid(bundleID) {
 		return nil, fail("release_identity_invalid", "requested release must be a lowercase SHA-256 identity", nil)
 	}
@@ -87,7 +87,9 @@ func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *clou
 	observedUpdate := stack != nil && updating(stack) || observed != nil && updating(observed)
 	startedUpdate := false
 	if stack == nil {
-		input.Parameters = updateParameters(nil, append(append([]types.Parameter(nil), input.Parameters...), releaseParameter(bundleID)))
+		// Apply initial settings only after confirming the stack is absent.
+		parameters := append(append([]types.Parameter(nil), input.Parameters...), onCreate...)
+		input.Parameters = updateParameters(nil, append(parameters, releaseParameter(bundleID)))
 		input.Tags = []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}
 		created, createErr := api.CreateStack(ctx, input)
 		if createErr != nil {

@@ -1,7 +1,6 @@
 # Offline tests of the actual packaged handlers, not copies of their logic.
 import base64
 import re
-import contextlib
 import copy
 import hashlib
 import hmac
@@ -80,7 +79,7 @@ class Controls(unittest.TestCase):
                 shared = (branding / "journey.css").read_text() + "\n" + (base.parent.parent / "githubonboarding" / "setup.css").read_text()
                 module.JOURNEY_CSS = re.sub(r"@font-face\s*\{[^}]*\}", "", shared)
                 module.JOURNEY_LOGO = "data:image/svg+xml;base64," + base64.b64encode((branding / "logo.svg").read_bytes()).decode()
-            exec(compile((base/"control.py").read_text()+"\n"+(base/(name+".py")).read_text(),name,"exec"),module.__dict__)
+            exec(compile((base/"app-logging.py").read_text()+"\n"+(base/"control.py").read_text()+"\n"+(base/(name+".py")).read_text(),name,"exec"),module.__dict__)
             self.modules[name] = module
         self.starter = self.modules["start"]
         self.http = patch.object(self.starter.urllib.request,"urlopen").start()
@@ -96,13 +95,50 @@ class Controls(unittest.TestCase):
         error = ClientError("AccessDenied", "private service detail")
         error.response["ResponseMetadata"] = {"RequestId": "installer-service-1"}
         output = io.StringIO()
-        with patch.object(self.aws, "get_parameter", side_effect=error), contextlib.redirect_stdout(output):
+        with patch.object(self.aws, "get_parameter", side_effect=error), patch.object(self.starter.app_log.handlers[0], "stream", output):
             with self.assertRaisesRegex(RuntimeError, "Installer state could not be read"):
                 self.starter.read("control")
         self.assertEqual(json.loads(output.getvalue()), {
             "event": "installer_aws_failed", "operation": "SSM.GetParameter",
             "error_code": "AccessDenied", "service_request_id": "installer-service-1",
         })
+
+    def test_configured_level_filters_preflight_handler_logs(self):
+        c = self.create()
+        self.starter.progress("complete", "Saved setup status", c["release"], execution=c["execution"])
+        execution = self.starter.execution_arn("manual-renewal")
+        event = {"operation": "failure", "state": {"phase": "bootstrap",
+                 "execution": execution, "build_error": "BuildStartFailed"}}
+        base = Path(__file__).parent
+        source = "\n".join((base / name).read_text() for name in
+                           ["app-logging.py", "control.py", "preflight.py"])
+        for level in [None, "DEBUG", "INFO", "WARN", "ERROR", "", "info"]:
+            with self.subTest(level=level), patch.dict(os.environ):
+                if level is None:
+                    os.environ.pop("MAR_LOG_LEVEL", None)
+                else:
+                    os.environ["MAR_LOG_LEVEL"] = level
+                mod = types.ModuleType("preflight")
+                output = io.StringIO()
+                if level in ["", "info"]:
+                    with self.assertRaisesRegex(ValueError, "MAR_LOG_LEVEL must be DEBUG, INFO, WARN or ERROR"):
+                        exec(source, mod.__dict__)
+                    self.assertNotIn("handler", mod.__dict__)
+                    continue
+                with patch("sys.stdout", output):
+                    exec(source, mod.__dict__)
+                    self.assertEqual(mod.handler(event, None), {"status": "paused"})
+                if level in ["WARN", "ERROR"]:
+                    self.assertEqual(output.getvalue(), "")
+                else:
+                    self.assertEqual(json.loads(output.getvalue()), {
+                        "event": "installer_bootstrap_failure_preserved_later_progress",
+                        "error_code": "BuildStartFailed",
+                    })
+                with patch.object(self.aws, "get_parameter", side_effect=ClientError("AccessDenied")):
+                    with self.assertRaisesRegex(RuntimeError, "Installer state could not be read"):
+                        mod.handler(event, None)
+                self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["event"], "installer_aws_failed")
 
     def test_old_saved_control_is_rejected_and_preserved_without_start_or_repin(self):
         self.create()
@@ -353,7 +389,7 @@ class Controls(unittest.TestCase):
         event["headers"]["x-mar-csrf"]=hmac.new(b"s"*43,b"mar-install-progress-csrf",hashlib.sha256).hexdigest()
         def renew():
             log=io.StringIO()
-            with contextlib.redirect_stdout(log): result=mod.handler(event,None)
+            with patch.object(mod.app_log.handlers[0], "stream", log): result=mod.handler(event,None)
             return result,log.getvalue()
         for proof in [None,"short"]:
             mod.write("control",{**{key:value for key,value in control.items() if key!="renewal_proof"},**({"renewal_proof":proof} if proof else {})},True)
@@ -565,11 +601,12 @@ class Controls(unittest.TestCase):
             with self.subTest(phase=phase):
                 mod.progress(phase,"Saved setup status",c["release"],execution=c["execution"])
                 before=copy.deepcopy(self.aws.parameters)
-                with patch("builtins.print") as logged:
+                output = io.StringIO()
+                with patch.object(mod.app_log.handlers[0], "stream", output):
                     result=mod.handler({"operation":"failure","state":{"phase":"bootstrap","execution":execution,"build_error":"private upstream detail"}},None)
                 self.assertEqual(result["status"],"paused")
                 self.assertEqual(self.aws.parameters,before)
-                self.assertEqual(json.loads(logged.call_args.args[0])["error_code"],"BuildStartFailed")
+                self.assertEqual(json.loads(output.getvalue())["error_code"],"BuildStartFailed")
         # A real later-phase failure still reports failure rather than success.
         mod.handler({"operation":"failure","state":{"phase":"github","execution":execution}},None)
         self.assertEqual(mod.read("progress")["reason"],"build_failed")

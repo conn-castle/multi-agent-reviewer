@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import jsonata from "../infrastructure/node_modules/jsonata/jsonata.js";
+import { bootstrapTemplate } from "./browser-bootstrap.mjs";
 import { browserStarter } from "./browser-starter.mjs";
 import { checkImageParameters, targets } from "./package-release.mjs";
 
@@ -268,6 +269,9 @@ test("packages browser metadata and matching checksums without public CLI archiv
     const fnID = bootstrap.Resources[urlID].Properties.TargetFunctionArn["Fn::GetAtt"][0];
     assert.equal(bootstrap.Resources[fnID].Properties.PackageType, "Image");
     assert.deepEqual(bootstrap.Resources[fnID].Properties.Code, bundle.application_template.Resources[fnID].Properties.Code);
+    const missingLevel = structuredClone(bundle.application_template);
+    delete missingLevel.Resources[fnID].Properties.Environment.Variables.MAR_LOG_LEVEL;
+    assert.throws(() => bootstrapTemplate(missingLevel), { message: `Bootstrap requires MAR_LOG_LEVEL on ${fnID}` });
   }
   assert.ok(Object.keys(bootstrap.Resources).length < 25);
   assert.equal(Object.values(bootstrap.Resources).some(r=>r.Type.startsWith("AWS::SQS::")||r.Type==="AWS::Lambda::EventSourceMapping"),false,"bootstrap deferred queue");
@@ -322,19 +326,31 @@ test("packages browser metadata and matching checksums without public CLI archiv
 });
 
 
-test("the generated setup template pins platform logging", () => {
-  const { Resources } = browserStarter();
+test("the generated setup template projects its log level to every function and build", () => {
+  const { Resources, Parameters } = browserStarter();
+  assert.deepEqual(Object.keys(Parameters).filter(name => /loglevel/i.test(name)), ["LogLevel"]);
+  assert.equal(Parameters.LogLevel.Type, "String");
+  assert.equal(Parameters.LogLevel.Default, "INFO");
+  assert.deepEqual(Parameters.LogLevel.AllowedValues, ["DEBUG", "INFO", "WARN", "ERROR"]);
   const byType = type => Object.entries(Resources).filter(([, r]) => r.Type === type);
 
   assert.deepEqual(byType("AWS::ECS::TaskDefinition"), []);
   assert.deepEqual(byType("AWS::Logs::LogGroup"), []);
   const functions = byType("AWS::Lambda::Function");
+  const projects = byType("AWS::CodeBuild::Project");
+  assert.ok(projects.length > 0);
+  for (const [id, project] of projects) {
+    assert.deepEqual(project.Properties.Environment.EnvironmentVariables.filter(v => v.Name === "MAR_LOG_LEVEL"), [
+      { Name: "MAR_LOG_LEVEL", Value: { Ref: "LogLevel" }, Type: "PLAINTEXT" },
+    ], id);
+  }
   assert.deepEqual(functions.map(([id]) => id).sort(), [
     "ControlTask", "Progress", "Starter", "StatusReporter",
   ]);
   for (const [id, fn] of functions) {
     // Today's text output, pinned: under JSON with a level, the Python runtime
     // would open the root logger to the AWS SDK's debug records.
+    assert.deepEqual(fn.Properties.Environment.Variables.MAR_LOG_LEVEL, { Ref: "LogLevel" }, id);
     assert.match(fn.Properties.Runtime, /^python/, id);
     assert.deepEqual(fn.Properties.LoggingConfig, { LogFormat: "Text" }, id);
     const roleId = fn.Properties.Role["Fn::GetAtt"][0];
@@ -547,7 +563,7 @@ test("installer worker deadline includes AWS queue and provisioning time", async
 
 test("interface5 controls are ready before acknowledgement, with private starter and constrained progress authority", () => {
   const template = browserStarter(), resources = template.Resources;
-  assert.deepEqual(Object.keys(template.Parameters).sort(), ["AdminID","ExpectedAWSAccount","InstallationID","DownloadToken","SetupToken","ReleaseID","WorkerSHA256","ReleaseSHA256"].sort());
+  assert.deepEqual(Object.keys(template.Parameters).sort(), ["AdminID","ExpectedAWSAccount","InstallationID","DownloadToken","SetupToken","ReleaseID","WorkerSHA256","ReleaseSHA256","LogLevel"].sort());
   assert.equal(resources.ProgressURL.Properties.TargetFunctionArn["Fn::GetAtt"][0],"Progress");
   assert.equal(resources.ProgressURL.Properties.AuthType,"NONE");
   assert.equal(resources.ProgressInvokePermission.Properties.InvokedViaFunctionUrl,true);

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +23,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
 func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T) {
@@ -448,7 +452,7 @@ func (f releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { r
 func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T) {
 	directory := t.TempDir()
 	t.Setenv("TMPDIR", directory)
-	parameters := map[string]any{}
+	parameters := map[string]any{"LogLevel": map[string]string{"Type": "String", "Default": "INFO"}}
 	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
 		parameters[key] = map[string]string{"Type": "String"}
 	}
@@ -463,7 +467,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
 	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}})
-	bundle := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template}
+	bundle := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template, LifecycleTemplate: template}
 	for _, p := range install.NativeTargets {
 		bundle.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
 	}
@@ -477,7 +481,9 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		"/multi-agent-reviewer/license/installation": installation,
 	}
 	attempted := false
-	allowAttempt := false
+	allowAttempt, deploy := false, false
+	const repository = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
+	created := map[string]map[string]string{}
 	uploads, cachedGets, downloads := 0, 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		target := r.Header.Get("X-Amz-Target")
@@ -511,6 +517,11 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 			fmt.Fprint(w, `{"Version":1}`)
 			return
 		}
+		if target == "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken" {
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			fmt.Fprintf(w, `{"authorizationData":[{"authorizationToken":%q}]}`, base64.StdEncoding.EncodeToString([]byte("AWS:fixture")))
+			return
+		}
 		if r.Method == "PUT" {
 			uploads++
 			io.Copy(io.Discard, r.Body)
@@ -519,7 +530,11 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		}
 		if r.URL.Path == "/2016-08-19/account-settings" {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"AccountLimit":{"UnreservedConcurrentExecutions":0}}`)
+			available := 0
+			if deploy {
+				available = 10
+			}
+			fmt.Fprintf(w, `{"AccountLimit":{"UnreservedConcurrentExecutions":%d}}`, available)
 			return
 		}
 		if r.Method == "GET" {
@@ -527,9 +542,43 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 			w.Write(body)
 			return
 		}
-		r.ParseForm()
-		if r.Form.Get("Action") == "DescribeStacks" {
+		_ = r.ParseForm()
+		name := r.Form.Get("StackName")
+		switch r.Form.Get("Action") {
+		case "CreateStack":
+			if !deploy {
+				t.Errorf("unexpected CreateStack for %s", name)
+				http.Error(w, "unexpected stack creation", http.StatusBadRequest)
+				return
+			}
+			params := map[string]string{}
+			for i := 1; ; i++ {
+				key := r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))
+				if key == "" {
+					break
+				}
+				params[key] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
+			}
+			created[name] = params
+			fmt.Fprint(w, "<CreateStackResponse><CreateStackResult/></CreateStackResponse>")
+			return
+		case "DescribeStacks":
 			w.Header().Set("Content-Type", "text/xml")
+			if params := created[name]; params != nil {
+				outputs := map[string]string{"ReleaseID": params["ReleaseID"]}
+				switch name {
+				case "MarAssets":
+					outputs["Bucket"], outputs["RepositoryName"], outputs["RepositoryUri"] = "assets-bucket", "images", repository+"/images"
+				case "MultiAgentReviewer":
+					outputs["ManagementUrl"], outputs["WebhookUrl"], outputs["InstallPhase"] = "https://dashboard.example", "https://webhook.example", "bootstrap"
+				}
+				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/id</StackId><StackStatus>CREATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Outputs>`, name, name, params["ReleaseID"])
+				for key, value := range outputs {
+					fmt.Fprintf(w, "<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>", key, value)
+				}
+				fmt.Fprint(w, "</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>")
+				return
+			}
 			w.WriteHeader(400)
 			fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
 			return
@@ -542,6 +591,8 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	t.Setenv("AWS_ENDPOINT_URL", server.URL)
+	t.Setenv("AWS_ENDPOINT_URL_ECR", server.URL)
+	t.Setenv("AWS_ENDPOINT_URL_ECR_PUBLIC", server.URL)
 	t.Setenv("MAR_INSTALL_EXECUTION", "")
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
@@ -619,6 +670,60 @@ finally:
 	if json.Unmarshal(output, &after) != nil || before["message"] != after["message"] {
 		t.Fatalf("workflow overwrote authored quota guidance: %s", output)
 	}
+
+	t.Run("seeds both new stacks with the configured log level", func(t *testing.T) {
+		// A saved installation can already have all immutable images in ECR.
+		registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			target, ok := strings.CutPrefix(r.URL.Path, "/v2/images/manifests/"+bundle.Version+"-")
+			if !ok || r.Method != http.MethodHead || bundle.DeploymentDigest(target) == "" {
+				t.Errorf("unexpected registry request: %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", bundle.DeploymentDigest(target))
+			w.Header().Set("Content-Type", "application/vnd.docker.distribution.manifest.v2+json")
+			w.Header().Set("Content-Length", "2")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer registry.Close()
+		transport := remote.DefaultTransport.(*http.Transport)
+		proxy, dialTLS, dial := transport.Proxy, transport.DialTLSContext, transport.DialContext
+		transport.CloseIdleConnections()
+		t.Cleanup(func() {
+			transport.CloseIdleConnections()
+			transport.Proxy, transport.DialTLSContext, transport.DialContext = proxy, dialTLS, dial
+		})
+		transport.Proxy = nil
+		transport.DialContext = func(_ context.Context, _, address string) (net.Conn, error) {
+			return nil, fmt.Errorf("unexpected plaintext registry connection to %s", address)
+		}
+		transport.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != repository+":443" {
+				return nil, fmt.Errorf("unexpected registry host %s", address)
+			}
+			dialer := tls.Dialer{Config: registry.Client().Transport.(*http.Transport).TLSClientConfig}
+			return dialer.DialContext(ctx, network, registry.Listener.Addr().String())
+		}
+		deploy = true
+		values["/multi-agent-reviewer/setup/control"] = `{"installation":"` + installation + `","release":"` + release + `"}`
+		opts := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: bundle.NativeWorkerSHA, CacheBucket: "control-cache", Callback: Callback{RequestID: "request-id"}, LogLevel: "WARN"}
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatalf("bootstrap: %v", err)
+		}
+		for _, name := range []string{"MultiAgentReviewer", "MultiAgentReviewerLifecycle"} {
+			if got := created[name]["LogLevel"]; got != "WARN" {
+				t.Errorf("CreateStack for %s sent LogLevel %q, want WARN", name, got)
+			}
+		}
+		if value, ok := created["MarAssets"]["LogLevel"]; ok {
+			t.Errorf("MarAssets CreateStack unexpectedly sent LogLevel %q", value)
+		}
+	})
+
 }
 
 func TestDownloadAuthorizationFailuresClassifyHTTPStatus(t *testing.T) {

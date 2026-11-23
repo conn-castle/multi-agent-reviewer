@@ -19,7 +19,7 @@ import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import { Construct } from "constructs";
-import { applyPlatformLogging } from "./platform-logging";
+import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
 import { reviewRecorder } from "./recorder";
 
 export const DROPPED_CAPABILITIES = [
@@ -186,7 +186,7 @@ function githubIdString(id: number): string {
 export class ReviewerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ReviewerStackProps) {
     super(scope, id, props);
-    applyPlatformLogging(this);
+    applyPlatformLogging(this, applicationLogLevel(this));
     const catalogURL = new cdk.CfnParameter(this, "CatalogURL", {
       type: "String",
       minLength: 1,

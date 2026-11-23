@@ -93,7 +93,7 @@ def deliver():
         if delivery_status is not None:
             record["service_http_status"] = delivery_status
             record["delivery_action"] = "Automatic retry is scheduled. If authorization remains rejected, renew download access through ContinueSetup; installation work is retained."
-        print(json.dumps(record))
+        app_log.error(json.dumps(record))
         raise RuntimeError("Installation status could not be delivered; inspect the reporter logs. Existing installation work is retained.") from None
 
 

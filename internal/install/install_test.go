@@ -700,33 +700,32 @@ func TestStackFailuresCarryReasonAndAllowlistedServiceMetadata(t *testing.T) {
 var installedAssets = map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": ecrHost + "/images"}
 
 func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
-	for _, catalogURL := range []string{"", "https://fixture.example/releases"} {
-		label := "default"
-		if catalogURL != "" {
-			label = "explicit catalog"
-		}
-		t.Run(label, func(t *testing.T) {
+	for _, tc := range []struct{ name, catalogURL, logLevel string }{
+		{name: "defaults"},
+		{name: "explicit", catalogURL: "https://fixture.example/releases", logLevel: "WARN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			b := localRelease(t)
-			b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
+			b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL", "LogLevel"))
 			b.BootstrapTemplate = b.ApplicationTemplate
-			b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
+			b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL", "LogLevel"})
 			routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 			seedPrivateProviders(t, &b)
 			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 			cloud.lifecycleCatalogDefault = "https://multiagentreviewer.com/api/releases"
 			useAWS(t, cloud)
 			originalID := b.ID()
-			opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: catalogURL}
+			opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: tc.catalogURL, LogLevel: tc.logLevel}
 			if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
 				t.Fatalf("install: %v", err)
 			}
 			if cloud.lifecycleRelease != b.ID() || cloud.lifecycleParameters["ReleaseID"] != b.ID() || cloud.lifecycleParameters["ImageRepositoryName"] != "images" {
 				t.Fatalf("initial lifecycle stack did not receive native release identity: %+v", cloud.lifecycleParameters)
 			}
-			if value, present := cloud.lifecycleParameters["CatalogURL"]; value != catalogURL || present != (catalogURL != "") {
+			if value, present := cloud.lifecycleParameters["CatalogURL"]; value != tc.catalogURL || present != (tc.catalogURL != "") {
 				t.Fatalf("lifecycle create must omit an empty option: %v", cloud.lifecycleParameters)
 			}
-			retainedCatalog := catalogURL
+			retainedCatalog := tc.catalogURL
 			if retainedCatalog == "" {
 				retainedCatalog = cloud.lifecycleCatalogDefault
 			}
@@ -747,6 +746,14 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 				}
 			}
 			want = append(want, "CatalogURL")
+			if tc.logLevel != "" {
+				want = append(want, "LogLevel")
+			}
+			for _, parameters := range []map[string]string{cloud.applicationParameters, cloud.lifecycleParameters} {
+				if level, present := parameters["LogLevel"]; level != tc.logLevel || present != (tc.logLevel != "") {
+					t.Fatalf("stack create did not use the requested level or template default: %v", parameters)
+				}
+			}
 			if !slices.Equal(slices.Sorted(slices.Values(cloud.applicationParameterOrder)), slices.Sorted(slices.Values(want))) {
 				t.Fatalf("application stack parameters %v, want exactly %v", cloud.applicationParameterOrder, want)
 			}
@@ -772,11 +779,15 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 			// Completing bootstrap retains its catalog even if a caller supplies a
 			// different option; the lifecycle controllers keep their initial environment.
 			opts.CatalogURL = "https://other.example/releases"
+			opts.LogLevel = "ERROR"
 			if err := BrowserPhase(context.Background(), b, opts, false); err != nil {
 				t.Fatalf("complete: %v", err)
 			}
 			if value, present := cloud.applicationParameters["CatalogURL"]; value != retainedCatalog || !present || !cloud.applicationPreviousParameters["CatalogURL"] {
 				t.Fatalf("completion changed catalog configuration: %v previous=%v", cloud.applicationParameters, cloud.applicationPreviousParameters)
+			}
+			if value := cloud.applicationParameters["LogLevel"]; value != tc.logLevel || cloud.applicationPreviousParameters["LogLevel"] != (tc.logLevel != "") {
+				t.Fatalf("completion changed the log level: %v, previous=%v", cloud.applicationParameters, cloud.applicationPreviousParameters)
 			}
 			if cloud.calls["CreateStack"] != 3 || cloud.calls["ExecuteChangeSet"] != 1 {
 				t.Fatalf("completion recreated stacks or skipped the update: %v", cloud.calls)
@@ -786,9 +797,12 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 			cloud.applicationRelease = ""
 			cloud.applicationUpdated = false
 
-			opts.CatalogURL = catalogURL
+			opts.CatalogURL = tc.catalogURL
 			if err := BrowserPhase(context.Background(), b, opts, false); err != nil {
 				t.Fatalf("full create: %v", err)
+			}
+			if value := cloud.applicationParameters["LogLevel"]; value != "ERROR" {
+				t.Fatalf("full create did not seed the new application stack from the current setup input: %v", cloud.applicationParameters)
 			}
 			if value := cloud.applicationParameters["CatalogURL"]; value != retainedCatalog {
 				t.Fatalf("full create did not retain lifecycle catalog: %v", cloud.applicationParameters)

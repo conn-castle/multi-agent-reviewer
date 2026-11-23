@@ -37,7 +37,7 @@ func main() {
 }
 
 func run(loadConfig func(context.Context) (aws.Config, error)) int {
-	slog.SetDefault(logctx.New(os.Stdout, "webhook"))
+	logctx.Start(os.Stdout, "webhook")
 	slog.SetLogLoggerLevel(slog.LevelError)
 	handler, err := invocation(context.Background(), os.Getenv, loadConfig)
 	if err != nil {

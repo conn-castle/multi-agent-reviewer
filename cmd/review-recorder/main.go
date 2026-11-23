@@ -12,7 +12,7 @@ import (
 )
 
 func main() {
-	slog.SetDefault(logctx.New(os.Stdout, "review-recorder"))
+	logctx.Start(os.Stdout, "review-recorder")
 	slog.SetLogLoggerLevel(slog.LevelError)
 	cfg, err := awsbody.LoadConfig(context.Background())
 	if err == nil {

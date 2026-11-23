@@ -112,6 +112,60 @@ test("release catalog defaults stay in CloudFormation and every deployed consume
 });
 
 test.each([false, true])(
+  "every application and lifecycle consumer uses its stack's log level (canary: %s)",
+  (canary) => {
+    const { assets, application, lifecycle } = canary
+      ? synthRelease("acme/canary")
+      : release();
+    expect(assets.Parameters.LogLevel).toBeUndefined();
+    const level = { Ref: "LogLevel" };
+    const bootstrap = projectBootstrap(application);
+    for (const t of [application, lifecycle, bootstrap]) {
+      expect(
+        Object.keys(t.Parameters).filter((name) => /loglevel/i.test(name)),
+      ).toEqual(["LogLevel"]);
+      expect(t.Parameters.LogLevel).toMatchObject({
+        Type: "String",
+        Default: "INFO",
+        AllowedValues: ["DEBUG", "INFO", "WARN", "ERROR"],
+      });
+      for (const [id, resource] of Object.entries<any>(t.Resources)) {
+        const props = resource.Properties;
+        if (resource.Type === "AWS::Lambda::Function") {
+          expect({
+            id,
+            level: props.Environment.Variables.MAR_LOG_LEVEL,
+          }).toEqual({ id, level });
+          expect(props.LoggingConfig.ApplicationLogLevel).toBe("DEBUG");
+        }
+        if (resource.Type === "AWS::ECS::TaskDefinition") {
+          for (const container of props.ContainerDefinitions)
+            expect({
+              id,
+              levels: container.Environment?.filter(
+                (v: any) => v.Name === "MAR_LOG_LEVEL",
+              ),
+            }).toEqual({
+              id,
+              levels: [{ Name: "MAR_LOG_LEVEL", Value: level }],
+            });
+        }
+        if (resource.Type === "AWS::CodeBuild::Project")
+          expect({
+            id,
+            levels: props.Environment.EnvironmentVariables?.filter(
+              (v: any) => v.Name === "MAR_LOG_LEVEL",
+            ),
+          }).toEqual({ id, levels: [{ Name: "MAR_LOG_LEVEL", Value: level }] });
+
+        if (resource.Type === "AWS::Lambda::Version" && t === lifecycle)
+          expect(props.Description["Fn::Join"][1]).toContainEqual(level);
+      }
+    }
+  },
+);
+
+test.each([false, true])(
   "bootstrap retains both endpoint log configurations (canary: %s)",
   (canary) => {
     const { application } = canary ? synthRelease("acme/canary") : release();

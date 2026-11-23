@@ -38,9 +38,9 @@ test.each([false, true])(
     const existing = ids
       .filter((id) => !id.startsWith("ReviewRecorder"))
       .map((id) => [id, resources[id]]);
-    // The stored deployment record lists the recorder under functions. That
-    // entry is the only difference from main in any existing resource: check
-    // it there, remove it, and fingerprint everything else.
+    // Keep the recorder isolation comparison against the original baseline.
+    // The installation-wide environment setting is verified independently
+    // against every synthesized function and task in lifecycle.test.ts.
     const recorders = ids.filter(
       (id) =>
         id.startsWith("ReviewRecorder") &&
@@ -49,6 +49,16 @@ test.each([false, true])(
     expect(recorders).toHaveLength(1);
     // Work on a copy so later assertions see the synthesized template.
     const compared = structuredClone(existing);
+    for (const [, resource] of compared) {
+      if (resource.Type === "AWS::Lambda::Function") {
+        delete resource.Properties.Environment?.Variables?.MAR_LOG_LEVEL;
+      } else if (resource.Type === "AWS::ECS::TaskDefinition") {
+        for (const container of resource.Properties.ContainerDefinitions)
+          container.Environment = container.Environment.filter(
+            (variable: { Name: string }) => variable.Name !== "MAR_LOG_LEVEL",
+          );
+      }
+    }
     const record = compared
       .map(([, resource]) => resource)
       .find(

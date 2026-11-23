@@ -159,6 +159,86 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 	}
 }
 
+func TestStageLogLevelKeepsOutcomeStdout(t *testing.T) {
+	const child = "MAR_TEST_STAGE_LOG_LEVEL"
+	if os.Getenv(child) == "1" {
+		// Exercise the production startup and stage dispatcher with a stage
+		// that emits at DEBUG. The stock stages emit no DEBUG records.
+		cloudStages["fixture"] = func(ctx context.Context, _ []byte, _ cloudstage.Host) (cloudstage.Outcome, error) {
+			slog.DebugContext(ctx, "fixture_debug")
+			slog.ErrorContext(ctx, "fixture_error")
+			return cloudstage.Outcome{Stage: "fixture", Status: "recorded"}, nil
+		}
+		os.Args = []string{os.Args[0], "cloud-stage", "fixture"}
+		main()
+		return
+	}
+	deadline := time.Now().Add(time.Minute).Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		name   string
+		levels []string
+		logged string // the rejected value as the startup error reports it
+	}{
+		{"unset", []string{"INFO", "WARN", "ERROR"}, ""},
+		{"DEBUG", []string{"DEBUG", "INFO", "WARN", "ERROR"}, ""},
+		{"INFO", []string{"INFO", "WARN", "ERROR"}, ""},
+		{"WARN", []string{"WARN", "ERROR"}, ""},
+		{"ERROR", []string{"ERROR"}, ""},
+		{"TRACE", nil, "TRACE"},
+		{"", nil, ""},
+		{"AKIA" + strings.Repeat("A", 16), nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStageLogLevelKeepsOutcomeStdout$")
+			cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+				return strings.HasPrefix(entry, "MAR_LOG_LEVEL=")
+			})
+			cmd.Env = append(cmd.Env, child+"=1", `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`,
+				"MAR_LIFECYCLE_TABLE=", ecscompletion.TokenEnv+"=", "ECS_CONTAINER_METADATA_URI_V4=:invalid",
+				"MAR_EXECUTION_DEADLINE="+deadline)
+			if tc.name != "unset" {
+				cmd.Env = append(cmd.Env, "MAR_LOG_LEVEL="+tc.name)
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			records := jsonRecords(t, stderr.Bytes())
+			if tc.levels == nil {
+				if cmd.ProcessState.ExitCode() != 2 || stdout.Len() != 0 || len(records) != 1 ||
+					records[0]["level"] != "ERROR" || records[0]["msg"] != "log_level_invalid" ||
+					records[0]["mar_log_level"] != tc.logged || records[0]["allowed"] != "DEBUG INFO WARN ERROR" ||
+					tc.name != tc.logged && tc.name != "" && strings.Contains(stderr.String(), tc.name) {
+					t.Fatalf("startup did not refuse invalid level: %v, stdout=%q stderr=%q", err, &stdout, &stderr)
+				}
+				return
+			}
+			if err != nil || stdout.String() != "{\"stage\":\"fixture\",\"status\":\"recorded\"}\n" {
+				t.Fatalf("stage protocol changed: %v, stdout=%q stderr=%q", err, &stdout, &stderr)
+			}
+			expected := map[string]string{
+				"fixture_debug": "DEBUG", "heartbeat": "INFO",
+				"task_identity_unavailable": "WARN", "fixture_error": "ERROR",
+			}
+			for _, record := range records {
+				level, msg := record["level"].(string), record["msg"].(string)
+				if !slices.Contains(tc.levels, level) {
+					t.Errorf("below-threshold record: %v", record)
+				}
+				if expected[msg] == level {
+					delete(expected, msg)
+				}
+			}
+			for msg, level := range expected {
+				if slices.Contains(tc.levels, level) {
+					t.Errorf("missing %s record: %s", level, msg)
+				}
+			}
+		})
+	}
+}
+
 func TestStageCompletionFailureKeepsOutcomeAndDiagnosis(t *testing.T) {
 	const child = "MAR_TEST_STAGE_COMPLETION_FAILURE"
 	if os.Getenv(child) == "1" {

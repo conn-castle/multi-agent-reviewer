@@ -270,9 +270,9 @@ def handler(event, _context):
         return reply(200, page(nonce, content, csrf, active, pending, attention=state.get("phase") in ["paused", "failed"]))
     except RenewalProofMissing:
         # Deterministic, so it gets the fixed support action instead of retry.
-        print(json.dumps({"event": "installer_progress_failed", "error_code": "renewal_proof_missing"}))
+        app_log.error(json.dumps({"event": "installer_progress_failed", "error_code": "renewal_proof_missing"}))
         return reply(409, RenewalProofMissing.message)
     except Exception as error:
         # Never expose exceptions, upstream bodies, cookies, bearer or claim values.
-        print(json.dumps({"event": "installer_progress_failed", "error_type": type(error).__name__}))
+        app_log.error(json.dumps({"event": "installer_progress_failed", "error_type": type(error).__name__}))
         return reply(503, "Installation action could not be confirmed. Retry the same action to reconcile it; inspect AWS workflow logs if it persists. Existing work is retained.")

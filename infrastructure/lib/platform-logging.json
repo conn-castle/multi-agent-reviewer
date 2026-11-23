@@ -1,4 +1,10 @@
 {
+  "logLevel": {
+    "Type": "String",
+    "Default": "INFO",
+    "AllowedValues": ["DEBUG", "INFO", "WARN", "ERROR"],
+    "Description": "The minimum level for Multi-Agent Reviewer application logs."
+  },
   "goLambda": {
     "LogFormat": "JSON",
     "ApplicationLogLevel": "DEBUG",

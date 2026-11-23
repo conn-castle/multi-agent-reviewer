@@ -51,7 +51,7 @@ func (e *startupError) Unwrap() error { return e.cause }
 
 func main() {
 	mode := os.Getenv("MAR_HANDLER_MODE")
-	slog.SetDefault(logctx.New(os.Stdout, loggingComponent(mode)))
+	logctx.Start(os.Stdout, loggingComponent(mode))
 	slog.SetLogLoggerLevel(slog.LevelError)
 	handler, err := invocation(mode)
 	if err != nil {

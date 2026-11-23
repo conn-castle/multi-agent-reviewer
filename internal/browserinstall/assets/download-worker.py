@@ -96,6 +96,6 @@ except Exception as error:
         if error.code == 401:
             failure["message"] = "Download authorization is invalid or expired. Open ContinueSetup and Renew download access, then resume the existing installation. Access lasts 8 hours; AWS work is retained."
         error.close()
-    print(json.dumps(failure))
+    app_log.error(json.dumps(failure))
     sys.exit(1)
 os.execv("./worker", ["./worker"])
