@@ -268,6 +268,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			return err
 		}
 	}
+	logctx.Phase(ctx, "load_installation_release")
 	var bundle install.Bundle
 	var directory string
 	if opts.Phase == "bootstrap" {
@@ -391,6 +392,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		}
 		failureReason = "dashboard_deployment_failed"
 		installOpts := install.Options{Account: opts.Account, Region: opts.Region, LifecycleTemplateBucket: opts.CacheBucket, LogLevel: opts.LogLevel, NativeProgress: func(message string) error { return progress("installing", message) }}
+		logctx.Phase(ctx, "plan_bootstrap_stack")
 		if err = install.BrowserPhase(ctx, bundle, installOpts, true); err != nil {
 			var native *install.Error
 			if errors.As(err, &native) && (native.Reason == "native_tool_preparation_failed" || native.Reason == "native_runtime_mismatch" || native.Reason == "native_recipe_mismatch") {
@@ -499,6 +501,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		}
 		installOpts.ApplicationBaseline = &install.StackIdentity{ID: binding.AppStack, Release: binding.Installed, Outputs: map[string]string{"ManagementUrl": binding.ManagementOrigin, "WebhookUrl": binding.WebhookOrigin, "ManagementAuthTable": binding.AppTable}}
 	}
+	logctx.Phase(ctx, "plan_application_stack")
 	if err = install.BrowserPhase(ctx, bundle, installOpts, false); err != nil {
 		return err
 	}
@@ -551,6 +554,7 @@ func output(result *cloudformation.DescribeStacksOutput, key string) string {
 // Persist verified endpoint readiness for installation progress.
 // Only the private starter responds to CloudFormation; workers never do.
 func saveBootstrapResult(ctx context.Context, p management.Parameters, requestID, managementURL, token string) error {
+	logctx.Phase(ctx, "commit_bootstrap_result")
 	if requestID == "" || strings.ContainsAny(requestID, "/\\") || managementURL == "" {
 		return failure.New("bootstrap confirmation identity is invalid")
 	}

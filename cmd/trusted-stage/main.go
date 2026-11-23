@@ -75,7 +75,7 @@ func invocation(mode string, cfg aws.Config, store artifacts.Store, table string
 		o.Retryer = retry.NewStandard(func(r *retry.StandardOptions) { r.MaxAttempts = 3; r.MaxBackoff = time.Second })
 	})
 	parameters := ssm.NewFromConfig(cfg)
-	return logctx.Lambda(maintenance.Wrap(func(ctx context.Context, input preparationInput) (preparationResponse, error) {
+	return logctx.LambdaWithStart(maintenance.Wrap(func(ctx context.Context, input preparationInput) (preparationResponse, error) {
 		check := trustedworkflow.Checker{API: workflows, Identity: input.Identity()}.Check
 		return preparationInvocation(ctx, input, mode, "/tmp", store, check, func(root string) cloudstage.Host {
 			return cloudstage.Host{PrepareRoot: root, CapacityCheck: cloudstage.IsStorageExhausted, TokenRunner: func(token string) prepare.Runner { return scopedRunner(token, root, githubcli.Run) }, Mint: func(ctx context.Context, owner, repo string, _ bool) (string, error) {
@@ -129,7 +129,9 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	if ctx.Err() != nil {
 		return failed(context.Cause(ctx))
 	}
+	ctx = cloudstage.WorkContext(ctx, mode, []byte(input.Request), input.Execution)
 	preparationCheck := check
+	logctx.Phase(ctx, "verify_workflow_liveness")
 	guard, err := trustedworkflow.Start(ctx, func(checkCtx context.Context) error {
 		return trustedCheckError(checkCtx, preparationCheck(checkCtx))
 	}, trustedworkflow.PollInterval)
@@ -153,6 +155,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		if err := trustedCheckError(ctx, check(ctx)); err != nil {
 			return failed(err)
 		}
+		slog.InfoContext(ctx, "work_skipped", "operation", "prepare_snapshot", "reason", "preparation_already_committed")
 		return cloudstage.Outcome{Status: cloudstage.StatusRecorded, Classification: "success"}, nil
 	}
 	if err := cleanWorkspaces(scratch); err != nil {

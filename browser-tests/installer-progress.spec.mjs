@@ -13,12 +13,13 @@ try:
     control=fixture.create();mod=fixture.modules['progress']
     fixture.aws.executions[control['execution']]['status']='FAILED'
     mod.progress('paused','Installation paused; AWS work retained.',control['release'])
-    print(json.dumps(mod.handler(json.load(sys.stdin),None)))
+    print('MAR_RESULT '+json.dumps(mod.handler(json.load(sys.stdin),None)))
 finally:
     fixture.doCleanups()
 `], { cwd: root, input:JSON.stringify(event), encoding: 'utf8', timeout:10000 });
   if (result.status !== 0) throw new Error(result.stderr);
-  return JSON.parse(result.stdout);
+  // Handlers also log to stdout, so the result line carries a marker.
+  return JSON.parse(result.stdout.split("\n").find(line => line.startsWith("MAR_RESULT ")).slice(11));
 }
 
 test('actual progress handler cookie is accepted only by its host and protects fragment exchange and CSRF Resume', async ({ page, context }) => {

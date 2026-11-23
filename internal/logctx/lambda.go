@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync/atomic"
 
+	"github.com/aws/aws-lambda-go/cfn"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 )
@@ -28,10 +29,22 @@ type invocationErrorKey struct{}
 // payload record. A panic always gets its own record before it continues to
 // the Lambda runtime.
 func Lambda(handler any) lambda.Handler {
+	return wrapLambda(handler, false)
+}
+
+// LambdaWithStart logs the invocation before Lambda middleware can block.
+func LambdaWithStart(handler any) lambda.Handler {
+	return wrapLambda(handler, true)
+}
+
+func wrapLambda(handler any, start bool) lambda.Handler {
 	h := lambda.NewHandler(handler)
 	return invocationHandler(func(ctx context.Context, payload []byte) ([]byte, error) {
 		if invocation, ok := lambdacontext.FromContext(ctx); ok {
-			ctx = With(ctx, LambdaRequestID, invocation.AwsRequestID)
+			ctx = With(ctx, LambdaRequestID, RequestID(invocation.AwsRequestID))
+		}
+		if start && slog.Default().Enabled(ctx, slog.LevelInfo) {
+			Phase(lambdaIdentity(ctx, payload), "invocation_start")
 		}
 		var written atomic.Bool
 		ctx = context.WithValue(ctx, invocationErrorKey{}, &written)
@@ -49,5 +62,15 @@ func Lambda(handler any) lambda.Handler {
 			slog.LogAttrs(ctx, slog.LevelError, "invocation_failed", CauseOf(err).Attr())
 		}
 		return response, err
+	})
+}
+
+// CloudFormation logs just before the SDK sends the custom-resource response.
+func CloudFormation(handle cfn.CustomResourceFunction) cfn.CustomResourceLambdaFunction {
+	return cfn.LambdaWrap(func(ctx context.Context, event cfn.Event) (string, map[string]any, error) {
+		ctx = With(ctx, "cloudformation_request_id", RequestID(event.RequestID), "stack_arn", CloudFormationID(event.StackID))
+		id, data, err := handle(ctx, event)
+		Phase(ctx, "respond_cloudformation")
+		return id, data, err
 	})
 }

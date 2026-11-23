@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -283,6 +284,9 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 	rows, e := a.Store.query(ctx, "status/")
 	if e != nil {
 		return e
+	}
+	if len(rows) > 0 {
+		logctx.Phase(ctx, "replay_saved_status")
 	}
 	var cursor struct{ Key string }
 	var previous any

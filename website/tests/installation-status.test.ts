@@ -173,7 +173,7 @@ try:
     fixture.state('starting',1)
     m.handler({},None)
     args=fixture.vendor.call_args.args
-    print(json.dumps({'body':args[1],'token':args[2]}))
+    print('MAR_RESULT '+json.dumps({'body':args[1],'token':args[2]}))
 finally:fixture.doCleanups()
 `,
       ],
@@ -189,7 +189,13 @@ finally:fixture.doCleanups()
       },
     );
     assert.equal(producer.status, 0, producer.stderr);
-    const customer = JSON.parse(producer.stdout);
+    // Handlers also log to stdout, so the result line carries a marker.
+    const customer = JSON.parse(
+      producer.stdout
+        .split("\n")
+        .find((line) => line.startsWith("MAR_RESULT "))!
+        .slice(11),
+    );
     assert.equal(
       customer.token,
       token,

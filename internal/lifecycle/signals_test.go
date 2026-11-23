@@ -574,3 +574,30 @@ func TestAWSFailureReasonWithoutAuthoredMessage(t *testing.T) {
 		t.Fatalf("malformed reasons: %s", &logs)
 	}
 }
+
+// A step invocation names itself before its first AWS call; a wait with no
+// event to wait for writes nothing.
+func TestWorkerStepRecordsItsStartAndAnIdleWaitIsQuiet(t *testing.T) {
+	h := newHarness(t)
+	h.start(t)
+	h.through(t, "prepare", "pause")
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "lifecycle-worker"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	if _, e := h.updater.Worker(context.Background(), h.input("wait")); e == nil {
+		t.Fatal("a wait without a task token was accepted")
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("idle wait logged: %s", &logs)
+	}
+	in := h.input("backup")
+	if _, e := h.updater.Worker(context.Background(), in); e != nil {
+		t.Fatal(e)
+	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) == 0 || lines[0]["msg"] != logctx.PhaseMessage || lines[0]["operation"] != "invocation_start" ||
+		lines[0]["step"] != "backup" || lines[0]["update_operation_id"] != in.Operation {
+		t.Fatalf("step did not record its start first: %v", lines)
+	}
+}

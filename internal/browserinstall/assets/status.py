@@ -19,7 +19,7 @@ HANDOFF = re.compile(r"v1\.[A-Za-z0-9_-]{60,1400}")
 ACTIVE = {"starting", "verifying_administrator", "downloading", "installing", "connecting_github", "completing", "linking_account"}
 
 
-def deliver():
+def deliver(context, begin):
     delivery_status = None
     try:
         # The schedule may fire before the private starter creates its records.
@@ -40,6 +40,16 @@ def deliver():
         # This snapshot's completion was stored by MAR only if a delivery of
         # exactly this sequence was accepted, now or earlier.
         acknowledged = bool(receipt) and receipt["sequence"] == sequence
+        # Only a snapshot not yet delivered is logged; an unchanged heartbeat
+        # sample stays quiet.
+        new_snapshot = not receipt or receipt["sequence"] < sequence
+
+        def superseded():
+            if new_snapshot:
+                work_log("installer_status", "deliver_installation_status", context,
+                         event="installation_status_receipt", outcome="superseded",
+                         execution=state.get("execution"))
+            return {"status": "superseded", "fast": True}
         handoff = False
         if state["phase"] != "complete" or not receipt or receipt["sequence"] < sequence:
             # Reporting has its own purpose and lifetime. Expiry of the download
@@ -62,6 +72,8 @@ def deliver():
             if outcome and outcome.get("installation") == c["installation"] and outcome.get("release") == c["release"] and isinstance(outcome.get("handoff"), str) and HANDOFF.fullmatch(outcome["handoff"]):
                 report["handoff"] = outcome["handoff"]
                 handoff = True
+            if new_snapshot:
+                begin(state.get("execution"))
             status, response, _headers = vendor("status", report, key)
             if status != 200 or not isinstance(response.get("accepted"), bool):
                 delivery_status = status
@@ -70,7 +82,7 @@ def deliver():
                 # MAR already holds a newer sequence (an overlapping invocation
                 # or a newer phase). Nothing was stored for this snapshot: keep
                 # the receipt and schedule, and report the newest state next.
-                return {"status": "superseded", "fast": True}
+                return superseded()
             if not receipt or receipt["sequence"] < sequence:
                 write("status-delivery", {"release": c["release"], "sequence": sequence}, True)
             acknowledged = True
@@ -79,8 +91,12 @@ def deliver():
             # and is still the newest canonical progress.
             latest = aws_client("ssm").get_parameter(Name=PREFIX + "progress", WithDecryption=True)["Parameter"]["Version"]
             if not acknowledged or latest != sequence:
-                return {"status": "superseded", "fast": True}
+                return superseded()
+            begin(state.get("execution"))
             aws_client("events").disable_rule(Name=os.environ["MAR_STATUS_RULE"])
+            work_log("installer_status", "disable_status_schedule", context,
+                     event="installation_status_receipt", outcome="accepted",
+                     execution=state.get("execution"))
         # The private setup link normally follows connect_github within moments.
         # Wait for it closely only for ten minutes after that report: a link
         # that never arrives (expired setup authorization or a mismatched
@@ -103,6 +119,13 @@ def handler(event, context):
     # need not wait a full minute; a waiting phase reports once a minute.
     # Direct invocations do one delivery. Completion stops both loops and rule.
     scheduled = event.get("source") == "aws.events"
+    mode = "scheduled" if scheduled else "direct"
+    announced = False
+    def begin(execution=None):
+        nonlocal announced
+        if not announced:
+            work_log("installer_status", "invocation_start", context, mode=mode, execution=execution)
+            announced = True
     started = time.monotonic()
     result = None
     failure = False
@@ -114,7 +137,7 @@ def handler(event, context):
             if delay > 0:
                 time.sleep(delay)
         try:
-            result = deliver()
+            result = deliver(context, begin)
             failure = False
         except RuntimeError:
             if not scheduled:

@@ -102,40 +102,40 @@ var allocations = map[Unit]Allocation{
 	WebhookAccepted: {Target: 950, Observed: 12_009, Reason: "owner decision on delivery/operation logs (reference §10)", Lambda: true},
 	WebhookIgnored:  {Target: 750, Observed: 1_603, Reason: "owner decision on ignored-delivery and operation logs (reference §10)", Lambda: true},
 	WebhookReplay:   {Target: 950, Observed: 5_163, Reason: "owner decision on delivery/operation logs (reference §10)", Lambda: true},
-	Admission:       {Target: 1_700, Observed: 14_411, Reason: "stage 2 admission timing record (reference §10)", Lambda: true},
-	PrepareLambda:   {Target: 2_200, Observed: 10_285, Reason: "timing-object deduplication and stage 2 step timing (reference §10)", Lambda: true},
-	PrepareCapacity: {Target: 2_200, Observed: 4_088, Reason: "stage 2 step timing for pre-store diagnostics (reference §10)", Lambda: true},
-	PrepareTask:     {Target: 2_200, Observed: 4_342, Reason: "stage 2 step timing for pre-store diagnostics (reference §10)"},
-	Review:          {Target: 1_000, Observed: 5_192, Reason: "stage 2 step timing for pre-store diagnostics (reference §10)"},
-	Extract:         {Target: 850, Observed: 5_204, Reason: "stage 2 step timing and retained extraction diagnostics (reference §10)"},
-	ExtractFailed:   {Target: 850, Observed: 12_611, Reason: "stage 2 step timing and retained extraction diagnostics (reference §10)"},
-	Group:           {Target: 1_600, Observed: 3_184, Reason: "stage 2 step timing and retained grouping diagnostics (reference §10)"},
-	GroupFailed:     {Target: 1_600, Observed: 12_699, Reason: "stage 2 step records replace the timing events logged after the diagnostic upload cutoff (reference §10)"},
-	FinalizeStage:   {Target: 1_500, Observed: 5_509, Reason: "stage 2 step timing for the setup and database failure (reference §10)"},
-	FinalizeRun:     {Target: 1_500},
-	TaskCommand:     {Target: 450, Observed: 711, Reason: "owner decision after measuring healthy ECS stdout and metadata availability"},
+	Admission:       {Target: 1_700, Observed: 15_400, Reason: "stage 2 admission timing record (reference §10)", Lambda: true},
+	PrepareLambda:   {Target: 2_200, Observed: 14_050, Reason: "timing-object deduplication and stage 2 step timing (reference §10)", Lambda: true},
+	PrepareCapacity: {Target: 2_200, Observed: 4_600, Reason: "stage 2 step timing for pre-store diagnostics (reference §10)", Lambda: true},
+	PrepareTask:     {Target: 2_200, Observed: 5_330, Reason: "stage 2 step timing for pre-store diagnostics (reference §10)"},
+	Review:          {Target: 1_000, Observed: 6_450, Reason: "stage 2 step timing for pre-store diagnostics (reference §10)"},
+	Extract:         {Target: 850, Observed: 6_620, Reason: "stage 2 step timing and retained extraction diagnostics (reference §10)"},
+	ExtractFailed:   {Target: 850, Observed: 13_600, Reason: "stage 2 step timing and retained extraction diagnostics (reference §10)"},
+	Group:           {Target: 1_600, Observed: 4_400, Reason: "stage 2 step timing and retained grouping diagnostics (reference §10)"},
+	GroupFailed:     {Target: 1_600, Observed: 14_000, Reason: "stage 2 step records replace the timing events logged after the diagnostic upload cutoff (reference §10)"},
+	FinalizeStage:   {Target: 1_500, Observed: 6_200, Reason: "stage 2 step timing for the setup and database failure (reference §10)"},
+	FinalizeRun:     {Target: 1_500, Observed: 2_100, Reason: "phase and decision records pending timing reductions"},
+	TaskCommand:     {Target: 450, Observed: 1_040, Reason: "owner decision after measuring healthy ECS stdout and metadata availability"},
 	Heartbeat:       {Target: 120, Observed: 469, Reason: "owner decision on heartbeat interval or allocation after AWS measurement (reference §7.6)"},
 	ResourceSample:  {Target: 100, Observed: 1_140, Reason: "stage 2 CPU and memory step records (reference §10)"},
-	Completion:      {Target: 100, Lambda: true},
-	// Successful recorder invocations emit no app lines or system logs at WARN.
-	Recorder: {},
+	Completion:      {Target: 100, Observed: 1_020, Reason: "phase and decision records pending timing reductions", Lambda: true},
+	// Successful recorder invocations emit phase lines at INFO.
+	Recorder: {Target: 100, Observed: 900, Reason: "phase and decision records pending timing reductions"},
 	// An item error costs one app line. Budget the full platform reserve
 	// for a failed delivery in case of WARN-level Lambda failures.
 	RecorderError: {Target: 2 * 768, Lambda: true}, // Item Error and possible writer cleanup Error.
-	TaskStopped:   {Target: 100, Lambda: true},
-	TaskKilled:    {Target: 600, Lambda: true},
-	KillReplay:    {Target: 600, Observed: 797, Reason: "owner decision on the upload reconciliation record a redelivered receipt writes", Lambda: true},
+	TaskStopped:   {Target: 100, Observed: 930, Reason: "phase and decision records pending timing reductions", Lambda: true},
+	TaskKilled:    {Target: 600, Observed: 1_350, Reason: "phase and decision records pending timing reductions", Lambda: true},
+	KillReplay:    {Target: 600, Observed: 1_880, Reason: "owner decision on the upload reconciliation record a redelivered receipt writes", Lambda: true},
 	StopRequest:   {Target: 500},
-	Report:        {Target: 350, Observed: 7_152, Reason: "owner decision on report spans and retained diagnostics (reference §10)"},
-	Join:          {Target: 2_200, Observed: 6_002, Reason: "owner decision on report spans and deduplication of retained join (reference §10)"},
-	Queue:         {Target: 100, Lambda: true},
-	QueueFailed:   {Target: 750, Observed: 826, Reason: "owner decision on logging an AWS failure only where it is handled (reference question 9)", Lambda: true},
-	QueueReplay:   {Target: 150, Lambda: true},
-	ExtractStatus: {Target: 400, Observed: 3_638, Reason: "owner decision on report spans and retained branch diagnostics (reference §10)", Lambda: true},
-	ExtractRetry:  {Target: 700, Observed: 3_353, Reason: "owner decision on report spans (reference §10)", Lambda: true},
-	Reconcile:     {Target: 1_300, Lambda: true},
+	Report:        {Target: 350, Observed: 9_370, Reason: "owner decision on report spans and retained diagnostics (reference §10)"},
+	Join:          {Target: 2_200, Observed: 7_990, Reason: "owner decision on report spans and deduplication of retained join (reference §10)"},
+	Queue:         {Target: 100, Observed: 400, Reason: "phase and decision records pending timing reductions", Lambda: true},
+	QueueFailed:   {Target: 750, Observed: 1_480, Reason: "owner decision on logging an AWS failure only where it is handled (reference question 9)", Lambda: true},
+	QueueReplay:   {Target: 150, Observed: 750, Reason: "phase and decision records pending timing reductions", Lambda: true},
+	ExtractStatus: {Target: 400, Observed: 5_000, Reason: "owner decision on report spans and retained branch diagnostics (reference §10)", Lambda: true},
+	ExtractRetry:  {Target: 700, Observed: 3_500, Reason: "owner decision on report spans (reference §10)", Lambda: true},
+	Reconcile:     {Target: 1_300, Observed: 3_400, Reason: "phase and decision records pending timing reductions", Lambda: true},
 	Retry:         {Target: 900},
-	Wake:          {Target: 350, Lambda: true},
+	Wake:          {Target: 350, Observed: 720, Reason: "phase and decision records pending timing reductions", Lambda: true},
 }
 
 func Allowance(unit Unit) Allocation {
@@ -201,8 +201,8 @@ func (w Workload) Counts() map[Unit]int {
 // preparation; every ECS task's STOPPED event invokes the STOPPED writer once,
 // review, extraction and grouping through the evidence rules (which store a
 // receipt) and preparation and finalization through the log-only rule for the
-// reported machines (which stores none). An ordinary stop writes no MAR bytes
-// on either path, so it costs only the Lambda reserve. Assumptions only an
+// reported machines (which stores none). An ordinary stop writes invocation and, for trusted evidence families,
+// receipt commit phases. Assumptions only an
 // installation can confirm: one accepted, two ignored and one redelivered
 // webhook delivery (reference §7.2); a lifecycle wake for every STOPPED
 // delivery and the terminal execution plus two review-history database

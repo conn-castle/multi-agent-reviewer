@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
@@ -157,12 +159,16 @@ func (g GitHub) Upsert(ctx context.Context, repository string, check Check, know
 		return CheckIdentity{}, err
 	}
 	if found != nil && found.Status == "completed" && check.Status != "completed" {
+		checkReceipt(ctx, "skipped", *found, "already_completed")
 		return *found, nil
 	}
 	head := check.Head
 	var result CheckIdentity
+	logctx.Phase(ctx, "write_github_check")
+	outcome := "created"
 	if found != nil {
 		check.Head = ""
+		outcome = "updated"
 		err = g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repository, found.ID), check, &result)
 	} else {
 		err = g.request(ctx, "POST", "/repos/"+repository+"/check-runs", check, &result)
@@ -173,7 +179,29 @@ func (g GitHub) Upsert(ctx context.Context, repository string, check Check, know
 	if result.ID <= 0 || result.App.ID != g.AppID || result.Head != head || result.RunID != check.RunID || (found != nil && result.ID != found.ID) {
 		return result, failure.New("GitHub Check response has an unexpected identity")
 	}
+	checkReceipt(ctx, outcome, result, "")
 	return result, nil
+}
+
+func checkReceipt(ctx context.Context, outcome string, check CheckIdentity, reason string) {
+	attrs := []any{"operation", "github_check", "outcome", outcome}
+	if check.ID > 0 {
+		attrs = append(attrs, "check_id", check.ID)
+	}
+	// These are the documented GitHub response enums. Keep unknown response
+	// values out of logs, including arbitrary text from erroring proxies.
+	switch check.Status {
+	case "queued", "in_progress", "completed", "requested", "waiting", "pending":
+		attrs = append(attrs, "status", check.Status)
+	}
+	switch check.Conclusion {
+	case "action_required", "cancelled", "failure", "neutral", "success", "skipped", "stale", "timed_out", "startup_failure":
+		attrs = append(attrs, "conclusion", check.Conclusion)
+	}
+	if reason != "" {
+		attrs = append(attrs, "reason", reason)
+	}
+	slog.InfoContext(ctx, "github_check_receipt", attrs...)
 }
 
 func (g GitHub) Eyes(ctx context.Context, repository string, pr int) error {
@@ -220,13 +248,22 @@ func (g GitHub) SupersedePrevious(ctx context.Context, repository, head, run str
 	}
 	title := fmt.Sprintf("Superseded by recovery attempt %d", generation)
 	if previous.Output.Title == title {
+		checkReceipt(ctx, "skipped", *previous, "already_superseded")
 		return nil
 	}
 	output := Output{Title: title, Summary: fmt.Sprintf("**[Recovery attempt %d](https://github.com/%s/runs/%d) continues this review.** This attempt retains its original failure below; use the linked Check for current status and Resume review.\n\n%s", generation, repository, currentID, previous.Output.Summary)}
 	// Do not send status or conclusion: changing history to neutral could hide
 	// an unresolved failure in GitHub's required-check evaluation.
-	return g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repository, previous.ID), struct {
+	logctx.Phase(ctx, "supersede_github_check", "check_id", previous.ID)
+	err = g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repository, previous.ID), struct {
 		Actions []Action `json:"actions"`
 		Output  Output   `json:"output"`
 	}{Actions: []Action{}, Output: output}, nil)
+	if err != nil {
+		return err
+	}
+	// Supersession needs only GitHub's acknowledgment, so its response body
+	// is not read. The PATCH leaves status and conclusion unchanged.
+	checkReceipt(ctx, "superseded", *previous, "")
+	return nil
 }

@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-lambda-go/cfn"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -81,6 +80,9 @@ func invocation(mode string) (lambda.Handler, error) {
 		if e != nil {
 			return nil, e
 		}
+		if mode == "lifecycle-schema-provision" {
+			return logctx.LambdaWithStart(handler), nil
+		}
 		return logctx.Lambda(handler), nil
 	}
 	if mode == "model-catalog-result" {
@@ -88,7 +90,7 @@ func invocation(mode string) (lambda.Handler, error) {
 		if err != nil {
 			return nil, err
 		}
-		return logctx.Lambda(maintenance.Wrap(management.CatalogFailure(modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), Table: os.Getenv("MAR_AUTH_TABLE")}), cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), nil
+		return logctx.LambdaWithStart(maintenance.Wrap(management.CatalogFailure(modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), Table: os.Getenv("MAR_AUTH_TABLE")}), cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), nil
 	}
 	if mode == "history-reader-provision" {
 		cfg, err := awsbody.LoadConfig(context.Background())
@@ -98,7 +100,7 @@ func invocation(mode string) (lambda.Handler, error) {
 		p := readerProvisioning{Secrets: secretsmanager.NewFromConfig(cfg), ReaderSecret: os.Getenv("MAR_HISTORY_READER_SECRET_ARN"), Provisioner: postgres.ReaderProvisioner{
 			API: rdsdata.NewFromConfig(cfg), Cluster: os.Getenv("MAR_HISTORY_CLUSTER_ARN"), MasterSecret: os.Getenv("MAR_HISTORY_MASTER_SECRET_ARN"), Database: "mar",
 		}}
-		return logctx.Lambda(cfn.LambdaWrap(p.handle)), nil
+		return logctx.Lambda(logctx.CloudFormation(p.handle)), nil
 	}
 	if mode == "authorize-review" {
 		cfg, err := awsbody.LoadConfig(context.Background())
@@ -107,7 +109,7 @@ func invocation(mode string) (lambda.Handler, error) {
 		}
 		p := ssm.NewFromConfig(cfg)
 		store := management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")}
-		return logctx.Lambda(func(ctx context.Context, req management.PaidAuthorization) (management.PaidAuthorizationResult, error) {
+		return logctx.LambdaWithStart(func(ctx context.Context, req management.PaidAuthorization) (management.PaidAuthorizationResult, error) {
 			c, err := management.LoadConfig(ctx, p)
 			if err != nil {
 				return management.PaidAuthorizationResult{}, err

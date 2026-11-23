@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 )
 
@@ -91,6 +92,7 @@ func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *clou
 		parameters := append(append([]types.Parameter(nil), input.Parameters...), onCreate...)
 		input.Parameters = updateParameters(nil, append(parameters, releaseParameter(bundleID)))
 		input.Tags = []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}
+		logctx.Phase(ctx, "create_stack", "stack", logctx.Token(aws.ToString(input.StackName)))
 		created, createErr := api.CreateStack(ctx, input)
 		if createErr != nil {
 			return nil, awsFailure(ctx, "stack_create_failed", "create stack "+stackLabel(aws.ToString(input.StackName)), "CloudFormation", "CreateStack", stackLabel(aws.ToString(input.StackName)), createErr)

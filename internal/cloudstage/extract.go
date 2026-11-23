@@ -55,6 +55,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	}
 	defer finishStageTrace(ctx, &outcome, &retErr, trace)
 	started := host.Now()
+	logctx.Phase(ctx, "hydrate_extraction_input")
 	phase = telemetry.StartStage(ctx, "check_native_outcome")
 	loaded, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, []stage.ProviderAttemptIdentity{{Provider: req.Provider, AttemptID: req.ProviderAttemptID, ReviewerID: req.ReviewerID}})
 	phase(err)
@@ -81,6 +82,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, err)
 	}
 	defer cleanup()
+	logctx.Phase(ctx, "launch_extractor", "model_provider", work.Agent)
 	phase = telemetry.StartStage(ctx, "extract_source")
 	nativeCtx, stopWork := nativeWorkContext(ctx, !req.Fixture)
 	defer stopWork()
@@ -98,6 +100,7 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 	if err := reviewer.TerminateContainerNative(); err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	logctx.Phase(ctx, "commit_extraction_evidence")
 	phase := telemetry.StartStage(ctx, "commit_extraction")
 	committed := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: store, Now: host.Now, Work: work, Started: started, Result: result, RunErr: runErr})
 	var commitErr error

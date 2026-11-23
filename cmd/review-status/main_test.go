@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -27,6 +29,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -945,7 +948,7 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	if err != nil || string(response) != "null" || store.key != taskproof.Key(task) || store.body == "" {
 		t.Fatalf("response=%q err=%v key=%q body=%s", response, err, store.key, store.body)
 	}
-	lines := logctxtest.Lines(t, logs.Bytes())
+	lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 	logctxtest.RequireCommon(t, lines, "ecs-stopped")
 	if len(lines) != 1 || lines[0]["msg"] != "task_killed" || lines[0]["level"] != "ERROR" || lines[0]["lambda_request_id"] != logbudget.RequestID || lines[0]["task_arn"] != task {
 		t.Fatalf("got %v", lines)
@@ -981,7 +984,7 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 		if err != nil || string(response) != "null" || store.key != taskproof.Key(detail["taskArn"].(string)) || store.body == "" || store.conflicts != delivery {
 			t.Fatalf("OOM STOPPED delivery %d did not retain evidence: response=%q err=%v conflicts=%d", delivery+1, response, err, store.conflicts)
 		}
-		lines := logctxtest.Lines(t, logs.Bytes())
+		lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 		var got []string
 		for _, line := range lines {
 			got = append(got, line["msg"].(string))
@@ -1006,7 +1009,7 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	detail["containers"] = []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 0}}
 	logs.Reset()
 	response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
-	if err != nil || string(response) != "null" || len(store.bodies) != receipts || logs.Len() != 0 {
+	if err != nil || string(response) != "null" || len(store.bodies) != receipts || len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
 		t.Fatalf("log-only ordinary STOPPED: response=%q err=%v receipts=%d logs=%s", response, err, len(store.bodies), logs.Bytes())
 	}
 	detail["stopCode"] = "UserInitiated"
@@ -1014,7 +1017,7 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	detail["containers"] = []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 143}}
 	logs.Reset()
 	response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
-	lines = logctxtest.Lines(t, logs.Bytes())
+	lines = logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 	if err != nil || string(response) != "null" || len(store.bodies) != receipts || len(lines) != 1 || lines[0]["msg"] != "task_killed" ||
 		lines[0]["level"] != "WARN" || lines[0]["task_definition_family"] != "MultiAgentReviewerFinalizeTaskC1F747AA" {
 		t.Fatalf("log-only kill STOPPED: response=%q err=%v receipts=%d lines=%v", response, err, len(store.bodies), lines)
@@ -1032,12 +1035,13 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 		fixtureGroup    = "arn:aws:states:us-east-1:123456789012:execution:FixtureMachine4389872B-FiXtUrE:fixture-31"
 		connectionGroup = "arn:aws:states:us-east-1:123456789012:execution:CodexConnectionA0BDCA1D-CoNnEcT:connection-31"
 		catalogGroup    = "arn:aws:states:us-east-1:123456789012:execution:ModelCatalogMachine1E2D3C4B-CaTaLoG:catalog-31"
-		stackGroup      = "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/a10ca680-74aa-11ed-afa5-12a876543210"
-		prepareFamily   = "MultiAgentReviewerPrepareTask07F4C9F1"
-		finalizeFamily  = "MultiAgentReviewerFinalizeTaskC1F747AA"
-		authFamily      = "MultiAgentReviewerCodexAuthTaskB8995914"
-		directGroup     = "family:" + authFamily
-		sqlFamily       = "multi-agent-reviewer-lifecycle-sql"
+		// Longer than Token's 128 characters, as a long stack name makes it.
+		stackGroup     = "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer-Installation-With-A-Long-Stack-Name/a10ca680-74aa-11ed-afa5-12a876543210"
+		prepareFamily  = "MultiAgentReviewerPrepareTask07F4C9F1"
+		finalizeFamily = "MultiAgentReviewerFinalizeTaskC1F747AA"
+		authFamily     = "MultiAgentReviewerCodexAuthTaskB8995914"
+		directGroup    = "family:" + authFamily
+		sqlFamily      = "multi-agent-reviewer-lifecycle-sql"
 	)
 	settings := map[string]string{
 		"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["sha256:pinned"],"definitions":[{"name":"review:25","stage":"review","image":0}]}`,
@@ -1081,9 +1085,9 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 			}}},
 		}
 	}
-	deliver := func(t *testing.T, fields map[string]any) {
+	deliver := func(t *testing.T, observer lambda.Handler, fields map[string]any) {
 		t.Helper()
-		response, err := logctxtest.Invoke(t, ctx, invoke, map[string]any{
+		response, err := logctxtest.Invoke(t, ctx, observer, map[string]any{
 			"version": "0", "id": "b486c563-7f87-49e1-a116-f83b31ca2338",
 			"source": "aws.ecs", "detail-type": "ECS Task State Change", "account": "123456789012",
 			"time": "2026-11-20T20:57:44Z", "region": "us-east-1", "resources": []string{task}, "detail": fields,
@@ -1114,8 +1118,8 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 			if tc.reason != "" {
 				event["stoppedReason"] = tc.reason
 			}
-			deliver(t, event)
-			lines := logctxtest.Lines(t, logs.Bytes())
+			deliver(t, invoke, event)
+			lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 			logctxtest.RequireCommon(t, lines, "review-status")
 			if len(lines) != 1 || lines[0]["msg"] != "task_killed" {
 				t.Fatalf("got %v", lines)
@@ -1148,20 +1152,121 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 		})
 	}
 
+	// Use the same Lambda boundary for both receipt-writing and log-only
+	// families. Every replay observes its own trusted delivery.
+	for _, family := range []struct {
+		name, group, marStop string
+		retained             bool
+	}{
+		{"review", reviewGroup, "MAR: workflow review-31 has ended", true},
+		{"fixture-review", fixtureGroup, "MAR: workflow fixture-31 has ended", true},
+		{"extract", reviewGroup, "MAR: workflow review-31 has ended", true},
+		{"fixture-extract", fixtureGroup, "MAR: workflow fixture-31 has ended", true},
+		{"normalize", reviewGroup, "MAR: workflow review-31 has ended", true},
+		{"fixture-normalize", fixtureGroup, "MAR: workflow fixture-31 has ended", true},
+		{prepareFamily, reviewGroup, "MAR: workflow review-31 has ended", false},
+		{finalizeFamily, reviewGroup, "MAR: workflow review-31 has ended", false},
+		{"MultiAgentReviewerFixturePrepareTaskE83DB92B", fixtureGroup, "MAR: workflow fixture-31 has ended", false},
+		{"MultiAgentReviewerFixtureFinalizeTaskCD0CA361", fixtureGroup, "MAR: workflow fixture-31 has ended", false},
+		{"MultiAgentReviewerFixtureLaunchFailedTask1E917135", fixtureGroup, "MAR: workflow fixture-31 has ended", false},
+		{"MultiAgentReviewerCodexCatalogTask5D3B3E9F", catalogGroup, "MAR: workflow catalog-31 has ended", false},
+		{authFamily, connectionGroup, "MAR: workflow connection-31 has ended", false},
+		{authFamily, directGroup, logctx.HostedAuthECSStopReason, false},
+		{sqlFamily, stackGroup, "", false},
+	} {
+		t.Run("unexplained kill classification/"+family.name+"/"+family.group[strings.LastIndexByte(family.group, ':')+1:], func(t *testing.T) {
+			reasons := []string{"ordinary", "known_stop", "user_initiated", "oom", "unexplained"}
+			if strings.Contains(family.group, ":execution:") {
+				reasons = append(reasons, "step_functions_aborted")
+			}
+			for _, reason := range reasons {
+				t.Run(reason, func(t *testing.T) {
+					logs := captureLogs(t)
+					event := detail(family.name, family.group)
+					event["stopCode"] = "EssentialContainerExited"
+					event["stoppedReason"] = "Essential container in task exited"
+					fields := map[string]any{"exitCode": 137}
+					switch reason {
+					case "ordinary":
+						fields["exitCode"] = 1
+					case "known_stop":
+						if family.marStop == "" {
+							// Direct schema provisioning has no workflow stop
+							// reason. ECS gives the independent stop category.
+							event["stopCode"] = "TerminationNotice"
+						} else {
+							event["stopCode"], event["stoppedReason"] = "UserInitiated", family.marStop
+						}
+					case "user_initiated":
+						event["stopCode"], event["stoppedReason"] = "UserInitiated", "manual stop"
+					case "step_functions_aborted":
+						event["stoppedReason"] = "The Task state in AWS Step Functions execution [" + family.group + "] which was managing this resource was aborted"
+					case "oom":
+						fields["reason"] = "OutOfMemoryError: credential and review text is private"
+					case "unexplained":
+						fields["reason"] = "https://example.invalid/secret-callback/ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+					}
+					event["containers"] = host(fields)
+					observer := invoke
+					if family.retained {
+						settings := maps.Clone(settings)
+						settings["MAR_COMPLETION_DEFINITIONS"] = `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["sha256:pinned"],"definitions":[{"name":"` + family.name + `:1","stage":"review","image":0}]}`
+						configured, err := newHandler("ecs-stopped", env(settings), awsClients{S3: &stopReceiptS3{}})
+						if err != nil {
+							t.Fatal(err)
+						}
+						observer = invocation("ecs-stopped", configured, aws.Config{}, "")
+					}
+					for range 2 {
+						logs.Reset()
+						deliver(t, observer, event)
+						warnings := records(t, logs, "task_kill_unexplained")
+						if reason != "unexplained" {
+							if len(warnings) != 0 {
+								t.Fatalf("a classified stop got an unexplained warning: %v", warnings)
+							}
+							if reason == "user_initiated" {
+								legacy := records(t, logs, "task_killed")
+								if len(legacy) != 1 || legacy[0]["level"] != "ERROR" {
+									t.Fatalf("lost existing UserInitiated kill diagnostic: %v", legacy)
+								}
+							}
+							continue
+						}
+						if len(warnings) != 1 {
+							t.Fatalf("expected one warning per unexplained STOPPED delivery, got %v", warnings)
+						}
+						warning := warnings[0]
+						if warning["level"] != "WARN" || warning["operation"] != "observe_stopped_task" ||
+							warning["exit_code"] != float64(137) || warning["task_arn"] != task ||
+							warning["task_definition_family"] != family.name || warning["lambda_request_id"] != "synthetic-stop-invocation" ||
+							credential.Contains(logs.Bytes()) || strings.Contains(logs.String(), "example.invalid") {
+							t.Fatalf("incorrect or unsafe warning: %s", logs)
+						}
+						if family.group == stackGroup && warning["stack_arn"] != stackGroup {
+							t.Fatalf("warning lost its stack: %v", warning)
+						}
+					}
+				})
+			}
+		})
+	}
+
 	t.Run("redelivery after an incomplete event", func(t *testing.T) {
 		logs := captureLogs(t)
 		event := detail(authFamily, directGroup)
 		event["stopCode"] = "EssentialContainerExited"
 		event["containers"] = host(map[string]any{"exitCode": 137})
-		deliver(t, event)
-		if logs.Len() != 0 {
+		deliver(t, invoke, event)
+		if lines := records(t, logs, "task_kill_unexplained"); len(lines) != 1 || lines[0]["level"] != "WARN" {
 			t.Fatalf("generic 137: %s", logs)
 		}
+		logs.Reset()
 		event["containers"] = host(map[string]any{"exitCode": 137, "reason": "OutOfMemoryError: PRIVATE_DIAGNOSIS"})
 		for range 2 {
-			deliver(t, event)
+			deliver(t, invoke, event)
 		}
-		lines := logctxtest.Lines(t, logs.Bytes())
+		lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 		if len(lines) != 2 {
 			t.Fatalf("expected one line per qualifying delivery: %s", logs)
 		}
@@ -1188,8 +1293,8 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 			logs := captureLogs(t)
 			event := detail("MultiAgentReviewerFixtureLaunchFailedTask1E917135", fixtureGroup)
 			event["stopCode"], event["containers"] = tc.stopCode, tc.containers
-			deliver(t, event)
-			if logs.Len() != 0 {
+			deliver(t, invoke, event)
+			if len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
 				t.Fatalf("unexpected kill: %s", logs)
 			}
 		})

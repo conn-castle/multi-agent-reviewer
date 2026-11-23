@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aws/aws-lambda-go/cfn"
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -85,6 +84,7 @@ func onFailureEvent(ctx context.Context, machine string, t failureTarget, event 
 			Status    string `json:"status"`
 		}
 		if json.Unmarshal(event.Detail, &d) == nil && d.Machine == machine && machine != "" {
+			logctx.Phase(logctx.With(withEvent(ctx, event), "event_id", logctx.Token(event.ID), "execution_arn", logctx.ExecutionARN(d.Execution)), "settle_interrupted_update")
 			return t.Interrupted(ctx, d.Execution, d.Status)
 		}
 		fallthrough
@@ -94,6 +94,7 @@ func onFailureEvent(ctx context.Context, machine string, t failureTarget, event 
 		// Pause then asks AWS itself.
 		// Each failure is logged where it happens, with the event's
 		// identity; both are returned so that Lambda runs the event again.
+		logctx.Phase(logctx.With(withEvent(ctx, event), "event_id", logctx.Token(event.ID)), "settle_native_registration")
 		e := t.Native(ctx, event)
 		if e != nil {
 			slog.ErrorContext(withEvent(ctx, event), "lifecycle_receipt_failed", logctx.CauseOf(e).Attr())
@@ -152,7 +153,7 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 	case "lifecycle-replay":
 		return a.Replay, nil
 	case "lifecycle-schema-provision":
-		return cfn.LambdaWrap(a.SchemaProvision), nil
+		return logctx.CloudFormation(a.SchemaProvision), nil
 	case "lifecycle-http":
 		adapter := management.FunctionURL(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			st, e := a.Store.Read(r.Context())

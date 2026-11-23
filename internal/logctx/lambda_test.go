@@ -3,6 +3,7 @@ package logctx_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/aws/aws-lambda-go/lambdacontext"
@@ -238,4 +240,146 @@ type testInvocationHandler func(context.Context, []byte) ([]byte, error)
 
 func (fn testInvocationHandler) Invoke(ctx context.Context, raw []byte) ([]byte, error) {
 	return fn(ctx, raw)
+}
+
+func TestLambdaStartScreensFunctionURLIdentity(t *testing.T) {
+	const setupToken = "private-setup-token"
+	const oauthState = "private-oauth-state"
+	const delivery = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	for _, test := range []struct {
+		name, path, route, delivery string
+	}{
+		{"route", "/setup/" + setupToken + "/oauth/" + oauthState, "setup", "legitimate-delivery"},
+		{"delivery", "/auth/callback", "sign_in", delivery},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "function-url"))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			handler := logctx.LambdaWithStart(func(context.Context, events.LambdaFunctionURLRequest) (string, error) {
+				return "ok", nil
+			})
+			ctx := lambdacontext.NewContext(t.Context(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request"})
+			_, err := logctxtest.Invoke(t, ctx, handler, events.LambdaFunctionURLRequest{
+				RawPath: test.path, RawQueryString: "state=" + oauthState,
+				Headers:        map[string]string{"x-github-delivery": test.delivery},
+				RequestContext: events.LambdaFunctionURLRequestContext{RequestID: "http-request="},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := logctxtest.Lines(t, logs.Bytes())
+			if len(lines) != 1 || lines[0]["operation"] != "invocation_start" ||
+				lines[0]["route"] != test.route || lines[0]["http_request_id"] != "http-request=" {
+				t.Fatalf("incorrect Function URL phase identity: %v", lines)
+			}
+			if test.name == "delivery" {
+				digest := fmt.Sprintf("%x", sha256.Sum256([]byte(delivery)))
+				if lines[0]["delivery_id"] != nil || lines[0]["delivery_sha256"] != digest {
+					t.Fatalf("hostile delivery was not screened: %v", lines[0])
+				}
+			}
+			for _, secret := range []string{setupToken, oauthState, delivery} {
+				if strings.Contains(logs.String(), secret) {
+					t.Fatalf("private data reached the Function URL phase: %s", &logs)
+				}
+			}
+		})
+	}
+}
+
+func TestReviewPhaseOmitsExecutionOnlyWithCompleteReviewIdentity(t *testing.T) {
+	const execution = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:abcdefghijklmnop"
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "phase-test"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	withRun := logctx.With(t.Context(), logctx.RunID, "abcdefghijklmnop", "execution_arn", execution)
+	bound := logctx.ReviewExecution(withRun, execution)
+	logctx.Phase(bound, "operation")
+	logctx.Phase(withRun, "operation")
+	logctx.Phase(logctx.With(t.Context(), logctx.Generation, 0, "execution_arn", execution), "operation")
+	slog.InfoContext(bound, "receipt")
+	slog.WarnContext(bound, "warning")
+	slog.ErrorContext(bound, "error")
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 6 || lines[0]["run_id"] == nil || lines[0]["generation"] != float64(0) || lines[0]["execution_arn"] != nil {
+		t.Fatalf("phase did not retain its shortened identity: %v", lines)
+	}
+	for _, row := range lines[1:] {
+		if row["execution_arn"] != execution {
+			t.Errorf("execution ARN missing from %v", row)
+		}
+	}
+}
+
+// A phase keeps the ARN unless its run ID and generation name it exactly in
+// the review workflow: legacy names, other workflows and mismatches keep it.
+func TestPhaseKeepsExecutionItsIdentityCannotRebuild(t *testing.T) {
+	const run = "abcdefghijklmnop"
+	legacy := "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:github-" + strings.Repeat("ab", 32)
+	fixture := "arn:aws:states:us-east-1:123456789012:execution:FixtureMachine:" + run
+	resume := "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:resume-" + run + "-2"
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "phase-test"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	logctx.Phase(logctx.ReviewExecution(t.Context(), legacy), "operation")
+	logctx.Phase(logctx.ReviewExecution(t.Context(), fixture), "operation")
+	// A payload run ID that disagrees with the execution name.
+	logctx.Phase(logctx.With(logctx.ReviewExecution(t.Context(), resume), logctx.RunID, "qrstuvwxyz012345"), "operation")
+	logctx.Phase(logctx.ReviewExecution(t.Context(), resume), "operation")
+	// A run ID with no generation cannot rebuild a resume name.
+	unnumbered := "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:resume-" + run + "-"
+	logctx.Phase(logctx.With(t.Context(), "execution_arn", unnumbered, logctx.RunID, run), "operation")
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 5 {
+		t.Fatalf("lines=%v", lines)
+	}
+	for i, want := range []any{legacy, fixture, resume, nil, unnumbered} {
+		if lines[i]["execution_arn"] != want {
+			t.Errorf("line %d execution_arn=%v, want %v: %v", i, lines[i]["execution_arn"], want, lines[i])
+		}
+	}
+	if lines[3]["run_id"] != run || lines[3]["generation"] != float64(2) {
+		t.Fatalf("resume identity=%v", lines[3])
+	}
+}
+
+// One field of an unexpected JSON type does not cost the start record the
+// identities that did decode.
+func TestLambdaStartKeepsIdentityDespiteAMistypedField(t *testing.T) {
+	const execution = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:abcdefghijklmnop"
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "start-test"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	handler := logctx.LambdaWithStart(func(context.Context, json.RawMessage) (string, error) { return "ok", nil })
+	payload := json.RawMessage(`{"execution_arn":"` + execution + `","launch_attempt":"1","id":{"nested":true}}`)
+	if _, err := logctxtest.Invoke(t, t.Context(), handler, payload); err != nil {
+		t.Fatal(err)
+	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 1 || lines[0]["run_id"] != "abcdefghijklmnop" || lines[0]["generation"] != float64(0) || lines[0]["launch_attempt"] != nil {
+		t.Fatalf("start record lost its decoded identity: %v", lines)
+	}
+}
+
+// A nested request without its own run ID keeps the top-level run ID.
+func TestLambdaStartKeepsTopLevelRunWhenNestedRequestHasNone(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "start-test"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	handler := logctx.LambdaWithStart(func(context.Context, json.RawMessage) (string, error) { return "ok", nil })
+	if _, err := logctxtest.Invoke(t, t.Context(), handler, json.RawMessage(`{"run_id":"abcdefghijklmnop","request":"{}"}`)); err != nil {
+		t.Fatal(err)
+	}
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 1 || lines[0]["run_id"] != "abcdefghijklmnop" {
+		t.Fatalf("start record lost its run ID: %v", lines)
+	}
 }

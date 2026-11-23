@@ -10,7 +10,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -135,7 +137,7 @@ func StageLogAttrs(raw []byte) []any {
 		attrs = append(attrs, logctx.RunID, id.RunID)
 	}
 	if id.Provider != "" {
-		attrs = append(attrs, "provider", id.Provider, "reviewer_id", id.ReviewerKey)
+		attrs = append(attrs, "provider", id.Provider, "reviewer_id", logctx.Token(id.ReviewerKey))
 	}
 	if id.ProviderAttemptID != "" {
 		attrs = append(attrs, logctx.ProviderAttemptID, id.ProviderAttemptID)
@@ -179,6 +181,33 @@ func stageIdentity(raw []byte) stageCorrelation {
 		}
 	}
 	return out
+}
+
+// WorkContext binds the identities supplied by the task envelope before metadata.
+func WorkContext(ctx context.Context, mode string, raw []byte, execution string) context.Context {
+	ctx = logctx.With(ctx, StageLogAttrs(raw)...)
+	if arn := logctx.ExecutionARN(execution); arn != "" {
+		ctx = logctx.With(ctx, "execution_arn", arn)
+		switch mode {
+		case "prepare", "fixture-prepare", "review", "extract", "normalize", "finalize":
+			ctx = logctx.ReviewExecution(ctx, arn)
+			// The branch envelope owns run identity even before hydration.
+			ctx = logctx.With(ctx, StageLogAttrs(raw)...)
+		}
+	}
+	if mode == "normalize" {
+		var req NormalizeRequest
+		if json.Unmarshal(raw, &req) == nil && reviewsettings.Known(req.Agent) {
+			ctx = logctx.With(ctx, logctx.Provider, req.Agent)
+		}
+	}
+	if mode == "catalog" {
+		var job modelcatalog.Job
+		if json.Unmarshal(raw, &job) == nil && job.Validate() == nil {
+			ctx = logctx.With(ctx, logctx.Provider, job.Provider, "refresh_id", job.ID)
+		}
+	}
+	return ctx
 }
 
 // StageRunID returns the validated run correlation carried by a stage request.

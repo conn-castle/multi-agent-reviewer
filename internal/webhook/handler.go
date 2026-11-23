@@ -72,6 +72,20 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	return d.reply(200, "event ignored"), nil
 }
 
+// SetupIncomplete returns the bootstrap webhook's refusal before installation
+// is authorized to admit reviews.
+func SetupIncomplete(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
+	if req.RequestContext.HTTP.Method != "GET" || req.RawPath != "/health" {
+		// The same fields as every other webhook_decision. Refusal during
+		// setup is expected, so it stays at INFO rather than reply's ERROR.
+		d := newDelivery(ctx, nil, req)
+		attrs := append(append([]any{}, d.fields...), "decision", "refused", "reason", "installation_setup_incomplete",
+			"response_status", 503, "duration_ms", time.Since(d.started).Milliseconds())
+		d.logger.InfoContext(d.ctx, "webhook_decision", attrs...)
+	}
+	return events.LambdaFunctionURLResponse{StatusCode: 503, Body: "Installation setup is incomplete. Finish setup in the customer dashboard.", Headers: map[string]string{"Cache-Control": "no-store", "Retry-After": "60"}}, nil
+}
+
 // delivery is one request's decision state: the attributes every record
 // carries, the correlated ctx, and the cause and severity of the decision.
 // The ctx is held rather than passed because run correlation is added
@@ -401,10 +415,12 @@ func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) 
 	}
 	if h.Lifecycle != nil {
 		intent := lifecycle.Intent{RepositoryID: event.Repository.ID, Repository: event.Repository.FullName, Pull: event.Number, InstallationID: event.Installation.ID, Delivery: deliveryID, Kind: "automatic"}
+		logctx.Phase(d.ctx, "accept_waiting_review")
 		if err := h.Lifecycle.Store.Accept(d.ctx, intent); err != nil {
 			return d.fail("save_waiting_request", err, 503, "review request was not confirmed saved; retry the same delivery")
 		}
 		if h.KickReplay != nil {
+			logctx.Phase(d.ctx, "wake_review_replay")
 			if err := h.KickReplay(d.ctx); err != nil {
 				d.logger.ErrorContext(d.ctx, "waiting_request_kick_failed", "error_type", fmt.Sprintf("%T", err))
 			}

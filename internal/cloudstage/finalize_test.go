@@ -805,6 +805,10 @@ func TestFinalizeRecordsHistoryForAllFailedRun(t *testing.T) {
 		if record["msg"] == "stage_failure" {
 			t.Fatalf("successful finalization logged %v", record)
 		}
+		// Every provider failed, so no publication token is minted.
+		if record["msg"] == logctx.PhaseMessage && record["operation"] == "mint_github_token" {
+			t.Fatalf("finalization without publication logged a token mint: %v", record)
+		}
 	}
 }
 

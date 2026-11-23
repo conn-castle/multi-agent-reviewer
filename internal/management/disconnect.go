@@ -12,6 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 func (c *Connections) Disconnect(ctx context.Context, expected string, now time.Time) error {
@@ -68,6 +69,7 @@ func (c *Connections) Disconnect(ctx context.Context, expected string, now time.
 			return err
 		}
 	}
+	logctx.Phase(logctx.With(ctx, logctx.Provider, c.provider(), "attempt_id", logctx.Token(current.Connection.ID), "execution_arn", logctx.ExecutionFor(c.Machine, current.Connection.ID)), "launch_disconnect_workflow")
 	_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(current.Connection.ID), Input: aws.String(current.Connection.Input)})
 	var exists *types.ExecutionAlreadyExists
 	if errors.As(err, &exists) {

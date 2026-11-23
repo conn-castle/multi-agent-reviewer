@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
@@ -359,7 +360,7 @@ func TestRecorderDescriptionScansPastMalformedMembers(t *testing.T) {
 			assertLog(t, logs, tc.logged)
 			if tc.logged != "" {
 				var entry map[string]any
-				if err := json.Unmarshal(logs.Bytes(), &entry); err != nil ||
+				if err := json.Unmarshal(logctxtest.Without(t, logs.Bytes(), "work_phase"), &entry); err != nil ||
 					entry["run_id"] != runID || entry["event_id"] == nil || entry["event_id"] == "" {
 					t.Fatalf("Error does not name the run and event: %s", logs.String())
 				}

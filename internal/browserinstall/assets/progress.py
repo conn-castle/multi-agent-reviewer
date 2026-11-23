@@ -67,7 +67,7 @@ def manual_renewal():
     return state
 
 
-def resume(c, exact=None):
+def resume(c, exact=None, phase=lambda *_: None):
     # Once endpoints are verified, later phases belong to the authenticated
     # dashboard. This public setup authority cannot start github/complete.
     if read("bootstrap-outcome"):
@@ -78,15 +78,17 @@ def resume(c, exact=None):
     if exact:
         state = describe(exact)
         if state is None:
+            phase("launch_installation_workflow", exact)
             return start_exact(exact)
         return exact
     arn, state = latest_bootstrap(c, True)
     if state is not None and state["status"] == "RUNNING":
         return arn
+    phase("launch_installation_workflow", arn)
     return start_exact(arn)
 
 
-def check_renewal(c):
+def check_renewal(c, phase=lambda *_: None):
     key, saved = renewal_record(c)
     if not saved:
         return "expired"
@@ -95,7 +97,7 @@ def check_renewal(c):
     if saved.get("delivered"):
         return "ready"
     if saved.get("execution"):
-        resume(c, saved["execution"])
+        resume(c, saved["execution"], phase)
         return "ready"
     status, value, _ = vendor("renewal", {"request_id": saved["id"], "claim_secret": saved["secret"]})
     if status == 202 and value.get("status") == "pending":
@@ -108,6 +110,7 @@ def check_renewal(c):
         raise RuntimeError("Fresh download delivery is unconfirmed. Retry the same request; no AWS work was replaced.")
     # Persist the private bearer before recording/starting the deterministic
     # execution. Repeat claims return the same bearer after a lost response.
+    phase("commit_download_renewal")
     write("download-authorization", {key: value[key] for key in ["token", "installation_id", "release_id", "expires_at"]}, True)
     if setup_link(c):
         saved["delivered"] = True
@@ -121,7 +124,7 @@ def check_renewal(c):
     arn, _ = latest_bootstrap(c, True)
     saved["execution"] = arn
     write(key, saved, True)
-    resume(c, arn)
+    resume(c, arn, phase)
     return "ready"
 
 
@@ -189,6 +192,14 @@ if (token) {
 
 
 def handler(event, _context):
+    request = event.get("requestContext", {})
+    mode = {"/": "page", "/session": "session", "/resume": "resume",
+            "/renew": "renew", "/check": "check"}.get(event.get("rawPath", "/"), "unknown")
+    def phase(operation, execution=None):
+        work_log("installer_progress", operation, _context, mode=mode,
+                 http_request=request.get("requestId"), execution=execution)
+    if request.get("http", {}).get("method") == "POST" and mode in ("session", "resume", "renew"):
+        phase("invocation_start")
     nonce = secrets.token_urlsafe(24)
     headers = {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'; img-src data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}
     def reply(status, body):
@@ -227,11 +238,12 @@ def handler(event, _context):
             if not hmac.compare_digest(supplied.get("x-mar-csrf", ""), csrf) or json.loads(event.get("body") or "{}") != {}:
                 return reply(403, "Invalid progress action.")
             if path == "/resume":
-                resume(c)
+                resume(c, phase=phase)
             elif path == "/renew":
+                phase("register_download_renewal")
                 request_renewal(c)
             elif path == "/check":
-                check_renewal(c)
+                check_renewal(c, phase)
             else:
                 return reply(404, "Unknown progress action.")
             return reply(200, "Progress action accepted.")

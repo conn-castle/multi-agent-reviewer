@@ -35,6 +35,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	if err != nil {
 		return uncommittedNormalize(req.Agent, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
+	logctx.Phase(ctx, "hydrate_grouping_input")
 	hydratePhase := telemetry.StartStage(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	hydratePhase(err)

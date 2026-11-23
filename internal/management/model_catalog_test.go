@@ -257,6 +257,7 @@ func TestCatalogStartResponseLossRetriesExactInputAndCachedChoicesSurvive(t *tes
 	}
 	store.rows["codex"] = modelcatalog.Catalog{Updated: 1, Choices: modelcatalog.Choices{Models: []string{"cached-model"}, Efforts: []string{"high"}}}
 	cloud.failStart = true
+	logs := captureLogs(t)
 	if w := f.request("POST", "/settings/models/refresh", url.Values{"csrf": {token}}, cookie); w.Code != 503 || !strings.Contains(w.Body.String(), "cached-model") {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -267,7 +268,34 @@ func TestCatalogStartResponseLossRetriesExactInputAndCachedChoicesSurvive(t *tes
 	if aws.ToString(previous.Name) != aws.ToString(last.Name) || aws.ToString(previous.Input) != aws.ToString(last.Input) {
 		t.Fatal("uncertain start duplicated")
 	}
+	// A claimed or joined refresh has no reason; the record omits the field.
+	decisions := 0
+	for _, record := range logs.all() {
+		if record["msg"] == "catalog_refresh_decision" && record["provider"] == "codex" {
+			decisions++
+			if _, ok := record["reason"]; ok {
+				t.Fatalf("refresh decision carries a reason: %v", record)
+			}
+		}
+	}
+	if decisions == 0 {
+		t.Fatal("refresh decision was not logged")
+	}
 }
+func TestIdleScheduledCatalogAddsNoLogs(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	addCatalog(f, cloud)
+	logs := captureLogs(t)
+	if _, err := Invocation(f.h)(t.Context(), []byte(`{"operation":"catalog_refresh"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(cloud.starts) != 0 {
+		t.Fatal("refresh started with no provider connected")
+	}
+	logs.none("work_phase")
+	logs.none("catalog_refresh_decision")
+}
+
 func TestScheduledCatalogInvocationCannotBeForgedThroughHTTPBody(t *testing.T) {
 	f := newFixture(t)
 	invoke := Invocation(f.h)

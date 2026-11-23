@@ -10,7 +10,6 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -49,9 +48,7 @@ func run(loadConfig func(context.Context) (aws.Config, error)) int {
 
 func invocation(ctx context.Context, getenv func(string) string, loadConfig func(context.Context) (aws.Config, error)) (lambda.Handler, error) {
 	if getenv("MAR_BOOTSTRAP") == "1" {
-		return logctx.Lambda(func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
-			return events.LambdaFunctionURLResponse{StatusCode: 503, Body: "Installation setup is incomplete. Finish setup in the customer dashboard.", Headers: map[string]string{"Cache-Control": "no-store", "Retry-After": "60"}}, nil
-		}), nil
+		return logctx.Lambda(webhook.SetupIncomplete), nil
 	}
 	handler, err := configure(ctx, getenv, loadConfig)
 	if err != nil {

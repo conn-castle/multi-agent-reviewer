@@ -60,6 +60,7 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 	if logctx.Token(name) != "" {
 		id.execution = e.Execution
 	}
+	logctx.Phase(logctx.ReviewExecution(ctx, e.Execution), "collect_execution_end_evidence")
 	deadline := time.Now().Add(historyTime)
 	if end, ok := ctx.Deadline(); ok {
 		deadline = minTime(deadline, end.Add(-stopIOTime))

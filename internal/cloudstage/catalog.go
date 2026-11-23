@@ -76,6 +76,7 @@ func refreshCatalog(ctx context.Context, job modelcatalog.Job, store catalogStor
 	if modelcatalog.ConnectionHash(connection) != job.Connection {
 		err = errors.New("model catalog connection changed before discovery")
 	} else {
+		logctx.Phase(ctx, "discover_models")
 		choices, err = discover(ctx)
 	}
 	if err == nil && ctx.Err() != nil {
@@ -92,6 +93,7 @@ func refreshCatalog(ctx context.Context, job modelcatalog.Job, store catalogStor
 	// Completion survives cancellation long enough to retain a visible failure.
 	completionCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer stop()
+	logctx.Phase(completionCtx, "commit_catalog_result")
 	completed := store.Complete(completionCtx, job, result, reason, time.Now())
 	if errors.Is(completed, modelcatalog.ErrConflict) {
 		slog.InfoContext(ctx, "model_catalog_refresh_superseded")

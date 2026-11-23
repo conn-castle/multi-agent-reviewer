@@ -406,6 +406,7 @@ func (r Reconciler) HandleRaw(ctx context.Context, raw json.RawMessage) (Result,
 	if validateEvent(event) == nil && decoded.LaunchAttempt.stated {
 		ctx = logctx.With(ctx, logctx.LaunchAttempt, event.LaunchAttempt)
 	}
+	ctx = logctx.ReviewExecution(ctx, event.ExecutionARN)
 	work, cancel := workContext(ctx)
 	defer cancel()
 	result, done, err := r.handle(work, event)
@@ -539,6 +540,7 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 		}
 		return Result{}, outcome{}, err
 	}
+	ctx = logctx.With(ctx, logctx.TaskARN, logctx.LogTaskARN(cause.TaskARN))
 	now := r.now()
 	evidencePath := "providers/" + event.Provider + "/review/" + event.ProviderAttemptID + "/evidence/launch/" + strconv.Itoa(event.LaunchAttempt) + ".json"
 	evidenceKey, _ := artifacts.RunKey(event.RunID, evidencePath)
@@ -585,6 +587,7 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 	if err != nil {
 		return Result{}, outcome{}, failure("provider_manifest_encoding", "encoding_failed", "orchestration provider manifest could not be encoded", err)
 	}
+	logctx.Phase(ctx, "commit_launch_failure_manifest")
 	if err := putCanonical(ctx, r.Store, event.Bucket, manifestKey, manifestRaw, "application/json"); err != nil {
 		return Result{}, outcome{}, err
 	}
@@ -751,6 +754,7 @@ func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause
 	}
 	raw = append(raw, '\n')
 	size, sum := artifacts.HashBytes(raw)
+	logctx.Phase(ctx, "commit_launch_evidence")
 	err = r.Store.PutImmutable(ctx, event.Bucket, key, bytes.NewReader(raw), size, sum, "application/json")
 	if err == nil {
 		return raw, nil
@@ -989,6 +993,7 @@ func (r Reconciler) probe(ctx context.Context, e Event, at time.Time) manifests.
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
+	logctx.Phase(ctx, "probe_provider_registry")
 	out, err := r.ECR.DescribeImages(probeCtx, &ecr.DescribeImagesInput{RepositoryName: aws.String(e.ImageRepository), ImageIds: []ecrtypes.ImageIdentifier{{ImageDigest: aws.String(e.ImageDigest)}}}, func(options *ecr.Options) {
 		options.RetryMaxAttempts = probeAttempts
 	})

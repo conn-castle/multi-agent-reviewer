@@ -79,6 +79,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return Outcome{Status: StatusFinalizerFailed, Phase: "initialize_durable_timing", DiagnosticsIncomplete: true}, err
 	}
 	defer func() { finishStageTrace(ctx, &outcome, &retErr, trace) }()
+	logctx.Phase(ctx, "mint_github_token")
 	phase = telemetry.StartStage(ctx, "acquire_github_credentials")
 	token, err := host.mintToken(ctx, owner, name, false)
 	err = preparationOperationError(ctx, err)
@@ -121,6 +122,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
 	}
+	logctx.Phase(ctx, "checkout_snapshot")
 	phase = telemetry.StartStage(ctx, "prepare_snapshot")
 	prepared, err := host.Prepare(ctx, prepare.Request{
 		RepositoryID: handoff.RepositoryID,
@@ -138,6 +140,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("prepare_snapshot", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
+	logctx.Phase(ctx, "commit_snapshot")
 	phase = telemetry.StartStage(ctx, "upload_snapshot")
 	if err = host.checkAlive(ctx); err == nil {
 		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)

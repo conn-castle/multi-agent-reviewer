@@ -12,12 +12,14 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 // The connection workflow owns removal. Its durable attempt prevents a new
 // browser login until this task finishes. Existing reviews are not drained.
 func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
+	logctx.Phase(ctx, "retire_credentials")
 	var err error
 	if req.Provider == reviewer.Claude {
 		var cfg aws.Config
@@ -43,6 +45,7 @@ func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
 	}
 	handoff, err := authhandoff.New(ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), authhandoff.Binding{Provider: req.Provider, AttemptID: req.AttemptID, HandoffID: req.HandoffID, CheckpointParameter: req.CheckpointParameter, ResultParameter: req.ResultParameter})
 	if err == nil {
+		logctx.Phase(ctx, "commit_disconnect")
 		err = handoff.PublishDisconnected(ctx)
 	}
 	if err != nil {

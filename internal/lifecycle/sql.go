@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 )
 
@@ -36,6 +37,7 @@ func RunSQL(ctx context.Context, a *AWS, getenv func(string) string) error {
 	if e = schemaWindow(st); e != nil {
 		return e
 	}
+	logctx.Phase(ctx, "connect_history_database")
 	fresh := st.Binding.Setup
 	source, catalog := "", ""
 	if !fresh {
@@ -51,6 +53,7 @@ func RunSQL(ctx context.Context, a *AWS, getenv func(string) string) error {
 	if json.Unmarshal([]byte(getenv("MAR_HISTORY_READER_SECRET")), &reader) != nil {
 		return errors.New("history reader secret is invalid")
 	}
+	logctx.Phase(ctx, "apply_schema_transaction")
 	if e = postgres.ProvisionLifecycleReader(ctx, url, reader.Password, source, catalog, fresh); e != nil {
 		return e
 	}
@@ -58,6 +61,7 @@ func RunSQL(ctx context.Context, a *AWS, getenv func(string) string) error {
 	if e != nil {
 		return e
 	}
+	logctx.Phase(ctx, "commit_schema_receipt")
 	_, e = a.Cache.Write(ctx, getenv("MAR_SQL_RECEIPT"), SQLReceipt{Operation: getenv("MAR_LIFECYCLE_OPERATION"), Baseline: baseline})
 	return e
 }

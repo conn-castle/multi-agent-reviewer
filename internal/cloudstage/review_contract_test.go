@@ -14,6 +14,7 @@ import (
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -103,7 +104,7 @@ func TestReviewCompletionLogsRecordedFailureAndIncompleteEvidence(t *testing.T) 
 					t.Fatalf("changed product result: %+v %v", out, err)
 				}
 				var record map[string]any
-				if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record); err != nil {
+				if err := json.Unmarshal(logctxtest.Without(t, logs.Bytes(), "work_phase"), &record); err != nil {
 					t.Fatalf("missing single structured completion: %v %s", err, logs.String())
 				}
 				for key, want := range map[string]string{"msg": "review_completion", "run_id": req.RunID, "provider": provider, "reviewer_id": req.ReviewerID, "provider_attempt_id": req.ProviderAttemptID, "classification": wantClass, "evidence_status": wantEvidence, "level": "ERROR"} {

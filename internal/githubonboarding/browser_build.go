@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -105,6 +106,7 @@ func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, 
 func submitBuild(ctx context.Context, client BrowserBuilds, machine string, record management.Record) error {
 	saved := record.InstallationBuild
 	input, _ := json.Marshal(map[string]any{"env": []map[string]string{{"Name": "MAR_BROWSER_PHASE", "Value": saved.Phase, "Type": "PLAINTEXT"}, {"Name": "MAR_INSTALL_EXECUTION", "Value": saved.ID, "Type": "PLAINTEXT"}}})
+	logctx.Phase(logctx.With(ctx, "release_id", logctx.Token(saved.Release), "execution_arn", logctx.ExecutionFor(machine, saved.Phase+"-"+saved.Request)), "launch_browser_setup_workflow")
 	response, err := client.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String(saved.Phase + "-" + saved.Request), Input: aws.String(string(input))})
 	var exists *types.ExecutionAlreadyExists
 	if errors.As(err, &exists) {

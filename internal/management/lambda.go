@@ -46,6 +46,12 @@ func (w *response) Write(b []byte) (int, error) {
 // URL http_request_id and, in Lambda, the invocation identity.
 func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
 	return func(ctx context.Context, event events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
+		route := logctx.HTTPRoute(event.RawPath)
+		method := event.RequestContext.HTTP.Method
+		if method == http.MethodPost || (method == http.MethodGet &&
+			(event.RawPath == "/auth/callback" || event.RawPath == "/github/manifest/callback")) {
+			logctx.Phase(logctx.With(ctx, logctx.HTTPRequestID, logctx.RequestID(event.RequestContext.RequestID)), "invocation_start", "route", route)
+		}
 		ctx = logctx.With(ctx, logctx.HTTPRequestID, event.RequestContext.RequestID)
 		bad := func(reason string) (events.LambdaFunctionURLResponse, error) {
 			rejected(ctx, 400, reason)
@@ -101,18 +107,7 @@ func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLR
 		}
 		// Fixed route categories only: setup tokens, OAuth codes and onboarding
 		// state are carried in URLs and must never enter request logs.
-		route := "other"
-		switch {
-		case event.RawPath == "/":
-			route = "workspace"
-		case event.RawPath == "/setup" || strings.HasPrefix(event.RawPath, "/setup/"):
-			route = "setup"
-		case strings.HasPrefix(event.RawPath, "/github/"):
-			route = "github_onboarding"
-		case strings.HasPrefix(event.RawPath, "/auth/"):
-			route = "sign_in"
-		}
-		if route != "other" {
+		if route != "other" && route != "health" {
 			slog.InfoContext(ctx, "management_http_response", "route", route, "method", r.Method, "response_status", w.status, "duration_ms", time.Since(started).Milliseconds(), "redirected", w.header.Get("Location") != "")
 		}
 		out := events.LambdaFunctionURLResponse{StatusCode: w.status, Body: w.body.String(), Headers: map[string]string{}, Cookies: w.header.Values("Set-Cookie")}

@@ -647,6 +647,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 import json,os,sys
 sys.path.insert(0,'assets')
 from start_test import Controls
+os.environ['MAR_LOG_LEVEL']='WARN'
 progress=json.load(sys.stdin)
 fixture=Controls();fixture.setUp()
 try:

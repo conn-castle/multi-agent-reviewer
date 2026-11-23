@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -171,6 +172,9 @@ func (s Store) Replay(ctx context.Context, run func(context.Context, Intent) err
 		return maintenance.ErrPaused
 	}
 	pending, pendingErr := s.Pending(ctx)
+	if len(pending) > 0 {
+		logctx.Phase(ctx, "replay_saved_reviews")
+	}
 	var failures []error
 	if pendingErr != nil {
 		failures = append(failures, pendingErr)

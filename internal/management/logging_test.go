@@ -200,6 +200,28 @@ func TestSecurityRejectionsAreLoggedWithoutSubmittedValues(t *testing.T) {
 	logs.excludes("forged-csrf-value", owner.Value, "attacker.example")
 }
 
+func TestFunctionURLLogsActionsAndLeavesReadsQuiet(t *testing.T) {
+	logs := captureLogs(t)
+	handler := FunctionURL(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, path := range []string{"/api/status", "/setup", "/settings/models", "/connections/codex"} {
+		event := events.LambdaFunctionURLRequest{RawPath: path}
+		event.RequestContext.HTTP.Method = "GET"
+		if out, err := handler(t.Context(), event); err != nil || out.StatusCode != 200 {
+			t.Fatalf("read %s: status=%d err=%v", path, out.StatusCode, err)
+		}
+	}
+	logs.none("work_phase")
+	event := events.LambdaFunctionURLRequest{RawPath: "/setup/owner"}
+	event.RequestContext.RequestID = testRequestID
+	event.RequestContext.HTTP.Method = "POST"
+	if out, err := handler(t.Context(), event); err != nil || out.StatusCode != 200 {
+		t.Fatalf("action: status=%d err=%v", out.StatusCode, err)
+	}
+	assertFields(t, logs.find("work_phase", ""), map[string]any{"operation": "invocation_start", "route": "setup", "http_request_id": testRequestID})
+}
+
 func TestFunctionURLRejectionIsLogged(t *testing.T) {
 	logs := captureLogs(t)
 	f := newFixture(t)

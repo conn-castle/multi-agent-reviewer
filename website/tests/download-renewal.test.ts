@@ -149,7 +149,7 @@ try:
         return 201,{'request_id':value['request_id'],'approval_url':module.VENDOR+'/account/download-renewal?id='+value['request_id']},{}
     with patch.object(module,'vendor',side_effect=vendor):
         module.request_renewal(control)
-    print(json.dumps({'body':sent[0],'claim_secret':module.renewal_record(control)[1]['secret']}))
+    print('MAR_RESULT '+json.dumps({'body':sent[0],'claim_secret':module.renewal_record(control)[1]['secret']}))
 finally:
     fixture.doCleanups()
 `,
@@ -166,7 +166,13 @@ finally:
       },
     );
     assert.equal(producer.status, 0, producer.stderr);
-    const customer = JSON.parse(producer.stdout);
+    // Handlers also log to stdout, so the result line carries a marker.
+    const customer = JSON.parse(
+      producer.stdout
+        .split("\n")
+        .find((line) => line.startsWith("MAR_RESULT "))!
+        .slice(11),
+    );
     const request = customer.body,
       secret = customer.claim_secret,
       id = request.request_id;

@@ -43,6 +43,7 @@ func authenticateClaude(ctx context.Context, req AuthRequest) (Outcome, error) {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
 	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + RuntimeRoot + "/home", "CLAUDE_CONFIG_DIR=" + RuntimeRoot + "/claude-login", "LANG=C.UTF-8", "TERM=xterm-256color", "BROWSER=true", "DISABLE_AUTOUPDATER=1"}
+	logctx.Phase(ctx, "launch_sign_in")
 	err = runClaudeAuth(ctx, "/opt/providers/claude/claude", env, RuntimeRoot, NativeCredential(), h, func(ctx context.Context, token string) error {
 		return storeClaudeToken(ctx, api, h, token)
 	})
@@ -54,6 +55,7 @@ func authenticateClaude(ctx context.Context, req AuthRequest) (Outcome, error) {
 // then confirms the connection. The SSM error code stays in the chain; SDK
 // error text never reaches the returned message.
 func storeClaudeToken(ctx context.Context, api authhandoff.SSMClient, h *authhandoff.Handoff, token string) error {
+	logctx.Phase(ctx, "commit_credentials")
 	_, err := api.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(claudeSetupParameter), Value: aws.String(token), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(true)})
 	if err != nil {
 		return authClass(reviewer.Claude, reviewer.ArtifactTransfer, "credential-store", "Claude credentials could not be stored; reconnect to retry",

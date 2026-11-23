@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 )
 
@@ -410,7 +411,12 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 			return rejectPlan(fail("stack_changed_during_validation", "stack changed while validating bootstrap inventory; no update executed, rerun to inspect", nil))
 		}
 	}
+	logctx.Phase(ctx, "apply_change_set", "stack", logctx.CloudFormationID(aws.ToString(stack.StackId)), "change_set", logctx.CloudFormationID(aws.ToString(change.ChangeSetId)), "release_id", logctx.Token(id))
 	_, err = u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)})
+	if err == nil {
+		slog.InfoContext(ctx, "stack_apply_receipt", "operation", "apply_change_set", "outcome", "accepted", "stack", logctx.CloudFormationID(aws.ToString(stack.StackId)),
+			"change_set", logctx.CloudFormationID(aws.ToString(change.ChangeSetId)), "release_id", logctx.Token(id))
+	}
 	if err != nil {
 		return planFailure(awsFailure(ctx, "change_set_execute_unconfirmed", "update start was not confirmed; AWS may be updating, rerun to inspect", "CloudFormation", "ExecuteChangeSet", name, err))
 	}

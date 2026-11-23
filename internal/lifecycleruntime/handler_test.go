@@ -133,7 +133,7 @@ func TestEveryDeliveredEventAttemptsToWakeOrHandlesAnInterruption(t *testing.T) 
 					var atWake float64
 					target.Wake = func(ctx context.Context) (bool, error) {
 						atWake = time.Since(event.Time).Seconds()
-						if logs.Len() != 0 {
+						if len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
 							t.Fatalf("wake logged before the callback returned: %s", logs)
 						}
 						return recordWake(ctx)
@@ -146,7 +146,7 @@ func TestEveryDeliveredEventAttemptsToWakeOrHandlesAnInterruption(t *testing.T) 
 						t.Fatalf("calls %q, want %q", r.calls, expect)
 					}
 					if *w.Action == "interrupted" || !confirmation.released && !everyEvent {
-						if logs.Len() != 0 {
+						if len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
 							t.Fatalf("unexpected wake log: %s", logs)
 						}
 						return
@@ -176,7 +176,7 @@ func captureFailureLogs(t *testing.T) *bytes.Buffer {
 
 func assertWakeLog(t *testing.T, raw []byte, event events.CloudWatchEvent, released bool) map[string]any {
 	t.Helper()
-	lines := logctxtest.Lines(t, raw)
+	lines := logctxtest.Lines(t, logctxtest.Without(t, raw, "work_phase"))
 	if len(lines) != 1 {
 		t.Fatalf("want one wake log, got %v", lines)
 	}
@@ -239,7 +239,7 @@ func TestAFailedWakeNamesItsEvent(t *testing.T) {
 				t.Fatalf("token or AWS text reached the log: %s", logs)
 			}
 			var failed []map[string]any
-			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+			for _, line := range logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase")) {
 				switch line["msg"] {
 				case "lifecycle_wake_failed":
 					failed = append(failed, line)
@@ -311,7 +311,7 @@ func TestAReceiptFailureStillEndsTheWait(t *testing.T) {
 				!slices.Equal(r.calls, []string{"native aws.ecs", "wake"}) {
 				t.Fatalf("calls %q, error %v", r.calls, e)
 			}
-			lines := logctxtest.Lines(t, logs.Bytes())
+			lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 			if len(lines) != len(c.lines) {
 				t.Fatalf("want %d lines, got %s", len(c.lines), logs)
 			}
@@ -379,7 +379,7 @@ func TestAnUnrecordedEventIsNamedAndWritesNoWakeLine(t *testing.T) {
 			if e := onFailureEvent(context.Background(), updateMachine, target, event); !errors.Is(e, failed) {
 				t.Fatalf("error = %v", e)
 			}
-			lines := logctxtest.Lines(t, logs.Bytes())
+			lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 			if len(lines) != 1 {
 				t.Fatalf("want one line, got %v", lines)
 			}

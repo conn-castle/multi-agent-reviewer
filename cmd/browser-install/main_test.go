@@ -24,7 +24,7 @@ func TestInvalidAdministratorEnvironmentFailsBeforeAWS(t *testing.T) {
 			if err == nil || !strings.Contains(string(output), `"reason":"administrator_id_invalid"`) {
 				t.Fatalf("invalid administrator did not fail explicitly before other setup: %v %s", err, output)
 			}
-			lines := logctxtest.Lines(t, output)
+			lines := logctxtest.Lines(t, logctxtest.Without(t, output, "work_phase"))
 			logctxtest.RequireCommon(t, lines, "browser-install")
 			if len(lines) != 1 || lines[0]["codebuild_build_id"] != "build:install" {
 				t.Fatalf("missing install build identity: %v", lines)
@@ -50,7 +50,7 @@ func TestLifecycleStartupWritesJSON(t *testing.T) {
 	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
 		t.Fatalf("unexpected startup exit: %v %s", err, raw)
 	}
-	lines := logctxtest.Lines(t, raw)
+	lines := logctxtest.Lines(t, logctxtest.Without(t, raw, "work_phase"))
 	logctxtest.RequireCommon(t, lines, "lifecycle-prepare")
 	if len(lines) != 1 || lines[0]["msg"] != "lifecycle_prepare_failed" || lines[0]["level"] != "ERROR" || lines[0]["codebuild_build_id"] != "build:lifecycle" {
 		t.Fatalf("unexpected startup logs: %v", lines)
@@ -74,7 +74,7 @@ func TestBrowserInstallFailureKeepsConfigurationDiagnosis(t *testing.T) {
 	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
 		t.Fatalf("unexpected startup exit: %v %s", err, raw)
 	}
-	lines := logctxtest.Lines(t, raw)
+	lines := logctxtest.Lines(t, logctxtest.Without(t, raw, "work_phase"))
 	logctxtest.RequireCommon(t, lines, "browser-install")
 	if len(lines) != 1 || lines[0]["msg"] != "browser_install_failed" || lines[0]["level"] != "ERROR" ||
 		lines[0]["reason"] != "installation_failed" || lines[0]["error_types"] == nil || lines[0]["message"] != nil ||

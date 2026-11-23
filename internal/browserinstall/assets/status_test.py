@@ -40,7 +40,7 @@ class Status(unittest.TestCase):
         self.versions[self.mod.PREFIX+"progress"] = version
 
     def assert_delivery_failures(self, output, status, count=1):
-        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()], [{
+        self.assertEqual(start_test.diagnostics(output.getvalue()), [{
             "event": "installation_status_reporter_failed",
             "level": "ERROR",
             "error_type": "RuntimeError",
@@ -162,7 +162,7 @@ class Status(unittest.TestCase):
             output = io.StringIO()
             with self.assertRaises(RuntimeError), patch.object(self.mod.app_log.handlers[0], "stream", output):
                 self.mod.handler({}, None)
-            self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()], [{
+            self.assertEqual(start_test.diagnostics(output.getvalue()), [{
                 "event": "installation_status_reporter_failed",
                 "level": "ERROR",
                 "error_type": "RuntimeError",
@@ -172,6 +172,43 @@ class Status(unittest.TestCase):
         self.assertEqual(self.disabled,[])
         del self.aws.parameters[self.mod.PREFIX+"control"]
         self.assertEqual(self.mod.handler({},None),{"status":"waiting_for_setup"})
+
+    def test_direct_delivery_start_names_the_installation_execution(self):
+        self.fixture.starter.progress("installing", "Private message never sent", self.c["release"], execution=self.c["execution"])
+        self.versions[self.mod.PREFIX+"progress"] = 3
+        output = io.StringIO()
+        with patch.object(self.mod.app_log.handlers[0], "stream", output):
+            self.mod.handler({}, None)
+        starts = [record for record in map(json.loads, output.getvalue().splitlines()) if record.get("operation") == "invocation_start"]
+        self.assertEqual([(record["mode"], record.get("execution_arn")) for record in starts], [("direct", self.c["execution"])])
+
+    def test_work_log_matches_installer_record_shape_and_keeps_padded_request_ids(self):
+        output = io.StringIO()
+        with patch.object(self.mod.app_log.handlers[0], "stream", output):
+            self.mod.work_log("installer_status", "invocation_start", http_request="YWJjZA==")
+        record = json.loads(output.getvalue())
+        self.assertEqual((record.get("event"), "msg" in record, "level" in record, record.get("http_request_id")),
+                         ("work_phase", False, False, "YWJjZA=="))
+
+    def test_work_log_drops_credential_shaped_identities(self):
+        machine = "arn:aws:states:us-east-1:123456789012:execution:Install:"
+        output = io.StringIO()
+        with patch.object(self.mod.app_log.handlers[0], "stream", output):
+            self.mod.work_log("installer_status", "invocation_start", execution=machine + "ghp_" + "a" * 36, http_request="AKIA" + "A" * 16)
+            self.mod.work_log("installer_status", "invocation_start", execution=machine + "setup", http_request="request-1")
+        records = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([(r.get("execution_arn"), r.get("http_request_id")) for r in records], [(None, None), (machine + "setup", "request-1")])
+
+    def test_idle_schedule_without_setup_or_changed_progress_emits_no_logs(self):
+        self.state("paused", 2)
+        self.mod.write("status-delivery", {"release": self.c["release"], "sequence": 2}, True)
+        output = io.StringIO()
+        with patch.object(self.mod.app_log.handlers[0], "stream", output), patch.object(self.mod.time, "sleep"):
+            self.assertEqual(self.mod.handler({"source": "aws.events"}, None)["status"], "delivered")
+            self.assertEqual(self.vendor.call_count, 1)
+            del self.aws.parameters[self.mod.PREFIX + "control"]
+            self.assertEqual(self.mod.handler({"source": "aws.events"}, None)["status"], "waiting_for_setup")
+        self.assertEqual(output.getvalue(), "")
 
     def test_scheduled_samples_deliver_changes_within_ten_seconds_and_stop_on_completion(self):
         self.state("installing", 2)
@@ -186,6 +223,25 @@ class Status(unittest.TestCase):
         self.assertEqual([call.args[1]["stage"] for call in self.vendor.call_args_list], ["installing", "installing", "aws_complete"])
         self.assertEqual(clock[0], 20)
         self.assertEqual(len(self.disabled), 1)
+
+    def test_superseded_sample_is_logged_with_its_execution_even_when_a_later_sample_delivers(self):
+        self.fixture.starter.progress("installing", "Private message never sent", self.c["release"], execution=self.c["execution"])
+        self.versions[self.mod.PREFIX+"progress"] = 2
+        clock = [0]
+        def sleep(delay):
+            clock[0] += delay
+            if clock[0] >= 10:
+                self.versions[self.mod.PREFIX+"progress"] = 3
+        self.vendor.side_effect = [(200, {"accepted": False}, {})] + [(200, {"accepted": True}, {})] * 5
+        context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 70000 - clock[0] * 1000)
+        output = io.StringIO()
+        with patch.object(self.mod.app_log.handlers[0], "stream", output), \
+                patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]), patch.object(self.mod.time, "sleep", side_effect=sleep):
+            self.assertEqual(self.mod.handler({"source": "aws.events"}, context)["status"], "delivered")
+        receipts = [record for record in map(json.loads, output.getvalue().splitlines()) if record.get("event") == "installation_status_receipt"]
+        self.assertEqual([(r["outcome"], r.get("execution_arn")) for r in receipts], [("superseded", self.c["execution"])])
+        # Unchanged heartbeat samples after the delivery add no records.
+        self.assertEqual(sum(1 for line in output.getvalue().splitlines() if json.loads(line).get("event") == "work_phase"), 1)
 
     def test_waiting_phases_report_once_a_minute_and_active_work_every_ten_seconds(self):
         # Waiting on the user (or on recovery) still sends one heartbeat per
@@ -238,7 +294,7 @@ class Status(unittest.TestCase):
         output = io.StringIO()
         with patch.object(self.mod.app_log.handlers[0], "stream", output):
             self.assertEqual(self.mod.handler({}, None), {"status": "superseded", "fast": True})
-        self.assertEqual(output.getvalue(), "")
+        self.assertEqual([record["outcome"] for record in start_test.diagnostics(output.getvalue())], ["superseded"])
         self.assertEqual(self.vendor.call_args.args[1]["sequence"], 12)
         self.assertEqual(self.mod.read("status-delivery")["sequence"], 11)
         self.assertEqual(self.disabled, [])

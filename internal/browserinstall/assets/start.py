@@ -126,6 +126,12 @@ def existing_account_installation(stack_id):
 
 
 def handler(event, _context):
+    request_type = event.get("RequestType")
+    mode = request_type if request_type in ("Create", "Update", "Delete") else "unknown"
+    def phase(operation, execution=None):
+        work_log("installer_starter", operation, _context, mode=mode,
+                 resource_request=event.get("RequestId"), execution=execution)
+    phase("invocation_start")
     if event["RequestType"] not in ["Create", "Update", "Delete"]:
         respond(event, "FAILED", "Unsupported CloudFormation operation; retained controls were preserved.")
         return
@@ -133,6 +139,7 @@ def handler(event, _context):
         respond(event, "SUCCESS")
         return
     properties = event["ResourceProperties"]
+    phase("verify_installation_ownership")
     try:
         previous = read("control")
         if previous is not None:
@@ -188,5 +195,6 @@ def handler(event, _context):
             respond(event, "FAILED", "Existing setup authority does not match this immutable approval. Inspect retained setup records.")
             return
         # These records exist before a worker or identity, including outages.
+        phase("launch_installation_workflow", c["execution"])
         start_exact(c["execution"])
     respond(event, "SUCCESS", data={"SetupURL": os.environ["MAR_PROGRESS_URL"] + "#token=" + properties["SetupToken"]})

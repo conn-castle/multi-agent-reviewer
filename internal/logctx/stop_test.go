@@ -61,3 +61,19 @@ func TestStopRequestedDoesNotShareCallerAttributes(t *testing.T) {
 		t.Fatalf("stop line: %v", lines)
 	}
 }
+
+// Stored evidence validates task ARNs by shape alone, so a structurally valid
+// ARN stays valid. Only new log attributes also drop credential-shaped text.
+func TestTaskARNValidationAndLogScreenAreSeparate(t *testing.T) {
+	const arn = "arn:aws:ecs:us-east-1:123456789012:task/ghp_abcdefghijklmnopqrstuvwxyz0123456789/0123456789abcdef0123456789abcdef"
+	if logctx.ECSTaskARN(arn) != arn {
+		t.Fatal("stored-evidence validation rejected a structurally valid task ARN")
+	}
+	if logctx.LogTaskARN(arn) != "" {
+		t.Fatal("log screen kept a credential-shaped task ARN")
+	}
+	const plain = "arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef"
+	if logctx.LogTaskARN(plain) != plain {
+		t.Fatal("log screen dropped an ordinary task ARN")
+	}
+}

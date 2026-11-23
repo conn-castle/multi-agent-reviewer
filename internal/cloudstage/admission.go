@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -67,6 +68,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	started := time.Now()
 	validatedRunID := StageRunID(raw)
 	ctx = telemetry.Local(ctx, "admission", validatedRunID)
+	ctx = logctx.With(ctx, logctx.RunID, validatedRunID)
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadlineCause(ctx, deadline.Add(-admissionDeadlineReserve), errStageDeadline)
@@ -134,6 +136,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if err != nil {
 		return result, err
 	}
+	logctx.Phase(ctx, "hydrate_pinned_input")
 	step("hydrate_input")
 	if err := req.hydrate(ctx, store); err != nil {
 		return result, err
@@ -143,6 +146,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if err != nil {
 		return result, err
 	}
+	logctx.Phase(ctx, "mint_github_token")
 	step("mint_github_token")
 	token, err := host.mintToken(ctx, owner, name, false)
 	if err != nil {
@@ -178,6 +182,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			return prepare.NoChanges(ctx, nil, "", token, repository, previous, head)
 		}
 	}
+	logctx.Phase(ctx, "claim_admission")
 	step("claim_admission")
 	a, err = progress.Admit(ctx, reviewprogress.Request{LifecycleEpoch: req.LifecycleEpoch, RepositoryID: identity.RepositoryID, PullNumber: req.PullNumber, RunID: req.RunID, Head: identity.Head, Base: identity.Base, Automatic: req.Automatic, Limit: settings.FollowupLimit(), NoChanges: func(ctx context.Context, previous, head string) (bool, error) {
 		return compare(ctx, token, req.Repository, previous, head)
@@ -201,6 +206,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if (result.Decision == "accepted" && (a.Rejection != "" || a.Ordinal < 1)) || (result.Decision != "accepted" && a.Rejection != result.Decision) {
 		return result, failure.New("stored admission decision is inconsistent")
 	}
+	logctx.Phase(ctx, "commit_admission_handoff")
 	step("write_reporting_head")
 	if err := writeReportingHead(ctx, store, req.Bucket, req.RunID, a.Head); err != nil {
 		return result, err

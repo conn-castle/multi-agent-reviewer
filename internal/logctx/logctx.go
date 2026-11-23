@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 )
 
@@ -67,6 +68,28 @@ func Attrs(ctx context.Context) []slog.Attr {
 	}
 	attrs, _ := ctx.Value(key{}).([]slog.Attr)
 	return attrs
+}
+
+// derivableExecution reports whether a phase record's execution ARN is the
+// review workflow execution named by its own run ID and generation, so the
+// record can omit it. Legacy names, other workflows and any mismatch keep it.
+func derivableExecution(attrs []slog.Attr) bool {
+	values := map[string]string{}
+	for _, a := range attrs {
+		switch a.Key {
+		case RunID, Generation, "execution_arn":
+			values[a.Key] = a.Value.Resolve().String()
+		}
+	}
+	arn, run, generation := values["execution_arn"], values[RunID], values[Generation]
+	parts := strings.Split(arn, ":")
+	if arn == "" || run == "" || generation == "" || len(parts) != 8 || !strings.Contains(parts[6], "ReviewMachine") {
+		return false
+	}
+	if generation == "0" {
+		return parts[7] == run
+	}
+	return parts[7] == "resume-"+run+"-"+generation
 }
 
 func contains(attrs []slog.Attr, k string) bool {
@@ -184,6 +207,9 @@ func (h *handler) Handle(ctx context.Context, r slog.Record) error {
 	})
 	builtins := []slog.Attr{slog.Bool(slog.TimeKey, true), slog.Bool(slog.LevelKey, true), slog.Bool(slog.MessageKey, true)}
 	top := merge(builtins, h.top, content, correlation)[len(builtins):]
+	if r.Level == slog.LevelInfo && r.Message == PhaseMessage && derivableExecution(top) {
+		top = slices.DeleteFunc(top, func(a slog.Attr) bool { return a.Key == "execution_arn" })
+	}
 	out := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
 	out.AddAttrs(top...)
 	if err := h.inner.Handle(ctx, out); err != nil {

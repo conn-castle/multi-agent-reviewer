@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"testing"
 	"time"
 
@@ -104,4 +105,26 @@ func Invoke(t *testing.T, ctx context.Context, handler lambda.Handler, event any
 		t.Fatal(err)
 	}
 	return handler.Invoke(ctx, raw)
+}
+
+// Without removes the named records while retaining raw byte lengths for
+// assertions about the records that remain.
+func Without(t *testing.T, raw []byte, messages ...string) []byte {
+	t.Helper()
+	var filtered []byte
+	for _, line := range bytes.SplitAfter(raw, []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var envelope struct {
+			Message string `json:"msg"`
+		}
+		if err := json.Unmarshal(line, &envelope); err != nil {
+			t.Fatalf("invalid log line %q: %v", line, err)
+		}
+		if !slices.Contains(messages, envelope.Message) {
+			filtered = append(filtered, line...)
+		}
+	}
+	return filtered
 }

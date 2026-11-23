@@ -84,6 +84,7 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 	provider := providers[0]
 	if provider == reviewer.Claude {
 		reason = "setup_token_store_failed"
+		logctx.Phase(ctx, "commit_credentials", "command", "hosted-auth", logctx.Provider, provider)
 		return writeClaudeToken(ctx, clients.SSM, outputs.ClaudeSetupTokenParameter, opts.SetupToken)
 	}
 	reason = "task_unconfigured"
@@ -152,6 +153,7 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 			}},
 		},
 	}
+	logctx.Phase(ctx, "launch_sign_in_task", "command", "hosted-auth")
 	var run *ecs.RunTaskOutput
 	if outputs.LifecycleTable != "" {
 		run, err = (maintenance.Store{API: clients.Barrier, Table: outputs.LifecycleTable}).RunTask(ctx, clients.ECS, request)

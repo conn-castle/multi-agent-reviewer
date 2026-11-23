@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -292,6 +293,7 @@ func (r *resume) launchNext(ctx context.Context) (string, error) {
 		return "", err
 	}
 	next := reviewprogress.Recovery{CheckID: r.root.CheckID, RunID: r.a.RunID, Generation: generation, OriginalExecution: r.root.OriginalExecution, Execution: resumeExecution(r.machine, r.a.RunID, generation), Input: input}
+	logctx.Phase(logctx.With(logctx.ReviewExecution(ctx, next.Execution), "delivery_sha256", logctx.Token(r.a.Delivery)), "claim_recovery")
 	claimed, err := r.c.Progress.ClaimRecovery(ctx, next, r.a.Delivery)
 	if err != nil {
 		return "", err
@@ -455,6 +457,7 @@ func (c Controller) start(ctx context.Context, machine string, r reviewprogress.
 	}
 
 	name := r.Execution[strings.LastIndex(r.Execution, ":")+1:]
+	logctx.Phase(logctx.ReviewExecution(ctx, r.Execution), "launch_recovery_execution")
 	_, err = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String(name), Input: aws.String(string(raw))})
 	var exists *st.ExecutionAlreadyExists
 	if errors.As(err, &exists) {

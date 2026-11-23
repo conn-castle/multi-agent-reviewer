@@ -91,7 +91,7 @@ func New(cfg aws.Config, env func(string) string) (lambda.Handler, error) {
 	r.gate = maintenance.Store{API: dynamodb.NewFromConfig(cfg), Table: table}
 	r.states = sfn.NewFromConfig(cfg)
 	r.store = &artifacts.S3{Client: s3.NewFromConfig(maintenance.Configure(cfg, table))}
-	return logctx.Lambda(maintenance.WrapWithWriterDeadline(r.handle, cfg, table)), nil
+	return logctx.LambdaWithStart(maintenance.WrapWithWriterDeadline(r.handle, cfg, table)), nil
 }
 
 type event struct {
@@ -236,6 +236,7 @@ func (r *recorder) record(ctx context.Context, message events.SQSMessage) (item,
 		return id, refused("validate_event", "event identity is invalid")
 	}
 	id.eventID = e.ID
+	ctx = logctx.With(ctx, "message_id", logctx.Token(message.MessageId), "event_id", logctx.Token(e.ID))
 	switch {
 	case e.Source == "aws.ecs" && e.Type == "ECS Task State Change":
 		id.job = "ecs_stop"
@@ -244,6 +245,7 @@ func (r *recorder) record(ctx context.Context, message events.SQSMessage) (item,
 			return id, refused("validate_event", "ECS stop identity or stop time is invalid")
 		}
 		id.task = stop.Task
+		logctx.Phase(logctx.ReviewExecution(logctx.With(ctx, logctx.TaskARN, logctx.LogTaskARN(stop.Task)), stop.Group), "commit_stop_report")
 		gate, cancel := context.WithTimeout(ctx, stopIOTime)
 		defer cancel()
 		if result := r.preflight(gate); result != (outcome{}) {

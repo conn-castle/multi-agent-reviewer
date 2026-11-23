@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -202,6 +203,7 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 		// A missing native lookup can lag reality. Reuse the exact execution
 		// identity through the guarded launch unless a fenced, strong admission
 		// observation above proved that retained replay is safe.
+		logctx.Phase(logctx.ReviewExecution(r.Context(), logctx.ExecutionFor(start.Machine, input.RunID)), "launch_manual_review")
 		_, err = h.Reviews.Executions.StartExecution(r.Context(), &sfn.StartExecutionInput{StateMachineArn: aws.String(start.Machine), Name: aws.String(input.RunID), Input: aws.String(start.Input)})
 		if errors.Is(err, maintenance.ErrPaused) && h.acceptReview(w, r, session, repos[index], pull, requestID, &input, retainReview) {
 			return

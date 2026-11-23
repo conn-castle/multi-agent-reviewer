@@ -29,10 +29,17 @@ func main() {
 	if phase == "lifecycle" {
 		component = "lifecycle-prepare"
 	}
-	logctx.Start(os.Stdout, component, logctx.CodeBuildBuildID, os.Getenv("CODEBUILD_BUILD_ID"))
+	logctx.Start(os.Stdout, component, logctx.CodeBuildBuildID, logctx.Token(os.Getenv("CODEBUILD_BUILD_ID")))
+	ctx := logctx.With(context.Background(), "release_id", logctx.Token(os.Getenv("MAR_RELEASE_ID")),
+		"installation_id", logctx.Token(os.Getenv("MAR_INSTALLATION_ID")), "execution_arn", logctx.ExecutionARN(os.Getenv("MAR_INSTALL_EXECUTION")),
+		"update_operation_id", logctx.Token(os.Getenv("MAR_LIFECYCLE_OPERATION")))
+	if phase == "lifecycle" {
+		ctx = logctx.With(ctx, "release_id", logctx.Token(os.Getenv("MAR_BUNDLE_ID")))
+	}
+	logctx.Phase(ctx, "task_start")
 	if phase == "lifecycle" {
 		// Ends inside the update's 15-minute CodeBuild timeout with its own error.
-		ctx, cancel := context.WithTimeout(context.Background(), 14*time.Minute)
+		ctx, cancel := context.WithTimeout(ctx, 14*time.Minute)
 		defer cancel()
 		cfg, e := awsbody.LoadConfig(ctx)
 		if e == nil {
@@ -58,7 +65,7 @@ func main() {
 	if parent.Before(deadline) {
 		deadline = parent
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	err = browserinstall.Run(ctx, browserinstall.Options{LogLevel: os.Getenv("MAR_LOG_LEVEL"), Installation: os.Getenv("MAR_INSTALLATION_ID"), CacheBucket: os.Getenv("MAR_INSTALL_CACHE_BUCKET"), Account: os.Getenv("MAR_EXPECTED_ACCOUNT"), Region: os.Getenv("AWS_REGION"), AdminID: id, ReleaseID: os.Getenv("MAR_RELEASE_ID"), Token: os.Getenv("MAR_DOWNLOAD_TOKEN"), SetupToken: os.Getenv("MAR_SETUP_TOKEN"), ReleaseSHA: os.Getenv("MAR_RELEASE_SHA256"), WorkerSHA: os.Getenv("MAR_WORKER_SHA256"), Phase: phase, Callback: browserinstall.Callback{RequestID: os.Getenv("MAR_CFN_REQUEST_ID")}})
 	if err != nil {

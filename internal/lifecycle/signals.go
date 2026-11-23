@@ -145,6 +145,7 @@ func (u Updater) wait(ctx context.Context, in StepInput) error {
 	if in.Seq <= 0 {
 		return nil
 	}
+	logctx.Phase(logctx.With(ctx, "update_operation_id", logctx.Token(in.Operation), "execution_arn", logctx.ExecutionARN(in.Execution)), "wait_for_update_event")
 	parked, e := u.Signals.Park(ctx, in.Token, in.Seq)
 	switch {
 	case e != nil:

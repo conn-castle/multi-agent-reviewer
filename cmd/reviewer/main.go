@@ -59,6 +59,9 @@ func runMain(readTaskARN func(context.Context) (string, error)) int {
 	case "lifecycle-sql":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		ctx = logctx.With(ctx, "update_operation_id", logctx.Token(os.Getenv("MAR_LIFECYCLE_OPERATION")), "stack_arn", logctx.CloudFormationID(os.Getenv("MAR_INIT_STACK_ARN")))
+		ctx, _ = stageprogress.With(ctx, false)
+		logctx.Phase(ctx, "task_start")
 		attachTaskIdentity(ctx, identity)
 		defer telemetry.StartTaskResources(ctx)()
 		ctx, cancel := lifecycle.SQLDeadline(ctx)
@@ -380,6 +383,7 @@ func finalizeCommand(ctx context.Context, args []string, out io.Writer, deps fin
 	if strings.TrimSpace(*input) == "" {
 		return commandInvalid("finalize", usageFailure("missing_required_flag", "--input is required"))
 	}
+	logctx.Phase(ctx, "task_start", "command", "finalize", "process_id", os.Getpid())
 	raw, err := os.ReadFile(*input)
 	if err != nil {
 		reason, detail := "request_unreadable", "finalization request could not be read"
@@ -408,6 +412,7 @@ func finalizeCommand(ctx context.Context, args []string, out io.Writer, deps fin
 		slog.ErrorContext(ctx, "finalize_failed", append([]any{"reason", "artifact_store_unavailable"}, failureAttrs(err)...)...)
 		return 1
 	}
+	logctx.Phase(ctx, "open_database", "command", "finalize")
 	db, err := deps.OpenDB(ctx)
 	if err != nil {
 		slog.ErrorContext(ctx, "finalize_failed", append([]any{"reason", "database_unavailable"}, failureAttrs(err)...)...)
@@ -673,7 +678,6 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 		signalCause := context.Cause(signalCtx)
 		return signalCause != nil && signalCause != context.Canceled && errors.Is(cause, signalCause)
 	})
-	taskARN, taskErr := attachTaskIdentity(ctx, identity)
 	if len(args) < 1 {
 		slog.Error("stage_command_invalid", "reason", "missing_command")
 		return 2
@@ -685,6 +689,18 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 		ctx, progress = stageprogress.With(ctx, args[0] == "review")
 	}
 	stageAttrs := cloudstage.StageLogAttrs(raw)
+	heartbeatBase := ctx
+	if recognized {
+		ctx = cloudstage.WorkContext(ctx, args[0], raw, os.Getenv("MAR_LIFECYCLE_PARENT"))
+		if args[0] == "auth" && err == nil {
+			if auth, decodeErr := cloudstage.DecodeAuth(raw); decodeErr == nil {
+				ctx = logctx.With(ctx, logctx.Provider, auth.Provider, "attempt_id", auth.AttemptID)
+			}
+		}
+		logctx.Phase(ctx, "task_start")
+	}
+	taskARN, taskErr := attachTaskIdentity(heartbeatBase, identity)
+	ctx = logctx.With(ctx, logctx.TaskARN, logctx.LogTaskARN(taskARN))
 	defer telemetry.StartTaskResources(ctx, stageAttrs...)()
 	if recognized {
 		ticks, stopTicks := newHeartbeatTicker()
@@ -699,7 +715,7 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 				heartbeatAttrs = append(heartbeatAttrs, key, stageAttrs[i+1])
 			}
 		}
-		heartbeatCtx := logctx.With(ctx, heartbeatAttrs...)
+		heartbeatCtx := logctx.With(heartbeatBase, heartbeatAttrs...)
 		telemetry.LogHeartbeat(heartbeatCtx, progress, 1)
 		go runHeartbeat(heartbeatCtx, progress, ticks, done)
 	}
@@ -996,6 +1012,7 @@ func runHostedAuth(args []string) int {
 		// invalid flag: command_invalid, exit 2, before any AWS call.
 		return commandInvalid(command, usageFailure("invalid_flags", reviewer.FailureMessage(err)))
 	}
+	logctx.Phase(background, "task_start", "command", command, logctx.Provider, providerID)
 	token := ""
 	if providerID == reviewer.Claude {
 		// Read before intercepting signals so Ctrl-C still terminates a terminal

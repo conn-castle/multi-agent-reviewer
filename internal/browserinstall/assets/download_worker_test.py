@@ -40,6 +40,12 @@ class DownloadWorker(unittest.TestCase):
         self.environment = {"MAR_INSTALL_CACHE_BUCKET": "customer-cache", "MAR_WORKER_SHA256": SHA, "MAR_RELEASE_ID": "a" * 64,
                             "MAR_DOWNLOAD_TOKEN": "s" * 43, "MAR_EXPECTED_ACCOUNT": "123456789012"}
 
+    def last_diagnostic(self):
+        records = [json.loads(line) for line in self.logs.getvalue().splitlines()]
+        diagnostics = [record for record in records if record.get("event") != "work_phase"]
+        self.assertEqual(len(diagnostics), 1)
+        return diagnostics[0]
+
     def run_worker(self, grant=None, body=None, error=None):
         self.opener.open.side_effect = [error] if error is not None else [io.BytesIO(json.dumps(self.grant if grant is None else grant).encode()),
                                         io.BytesIO(WORKER) if body is None else body]
@@ -101,7 +107,7 @@ class DownloadWorker(unittest.TestCase):
                 with self.assertRaises(SystemExit) as failure:
                     self.run_worker(error=error)
                 self.assertEqual(failure.exception.code, 1)
-                event = json.loads(self.logs.getvalue())
+                event = self.last_diagnostic()
                 self.assertEqual(event["event"], "browser_worker_download_failed")
                 self.assertEqual(event["error_type"], "HTTPError")
                 self.assertEqual(event["service_http_status"], status)
@@ -116,7 +122,7 @@ class DownloadWorker(unittest.TestCase):
         self.aws.get_parameter.side_effect = lambda Name, **_: {"Parameter": {"Value": json.dumps(cache)}} if Name.endswith("/cache") else (_ for _ in ()).throw(ClientError("ParameterNotFound"))
         with self.assertRaises(SystemExit):
             self.run_worker()
-        event = json.loads(self.logs.getvalue().strip())
+        event = self.last_diagnostic()
         self.assertIn("Unsupported", event["message"])
         self.assertIn("restart/migration", event["message"])
         self.opener.open.assert_not_called()
@@ -137,7 +143,7 @@ class DownloadWorker(unittest.TestCase):
                 self.aws.get_parameter.side_effect = lambda Name, **_: {"Parameter": {"Value": json.dumps(cache)}} if Name.endswith("/cache") else (_ for _ in ()).throw(ClientError("ParameterNotFound"))
                 with self.assertRaises(SystemExit):
                     self.run_worker()
-                event = json.loads(self.logs.getvalue())
+                event = self.last_diagnostic()
                 self.assertEqual(event["error_type"], "UnsupportedInstallerError")
                 self.assertIn("Preserve all AWS state", event["message"])
                 self.assertIn("do not repin", event["message"])

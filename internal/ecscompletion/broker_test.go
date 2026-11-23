@@ -534,7 +534,7 @@ func TestStoppedWriterLogsKillFromLaterDeliveryOfExistingReceipt(t *testing.T) {
 		}
 		return raw
 	}
-	if err := b.RetainStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED"}]`)); err != nil || len(store.objects) != 1 || logs.Len() != 0 {
+	if err := b.RetainStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED"}]`)); err != nil || len(store.objects) != 1 || len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
 		t.Fatalf("first delivery without kill details: err=%v objects=%d logs=%s", err, len(store.objects), logs.String())
 	}
 	if err := b.RetainStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED","exitCode":137}]`)); err != nil {

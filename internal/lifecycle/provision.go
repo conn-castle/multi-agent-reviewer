@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
+
 	"github.com/aws/aws-lambda-go/cfn"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"time"
 )
 
 type provisionTask struct {
@@ -56,6 +58,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 			return physical, nil, e
 		}
 		var metadata middleware.Metadata
+		logctx.Phase(logctx.With(ctx, "update_operation_id", pending.Token, "stack_arn", logctx.CloudFormationID(event.StackID)), "launch_schema_task")
 		out, start := a.ECS.RunTask(ctx, request, func(options *ecs.Options) {
 			options.APIOptions = append(options.APIOptions, maintenance.CaptureLaunchMetadata(&metadata))
 		})
@@ -106,6 +109,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 			return physical, nil, e
 		}
 	}
+	logctx.Phase(logctx.With(ctx, logctx.TaskARN, logctx.LogTaskARN(pending.ARN)), "wait_for_schema_task")
 	bound, cancel := context.WithTimeout(ctx, 8*time.Minute)
 	defer cancel()
 	for {

@@ -128,9 +128,9 @@ func loggingComponent(mode string) string {
 
 func invocation(mode string, handler any, cfg aws.Config, table string) lambda.Handler {
 	if mode == "ecs-completion" || mode == "ecs-stopped" {
-		return logctx.Lambda(maintenance.Wrap(handler, cfg, table))
+		return logctx.LambdaWithStart(maintenance.Wrap(handler, cfg, table))
 	}
-	return logctx.Lambda(maintenance.WrapWriter(handler, cfg, table))
+	return logctx.LambdaWithStart(maintenance.WrapWriter(handler, cfg, table))
 }
 
 // logStartupFailure records the classified reason and the cause's type, never

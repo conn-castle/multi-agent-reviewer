@@ -47,6 +47,7 @@ def get_worker():
                 raise RuntimeError("Fresh download authorization differs from AWS approval")
             if override.get("expires_at", 0) > time.time():
                 os.environ["MAR_DOWNLOAD_TOKEN"] = override["token"]
+    work_log("installer_downloader", "download_verified_worker")
     expected = os.environ["MAR_WORKER_SHA256"]
     if cache_present:
         if not isinstance(cache, dict) or cache.get("InstallerInterface") != 5 or cache.get("Bucket") != os.environ["MAR_INSTALL_CACHE_BUCKET"] or cache.get("Release") != os.environ["MAR_RELEASE_ID"] or cache.get("WorkerSHA") != expected or not isinstance(cache.get("WorkerKey"), str) or not cache["WorkerKey"].strip():
@@ -84,6 +85,7 @@ def get_worker():
     os.chmod("worker", 0o500)
 
 
+work_log("installer_downloader", "task_start")
 try:
     get_worker()
 except Exception as error:

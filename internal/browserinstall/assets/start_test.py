@@ -14,6 +14,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 
+def diagnostics(raw):
+    return [record for record in map(json.loads, raw.splitlines()) if record.get("event") != "work_phase"]
+
+
 class ClientError(Exception):
     def __init__(self, code, message=""):
         self.response = {"Error": {"Code": code, "Message": message}}
@@ -98,7 +102,7 @@ class Controls(unittest.TestCase):
         with patch.object(self.aws, "get_parameter", side_effect=error), patch.object(self.starter.app_log.handlers[0], "stream", output):
             with self.assertRaisesRegex(RuntimeError, "Installer state could not be read"):
                 self.starter.read("control")
-        self.assertEqual(json.loads(output.getvalue()), {
+        self.assertEqual(diagnostics(output.getvalue())[0], {
             "event": "installer_aws_failed", "operation": "SSM.GetParameter",
             "error_code": "AccessDenied", "service_request_id": "installer-service-1",
         })
@@ -128,10 +132,13 @@ class Controls(unittest.TestCase):
                 with patch("sys.stdout", output):
                     exec(source, mod.__dict__)
                     self.assertEqual(mod.handler(event, None), {"status": "paused"})
+                phases = [record for record in map(json.loads, output.getvalue().splitlines()) if record.get("event") == "work_phase"]
+                self.assertEqual([record["operation"] for record in phases],
+                                 [] if level in ["WARN", "ERROR"] else ["invocation_start", "record_build_failure"])
                 if level in ["WARN", "ERROR"]:
                     self.assertEqual(output.getvalue(), "")
                 else:
-                    self.assertEqual(json.loads(output.getvalue()), {
+                    self.assertEqual(diagnostics(output.getvalue())[0], {
                         "event": "installer_bootstrap_failure_preserved_later_progress",
                         "error_code": "BuildStartFailed",
                     })
@@ -364,6 +371,21 @@ class Controls(unittest.TestCase):
                 mod.request_renewal(mod.control())
         vendor.assert_not_called();record.assert_not_called()
 
+    def test_idle_progress_reads_and_checks_emit_no_logs(self):
+        self.create()
+        mod = self.modules["progress"]
+        domain = "example.lambda-url.us-east-1.on.aws"
+        csrf = hmac.new(b"s"*43, b"mar-install-progress-csrf", hashlib.sha256).hexdigest()
+        for method, path in [("GET", "/"), ("POST", "/check")]:
+            event = {"requestContext": {"http": {"method": method}, "domainName": domain},
+                     "rawPath": path, "body": "{}", "cookies": [mod.COOKIE + "=" + "s"*43],
+                     "headers": {"host": domain, "origin": "https://" + domain,
+                                 "content-type": "application/json", "x-mar-csrf": csrf}}
+            output = io.StringIO()
+            with self.subTest(path=path), patch.object(mod.app_log.handlers[0], "stream", output):
+                self.assertEqual(mod.handler(event, None)["statusCode"], 200)
+                self.assertEqual(output.getvalue(), "")
+
     def test_progress_session_csrf_and_expiry(self):
         self.create();mod=self.modules["progress"];domain="example.lambda-url.us-east-1.on.aws"
         event={"requestContext":{"http":{"method":"GET"},"domainName":domain},"rawPath":"/","headers":{"host":domain}}
@@ -397,20 +419,20 @@ class Controls(unittest.TestCase):
                 result,log=renew()
             vendor.assert_not_called()
             self.assertEqual((result["statusCode"],result["body"]),(409,"These AWS installation controls cannot request download renewal. Contact MAR support; AWS work is retained."))
-            self.assertEqual(json.loads(log)["error_code"],"renewal_proof_missing")
+            self.assertEqual(diagnostics(log)[0]["error_code"],"renewal_proof_missing")
             self.assertFalse([name for name in self.aws.parameters if "/renewal/" in name])
         # MAR rejecting the proof is just as final.
         mod.write("control",control,True)
         with patch.object(mod,"vendor",return_value=(401,{"error":"renewal_proof"},{})):
             result,log=renew()
         self.assertEqual(result["statusCode"],409)
-        self.assertEqual(json.loads(log)["error_code"],"renewal_proof_missing")
+        self.assertEqual(diagnostics(log)[0]["error_code"],"renewal_proof_missing")
         # Uncertain failures keep the generic retry answer and sanitized log.
         with patch.object(mod,"vendor",side_effect=RuntimeError("upstream detail "+control["renewal_proof"])):
             result,log=renew()
         self.assertEqual(result["statusCode"],503)
         self.assertIn("Retry the same action",result["body"])
-        self.assertEqual(json.loads(log),{"event":"installer_progress_failed","error_type":"RuntimeError"})
+        self.assertEqual(diagnostics(log),[{"event":"installer_progress_failed","error_type":"RuntimeError"}])
         event["requestContext"]["http"]["method"]="GET";event["rawPath"]="/"
         mod.write("attempt",{"digest":mod.digest("s"*43),"expires":0},True)
         self.assertEqual(mod.handler(event,None)["statusCode"],403)
@@ -606,7 +628,7 @@ class Controls(unittest.TestCase):
                     result=mod.handler({"operation":"failure","state":{"phase":"bootstrap","execution":execution,"build_error":"private upstream detail"}},None)
                 self.assertEqual(result["status"],"paused")
                 self.assertEqual(self.aws.parameters,before)
-                self.assertEqual(json.loads(output.getvalue())["error_code"],"BuildStartFailed")
+                self.assertEqual(diagnostics(output.getvalue())[0]["error_code"],"BuildStartFailed")
         # A real later-phase failure still reports failure rather than success.
         mod.handler({"operation":"failure","state":{"phase":"github","execution":execution}},None)
         self.assertEqual(mod.read("progress")["reason"],"build_failed")

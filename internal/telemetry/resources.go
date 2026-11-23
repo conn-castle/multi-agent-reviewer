@@ -26,7 +26,7 @@ import (
 // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-examples.html
 // https://docs.docker.com/reference/api/engine/version/v1.51.yaml
 func StartTaskResources(ctx context.Context, attrs ...any) func() {
-	logger := slog.Default().With("task_type", os.Getenv("MAR_TASK_TYPE"), "stage_agent", os.Getenv("MAR_STAGE_AGENT"))
+	logger := slog.Default().With("task_type", logctx.Token(os.Getenv("MAR_TASK_TYPE")), "stage_agent", logctx.Token(os.Getenv("MAR_STAGE_AGENT")))
 	logger = logger.With(attrs...)
 	endpoint, err := taskMetadataEndpoint()
 	if err != nil {
@@ -37,7 +37,7 @@ func StartTaskResources(ctx context.Context, attrs ...any) func() {
 		logger.Info("task_resource_usage_unavailable", "reason", "metadata_endpoint_unavailable")
 		return func() {}
 	}
-	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, taskResourceSummaryInterval, stageprogress.From(ctx))
+	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, taskResourceSummaryInterval, ctx)
 }
 
 const taskResourceInterval = 10 * time.Second
@@ -70,6 +70,20 @@ type resourceStats struct {
 	} `json:"memory_stats"`
 }
 
+// workingMemory subtracts reclaimable file cache, following Docker CLI. Do
+// not infer a working set when the cache counter is absent or inconsistent.
+func (s resourceStats) workingMemory() (bytes uint64, measured bool) {
+	usage := *s.Memory.Usage
+	inactive := s.Memory.Stats.TotalInactiveFile
+	if inactive == nil {
+		inactive = s.Memory.Stats.InactiveFile
+	}
+	if inactive == nil || *inactive > usage {
+		return 0, false
+	}
+	return usage - *inactive, true
+}
+
 type resourceUsage struct {
 	progress          *stageprogress.Progress
 	task              resourceTask
@@ -96,14 +110,8 @@ func (u *resourceUsage) add(s resourceStats) error {
 	if s.Memory.Max != nil {
 		u.peakMemory = max(u.peakMemory, *s.Memory.Max)
 	}
-	// Docker CLI working set subtracts reclaimable file cache. Do not infer
-	// a working set when the cache counter is absent or inconsistent.
-	inactive := s.Memory.Stats.TotalInactiveFile
-	if inactive == nil {
-		inactive = s.Memory.Stats.InactiveFile
-	}
-	if inactive != nil && *inactive <= *s.Memory.Usage {
-		u.peakWorkingSet = max(u.peakWorkingSet, *s.Memory.Usage-*inactive)
+	if workingSet, measured := s.workingMemory(); measured {
+		u.peakWorkingSet = max(u.peakWorkingSet, workingSet)
 		u.workingSetSamples++
 	}
 	var cpuPercent *float64
@@ -161,9 +169,46 @@ func (u *resourceUsage) emit(logger *slog.Logger, started time.Time, final bool)
 	logger.Info("task_resource_usage", attrs...)
 }
 
+type memoryPressure struct {
+	high bool
+	last time.Time
+}
+
+func (p *memoryPressure) observe(ctx context.Context, logger *slog.Logger, progress *stageprogress.Progress, task resourceTask, stats resourceStats) {
+	// This uses the existing periodic sample. A sudden spike can be missed.
+	// MAR runs one workload container, so its usage and the task memory
+	// allocation cover the same workload.
+	limit := task.Limits.Memory * 1024 * 1024
+	usage, measured := stats.workingMemory()
+	if !measured {
+		return
+	}
+	fraction := float64(usage) / limit
+	if fraction < 0.80 {
+		p.high = false
+	}
+	if fraction < 0.90 || p.high || (!p.last.IsZero() && stats.Read.Sub(p.last) < time.Minute) {
+		return
+	}
+	p.high, p.last = true, stats.Read
+	phase := "task_start"
+	if progress != nil {
+		if current := progress.Phase.Load(); current != nil {
+			phase = *current
+		}
+	}
+	logger.WarnContext(ctx, "task_memory_pressure", "operation", phase,
+		"task_arn", logctx.LogTaskARN(task.TaskARN), "memory_usage_bytes", usage,
+		"memory_limit_bytes", uint64(limit), "sample_time", stats.Read.UTC())
+}
+
 // One goroutine owns the accumulator. The returned function is safe to defer on
 // success, classified failure, cancellation and panic, and safe to call twice.
-func startTaskResources(endpoint string, client *http.Client, logger *slog.Logger, interval, reportInterval time.Duration, progress *stageprogress.Progress) func() {
+func startTaskResources(endpoint string, client *http.Client, logger *slog.Logger, interval, reportInterval time.Duration, work context.Context) func() {
+	if work == nil {
+		work = context.Background()
+	}
+	progress := stageprogress.From(work)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	started := time.Now()
@@ -172,6 +217,7 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 		defer client.CloseIdleConnections()
 		usage := resourceUsage{progress: progress}
 		warned := false
+		var pressure memoryPressure
 		unavailable := func(reason string) {
 			usage.errors++
 			if !warned {
@@ -205,8 +251,13 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 				if readCtx != ctx || ctx.Err() == nil {
 					unavailable("stats_read_failed")
 				}
-			} else if err := usage.add(stats); err != nil {
-				unavailable("stats_fields_missing")
+			} else {
+				fresh := usage.previous == nil || stats.Read.After(usage.previous.Read)
+				if err := usage.add(stats); err != nil {
+					unavailable("stats_fields_missing")
+				} else if fresh {
+					pressure.observe(work, logger, progress, usage.task, stats)
+				}
 			}
 		}
 		ticker := time.NewTicker(interval)

@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 type User struct {
@@ -260,6 +262,7 @@ func (g GitHub) Authenticate(ctx context.Context, c Config, code, verifier strin
 		AccessToken string `json:"access_token"`
 		Error       string `json:"error"`
 	}
+	logctx.Phase(ctx, "exchange_oauth_code")
 	err := g.request(ctx, "POST", g.OAuthURL+"/login/oauth/access_token", "", url.Values{"client_id": {c.ClientID}, "client_secret": {c.ClientSecret}, "redirect_uri": {c.Origin + "/auth/callback"}, "code": {code}, "code_verifier": {verifier}}, &token)
 	if err != nil {
 		return User{}, signInCallFailed(err)

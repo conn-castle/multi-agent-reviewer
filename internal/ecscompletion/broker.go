@@ -20,6 +20,7 @@ import (
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -105,6 +106,7 @@ func (b Broker) Handle(ctx context.Context, r Request) (Result, error) {
 		return fail("execution_identity")
 	}
 	ctx = maintenance.WithParent(ctx, aws.ToString(t.Group))
+	ctx = logctx.ReviewExecution(logctx.With(ctx, logctx.TaskARN, logctx.LogTaskARN(r.TaskARN)), aws.ToString(t.Group))
 	now := time.Now()
 	if b.Now != nil {
 		now = b.Now()
@@ -132,6 +134,8 @@ func (b Broker) Handle(ctx context.Context, r Request) (Result, error) {
 		return fail("execution_input")
 	}
 	raw := []byte(env[cloudstage.RequestEnv])
+	ctx = cloudstage.WorkContext(ctx, d.Stage, raw, aws.ToString(t.Group))
+	logctx.Phase(ctx, "verify_completion_evidence")
 	completion, err := cloudstage.DecodeCompletion(ctx, d.Stage, raw, b.Store)
 	if err != nil {
 		return fail("attempt_identity")

@@ -25,6 +25,7 @@ import (
 	sfnt "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 // Steps are the six update steps in order. The state machine runs them; each
@@ -156,6 +157,10 @@ func (u Updater) Worker(ctx context.Context, in StepInput) (StepOutput, error) {
 		// A wait's own failure is authored text; its output is not used.
 		return StepOutput{}, u.wait(ctx, in)
 	}
+	// A step does AWS work, so it records its start before the first call. A
+	// wait records its own phase only once it has an event to wait for.
+	logctx.Phase(logctx.With(ctx, "step", logctx.Token(in.Step), "update_operation_id", logctx.Token(in.Operation),
+		"execution_arn", logctx.ExecutionARN(in.Execution)), "invocation_start")
 	out, e := u.Step(ctx, in)
 	if e != nil {
 		return out, errors.New(SafeDiagnostic(e))
@@ -377,6 +382,11 @@ func started(o *Operation) bool {
 	return slices.ContainsFunc(o.Changes, func(c StackChange) bool { return c.State == "executing" || c.State == "updated" })
 }
 
+func updateLogContext(ctx context.Context, o *Operation) context.Context {
+	return logctx.With(ctx, "update_operation_id", logctx.Token(o.ID), "update_attempt", o.Attempt,
+		"execution_arn", logctx.ExecutionARN(o.Execution), "release_id", logctx.Token(o.Target.BundleID))
+}
+
 // prepare re-verifies the accepted release, plans the three stack updates
 // (planning changes nothing) and hands image preparation to the CodeBuild job,
 // which runs the target release's worker.
@@ -388,6 +398,7 @@ func (u Updater) prepare(ctx context.Context, st, next State) (StepOutput, error
 	if e := o.Target.Compatible(st.Binding.Schema); e != nil {
 		return StepOutput{}, e
 	}
+	logctx.Phase(updateLogContext(ctx, o), "prepare_update")
 	bundle, e := u.Release(ctx, o.Target)
 	if e != nil {
 		return StepOutput{}, fmt.Errorf("could not read release %s: %s", o.Target.Version, SafeDiagnostic(e))
@@ -552,6 +563,7 @@ func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error)
 		if e := u.late(o, "The backups had not started", "later"); e != nil {
 			return StepOutput{}, e
 		}
+		logctx.Phase(updateLogContext(ctx, o), "start_update_backups")
 		cluster, e := u.History(ctx)
 		if e != nil {
 			return StepOutput{}, fmt.Errorf("could not find the review history database: %s", SafeDiagnostic(e))
@@ -787,6 +799,7 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 		}
 		switch change.ExecutionStatus {
 		case ct.ExecutionStatusAvailable:
+			applyCtx := logctx.With(updateLogContext(ctx, o), "stack", logctx.CloudFormationID(c.Stack), "change_set", logctx.CloudFormationID(c.ChangeSet))
 			// Recorded as executing, but not yet started; the token makes a
 			// repeated start harmless. Saving that record and reading the
 			// change set take time, so the invocation that records the first
@@ -795,15 +808,18 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 			// CloudFormation does not report yet, so it only repeats it.
 			if first {
 				if e := u.late(o, "Updating the stacks had not started", "later"); e != nil {
+					slog.InfoContext(applyCtx, "stack_apply_receipt", "operation", "apply_change_set", "outcome", "blocked", "reason", "update_window_expired")
 					return StepOutput{}, e
 				}
 			}
+			logctx.Phase(applyCtx, "apply_change_set")
 			if _, e = u.Stacks.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{ChangeSetName: aws.String(c.ChangeSet), ClientRequestToken: aws.String(changeSetName(o) + "-" + c.Stack), DisableRollback: aws.Bool(false)}); e != nil {
 				if !first && temporary(e) {
 					return again(e)
 				}
 				return StepOutput{}, fmt.Errorf("could not start the %s update: %s", c.Stack, SafeDiagnostic(e))
 			}
+			slog.InfoContext(applyCtx, "stack_apply_receipt", "operation", "apply_change_set", "outcome", "accepted")
 			u.wakeHistory(ctx)
 		case ct.ExecutionStatusExecuteComplete:
 			out, e := u.Stacks.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(c.Stack)})
@@ -1585,6 +1601,7 @@ func (c Controller) run(ctx context.Context, st, next State, checks bool) error 
 	}
 	name := fmt.Sprintf("%s-%d", o.ID, o.Attempt)
 	o.Execution = machine + ":" + name
+	logctx.Phase(updateLogContext(ctx, o), "commit_update_admission")
 	if e := c.Store.Save(ctx, st, next); e != nil {
 		return e
 	}
@@ -1592,6 +1609,7 @@ func (c Controller) run(ctx context.Context, st, next State, checks bool) error 
 	if checks {
 		input["checks"] = true
 	}
+	logctx.Phase(updateLogContext(ctx, o), "launch_update_workflow")
 	if _, e := c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(name), Input: aws.String(string(mustJSON(input)))}); e != nil {
 		failed := next
 		failed.Revision++
@@ -1653,10 +1671,12 @@ func RunPrepare(ctx context.Context, cfg aws.Config, getenv func(string) string)
 		Release: ObjectRef{URL: getenv("MAR_RELEASE_URL"), SHA256: getenv("MAR_RELEASE_SHA256"), Bytes: size("MAR_RELEASE_BYTES")},
 		Worker:  ObjectRef{URL: getenv("MAR_WORKER_URL"), SHA256: getenv("MAR_WORKER_SHA256"), Bytes: size("MAR_WORKER_BYTES")},
 	}
+	logctx.Phase(ctx, "load_update_release")
 	bundle, e := Catalog{}.Bundle(ctx, target)
 	if e != nil {
 		return e
 	}
+	logctx.Phase(ctx, "prepare_update_images")
 	return install.PrepareImages(ctx, cfg, bundle, getenv("MAR_REPOSITORY"), func(message string) error {
 		slog.InfoContext(ctx, "lifecycle_prepare_progress", "message", message)
 		return nil

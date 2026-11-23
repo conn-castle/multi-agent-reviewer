@@ -1,6 +1,7 @@
 package reviewstatus
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 func TestAmbiguousCreateRecoversExistingCheckOnRetry(t *testing.T) {
@@ -292,5 +297,237 @@ func TestCheckReadTimeoutIsNotRetried(t *testing.T) {
 	close(release)
 	if err == nil || calls.Load() != 1 {
 		t.Fatalf("calls=%d error=%v", calls.Load(), err)
+	}
+}
+
+func TestCheckReceiptsUseAcceptedGitHubFacts(t *testing.T) {
+	logs := captureLogs(t)
+	reached := make(chan struct{})
+	finish := make(chan struct{})
+	released := false
+	var callbacks atomic.Int32
+	head := strings.Repeat("a", 40)
+	const execution = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:resume-" + runID + "-1"
+	const previous = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:" + runID
+	const privateBody = "private native review content"
+	const privateCallback = "https://example.invalid/callback?token=private"
+	const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	external := CheckExternalID(runID, 1)
+	prior := CheckIdentity{ID: 53, Head: head, RunID: runID, Status: "completed", Conclusion: "action_required", Output: Output{Summary: privateBody}}
+	prior.App.ID = 17
+	current := CheckIdentity{ID: 61, Head: head, RunID: external, Status: "completed", Conclusion: "neutral", Output: Output{Summary: privateBody}, DetailsURL: privateCallback}
+	current.App.ID = 17
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && strings.Contains(r.URL.Path, "/commits/"):
+			_ = json.NewEncoder(w).Encode(map[string][]CheckIdentity{"check_runs": {prior}})
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/61"):
+			_ = json.NewEncoder(w).Encode(current)
+		case r.Method == "POST":
+			callbacks.Add(1)
+			close(reached)
+			<-finish
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(current)
+		case r.Method == "PATCH" && strings.HasSuffix(r.URL.Path, "/53"):
+			callbacks.Add(1)
+			// Supersession reads no response body; the receipt must not need one.
+		default:
+			t.Errorf("unexpected HTTP %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	defer func() {
+		if !released {
+			close(finish)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(logctx.ReviewExecution(t.Context(), execution), 8*time.Second)
+	defer cancel()
+	github := GitHub{URL: server.URL, AppID: 17, Token: secret}
+	check := Check{RunID: external, Head: head, Status: "in_progress", Output: Output{Summary: privateBody}, DetailsURL: privateCallback}
+	done := make(chan error, 1)
+	go func() {
+		_, err := github.Upsert(ctx, "acme/widget", check, 0)
+		done <- err
+	}()
+	select {
+	case <-reached:
+	case err := <-done:
+		t.Fatalf("GitHub write never began: %v", err)
+	case <-ctx.Done():
+		t.Fatal("GitHub write never reached the fake")
+	}
+	// The fake is blocked in the mutation. No outcome can have been logged.
+	blocked := logctxtest.Lines(t, bytes.Clone(logs.Bytes()))
+	last := blocked[len(blocked)-1]
+	if last["msg"] != "work_phase" || last["operation"] != "write_github_check" || last["execution_arn"] != nil || last["run_id"] != runID || last["generation"] != float64(1) {
+		t.Fatalf("last line before a stalled Check write: %v", last)
+	}
+	close(finish)
+	released = true
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := github.Upsert(ctx, "acme/widget", check, 61); err != nil {
+		t.Fatal(err)
+	}
+	if err := github.SupersedePrevious(logctx.With(ctx, "previous_execution_arn", previous), "acme/widget", head, runID, 1, 61); err != nil {
+		t.Fatal(err)
+	}
+	if callbacks.Load() != 2 {
+		t.Fatalf("expected two writes and a no-op, got %d writes", callbacks.Load())
+	}
+	var receipts []map[string]any
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "github_check_receipt" {
+			receipts = append(receipts, line)
+		}
+	}
+	wants := []map[string]any{
+		{"outcome": "created", "check_id": float64(61), "status": "completed", "conclusion": "neutral"},
+		{"outcome": "skipped", "reason": "already_completed", "check_id": float64(61), "status": "completed", "conclusion": "neutral"},
+		{"outcome": "superseded", "check_id": float64(53), "status": "completed", "conclusion": "action_required", "previous_execution_arn": previous},
+	}
+	if len(receipts) != len(wants) {
+		t.Fatalf("receipts=%v", receipts)
+	}
+	for i, fields := range wants {
+		fields["execution_arn"], fields["generation"], fields["run_id"] = execution, float64(1), runID
+		for field, want := range fields {
+			if receipts[i][field] != want {
+				t.Errorf("receipt %d %s=%v, want %v", i, field, receipts[i][field], want)
+			}
+		}
+	}
+	if credential.Contains(logs.Bytes()) || strings.Contains(logs.String(), privateBody) || strings.Contains(logs.String(), privateCallback) {
+		t.Fatalf("Check logs contain private data: %s", logs)
+	}
+}
+
+func TestCheckReceiptScreensStatusAndRequiresSuccessfulWrite(t *testing.T) {
+	const hostileStatus = "https://example.invalid/setup/private-state"
+	for _, test := range []struct {
+		name string
+		code int
+	}{
+		{"non_enum_status", http.StatusOK},
+		{"failed_write", http.StatusBadGateway},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			head := strings.Repeat("b", 40)
+			var patches atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				response := CheckIdentity{ID: 42, RunID: runID, Head: head, Status: "in_progress"}
+				response.App.ID = 17
+				switch r.Method {
+				case http.MethodGet:
+				case http.MethodPatch:
+					patches.Add(1)
+					response.Status = hostileStatus
+					w.WriteHeader(test.code)
+				default:
+					t.Errorf("unexpected request method: %s", r.Method)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(response)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			check := Check{RunID: runID, Head: head, Status: "in_progress"}
+			_, err := (GitHub{URL: server.URL, AppID: 17}).Upsert(ctx, "acme/widget", check, 42)
+			if (err != nil) != (test.code != http.StatusOK) || patches.Load() == 0 {
+				t.Fatalf("unexpected Check write: PATCHes=%d err=%v", patches.Load(), err)
+			}
+			var receipts []map[string]any
+			for _, row := range logctxtest.Lines(t, logs.Bytes()) {
+				if row["msg"] == "github_check_receipt" {
+					receipts = append(receipts, row)
+				}
+			}
+			if test.code != http.StatusOK {
+				if len(receipts) != 0 {
+					t.Fatalf("failed write produced a receipt: %v", receipts)
+				}
+				return
+			}
+			if len(receipts) != 1 || receipts[0]["check_id"] != float64(42) || receipts[0]["outcome"] != "updated" ||
+				receipts[0]["status"] != nil || strings.Contains(logs.String(), hostileStatus) {
+				t.Fatalf("receipt failed to screen the response status: %s", logs)
+			}
+		})
+	}
+}
+
+// GitHub acknowledges a supersession with its headers. Supersession must not
+// wait for a response body it does not use.
+func TestSupersessionDoesNotWaitForResponseBody(t *testing.T) {
+	logs := captureLogs(t)
+	head := strings.Repeat("c", 40)
+	prior := CheckIdentity{ID: 53, Head: head, RunID: runID, Status: "completed", Conclusion: "failure"}
+	prior.App.ID = 17
+	stall := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string][]CheckIdentity{"check_runs": {prior}})
+		case http.MethodPatch:
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `{"id":53`)
+			w.(http.Flusher).Flush()
+			<-stall
+		default:
+			t.Errorf("unexpected HTTP %s", r.Method)
+		}
+	}))
+	defer server.Close()
+	defer close(stall)
+	started := time.Now()
+	if err := (GitHub{URL: server.URL, AppID: 17}).SupersedePrevious(t.Context(), "acme/widget", head, runID, 1, 61); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("supersession waited %s for a response body", elapsed)
+	}
+	var receipts []map[string]any
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "github_check_receipt" {
+			receipts = append(receipts, line)
+		}
+	}
+	if len(receipts) != 1 || receipts[0]["outcome"] != "superseded" || receipts[0]["check_id"] != float64(53) {
+		t.Fatalf("receipts=%v", receipts)
+	}
+}
+
+// A Check MAR rejects for its identity was not a successful write.
+func TestRejectedCheckResponseHasNoReceipt(t *testing.T) {
+	logs := captureLogs(t)
+	head := strings.Repeat("d", 40)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string][]CheckIdentity{"check_runs": {}})
+		case http.MethodPost:
+			foreign := CheckIdentity{ID: 99, Head: head, RunID: runID, Status: "in_progress"}
+			foreign.App.ID = 18
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(foreign)
+		default:
+			t.Errorf("unexpected HTTP %s", r.Method)
+		}
+	}))
+	defer server.Close()
+	_, err := (GitHub{URL: server.URL, AppID: 17}).Upsert(t.Context(), "acme/widget", Check{RunID: runID, Head: head, Status: "in_progress"}, 0)
+	if err == nil || !strings.Contains(err.Error(), "unexpected identity") {
+		t.Fatalf("err=%v", err)
+	}
+	if strings.Contains(logs.String(), "github_check_receipt") {
+		t.Fatalf("rejected Check produced a receipt: %s", logs)
 	}
 }

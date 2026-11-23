@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -255,6 +256,7 @@ func RunGrouping(ctx context.Context, n Normalizer, work PipelineWork, sources [
 		if err != nil {
 			return result, err
 		}
+		logctx.Phase(ctx, "launch_combiner", logctx.Provider, work.Agent)
 		raw, err := callModel(ctx, n, work, OpGroup, input, &result)
 		result.Inspected = &raw
 		if err != nil {

@@ -32,11 +32,12 @@ type Database interface {
 
 // Deps are the injected store, database, and publisher boundaries.
 type Deps struct {
-	Store       artifacts.Store
-	DB          Database
-	Publisher   Publisher
-	Now         func() time.Time
-	AfterGitHub func() error
+	Store              artifacts.Store
+	DB                 Database
+	Publisher          Publisher
+	Now                func() time.Time
+	AfterGitHub        func() error
+	FixturePublication bool
 	// AuthorizeWrite is the review's lifecycle write check
 	// (maintenance.Store.AuthorizeWrite). It runs immediately before the
 	// GitHub publication and inside the history transaction immediately
@@ -106,6 +107,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	if err := ValidateRequest(req); err != nil {
 		return Result{}, err
 	}
+	ctx = logctx.With(ctx, logctx.RunID, req.RunID)
 	if id := normalizationAttemptID(req); id != "" {
 		ctx = logctx.With(ctx, "normalization_attempt_id", id)
 	}
@@ -120,6 +122,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		return Result{}, failCause("database", "publication lock failed", err)
 	}
 	defer unlock()
+	logctx.Phase(ctx, "verify_finalization_artifacts")
 	phase := telemetry.Start(ctx, "verify_artifacts")
 	verified, err := verify(ctx, req, deps.Store)
 	phase(err)
@@ -136,6 +139,18 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	if verified.Publishable {
 		if deps.Publisher == nil || verified.Review == nil {
 			return Result{}, fail("request", "publisher is required for a successful review")
+		}
+		receipt := func(outcome string, publication *postgres.Publication) {
+			if !deps.FixturePublication && publication != nil {
+				attrs := []any{"operation", "publish_github_review", "outcome", outcome}
+				if publication.ReviewID > 0 {
+					attrs = append(attrs, "review_id", publication.ReviewID)
+				}
+				slog.InfoContext(ctx, "github_review_receipt", attrs...)
+			}
+		}
+		if !deps.FixturePublication {
+			logctx.Phase(ctx, "publish_github_review")
 		}
 		phase = telemetry.Start(ctx, "github_publisher_identity")
 		login, err := deps.Publisher.Identity(ctx)
@@ -163,6 +178,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 			publication = existing
 			result.Publication = existing
 			result.Reused = true
+			receipt("reused", existing)
 		} else {
 			phase = telemetry.Start(ctx, "github_marker_lookup")
 			found, err := deps.Publisher.FindMarker(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, MarkerLine(req.RunID))
@@ -177,6 +193,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 				publication = found
 				result.Publication = found
 				result.Reused = true
+				receipt("reused", found)
 			} else {
 				phase = telemetry.Start(ctx, "github_publication")
 				check, refused, recordCheck := writeCheck(deps)
@@ -187,6 +204,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 					return result, *refused
 				}
 				if created != nil {
+					receipt("created", created)
 					// GitHub accepted the review even when its response then
 					// failed verification; keep that fact for the summary.
 					result.Publication = created
@@ -223,6 +241,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	// The lifecycle check runs inside the transaction, right before COMMIT, so
 	// a review retired while its statements ran records nothing.
 	check, refused, recordCheck := writeCheck(deps)
+	logctx.Phase(ctx, "commit_review_history")
 	err = deps.DB.Record(ctx, rec, check)
 	recordCheck()
 	phase(err)

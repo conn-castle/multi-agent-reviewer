@@ -581,3 +581,18 @@ func TestBootstrapAdmissionRefusesInstalledOrForeignReleaseBeforeExecution(t *te
 		})
 	}
 }
+
+// Stack ARNs can exceed Token's length; the apply receipt still names the stack.
+func TestStackApplyReceiptKeepsALongStackARN(t *testing.T) {
+	logs := captureLogs(t)
+	f := newUpdateCloud()
+	arn := "arn:aws:cloudformation:us-east-1:123456789012:stack/" + strings.Repeat("A", 100) + "/1c2fa620-982a-11e3-aff7-50e2416294e0"
+	f.stack.StackId = aws.String(arn)
+	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), testNew, true); err != nil {
+		t.Fatal(err)
+	}
+	receipts := logRecords(t, logs, "stack_apply_receipt")
+	if len(receipts) != 1 || receipts[0]["stack"] != arn || receipts[0]["change_set"] != "plan-identity" {
+		t.Fatalf("stack apply receipt: %v", receipts)
+	}
+}

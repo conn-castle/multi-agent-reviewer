@@ -15,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -81,6 +82,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
 	}
+	logctx.Phase(ctx, "checkout_snapshot")
 	phase = telemetry.StartStage(ctx, "init_fixture_repo")
 	runner := githubcli.Run
 	if host.TokenRunner != nil {
@@ -117,6 +119,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("build_manifest", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
+	logctx.Phase(ctx, "commit_snapshot")
 	phase = telemetry.StartStage(ctx, "upload_run")
 	if err = host.checkAlive(ctx); err == nil {
 		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
@@ -138,6 +141,7 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store arti
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(stage.ClassificationArtifactTransfer)}
 		return out, failure.New("completion manifest was not committed")
 	}
+	logctx.Phase(ctx, "hydrate_snapshot")
 	phase := telemetry.StartStage(ctx, "download_run_manifest")
 	loaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
 	err = preparationOperationError(ctx, err)

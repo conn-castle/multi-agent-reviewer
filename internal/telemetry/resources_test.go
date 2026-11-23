@@ -441,7 +441,7 @@ func TestHeartbeatUsesSamplesWithoutWaitingForMetadata(t *testing.T) {
 	old := slog.Default()
 	slog.SetDefault(logctx.New(&heartbeat, "review"))
 	defer slog.SetDefault(old)
-	stop := startTaskResources(server.URL+"/task", server.Client(), logctx.New(&summary, "review"), 25*time.Millisecond, time.Hour, observed)
+	stop := startTaskResources(server.URL+"/task", server.Client(), logctx.New(&summary, "review"), 25*time.Millisecond, time.Hour, ctx)
 	defer stop()
 	next := func() request {
 		t.Helper()
@@ -563,4 +563,75 @@ func (l *syncLog) record(t *testing.T, sequence uint64) map[string]any {
 		t.Fatalf("heartbeat %d was not written", sequence)
 	}
 	return found
+}
+
+func TestHeldMemoryPressureWarnsOnceInCurrentPhase(t *testing.T) {
+	for _, test := range []struct {
+		name, extra string
+		want        uint64
+	}{
+		// Raw usage includes reclaimable cache, so it is not evidence of pressure.
+		{"cache counter unreported", "", 0},
+		{"working set above threshold", `,"stats":{"inactive_file":10485760}`, 490 << 20},
+		{"working set below threshold", `,"stats":{"total_inactive_file":209715200,"inactive_file":0}`, 0},
+		{"inconsistent cache counter", `,"stats":{"inactive_file":536870912}`, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var samples atomic.Int32
+			observed := make(chan struct{}, 8)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/task":
+					fmt.Fprint(w, resourceMetadata)
+				case "/stats":
+					n := int(samples.Add(1))
+					fmt.Fprint(w, statsJSON(n*10, uint64(n)*1_000_000_000, 500<<20, test.extra))
+					select {
+					case observed <- struct{}{}:
+					default:
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			var logs bytes.Buffer
+			previous := slog.Default()
+			logger := logctx.New(&logs, "review")
+			slog.SetDefault(logger)
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			const execution = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:abcdefghijklmnop"
+			ctx := logctx.ReviewExecution(t.Context(), execution)
+			ctx, _ = stageprogress.With(ctx, true)
+			logctx.Phase(ctx, "launch_provider")
+			stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, time.Hour, ctx)
+			defer stop()
+			for range 4 {
+				awaitResourceRequest(t, observed)
+			}
+			stop()
+			var warnings []map[string]any
+			for _, row := range resourceRecords(t, &logs) {
+				if row["msg"] == "task_memory_pressure" {
+					warnings = append(warnings, row)
+				}
+			}
+			if test.want == 0 {
+				if len(warnings) != 0 {
+					t.Fatalf("sample below the pressure threshold produced a warning: %v", warnings)
+				}
+				return
+			}
+			if len(warnings) != 1 {
+				t.Fatalf("expected one warning for held usage, got %v", warnings)
+			}
+			for field, want := range map[string]any{"level": "WARN", "component": "review", "operation": "launch_provider",
+				"memory_usage_bytes": float64(test.want), "memory_limit_bytes": float64(512 << 20), "run_id": "abcdefghijklmnop",
+				"execution_arn": execution, "task_arn": "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef"} {
+				if warnings[0][field] != want {
+					t.Errorf("%s=%v, want %v: %v", field, warnings[0][field], want, warnings[0])
+				}
+			}
+		})
+	}
 }

@@ -5,18 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
 )
 
 type generationExecutions struct {
@@ -204,6 +206,8 @@ func TestOrdinarySuccessDoesNotRequestRecoveryEligibility(t *testing.T) {
 }
 
 func TestRecoveryUsesDistinctCheckAndPreservesFailureHistory(t *testing.T) {
+	logs := captureLogs(t)
+	const previousARN = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-j2EExb6HMc0p:github-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	h := newHarness(t)
 	h.prepared()
 	h.provider(0, "usage_limit")
@@ -224,7 +228,7 @@ func TestRecoveryUsesDistinctCheckAndPreservesFailureHistory(t *testing.T) {
 	recorded := 0
 	knownID := int64(0)
 	h.r.Recovery = func(context.Context, string) (reviewprogress.Recovery, error) {
-		return reviewprogress.Recovery{Execution: executionARN, Generation: 1, LatestCheckID: knownID}, nil
+		return reviewprogress.Recovery{Execution: executionARN, OriginalExecution: previousARN, Generation: 1, LatestCheckID: knownID}, nil
 	}
 	h.r.RecordRecoveryCheck = func(_ context.Context, run string, generation, id int64) error {
 		recorded++
@@ -241,6 +245,18 @@ func TestRecoveryUsesDistinctCheckAndPreservesFailureHistory(t *testing.T) {
 	}
 	if len(h.checks) != 2 || recorded != 2 {
 		t.Fatalf("checks=%d recorded=%d", len(h.checks), recorded)
+	}
+	found := false
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+		if line["msg"] == "github_check_receipt" && line["outcome"] == "superseded" {
+			found = true
+			if line["execution_arn"] != executionARN || line["previous_execution_arn"] != previousARN || line["replacement_check_id"] != float64(2) {
+				t.Fatalf("supersession receipt lost execution lineage: %v", line)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing supersession receipt: %s", logs)
 	}
 	old, current := h.checks[0], h.checks[1]
 	if old.Status != "completed" || old.Conclusion != "action_required" || len(old.Actions) != 0 || !strings.Contains(old.Output.Summary, "/runs/2") || !strings.Contains(old.Output.Summary, oldSummary) {

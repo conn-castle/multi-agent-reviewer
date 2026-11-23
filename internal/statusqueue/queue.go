@@ -249,6 +249,8 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 		}
 		return nil
 	}
+	ctx = logctx.ReviewExecution(logctx.With(ctx, "message_id", logctx.Token(m.MessageId)), e.Event.ExecutionARN)
+	work = logctx.ReviewExecution(logctx.With(work, "message_id", logctx.Token(m.MessageId)), e.Event.ExecutionARN)
 	ctx = maintenance.WithParent(ctx, e.Event.ExecutionARN)
 	work = maintenance.WithParent(work, e.Event.ExecutionARN)
 	// A probe has no configured heartbeat timer; it checks token liveness only.
@@ -276,6 +278,7 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 		if !r.Matches(m.MessageId, digest, e.RequestID) {
 			return w.rejectEvidence(ctx, e, m.MessageId, "receipt_identity_mismatch")
 		}
+		slog.InfoContext(ctx, "work_skipped", "operation", "report", "reason", "status_receipt_already_committed")
 		return w.callback(ctx, e, *r)
 	}
 	r = &Receipt{Version: Version, MessageID: m.MessageId, Digest: digest, RequestID: e.RequestID}

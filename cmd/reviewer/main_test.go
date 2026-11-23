@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
 	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -91,7 +94,7 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 	for _, stage := range []string{"review", "extract"} {
 		t.Run(stage, func(t *testing.T) {
 			cmd := exec.Command(bin, "cloud-stage", stage)
-			cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`,
+			cmd.Env = append(os.Environ(), "MAR_LOG_LEVEL=INFO", `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`,
 				"MAR_LIFECYCLE_TABLE=", "MAR_ECS_COMPLETION_TOKEN=", "MAR_ECS_COMPLETION_BROKER=", "ECS_CONTAINER_METADATA_URI_V4=",
 				"MAR_EXECUTION_DEADLINE="+time.Now().Add(time.Minute).Format(time.RFC3339Nano))
 			if stage == "extract" {
@@ -105,6 +108,19 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 			var outcome map[string]any
 			if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &outcome) != nil || outcome["status"] != stage+"_failed" || outcome["stage"] != stage {
 				t.Fatalf("outcome stdout polluted: %s", stdout.String())
+			}
+			warn := exec.Command(bin, "cloud-stage", stage)
+			warn.Env = append(append([]string(nil), cmd.Env...), "MAR_LOG_LEVEL=WARN")
+			var warnLogs bytes.Buffer
+			warn.Stderr = &warnLogs
+			warnOutcome, warnErr := warn.Output()
+			if warnErr == nil || !bytes.Equal(warnOutcome, stdout.Bytes()) {
+				t.Fatalf("WARN changed the stage protocol: output=%q err=%v", warnOutcome, warnErr)
+			}
+			for _, record := range logctxtest.Lines(t, warnLogs.Bytes()) {
+				if record["level"] == "INFO" || record["msg"] == "work_phase" {
+					t.Fatalf("INFO reached the WARN stream: %v", record)
+				}
 			}
 			found := false
 			for _, line := range bytes.Split(stderr.Bytes(), []byte("\n")) {
@@ -653,7 +669,7 @@ func TestHostedAuthRejectsMalformedClaudeTokenBeforeAWS(t *testing.T) {
 	if code := runHostedAuth([]string{"--provider", reviewer.Claude}); code != 1 {
 		t.Fatalf("exit=%d", code)
 	}
-	records := jsonRecords(t, logs.Bytes())
+	records := jsonRecords(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 	record := findRecord(t, records, "hosted_command_failed")
 	if len(records) != 1 || record["level"] != "ERROR" || record["command"] != "hosted-auth" || record["reason"] != "setup_token_invalid" || record["provider"] != reviewer.Claude ||
 		!strings.HasPrefix(record["detail"].(string), "the Claude setup token is invalid") {
@@ -1018,7 +1034,7 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 		// token mint, database, or publication path ran; only boundary diagnostics.
 		for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
 			var record map[string]any
-			if json.Unmarshal(line, &record) == nil && (record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" ||
+			if json.Unmarshal(line, &record) == nil && (record["msg"] == "work_phase" || record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" ||
 				record["msg"] == "heartbeat" && record["sequence"] == float64(1) && record["level"] == "INFO") {
 				continue
 			}
@@ -1051,7 +1067,7 @@ func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 			}
 			for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
 				var record map[string]any
-				if json.Unmarshal(line, &record) == nil && (record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" ||
+				if json.Unmarshal(line, &record) == nil && (record["msg"] == "work_phase" || record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" ||
 					record["msg"] == "heartbeat" && record["sequence"] == float64(1) && record["level"] == "INFO") {
 					continue
 				}
@@ -1120,6 +1136,14 @@ func TestContainerStartupReadsTaskIdentityOnce(t *testing.T) {
 			// Before that no line carries any task_arn.
 			entered, warnings := !tc.startupFails, 0
 			for _, line := range lines {
+				// Only the startup phase precedes the metadata read. The existing
+				// sign-in task_entered stays after it and carries the task ARN.
+				if line["msg"] == "work_phase" && line["operation"] == "task_start" {
+					if line["task_arn"] != nil {
+						t.Errorf("task ARN was logged before metadata resolved: %v", line)
+					}
+					continue
+				}
 				entered = entered || line["msg"] == "provider_auth_progress"
 				got, present := line["task_arn"]
 				if entered && got != arn || !entered && present {
@@ -1257,6 +1281,129 @@ func TestCloudStageStopsChildAtSignalOrOriginalDeadline(t *testing.T) {
 			if stop["component"] != "fixture" || stop["level"] != "WARN" || stop["reason"] != reason ||
 				stop["target"] != "native_process" || stop["output_saved"] != nil || stop["target_task_arn"] != nil {
 				t.Fatalf("wrong stop diagnostics: %v", stop)
+			}
+		})
+	}
+}
+
+func TestTaskStartSurvivesSIGKILL(t *testing.T) {
+	if endpoint := os.Getenv("MAR_TEST_BLOCK_TASK_METADATA"); endpoint != "" {
+		os.Args = []string{"reviewer", "cloud-stage", "review"}
+		os.Exit(runMain(func(ctx context.Context) (string, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+			if err != nil {
+				return "", err
+			}
+			res, err := http.DefaultClient.Do(req)
+			if err == nil {
+				res.Body.Close()
+			}
+			return "", err
+		}))
+	}
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	metadata := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metadata/task" {
+			t.Errorf("unexpected metadata path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		close(reached)
+		<-release
+	}))
+	defer metadata.Close()
+	defer close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTaskStartSurvivesSIGKILL$")
+	const execution = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:resume-abcdefghijklmnop-2"
+	const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	const callback = "https://example.invalid/private-callback"
+	const content = "sample private review prose"
+	request, err := json.Marshal(map[string]string{
+		"run_id": "abcdefghijklmnop", "provider": "codex", "reviewer_id": "reviewer-one",
+		"provider_attempt_id": "providerattempt1", "task_token": secret, "callback": callback, "review": content,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(os.Environ(), "MAR_LOG_LEVEL=INFO", "MAR_TEST_BLOCK_TASK_METADATA="+metadata.URL+"/metadata/task",
+		"MAR_LIFECYCLE_PARENT="+execution, "MAR_CLOUD_REQUEST="+string(request))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reached:
+	case <-ctx.Done():
+		_ = cmd.Wait()
+		t.Fatalf("task did not reach metadata: %s", stderr.Bytes())
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	err = cmd.Wait()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL || stdout.Len() != 0 {
+		t.Fatalf("expected killed task before outcome, got %v stdout=%q", err, stdout.Bytes())
+	}
+	lines := logctxtest.Lines(t, stderr.Bytes())
+	if len(lines) != 1 {
+		t.Fatalf("expected only the entry before metadata, got %v", lines)
+	}
+	logctxtest.RequireCommon(t, lines, "review")
+	for field, want := range map[string]any{"msg": "work_phase", "level": "INFO", "operation": "task_start",
+		"run_id": "abcdefghijklmnop", "generation": float64(2),
+		"provider": "codex", "reviewer_id": "reviewer-one", "provider_attempt_id": "providerattempt1"} {
+		if lines[0][field] != want {
+			t.Errorf("%s=%v, want %v", field, lines[0][field], want)
+		}
+	}
+	if lines[0]["execution_arn"] != nil {
+		t.Fatalf("the phase logged a redundant execution ARN: %v", lines[0])
+	}
+	raw := stderr.String()
+	if credential.Contains(stderr.Bytes()) || strings.Contains(raw, secret) || strings.Contains(raw, callback) || strings.Contains(raw, content) {
+		t.Fatalf("private data reached the task log: %s", raw)
+	}
+}
+
+func TestOperatorCommandPhaseDoesNotChangeLegacyComponent(t *testing.T) {
+	if mode := os.Getenv("MAR_TEST_OPERATOR_COMPONENT"); mode != "" {
+		os.Args = []string{"reviewer", mode}
+		if mode == "finalize" {
+			os.Args = append(os.Args, "--input", "missing-review-finalize.json")
+		} else {
+			os.Args = append(os.Args, "--provider", "claude")
+		}
+		os.Exit(runMain(telemetry.TaskARN))
+	}
+	for _, test := range []struct{ command, diagnostic string }{
+		{"finalize", "finalize_failed"}, {"hosted-auth", "hosted_command_failed"},
+	} {
+		t.Run(test.command, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOperatorCommandPhaseDoesNotChangeLegacyComponent$")
+			cmd.Dir = t.TempDir()
+			cmd.Env = append(os.Environ(), "MAR_TEST_OPERATOR_COMPONENT="+test.command, "MAR_LOG_LEVEL=INFO")
+			cmd.Stdin = strings.NewReader("synthetic-invalid-token\n")
+			var logs bytes.Buffer
+			cmd.Stderr = &logs
+			if err := cmd.Run(); err == nil {
+				t.Fatal("invalid command input unexpectedly succeeded")
+			}
+			lines := logctxtest.Lines(t, logs.Bytes())
+			logctxtest.RequireCommon(t, lines, "reviewer")
+			start := findRecord(t, lines, "work_phase")
+			if start["command"] != test.command || start["operation"] != "task_start" {
+				t.Fatalf("wrong operator startup phase: %v", start)
+			}
+			if legacy := findRecord(t, lines, test.diagnostic); legacy["level"] != "ERROR" {
+				t.Fatalf("wrong existing command diagnostic: %v", legacy)
 			}
 		})
 	}

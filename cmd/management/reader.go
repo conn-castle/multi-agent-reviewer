@@ -51,11 +51,13 @@ func (p readerProvisioning) handle(ctx context.Context, event cfn.Event) (string
 		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-readerReserve))
 		defer cancel()
 	}
+	logctx.Phase(ctx, "load_reader_secret")
 	password, err := p.readerPassword(ctx)
 	if err != nil {
 		slog.ErrorContext(ctx, "history_reader_provision_failed", logctx.CauseOf(err).Attr())
 		return readerPhysicalID, nil, err
 	}
+	logctx.Phase(ctx, "provision_history_reader")
 	if err := p.Provisioner.Provision(ctx, password); err != nil {
 		slog.ErrorContext(ctx, "history_reader_provision_failed", logctx.CauseOf(err).Attr())
 		return readerPhysicalID, nil, err

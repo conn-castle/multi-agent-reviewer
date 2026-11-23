@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 )
@@ -140,5 +141,59 @@ func TestResumeEnqueuesWithFreshIngressIdentityAndRequiresAcknowledgment(t *test
 	fail = true
 	if err := handler.Resume(context.Background(), action); err == nil || strings.Contains(err.Error(), "PRIVATE_TRANSPORT_TEXT") {
 		t.Fatalf("enqueue acceptance guessed or SDK text leaked: %v", err)
+	}
+}
+
+// The production webhook handler writes nothing for a health check, in both
+// webhook modes. Deliveries are measured by TestReviewDeliveryLogBudget.
+func TestProductionWebhookHealthIsSilent(t *testing.T) {
+	for _, bootstrap := range []string{"", "1"} {
+		t.Run("bootstrap="+bootstrap, func(t *testing.T) {
+			logs := captureLogs(t)
+			env := validEnvironment()
+			env["MAR_BOOTSTRAP"] = bootstrap
+			handler, err := invocation(context.Background(), environment(env), loaded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			health, _ := json.Marshal(events.LambdaFunctionURLRequest{RawPath: "/health", RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "GET"}}})
+			if _, err := handler.Invoke(context.Background(), health); err != nil {
+				t.Fatal(err)
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("health check logged: %s", logs)
+			}
+		})
+	}
+}
+
+// A delivery refused during setup has the same decision fields as every other
+// webhook_decision, at INFO because the refusal is expected.
+func TestSetupIncompleteDecisionHasTheSharedShape(t *testing.T) {
+	logs := captureLogs(t)
+	env := validEnvironment()
+	env["MAR_BOOTSTRAP"] = "1"
+	handler, err := invocation(context.Background(), environment(env), loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const delivery = "f1e0c42b-d116-11e7-9047-86d1d5f2a408"
+	raw, _ := json.Marshal(events.LambdaFunctionURLRequest{RawPath: "/", Headers: map[string]string{"x-github-event": "pull_request", "x-github-delivery": delivery},
+		RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST"}}})
+	if _, err := handler.Invoke(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+		t.Fatalf("want one record, got %q: %v", logs, err)
+	}
+	for key, want := range map[string]any{"msg": "webhook_decision", "level": "INFO", "decision": "refused", "reason": "installation_setup_incomplete",
+		"response_status": float64(503), "event": "pull_request", "delivery_id": delivery} {
+		if record[key] != want {
+			t.Fatalf("%s=%v, want %v: %v", key, record[key], want, record)
+		}
+	}
+	if _, ok := record["duration_ms"]; !ok || record["delivery_sha256"] == nil || record["status"] != nil {
+		t.Fatalf("decision shape differs from other webhook decisions: %v", record)
 	}
 }

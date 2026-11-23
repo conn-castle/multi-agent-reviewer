@@ -738,6 +738,7 @@ func TestProviderReportReturnsVerifiedNativeOutcome(t *testing.T) {
 		{"corrupt record", "native_failed", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
 			h := newHarness(t)
 			h.prepared()
 			if tc.class != "" {
@@ -758,6 +759,12 @@ func TestProviderReportReturnsVerifiedNativeOutcome(t *testing.T) {
 			}
 			if result.Native == nil || result.Native.BranchIdentity != codex || result.Native.Outcome != tc.want {
 				t.Fatalf("native=%+v", result.Native)
+			}
+			// The reporter verified a failure; the workflow, not the reporter,
+			// decides whether extraction is skipped.
+			verified := strings.Count(logs.String(), `"msg":"native_outcome_verified"`)
+			if strings.Contains(logs.String(), `"msg":"work_skipped"`) || verified != map[string]int{"failed": 1, "success": 0}[tc.want] {
+				t.Fatalf("native outcome logs: %s", logs)
 			}
 		})
 	}

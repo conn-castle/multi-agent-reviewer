@@ -20,6 +20,7 @@ import (
 func (b Broker) RetainStopped(ctx context.Context, raw json.RawMessage) error {
 	var event struct {
 		Source string `json:"source"`
+		ID     string `json:"id"`
 		Type   string `json:"detail-type"`
 		Detail struct {
 			Cluster    string    `json:"clusterArn"`
@@ -53,7 +54,7 @@ func (b Broker) RetainStopped(ctx context.Context, raw json.RawMessage) error {
 			if err != nil || revision <= 0 || strconv.Itoa(revision) != revisionText {
 				return errors.New("ECS stop event task definition unrecognized")
 			}
-			logKilledTask(ctx, raw, receipt, task.family, workflow, directAuth)
+			observeStopped(ctx, raw, receipt, task.family, workflow, directAuth, event.ID, false)()
 			return nil
 		}
 	}
@@ -79,18 +80,36 @@ func (b Broker) RetainStopped(ctx context.Context, raw json.RawMessage) error {
 		return errors.New("ECS stop event task definition unrecognized")
 	}
 	ctx = maintenance.WithParent(ctx, e.Group)
+	family := e.Definition[strings.LastIndexByte(e.Definition[:split], '/')+1 : split]
+	observed := observeStopped(ctx, raw, receipt, family, true, false, event.ID, true)
 	if err := taskproof.Write(ctx, b.Store, b.Bucket, receipt); err != nil {
 		return err
 	}
 	// Every accepted delivery is evaluated, so a redelivered event writes the
 	// line again rather than a kill going unreported.
-	logKilledTask(ctx, raw, receipt, "", true, false)
+	observed()
 	return nil
 }
 
-func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.Stopped, family string, workflow, directAuth bool) {
+func stoppedContext(ctx context.Context, receipt taskproof.Stopped, family string, workflow, trustedReceipt bool, eventID string) context.Context {
+	if workflow {
+		ctx = logctx.With(ctx, "execution_arn", logctx.ExecutionARN(receipt.Group))
+		if trustedReceipt || logctx.IsReviewWorkflow(receipt.Group) {
+			ctx = logctx.ReviewExecution(ctx, receipt.Group)
+		}
+	} else if strings.HasPrefix(receipt.Group, "arn:") {
+		ctx = logctx.With(ctx, "stack_arn", logctx.CloudFormationID(receipt.Group))
+	}
+	return logctx.With(ctx, logctx.TaskARN, logctx.LogTaskARN(receipt.Task),
+		"task_definition_family", logctx.Token(family), "event_id", logctx.Token(eventID))
+}
+
+// Observe before attempting storage. The returned logging action preserves the
+// existing task_killed placement after a trusted receipt is retained.
+func observeStopped(ctx context.Context, raw json.RawMessage, receipt taskproof.Stopped, family string, workflow, directAuth bool, eventID string, trustedReceipt bool) func() {
+	noop := func() {}
 	if receipt.StopCode == "TaskFailedToStart" {
-		return
+		return noop
 	}
 	type container struct {
 		Name      string          `json:"name"`
@@ -114,20 +133,38 @@ func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.S
 	for i := range detail.Containers {
 		if detail.Containers[i].Name == "host" {
 			if host != nil {
-				return
+				return noop
 			}
 			host = &detail.Containers[i]
 		}
 	}
 	if host == nil || host.Last != "STOPPED" {
-		return
+		return noop
 	}
 	var exitCode *int
 	if json.Unmarshal(host.ExitCode, &exitCode) != nil {
 		exitCode = nil
 	}
 	if exitCode == nil && !validStart(host.StartedAt) && !validStart(detail.StartedAt) {
-		return
+		return noop
+	}
+
+	name := receipt.Group[strings.LastIndexByte(receipt.Group, ':')+1:]
+	marStop := workflow && (detail.StoppedReason == "MAR: workflow "+name+" has ended" ||
+		detail.StoppedReason == "The Task state in AWS Step Functions execution ["+receipt.Group+"] which was managing this resource was aborted") ||
+		directAuth && detail.StoppedReason == logctx.HostedAuthECSStopReason
+	if exitCode != nil && *exitCode == 137 && !marStop && !outOfMemory(detail.StoppedReason) && !outOfMemory(host.Reason) {
+		switch receipt.StopCode {
+		case "", "EssentialContainerExited":
+			category := "not_reported"
+			if detail.StoppedReason == "Essential container in task exited" {
+				category = "essential_container_exited"
+			} else if detail.StoppedReason != "" || host.Reason != "" {
+				category = "uncategorized"
+			}
+			slog.WarnContext(stoppedContext(ctx, receipt, family, workflow, trustedReceipt, eventID), "task_kill_unexplained",
+				"operation", "observe_stopped_task", "exit_code", *exitCode, "stop_code", logctx.Token(receipt.StopCode), "reason", category)
+		}
 	}
 
 	level := slog.LevelError
@@ -150,10 +187,10 @@ func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.S
 			containerReason = "out_of_memory"
 		}
 		if stoppedReason == "" && containerReason == "" {
-			return
+			return noop
 		}
 	default:
-		return
+		return noop
 	}
 	var attrs []slog.Attr
 	if code := logctx.Token(receipt.StopCode); code != "" {
@@ -162,7 +199,7 @@ func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.S
 	if task := logctx.ECSTaskARN(receipt.Task); task != "" {
 		attrs = append(attrs, slog.String(logctx.TaskARN, task))
 	}
-	if family != "" {
+	if family != "" && !trustedReceipt {
 		attrs = append(attrs, slog.String("task_definition_family", family))
 	}
 	if exitCode != nil {
@@ -174,7 +211,7 @@ func logKilledTask(ctx context.Context, raw json.RawMessage, receipt taskproof.S
 	if containerReason != "" {
 		attrs = append(attrs, slog.String("container_reason", containerReason))
 	}
-	slog.LogAttrs(ctx, level, "task_killed", attrs...)
+	return func() { slog.LogAttrs(ctx, level, "task_killed", attrs...) }
 }
 
 func validStart(raw json.RawMessage) bool {

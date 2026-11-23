@@ -12,6 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -41,6 +42,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	if err != nil {
 		return finalizerFailed("open_store", err)
 	}
+	logctx.Phase(ctx, "hydrate_finalization_input")
 	phase = telemetry.StartStage(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	phase(err)
@@ -63,6 +65,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	if err != nil {
 		return finalizerFailed("resolve_finalization_artifacts", err)
 	}
+	logctx.Phase(ctx, "open_database")
 	dbURL := postgres.URLFromEnv()
 	if dbURL == "" {
 		phase = telemetry.StartStage(ctx, "database_credentials")
@@ -106,7 +109,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	}
 	result, err := func() (finalize.Result, error) {
 		defer telemetry.MarkPart(ctx, "finalize")()
-		return finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now, AuthorizeWrite: authorize})
+		return finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, FixturePublication: req.SkipGitHub, Now: host.Now, AuthorizeWrite: authorize})
 	}()
 	return finalizationOutcome(result, err)
 }
@@ -242,6 +245,7 @@ func publicationPublisher(ctx context.Context, host Host, store artifacts.Store,
 	if norm.Outcome != "success" {
 		return nil, nil
 	}
+	logctx.Phase(ctx, "mint_github_token")
 	token, err := host.mintToken(ctx, run.Repository.Owner, run.Repository.Name, true)
 	if err != nil {
 		return nil, err

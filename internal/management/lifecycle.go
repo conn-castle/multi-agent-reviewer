@@ -5,16 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http"
+	"strings"
+	"time"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sf "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
-	"net/http"
-	"strings"
-	"time"
 )
 
 // Reject binding drift before using another table to prove a claim absent.
@@ -111,6 +113,7 @@ func (h Handler) acceptReview(w http.ResponseWriter, r *http.Request, s Record, 
 			}
 		}
 		if frozen == nil {
+			logctx.Phase(r.Context(), "accept_manual_review")
 			e = h.Lifecycle.Store.AcceptPaused(r.Context(), i, st.AdmissionEpoch)
 		} else {
 			e = h.Lifecycle.Store.Accept(r.Context(), i)
@@ -271,6 +274,7 @@ func (h Handler) ReplayIntent(ctx context.Context, i lifecycle.Intent, epoch int
 		return result, e
 	}
 	result.RunID = input.RunID
+	logctx.Phase(logctx.ReviewExecution(ctx, logctx.ExecutionFor(record.ReviewStart.Machine, input.RunID)), "launch_replayed_review")
 	_, e = h.Reviews.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(record.ReviewStart.Machine), Name: aws.String(input.RunID), Input: aws.String(record.ReviewStart.Input)})
 	var exists *sf.ExecutionAlreadyExists
 	if e != nil && !errors.As(e, &exists) {

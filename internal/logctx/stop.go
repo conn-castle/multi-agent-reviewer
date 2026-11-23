@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"regexp"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 )
 
 type stopReasonKey struct{}
@@ -103,4 +105,13 @@ func ECSTaskARN(value string) string {
 		return value
 	}
 	return ""
+}
+
+// LogTaskARN screens a task ARN for a new log attribute: the ECSTaskARN shape
+// and no credential-shaped text. Stored-evidence validation uses ECSTaskARN.
+func LogTaskARN(value string) string {
+	if credential.Contains([]byte(value)) {
+		return ""
+	}
+	return ECSTaskARN(value)
 }

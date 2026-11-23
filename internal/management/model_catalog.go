@@ -70,6 +70,9 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		return view, err
 	}
 	if record.Connection == nil {
+		if force {
+			catalogDecision(ctx, p, "", "skipped", "no_connection")
+		}
 		view.Message = "Connect this provider to refresh its models."
 		return view, nil
 	}
@@ -78,6 +81,9 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		return view, err
 	}
 	if !connected {
+		if force {
+			catalogDecision(ctx, p, "", "skipped", "no_active_connection")
+		}
 		view.Message = "Connect this provider to refresh its models."
 		return view, nil
 	}
@@ -111,7 +117,8 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 			return view, err
 		}
 		job := modelcatalog.Job{Provider: p, ID: hex.EncodeToString(token), Image: image, Connection: binding, Started: now.Unix(), Expires: now.Add(modelcatalog.RefreshWindow).Unix()}
-		claimed, _, err := c.Store.Begin(ctx, job, raw)
+		logctx.Phase(logctx.With(ctx, logctx.Provider, p, "refresh_id", job.ID), "claim_catalog_refresh")
+		claimed, created, err := c.Store.Begin(ctx, job, raw)
 		if errors.Is(err, modelcatalog.ErrConflict) {
 			// Join a matching winner even if its request died before launch.
 			// StartExecution's exact name/input makes that launch idempotent.
@@ -124,10 +131,16 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 			return view, err
 		}
 		job = *claimed.Pending
+		outcome := "joined"
+		if created {
+			outcome = "claimed"
+		}
+		catalogDecision(ctx, p, job.ID, outcome, "")
 		input, err := json.Marshal(job)
 		if err != nil {
 			return view, err
 		}
+		logctx.Phase(logctx.With(ctx, logctx.Provider, p, "refresh_id", job.ID, "execution_arn", logctx.ExecutionFor(c.Machine, job.ID)), "launch_catalog_workflow")
 		_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(job.ID), Input: aws.String(string(input))})
 		var exists *sfntypes.ExecutionAlreadyExists
 		if err != nil && !errors.As(err, &exists) {
@@ -145,6 +158,14 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 	}
 
 	return view, nil
+}
+
+func catalogDecision(ctx context.Context, provider, refresh, outcome, reason string) {
+	attrs := []any{"operation", "claim_catalog_refresh", "outcome", outcome}
+	if reason != "" {
+		attrs = append(attrs, "reason", reason)
+	}
+	slog.InfoContext(logctx.With(ctx, logctx.Provider, provider, "refresh_id", logctx.Token(refresh)), "catalog_refresh_decision", attrs...)
 }
 
 // Catalog status polling reads the cache only; it never cleans up connection

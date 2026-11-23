@@ -12,6 +12,7 @@ type contextKey struct{}
 type Progress struct {
 	nativeReview bool
 
+	Phase      atomic.Pointer[string]
 	Part       atomic.Pointer[string]
 	Generation atomic.Int64
 	// AgentOutputBytes counts agent output bytes MAR has read in this step.

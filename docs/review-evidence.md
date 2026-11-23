@@ -505,6 +505,23 @@ Go services and stage containers write one JSON object per log line. Lambda
 functions and the CodeBuild worker log to stdout. Stage containers log to
 stderr and reserve stdout for the stage outcome.
 
+At `INFO`, search for `work_phase` in the task or Lambda log stream. Its
+`operation` names the work MAR was about to begin. If the process died, the
+last phase locates the operation it had reached. Use the task ARN or Lambda
+request ID to find the stream. Use the run ID, generation and attempt fields
+to match it to the review. A phase omits the execution ARN when its run ID
+and generation name the review workflow execution.
+
+`task_memory_pressure` warns when an ECS sample reaches 90% of the task
+memory limit after subtracting reclaimable file cache. A sample without the
+cache counter is not evaluated. The line includes usage, limit and current
+phase. A spike between samples can go unobserved. After a warning, the next
+one needs usage to fall below 80% and return to 90%, at least a minute later.
+`task_kill_unexplained` comes from the ECS STOPPED observer and includes the
+task ARN, exit code and reason category. It reports an unexplained exit 137
+when existing stop diagnostics are silent. A redelivered STOPPED event can
+repeat it.
+
 | Field                      | Meaning                                                              |
 | -------------------------- | -------------------------------------------------------------------- |
 | `time`, `level`, `msg`     | UTC time, severity and event name                                    |

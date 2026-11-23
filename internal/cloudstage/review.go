@@ -75,6 +75,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, nil, err, nil)
 	}
+	logctx.Phase(ctx, "hydrate_snapshot")
 	phase = telemetry.StartStage(ctx, "download_snapshot")
 	loaded, err := stage.ConsumeRun(ctx, store, req.Bucket, inputDir, req.RunID)
 	phase(err)
@@ -127,6 +128,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
 	outputPath := filepath.Join(outputDir, "native-output")
+	logctx.Phase(ctx, "launch_provider")
 	phase = telemetry.StartStage(ctx, "native_review")
 	work, stopWork := nativeWorkContext(ctx, true)
 	defer stopWork()
@@ -193,6 +195,7 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 		manifest = &m
 	}
 	manifest.ReviewerID = req.ReviewerID
+	logctx.Phase(ctx, "commit_review_evidence")
 	phase := telemetry.StartStage(ctx, "commit_review")
 	committed := stage.CommitProvider(ctx, stage.ProviderCommit{
 		Store:     store,

@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -70,6 +72,7 @@ func ExecuteGrouping(ctx context.Context, req GroupingRequest) NormalizationResu
 		return result
 	}
 	if AllProvidersFailed(loaded) {
+		slog.InfoContext(ctx, "work_skipped", "operation", "group_findings", "reason", "no_successful_native_reviews", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID)
 		result.Skipped = true
 		return result
 	}
@@ -337,6 +340,7 @@ func fidelityWarnings(req GroupingRequest, piped normalize.PipelineResult, extra
 // commitNormalization uploads the call log, warnings and published review,
 // then the manifest last. Advisory warnings never change the outcome.
 func commitNormalization(ctx context.Context, work groupingWork, piped normalize.PipelineResult, warnings *manifests.FidelityWarnings, runErr error) NormalizationResult {
+	logctx.Phase(ctx, "commit_grouping_evidence", "provider", work.manifest.Agent)
 	if work.BeforeCommit != nil {
 		if err := work.BeforeCommit(); err != nil {
 			return NormalizationResult{AttemptID: work.NormalizationAttemptID, Err: err}

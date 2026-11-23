@@ -97,6 +97,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
 	runErr := runNativeAuth(ctx, req.Provider, home, auth, handoff)
+	logctx.Phase(ctx, "commit_credentials")
 	authErr := reviewer.CurrentCredentials(ctx, durableAuthMount, source, func() error { return completeLogin(runErr) })
 	if authErr == nil {
 		handoff.Progress(ctx, "credentials_saved")
@@ -249,6 +250,7 @@ func runDeviceAuth(ctx context.Context, provider, path string, args, env []strin
 	stdout := &authObserver{ctx: ctx, provider: provider, handoff: handoff}
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
+	logctx.MarkPhase(ctx, "launch_sign_in")
 	handoff.Progress(ctx, "native_starting")
 	err := cmd.Run()
 	handoff.Progress(ctx, "native_exited", nativeExitAttrs(err)...)

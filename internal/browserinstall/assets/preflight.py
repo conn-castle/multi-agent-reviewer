@@ -160,7 +160,14 @@ def verify(state):
 
 def handler(event, _context):
     operation = event.get("operation")
+    mode = operation if operation in ("prepare", "verify", "failure", "outcome") else "unknown"
+    claimed_state = event.get("state")
+    execution = event.get("execution") or (claimed_state.get("execution") if isinstance(claimed_state, dict) else None)
+    def phase(name):
+        work_log("installer_control", name, _context, mode=mode, execution=execution)
+    phase("invocation_start")
     if operation == "prepare":
+        phase("prepare_build_handoff")
         state = normalize(event["input"], event["execution"])
         c = control()
         if state["request"] == "setup-link-renewal":
@@ -170,6 +177,7 @@ def handler(event, _context):
                 raise RuntimeError("Setup renewal requires the bootstrap phase")
             # Publish the exact already-running AWS renewal before making its
             # refreshed authority usable by the public progress surface.
+            phase("commit_setup_renewal")
             write("setup-renewal-execution", state["execution"], True)
             write("attempt", {"digest": c["setup_digest"], "expires": int(time.time()) + 86400}, True)
         return state
@@ -177,13 +185,17 @@ def handler(event, _context):
         state = event["state"]
         state["count"] += 1
         try:
+            phase("verify_administrator")
             state["verification"] = verify(state)
+            if state["verification"].get("status") == "ready":
+                phase("release_build_handoff")
         except Exception:
             c = control()
             c["execution"] = state.get("execution", c["execution"])
             state["verification"] = pause(c, "preflight_unavailable", "AWS could not complete administrator preflight. Inspect the workflow logs and Resume after correcting access or service availability.")
         return state
     if operation == "failure":
+        phase("record_build_failure")
         c = control()
         state = event["state"]
         execution = state.get("execution")
@@ -207,6 +219,7 @@ def handler(event, _context):
         reason = {"CodeBuild.AccountLimitExceededException": "build_capacity_exceeded", "CodeBuild.AccessDeniedException": "build_access_denied", "CodeBuild.ResourceNotFoundException": "build_project_missing", "CodeBuild.InvalidInputException": "build_configuration_invalid", "States.Timeout": "build_timed_out"}.get(code, "build_failed")
         return pause(c, reason, messages.get(code, "The installation build could not start or stopped before reporting a current failure. Inspect this execution's CodeBuild task status and project capacity/access; a build-start or queue failure may have no build log. Then Resume; completed AWS work is retained."))
     if operation == "outcome":
+        phase("verify_build_outcome")
         c = control()
         saved = read("bootstrap-outcome")
         if event["state"]["phase"] != "bootstrap":

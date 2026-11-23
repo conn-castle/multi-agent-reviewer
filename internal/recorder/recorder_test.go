@@ -27,6 +27,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 const (
@@ -332,9 +333,12 @@ func assertLog(t *testing.T, logs *bytes.Buffer, operation string) {
 
 func assertDeliveryLog(t *testing.T, logs *bytes.Buffer, operation string, retry bool) map[string]any {
 	t.Helper()
+	// Phase records are this branch's Info trail; the outcome rules apply to
+	// the other records.
+	legacy := logctxtest.Without(t, logs.Bytes(), "work_phase")
 	if operation == "" {
-		if logs.Len() != 0 {
-			t.Fatalf("expected zero application bytes, got %s", logs.String())
+		if len(legacy) != 0 {
+			t.Fatalf("expected no outcome logs, got %s", logs.String())
 		}
 		return nil
 	}
@@ -354,9 +358,10 @@ const maxFailureLine = 1024
 func assertFailureLog(t *testing.T, logs *bytes.Buffer, operation, level string, receiveCount int) map[string]any {
 	t.Helper()
 	var entry map[string]any
-	err := json.Unmarshal(logs.Bytes(), &entry)
+	legacy := logctxtest.Without(t, logs.Bytes(), "work_phase")
+	err := json.Unmarshal(legacy, &entry)
 	count, counted := entry["receive_count"]
-	if err != nil || logs.Len() > maxFailureLine ||
+	if err != nil || len(legacy) > maxFailureLine ||
 		entry["level"] != level || entry["msg"] != "review_recorder_failed" ||
 		entry["operation"] != operation || (receiveCount < 0 && counted) || (receiveCount >= 0 && count != float64(receiveCount)) ||
 		strings.Contains(logs.String(), "PRIVATE") {
@@ -732,7 +737,7 @@ func TestRecorderLogsWriteAndCleanupFailures(t *testing.T) {
 	if !reflect.DeepEqual(f.operations, want) || !f.registered || f.writes != 0 {
 		t.Fatalf("write and cleanup did not both fail: %v, registered=%t, writes=%d", f.operations, f.registered, f.writes)
 	}
-	lines := bytes.SplitAfterN(logs.Bytes(), []byte("\n"), 2)
+	lines := bytes.SplitAfterN(logctxtest.Without(t, logs.Bytes(), "work_phase"), []byte("\n"), 2)
 	if len(lines) != 2 || len(lines[1]) > 768 {
 		t.Fatalf("wanted a bounded recorder Error and cleanup Error, got %s", logs)
 	}

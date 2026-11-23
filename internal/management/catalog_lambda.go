@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
+
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
-	"time"
 )
 
 // Invocation routes IAM-only refresh events independently of HTTP request bodies.
@@ -54,6 +56,7 @@ func CatalogFailure(store modelcatalog.Store) func(context.Context, modelcatalog
 		if err := job.Validate(); err != nil {
 			return "", err
 		}
+		logctx.Phase(logctx.With(ctx, logctx.Provider, job.Provider, "refresh_id", job.ID), "commit_catalog_failure")
 		err := store.Complete(ctx, job, nil, "worker_failed", time.Now())
 		if errors.Is(err, modelcatalog.ErrConflict) {
 			return "superseded", nil

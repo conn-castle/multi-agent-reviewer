@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/release"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -413,6 +414,7 @@ func (c *Connections) Start(ctx context.Context, expected string, now time.Time)
 		current = next
 	}
 	attempt := current.Connection.ID
+	logctx.Phase(logctx.With(ctx, logctx.Provider, c.provider(), "attempt_id", logctx.Token(attempt), "execution_arn", logctx.ExecutionFor(c.Machine, attempt)), "launch_sign_in_workflow")
 	_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(attempt), Input: aws.String(current.Connection.Input)})
 	var exists *sfntypes.ExecutionAlreadyExists
 	if errors.As(err, &exists) {

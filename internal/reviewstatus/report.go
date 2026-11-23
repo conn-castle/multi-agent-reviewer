@@ -116,6 +116,7 @@ const ServiceFailureClass = "service"
 
 // reportCompletion carries observations for logging only.
 type reportCompletion struct {
+	previousExecutionARN             string
 	executionARN, latestExecutionARN string
 	executionStatus                  types.ExecutionStatus
 	failureNotification              *bool
@@ -171,7 +172,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "reporting execution is outside the configured workflow"}
 	}
 	// Records logged by shared code (service_failure) join this execution.
-	ctx = logctx.With(ctx, "execution_arn", arn)
+	ctx = logctx.ReviewExecution(ctx, arn)
 	phase := telemetry.StartRequest(ctx, telemetry.Event{Name: "describe_execution", Resource: arn})
 	execution, err := r.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
 	phase(telemetry.Event{}, err)
@@ -197,6 +198,12 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 		logUnretainedJoin(ctx, arn, event.Join, "invalid_input")
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "review execution input is invalid"}
 	}
+	generation := int64(0)
+	if req.Recovery != nil {
+		generation = req.Recovery.Generation
+	}
+	ctx = logctx.With(ctx, logctx.RunID, req.RunID, logctx.Generation, generation,
+		logctx.NormalizationAttemptID, req.NormalizationAttemptID)
 	if (event.Normalization != nil || event.Finalization != nil) && (event.Normalization != nil && event.Finalization != nil || event.Extraction != nil || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "") {
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "aggregate retry probe cannot be combined with a Check update or branch report"}
 	}
@@ -209,6 +216,12 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 		defer func() {
 			if retErr == nil {
 				result.Native = r.nativeOutcome(ctx, req, branch)
+				if result.Native != nil && result.Native.Outcome == "failed" {
+					// The workflow decides the extraction skip after this callback;
+					// this records only the failure the reporter verified.
+					slog.InfoContext(ctx, "native_outcome_verified", "operation", "report_native_outcome", "outcome", "failed",
+						logctx.Provider, branch.Provider, logctx.ReviewerID, logctx.Token(branch.ReviewerKey()), logctx.ProviderAttemptID, branch.ProviderAttemptID)
+				}
 			}
 		}()
 	}
@@ -289,11 +302,23 @@ func (r Reporter) latestAttempt(ctx context.Context, arn string, req cloudstage.
 				return 0, true, err
 			}
 		}
+		stale := logctx.With(ctx, "latest_execution_arn", logctx.ExecutionARN(latest.Execution))
+		var id int64
+		if req.Recovery == nil {
+			id = latest.CheckID
+		}
+		checkReceipt(stale, "skipped", CheckIdentity{ID: id}, "execution_superseded")
 		completion.executionARN, completion.latestExecutionARN = arn, latest.Execution
 		*result = Result{RunID: req.RunID, Status: "superseded"}
 		return 0, true, nil
 	}
 	if req.Recovery != nil && latest.Generation == req.Recovery.Generation {
+		completion.previousExecutionARN = logctx.ExecutionARN(latest.OriginalExecution)
+		if latest.Generation > 1 {
+			if colon := strings.LastIndexByte(arn, ':'); colon >= 0 {
+				completion.previousExecutionARN = logctx.ExecutionARN(fmt.Sprintf("%s:resume-%s-%d", arn[:colon], req.RunID, latest.Generation-1))
+			}
+		}
 		return latest.LatestCheckID, false, nil
 	}
 	return 0, false, nil
@@ -453,7 +478,7 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	if retentionErr != nil {
 		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the review_control_history_retention_failed log record for this run.\n"
 	}
-	return r.publishCheck(ctx, req, check, knownCheckID, generation, runRaw != nil, result)
+	return r.publishCheck(ctx, req, check, knownCheckID, generation, runRaw != nil, completion.previousExecutionARN, result)
 }
 
 // readRunArtifact reads runs/<runID>/<path>; a missing object is nil, not an error.
@@ -869,10 +894,16 @@ func (r Reporter) offerResume(ctx context.Context, s *checkSummary, check *Check
 	return evidenceErr
 }
 
+// mintCheckClient is shared by normal Check reporting and automatic limit reporting.
+func (r Reporter) mintCheckClient(ctx context.Context, repository string) (GitHub, error) {
+	logctx.Phase(ctx, "mint_github_token")
+	return r.GitHub(ctx, repository)
+}
+
 // publishCheck upserts the Check, confirms a recovery Check, then reacts to a prepared run's trigger.
-func (r Reporter) publishCheck(ctx context.Context, req cloudstage.PrepareRequest, check Check, knownCheckID, generation int64, prepared bool, result *Result) error {
+func (r Reporter) publishCheck(ctx context.Context, req cloudstage.PrepareRequest, check Check, knownCheckID, generation int64, prepared bool, previousExecution string, result *Result) error {
 	checkPhase := telemetry.Start(ctx, "github_check_update")
-	github, err := r.GitHub(ctx, req.Repository)
+	github, err := r.mintCheckClient(ctx, req.Repository)
 	if err != nil {
 		checkPhase(err)
 		return err
@@ -902,7 +933,7 @@ func (r Reporter) publishCheck(ctx context.Context, req cloudstage.PrepareReques
 			checkErr = r.RecordRecoveryCheck(ctx, req.RunID, generation, current.ID)
 		}
 		if checkErr == nil {
-			checkErr = github.SupersedePrevious(ctx, req.Repository, check.Head, req.RunID, generation, current.ID)
+			checkErr = github.SupersedePrevious(logctx.With(ctx, "previous_execution_arn", previousExecution, "previous_generation", generation-1, "replacement_check_id", current.ID), req.Repository, check.Head, req.RunID, generation, current.ID)
 		}
 	}
 	if checkErr == nil {
@@ -965,7 +996,7 @@ func (r Reporter) reportLimit(ctx context.Context, req cloudstage.PrepareRequest
 		DetailsURL: pullRequestURL(req.Repository, req.PullNumber),
 		Output:     Output{Title: limitTitle, Summary: summary.String()}}
 	finish := telemetry.Start(ctx, "github_check_update")
-	github, err := r.GitHub(ctx, req.Repository)
+	github, err := r.mintCheckClient(ctx, req.Repository)
 	if err == nil {
 		var skipped []CheckIdentity
 		// Another trigger for this PR's capped head already reported it; a
@@ -975,6 +1006,8 @@ func (r Reporter) reportLimit(ctx context.Context, req cloudstage.PrepareRequest
 		})
 		if err == nil && len(skipped) == 0 {
 			_, err = github.Upsert(ctx, req.Repository, check, 0)
+		} else if err == nil {
+			checkReceipt(ctx, "skipped", skipped[0], "automatic_limit_check_reused")
 		}
 	}
 	finish(err)

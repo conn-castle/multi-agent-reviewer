@@ -205,6 +205,7 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 	taskARN := ""
 	if f := report.TaskFailure; f != nil {
 		taskARN = causeTaskARN(f.Cause)
+		logctx.Phase(ctx, "commit_extraction_failure", logctx.TaskARN, logctx.LogTaskARN(taskARN))
 		finish := telemetry.Start(ctx, "record_extraction_failure")
 		_, recordErr = stage.RecordExtractionLaunchFailure(ctx, r.Evidence, nil, stage.ExtractionLaunchFailure{
 			Identity: stage.ExtractionIdentity{RunID: req.RunID, ReviewerID: branch.ReviewerID, Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID},
@@ -212,6 +213,7 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 		})
 		finish(recordErr)
 	}
+	logctx.Phase(ctx, "verify_extraction_evidence")
 	finish := telemetry.Start(ctx, "derive_extraction_status")
 	run, err := stage.LoadRunManifest(ctx, r.Evidence, req.Bucket, req.RunID)
 	var state extractionState
