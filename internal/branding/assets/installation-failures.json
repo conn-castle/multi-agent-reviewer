@@ -14,8 +14,8 @@
   "github_connection_failed": {
     "completed": 1,
     "title": "GitHub setup needs attention",
-    "summary": "Your AWS dashboard is ready. MAR could not finish verifying the GitHub App connection; your saved account and App are kept.",
-    "next": "Open ContinueSetup from your AWS setup stack Outputs to resume Connect GitHub with your saved App."
+    "summary": "Your AWS dashboard is ready. MAR could not finish verifying the GitHub App connection.",
+    "next": "Open ContinueSetup from your AWS setup stack Outputs for the next step."
   },
   "review_infrastructure_failed": {
     "completed": 2,

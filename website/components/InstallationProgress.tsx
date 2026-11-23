@@ -51,8 +51,8 @@ const stages: Record<
   },
   github_connecting: {
     step: 1,
-    title: "GitHub setup is running",
-    next: "Continue in your protected AWS setup page. GitHub credentials stay in your AWS account.",
+    title: "GitHub setup",
+    next: "Your private setup page in AWS shows when AWS is working and when you need to act.",
   },
   confirm_installation: {
     step: 2,

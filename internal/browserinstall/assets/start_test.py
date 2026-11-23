@@ -619,7 +619,7 @@ class Controls(unittest.TestCase):
     def test_failed_bootstrap_renewal_preserves_later_setup_and_completed_status(self):
         c=self.create();mod=self.modules["preflight"]
         execution=mod.execution_arn("manual-renewal")
-        for phase in ["connect_github","confirm_installation","complete"]:
+        for phase in ["connect_github", "connecting_github", "awaiting_github_app", "awaiting_github_repositories", "verifying_github_repositories", "confirm_installation", "complete"]:
             with self.subTest(phase=phase):
                 mod.progress(phase,"Saved setup status",c["release"],execution=c["execution"])
                 before=copy.deepcopy(self.aws.parameters)

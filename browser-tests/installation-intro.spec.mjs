@@ -107,7 +107,8 @@ test("AWS approval saves one identifiable setup, resumes after reload, and compl
  state.report("github_setup");state.progress.handoff=sealed.valid;await page.getByRole("button",{name:"Refresh status",exact:true}).click();
  await expect(page.getByRole("heading",{name:"Your MAR dashboard is ready.",exact:true})).toBeVisible();
  await expect(page.getByText("Step 1 of 3 · Prepare AWS",{exact:true})).toBeVisible();
- await expect(page.getByRole("button",{name:"Continue →",exact:true})).toBeEnabled();
+ await expect(page.getByRole("button",{name:"Continue to GitHub setup →",exact:true})).toBeEnabled();
+ await expect(page.getByText(/approve App creation on GitHub/)).toBeVisible();
  const checked=state.reads;await page.clock.fastForward(60000);expect(state.reads).toBe(checked);
  await expect(page).toHaveURL(`${origin}/install?installation=${id}&step=continue`);
 });
@@ -153,18 +154,20 @@ test("only a fresh authenticated handoff for this browser enables Continue and i
  await page.addInitScript(({id,token})=>{if(location.pathname==="/install")sessionStorage.setItem("mar-install-launch:"+id,JSON.stringify({token,region:"us-east-1",release:"a".repeat(64),step:3,accountId:"012345678901",admin:"fixture",mode:"console"}))},{id,token});
  state.report("github_setup");state.progress.handoff=sealed.invalid.tampered;
  await page.goto(`${origin}/install?installation=${id}&step=continue`);
- const proceed=page.getByRole("button",{name:"Continue →",exact:true});
+ const proceed=page.getByRole("button",{name:"Continue to GitHub setup →",exact:true});
  for(const invalid of Object.values(sealed.invalid)){
   state.report("github_setup");state.progress.handoff=invalid;
   await page.getByRole("button",{name:"Refresh status",exact:true}).click();
   await expect(proceed).toBeDisabled();await expect(page.getByText(/couldn’t verify the AWS setup link/)).toBeVisible();
+  await expect(page.getByText("Open the setup stack in AWS and choose ContinueSetup from Outputs.",{exact:true})).toBeVisible();
  }
 
  state.report("github_setup");state.progress.handoff=sealed.expired;
  await page.getByRole("button",{name:"Refresh status",exact:true}).click();
  await expect(proceed).toBeDisabled();await expect(page.getByText(/private setup link expired/)).toBeVisible();
- state.report("github_setup");state.progress.handoff=sealed.valid;
+ state.report("github_connecting");state.progress.handoff=sealed.valid;
  await page.getByRole("button",{name:"Refresh status",exact:true}).click();await expect(proceed).toBeEnabled();
+ await expect(page.getByRole("heading",{name:"GitHub setup.",exact:true})).toBeVisible();
  const tabs=context.pages().length;await context.route("https://*.lambda-url.*.on.aws/**",r=>r.fulfill({body:"Customer AWS boundary",contentType:"text/html"}));
  await proceed.click();await expect(page).toHaveURL(sealed.url);expect(context.pages()).toHaveLength(tabs);
 });

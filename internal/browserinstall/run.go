@@ -431,7 +431,15 @@ func Run(ctx context.Context, opts Options) (result error) {
 		return failure.Wrap("cached release manifest failed verification", err)
 	}
 	if opts.Phase == "github" {
-		if err = progress("connecting_github", "Create your GitHub App and select its repositories. Credentials are delivered directly to this AWS installation."); err != nil {
+		var previous githubonboarding.BrowserProgress
+		if readErr := githubonboarding.ReadSetup(ctx, p, "progress", &previous); readErr != nil && !errors.Is(readErr, management.ErrMissing) {
+			slog.WarnContext(ctx, "browser_install_previous_progress_unavailable", "phase", opts.Phase, "execution_arn", os.Getenv("MAR_INSTALL_EXECUTION"), "error_type", fmt.Sprintf("%T", readErr))
+		}
+		phase, message := "connecting_github", "Preparing or verifying your GitHub App connection in AWS."
+		if previous.Release == opts.ReleaseID && (previous.Phase == string(githubonboarding.AwaitingRepositoryApproval) || previous.Phase == "verifying_github_repositories") {
+			phase, message = "verifying_github_repositories", "Verifying your GitHub repository access."
+		}
+		if err = progress(phase, message); err != nil {
 			return err
 		}
 		var owner githubonboarding.Owner
@@ -441,7 +449,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if owner.ID <= 0 {
 			return failure.New("selected GitHub owner identity is invalid")
 		}
-		// All bounded HTTP operations remain separate from this durable coordinator.
+		// Bound AWS and GitHub work. A run ends successfully at each approval
+		// checkpoint so no build stays open while the owner is on GitHub.
 		phaseCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 		defer cancel()
 		failureReason = "github_connection_failed"
@@ -456,7 +465,15 @@ func Run(ctx context.Context, opts Options) (result error) {
 		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{LifecycleURL: lifecycleURL, Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID(), OnRequest: func(req githubonboarding.Request) error {
 			return githubonboarding.WriteSetup(ctx, p, "onboarding", req.State, true)
 		}}, githubonboarding.ConnectClients{SSM: p, CFN: cfn})
-		if err != nil {
+		switch {
+		case errors.Is(err, githubonboarding.AwaitingAppApproval):
+			return progress(string(githubonboarding.AwaitingAppApproval), "Approve App creation on GitHub to continue.")
+		case errors.Is(err, githubonboarding.AwaitingRepositoryApproval):
+			if phase == "verifying_github_repositories" {
+				return progress(string(githubonboarding.AwaitingRepositoryApproval), githubonboarding.RepositoryAccessNotFound)
+			}
+			return progress(string(githubonboarding.AwaitingRepositoryApproval), "Choose repositories on GitHub, then verify access from this setup page.")
+		case err != nil:
 			return err
 		}
 		if len(bundle.LifecycleTemplate) > 0 {

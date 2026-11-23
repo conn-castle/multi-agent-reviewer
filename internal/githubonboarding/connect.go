@@ -44,6 +44,21 @@ type ConnectOptions struct {
 	OnRequest                         func(Request) error
 }
 
+// ApprovalPending tells the installer to finish its current run and keep the
+// saved attempt available for the next browser action.
+type ApprovalPending string
+
+const (
+	AwaitingAppApproval        ApprovalPending = "awaiting_github_app"
+	AwaitingRepositoryApproval ApprovalPending = "awaiting_github_repositories"
+)
+
+func (p ApprovalPending) Error() string { return string(p) }
+
+// RepositoryAccessNotFound is the progress message after GitHub reports no
+// installation for the approved account.
+const RepositoryAccessNotFound = "GitHub hasn’t granted repository access to the selected account yet. Verify again after approval."
+
 type ConnectClients struct {
 	SSM       ConnectParameters
 	CFN       CloudFormation
@@ -166,7 +181,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	// credentials; its expired setup link cannot authorize a new conversion.
 	expired := !attempt.valid(now)
 	slog.InfoContext(ctx, "github_onboarding_attempt", "action", action, "expired", expired, "state_digest", stateDigest(attempt.State), "owner", attempt.Owner, "owner_type", attempt.OwnerType)
-	result, err := waitResult(ctx, clients.SSM, attempt.State, !expired)
+	result, err := readConversionResult(ctx, clients.SSM, attempt, now)
 	var invalid *Error
 	if errors.As(err, &invalid) && invalid.Reason == "result_invalid" {
 		// A stored result that cannot be decoded never becomes usable; mark
@@ -210,9 +225,12 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if err = putSameOrNew(ctx, clients.SSM, path(attempt.State, "ready"), "onboarding ready marker", result.Slug, ssmtypes.ParameterTypeString); err != nil {
 		return err
 	}
-	installationID, err := api.waitInstallation(ctx, attempt)
+	installationID, err := api.findInstallation(ctx, attempt)
 	if err != nil {
 		return err
+	}
+	if installationID == 0 {
+		return AwaitingRepositoryApproval
 	}
 	if err = UpdateConnection(ctx, clients.CFN, stack, result.ID, installationID); err != nil {
 		return err
@@ -284,6 +302,10 @@ func deleteAttemptParameters(ctx context.Context, p ConnectParameters, state str
 // stores the result seconds later, and the worker's clock can run ahead of the
 // handler's; the grace keeps removal clear of a callback still in flight.
 const expiredAttemptGrace = time.Hour
+
+func (r Request) inExpiryGrace(now time.Time) bool {
+	return now.After(r.ExpiresAt) && !now.After(r.ExpiresAt.Add(expiredAttemptGrace))
+}
 
 // removeExpiredAttempts deletes expired onboarding attempts that never
 // received GitHub's result: their setup links no longer work and the handler
@@ -411,6 +433,7 @@ func resumeAttempt(ctx context.Context, p ConnectParameters, owner, ownerType, a
 	sort.Strings(states)
 	var matches, expired []*storedAttempt
 	var labels, unreadable []string
+	var inGrace *storedAttempt
 	for _, state := range states {
 		a := attempts[state]
 		holdsCredentials := a.result || a.ready || a.conversion
@@ -420,6 +443,10 @@ func resumeAttempt(ctx context.Context, p ConnectParameters, owner, ownerType, a
 			labels = append(labels, a.label())
 		case holdsCredentials:
 			unreadable = append(unreadable, a.label())
+		case a.request != nil && !a.failed && a.request.inExpiryGrace(now):
+			if inGrace == nil || a.request.ExpiresAt.After(inGrace.request.ExpiresAt) {
+				inGrace = a
+			}
 		case a.request != nil && !a.failed && now.After(a.request.ExpiresAt.Add(expiredAttemptGrace)):
 			// Expired, past the grace, without GitHub's result, ready or
 			// failed marker. A request that is invalid only because its
@@ -430,6 +457,11 @@ func resumeAttempt(ctx context.Context, p ConnectParameters, owner, ownerType, a
 	removeExpiredAttempts(ctx, p, expired)
 	if len(unreadable) > 0 {
 		return Request{}, fail("attempt_unreadable", "an earlier GitHub onboarding attempt holds App credentials but its request is unreadable ("+strings.Join(unreadable, "; ")+"); inspect its parameters under "+Prefix+" rather than creating another App", nil)
+	}
+	// An unclaimed expired request only reserves a slot when there is no
+	// newer request or evidence that a callback has claimed an App.
+	if len(matches) == 0 && inGrace != nil {
+		matches = append(matches, inGrace)
 	}
 	if len(matches) > 1 {
 		return Request{}, fail("attempts_multiple", "multiple GitHub onboarding attempts exist ("+strings.Join(labels, "; ")+"); remove stale attempt parameters before continuing", nil)
@@ -454,31 +486,25 @@ func resumeAttempt(ctx context.Context, p ConnectParameters, owner, ownerType, a
 	return Request{}, nil
 }
 
-// waitResult reads the stored conversion result. When wait is false (an
-// expired attempt, whose setup link no longer works) a missing result fails
-// instead of waiting for a callback that cannot arrive.
-func waitResult(ctx context.Context, p ConnectParameters, state string, wait bool) (Result, error) {
-	for {
-		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(state, "result")), WithDecryption: aws.Bool(true)})
-		if err == nil && out != nil && out.Parameter != nil && out.Parameter.Value != nil {
-			var result Result
-			if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &result) != nil {
-				return result, fail("result_invalid", "stored GitHub conversion result is invalid", nil)
-			}
-			return result, nil
+func readConversionResult(ctx context.Context, p ConnectParameters, req Request, now time.Time) (Result, error) {
+	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(req.State, "result")), WithDecryption: aws.Bool(true)})
+	if parameterNotFound(err) {
+		if !req.valid(now) && !req.inExpiryGrace(now) {
+			return Result{}, fail("attempt_result_missing", "the earlier GitHub onboarding attempt has no stored App result to resume; inspect the existing GitHub App and saved AWS state before abandoning it; "+failedAttemptRecovery(req.State, ""), nil)
 		}
-		if err != nil && !parameterNotFound(err) {
-			return Result{}, awsFailure(ctx, "result_unreadable", "SSM", "GetParameter", "onboarding result", err, "GitHub onboarding result could not be read (%s); resume the saved browser setup")
-		}
-		if !wait {
-			return Result{}, fail("attempt_result_missing", "the earlier GitHub onboarding attempt has no stored App result to resume; inspect the existing GitHub App and saved AWS state before abandoning it; "+failedAttemptRecovery(state, ""), nil)
-		}
-		select {
-		case <-ctx.Done():
-			return Result{}, fail("local_wait_interrupted", "local wait interrupted; resume the saved browser setup", ctx.Err())
-		case <-time.After(3 * time.Second):
-		}
+		return Result{}, AwaitingAppApproval
 	}
+	if err != nil {
+		return Result{}, awsFailure(ctx, "result_unreadable", "SSM", "GetParameter", "onboarding result", err, "GitHub onboarding result could not be read (%s); resume the saved browser setup")
+	}
+	if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
+		return Result{}, fail("result_unreadable", "AWS returned an incomplete GitHub onboarding result. Resume the saved setup to check it again.", nil)
+	}
+	var result Result
+	if json.Unmarshal([]byte(*out.Parameter.Value), &result) != nil {
+		return Result{}, fail("result_invalid", "stored GitHub conversion result is invalid", nil)
+	}
+	return result, nil
 }
 
 // putSameOrNew writes name once; label names it in messages because attempt
@@ -738,48 +764,42 @@ type installation struct {
 	RepositorySelection string            `json:"repository_selection"`
 }
 
-func (a appAPI) waitInstallation(ctx context.Context, request Request) (int64, error) {
+func (a appAPI) findInstallation(ctx context.Context, request Request) (int64, error) {
 	if request.OwnerID <= 0 || request.AdminID <= 0 {
 		return 0, fail("identity_invalid", "approved numeric GitHub owner and administrator identities are required", nil)
 	}
-	for {
-		token, err := a.jwt()
-		if err != nil {
-			return 0, fail("app_key_invalid", "generated GitHub private key is invalid", err)
+	token, err := a.jwt()
+	if err != nil {
+		return 0, fail("app_key_invalid", "generated GitHub private key is invalid", err)
+	}
+	var match *installation
+	for page := 1; ; page++ {
+		var installs []installation
+		if err = a.request(ctx, "list_installations", http.MethodGet, fmt.Sprintf("/app/installations?per_page=100&page=%d", page), token, nil, &installs, http.StatusOK); err != nil {
+			return 0, err
 		}
-		var match *installation
-		for page := 1; ; page++ {
-			var installs []installation
-			if err = a.request(ctx, "list_installations", http.MethodGet, fmt.Sprintf("/app/installations?per_page=100&page=%d", page), token, nil, &installs, http.StatusOK); err != nil {
-				return 0, err
-			}
-			for i := range installs {
-				if installs[i].Account.Type == request.OwnerType && installs[i].Account.ID == request.OwnerID {
-					if match != nil {
-						return 0, fail("installation_ambiguous", "multiple matching GitHub App installations found", nil)
-					}
-					match = &installs[i]
+		for i := range installs {
+			if installs[i].Account.Type == request.OwnerType && installs[i].Account.ID == request.OwnerID {
+				if match != nil {
+					return 0, fail("installation_ambiguous", "multiple matching GitHub App installations found", nil)
 				}
-			}
-			if len(installs) < 100 {
-				break
+				match = &installs[i]
 			}
 		}
-		if match != nil {
-			if err = validateInstallation(*match); err != nil {
-				return 0, err
-			}
-			if err = a.verifyRepositories(ctx, token, *match); err != nil {
-				return 0, err
-			}
-			return match.ID, nil
-		}
-		select {
-		case <-ctx.Done():
-			return 0, fail("local_wait_interrupted", "local wait interrupted; resume the saved browser setup", ctx.Err())
-		case <-time.After(4 * time.Second):
+		if len(installs) < 100 {
+			break
 		}
 	}
+	if match != nil {
+		if err = validateInstallation(*match); err != nil {
+			return 0, err
+		}
+		if err = a.verifyRepositories(ctx, token, *match); err != nil {
+			return 0, err
+		}
+		return match.ID, nil
+	}
+	return 0, nil
 }
 
 func validateInstallation(i installation) error {

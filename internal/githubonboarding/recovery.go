@@ -94,7 +94,7 @@ func SetupFailureMessage(reason string) string {
 	case "dashboard_deployment_failed":
 		return "AWS could not finish creating your MAR dashboard and webhook."
 	case "github_connection_failed":
-		return "The GitHub App connection could not be completed or verified. Your saved App and account selection are kept."
+		return "The GitHub App connection could not be completed or verified. Your account choice and any App credentials MAR received are saved."
 	case "account_connection_failed":
 		return "AWS resources are ready, but MAR could not confirm the automatic account connection. Your GitHub connection and AWS resources are kept. Retry the Finish setup workflow using the instructions below; do not create another installation."
 	case "review_infrastructure_failed":
@@ -134,6 +134,8 @@ func (p *browserPage) attentionGuidance() {
 		p.Action, p.Next = "Retry the automatic account connection using the workflow instructions below.", "The existing AWS resources and GitHub App are retained. This page confirms completion after the MAR account link is saved."
 	case p.GitHub.UserAction != "":
 		p.Action, p.Next = p.GitHub.UserAction, p.GitHub.Next
+	case p.GitHub.WaitingForCallback:
+		p.Action, p.Next = "Choose Refresh status to check whether MAR saved your GitHub App.", "If no App is saved by the time shown, resume GitHub setup on this page."
 	case p.Definitive:
 		p.Action, p.Next = "Check the saved GitHub setup in the AWS build logs below. Do not create another App.", "Correct the reported configuration issue before resuming this installation."
 	default:

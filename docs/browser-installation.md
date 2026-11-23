@@ -19,8 +19,8 @@ The browser installer uses interface5 with customer-owned AWS controls, protecte
    setup goes directly to its progress rather than repeating the welcome page.
 4. **Connect GitHub:** choose the personal account or organization, then open
    GitHub App creation directly in the same tab. Credentials return to customer
-   AWS. GitHub repository approval also returns there. The verified completed
-   step waits for Continue; the normal path never returns to the MAR website.
+   AWS. After choosing repositories on GitHub, return to setup and choose
+   **Verify repository access**. Once AWS confirms the connection, choose Continue.
 5. **Finish setup:** sign in to the customer dashboard through the GitHub App as
    the AWS-approved numeric administrator, if this browser has no management
    session, then confirm Finish setup. Private installation identity remains
@@ -537,25 +537,32 @@ only an organization name is entered and looked up. The initial form omits statu
 notices and refresh controls until setup work or recovery makes them useful. A
 fixed form-feedback slot shows lookup errors; lookup updates the step text and
 confirmation card in place, holding the entered account (disabled) until it is
-confirmed or **Choose a different account** releases it. **Install GitHub App →**
-posts the verified App manifest directly to GitHub in the same tab. GitHub
-returns to this AWS installation after App creation and repository approval.
-There is no intermediate MAR App-creation page.
+confirmed or **Choose a different account** releases it. After confirming, stay
+on the setup page until **Create GitHub App →** appears. It sends the prepared
+App configuration to GitHub in the same tab for approval. GitHub returns to
+this AWS installation after App creation and again after repository approval.
+The Connect GitHub milestone says **Action required** when the next approval or
+verification needs a click. If a newly available action is offscreen, the page
+brings it into view without moving keyboard focus to the button.
+The installer saves each approval checkpoint and its AWS run ends successfully.
+The browser setup authorization still expires after 24 hours. If GitHub already
+created the App, reopen its return page before attempting App creation again.
 The suggested App name is `MAR {GitHub owner}`, truncated to GitHub’s 34-character
 limit. Users can edit it on GitHub; availability is checked there. MAR records
 the returned App ID and slug, independently of the suggestion. Random onboarding
 state stays internal and is not included in the suggested name.
-After GitHub creates the App, its callback returns to AWS to secure and verify
-credentials. Once the saved App is ready, a dedicated optional icon page appears
-within Connect GitHub, keeping it at step 2 of 3. It offers the recommended MAR
+After GitHub creates the App, its callback saves the credentials in AWS. The
+authorized setup page starts an AWS run to verify the saved App. With JavaScript
+disabled, **Continue GitHub setup** starts the same run. Once the saved App is
+ready, **Choose repositories on GitHub →** opens repository selection directly.
+The separate **Add an App icon (optional)** link offers the recommended MAR
 icon download and the exact App settings link; settings open in another tab so
 the installation page stays available. The page explains uploading the logo,
 preserving the full image when cropping, and setting a white badge background.
 Continue and Skip both go directly to GitHub repository approval in the same
 installation tab. MAR does not verify or require an upload. Automatic checks
-stop on the icon page until the user continues. When the saved App is ready,
-`/setup` offers **Continue GitHub setup →**, which opens the same icon page at
-`/setup/icon`. That route uses the browser's setup authorization and the approved
+stop on the icon page until the user continues. The icon page at
+`/setup/icon` uses the browser's setup authorization and the approved
 owner and administrator bindings, so it also resumes a saved App after its
 onboarding request expires. Other states redirect to `/setup`; a failed or
 definitive answer (such as 409, 410 or 503) is shown at `/setup/icon` with its
@@ -567,12 +574,14 @@ It checks every five seconds without reloading the page. A transient AWS or
 gateway failure keeps that view and keeps checking. Any other outcome (stopped
 work, a failed App, App creation, or a request that was cleaned up, expired or
 replaced) returns the same tab to `/setup`, which reports canonical progress and
-offers Resume instead of implying progress; saved App credentials are retained.
-The repository callback always returns to `/setup?github=returned`, without
-reading the onboarding request: this display hint grants nothing, shows access
-verification while the worker runs, and never substitutes for canonical GitHub
-confirmation. Because a request for approval or a reopened link also returns
-there, that view keeps a direct link back to repository selection on GitHub. Refreshing or resuming saved setup never offers App creation again
+shows the next action for that state. Saved App credentials are retained.
+The repository callback always returns to `/setup?github=returned`. Choose
+**Verify repository access** to start the AWS check. A request for organization
+approval or a reopened link also returns there, so the page keeps a link back
+to repository selection. AWS checks GitHub for the approved owner’s installation
+and repository permissions before marking GitHub connected. If approval is
+still pending, the run ends and the setup page lets the user verify again later.
+Refreshing or resuming saved setup never offers App creation again
 after conversion starts or once management sign-in credentials exist. Those
 credentials are the last state read before creation can be offered; Connect
 stores them before it cleans up the attempt and never removes them, so a page

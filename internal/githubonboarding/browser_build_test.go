@@ -21,6 +21,16 @@ import (
 
 type buildStore struct{ records map[string]management.Record }
 
+type concurrentBuildStore struct {
+	*buildStore
+	winner management.Record
+}
+
+func (s *concurrentBuildStore) Replace(_ context.Context, pk, sk string, _, _ management.Record) error {
+	s.records[pk+"/"+sk] = s.winner
+	return management.ErrExists
+}
+
 func (s *buildStore) Get(_ context.Context, pk, sk string) (management.Record, error) {
 	r, ok := s.records[pk+"/"+sk]
 	if !ok {
@@ -196,6 +206,54 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	r := records[0]
 	if _, hasStatus := r["workflow_status"]; hasStatus || r["level"] != "INFO" || r["phase"] != "complete" || r["execution_arn"] != record.InstallationBuild.ID || r["reused"] != false {
 		t.Fatalf("wrong fresh start record: %v", r)
+	}
+}
+
+func TestBrowserBuildResumesAnApprovalCheckpointWithoutRepeatingCompletedWork(t *testing.T) {
+	ctx := context.Background()
+	release := strings.Repeat("a", 64)
+	store := &buildStore{records: map[string]management.Record{}}
+	p := &memoryParameters{values: map[string]string{}}
+	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}}
+	if err := WriteSetup(ctx, p, "workflow", testInstallMachine, true); err != nil {
+		t.Fatal(err)
+	}
+	start := func() {
+		t.Helper()
+		if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkpoint := func(phase string) {
+		t.Helper()
+		id := store.records[buildKey(release)+"/github"].InstallationBuild.ID
+		if err := WriteSetup(ctx, p, "progress", BrowserProgress{Phase: phase, Execution: id, Release: release}, true); err != nil {
+			t.Fatal(err)
+		}
+		api.executions[id].Status = types.ExecutionStatusSucceeded
+	}
+	start()
+	for _, phase := range []ApprovalPending{AwaitingAppApproval, AwaitingRepositoryApproval} {
+		checkpoint(string(phase))
+		if phase == AwaitingAppApproval {
+			request := strings.Repeat("b", 64)
+			winnerID := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":github-" + request
+			concurrent := &concurrentBuildStore{buildStore: store, winner: management.Record{InstallationBuild: &management.InstallationBuild{ID: winnerID, Request: request, Release: release, Phase: "github"}}}
+			if err := StartBrowserBuild(ctx, api, p, concurrent, release, "github"); err != nil {
+				t.Fatal(err)
+			}
+			if api.executions[winnerID] == nil {
+				t.Fatal("the losing submission did not start the winning execution")
+			}
+		} else {
+			start()
+		}
+		start() // A repeat submission joins the running execution.
+	}
+	checkpoint("confirm_installation")
+	start()
+	if len(api.names) != 3 || len(api.executions) != 3 {
+		t.Fatalf("wanted one execution per approval step: %v", api.names)
 	}
 }
 

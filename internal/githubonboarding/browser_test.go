@@ -361,7 +361,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	}
 	starts := 0
 	workflowStatus, running := "RUNNING", ""
-	h := BrowserSetup{Parameters: p, Status: func(context.Context) (BuildStatus, error) {
+	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(context.Context) (BuildStatus, error) {
 		return BuildStatus{State: workflowStatus, Running: running}, nil
 	}, Start: func(context.Context) error { starts++; return nil }}
 	request := func(method string) *httptest.ResponseRecorder {
@@ -380,7 +380,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 		return w
 	}
 	pending := request("GET").Body.String()
-	if strings.Contains(pending, "Resume GitHub setup") || strings.Contains(pending, "Install GitHub App →") || strings.Contains(pending, ">Continue →<") || !strings.Contains(pending, "Preparing GitHub App setup") {
+	if strings.Contains(pending, "Resume GitHub setup") || strings.Contains(pending, "Create GitHub App →") || strings.Contains(pending, ">Continue →<") || !strings.Contains(pending, "Preparing GitHub App setup") {
 		t.Fatal("Running setup offered an ineffective action or hid progress")
 	}
 	if w := request("POST"); w.Code != 303 || w.Header().Get("Location") != "/setup" || starts != 0 {
@@ -394,8 +394,28 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	raw, _ := json.Marshal(req)
 	p.values[path(state, "request")] = string(raw)
 	ready := request("GET").Body.String()
-	if !strings.Contains(ready, `action="https://github.com/organizations/example-org/settings/apps/new?state=`) || strings.Contains(ready, `target="_blank" rel="noopener"`) || !strings.Contains(ready, `name="manifest"`) || strings.Contains(ready, `href="/github/setup?`) || strings.Contains(ready, ">Continue →<") {
-		t.Fatal("GitHub action did not go directly to GitHub in the same tab")
+	if !strings.Contains(ready, `action="/setup/create-app?state=`+state+`"`) || !strings.Contains(ready, `name="manifest"`) || strings.Contains(ready, `href="/github/setup?`) || strings.Contains(ready, ">Continue →<") {
+		t.Fatal("GitHub creation did not offer the revalidated handoff")
+	}
+	click := func(state string, form url.Values) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "https://customer.example/setup/create-app?state="+state, strings.NewReader(form.Encode()))
+		r.Header.Set("Origin", "https://customer.example")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	manifest, _ := json.Marshal(req.manifest())
+	form := url.Values{"manifest": {string(manifest)}}
+	if w := click(state, form); w.Code != 307 || w.Header().Get("Location") != "https://github.com/organizations/example-org/settings/apps/new?state="+state {
+		t.Fatalf("An active handoff did not preserve the POST to GitHub: HTTP %d", w.Code)
+	}
+	if w := click(strings.Repeat("b", 43), form); w.Code != 303 || w.Header().Get("Location") != "/setup" {
+		t.Fatalf("A replaced request could still leave for GitHub: HTTP %d", w.Code)
+	}
+	if w := click(state, url.Values{"manifest": {string(manifest), "{}"}}); w.Code != 409 || w.Header().Get("Location") != "" {
+		t.Fatalf("An altered form could still leave for GitHub: HTTP %d", w.Code)
 	}
 	// A GitHub return only changes guidance. It cannot claim the connection
 	// is verified, and the next status check retains this context.
@@ -404,14 +424,21 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	returned := httptest.NewRequest("GET", "https://customer.example/setup?github=returned", nil)
 	returned.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
 	result := httptest.NewRecorder()
+	running = "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-verify"
 	h.ServeHTTP(result, returned)
-	if body := result.Body.String(); result.Code != 200 || !strings.Contains(body, "Verifying repository access.") || !strings.Contains(body, `data-poll-url="/setup?github=returned"`) || strings.Contains(body, `id="install-github-app"`) || strings.Contains(body, `href="/">Continue →`) {
+	if body := result.Body.String(); result.Code != 200 || !strings.Contains(body, "Verifying repository access.") || !strings.Contains(body, `data-poll-url="/setup?github=returned"`) || !strings.Contains(body, `id="refresh-status" href="/setup?github=returned"`) || strings.Contains(body, `id="install-github-app"`) || strings.Contains(body, `href="/">Continue →`) {
 		t.Fatal("Returning from GitHub repeated approval or falsely confirmed repository access")
 	}
 	// The return is only a hint (a request for approval or a reopened link
 	// also lands here), so repository selection stays one click away.
 	if body := result.Body.String(); !strings.Contains(body, `id="return-to-github" href="https://github.com/apps/mar-test/installations/new"`) || strings.Contains(body, `name="manifest"`) {
 		t.Fatal("Returning from GitHub hid the way back to repository selection")
+	}
+	running = "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:bootstrap-renewal"
+	result = httptest.NewRecorder()
+	h.ServeHTTP(result, returned)
+	if strings.Contains(result.Body.String(), "Verifying repository access.") {
+		t.Fatal("A setup-link renewal was presented as GitHub verification")
 	}
 	// Setup authorization lets an expired request resume the App it saved.
 	expired := req
@@ -423,6 +450,18 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	}
 	delete(p.values, path(state, "complete"))
 	delete(p.values, path(state, "ready"))
+	workflowStatus = "SUCCEEDED"
+	if w := click(state, form); w.Code != 410 || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), ">Resume GitHub setup</button>") || !strings.Contains(w.Body.String(), "A GitHub callback that already started can still finish") {
+		t.Fatalf("Clicking from an expired tab did not show the wait and refresh path: HTTP %d", w.Code)
+	}
+	afterGrace := expired
+	afterGrace.ExpiresAt = now.Add(-expiredAttemptGrace - time.Minute)
+	afterGraceRaw, _ := json.Marshal(afterGrace)
+	p.values[path(state, "request")] = string(afterGraceRaw)
+	if w := request("GET"); w.Code != 410 || !strings.Contains(w.Body.String(), ">Resume GitHub setup</button>") {
+		t.Fatalf("Resume stayed unavailable after the callback grace period: HTTP %d", w.Code)
+	}
+	workflowStatus = "RUNNING"
 	// Without a saved App, expiry and binding mismatches are definitive and
 	// never offer App creation or an endless retry.
 	for _, tc := range []struct {
@@ -446,7 +485,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 		p.values[path(state, "request")] = string(invalid)
 		w := request("GET")
 		body := w.Body.String()
-		if w.Code != tc.status || strings.Contains(body, `action="https://github.com/`) || !strings.Contains(body, "Setup needs attention") || strings.Contains(body, "Retry shortly") {
+		if w.Code != tc.status || strings.Contains(body, `action="/setup/create-app`) || !strings.Contains(body, "Setup needs attention") || strings.Contains(body, "Retry shortly") {
 			t.Fatalf("Expired or misbound request: %d, want %d without App creation or retry", w.Code, tc.status)
 		}
 		// The workflow is still RUNNING, but automatic checks cannot change
@@ -528,7 +567,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 		t.Fatalf("Support reference and log do not correlate, or setup logs exposed private authorization: %s", &logs)
 	}
 
-	if !strings.Contains(connected, `href="/">Continue →`) || strings.Contains(connected, "Install GitHub App") {
+	if !strings.Contains(connected, `href="/">Continue →`) || strings.Contains(connected, "Create GitHub App") {
 		t.Fatal("Connected installation did not offer the workspace")
 	}
 
@@ -922,7 +961,7 @@ func TestBrowserSetupStepsFollowReportedWork(t *testing.T) {
 			reject: []string{"Prepare AWS<small>Complete"}},
 		{name: "GitHub retry running after a failure", phase: "failed", status: "RUNNING", execution: reported, running: later, authorized: true, selected: true,
 			want:   []string{"Preparing GitHub App setup.", "Step 2 of 3 · Connect GitHub", `data-poll="true"`},
-			reject: []string{"Setup needs attention", "Resume GitHub setup", "Install GitHub App →", "Installation stopped."}},
+			reject: []string{"Setup needs attention", "Resume GitHub setup", "Create GitHub App →", "Installation stopped."}},
 		{name: "failing run still shutting down", phase: "failed", status: "RUNNING", execution: reported, running: reported, authorized: true, selected: true,
 			want:   []string{"Setup needs attention", "Installation stopped.", "Waiting for AWS to finish stopping this run", `data-poll="true"`},
 			reject: []string{"Preparing GitHub App setup.", "retrying"}},

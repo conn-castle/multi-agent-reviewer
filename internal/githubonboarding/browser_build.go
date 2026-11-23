@@ -47,6 +47,11 @@ func describeBuild(ctx context.Context, client BrowserBuilds, id string) (*sfn.D
 	return result, nil
 }
 
+func validBuildRecord(saved *management.InstallationBuild, machine, release, phase string) bool {
+	return saved != nil && saved.Release == release && saved.Phase == phase && len(saved.Request) == 64 &&
+		saved.ID == strings.Replace(machine, ":stateMachine:", ":execution:", 1)+":"+phase+"-"+saved.Request
+}
+
 // A conditional record and a named Standard execution preserve retries across
 // process crashes and uncertain responses. Native workflow identity outlives
 // CodeBuild's short idempotency window; no timer guesses a new build is safe.
@@ -66,7 +71,7 @@ func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, 
 	}
 	if !missing {
 		saved := current.InstallationBuild
-		if saved == nil || saved.Release != release || saved.Phase != phase || len(saved.Request) != 64 || saved.ID != strings.Replace(machine, ":stateMachine:", ":execution:", 1)+":"+phase+"-"+saved.Request {
+		if !validBuildRecord(saved, machine, release, phase) {
 			return fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
 		}
 		execution, err := describeBuild(ctx, client, saved.ID)
@@ -78,7 +83,19 @@ func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, 
 			return awsFailure(ctx, "setup_workflow_unavailable", "StepFunctions", "DescribeExecution", "installation phase", err, "Installation execution could not be checked (%s)")
 		}
 		switch execution.Status {
-		case types.ExecutionStatusRunning, types.ExecutionStatusSucceeded:
+		case types.ExecutionStatusSucceeded:
+			if phase == "github" {
+				var progress BrowserProgress
+				err := ReadSetup(ctx, p, "progress", &progress)
+				if err != nil && !errors.Is(err, management.ErrMissing) {
+					return err
+				}
+				if progress.Release == release && progress.Execution == saved.ID && awaitingGitHubApproval(progress.Phase) {
+					break // The completed run deliberately stopped at an approval checkpoint.
+				}
+			}
+			fallthrough
+		case types.ExecutionStatusRunning:
 			slog.InfoContext(ctx, "browser_setup_workflow_started", "phase", phase, "execution_arn", saved.ID, "reused", true, "workflow_status", string(execution.Status))
 			return nil
 		case types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
@@ -97,6 +114,18 @@ func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, 
 		err = store.Create(ctx, key, phase, next)
 	} else {
 		err = store.Replace(ctx, key, phase, current, next)
+	}
+	if errors.Is(err, management.ErrExists) {
+		// Another tab saved the next execution first. Submit that same name
+		// and input, which Step Functions reuses while the execution runs.
+		winner, readErr := store.Get(ctx, key, phase)
+		if readErr != nil {
+			return fail("setup_build_busy", "Another installation start is being recorded. Refresh and retry this same step", readErr)
+		}
+		if !validBuildRecord(winner.InstallationBuild, machine, release, phase) {
+			return fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
+		}
+		return submitBuild(ctx, client, machine, winner)
 	}
 	if err != nil {
 		return fail("setup_build_busy", "Another installation start is being recorded. Refresh and retry this same step", err)

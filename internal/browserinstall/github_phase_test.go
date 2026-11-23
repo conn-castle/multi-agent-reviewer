@@ -109,6 +109,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 	}
 	var mu sync.Mutex
 	phase := "bootstrap"
+	appConfigured := true
 	stackReads := 0
 	sourceDrift := false
 	completionMode := ""
@@ -191,6 +192,10 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 				output += `<member><OutputKey>InstallPhase</OutputKey><OutputValue>` + phase + `</OutputValue></member>`
 			}
 			response := fmt.Sprintf(`<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>GitHubAppId</ParameterKey><ParameterValue>123</ParameterValue></member><member><ParameterKey>GitHubInstallationId</ParameterKey><ParameterValue>456</ParameterValue></member></Parameters><Outputs>%s<member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://dashboard.example/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, release, output)
+			if !appConfigured {
+				response = strings.ReplaceAll(response, "<ParameterValue>123</ParameterValue>", "<ParameterValue>0</ParameterValue>")
+				response = strings.ReplaceAll(response, "<ParameterValue>456</ParameterValue>", "<ParameterValue>0</ParameterValue>")
+			}
 			if completionMode != "" {
 				completionReads++
 				if completionReads < 4 {
@@ -245,6 +250,31 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 		return original.RoundTrip(r)
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
+	if !lifecycleEnabled {
+		mu.Lock()
+		appConfigured = false
+		credentials := make(map[string]string)
+		for _, name := range []string{githubonboarding.PrivateKeyParameter, githubonboarding.WebhookSecretParameter, management.ConfigParameter} {
+			credentials[name] = values[name]
+			delete(values, name)
+		}
+		mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := Run(ctx, Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "github", CacheBucket: "control-cache"})
+		cancel()
+		mu.Lock()
+		var progress githubonboarding.BrowserProgress
+		decodeErr := json.Unmarshal([]byte(values[githubonboarding.SetupPrefix+"progress"]), &progress)
+		connected := values[githubonboarding.SetupPrefix+"github-connected"]
+		appConfigured = true
+		for name, value := range credentials {
+			values[name] = value
+		}
+		mu.Unlock()
+		if err != nil || decodeErr != nil || progress.Phase != string(githubonboarding.AwaitingAppApproval) || connected != "" {
+			t.Fatalf("worker must exit successfully at App approval: phase=%s connected=%t errors=%v/%v", progress.Phase, connected != "", err, decodeErr)
+		}
+	}
 	phases := []string{"bootstrap", ""}
 	if lifecycleEnabled {
 		phases = []string{"bootstrap", "join-stable", "join-ManagementUrl", "join-WebhookUrl", "join-ManagementAuthTable", "join-ready-drift", "complete", "history", "held", "drift"}
@@ -394,8 +424,8 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !lifecycleEnabled && stackReads != 2 {
-		t.Fatalf("expected native bootstrap and completed retry reads, got %d", stackReads)
+	if !lifecycleEnabled && stackReads != 3 {
+		t.Fatalf("expected App preparation, native bootstrap and completed retry reads, got %d", stackReads)
 	}
 	if values[githubonboarding.PrivateKeyParameter] != privateKey {
 		t.Fatal("retry overwrote existing GitHub credentials")

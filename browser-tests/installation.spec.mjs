@@ -10,6 +10,7 @@ let server,
   script,
   styles,
   stoppedLocation,
+  createAppLocation,
   currentView = "initial",
   failReads = false,
   dashboardServed = false,
@@ -55,6 +56,12 @@ test.beforeAll(async () => {
     "final-complete",
     "unavailable",
     "failed",
+    "awaiting-app",
+    "app-approved",
+    "awaiting-repositories",
+    "repositories-returned",
+    "repositories-not-approved",
+    "verifying-repositories",
     "github-waiting",
     "github-ready",
     "github-unavailable",
@@ -63,6 +70,10 @@ test.beforeAll(async () => {
     views[name] = readFileSync(join(dir, "browser-setup-" + name + ".html"));
   stoppedLocation = readFileSync(
     join(dir, "browser-setup-github-stopped.location"),
+    "utf8",
+  );
+  createAppLocation = readFileSync(
+    join(dir, "browser-setup-create-app.location"),
     "utf8",
   );
   script = readFileSync(join(dir, "browser-setup.js"));
@@ -95,6 +106,11 @@ test.beforeAll(async () => {
       return;
     }
     if (request.method === "POST") {
+      if (request.url.startsWith("/setup/create-app?")) {
+        response.writeHead(307, { ...headers, Location: createAppLocation });
+        response.end();
+        return;
+      }
       submittedOrigin = request.headers.origin;
       response.writeHead(200, { "Content-Type": "text/html" });
       response.end(views.found);
@@ -303,34 +319,42 @@ for (const width of [1280, 390])
         .click();
       // GitHub and both callbacks stay in this installation tab.
       const install = page.getByRole("button", {
-        name: "Install GitHub App →",
+        name: "Create GitHub App →",
         exact: true,
       });
-      const githubForm = page.locator('form[action^="https://github.com/"]');
+      const githubForm = page.locator('form[action^="/setup/create-app?"]');
       await expect(githubForm).not.toHaveAttribute("target");
       await expect(githubForm).toHaveAttribute("method", "post");
+      await expect(install).toBeInViewport();
       // The status update keeps focus on its refresh control.
       await expect(page.locator("#refresh-status")).toBeFocused();
-      let submittedManifest;
-      await page
-        .context()
-        .route(
-          "https://github.com/organizations/example-org/settings/apps/new?**",
-          async (route) => {
-            submittedManifest = JSON.parse(
-              new URLSearchParams(route.request().postData()).get("manifest"),
-            );
-            expect(route.request().method()).toBe("POST");
-            await route.fulfill({
-              contentType: "text/html",
-              body: "<h1>GitHub approval captured</h1>",
-            });
-          },
-        );
+      // Playwright routing only intercepts the first request in a redirect
+      // chain. Capture the redirected POST in Chromium before it leaves.
+      const session = await page.context().newCDPSession(page);
+      await session.send("Fetch.enable", {
+        patterns: [{ urlPattern: "https://github.com/organizations/example-org/settings/apps/new?*" }],
+      });
+      const githubRequest = new Promise((resolve) => {
+        session.once("Fetch.requestPaused", async ({ requestId, request }) => {
+          await session.send("Fetch.fulfillRequest", {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: "Content-Type", value: "text/html" }],
+            body: Buffer.from("<h1>GitHub approval captured</h1>").toString("base64"),
+          });
+          resolve(request);
+        });
+      });
       await install.click();
       await expect(
         page.getByRole("heading", { name: "GitHub approval captured" }),
       ).toBeVisible();
+      const submitted = await githubRequest;
+      expect(submitted.method).toBe("POST");
+      const submittedManifest = JSON.parse(
+        new URLSearchParams(submitted.postData).get("manifest"),
+      );
+      await session.detach();
       expect(new URL(page.url()).hostname).toBe("github.com");
       expect(submittedManifest.redirect_url).toBe(
         "https://customer.example/github/manifest/callback",
@@ -552,13 +576,13 @@ test("automatic checks survive a transient failure and announce real step change
   // announcer outside <main> speaks it once and the title follows.
   currentView = "ready";
   const ready = page.getByRole("heading", {
-    name: "Install your GitHub App.",
+    name: "Create your GitHub App.",
     exact: true,
   });
   await expect(ready).toBeVisible({ timeout: 10000 });
-  await expect(announcement).toHaveText("Install your GitHub App.");
+  await expect(announcement).toHaveText("Create your GitHub App.");
   await expect(page).toHaveTitle(
-    /^Install your GitHub App\. · MAR installation$/,
+    /^Create your GitHub App\. · MAR installation$/,
   );
   await expect(page.locator("body")).toBeFocused();
   currentView = "initial";
@@ -573,7 +597,7 @@ test("a definitive answer on an automatic check replaces the view and stops chec
   await page.goto(`${origin}/setup`);
   await expect(
     page.getByRole("heading", {
-      name: "Install your GitHub App.",
+      name: "Create your GitHub App.",
       exact: true,
     }),
   ).toBeVisible();
@@ -604,6 +628,97 @@ test("a definitive answer on an automatic check replaces the view and stops chec
   await expect(
     page.getByRole("link", { name: "↻ Refresh status", exact: true }),
   ).toBeVisible();
+  currentView = "initial";
+});
+
+test("confirming the account reveals the next required action in a short mobile viewport", async ({ page }) => {
+  currentView = "initial";
+  failReads = dashboardServed = false;
+  await page.setViewportSize({ width: 390, height: 500 });
+  await page.clock.install();
+  await page.goto(`${origin}/setup`);
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(page.getByText(/Stay on this page for the Create GitHub App button/)).toBeVisible();
+  await page.route("**/setup/owner", (route) => {
+    currentView = "preparing";
+    return route.fulfill({ contentType: "text/html", body: views.preparing });
+  });
+  await page.getByRole("button", { name: "Use this account", exact: true }).click();
+  const status = page.getByRole("heading", { name: "Preparing GitHub App setup." });
+  await expect(status).toBeFocused();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  currentView = "awaiting-app";
+  await page.clock.fastForward(5001);
+  await expect(page.getByText(/MAR is waiting for you to approve App creation/)).toBeVisible();
+  const githubStep = page.getByRole("list", { name: "Installation progress" }).getByRole("listitem").filter({ hasText: "Connect GitHub" });
+  await expect(githubStep.getByText("Action required")).toBeVisible();
+  await expect(githubStep).not.toHaveClass(/\bdone\b/);
+  await expect(page.getByRole("button", { name: "Create GitHub App →", exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole("heading", { name: "Create your GitHub App." })).toBeFocused();
+  await expect(page).toHaveURL(`${origin}/setup`);
+});
+
+test("GitHub approvals can wait without an AWS build and resume from saved progress", async ({ page }) => {
+  currentView = "awaiting-app";
+  failReads = dashboardServed = false;
+  await page.clock.install();
+  await page.goto(`${origin}/setup`);
+
+  const createApp = page.getByRole("button", { name: "Create GitHub App →", exact: true });
+  await expect(createApp).toBeVisible();
+  await page.clock.fastForward(21 * 60 * 1000);
+  await expect(createApp).toBeVisible();
+  await expect(page.getByRole("button", { name: "Resume GitHub setup" })).toHaveCount(0);
+
+  const submissions = [];
+  await page.route("**/setup/owner*", (route) => {
+    if (submissions.length)
+      expect(new URL(route.request().url()).searchParams.get("github")).toBe("returned");
+    submissions.push(route.request().postData());
+    const response = [views.preparing, views["repositories-not-approved"], views.connected][submissions.length - 1];
+    return route.fulfill({ contentType: "text/html", body: response });
+  });
+  currentView = "app-approved";
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Preparing GitHub App setup." })).toBeVisible();
+  expect(submissions).toEqual(["retry=yes"]);
+
+  currentView = "awaiting-repositories";
+  await page.clock.fastForward(5001);
+  await expect(page.getByRole("heading", { name: "Choose repositories on GitHub." })).toBeVisible();
+  await page.clock.fastForward(21 * 60 * 1000);
+  const chooseRepositories = page.getByRole("link", { name: "Choose repositories on GitHub →", exact: true });
+  await expect(chooseRepositories).toHaveAttribute("href", "https://github.com/apps/mar-test/installations/new");
+  await expect(page.getByRole("link", { name: "Add an App icon (optional)", exact: true })).toHaveAttribute("href", "/setup/icon");
+  await expect(page.getByRole("button", { name: "Verify repository access", exact: true })).toBeHidden();
+
+  await page.route("https://github.com/apps/mar-test/installations/new", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `<a href="${origin}/setup?github=returned">Approve repository access</a>`,
+  }));
+  currentView = "repositories-returned";
+  await chooseRepositories.click();
+  await page.getByRole("link", { name: "Approve repository access", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Verify repository access." })).toBeVisible();
+  expect(submissions).toEqual(["retry=yes"]);
+  const verify = page.getByRole("button", { name: "Verify repository access", exact: true });
+  await expect(page.locator("#refresh-status")).toHaveAttribute("href", "/setup?github=returned");
+  await verify.click();
+  await expect(verify).toBeEnabled();
+  await expect(page.getByText("GitHub hasn’t granted repository access to the selected account yet. Verify again after approval.")).toBeVisible();
+  await expect(page).toHaveURL(`${origin}/setup?github=returned`);
+  await page.reload();
+  await expect(verify).toBeVisible();
+
+  currentView = "verifying-repositories";
+  await page.goto(`${origin}/setup`);
+  await expect(page.getByRole("heading", { name: "Verifying repository access." })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Continue GitHub setup →" })).toHaveCount(0);
+  currentView = "repositories-returned";
+  await page.goto(`${origin}/setup?github=returned`);
+  await verify.click();
+  await expect(page.getByRole("heading", { name: "GitHub is connected." })).toBeVisible();
+  expect(submissions).toEqual(["retry=yes", "retry=yes&verify=repositories", "retry=yes&verify=repositories"]);
   currentView = "initial";
 });
 
@@ -799,7 +914,7 @@ test("automatic checks keep focus on the same control or move it to the new step
   await help.evaluate((element) => element.blur());
   currentView = "ready";
   await page.locator("#refresh-status").dispatchEvent("click");
-  const ready = page.getByRole("heading", { name: "Install your GitHub App.", exact: true });
+  const ready = page.getByRole("heading", { name: "Create your GitHub App.", exact: true });
   await expect(ready).toBeFocused();
   // A later automatic change moves that focus to the next heading.
   currentView = "request-mismatch";
@@ -878,7 +993,7 @@ test("a stopped AWS worker hands credential waiting to the installation status o
     page.getByRole("button", { name: "Resume GitHub setup", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: /Create GitHub App|Install GitHub App/ }),
+    page.getByRole("button", { name: /Create GitHub App/ }),
   ).toHaveCount(0);
   expect(page.context().pages()).toHaveLength(1);
 });

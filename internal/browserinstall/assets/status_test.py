@@ -274,8 +274,13 @@ class Status(unittest.TestCase):
             self.assertEqual(run("connect_github", 5), 1)
             self.assertEqual(run("failed", 6), 1)
             self.assertEqual(run("connecting_github", 7), 6)
+            self.assertEqual(run("verifying_github_repositories", 8), 6)
+            self.assertEqual(self.vendor.call_args.args[1]["stage"], "github_connecting")
+            for phase in ["awaiting_github_app", "awaiting_github_repositories"]:
+                self.assertEqual(run(phase, 8), 1)
+                self.assertEqual(self.vendor.call_args.args[1]["stage"], "github_connecting")
             # Automatic account linking is active AWS work, not a user wait.
-            self.assertEqual(run("linking_account", 8), 6)
+            self.assertEqual(run("linking_account", 9), 6)
             # A superseded report of a waiting phase keeps sampling for the
             # newest state instead of ending the run on stale data.
             self.vendor.side_effect = [(200, {"accepted": False}, {})] + [(200, {"accepted": True}, {})] * 5

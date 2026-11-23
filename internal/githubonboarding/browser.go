@@ -162,6 +162,8 @@ type browserPage struct {
 	WorkflowMissing, AccessExpired                                   bool
 	ExecutionLink                                                    bool
 	CanChooseOwner                                                   bool
+	ApprovalPending, ContinueGitHub, VerifyRepositories              bool
+	VerifyingRepositories                                            bool
 	Heading, Description, Action, Next, WaitLabel, StepLabel         string
 	Steps                                                            []branding.Step
 	// Estimate shows Finish setup's time-only estimate for the running
@@ -175,6 +177,10 @@ type browserPage struct {
 // githubConnected identifies phases that no longer need setup-link authority.
 func githubConnected(phase string) bool {
 	return phase == "confirm_installation" || phase == "completing" || phase == "linking_account" || phase == "complete"
+}
+
+func awaitingGitHubApproval(phase string) bool {
+	return phase == string(AwaitingAppApproval) || phase == string(AwaitingRepositoryApproval)
 }
 
 // preDashboard lists installer phases before the dashboard endpoints exist.
@@ -198,6 +204,14 @@ func (p *browserPage) view() {
 	retrying := newRun && stopped
 	pendingFinish := p.FinishRequested && newRun && (phase == "confirm_installation" || stopped)
 	p.Attention = (p.ResponseStatus >= 400 && !p.FormError) || p.WorkflowStatus != "" || p.WorkflowMissing || p.AccessExpired || p.Unconfirmed || (stopped && !retrying)
+	p.ApprovalPending = awaitingGitHubApproval(phase) && !p.Attention
+	p.ContinueGitHub = p.ApprovalPending && !p.Active && phase == string(AwaitingAppApproval) && p.GitHub.Waiting
+	p.VerifyRepositories = p.ApprovalPending && !p.Active && phase == string(AwaitingRepositoryApproval) && p.GitHub.InstallURL != ""
+	_, executionName, _ := strings.Cut(p.Running, ":execution:MultiAgentReviewerInstaller:")
+	githubRun := strings.HasPrefix(executionName, "github-")
+	reportedVerification := phase == "verifying_github_repositories" && p.Running != "" && p.Running == p.Progress.Execution
+	p.VerifyingRepositories = !p.Attention && p.Active && p.GitHub.InstallURL != "" &&
+		(reportedVerification || (githubRun && (p.GitHubReturned || phase == string(AwaitingRepositoryApproval) || phase == "verifying_github_repositories")))
 	p.Finished = phase == "complete" && !p.Attention
 	// The final workflow may not have reported completing yet.
 	p.Deploying = !p.Attention && (phase == "completing" || phase == "linking_account" || pendingFinish)
@@ -231,7 +245,7 @@ func (p *browserPage) view() {
 		if !p.Deploying && !p.Attention && !p.FinishRequested {
 			current = 1
 		}
-	case phase == "connect_github" || phase == "connecting_github" || (stopped && p.Selected):
+	case phase == "connect_github" || phase == "connecting_github" || phase == "verifying_github_repositories" || awaitingGitHubApproval(phase) || (stopped && p.Selected):
 		current, done = 1, 1
 	case preDashboard[phase] || (stopped && p.Authorized):
 		current, done = 0, 0
@@ -275,7 +289,7 @@ func (p *browserPage) view() {
 		p.Busy = true
 		p.Heading = "Preparing GitHub App setup."
 		p.Description = "Your choice of @" + p.Owner.Login + " is saved. MAR is retrying the App configuration in your AWS account."
-		p.Action, p.Next = "None.", "An Install GitHub App button appears here. You’ll approve App creation and repository access on GitHub."
+		p.Action, p.Next = "Stay on this page. It updates automatically.", "If MAR still needs App creation approval, choose Create GitHub App when it appears."
 		p.WaitLabel = "Preparing the GitHub App configuration"
 	case preDashboard[phase] && !p.Active:
 		// The last report is before the dashboard and no installer run is
@@ -306,7 +320,7 @@ func (p *browserPage) view() {
 	case !p.Selected && p.Candidate != nil:
 		p.Heading = "Is this the right GitHub account?"
 		p.Description = "Confirm where you want to create and install the GitHub App."
-		p.Action, p.Next = "Check the account below and choose Use this account.", "MAR prepares your GitHub App setup in AWS."
+		p.Action, p.Next = "Check the account below and choose Use this account.", "Stay on this page for the Create GitHub App button. You’ll approve creation on GitHub."
 	case !p.Selected:
 		p.Heading = "Connect your repositories."
 		p.Description = "Choose the personal account or organization whose repositories you want MAR to review."
@@ -321,35 +335,49 @@ func (p *browserPage) view() {
 		p.Heading = "Resume GitHub setup."
 		p.Description = "Your GitHub App is saved in AWS, but setup isn’t running. Resume GitHub setup to finish connecting it; MAR won’t create another App."
 		p.Action, p.Next = "Choose Resume GitHub setup.", "AWS finishes connecting your saved GitHub App."
+	case p.ContinueGitHub:
+		p.Heading = "Your GitHub App was created."
+		p.Description = "MAR saved the App credentials. Continue to verify the App in AWS."
 	case p.GitHub.Waiting:
 		p.Busy = true
 		p.Heading = "Saving your GitHub App."
 		p.Description = "GitHub has created your App. Your AWS installation is saving and verifying its credentials."
-		p.Action, p.Next = "None.", "Once the App is ready, add MAR’s optional icon or skip it, then choose repositories on GitHub."
-	case p.GitHubReturned && p.GitHub.InstallURL != "" && p.Active:
+		p.Action, p.Next = "Stay on this page. It updates automatically.", "When verification finishes, choose which repositories MAR can access."
+	case p.VerifyingRepositories:
 		p.Busy = true
 		p.Heading = "Verifying repository access."
-		p.Description = "You’re back from GitHub. If you approved repository access, AWS is checking it before confirming your connection."
+		p.Description = "AWS is checking which repositories your GitHub App can access."
 		p.Action, p.Next = "None.", "This page confirms when GitHub is connected. Then choose Continue to finish setup."
 		p.WaitLabel = "Checking repository access · Updates every 5 seconds"
+	case p.GitHubReturned && p.VerifyRepositories:
+		p.Heading = "Verify repository access."
+		p.Description = "Choose Verify repository access to continue. If GitHub requested organization approval, come back after it’s granted."
+		if p.Message == RepositoryAccessNotFound {
+			p.Description = p.Message
+		}
+	case p.VerifyRepositories:
+		p.Heading = "Choose repositories on GitHub."
+		p.Description = "Your GitHub App is ready. Open GitHub, select the repositories MAR can review, and approve access. GitHub will bring you back to verify access."
 	case p.GitHub.InstallURL != "":
 		p.Heading = "Your GitHub App is ready."
 		p.Description = "Your private GitHub App is saved in AWS. Next, you can add MAR’s optional icon, then choose the repositories MAR can review."
 		p.Action, p.Next = "Choose Continue GitHub setup.", "Add MAR’s icon or skip it, then choose repositories on GitHub. GitHub brings you back here after approval."
-	case p.Onboarding != "":
-		p.Heading = "Install your GitHub App."
-		p.Description = "MAR is ready to create a private GitHub App for @" + p.Owner.Login + ". You approve App creation and choose its repositories on GitHub."
-		p.Action, p.Next = "Choose Install GitHub App, then approve App creation and repository access on GitHub.", "GitHub brings you back here after approval. MAR verifies the connection automatically."
+	case p.GitHub.Action != "":
+		p.Heading = "Create your GitHub App."
+		p.Description = "MAR is waiting for you to approve App creation on GitHub. Choose Create GitHub App to open the approval page."
 	case p.Active:
 		p.Busy = true
 		p.Heading = "Preparing GitHub App setup."
 		p.Description = "Your choice of @" + p.Owner.Login + " is saved. MAR is preparing the App configuration in your AWS account."
-		p.Action, p.Next = "None.", "An Install GitHub App button appears here. You’ll approve App creation and repository access on GitHub."
+		p.Action, p.Next = "Stay on this page. It updates automatically.", "Choose Create GitHub App when it appears, then approve creation on GitHub."
 		p.WaitLabel = "Preparing the GitHub App configuration"
 	default:
 		p.Heading = "Resume GitHub setup."
 	}
 	p.Steps, p.StepLabel = branding.Steps(current, done), branding.StepLabel(current, done)
+	if current == 1 && done == 1 && !p.Attention && (p.GitHub.Action != "" || p.VerifyRepositories) {
+		p.Steps[current].State = "Action required"
+	}
 	// Finish setup's elapsed time is measured from AWS's start of the running
 	// execution, so reloads keep it and a retry starts over. It is a time
 	// estimate only: AWS completion is shown solely by its report.
@@ -393,6 +421,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	icon := r.URL.Path == "/setup/icon"
+	createApp := r.URL.Path == "/setup/create-app"
 	// Every setup response, including redirects and the icon page, is logged
 	// with the same fields.
 	logResponse := func(status int, githubAction string) {
@@ -441,16 +470,25 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	failed := func(err error) {
 		slog.ErrorContext(r.Context(), "browser_setup_failed", errorAttrs(err)...)
 		p.Message = "Installation state could not be checked. Retry shortly; if it persists, inspect the setup logs in AWS."
+		var typed *Error
+		if errors.As(err, &typed) && typed.Reason == "setup_build_busy" {
+			p.Message = "Another installation start is being recorded. Refresh status and retry this same step."
+		}
 		p.Retry = r.Method == http.MethodGet
 		render(503)
 	}
-	if r.URL.Path != "/setup" && r.URL.Path != "/setup/lookup" && r.URL.Path != "/setup/owner" && r.URL.Path != "/setup/welcome" && !icon {
+	if r.URL.Path != "/setup" && r.URL.Path != "/setup/lookup" && r.URL.Path != "/setup/owner" && r.URL.Path != "/setup/welcome" && !icon && !createApp {
 		http.NotFound(w, r)
 		return
 	}
 	if icon && r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "This address accepts GET requests only.", http.StatusMethodNotAllowed)
+		return
+	}
+	if createApp && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "This address accepts POST requests only.", http.StatusMethodNotAllowed)
 		return
 	}
 	p.ReadOnly = h.Final
@@ -649,11 +687,37 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failed(err)
 		return
 	}
-	if r.Method == "GET" && (r.URL.Path == "/setup" || icon) {
+	if r.Method == http.MethodPost {
+		origin, err := management.LoadOrigin(r.Context(), h.Parameters)
+		if err != nil {
+			failed(err)
+			return
+		}
+		if r.Header.Get("Origin") != origin {
+			p.Message = "Request origin did not match this installation."
+			render(http.StatusForbidden)
+			return
+		}
+		var maxFormBytes int64 = 4096
+		if createApp {
+			maxFormBytes = 16384
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") || r.ParseForm() != nil {
+			p.Message = "Invalid form submission."
+			render(http.StatusBadRequest)
+			return
+		}
+	}
+	if createApp && r.URL.Query().Get("state") != state {
+		http.Redirect(w, r, "/setup", http.StatusSeeOther)
+		return
+	}
+	if createApp || (r.Method == http.MethodGet && (r.URL.Path == "/setup" || icon)) {
 		p.view()
 		if p.Onboarding != "" && p.Selected && !p.WorkspaceReady && !p.Attention && !h.Final {
 			onboarding := Handler{Parameters: h.Parameters, Now: h.Now}
-			if h.Status != nil {
+			if h.Status != nil && !p.ApprovalPending {
 				// Reuse this request's confirmed workflow status instead of
 				// making a second set of AWS reads for the same page.
 				onboarding.Status = func(context.Context) (BuildStatus, error) {
@@ -716,6 +780,19 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				render(status)
 				return
 			}
+			if createApp && p.GitHub.Action != "" {
+				// Revalidate the current request and its manifest at the click.
+				// A 307 preserves the browser's POST to GitHub's manifest form.
+				if len(r.PostForm) != 1 || len(r.PostForm["manifest"]) != 1 || r.PostForm.Get("manifest") != p.GitHub.Manifest {
+					p.GitHub = page{}
+					p.Message = "The GitHub App configuration changed. Refresh status and use the current Create GitHub App button."
+					render(http.StatusConflict)
+					return
+				}
+				logResponse(http.StatusTemporaryRedirect, "create_app")
+				http.Redirect(w, r, p.GitHub.Action, http.StatusTemporaryRedirect)
+				return
+			}
 			if icon && p.GitHub.InstallURL != "" {
 				// Setup authorization resumes the saved App's optional icon
 				// page, with this installation's approved identity.
@@ -724,28 +801,16 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if createApp {
+			http.Redirect(w, r, "/setup", http.StatusSeeOther)
+			return
+		}
 		render(200)
 		return
 	}
 	if r.Method != "POST" {
 		w.Header().Set("Allow", "GET, POST")
 		render(405)
-		return
-	}
-	origin, err := management.LoadOrigin(r.Context(), h.Parameters)
-	if err != nil {
-		failed(err)
-		return
-	}
-	if r.Header.Get("Origin") != origin {
-		p.Message = "Request origin did not match this installation."
-		render(403)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") || r.ParseForm() != nil {
-		p.Message = "Invalid form submission."
-		render(400)
 		return
 	}
 	if !p.Selected && p.Progress.Phase != "connect_github" && p.Progress.Phase != "connecting_github" {
@@ -756,10 +821,14 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Selected {
 		if r.URL.Path == "/setup/owner" && r.PostForm.Get("retry") == "yes" && h.Start != nil {
+			destination := "/setup"
+			if r.PostForm.Get("verify") == "repositories" {
+				destination = "/setup?github=returned"
+			}
 			if p.Active {
 				// A stale page offered Resume; show the running setup instead.
 				slog.InfoContext(r.Context(), "browser_setup_resume_requested", "result", "skipped", "reason", "workflow_running", "phase", p.Progress.Phase)
-				http.Redirect(w, r, "/setup", 303)
+				http.Redirect(w, r, destination, 303)
 				return
 			}
 			slog.InfoContext(r.Context(), "browser_setup_resume_requested", "result", "requested", "phase", p.Progress.Phase)
@@ -767,7 +836,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				failed(err)
 				return
 			}
-			http.Redirect(w, r, "/setup", 303)
+			http.Redirect(w, r, destination, 303)
 			return
 		}
 		p.Message = "The GitHub App owner is already selected. Continue the existing setup rather than replacing it."
@@ -786,6 +855,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.OrganizationName = organization
 	}
 	var candidate management.User
+	var lookupErr error
 	if r.PostForm.Get("kind") == "User" {
 		if !strings.EqualFold(strings.TrimSpace(r.PostForm.Get("owner")), p.Identity.Admin.Login) {
 			p.Message = "For personal installation, select the AWS-approved administrator's GitHub account."
@@ -794,19 +864,19 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		candidate = p.Identity.Admin
 	} else if r.PostForm.Get("kind") == "Organization" {
-		candidate, p.ProfileRecovery, err = h.organization(r.Context(), organization, p.Identity.Release)
+		candidate, p.ProfileRecovery, lookupErr = h.organization(r.Context(), organization, p.Identity.Release)
 	} else {
 		p.Message = "Choose a personal account or an organization."
 		render(400)
 		return
 	}
-	if err != nil {
+	if lookupErr != nil {
 		var gh *management.GitHubError
 		status := 502
-		if errors.As(err, &gh) && !gh.Upstream {
+		if errors.As(lookupErr, &gh) && !gh.Upstream {
 			status = 400
 		}
-		p.Message = err.Error()
+		p.Message = lookupErr.Error()
 		if gh != nil && gh.RetryAfter > 0 && gh.RetryAfter != management.RetryUnrepresentable {
 			p.Message += " Retry no earlier than " + h.now().Add(gh.RetryAfter).UTC().Format(time.RFC3339) + "."
 		}
@@ -829,7 +899,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		render(409)
 		return
 	}
-	if err = WriteSetup(r.Context(), h.Parameters, "selection", Owner{ID: candidate.ID, Login: candidate.Login, Type: candidate.Type}, false); err != nil {
+	if err := WriteSetup(r.Context(), h.Parameters, "selection", Owner{ID: candidate.ID, Login: candidate.Login, Type: candidate.Type}, false); err != nil {
 		failed(err)
 		return
 	}

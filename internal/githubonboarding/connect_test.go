@@ -51,9 +51,13 @@ type connectSSM struct {
 	puts, deletes                []string
 	pageSize                     int
 	afterList                    func()
+	incompleteRead               string
 }
 
 func (s *connectSSM) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if s.incompleteRead != "" && aws.ToString(in.Name) == s.incompleteRead {
+		return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Name: in.Name}}, nil
+	}
 	if code := s.failGet[aws.ToString(in.Name)]; code != "" {
 		return nil, &smithy.GenericAPIError{Code: code, Message: "raw service text"}
 	}
@@ -661,16 +665,38 @@ func (e *connectEnv) wantConnectedAndCleaned(t *testing.T) {
 	}
 }
 
+func TestConnectPausesBeforeAppCreation(t *testing.T) {
+	e := newConnectEnv(t, strings.Repeat("d", 43), time.Hour)
+	err := e.connect(context.Background(), e.now, "admin-user")
+	if err != AwaitingAppApproval || e.params.values[path(e.state, "request")] == "" || e.cfn.update != nil {
+		t.Fatalf("expected a saved App request without connecting the stack: %v", err)
+	}
+}
+
+func TestConnectCanRetryAnIncompleteResultRead(t *testing.T) {
+	e := newConnectEnv(t, strings.Repeat("d", 43), time.Hour)
+	e.storeResult(t)
+	e.params.incompleteRead = path(e.state, "result")
+	wantReason(t, e.connect(context.Background(), e.now, "admin-user"), "result_unreadable")
+	if e.params.values[path(e.state, "failed")] != "" {
+		t.Fatal("an incomplete read permanently failed the saved App")
+	}
+	e.params.incompleteRead = ""
+	if err := e.connect(context.Background(), e.now, "admin-user"); err != AwaitingRepositoryApproval {
+		t.Fatalf("saved App did not resume after its result was readable: %v", err)
+	}
+}
+
 func TestConnectResumesExpiredAttemptAfterCredentialsSecured(t *testing.T) {
 	useFastStackPoll(t)
 	e := newConnectEnv(t, strings.Repeat("d", 43), time.Hour)
 	e.storeResult(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	// The first run secures the credentials, then its local wait for the
-	// GitHub installation ends before the operator installs the App.
-	err := e.connect(ctx, e.now, "admin-user")
-	wantReason(t, err, "local_wait_interrupted")
+	// The first run secures the credentials and leaves repository approval
+	// to the owner. A later run can still resume after the request expires.
+	err := e.connect(context.Background(), e.now, "admin-user")
+	if err != AwaitingRepositoryApproval {
+		t.Fatalf("expected a repository approval checkpoint: %v", err)
+	}
 	if e.params.values[PrivateKeyParameter] == "" || e.params.values[path(e.state, "ready")] != "mar-test" {
 		t.Fatal("first run did not secure credentials")
 	}
@@ -734,10 +760,10 @@ func TestConnectReplacesAndRemovesExpiredAttemptWithoutCredentials(t *testing.T)
 	e := newConnectEnv(t, strings.Repeat("h", 43), time.Hour)
 	e.params.values[path(e.state, "complete")] = "mar-test"
 	logs := captureLogs(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
-	wantReason(t, err, "local_wait_interrupted")
+	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	if err != AwaitingAppApproval {
+		t.Fatalf("expected an App approval checkpoint: %v", err)
+	}
 	puts := e.requestPuts()
 	if len(puts) != 1 || puts[0] == path(e.state, "request") {
 		t.Fatalf("expired attempt without credentials should be replaced: puts=%v", puts)
@@ -762,10 +788,10 @@ func TestConnectExpiredAttemptRemovalFailureDoesNotBlockNewRequest(t *testing.T)
 	e := newConnectEnv(t, strings.Repeat("p", 43), time.Hour)
 	e.params.failDelete = map[string]string{path(e.state, "request"): "ThrottlingException"}
 	logs := captureLogs(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
-	wantReason(t, err, "local_wait_interrupted")
+	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	if err != AwaitingAppApproval {
+		t.Fatalf("expected an App approval checkpoint: %v", err)
+	}
 	if puts := e.requestPuts(); len(puts) != 1 {
 		t.Fatalf("new request not created after a failed removal: %v", puts)
 	}
@@ -780,10 +806,10 @@ func TestConnectExpiredAttemptRemovalFailureDoesNotBlockNewRequest(t *testing.T)
 func TestConnectKeepsUnexpiredUnusableAttempt(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("u", 43), 30*time.Hour)
 	logs := captureLogs(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	err := e.connect(ctx, e.now, "admin-user")
-	wantReason(t, err, "local_wait_interrupted")
+	err := e.connect(context.Background(), e.now, "admin-user")
+	if err != AwaitingAppApproval {
+		t.Fatalf("expected an App approval checkpoint: %v", err)
+	}
 	if _, ok := e.params.values[path(e.state, "request")]; !ok {
 		t.Fatal("unexpired attempt was removed")
 	}
@@ -806,10 +832,10 @@ func TestConnectExpiredRemovalKeepsResultStoredAfterListing(t *testing.T) {
 		e.params.afterList = nil
 		e.params.values[path(e.state, "result")] = string(raw)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	err := e.connect(ctx, e.now.Add(25*time.Hour), "admin-user")
-	wantReason(t, err, "local_wait_interrupted")
+	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	if err != AwaitingAppApproval {
+		t.Fatalf("expected an App approval checkpoint: %v", err)
+	}
 	if e.params.values[path(e.state, "result")] != string(raw) {
 		t.Fatal("result stored after the listing was deleted")
 	}
@@ -843,10 +869,13 @@ func TestConnectKeepsExpiredAttemptsThatMayStillMatter(t *testing.T) {
 				e.params.values[path(e.state, "failed")] = "result-invalid"
 			}
 			logs := captureLogs(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-			defer cancel()
-			err := e.connect(ctx, e.now.Add(test.elapsed), "admin-user")
-			wantReason(t, err, "local_wait_interrupted")
+			err := e.connect(context.Background(), e.now.Add(test.elapsed), "admin-user")
+			if err != AwaitingAppApproval {
+				t.Fatalf("expected an App approval checkpoint: %v", err)
+			}
+			if !test.failed && len(e.requestPuts()) != 0 {
+				t.Fatal("offered a second App while the original callback could still save")
+			}
 			for _, name := range e.params.deletes {
 				if strings.HasPrefix(name, Prefix+e.state) {
 					t.Fatalf("removed %s", name)
@@ -861,6 +890,33 @@ func TestConnectKeepsExpiredAttemptsThatMayStillMatter(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConnectResumesAnExpiredCallbackThatSavesDuringGrace(t *testing.T) {
+	e := newConnectEnv(t, strings.Repeat("d", 43), time.Hour)
+	e.params.afterList = func() { e.storeResult(t) }
+	if err := e.connect(context.Background(), e.now.Add(time.Hour+time.Minute), "admin-user"); err != AwaitingRepositoryApproval {
+		t.Fatalf("GitHub credentials saved by an in-flight callback did not resume: %v", err)
+	}
+	if len(e.requestPuts()) != 0 || e.params.values[path(e.state, "ready")] != "mar-test" {
+		t.Fatal("the installer did not preserve the original App")
+	}
+}
+
+func TestValidRequestResumesWithAnOlderUnclaimedRequestStillInGrace(t *testing.T) {
+	e := newConnectEnv(t, strings.Repeat("d", 43), time.Hour)
+	newer := e.req
+	newer.State = strings.Repeat("n", 43)
+	newer.ExpiresAt = e.now.Add(2 * time.Hour)
+	raw, err := json.Marshal(newer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.params.values[path(newer.State, "request")] = string(raw)
+	got, err := resumeAttempt(context.Background(), e.params, newer.Owner, newer.OwnerType, newer.Admin, e.now.Add(time.Hour+time.Minute))
+	if err != nil || got.State != newer.State {
+		t.Fatalf("the valid request was blocked by an expired unclaimed request: %v", err)
 	}
 }
 
@@ -1283,7 +1339,7 @@ func TestConnectInstallationUsesImmutableOwnerID(t *testing.T) {
 					t.Fatalf("same-ID recovery rejected: %v", err)
 				}
 			} else {
-				if !errors.Is(err, context.DeadlineExceeded) || e.cfn.update != nil {
+				if err != AwaitingRepositoryApproval || e.cfn.update != nil {
 					t.Fatalf("matching handle authorized wrong numeric installation: %v", err)
 				}
 			}

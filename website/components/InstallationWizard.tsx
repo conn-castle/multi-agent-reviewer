@@ -404,18 +404,18 @@ const reported: Record<Exclude<InstallationStage, "needs_attention">, View> = {
     title: "Your MAR dashboard is ready.",
     description:
       "AWS has created your MAR dashboard. Connect GitHub next so MAR can finish configuring the installation.",
-    action: "Choose Continue.",
-    next: "Choose the GitHub account or organization whose repositories MAR will review.",
+    action: "Choose Continue to GitHub setup.",
+    next: "Choose a GitHub account, approve App creation on GitHub, and select the repositories MAR can review.",
   },
   github_connecting: {
     current: 1,
     done: 1,
     busy: false,
-    title: "Connecting GitHub.",
+    title: "GitHub setup.",
     description:
-      "GitHub setup is running on your private setup page in AWS. GitHub credentials stay in your AWS account.",
-    action: "Finish any GitHub prompts on your private setup page.",
-    next: "This page moves on when AWS reports that GitHub is connected.",
+      "Your private setup page shows when AWS is working and when you need to act.",
+    action: "Choose Continue to GitHub setup.",
+    next: "Follow the instructions on that page when it asks for GitHub approval.",
   },
   confirm_installation: {
     current: 1,
@@ -721,6 +721,19 @@ function LaunchedJourney({
   if (completeWithDashboard)
     view = { ...view, action: "Continue to your workspace." };
   const handoff = !error && !status.stale && handoffStages.includes(stage);
+  if (handoff && !ready) {
+    view = {
+      ...view,
+      action:
+        invalid || lapsed || late || !launch
+          ? "Open the setup stack in AWS and choose ContinueSetup from Outputs."
+          : "Stay on this page while it looks for your private setup link.",
+      next:
+        stage === "confirm_installation"
+          ? "Sign in with your approved GitHub account and choose Finish setup in your MAR dashboard."
+          : view.next,
+    };
+  }
   return (
     <Journey view={view}>
       {checked && !error && !progress && handoffURL && (
@@ -854,7 +867,11 @@ function LaunchedJourney({
             }
             onClick={open}
           >
-            {opening ? "Opening AWS…" : "Continue →"}
+            {opening
+              ? "Opening AWS…"
+              : stage === "confirm_installation"
+                ? "Continue →"
+                : "Continue to GitHub setup →"}
           </button>
           {ready && !opening && (
             <p className="quiet-note">

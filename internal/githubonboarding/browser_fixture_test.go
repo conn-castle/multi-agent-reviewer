@@ -6,14 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 func TestWriteBrowserSetupFixture(t *testing.T) {
@@ -35,6 +37,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		}
 		identity.Account, identity.Region, identity.Admin = selected.Account, selected.Region, management.User{ID: selected.AdminID, Login: selected.Administrator, Type: "User"}
 	}
+	t.Setenv("AWS_REGION", identity.Region)
 	selectedOwner := Owner{ID: 42, Login: "example-org", Type: "Organization"}
 	if os.Getenv("MAR_BROWSER_FIXTURE_IDENTITY") != "" {
 		selectedOwner = Owner{ID: identity.Admin.ID, Login: identity.Admin.Login, Type: "User"}
@@ -122,6 +125,71 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Render each approval checkpoint with no active AWS build.
+	delete(p.values, SetupPrefix+"complete")
+	state := strings.Repeat("a", 43)
+	for _, name := range []string{"awaiting-app", "app-approved", "awaiting-repositories", "repositories-returned", "repositories-not-approved", "verifying-repositories"} {
+		approvalHandler := h
+		approvalHandler.Status = func(context.Context) (BuildStatus, error) { return BuildStatus{State: "SUCCEEDED"}, nil }
+		phase := AwaitingAppApproval
+		if name != "awaiting-app" {
+			p.values[path(state, "complete")] = "mar-test"
+		}
+		if name == "awaiting-repositories" || name == "repositories-returned" || name == "repositories-not-approved" || name == "verifying-repositories" {
+			phase = AwaitingRepositoryApproval
+			p.values[path(state, "ready")] = "mar-test"
+		}
+		progress := BrowserProgress{Phase: string(phase), Release: identity.Release}
+		if name == "repositories-not-approved" {
+			progress.Message = RepositoryAccessNotFound
+		}
+		if err := WriteSetup(context.Background(), p, "progress", progress, true); err != nil {
+			t.Fatal(err)
+		}
+		approvalRequest := req
+		if name == "repositories-returned" || name == "repositories-not-approved" {
+			approvalRequest = httptest.NewRequest("GET", "https://customer.example/setup?github=returned", nil)
+			approvalRequest.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		}
+		if name == "verifying-repositories" {
+			approvalHandler.Status = func(context.Context) (BuildStatus, error) {
+				return BuildStatus{State: "RUNNING", Running: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-verify"}, nil
+			}
+		}
+		approval := httptest.NewRecorder()
+		approvalHandler.ServeHTTP(approval, approvalRequest)
+		if approval.Code != http.StatusOK {
+			t.Fatalf("approval checkpoint %s: HTTP %d", name, approval.Code)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "browser-setup-"+name+".html"), approval.Body.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if name == "awaiting-app" {
+			request, err := (Handler{Parameters: p}).loadRequest(context.Background(), state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest, err := json.Marshal(request.manifest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			form := url.Values{"manifest": {string(manifest)}}
+			handoff := httptest.NewRequest("POST", "https://customer.example/setup/create-app?state="+state, strings.NewReader(form.Encode()))
+			handoff.Header.Set("Origin", "https://customer.example")
+			handoff.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			handoff.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+			response := httptest.NewRecorder()
+			approvalHandler.ServeHTTP(response, handoff)
+			if response.Code != http.StatusTemporaryRedirect {
+				t.Fatalf("GitHub App handoff: HTTP %d", response.Code)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "browser-setup-create-app.location"), []byte(response.Header().Get("Location")), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	delete(p.values, path(state, "complete"))
+	delete(p.values, path(state, "ready"))
 	// A request that no longer matches the approved installation is a
 	// definitive answer while the workflow still runs.
 	{
@@ -196,8 +264,9 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 	}
 	// A stopped GitHub step offers Resume beside Refresh status.
 	delete(p.values, SetupPrefix+"complete")
-	_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "failed", Release: strings.Repeat("a", 64), Message: "Installation stopped."}, true)
 	h.Status = func(context.Context) (BuildStatus, error) { return BuildStatus{State: "FAILED"}, nil }
+	const failureReason = "github_connection_failed"
+	_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "failed", Reason: failureReason, Release: strings.Repeat("a", 64), Message: SetupFailureMessage(failureReason)}, true)
 	stopped := httptest.NewRecorder()
 	h.ServeHTTP(stopped, req)
 	if err := os.WriteFile(filepath.Join(dir, "browser-setup-failed.html"), stopped.Body.Bytes(), 0600); err != nil {

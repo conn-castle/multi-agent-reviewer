@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -88,16 +89,13 @@ func TestSetupRendersExactNoScriptManifest(t *testing.T) {
 	h, p, _, state, req := fixture(t)
 	w := browserCreationPage(t, h, p, req)
 	body := w.Body.String()
-	if w.Code != 200 || !strings.Contains(body, "https://github.com/organizations/conn-castle/settings/apps/new") {
+	if w.Code != 200 || !strings.Contains(body, `action="/setup/create-app?state=`+state+`"`) {
 		t.Fatalf("unexpected setup: %d %s", w.Code, body)
 	}
 	for _, want := range []string{"github/manifest/callback", "github/install/callback", "auth/callback", "pull_request", "check_run", "checks", "webhook.example"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("manifest missing %q", want)
 		}
-	}
-	if !strings.Contains(body, "settings/apps/new?state="+state) {
-		t.Fatal("CSRF state missing from GitHub action URL")
 	}
 	manifest, _ := json.Marshal(req.manifest())
 	if strings.Contains(string(manifest), "client_secret") || strings.Contains(string(manifest), "pem") {
@@ -118,8 +116,17 @@ func TestPersonalManifestUsesDocumentedStateAction(t *testing.T) {
 	req.Owner, req.OwnerType = "nicholasjconn", "User"
 	raw, _ := json.Marshal(req)
 	p.values[path(state, "request")] = string(raw)
-	w := browserCreationPage(t, h, p, req)
-	if !strings.Contains(w.Body.String(), "https://github.com/settings/apps/new?state="+state) {
+	browserCreationPage(t, h, p, req)
+	p.values[management.OutputsParameter] = `{"url":"https://management.example"}`
+	manifest, _ := json.Marshal(req.manifest())
+	form := url.Values{"manifest": {string(manifest)}}
+	r := httptest.NewRequest("POST", "https://management.example/setup/create-app?state="+state, strings.NewReader(form.Encode()))
+	r.Header.Set("Origin", "https://management.example")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.AddCookie(&http.Cookie{Name: setupCookie, Value: strings.Repeat("s", 43)})
+	w := httptest.NewRecorder()
+	BrowserSetup{Parameters: &connectSSM{values: p.values}, Now: h.Now}.ServeHTTP(w, r)
+	if w.Code != http.StatusTemporaryRedirect || w.Header().Get("Location") != "https://github.com/settings/apps/new?state="+state {
 		t.Fatal("personal action or CSRF state missing")
 	}
 }
@@ -177,6 +184,25 @@ func TestBrowserApprovalOffersOptionalIconOnlyAfterCredentialsAreReady(t *testin
 	if w.Code != 303 || continuation != "/github/setup?state="+state || convert.calls != 1 {
 		t.Fatal("GitHub creation did not preserve the browser continuation")
 	}
+	if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: string(AwaitingAppApproval)}, true); err != nil {
+		t.Fatal(err)
+	}
+	h.Status = func(context.Context) (BuildStatus, error) {
+		t.Fatal("the approval return should work without a running build")
+		return BuildStatus{}, nil
+	}
+	if w = get(continuation); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/setup" {
+		t.Fatal("the approval return did not continue from the saved checkpoint")
+	}
+	if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: string(AwaitingRepositoryApproval)}, true); err != nil {
+		t.Fatal(err)
+	}
+	p.values[path(state, "ready")] = "mar-test"
+	if w = get(continuation); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "https://github.com/apps/mar-test/installations/new") {
+		t.Fatal("saved state link lost repository selection in a browser without the setup cookie")
+	}
+	delete(p.values, path(state, "ready"))
+	h.Status = nil
 	w = get(continuation)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `data-poll="true"`) || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), "Create GitHub App") {
 		t.Fatal("Browser continued before AWS secured credentials or offered duplicate creation")

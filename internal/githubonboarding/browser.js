@@ -9,6 +9,8 @@
   let queued;
   let reading;
   let timer;
+  let startedSavedApp = false;
+  let shownGitHubAction;
   const waitingSince = Date.now();
   const statusPath = () => {
     const main = document.querySelector("main");
@@ -65,8 +67,31 @@
     bar.firstElementChild.style.width = `${ratio * 100}%`;
     bar.hidden = false;
   }
+  function revealGitHubAction() {
+    const control = document.querySelector("[data-github-action]");
+    if (!control) {
+      shownGitHubAction = undefined;
+      return;
+    }
+    const action = control.dataset.githubAction;
+    if (action === shownGitHubAction || document.visibilityState !== "visible") return;
+    shownGitHubAction = action;
+    const { top, bottom } = control.getBoundingClientRect();
+    if (top < 0 || bottom > window.innerHeight) {
+      control.scrollIntoView({ block: "center", behavior: "instant" });
+    }
+  }
   const schedule = () => {
     clearTimeout(timer);
+    revealGitHubAction();
+    // This form is offered only after GitHub returned App credentials. Keep
+    // it actionable if the automatic submission fails or JavaScript is off.
+    const savedApp = document.querySelector("form[data-continue-github]");
+    if (savedApp && !startedSavedApp) {
+      startedSavedApp = true;
+      void update(savedApp.getAttribute("action"), savedApp);
+      return;
+    }
     if (document.querySelector("main")?.dataset.poll === "true")
       timer = setTimeout(() => update(statusPath(), undefined, true), 5000);
     const longWait = document.getElementById("long-wait");
@@ -244,7 +269,7 @@
       // Continue from this response's clock before the next paint.
       if (nextEstimate) sampleClock(nextEstimate);
       showEstimate();
-      if (form) history.replaceState(null, "", "/setup");
+      if (form) history.replaceState(null, "", statusPath());
       document.title = doc.title;
       // The announcer sits outside <main>, so it survives replacement; it
       // speaks step changes only, never routine checks.
@@ -333,6 +358,7 @@
     void update(statusPath());
   });
   document.addEventListener("visibilitychange", () => {
+    revealGitHubAction();
     if (
       document.visibilityState === "visible" &&
       document.querySelector("main")?.dataset.poll === "true"

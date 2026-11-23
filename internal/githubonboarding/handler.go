@@ -163,9 +163,28 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch route {
 	case "/github/setup":
+		repositoryBridge := false
+		if h.Status != nil {
+			var progress BrowserProgress
+			if err := ReadSetup(r.Context(), h.Parameters, "progress", &progress); err != nil && !errors.Is(err, management.ErrMissing) {
+				h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, err, unavailable)
+				return
+			}
+			if awaitingGitHubApproval(progress.Phase) {
+				// No build needs to be running at an approval checkpoint. The
+				// authorized setup page presents the next action. A saved
+				// state link can still open GitHub repository selection.
+				repositoryBridge = progress.Phase == string(AwaitingRepositoryApproval) && branding.InstallationFrom(r.Context()).Account == ""
+				if !repositoryBridge {
+					http.Redirect(w, r, "/setup", http.StatusSeeOther)
+					return
+				}
+				h.Status = nil
+			}
+		}
 		view, status, offerErr := h.offer(r.Context(), req)
 		view.State = state
-		if status < 500 && view.InstallURL == "" && !view.Waiting {
+		if status < 500 && view.InstallURL == "" && (!view.Waiting || repositoryBridge) {
 			// This page only bridges saved credentials to GitHub's
 			// installation. App creation and every stopped, failed or
 			// finished outcome belong to the authorized installation status,
@@ -256,16 +275,19 @@ func (h Handler) offer(ctx context.Context, req Request) (page, int, error) {
 	// passed its validity check just before expiry can still save its claimed
 	// conversion, so a claim stays in progress for the same grace Connect
 	// gives such a callback. After that it can never be saved.
-	expired := !req.valid(h.now())
-	if claim != "" && !h.now().After(req.ExpiresAt.Add(expiredAttemptGrace)) {
-		expired = false
-	}
-	if expired {
+	now := h.now()
+	if !req.valid(now) {
 		message := "This GitHub setup request expired before GitHub created an App. Resume GitHub setup to start a new request."
-		if claim != "" {
+		waitingForCallback := req.inExpiryGrace(now)
+		if waitingForCallback {
+			message = "This GitHub setup request expired. A GitHub callback that already started can still finish saving the App. Refresh status to check for the saved App. You can start a new request with Resume GitHub setup after " + req.ExpiresAt.Add(expiredAttemptGrace).UTC().Format("15:04 UTC") + "."
+			if claim != "" {
+				return page{Title: "Continue the existing GitHub App", Message: "App creation was already started. " + message, WaitingForCallback: true}, 409, nil
+			}
+		} else if claim != "" {
 			message = "This GitHub setup request expired while GitHub was creating an App, so MAR can’t save that App. If GitHub created one, don’t create another yet: delete that unused App in your GitHub settings, then resume GitHub setup."
 		}
-		return page{Title: "GitHub setup request expired", Message: message}, 410, fail("request_expired", "onboarding request expired before its App was saved", nil)
+		return page{Title: "GitHub setup request expired", Message: message, WaitingForCallback: waitingForCallback}, 410, fail("request_expired", "onboarding request expired before its App was saved", nil)
 	}
 	if claim != "" {
 		message := "App creation was already started. If GitHub’s return page showed an error, go back to it and reload it to retry saving the same App’s credentials. Do not create another App; if that page is unavailable, inspect the existing App and setup state in AWS before recovery."
@@ -443,6 +465,7 @@ type page struct {
 	CheckedAt                                                                   string
 	Title, Message, Owner, State, Manifest, Action, InstallURL, LogoSettingsURL string
 	Waiting                                                                     bool
+	WaitingForCallback                                                          bool
 	Attention                                                                   bool
 	// Saved reports canonical App credentials without an attempt to finish.
 	Saved                     bool
