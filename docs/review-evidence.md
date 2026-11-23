@@ -35,93 +35,42 @@ or outcomes that were never committed; the collector cannot reconstruct them.
 
 Build `cmd/review-index` and run `review-index load --source-dir DIR` with
 `MAR_DATABASE_URL` set to a local PostgreSQL 16 database. Use a working copy
-rooted above `runs/`, `deployments/`, `ecs-stop-reports/` and `ecs-stopped/`.
-The loader preserves the mirror's paths and indexes stored evidence in
-`mar_index` with file provenance. It reads the record formats written by past
-releases as well as the current ones; a fact an older format did not record is
-blank with the reason `not_recorded_in_layout`. The loader refuses symlinks,
-including symlinked components of `--source-dir`. It reports
-unrecognized file keys as `unknown_version` and leaves their contents unread.
-The source directory must contain a `runs/` directory, or the sweep stops, and
-must not change during a load. Three outcomes are facts about stored data. A
-file or directory that does not exist at any lookup is `missing_object`, or is
-simply not listed. An entry of the wrong type (a symlink, a special file, or a
-directory where the layout places a file) is `invalid_record` for its key,
-before any `unknown_version`, and is never read; its type comes from file
-system metadata before and after opening. Content that fails its size, hash or
-decoding costs its dependent facts. Any other operating system error while
-listing, inspecting, opening or reading a file or directory, including
-permission denied, stops the sweep with exit 1. The error names the operation
-and the mirror-relative key of the file or directory that failed (for a listing,
-the directory being listed), and nothing is recorded about any run because of
-it.
+rooted above `runs/`, `deployments/`, `ecs-stop-reports/` and `ecs-stopped/`;
+it must contain `runs/`. The loader only reads the mirror, which must not
+change during a load, and refuses symlinks, including in the path of
+`--source-dir`. It indexes stored evidence in its own `mar_index` schema with
+file provenance, reading the record formats of past releases as well as the
+current ones.
 
-An unavailable fact carries its producer's reason as stored or one of the
-loader's: `missing_object`, `invalid_record`, `hash_mismatch`,
-`unknown_version`, `ambiguous_attempt` or `not_recorded_in_layout`. Whenever the
-verified run manifest is available, an attempt's reviewer and provider must be
-in its roster; an attempt that conflicts is `invalid_record`. Each step records
-the agent, model, reasoning and intensity that the verified attempt manifest
-says ran (for a native review, the agent is the provider); whether they match
-the run's settings is the finalizer's publish gate, not a condition for
-indexing.
+A fact the loader cannot supply is blank with a reason: the producer's own, or
+`missing_object`, `invalid_record`, `hash_mismatch`, `unknown_version`,
+`ambiguous_attempt` or `not_recorded_in_layout` (the release that stored the
+review did not record it). The coverage report lists these gaps and the open
+runs. `--report-json FILE` writes the same coverage as JSON; FILE must be
+outside the source directory. A run is open while an execution end record or
+a task's stop report that it expects has not arrived in valid form. Reviews stored before the recorder existed take their execution's
+start, end and status from the stored workflow history, and are closed when
+nothing they expect is pending.
 
-Reporter traces (`status/timing/**`), step timing traces and prepared
-`context/**` files are recognised and not indexed.
+Exit 0 means the sweep completed without coverage issues, exit 2 means it
+completed with gaps or open runs, and exit 1 means it failed to complete or
+write the report. A missing or wrong-type file is a gap, not an error. A run
+whose save fails for a reason confined to that run, such as a value PostgreSQL
+rejects, is reported as `load_failed`: later runs still load, and the sweep
+writes its report and exits 1. An error that is not confined to one run, such
+as permission denied on a file, a lost connection or a cancelled load, stops
+the sweep with exit 1 and no report.
 
-Reviews stored before the recorder existed have no end record, review
-description or full stop report. For those the loader takes the execution's
-start, end and status from the stored workflow history and builds one step per
-stored attempt, with `launch_ordinal` -1 when no launch evidence recorded it. A
-selected reviewer with no stored attempt has no step row. Such a run is closed
-when nothing it expects is pending; a run that started under the recorder stays
-open until its records arrive. Schema version 2 is required; use `--rebuild` on
-an older index.
-
-After a failed save the run's transaction is rolled back. The sweep stops with
-exit 1 when the load's context is cancelled or expired, the rollback fails, the
-connection is closed or not idle after the rollback, or PostgreSQL returns an
-SQLSTATE outside class 22 (data exception), class 23 (integrity constraint
-violation) and 57014. The error names the condition and keeps the save error.
-Otherwise the failure is that run's and is reported as `load_failed`. This
-includes SQLSTATE 57014 for a statement timeout or a statement cancelled, for
-example by `pg_cancel_backend`, while the load's own context is still live, and
-a client-side error such as encoding a value. The detail names the PostgreSQL
-SQLSTATE and the quoted schema, table and constraint names when present. The
-run's earlier rows stay committed but are not counted in coverage, and later
-runs still load.
-
-An unchanged run keeps its existing row versions. The loader refuses a
-concurrent load and requires `--rebuild` to replace a missing or incompatible
-schema version; a version it cannot read is reported as a database error.
-`mar_index` is the loader's own schema. Rebuild replaces it in one transaction
-and refuses when `mar_index` holds a relation or function the embedded schema
-does not create, or when something outside it depends on it, including an
-object outside `mar_index` that PostgreSQL would drop automatically with the
-loader's tables, such as extended statistics in another schema. Rebuild never
-drops anything outside `mar_index`. It does not compare definitions: anything
-inside `mar_index` attached to the loader's own tables is dropped with them.
-PostgreSQL 16 is the supported version. The index is
-derived data, and `--rebuild` does not guarantee that the previous index
-survives a failed rebuild. The loader enumerates the mirror before replacing
-the schema, only as a cheap precheck. A rebuild that stops part-way leaves a
-partial index and exits 1; running the load again completes it.
-
-The coverage report lists missing or unreadable evidence, recorded capture gaps
-with their producer's reason, unsupported layouts, and open runs. Use
-`--report-json FILE` for the same coverage in JSON; the command resolves FILE's
-directory once, as the kernel would, through symlinks and parent components,
-refuses it inside the source directory, since the loader never writes into its
-source, and writes the report into that resolved directory.
-Exit 0 means the sweep
-completed without coverage issues, exit 2 means it completed with gaps or open
-runs, and exit 1 means it failed to complete or write the report. A sweep with
-a `load_failed` run writes its report and exits 1. A run stays open while its
-latest generation lacks an expected end record, an earlier redrive segment
-lacks its expected end, or a known task lacks an expected valid full stop
-report. A recorder record that arrives later replaces the corresponding
-historical evidence on the next load, which can change a step's key. A recorded
-admission-only end explains an absent manifest and review description.
+The index is derived data. An unchanged run keeps its existing rows, and the
+loader refuses a concurrent load. The first load creates `mar_index`. When the
+loader reports that an existing `mar_index` is not the version it needs, run
+it with `--rebuild`, which drops `mar_index` and builds it again from the
+mirror. Rebuild never drops anything outside `mar_index`, and refuses when
+`mar_index` holds a separate object the loader did not create, such as a
+table, view or function, or when something outside depends on it. Anything
+attached to the loader's own tables, such as an added column or trigger, is
+dropped with them. A rebuild that stops part-way leaves a partial index and
+exits 1; running the load again completes it.
 
 ## Interpret the failure
 
@@ -1111,38 +1060,13 @@ fields @timestamp, component, msg, level, task_arn, target_task_arn, reason,
 
 Resume uses `ecs-stopped/<sha256-of-task-arn>.json` as durable stop proof when
 Step Functions history lacks stop evidence and ECS no longer retains the task.
-The trusted EventBridge writer currently stores `version:"ecs-stopped.v1"`
-with the cluster ARN, task ARN, group, task definition ARN, stop time and stop
-code. Resume still checks workflow termination and the active task inventory.
+The trusted EventBridge writer stores `version:"ecs-stopped.v1"` with the
+cluster ARN, task ARN, group, task definition ARN, stop time and stop code.
+Resume still checks workflow termination and the active task inventory.
 
-The reader also accepts `schema_version:"ecs-stopped.v2"` at the same key.
-The required identity fields are `cluster_arn`, `task_arn`, `group` and
-`task_definition_arn`. The following fields describe the stop.
-
-- `exit_code` is the host container's integer exit code, including known zero.
-- `stop_code` is the existing ECS stop code.
-- `stopped_reason` and `container_reason` carry the recognized `task_killed`
-  classifications. Task reasons can be `workflow_ended`, `sign_in_ended` or
-  `out_of_memory`. The container reason can be `out_of_memory`.
-- `created_at`, `pull_started_at`, `pull_stopped_at`, `started_at`,
-  `stopping_at` and `stopped_at` carry ECS task timestamps in RFC 3339.
-
-For every omitted fact, `unavailable` maps its name to `not_reported`,
-`withheld` or `invalid`. Raw external reasons are withheld. The strict v2
-decoder rejects unknown fields, nulls, duplicate members and facts that are
-both present and unavailable. A v2 report proves a stop only with the facts
-v1 proof requires. Its cluster ARN, task ARN and group must match the
-expected task, and it must name a task definition ARN. It must also carry
-`stopped_at` and a recognized `stop_code`. A valid report that names either
-fact in `unavailable` is retained but cannot confirm a stop. An unsupported,
-unreadable or mismatched report cannot confirm a stop. Resume can still use
-independent trusted stop proof.
-
-A later release will extend the trusted STOPPED-event writer to retain v2 for
-review task families, using a task description only when the event was missed.
-Failure to retain the report after bounded retries is logged at Error and
-leaves Resume without that source of stop proof. This release continues to
-write v1.
+The reader also accepts `schema_version:"ecs-stopped.v2"` at the same key; no
+release writes it. An unsupported, unreadable or mismatched report cannot
+confirm a stop. Resume can still use independent trusted stop proof.
 
 ## Fargate CPU and memory usage
 
@@ -1275,224 +1199,62 @@ The recorder consumes raw ECS STOPPED and Step Functions terminal events from
 two EventBridge rules through a private, encrypted SQS queue. Coverage starts
 when the new rules receive events, including events for already running work.
 Queue bodies can contain execution inputs, outputs and ECS overrides. The
-recorder never logs or stores a queue body as evidence. Bodies over 256 KiB
-are refused and acknowledged.
+recorder never logs or stores a queue body as evidence.
 
-### ECS stop report
+It writes three kinds of record. Each is created once, and the first valid
+body wins:
 
-The recorder writes `ecs-stop-report.v1` at
-`ecs-stop-reports/<sha256(task ARN)>.json` from a trusted STOPPED event.
-Report identity includes the cluster, task and task-definition ARNs, the
-workflow execution Group and the required AWS stop time. The rule selects
-the review cluster, both STOPPED statuses and review workflow Groups. The
-recorder validates the account, Region, canonical task identity and task
-family, accepting earlier revisions of the configured families. It covers
-review, extraction, normalization, preparation fallback, finalization, the
-fixture equivalents and the fixture launch-failure task.
+- `ecs-stop-reports/<sha256(task ARN)>.json` (`ecs-stop-report.v1`) for each
+  stopped task of a review workflow: the task's identity, stop code, host
+  container exit code, AWS task times and stop-reason categories. The full
+  ECS reason text is not stored.
+- `runs/<run-id>/execution-end/<generation>-<redrive count>.json`
+  (`execution-end.v1`) for each terminal attempt of a Review, Fixture or
+  configured ResumeCanary execution: terminal status, start and stop times,
+  admission outcome, control-state intervals, history event ancestry and
+  times, and ECS launch identities. A redriven execution keeps one record per
+  terminal attempt. A history event keeps a failure's error name when it
+  passes screening, and the task ARN and committed result digest of an ECS
+  success reported through the completion broker. A history event's `Cause`
+  is never stored.
+- `runs/<run-id>/review-description.json` (`review-description.v1`) for a
+  review prepared by Lambda: the pull request's title, author, head and base
+  refs and repositories as GitHub reported them when preparation read them,
+  which can be later than the commits the run reviewed.
 
-The report records the enumerated stop code, the host container's exit code
-and the AWS times for creation, image pull, start, stopping and stop.
-`stopped_reason` and `container_reason` hold reason categories. Exact known
-reasons map to fixed categories, including `workflow_ended` and
-`out_of_memory`. Other reasons contribute their prefix before the first colon
-only when it contains an alphanumeric character, uses ASCII letters, digits
-and spaces, is at most 64 characters long, and contains no recognized
-credential. The suffix is discarded.
-`unavailable` distinguishes `not_reported`, `invalid` and `not_categorised`
-facts. An unstarted task can legitimately lack optional host data. An
-untrusted identity or missing stop time is refused and acknowledged.
+A fact a record cannot state is named in its `unavailable` member with a
+reason.
 
-### Execution end record
+No review description is produced by the ECS capacity fallback, for synthetic
+fixtures, when preparation failed, stopped or was skipped, when a Prepare
+retry replays an already committed preparation, when the preparation response
+is missing, truncated or invalid, or for a run prepared by an earlier release. Resume generations use the original run's description. The
+preparation response that carries the description stays in Step Functions
+execution history for 90 days, where principals with
+`states:GetExecutionHistory` can read it.
 
-The recorder writes `execution-end.v1` at
-`runs/<run-id>/execution-end/<generation>-<redrive count>.json` for each
-terminal attempt of a Review, Fixture or configured ResumeCanary execution.
-Generation is zero for the original execution and comes from the validated
-Resume input for a resumed execution. The redrive count is zero for an
-execution that was never redriven, so a redriven execution keeps one record
-per terminal attempt.
-The record identifies the run, execution and state machine, terminal status,
-start and stop times, redrive count, admission outcome, control-state
-intervals, history event ancestry and times, and ECS launch identities and
-ordinals. The recorder stores screened failure facts. `unavailable` records
-`not_reported`, `not_applicable`, `invalid`, `withheld` or
-`execution_data_truncated` for missing optional facts. A value that fails
-its screen is left out and named, never costing the record: a history event's
-reviewer or state name, or a launch's state name, that fails its screen is
-`withheld`.
-
-Two history facts exist nowhere else once Step Functions history expires, so
-each stored history event keeps them where it has them:
-
-- `error`: the error name of a task, Lambda, evaluation or execution failure,
-  timeout or abort event (`TaskFailed`, `TaskStartFailed`, `TaskSubmitFailed`,
-  `TaskTimedOut`, `LambdaFunctionFailed`, `LambdaFunctionScheduleFailed`,
-  `LambdaFunctionStartFailed`, `LambdaFunctionTimedOut`, `EvaluationFailed`,
-  `ExecutionFailed`, `ExecutionTimedOut` and `ExecutionAborted`). The name is stored only when it passes the same
-  screen as the execution's own error: a letter followed by at most 95
-  letters, digits, `_` or `.`, and no recognized credential. Otherwise
-  `unavailable.error` is `withheld`, or `not_reported` when the event has no
-  name. A `Cause` is never stored.
-- `task_arn` and `committed_result_sha256`: the completion broker's result on
-  an ECS `TaskSucceeded` event. Its output is the broker's result when it is
-  a JSON object with any of the result's fields (`task_arn`, `run_id`,
-  `stage`, `committed_result_sha256`); native `runTask.sync` output uses
-  AWS's capitalized names and stores nothing, as does JSON that is not an
-  object (`null`, a string, an array or a number). The binding is stored only when the
-  output parses strictly as the result, the task is a canonical task of the
-  review cluster, the digest is a SHA-256 hex digest and `run_id` is the
-  record's run. A result that fails those checks, including another run's,
-  is `invalid`. An ECS `TaskSucceeded` whose output Step Functions truncated
-  (`execution_data_truncated`), omitted (`not_reported`) or that is not JSON
-  (`invalid`) cannot be told apart from a callback and names both fields
-  unavailable.
-
-These facts add no reads; they come from the history pages the recorder
-already requests with execution data. The largest local history test, with
-one of these facts on each of its 25,000 events, writes 5,678,105 bytes. With
-the longest possible task ARN the facts add at most about 460 bytes per
-event, about 11.5 MB for 25,000 events, which stays under the 32 MiB object
-cap. A record over the cap is refused with an Error and acknowledged, leaving
-a gap for that attempt.
-
-Each terminal event's record comes from the execution history alone, cut at
-that event's own terminal event. The history is append-only and keeps every
-attempt's terminal event, so a delivery made after a later redrive still
-records its own attempt. `DescribeExecution` confirms that the execution
-exists and supplies only the facts a redrive does not change: the name,
-state machine, input (bucket, run and generation) and start time. Its status,
-stop time and redrive fields decide nothing. The recorder reads the
-sequential history oldest first and stops at the first terminal event with
-the event's status and millisecond stop time; later pages are not requested.
-The 25,000-event cap counts the events through that terminal event. The
-request and byte caps count every page read, including all of the page that
-holds the terminal event, where a redrive can add later events, so a history
-within one page of a cap is refused with one Error. The
-attempt's redrive count is the number of `ExecutionRedriven` events before
-it. The record holds the history from `ExecutionStarted` at event 1 through
-that terminal event, with consecutive event IDs. A redrive may follow only a
-failed, aborted or timed-out attempt, no second terminal event comes before
-a redrive, and nothing follows a success. A control state's exit is the
-first exit of the same kind and state name in its own entry's previous-event
-chain. The derivation and the stored-record validator share these rules.
-
-The facts a record states about its attempt come from that attempt's own
-events after the last redrive in the cut: the error and cause recorded on its
-terminal event, its admission outcome, control states and ECS launches. A fact
-the attempt did not produce is marked unavailable, never taken from an earlier
-attempt. An execution's whole story is its attempts' records in order.
-
-A complete history without the event's terminal event is retried quietly while
-it may still be lagging, that is, while it has no terminal execution event at
-or after the event's stop time; the receive limit and dead-letter queue bound
-the wait. If it has one, or holds a success, after which nothing can follow,
-the event contradicts the history: an Error, acknowledged. A history whose
-page chain is incomplete produces an Error and is retried. An invalid history,
-invalid identity or exceeded cap is reported and acknowledged. The recorder
-requests 50 events per page and bounds what it reads to 25,000 events, 1,024
-HTTP attempts, 32 MiB per response, 512 MiB in aggregate and 95 seconds within
-the invocation. The five-second bound on each record's store calls starts
-after the record is encoded, validated and hashed. The end object is capped at
-32 MiB and the stop report at 16 KiB.
-
-### Review description
-
-Fresh live Lambda preparation can include a screened `review_description`
-in its successful response, using the GitHub pull request already fetched
-by preparation. The workflow discards the response when producing its next
-state input. Step Functions keeps the response in execution history for 90
-days, where principals with `states:GetExecutionHistory` can read it.
-
-After saving the execution end for generation 0, the recorder uses that
-same history to attribute the Lambda success to the machine's Prepare state
-and its run. It conditionally creates
-`runs/<run-id>/review-description.json` (`review-description.v1`) with the
-first valid body for the run. The record names `github_preparation` as its
-source, the UTC start-of-read time as `observed_at` and the path, size and
-SHA-256 of `run-manifest.json`. It carries the title, author ID and login,
-head and base refs, and head and base repositories as observed. These facts
-describe the pull request at `observed_at`, which can be later than the
-commits the run reviewed; the run manifest names those commits. Missing
-facts are named in `unavailable` as `not_reported`, `invalid` or `withheld`.
-Text must be valid UTF-8 and pass the control-character and credential
-screen. Byte limits are 1,024 for the title and each ref, 100 for the login
-and 250 for each repository. Author IDs are decoded whole numbers from 1
-through 2^53. The description is capped at 32 KiB.
-
-The description write uses the recorder's five-second store window and the
-writer registration of the end record's write, which always comes first in
-the same invocation. A maintenance writer gate that is closed when the
-delivery starts therefore stops it quietly before or at the end record's
-write. A gate that closes after that write has registered the invocation
-does not stop the description write in the same invocation; the update
-waits for registered writers. A throttled or timed-out read-back of an existing
-description retries quietly; if that never clears, the message reaches the
-dead-letter queue without an Error, as for the end record. A failed or
-stalled write, or any other read-back failure, emits one Error and retries
-the delivery. An invalid or oversized stored description or an encoding
-failure emits one Error and is acknowledged. Each of these Errors names the
-description and the failed step in `operation`, for example
-`save_review_description/put_record`. On redelivery, the recorder validates
-the existing end record before retrying the description. The recorder
-considers attributed Prepare successes oldest first and saves the first
-valid description, so a valid success in a later redrive attempt is saved
-after an earlier malformed one. If none is valid and at least one is
-malformed, the delivery emits one `validate_review_description` Error and is
-acknowledged after the end record is saved.
-
-The ECS capacity fallback produces no description, which the loader derives
-as `not_reported`. Synthetic fixtures have no description. Failed, stopped
-or skipped preparation produces none. A Prepare retry that replays an
-already committed preparation, for example after the first attempt's
-response was lost, reads nothing from GitHub and returns no description. A
-run prepared by an earlier release also has none. Missing, unreadable or
-truncated Lambda output cannot establish a description. Resume generations
-use the original run's description. Offline diagnostics reads the downloaded
-description alongside the original manifest and reports a gap if their size
-and digest binding fails.
+The recorder bounds what it reads and writes, for example 25,000 history
+events for an execution and 32 MiB for an end record. An execution or record
+over a size bound is refused and leaves a gap for that record.
 
 ### Delivery, recovery and operations
 
-Recorder records use conditional S3 creates. The first valid body wins.
-Redelivery accepts a stored record only after the strict reader validates
-it. For an execution end, the reader establishes the schema, identity, stop
-instant and attempt order, and the lineage and screening of every fact the
-body supplies. It does not establish that the derived lists, `tasks` and
-`control_states`, are complete: a body that leaves out a launch or interval
-its history implies is accepted. Only the recorder writes these keys, with a
-conditional create.
-Conflicting or invalid stored records produce an Error and are
-acknowledged. Failed or uncertain writes produce one
-`review_recorder_failed` Error per attempt and keep the message retryable.
-A failed writer cleanup can add a separate Error. Unexpected AWS errors
-also produce an Error and keep the message retryable. The recorder quietly
-retries a closed maintenance writer gate or a throttled, timed-out or
-unavailable AWS read, including HTTP 503 and 504 responses. It also quietly
-retries a missing execution description. A read that
-keeps failing eventually sends the message to the dead-letter queue after
-the receive limit. A successful delivery produces zero
-application and platform log bytes. The recorder uses the same seven-day log
-retention as the application's review status function.
+A successful delivery produces zero application and platform log bytes.
+Conflicting or invalid stored records produce an Error and are acknowledged.
+Failed or uncertain writes produce one `review_recorder_failed` Error per
+attempt and keep the message retryable, as do unexpected AWS errors. The
+recorder quietly retries a closed maintenance writer gate, a throttled,
+timed-out or unavailable AWS read, a missing execution, and a history that
+may still be lagging behind its terminal event. A delivery that keeps retrying
+eventually reaches the dead-letter queue after the receive limit. The recorder
+uses the same seven-day log retention as the application's review status
+function.
 
-At system level `WARN`, Lambda filters out ordinary startup, invocation start
-and successful completion records. AWS maps failed initialization, restore,
-runtime, report and extension events, as well as dropped-log notices, to
-`WARN`. A handled item error returns a valid batch response and writes one
-application Error. A failed writer cleanup writes its own Error. The budget
-also reserves space for platform warnings on failed deliveries. [AWS Lambda
-system log
-levels](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-log-level.html#monitoring-cloudwatchlogs-log-level-mapping)
-·
-[AWS partial batch responses](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
-
-The recorder registers immediately before the conditional PUT and can create a
-writer registration only while the gate is open. A leftover recorder
-registration can hold the drain for at most about four minutes after the gate
-closes (the two-minute Lambda timeout plus two minutes), compared with up to
-16 minutes for existing Lambda writers. If a lost registration response or
-failed cleanup leaves a writer registered late in a slow drain, the update can
-exhaust its 15-minute drain limit and abort before Apply, after which it can
-be restarted.
+During an update, a leftover recorder registration can hold the drain for at
+most about four minutes after the gate closes. If a lost registration
+response or failed cleanup leaves a writer registered late in a slow drain,
+the update can exhaust its 15-minute drain limit and abort before Apply,
+after which it can be restarted.
 
 The 15-minute SQS visibility timeout and 40 receives give roughly 9 hours
 45 minutes between the first and fortieth ordinary receives. The intake
@@ -1530,17 +1292,8 @@ immutable writes handle.
 [SQS DeleteMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_DeleteMessage.html)
 
 The older release uses its original evidence paths, including the
-`ecs-stopped/` receipts that Resume uses. Offline diagnostics can read both
-recorder records and the original receipts. For an execution end, the local
-run identity must match the run manifest or the downloaded `runs/<run-id>`
-path, and its execution must be the run's execution for its generation:
-the run's own (or legacy webhook) execution for generation 0 and
-`resume-<run-id>-<generation>` after it. Other records are reported as gaps.
-Execution ends are listed by generation and then by attempt. When the run
-identity is known, only stop reports whose workflow Group names one of the
-run's executions are listed; `unrelated_stop_reports` counts the others.
-Without a run identity, stop reports are listed with a gap that says they
-were not matched to the run.
+`ecs-stopped/` receipts that Resume uses. Offline diagnostics reads both
+recorder records and the original receipts.
 
 ### Recorder cost
 
@@ -1553,15 +1306,7 @@ The estimate assumes small SQS messages and no redelivery, idle polls or
 free-tier credits. S3 object retention is additional. Preparation fallback,
 additional launches and retries increase request and compute costs. Failure
 logs incur ingestion and seven-day storage charges.
-An eligible review description adds one S3 PUT in the same recorder
-invocation and writer registration.
 [Lambda pricing](https://aws.amazon.com/lambda/pricing/) ·
 [S3 pricing](https://aws.amazon.com/s3/pricing/) ·
 [SQS pricing](https://aws.amazon.com/sqs/pricing/) ·
 [DynamoDB pricing](https://aws.amazon.com/dynamodb/pricing/on-demand/)
-
-The log budget adds zero bytes for successful recorder deliveries. It
-allocates 1,536 bytes for the item and possible cleanup Errors and conservatively
-reserves another 1,500 bytes for possible platform warnings on a failed delivery.
-The retrying scenario totals 159,726 bytes against the 169,000-byte target. Actual billed
-volume remains a development-installation measurement.
