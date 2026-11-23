@@ -36,10 +36,11 @@ or outcomes that were never committed; the collector cannot reconstruct them.
 Build `cmd/review-index` and run `review-index load --source-dir DIR` with
 `MAR_DATABASE_URL` set to a local PostgreSQL 16 database. Use a working copy
 rooted above `runs/`, `deployments/`, `ecs-stop-reports/` and `ecs-stopped/`.
-The loader preserves the mirror's paths and indexes current stored record
-formats in `mar_index` with file provenance. Older layouts are reported as
-`unknown_version` or `invalid_record` pending historical decoders. It refuses
-symlinks, including symlinked components of `--source-dir`. It reports
+The loader preserves the mirror's paths and indexes stored evidence in
+`mar_index` with file provenance. It reads the record formats written by past
+releases as well as the current ones; a fact an older format did not record is
+blank with the reason `not_recorded_in_layout`. The loader refuses symlinks,
+including symlinked components of `--source-dir`. It reports
 unrecognized file keys as `unknown_version` and leaves their contents unread.
 The source directory must contain a `runs/` directory, or the sweep stops, and
 must not change during a load. Three outcomes are facts about stored data. A
@@ -64,6 +65,9 @@ the agent, model, reasoning and intensity that the verified attempt manifest
 says ran (for a native review, the agent is the provider); whether they match
 the run's settings is the finalizer's publish gate, not a condition for
 indexing.
+
+Reporter traces (`status/timing/**`), step timing traces and prepared
+`context/**` files are recognised and not indexed.
 
 After a failed save the run's transaction is rolled back. The sweep stops with
 exit 1 when the load's context is cancelled or expired, the rollback fails, the

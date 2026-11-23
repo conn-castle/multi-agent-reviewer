@@ -25,6 +25,7 @@ type attempt struct {
 	sources                                         []string
 	launchKey, executionARN, taskARN, workflowError string
 	ordinal                                         *int
+	captureAgent                                    bool
 }
 
 func (p *projection) loadAttempts(candidates map[string]string) map[string]*attempt {
@@ -47,18 +48,18 @@ func (p *projection) loadAttempts(candidates map[string]string) map[string]*atte
 
 func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 	key := p.key(a.rel)
-	body, reason := p.read(key, artifacts.MaxManifestBytes)
+	body, reason := p.record(key, artifacts.MaxManifestBytes)
 	if reason != "" {
 		return reason
 	}
 	a.raw = fields(body)
 	switch a.kind {
 	case "review":
-		if reason = version(body, "schema_version", manifests.ProviderAttemptSchema); reason != "" {
+		m, reason := decodeProviderAttempt(body, a.raw)
+		if reason != "" {
 			return reason
 		}
-		m, err := manifests.DecodeProviderAttempt(body)
-		if err != nil || m.RunID != p.run || a.rel != manifests.ProviderAttemptPath(m.Provider, m.ProviderAttemptID) ||
+		if m.RunID != p.run || a.rel != manifests.ProviderAttemptPath(m.Provider, m.ProviderAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.ReviewIntensity, m.NativeSignal) {
 			return invalid
 		}
@@ -72,7 +73,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 		}
 		if m.LaunchEvidence != nil {
 			a.launchKey = p.key(m.LaunchEvidence.Path)
-			raw, reason := p.linked(a.launchKey, m.LaunchEvidence.SizeBytes, m.LaunchEvidence.SHA256, artifacts.MaxManifestBytes)
+			raw, reason := p.linkedRecord(a.launchKey, m.LaunchEvidence.SizeBytes, m.LaunchEvidence.SHA256, artifacts.MaxManifestBytes)
 			if reason != "" {
 				return reason
 			}
@@ -98,11 +99,11 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 		}
 		a.provider = &m
 	case "extract":
-		if reason = version(body, "schema_version", manifests.ExtractionAttemptSchema); reason != "" {
+		m, captureAgent, reason := decodeExtractionAttempt(body, a.raw)
+		if reason != "" {
 			return reason
 		}
-		m, err := manifests.DecodeExtractionAttempt(body)
-		if err != nil || m.RunID != p.run || a.rel != manifests.ExtractionAttemptPath(m.ReviewerKey(), m.NormalizationAttemptID) ||
+		if m.RunID != p.run || a.rel != manifests.ExtractionAttemptPath(m.ReviewerKey(), m.NormalizationAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
 			return invalid
 		}
@@ -125,7 +126,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 		}
 		if m.LaunchEvidence != nil {
 			a.launchKey = p.key(m.LaunchEvidence.Path)
-			raw, reason := p.linked(a.launchKey, m.LaunchEvidence.SizeBytes, m.LaunchEvidence.SHA256, artifacts.MaxManifestBytes)
+			raw, reason := p.linkedRecord(a.launchKey, m.LaunchEvidence.SizeBytes, m.LaunchEvidence.SHA256, artifacts.MaxManifestBytes)
 			if reason != "" {
 				return reason
 			}
@@ -145,13 +146,13 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			a.executionARN, a.taskARN, a.workflowError = e.ExecutionARN, e.TaskARN, e.Error
 			a.sources = append(a.sources, a.launchKey)
 		}
-		a.extract = &m
+		a.extract, a.captureAgent = &m, captureAgent
 	case "normalize":
-		if reason = version(body, "schema_version", manifests.NormalizationAttemptSchema); reason != "" {
+		m, aggregate, reason := decodeNormalizationAttempt(body, a.raw)
+		if reason != "" {
 			return reason
 		}
-		m, err := manifests.DecodeNormalizationAttempt(body)
-		if err != nil || m.RunID != p.run || a.rel != manifests.NormalizationAttemptPath(m.NormalizationAttemptID) ||
+		if m.RunID != p.run || a.rel != manifests.NormalizationAttemptPath(m.NormalizationAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
 			return invalid
 		}
@@ -195,7 +196,38 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 				}
 			}
 		}
+		if aggregate != nil {
+			if reason := p.verifyAggregateInput(a, aggregate); reason != "" {
+				return reason
+			}
+		}
 		a.normalize = &m
+	}
+	return ""
+}
+
+func (p *projection) verifyAggregateInput(a *attempt, aggregate *aggregateNormalization) string {
+	folder := strings.TrimSuffix(a.rel, "/manifest.json") + "/"
+	// Failure can precede the model-input write, even after the writer
+	// constructed its consumed-input descriptor.
+	if pin := aggregate.ModelInput; pin != nil {
+		key := p.key(folder + normalize.ModelInputFileName)
+		if aggregate.Input != nil && (aggregate.Input.ModelInput.SHA256 != pin.SHA256 || aggregate.Input.ModelInput.SizeBytes != pin.SizeBytes) {
+			return p.reject(key, mismatch)
+		}
+		if _, reason := p.linked(key, pin.SizeBytes, pin.SHA256, normalize.ModelInputLimitBytes); reason != "" {
+			return reason
+		}
+		a.sources = append(a.sources, key)
+	}
+	if pin := aggregate.DraftOutput; pin != nil {
+		key := p.key(folder + pin.Path)
+		// The writer stored the draft re-encoded, so it can exceed the raw
+		// model-output limit; it shares the model input's bound.
+		if _, reason := p.linked(key, pin.SizeBytes, pin.SHA256, normalize.ModelInputLimitBytes); reason != "" {
+			return reason
+		}
+		a.sources = append(a.sources, key)
 	}
 	return ""
 }
@@ -207,6 +239,9 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 func (p *projection) inRoster(reviewer, provider string) bool {
 	if p.manifestReason != "" {
 		return true
+	}
+	if p.manifestRoster != nil {
+		return p.manifestRoster[reviewer] == provider
 	}
 	_, err := cloudstage.RunSelection(p.manifest.Manifest, reviewer, provider)
 	return err == nil

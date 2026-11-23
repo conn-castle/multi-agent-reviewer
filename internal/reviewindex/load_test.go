@@ -436,6 +436,14 @@ func provider(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstag
 // attempt has no native output. edit changes the retained evidence index.
 func providerWith(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork, m stage.LoadedRun, usage, succeed bool, edit func(*reviewer.EvidenceIndex)) {
 	t.Helper()
+	providerWithCapture(t, s, i, p, m, usage, succeed, edit, nil)
+}
+
+// providerWithCapture is providerWith with a final change to the encoded
+// evidence index, which the attempt then pins.
+func providerWithCapture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork, m stage.LoadedRun, usage, succeed bool,
+	edit func(*reviewer.EvidenceIndex), rewrite func([]byte) []byte) {
+	t.Helper()
 	sel := containerrun.Defaults[p.Provider]
 	if i.Settings != nil {
 		item, _ := i.Settings.Settings.FindInstance(p.ReviewerKey())
@@ -462,7 +470,11 @@ func providerWith(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloud
 			edit(&c)
 		}
 		rel := strings.TrimSuffix(manifests.ProviderAttemptPath(p.Provider, pID), "manifest.json") + "evidence/native/index.json"
-		ref := put(t, s, runKey(i.RunID, rel), encode(t, c))
+		body := encode(t, c)
+		if rewrite != nil {
+			body = rewrite(body)
+		}
+		ref := put(t, s, runKey(i.RunID, rel), body)
 		a.ExecutionEvidence = &reviewer.EvidenceReference{Path: rel, SHA256: ref.SHA256, SizeBytes: ref.SizeBytes, Complete: c.Complete, Gap: c.Gap}
 	}
 	var inspected *reviewer.InspectedOutput

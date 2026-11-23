@@ -32,7 +32,7 @@ func (p *projection) stop(task, execution, bindingKey string) stopEvidence {
 	}
 	cluster := taskCluster(task)
 	s := stopEvidence{fullKey: recorder.ReportKey(task), receiptKey: taskproof.Key(task)}
-	body, reason := p.read(s.fullKey, stopBytes)
+	body, reason := p.record(s.fullKey, stopBytes)
 	if reason == "" {
 		reason = version(body, "schema_version", recorder.StopReportSchema)
 	}
@@ -52,7 +52,7 @@ func (p *projection) stop(task, execution, bindingKey string) stopEvidence {
 		p.pending[s.fullKey] = true
 		p.issue(s.fullKey, reason)
 	}
-	body, reason = p.read(s.receiptKey, stopBytes)
+	body, reason = p.record(s.receiptKey, stopBytes)
 	if reason == "" {
 		if _, ok := fields(body)["schema_version"]; ok {
 			reason = version(body, "schema_version", taskproof.StoppedV2Schema)

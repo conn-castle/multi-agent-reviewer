@@ -11,6 +11,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func (p *projection) projectAttempt(r *row, g int64, id slot, a *attempt, all map[string]*attempt) {
@@ -64,6 +65,14 @@ func rowKeys(r *row) []string {
 
 func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	ref, provider, operation := evidenceFor(a)
+	// This layout records the agent only in the capture index, so the agent
+	// carries the capture's reason on every path.
+	agentReason := func(reason string) {
+		if a.captureAgent {
+			r.mark(reason, "agent")
+		}
+	}
+	agentReason(layout)
 	if ref == nil {
 		if a.provider != nil && a.provider.RecordedBy == "" && (provider == reviewer.Codex || provider == reviewer.Muse) && r.values["fixture"] != true {
 			p.issue(p.key(a.rel), layout)
@@ -99,10 +108,12 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	}
 	if ref.SHA256 == "" || ref.SizeBytes < 1 {
 		_, reason := p.read(key, 8<<20)
-		p.issue(key, firstText(reason, layout))
+		reason = firstText(reason, layout)
+		p.issue(key, reason)
+		agentReason(reason)
 		return
 	}
-	body, reason := p.linked(key, ref.SizeBytes, ref.SHA256, 8<<20)
+	body, reason := p.linkedRecord(key, ref.SizeBytes, ref.SHA256, 8<<20)
 	if reason == "" {
 		reason = version(body, "version", "execution-evidence.v1")
 		if reason != "" {
@@ -111,6 +122,7 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	}
 	if reason != "" {
 		r.mark(reason, "native_version")
+		agentReason(reason)
 		for _, column := range []string{"capture_complete", "capture_gaps", "requested_model", "reasoning", "review_intensity"} {
 			if _, known := r.values[column]; !known {
 				r.mark(reason, column)
@@ -120,18 +132,25 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	}
 	c, err := reviewer.DecodeEvidenceIndex(body)
 	wire := fields(body)
-	if err != nil || c.Provider != provider || c.Operation != operation || !present(wire, "complete") ||
+	providerMatches := c.Provider == provider
+	if a.captureAgent {
+		providerMatches = reviewsettings.Known(c.Provider)
+	}
+	if err != nil || !providerMatches || c.Operation != operation || !present(wire, "complete") ||
 		containsNUL(c.Model, c.Reasoning, c.ReviewIntensity, c.NativeVersion, c.Gap) ||
 		conflictingText(r, "requested_model", c.Model) || conflictingText(r, "reasoning", c.Reasoning) ||
 		conflictingText(r, "review_intensity", c.ReviewIntensity) {
 		p.issue(key, invalid)
 		r.mark(invalid, "native_version")
+		agentReason(invalid)
 		return
 	}
 	gapKey = key
+	contradicted := false
 	if value, known := r.values["capture_complete"]; known && value != c.Complete {
 		p.issue(key, invalid)
 		r.mark(invalid, "capture_complete")
+		contradicted = true
 	} else {
 		r.set("capture_complete", c.Complete)
 	}
@@ -155,6 +174,12 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 		r.set("capture_gaps", gaps)
 	} else if c.Complete || present(wire, "gaps") {
 		r.set("capture_gaps", []reviewer.EvidenceGap{})
+	}
+	// An index that contradicts its manifest cannot name the agent either.
+	if a.captureAgent && contradicted {
+		agentReason(invalid)
+	} else if a.captureAgent {
+		r.set("agent", c.Provider)
 	}
 	r.text("native_version", c.NativeVersion)
 	r.text("requested_model", c.Model)
@@ -305,9 +330,9 @@ func (p *projection) findingDocument(a *attempt, all map[string]*attempt) (norma
 	}
 	out := m.ExtractionOutput
 	outputKey := p.key(folder + "/" + out.Path)
-	body, reason := p.linked(outputKey, out.SizeBytes, out.SHA256, normalize.OutputLimitBytes)
+	body, reason := p.linkedRecord(outputKey, out.SizeBytes, out.SHA256, normalize.OutputLimitBytes)
 	if reason == "" {
-		reason = version(body, "version", normalize.ExtractionSchemaVersion)
+		reason = version(body, "version", extractionDocumentVersion(inst.Version))
 		if reason != "" {
 			p.issue(outputKey, reason)
 		}
@@ -317,7 +342,7 @@ func (p *projection) findingDocument(a *attempt, all map[string]*attempt) (norma
 	}
 	matched := all[m.Input.ProviderAttempt.Path].provider
 	source := normalize.ProviderSource{Body: native, Provider: matched.Provider, ReviewerID: matched.ReviewerID, Model: matched.Model, Attempt: matched.ProviderAttemptID}
-	doc, err := normalize.ValidateExtractionDocumentForInstruction(source, body, inst.Version)
+	doc, err := validateFindingDocument(source, body, inst.Version)
 	if err != nil {
 		p.issue(outputKey, invalid)
 		return normalize.FindingDocument{}, nil, false
@@ -350,7 +375,7 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 	if m.Warnings == nil {
 		return
 	}
-	raw, reason := p.linked(key, m.Warnings.SizeBytes, m.Warnings.SHA256, manifests.MaxWarningsBytes)
+	raw, reason := p.linkedRecord(key, m.Warnings.SizeBytes, m.Warnings.SHA256, manifests.MaxWarningsBytes)
 	if reason == "" {
 		reason = version(raw, "schema_version", manifests.FidelityWarningsSchema)
 		if reason != "" {
@@ -367,6 +392,14 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 	}
 	foundBy := map[string]string{}
 	var sources []string
+	// A historical grouping attempt's warnings follow its pinned instruction.
+	if inst := oldGroupingInstruction(m); inst != nil {
+		instructionKey := p.key(strings.TrimSuffix(a.rel, "manifest.json") + inst.Path)
+		if _, reason := p.linked(instructionKey, inst.SizeBytes, inst.SHA256, normalize.CallLogLimitBytes); reason != "" {
+			return
+		}
+		sources = append(sources, instructionKey)
+	}
 	if len(w.Warnings) > 0 {
 		for _, item := range m.Input.Providers {
 			if item.Extraction == nil {
@@ -439,6 +472,9 @@ func (p *projection) probeAttemptFiles(a *attempt) {
 	if a.normalize != nil && a.normalize.Warnings != nil {
 		file := a.normalize.Warnings
 		probe(folder+file.Path, file.SizeBytes, file.SHA256, manifests.MaxWarningsBytes)
+		if inst := oldGroupingInstruction(a.normalize); inst != nil {
+			probe(folder+inst.Path, inst.SizeBytes, inst.SHA256, normalize.CallLogLimitBytes)
+		}
 	}
 	if e, _, _ := evidenceFor(a); e != nil && strings.HasSuffix(e.Path, "/index.json") && e.SizeBytes > 0 {
 		probe(e.Path, e.SizeBytes, e.SHA256, 8<<20)

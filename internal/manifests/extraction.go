@@ -129,7 +129,7 @@ func validateExtractionAttempt(m ExtractionAttempt) error {
 	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
 		return fmt.Errorf("unsafe extraction failure detail")
 	}
-	if err := validateOutcome(m.Outcome, m.Classification); err != nil {
+	if err := ValidateAttemptOutcome(m.Outcome, m.Classification); err != nil {
 		return err
 	}
 	if err := validateTimes(m.StartedAt, m.CompletedAt, m.ElapsedMS); err != nil {

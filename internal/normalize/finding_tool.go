@@ -451,6 +451,15 @@ func validateRange(source []byte, e FindingSelection) error {
 // validateEntry applies the same rules at add and when reading a stored
 // result, so a hand-edited artifact cannot bypass add-time checks.
 func (v *findingValidator) validateEntry(e FindingSelection) error {
+	return v.validateEntryWithFindingCheck(e, func(e FindingSelection) error {
+		if err := validateComment(e.Comment); err != nil {
+			return err
+		}
+		return v.validateCodeSources(e)
+	})
+}
+
+func (v *findingValidator) validateEntryWithFindingCheck(e FindingSelection, checkFinding func(FindingSelection) error) error {
 	source := v.source
 	if err := validateRange(source, e); err != nil {
 		return err
@@ -460,10 +469,7 @@ func (v *findingValidator) validateEntry(e FindingSelection) error {
 		if e.Reason != "" {
 			return rejected("fields", "reason is only for context entries")
 		}
-		if err := validateComment(e.Comment); err != nil {
-			return err
-		}
-		if err := v.validateCodeSources(e); err != nil {
+		if err := checkFinding(e); err != nil {
 			return err
 		}
 		return validateLocation(string(source[e.Start:e.End]), e)
@@ -710,6 +716,10 @@ func validateFindingDocumentVersion(source []byte, doc FindingDocument, requireC
 }
 
 func (v *findingValidator) validateDocument(doc FindingDocument, requireComplete bool, version string) error {
+	return v.validateDocumentWithEntryCheck(doc, requireComplete, version, v.validateEntry)
+}
+
+func (v *findingValidator) validateDocumentWithEntryCheck(doc FindingDocument, requireComplete bool, version string, checkEntry func(FindingSelection) error) error {
 	source := v.source
 	invalid := func(message string) error {
 		return classified(reviewer.InvalidOutput, "extract", message)
@@ -729,7 +739,7 @@ func (v *findingValidator) validateDocument(doc FindingDocument, requireComplete
 			return invalid("finding artifact contains an invalid or repeated entry ID")
 		}
 		seen[e.ID] = true
-		if err := v.validateEntry(e); err != nil {
+		if err := checkEntry(e); err != nil {
 			return invalid(fmt.Sprintf("entry %s: %s", e.ID, err.Error()))
 		}
 	}
@@ -799,6 +809,33 @@ func ValidateExtractionDocumentForInstruction(source ProviderSource, raw []byte,
 }
 
 func validateExtractionDocument(source ProviderSource, raw []byte, version string) (FindingDocument, error) {
+	doc, err := decodeExtractionDocument(source, raw)
+	if err != nil {
+		return FindingDocument{}, err
+	}
+	if err := validateFindingDocumentVersion(source.Body, doc, true, version); err != nil {
+		return FindingDocument{}, err
+	}
+	return doc, nil
+}
+
+// ValidateExtractionDocumentWithFindingCheck verifies a retained document with
+// a caller-supplied rule for finding comments and their code fidelity.
+func ValidateExtractionDocumentWithFindingCheck(source ProviderSource, raw []byte, version string, checkFinding func(FindingSelection) error) (FindingDocument, error) {
+	doc, err := decodeExtractionDocument(source, raw)
+	if err != nil {
+		return FindingDocument{}, err
+	}
+	v := findingValidator{source: source.Body}
+	if err := v.validateDocumentWithEntryCheck(doc, true, version, func(e FindingSelection) error {
+		return v.validateEntryWithFindingCheck(e, checkFinding)
+	}); err != nil {
+		return FindingDocument{}, err
+	}
+	return doc, nil
+}
+
+func decodeExtractionDocument(source ProviderSource, raw []byte) (FindingDocument, error) {
 	if err := validateSource(source.Body); err != nil {
 		return FindingDocument{}, err
 	}
@@ -807,9 +844,6 @@ func validateExtractionDocument(source ProviderSource, raw []byte, version strin
 	}
 	var doc FindingDocument
 	if err := strictFindingJSON(raw, &doc); err != nil {
-		return FindingDocument{}, err
-	}
-	if err := validateFindingDocumentVersion(source.Body, doc, true, version); err != nil {
 		return FindingDocument{}, err
 	}
 	return doc, nil

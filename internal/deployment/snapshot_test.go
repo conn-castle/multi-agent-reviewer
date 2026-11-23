@@ -82,6 +82,32 @@ func TestDecodeRejectsEachInvalidField(t *testing.T) {
 	}
 }
 
+// An earlier record's lower minimum still gets every other check.
+func TestValidateWithConcurrencyUsesOnlyTheGivenMinimum(t *testing.T) {
+	s := validSnapshot()
+	s.Workflow.ProviderConcurrency = 1
+	if err := s.ValidateWithConcurrency(1); err != nil {
+		t.Fatalf("positive concurrency rejected under minimum 1: %v", err)
+	}
+	if got := failure.Message(s.Validate()); got != "deployment snapshot provider concurrency is below the enabled-reviewer limit" {
+		t.Fatalf("Validate error = %q", got)
+	}
+	for want, mutate := range map[string]func(*Snapshot){
+		"deployment snapshot configuration is incomplete": func(s *Snapshot) { s.Workflow.ProviderConcurrency = 0 },
+		"deployment snapshot image digest is invalid":     func(s *Snapshot) { s.Images["trusted"] = "sha256:abc" },
+		"deployment snapshot task resources are invalid": func(s *Snapshot) {
+			s.Tasks["prepare"] = Task{Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/prepare:1", Image: "trusted", CPU: 0, MemoryMiB: 512, TimeoutSeconds: 900}
+		},
+	} {
+		s := validSnapshot()
+		s.Workflow.ProviderConcurrency = 1
+		mutate(&s)
+		if got := failure.Message(s.ValidateWithConcurrency(1)); got != want {
+			t.Errorf("ValidateWithConcurrency(1) error = %q, want %q", got, want)
+		}
+	}
+}
+
 func TestDecodeRejectsUnknownFields(t *testing.T) {
 	body, err := json.Marshal(validSnapshot())
 	if err != nil {

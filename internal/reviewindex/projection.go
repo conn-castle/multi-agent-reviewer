@@ -13,10 +13,12 @@ import (
 	"maps"
 	"path"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
@@ -117,6 +119,8 @@ type projection struct {
 	review         *row
 	manifest       stage.LoadedRun
 	manifestReason string
+	manifestRoster map[string]string
+	admission      admissionEvidence
 	admissionOnly  bool
 	generations    map[int64]*execution
 	latest         int64
@@ -125,6 +129,7 @@ type projection struct {
 type execution struct {
 	input        *cloudstage.PrepareRequest
 	inputReason  string
+	oldSettings  *oldSettings
 	inputSources []string
 	raw          map[string]json.RawMessage
 	ends         []endRecord
@@ -184,6 +189,26 @@ func (p *projection) linked(key string, size int64, sum string, max int64) ([]by
 	return body, reason
 }
 
+// record reads a JSON record the loader takes facts from. A record that fails
+// plainRecord is invalid before any decoder or raw lookup sees it.
+func (p *projection) record(key string, max int64) ([]byte, string) {
+	body, reason := p.read(key, max)
+	if reason == "" && !plainRecord(body) {
+		reason = invalid
+	}
+	return body, reason
+}
+
+// linkedRecord is record for a pinned record, and reports its own issue as
+// linked does.
+func (p *projection) linkedRecord(key string, size int64, sum string, max int64) ([]byte, string) {
+	body, reason := p.linked(key, size, sum, max)
+	if reason == "" && !plainRecord(body) {
+		reason = p.reject(key, invalid)
+	}
+	return body, reason
+}
+
 func (p *projection) checkLink(key string, size int64, sum string) string {
 	o, found := p.objects[key]
 	if !found {
@@ -229,6 +254,62 @@ func fields(body []byte) map[string]json.RawMessage {
 	return m
 }
 
+var plainName = regexp.MustCompile(`^[a-z0-9_.-]+$`)
+
+// plainRecord admits a record only if it is exactly one JSON value whose
+// objects never repeat a member name and name members only with lowercase
+// ASCII letters, digits, '_', '-' and '.'. Every writer stayed within these
+// names. Go's decoder binds names case-insensitively and lets a repeated
+// member win, so only such a record lets the exact-name raw lookups and the
+// typed decode read the same member.
+func plainRecord(body []byte) bool {
+	type object struct {
+		names   map[string]bool
+		wantKey bool
+	}
+	var stack []*object // nil entries are arrays
+	valueDone := func() {
+		if n := len(stack); n > 0 && stack[n-1] != nil {
+			stack[n-1].wantKey = true
+		}
+	}
+	// json.Valid applies Go's nesting limit before the walk allocates per
+	// level, and the token reader would replace invalid UTF-8 silently.
+	if !utf8.Valid(body) || !json.Valid(body) {
+		return false
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	for {
+		t, err := d.Token()
+		if err != nil {
+			return false
+		}
+		if n := len(stack); n > 0 && stack[n-1] != nil && stack[n-1].wantKey && t != json.Delim('}') {
+			name, _ := t.(string)
+			if !plainName.MatchString(name) || stack[n-1].names[name] {
+				return false
+			}
+			stack[n-1].names[name], stack[n-1].wantKey = true, false
+			continue
+		}
+		switch t {
+		case json.Delim('{'):
+			stack = append(stack, &object{names: map[string]bool{}, wantKey: true})
+		case json.Delim('['):
+			stack = append(stack, nil)
+		case json.Delim('}'), json.Delim(']'):
+			stack = stack[:len(stack)-1]
+			valueDone()
+		default:
+			valueDone()
+		}
+		if len(stack) == 0 {
+			_, err := d.Token()
+			return err == io.EOF
+		}
+	}
+}
+
 func present(m map[string]json.RawMessage, name string) bool {
 	value := m[name]
 	return len(value) > 0 && !bytes.Equal(value, []byte("null"))
@@ -261,32 +342,38 @@ func (p *projection) reject(key string, reason string) string {
 
 func (p *projection) readManifest() {
 	key := p.key("run-manifest.json")
-	body, reason := p.read(key, artifacts.MaxManifestBytes)
-	if reason == "" {
-		reason = version(body, "schema_version", manifests.RunManifestSchema)
-	}
-	if reason == "" {
-		var err error
-		p.manifest, err = stage.LoadRunManifest(p.ctx, p.source, "", p.run)
-		if err != nil || p.manifest.Size != p.objects[key].size || p.manifest.SHA256 != p.objects[key].sum {
-			reason = invalid
-		}
-	}
+	body, reason := p.record(key, artifacts.MaxManifestBytes)
 	p.manifestReason = reason
+	if reason != "" {
+		return
+	}
+	o := p.objects[key]
+	live, err := stage.LoadRunManifest(p.ctx, p.source, "", p.run)
+	if err == nil && live.Size == o.size && live.SHA256 == o.sum &&
+		version(body, "schema_version", manifests.RunManifestSchema) == "" {
+		p.manifest = live
+		return
+	}
+	m, roster, reason := decodeOldRun(body, p.run)
+	p.manifestReason = reason
+	if reason == "" {
+		p.manifest = stage.LoadedRun{Manifest: m, Size: o.size, SHA256: o.sum}
+		p.manifestRoster = roster
+	}
 }
 
 func (p *projection) readInput(g int64, rel string) {
 	x := p.generation(g)
 	key := p.key(rel)
-	body, reason := p.read(key, artifacts.MaxManifestBytes)
+	body, reason := p.record(key, artifacts.MaxManifestBytes)
 	if reason != "" {
 		x.inputReason = p.reject(key, reason)
 		return
 	}
-	i, err := cloudstage.DecodeExecutionInput(body)
+	i, old, ok := decodeStoredInput(body, g)
 	raw := fields(body)
 	_, compact := raw["stored_input"]
-	if err != nil || compact || i.RunID != p.run ||
+	if !ok || compact || i.RunID != p.run ||
 		(g == 0 && (i.Recovery != nil || i.StoredInputPath != "" && i.StoredInputPath != rel)) ||
 		(g > 0 && (i.Recovery == nil || i.Recovery.Generation != g || i.StoredInputPath != rel)) {
 		x.inputReason = p.reject(key, invalid)
@@ -327,7 +414,7 @@ func (p *projection) readInput(g int64, rel string) {
 		}
 		if root.input.Bucket != i.Bucket || prior.input.Bucket != i.Bucket ||
 			!strings.EqualFold(root.input.Repository, i.Repository) || root.input.PullNumber != i.PullNumber ||
-			!reflect.DeepEqual(root.input.Settings, i.Settings) || !sameRecoveryRoster(prior.input.Providers, i.Providers) {
+			!reflect.DeepEqual(root.input.Settings, i.Settings) || !reflect.DeepEqual(root.oldSettings, old) || !sameRecoveryRoster(prior.input.Providers, i.Providers) {
 			x.inputReason = p.reject(key, invalid)
 			return
 		}
@@ -356,7 +443,7 @@ func (p *projection) readInput(g int64, rel string) {
 		}
 		x.inputSources = append(x.inputSources, p.key("run-manifest.json"))
 	}
-	x.input, x.inputReason, x.raw = &i, "", raw
+	x.input, x.inputReason, x.raw, x.oldSettings = &i, "", raw, old
 }
 
 func sameRecoveryRoster(previous, next []cloudstage.ProviderWork) bool {
@@ -374,7 +461,7 @@ func sameRecoveryRoster(previous, next []cloudstage.ProviderWork) bool {
 
 func (p *projection) readEnd(g int64, redrive int32, key string) {
 	x := p.generation(g)
-	body, reason := p.read(key, recorder.MaxExecutionEndBytes)
+	body, reason := p.record(key, recorder.MaxExecutionEndBytes)
 	if reason == "" {
 		reason = version(body, "schema_version", recorder.ExecutionEndSchema)
 	}
@@ -404,7 +491,7 @@ func endName(arn, run string, g int64) bool {
 func (p *projection) describe() {
 	r := p.review
 	key := p.key(reviewrecord.DescriptionPath)
-	body, reason := p.read(key, reviewrecord.MaxDescriptionBytes)
+	body, reason := p.record(key, reviewrecord.MaxDescriptionBytes)
 	if reason == missing && (p.admissionOnly || p.generations[0].machine == "FixtureMachine") {
 		r.mark(layout, "title author_id author_login head_ref base_ref pr_metadata_source pr_metadata_observed_at")
 		return
@@ -505,6 +592,7 @@ func (p *projection) projectReview() {
 	if p.manifestReason != "" && !(p.admissionOnly && p.manifestReason == missing) {
 		p.issue(p.key("run-manifest.json"), p.manifestReason)
 	}
+	p.projectAdmissionRepository(r)
 	p.describe()
 	p.add("reviews", r)
 }
@@ -525,7 +613,7 @@ func timestamp(raw string) *time.Time {
 }
 
 func (p *projection) projectExecution(g int64, x *execution) {
-	if x.input == nil && len(x.ends) == 0 {
+	if x.input == nil && len(x.ends) == 0 && (g != 0 || p.admission.outcome == "") {
 		return
 	}
 	r := newRow(map[string]any{"run_id": p.run, "generation": g})
@@ -538,14 +626,14 @@ func (p *projection) projectExecution(g int64, x *execution) {
 		}
 		if ref := x.input.Deployment; ref != nil {
 			key, _ := deployment.Key(*ref)
-			body, reason := p.linked(key, ref.SizeBytes, ref.SHA256, artifacts.MaxManifestBytes)
+			body, reason := p.linkedRecord(key, ref.SizeBytes, ref.SHA256, artifacts.MaxManifestBytes)
 			if reason == "" {
 				var wire int
 				if json.Unmarshal(fields(body)["schema_version"], &wire) != nil || wire < 1 {
 					reason = p.reject(key, invalid)
 				} else if wire != 1 {
 					reason = p.reject(key, unknown)
-				} else if _, err := deployment.Load(p.ctx, p.source, x.input.Bucket, *ref); err != nil {
+				} else if !validDeployment(body) {
 					reason = p.reject(key, invalid)
 				}
 			}
@@ -574,6 +662,9 @@ func (p *projection) projectExecution(g int64, x *execution) {
 		for _, end := range x.ends {
 			p.sourceFor(r, end.key)
 		}
+	}
+	if g == 0 {
+		p.projectAdmissionOutcome(r)
 	}
 	p.add("executions", r)
 }
@@ -627,7 +718,7 @@ func fileKey(key string) bool {
 		return false
 	}
 	switch {
-	case rel == "run-manifest.json", rel == reviewrecord.DescriptionPath, rel == cloudstage.StoredInputPath, auxiliaryFiles[rel],
+	case rel == "run-manifest.json", rel == reviewrecord.DescriptionPath, rel == cloudstage.StoredInputPath, rel == "admission.json", auxiliaryFiles[rel],
 		attemptKind(rel) != "", strings.HasPrefix(rel, "execution-end/"),
 		strings.HasPrefix(rel, "recovery/") && path.Base(rel) == cloudstage.StoredInputPath:
 		return true
@@ -640,10 +731,11 @@ func fileKey(key string) bool {
 	return attemptFiles[name] && attemptKind(parent+"manifest.json") != ""
 }
 
-var auxiliaryFiles = map[string]bool{"checkout.tar.gz": true, "diff.patch": true, "admission.json": true, "head.json": true, "preparation.json": true}
+var auxiliaryFiles = map[string]bool{"checkout.tar.gz": true, "diff.patch": true, "head.json": true, "preparation.json": true}
 
 var attemptFiles = map[string]bool{"native-output": true, "instruction": true, "output-schema": true, "normalized-output": true,
-	"warnings": true, "call-log": true, "extraction-output": true, "launch-evidence": true}
+	"warnings": true, "call-log": true, "extraction-output": true, "launch-evidence": true,
+	"model-input": true, "draft-output": true}
 
 func auxiliary(rel string) bool {
 	if auxiliaryFiles[rel] {
@@ -651,10 +743,10 @@ func auxiliary(rel string) bool {
 	}
 	parts := strings.Split(rel, "/")
 	switch parts[0] {
-	case "timing", "call-logs", "preparation", "finalization":
+	case "timing", "call-logs", "preparation", "finalization", "context":
 		return len(parts) > 1
 	case "status":
-		return len(parts) == 3 && parts[1] == "join" && strings.HasSuffix(parts[2], ".json")
+		return len(parts) > 2 && parts[1] == "timing" || len(parts) == 3 && parts[1] == "join" && strings.HasSuffix(parts[2], ".json")
 	}
 	for i := 1; i < len(parts); i++ {
 		if attemptKind(strings.Join(parts[:i], "/")+"/manifest.json") == "" {
@@ -671,6 +763,7 @@ func auxiliary(rel string) bool {
 func (p *projection) collect(keys []string) map[string]string {
 	inputs := map[int64]string{0: cloudstage.StoredInputPath}
 	attempts := map[string]string{}
+	hasAdmission := false
 	p.readManifest()
 	for _, key := range keys {
 		rel := strings.TrimPrefix(key, p.prefix)
@@ -697,6 +790,8 @@ func (p *projection) collect(keys []string) map[string]string {
 			} else {
 				inputs[g] = rel
 			}
+		case rel == "admission.json":
+			hasAdmission = true
 		case attemptKind(rel) != "":
 			attempts[rel] = attemptKind(rel)
 		case malformedAttemptKey(rel):
@@ -726,6 +821,9 @@ func (p *projection) collect(keys []string) map[string]string {
 	}
 	for _, g := range slices.Sorted(maps.Keys(inputs)) {
 		p.readInput(g, inputs[g])
+	}
+	if hasAdmission {
+		p.readAdmission()
 	}
 	return attempts
 }

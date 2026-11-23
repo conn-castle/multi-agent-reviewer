@@ -27,7 +27,7 @@ const schemaVersion = 1
 
 // projectionVersion is bumped whenever a merged change can alter rows for
 // unchanged sources, so every run is projected again on the next load.
-const projectionVersion = 1
+const projectionVersion = 2
 
 // Load creates or checks the index, projects each run, and reports committed
 // coverage for this sweep. Each run is committed independently.

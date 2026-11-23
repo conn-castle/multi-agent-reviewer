@@ -145,7 +145,7 @@ func validateProviderAttempt(m ProviderAttempt) error {
 	if strings.TrimSpace(m.Model) == "" || strings.TrimSpace(m.Reasoning) == "" {
 		return fmt.Errorf("provider attempt model is invalid")
 	}
-	if err := validateOutcome(m.Outcome, m.Classification); err != nil {
+	if err := ValidateAttemptOutcome(m.Outcome, m.Classification); err != nil {
 		return err
 	}
 	if err := validateTimes(m.StartedAt, m.CompletedAt, m.ElapsedMS); err != nil {
@@ -363,7 +363,7 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 	if strings.TrimSpace(m.Model) == "" || strings.TrimSpace(m.Reasoning) == "" {
 		return fmt.Errorf("normalization attempt model is invalid")
 	}
-	if err := validateOutcome(m.Outcome, m.Classification); err != nil {
+	if err := ValidateAttemptOutcome(m.Outcome, m.Classification); err != nil {
 		return err
 	}
 	if err := validateTimes(m.StartedAt, m.CompletedAt, m.ElapsedMS); err != nil {
@@ -488,7 +488,8 @@ func validateLinked(obj LinkedObject) error {
 	return nil
 }
 
-func validateOutcome(outcome, classification string) error {
+// ValidateAttemptOutcome checks the outcome and classification of an attempt.
+func ValidateAttemptOutcome(outcome, classification string) error {
 	if outcome != "success" && outcome != "failed" {
 		return fmt.Errorf("attempt outcome is invalid")
 	}
