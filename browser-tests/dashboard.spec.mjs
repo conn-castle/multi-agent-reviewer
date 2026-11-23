@@ -1013,6 +1013,180 @@ test("review settings save through the authenticated handler and retain custom m
   ).toHaveText("future-codex-test-model");
 });
 
+test("review settings stage controls stay whole and readable near the card breakpoint", async ({
+  page,
+}) => {
+  await open(page, "review-settings");
+  const stages = ["Normalize findings", "Combine findings"];
+  for (const title of stages) {
+    await page
+      .getByRole("combobox", { name: title + " agent", exact: true })
+      .click();
+    await page
+      .getByRole("option", { name: "Antigravity", exact: true })
+      .click();
+    // A long catalog model that the model column clipped just above the
+    // breakpoint before its label could wrap.
+    await page
+      .getByRole("combobox", { name: title + " model", exact: true })
+      .click();
+    await page
+      .getByRole("option", { name: "gemini-3.8-flash-medium", exact: true })
+      .click();
+  }
+  // 574px sits just above the stage card breakpoint; 420px is a phone width
+  // where the cards previously split into two columns.
+  for (const width of [574, 420]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const wrap of await page.locator(".stage-table-wrap").all())
+      expect(
+        await wrap.evaluate((e) => e.scrollWidth - e.clientWidth),
+      ).toBeLessThanOrEqual(1);
+    for (const title of stages)
+      for (const [part, value] of [
+        ["agent", "Antigravity"],
+        ["model", "gemini-3.8-flash-medium"],
+        ["reasoning", "Medium · fixed"],
+      ]) {
+        const control = page.getByRole("combobox", {
+          name: `${title} ${part}`,
+          exact: true,
+        });
+        await expect(control).toBeVisible();
+        await expect(control).toHaveText(value);
+        // The whole label stays inside its box, the control and its cell,
+        // and clear of the chevron. Unrounded geometry catches the sub-pixel
+        // overflow that still shows an ellipsis but rounds away in
+        // scrollWidth.
+        expect(
+          await control.evaluate((trigger) => {
+            const label = trigger.querySelector("span");
+            const range = document.createRange();
+            range.selectNodeContents(label);
+            const text = range.getBoundingClientRect();
+            const outside = (box) =>
+              text.left < box.left - 0.01 ||
+              text.right > box.right + 0.01 ||
+              text.top < box.top - 0.01 ||
+              text.bottom > box.bottom + 0.01;
+            return {
+              clipped: outside(label.getBoundingClientRect()),
+              outsideControl: outside(trigger.getBoundingClientRect()),
+              outsideCell: outside(
+                trigger.closest("td").getBoundingClientRect(),
+              ),
+              overChevron:
+                text.right >
+                trigger.querySelector(":scope > .icon").getBoundingClientRect()
+                  .left +
+                  0.01,
+            };
+          }),
+          `${title} ${part} at ${width}px`,
+        ).toEqual({
+          clipped: false,
+          outsideControl: false,
+          outsideCell: false,
+          overChevron: false,
+        });
+      }
+  }
+  await page
+    .getByRole("button", { name: "Discard changes", exact: true })
+    .click();
+});
+
+test("review drawer keeps long reviewer names and model IDs apart from each other and the result", async ({
+  page,
+}) => {
+  const review = reviewRow(
+    "0000000000000021",
+    "Long reviewer labels",
+    "complete",
+    1,
+  );
+  const name = "ProductionSecurityReviewerAudit";
+  const agents = [
+    { provider: "Claude", model: "opus", reasoning: "low" },
+    {
+      provider: "Codex",
+      model: "codex" + "ProductionDeploymentIdentifier".repeat(4),
+      reasoning: "high",
+    },
+  ].map((agent, i) => ({
+    ...agent,
+    id: "reviewer-" + i,
+    label: name,
+    state: "complete",
+    duration: "45s",
+    message: "Analyzed the changed files.",
+  }));
+  await page.route("**/api/workspace/reviews**", (route) =>
+    route.fulfill({
+      json: new URL(route.request().url()).pathname.endsWith(review.id)
+        ? { review, agents, findings: [], message: "" }
+        : { reviews: [review], nextCursor: "", message: "" },
+    }),
+  );
+  await open(page);
+  await page.getByRole("button", { name: review.title, exact: true }).click();
+  const detail = page.getByRole("dialog");
+  const rows = detail.locator(".agent-progress > div");
+  await expect(rows).toHaveCount(agents.length);
+  // 504px is just above the drawer's phone layout, where the row is tightest.
+  for (const width of [504, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(
+      await detail
+        .locator(".detail-body")
+        .evaluate((e) => e.scrollWidth - e.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    for (const [i, row] of (await rows.all()).entries())
+      expect(
+        await row.evaluate((el) => {
+          const text = (e) => {
+            const range = document.createRange();
+            range.selectNodeContents(e);
+            return [...range.getClientRects()];
+          };
+          const overlaps = (a, b) =>
+            a.left < b.right - 0.5 &&
+            b.left < a.right - 0.5 &&
+            a.top < b.bottom - 0.5 &&
+            b.top < a.bottom - 0.5;
+          const name = el.querySelector("strong");
+          const model = el.querySelector(".agent-model");
+          const result = [".agent-outcome", ".agent-time"].map((s) =>
+            el.querySelector(s).getBoundingClientRect(),
+          );
+          const outside = (e) =>
+            text(e).some(
+              (r) => r.right > e.getBoundingClientRect().right + 0.5,
+            );
+          const box = el.getBoundingClientRect();
+          return {
+            nameOutsideBox: outside(name),
+            modelOutsideBox: outside(model),
+            nameOverModel: text(name).some((a) =>
+              text(model).some((b) => overlaps(a, b)),
+            ),
+            labelsOverResult: [...text(name), ...text(model)].some((a) =>
+              result.some((b) => overlaps(a, b)),
+            ),
+            resultOutsideRow: result.some((r) => r.right > box.right + 0.5),
+          };
+        }),
+        `reviewer ${i} at ${width}px`,
+      ).toEqual({
+        nameOutsideBox: false,
+        modelOutsideBox: false,
+        nameOverModel: false,
+        labelsOverResult: false,
+        resultOutsideRow: false,
+      });
+  }
+});
+
 test("model refresh preserves reviewer drafts and supplies the refreshed choices", async ({
   page,
 }) => {

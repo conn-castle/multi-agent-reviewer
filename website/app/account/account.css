@@ -1533,13 +1533,35 @@
   gap: 12px;
   margin-top: 24px;
 }
-.connection-approval input {
+.connection-approval input:not([type="radio"], [type="checkbox"]) {
   width: 100%;
   min-height: 44px;
   font: inherit;
   padding: 10px 12px;
   border: 1px solid #b7bdb0;
   border-radius: 6px;
+}
+/* Each choice sits beside the words it selects or confirms. */
+.connection-approval fieldset {
+  display: grid;
+  gap: 10px;
+  margin: 22px 0 0;
+}
+.connection-approval legend {
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.connection-approval .checkbox {
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+}
+.connection-approval .checkbox input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 5px 0 0;
+  accent-color: var(--coral);
 }
 .connection-approval button {
   padding: 10px 16px;

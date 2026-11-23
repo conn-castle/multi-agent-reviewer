@@ -577,9 +577,10 @@ h1 {
 }
 .section-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 4px 12px;
   margin-bottom: 16px;
 }
 .section-heading h2 {
@@ -1251,11 +1252,19 @@ tbody tr:hover {
   min-width: 72px;
   font-size: 13px;
   font-weight: 550;
+  /* A long unbroken reviewer name wraps inside its own box instead of
+     painting over the model when the row is tight. */
+  overflow-wrap: anywhere;
 }
 .agent-model {
   color: #6e7665;
   font-size: 11px;
   flex: 1;
+  /* The model label (model ID and reasoning) keeps at least 72px, and a long
+     model ID wraps inside this label instead of pushing the outcome and time
+     off the row. */
+  min-width: 72px;
+  overflow-wrap: anywhere;
 }
 .agent-outcome {
   display: flex;
@@ -2270,21 +2279,31 @@ button.configuration-row:hover {
   .detail-footer .button {
     font-size: 11px;
   }
+  /* Name beside the mark, then model, status and time, then the message,
+     all indented under the name. */
   .agent-progress > div {
+    flex-wrap: wrap;
     padding: 11px 9px;
-    gap: 7px;
+    gap: 6px 7px;
+  }
+  .agent-progress strong {
+    flex: 1 1 calc(100% - 29px);
+    min-width: 0;
   }
   .agent-model {
-    display: none;
-  }
-  .agent-outcome {
-    margin-left: auto;
+    flex: 1 1 0;
+    min-width: 0;
+    margin-left: 29px;
+    overflow-wrap: anywhere;
   }
   .agent-time {
     min-width: 33px;
   }
-  .agent-progress strong {
-    min-width: 70px;
+  .agent-progress > div > p {
+    flex: 1 0 100%;
+    padding-left: 29px;
+    font-size: 12px;
+    color: var(--muted);
   }
   .standard-modal-content {
     padding: 23px;
@@ -2497,6 +2516,16 @@ button:disabled {
 .reviewer-table input:not([type="checkbox"]):hover,
 .stage-fields input:hover {
   border-color: #bbc4ad;
+}
+/* The visible text appears only in card layouts, where no header names it. */
+.reviewer-enabled {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+.reviewer-enabled > span {
+  display: none;
 }
 .reviewer-table input[type="checkbox"] {
   margin: 0;
@@ -3262,6 +3291,13 @@ main[tabindex]:focus-visible {
 .stage-table .choice-trigger {
   font-size: 11px;
 }
+/* Selected stage agents, models and reasoning wrap instead of truncating, so
+   long model names, custom IDs and fixed reasoning stay readable in the
+   narrow stage columns. */
+.stage-table .choice-trigger > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .stage-table .connection-pill {
   font-size: 9px;
   padding: 3px 5px;
@@ -3269,9 +3305,6 @@ main[tabindex]:focus-visible {
 @media (max-width: 760px) {
   .reviewer-table .choice-trigger {
     font-size: 14px;
-  }
-  .stage-table {
-    min-width: 540px;
   }
   .stage-table .choice-trigger {
     font-size: 13px;
@@ -3378,6 +3411,19 @@ main[tabindex]:focus-visible {
   font-size: 14px;
   font-weight: 550;
   margin-bottom: 20px;
+}
+.installation-readiness > .text-button {
+  margin-top: 10px;
+}
+.installation-readiness > h3 {
+  font-size: 13px;
+  font-weight: 550;
+  margin: 20px 0 6px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.installation-readiness > form {
+  margin-top: 20px;
 }
 .installation-state-row {
   display: flex;
@@ -4061,8 +4107,8 @@ body:has(.repository-modal[open]) {
   justify-content: flex-end;
   gap: 7px;
 }
-.repository-modal-content .reviewer-table td:first-child::after {
-  content: "Enabled";
+.repository-modal-content .reviewer-enabled > span {
+  display: inline;
   font-size: 14px;
   color: var(--muted);
 }
@@ -4215,8 +4261,9 @@ body:has(.repository-modal[open]) {
   }
   .repository-modal-content .editor-save-bar > div:last-child {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr);
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
+    margin-left: 0;
   }
   .repository-modal-content .editor-save-bar .button {
     width: 100%;
@@ -4403,4 +4450,263 @@ body:has(.repository-modal[open]) {
 .account-connection-content .button {
   font-size: 16px;
   min-height: 44px;
+}
+
+/* Narrow settings editors show each reviewer and stage as a labelled card,
+   so every setting stays visible without horizontal scrolling. The
+   repository modal keeps its own card layout. */
+.reviewer-table-wrap,
+.stage-table-wrap {
+  container: settings-table / inline-size;
+}
+.repository-modal-content .reviewer-table-wrap,
+.repository-modal-content .stage-table-wrap {
+  container-type: normal;
+}
+@container settings-table (width < 800px) {
+  .reviewer-table {
+    display: block;
+    min-width: 0;
+    table-layout: auto;
+    white-space: normal;
+  }
+  .reviewer-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+  .reviewer-table tbody {
+    display: block;
+  }
+  .reviewer-table tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px 14px;
+    padding: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .reviewer-table tr:last-child {
+    border-bottom: 0;
+  }
+  .reviewer-table td,
+  .reviewer-table td:first-child,
+  .reviewer-table td:last-child {
+    display: block;
+    width: auto;
+    height: auto;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+  .reviewer-table td::before {
+    display: block;
+    margin-bottom: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .reviewer-table td:nth-child(2) {
+    grid-column: 1 / 3;
+    grid-row: 1;
+  }
+  .reviewer-table td:nth-child(2)::before {
+    content: "Reviewer name";
+  }
+  .reviewer-table td:first-child {
+    grid-column: 3;
+    grid-row: 1;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 7px;
+  }
+  .reviewer-enabled > span {
+    display: inline;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .reviewer-table td:first-child input {
+    width: 16px;
+    height: 16px;
+  }
+  .reviewer-table td:nth-child(3)::before {
+    content: "Model";
+  }
+  .reviewer-table td:nth-child(4)::before {
+    content: "Reasoning";
+  }
+  .reviewer-table td:nth-child(5)::before {
+    content: "Review intensity";
+  }
+  .reviewer-table td:nth-child(5):has(.not-applicable) {
+    display: none;
+  }
+  .reviewer-table td:nth-child(6) {
+    grid-column: 1 / 3;
+    align-self: center;
+  }
+  .reviewer-table td:nth-child(7) {
+    grid-column: 3;
+    justify-self: end;
+  }
+  .reviewer-table .choice-trigger {
+    width: 100%;
+  }
+}
+@container settings-table (width < 520px) {
+  .reviewer-table tr {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .reviewer-table td:nth-child(2) {
+    grid-column: 1;
+  }
+  .reviewer-table td:first-child {
+    grid-column: 2;
+    align-self: end;
+    min-height: 31px;
+  }
+  .reviewer-table td:nth-child(3),
+  .reviewer-table td:nth-child(4),
+  .reviewer-table td:nth-child(5) {
+    grid-column: 1 / -1;
+  }
+  .reviewer-table td:nth-child(6) {
+    grid-column: 1;
+  }
+  .reviewer-table td:nth-child(7) {
+    grid-column: 2;
+  }
+}
+/* Matches the stage table's 500px minimum, so the table never scrolls. */
+@container settings-table (width < 500px) {
+  .stage-table {
+    display: block;
+    min-width: 0;
+    table-layout: auto;
+    white-space: normal;
+  }
+  .stage-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+  .stage-table tbody {
+    display: block;
+  }
+  .stage-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 12px;
+  }
+  .stage-table td,
+  .stage-table td:first-child,
+  .stage-table td:last-child {
+    display: block;
+    height: auto;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+  .stage-table td::before {
+    display: block;
+    margin-bottom: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .stage-table td:nth-child(1)::before {
+    content: "Agent";
+  }
+  .stage-table td:nth-child(2)::before {
+    content: "Model";
+  }
+  .stage-table td:nth-child(3)::before {
+    content: "Reasoning";
+  }
+  .stage-table .choice-trigger {
+    width: 100%;
+  }
+}
+
+/* Narrow review lists show each review as a card: title and repository
+   first, then agents, status, findings and start time, with the open
+   control on the right. */
+.review-list .table-scroll {
+  container: review-table / inline-size;
+}
+@container review-table (width < 690px) {
+  .review-list table,
+  .review-list tbody {
+    display: block;
+    min-width: 0;
+  }
+  .review-list thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+  .review-list tr {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 9px 16px;
+    padding: 14px 48px 14px 16px;
+    border-bottom: 1px solid #eceee7;
+  }
+  .review-list tbody tr:last-child {
+    border-bottom: 0;
+  }
+  .review-list td,
+  .review-list td:first-child,
+  .review-list td:last-child {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+  .review-list td:first-child {
+    flex: 1 0 100%;
+    min-width: 0;
+    white-space: normal;
+  }
+  /* Up to ten reviewer marks wrap inside the card's content box, which
+     leaves the right padding to the open control. */
+  .review-list td:nth-child(2) {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .review-list .provider-stack {
+    flex-wrap: wrap;
+    row-gap: 3px;
+  }
+  .review-list .review-title,
+  .review-list .review-meta > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .review-list .review-meta {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .review-list .findings-cell::before {
+    content: "Findings ";
+    color: #6e7665;
+  }
+  .review-list .time-cell::before {
+    content: "Started ";
+  }
+  .review-list td:last-child {
+    position: absolute;
+    top: 50%;
+    right: 14px;
+    transform: translateY(-50%);
+  }
 }

@@ -90,6 +90,53 @@
   border: 1px solid var(--line);
   border-radius: 6px;
 }
+/* Excerpts of a wide screenshot at its original pixel size. Each span shows
+   the --width × --height region at (--x, --y) of a --source-width image,
+   indented by --indent. When a card is narrower than its --line-width, every
+   line in it scales by the same factor. */
+.docs-capture-detail {
+  display: none;
+}
+@media (max-width: 600px) {
+  .docs-capture-detail {
+    display: grid;
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .docs-capture-detail > div {
+    display: grid;
+    min-width: 0;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    /* The screenshot's own page colour behind each excerpt. */
+    background: #fcfcfd;
+  }
+  .docs-capture-detail > div:first-child {
+    background: #f0fbff;
+  }
+  .docs-capture-detail span {
+    display: block;
+    overflow: hidden;
+    width: min(
+      calc(var(--width) * 1px),
+      calc(100% * var(--width) / var(--line-width))
+    );
+    margin-left: min(
+      calc(var(--indent) * 1px),
+      calc(100% * var(--indent) / var(--line-width))
+    );
+    aspect-ratio: var(--width) / var(--height);
+  }
+  .docs-article .docs-capture-detail img {
+    width: calc(100% * var(--source-width) / var(--width));
+    max-width: none;
+    margin-left: calc(-100% * var(--x) / var(--width));
+    margin-top: calc(-100% * var(--y) / var(--width));
+    border: 0;
+    border-radius: 0;
+  }
+}
 .docs-article figcaption {
   margin-top: 8px;
   color: var(--muted);

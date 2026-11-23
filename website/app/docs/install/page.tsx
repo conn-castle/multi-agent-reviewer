@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import type { CSSProperties } from "react";
 import Guide from "../Guide";
 
 export const metadata: Metadata = {
@@ -6,6 +7,28 @@ export const metadata: Metadata = {
   description:
     "Walk through CloudFormation approval, GitHub App setup, and finishing a Multi-Agent Reviewer installation.",
 };
+
+// Excerpt coordinates are pixels in this exact 950×146 screenshot. Recrop them
+// whenever the image changes. Lines in one excerpt scale together when the
+// column is narrower than lineWidth.
+const createStackScreenshot = {
+  src: "/install/cloudformation-create-stack.png",
+  width: 950,
+  height: 146,
+};
+const createStackExcerpts = [
+  {
+    lineWidth: 304,
+    crops: [
+      { x: 12, y: 12, width: 304, height: 34, indent: 0 },
+      { x: 316, y: 12, width: 196, height: 34, indent: 33 },
+    ],
+  },
+  {
+    lineWidth: 312,
+    crops: [{ x: 626, y: 86, width: 312, height: 48, indent: 0 }],
+  },
+];
 
 export default function InstallGuide() {
   return (
@@ -57,14 +80,56 @@ export default function InstallGuide() {
       </ol>
       <figure>
         <img
-          src="/install/cloudformation-create-stack.png"
-          width={950}
-          height={146}
+          src={createStackScreenshot.src}
+          width={createStackScreenshot.width}
+          height={createStackScreenshot.height}
           alt="The IAM acknowledgment checkbox and Create stack button in AWS CloudFormation."
         />
+        {/* Phones show the checkbox and buttons from the same screenshot at
+            full size; the screenshot's description already covers them. */}
+        <div
+          className="docs-capture-detail"
+          aria-hidden="true"
+          style={
+            { "--source-width": createStackScreenshot.width } as CSSProperties
+          }
+        >
+          {createStackExcerpts.map(({ lineWidth, crops }) => (
+            <div
+              key={crops[0].x}
+              style={{ "--line-width": lineWidth } as CSSProperties}
+            >
+              {crops.map((crop) => (
+                <span
+                  key={crop.x}
+                  style={
+                    {
+                      "--x": crop.x,
+                      "--y": crop.y,
+                      "--width": crop.width,
+                      "--height": crop.height,
+                      "--indent": crop.indent,
+                    } as CSSProperties
+                  }
+                >
+                  <img
+                    src={createStackScreenshot.src}
+                    width={createStackScreenshot.width}
+                    height={createStackScreenshot.height}
+                    alt=""
+                  />
+                </span>
+              ))}
+            </div>
+          ))}
+        </div>
         <figcaption>
-          The acknowledgment appears above Create stack. AWS may mention custom
-          role names, depending on the release.
+          Select{" "}
+          <strong>
+            I acknowledge that AWS CloudFormation might create IAM resources
+          </strong>
+          , then choose <strong>Create stack</strong>, not Create change set.
+          AWS may mention custom role names, depending on the release.
         </figcaption>
       </figure>
       <h3>What the IAM acknowledgment authorizes</h3>

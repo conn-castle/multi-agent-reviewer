@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 )
 
 // TestLifecycleBrowserServer serves the update page over the in-memory update
@@ -83,7 +85,16 @@ func TestLifecycleBrowserServer(t *testing.T) {
 			http.Error(w, e.Error(), 409)
 		}
 	})
+	// Production serves the journey assets and onboarding's shared stylesheet
+	// beside the update page (internal/lifecycleruntime). Without them the
+	// page is unstyled. Importing githubonboarding here would be a cycle.
+	mux.HandleFunc("/github/setup.css", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "../githubonboarding/setup.css")
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if branding.ServeHTTP(w, r) {
+			return
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		_ = r.ParseForm()

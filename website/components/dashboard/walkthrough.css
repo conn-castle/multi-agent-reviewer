@@ -656,9 +656,6 @@
   .walkthrough .wizard-identity {
     font-size: 14px;
   }
-  .walkthrough .arrival-status .status {
-    display: none;
-  }
 }
 @media (max-width: 700px) {
   .walkthrough {
@@ -769,8 +766,20 @@
   .walkthrough .arrival-status strong {
     font-size: 14px;
   }
-  .walkthrough .setup-label {
-    display: none;
+  /* Status moves beneath the text, aligned with it, as in provider rows. */
+  .walkthrough .arrival-status > div,
+  .walkthrough .github-connected {
+    flex-wrap: wrap;
+  }
+  .walkthrough .arrival-status > div > div,
+  .walkthrough .github-connected > div {
+    flex: 1 1 calc(100% - 40px);
+    min-width: 0;
+  }
+  .walkthrough .arrival-status .status,
+  .walkthrough .setup-label,
+  .walkthrough .github-connected .status {
+    margin-left: 40px;
   }
   .walkthrough .wizard-actions {
     padding: 16px 18px;
@@ -838,10 +847,7 @@
   }
   .walkthrough .github-connected {
     padding: 12px;
-    gap: 8px;
-  }
-  .walkthrough .github-connected .status {
-    display: none;
+    gap: 8px 11px;
   }
   .walkthrough .repo-row {
     padding: 17px 12px;

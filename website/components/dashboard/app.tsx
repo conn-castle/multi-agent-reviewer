@@ -653,23 +653,27 @@ function ReviewsPage({
               className="table-scroll"
               hidden={infrastructureStarted !== null && !visible.length}
             >
-              <table>
-                <thead>
-                  <tr>
-                    <th>Pull request</th>
-                    <th>Agents</th>
-                    <th>Status</th>
-                    <th className="findings-heading">Findings</th>
-                    <th>Started</th>
-                    <th>
+              {/* Explicit roles keep table semantics in Safari, which drops
+                  them when the narrow card layout changes table display. */}
+              <table role="table">
+                <thead role="rowgroup">
+                  <tr role="row">
+                    <th role="columnheader">Pull request</th>
+                    <th role="columnheader">Agents</th>
+                    <th role="columnheader">Status</th>
+                    <th role="columnheader" className="findings-heading">
+                      Findings
+                    </th>
+                    <th role="columnheader">Started</th>
+                    <th role="columnheader">
                       <span className="sr-only">Open review</span>
                     </th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody role="rowgroup">
                   {visible.map((r) => (
-                    <tr key={r.id}>
-                      <td>
+                    <tr key={r.id} role="row">
+                      <td role="cell">
                         <button
                           className="review-title"
                           onClick={() => onOpen(r)}
@@ -682,13 +686,13 @@ function ReviewsPage({
                           <span>by {r.author}</span>
                         </div>
                       </td>
-                      <td>
+                      <td role="cell">
                         <ProviderStack names={r.agents} />
                       </td>
-                      <td>
+                      <td role="cell">
                         <Status state={r.state} />
                       </td>
-                      <td className="findings-cell">
+                      <td role="cell" className="findings-cell">
                         {r.findings === null ? (
                           <span className="muted">—</span>
                         ) : r.findings === 0 ? (
@@ -699,8 +703,10 @@ function ReviewsPage({
                           r.findings
                         )}
                       </td>
-                      <td className="time-cell">{r.time}</td>
-                      <td>
+                      <td role="cell" className="time-cell">
+                        {r.time}
+                      </td>
+                      <td role="cell">
                         <button
                           className="icon-button row-open"
                           aria-label={`Open review for ${r.title}`}
@@ -2392,41 +2398,46 @@ function ConfigurationEditor({
                 {block === "reviewers" ? (
                   <div className="reviewer-edit-list">
                     <div className="reviewer-table-wrap">
-                      <table className="reviewer-table">
-                        <thead>
-                          <tr>
-                            <th>
+                      {/* Explicit roles: see the review list table. */}
+                      <table className="reviewer-table" role="table">
+                        <thead role="rowgroup">
+                          <tr role="row">
+                            <th role="columnheader">
                               <span className="sr-only">Enabled</span>
                             </th>
-                            <th>Reviewer name</th>
-                            <th>Model</th>
-                            <th>Reasoning</th>
-                            <th>Review intensity</th>
-                            <th>Account</th>
-                            <th>
+                            <th role="columnheader">Reviewer name</th>
+                            <th role="columnheader">Model</th>
+                            <th role="columnheader">Reasoning</th>
+                            <th role="columnheader">Review intensity</th>
+                            <th role="columnheader">Account</th>
+                            <th role="columnheader">
                               <span className="sr-only">Remove</span>
                             </th>
                           </tr>
                         </thead>
-                        <tbody>
+                        <tbody role="rowgroup">
                           {effective.reviewers.map((r) => (
                             <tr
                               key={r.id}
+                              role="row"
                               className={r.enabled ? "" : "reviewer-disabled"}
                             >
-                              <td>
-                                <input
-                                  type="checkbox"
-                                  aria-label={`Enable ${r.label}`}
-                                  checked={r.enabled}
-                                  onChange={(e) =>
-                                    updateReviewer(r.id, {
-                                      enabled: e.target.checked,
-                                    })
-                                  }
-                                />
+                              <td role="cell">
+                                <label className="reviewer-enabled">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Enable ${r.label}`}
+                                    checked={r.enabled}
+                                    onChange={(e) =>
+                                      updateReviewer(r.id, {
+                                        enabled: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  <span>Enable</span>
+                                </label>
                               </td>
-                              <td>
+                              <td role="cell">
                                 <div className="reviewer-name-cell">
                                   <ProviderMark name={r.provider} />
                                   <div>
@@ -2447,7 +2458,7 @@ function ConfigurationEditor({
                                   </div>
                                 </div>
                               </td>
-                              <td>
+                              <td role="cell">
                                 <ModelChoice
                                   label={`${r.label} model`}
                                   selection={r}
@@ -2457,7 +2468,7 @@ function ConfigurationEditor({
                                   }
                                 />
                               </td>
-                              <td>
+                              <td role="cell">
                                 <ReasoningChoice
                                   label={`${r.label} reasoning`}
                                   selection={r}
@@ -2467,7 +2478,7 @@ function ConfigurationEditor({
                                   }
                                 />
                               </td>
-                              <td>
+                              <td role="cell">
                                 {r.provider === "Claude" ? (
                                   <ChoiceMenu
                                     label={`${r.label} review intensity`}
@@ -2492,13 +2503,13 @@ function ConfigurationEditor({
                                   </span>
                                 )}
                               </td>
-                              <td>
+                              <td role="cell">
                                 <ConnectionPill
                                   provider={r.provider}
                                   connected={connections[r.provider]}
                                 />
                               </td>
-                              <td>
+                              <td role="cell">
                                 <button
                                   type="button"
                                   className="icon-button remove-reviewer"
@@ -2631,17 +2642,18 @@ function ConfigurationEditor({
                   </>
                 ) : (
                   <div className="stage-table-wrap">
-                    <table className="stage-table">
-                      <thead>
-                        <tr>
-                          <th>Agent</th>
-                          <th>Model</th>
-                          <th>Reasoning</th>
+                    {/* Explicit roles: see the review list table. */}
+                    <table className="stage-table" role="table">
+                      <thead role="rowgroup">
+                        <tr role="row">
+                          <th role="columnheader">Agent</th>
+                          <th role="columnheader">Model</th>
+                          <th role="columnheader">Reasoning</th>
                         </tr>
                       </thead>
-                      <tbody>
-                        <tr>
-                          <td>
+                      <tbody role="rowgroup">
+                        <tr role="row">
+                          <td role="cell">
                             <ChoiceMenu
                               label={`${configBlockTitles[block]} agent`}
                               values={[effective[block].provider]}
@@ -2666,7 +2678,7 @@ function ConfigurationEditor({
                               }
                             />
                           </td>
-                          <td>
+                          <td role="cell">
                             <ModelChoice
                               label={`${configBlockTitles[block]} model`}
                               selection={effective[block]}
@@ -2677,7 +2689,7 @@ function ConfigurationEditor({
                               }
                             />
                           </td>
-                          <td>
+                          <td role="cell">
                             <ReasoningChoice
                               label={`${configBlockTitles[block]} reasoning`}
                               selection={effective[block]}

@@ -803,6 +803,10 @@ button:disabled,
 .setup .actions {
   margin-top: 33px;
 }
+/* Installation and release identifiers are unbroken tokens. */
+.setup code {
+  overflow-wrap: anywhere;
+}
 .back {
   font-size: 17px;
   color: var(--muted);

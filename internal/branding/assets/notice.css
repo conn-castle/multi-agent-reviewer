@@ -21,6 +21,20 @@
   height: 22px;
   flex: 0 0 22px;
 }
+/* An icon leads its message: the text follows the icon and the icon lines
+   up with the first line. */
+.notice:has(> svg:first-child) {
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: 14px;
+}
+.notice > svg:first-child {
+  margin-top: 2px;
+}
+.notice > svg:first-child + * {
+  flex: 1;
+  min-width: 0;
+}
 .notice.warning {
   background: #fffaf0;
   border-color: #eadabc;
