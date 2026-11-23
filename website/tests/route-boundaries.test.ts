@@ -143,6 +143,8 @@ test("Clerk configuration failure preserves public rendering, unavailable accoun
     for (const path of [
       "/",
       "/contact",
+      "/docs",
+      "/docs/aws-setup",
       "/install/help",
       "/api/license",
       "/api/license/trial-start",

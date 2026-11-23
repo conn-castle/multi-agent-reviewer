@@ -8,6 +8,7 @@ the current software; proposed behavior is labeled separately.
 
 | Task                                                       | Guide                                                               |
 | ---------------------------------------------------------- | ------------------------------------------------------------------- |
+| Choose AWS accounts and set up installer access            | [Recommended AWS setup](installation.md#recommended-aws-setup)      |
 | Install, connect accounts, and run the first review        | [Installation](installation.md)                                     |
 | Configure reviewers, inheritance, and automatic follow-ups | [Review settings](installation.md#configure-reviews)                |
 | Apply a new release safely                                 | [Updates](installation.md#updates)                                  |

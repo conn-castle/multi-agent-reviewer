@@ -453,6 +453,12 @@ export default function InstallationIntro({
         MAR runs in your AWS account. Choose where to install it, then we’ll
         walk you through AWS approval and connecting GitHub.
       </p>
+      <p>
+        <a href="/docs/aws-setup" target="_blank" rel="noopener">
+          Choose and prepare your AWS account <span aria-hidden="true">↗</span>
+          <span className="sr-only"> (opens in a new tab)</span>
+        </a>
+      </p>
       {error && (
         <div className="notice" role="alert">
           <h2>We couldn’t open this setup</h2>
@@ -770,7 +776,14 @@ export default function InstallationIntro({
                 <a href="/account#installations">Your installations</a>.
                 Continue from there if you close this tab.
               </p>
-              <a href="/install/help">Installation help →</a>
+              <a
+                href="/docs/install#approve-aws-setup"
+                target="_blank"
+                rel="noopener"
+              >
+                Installation help <span aria-hidden="true">↗</span>
+                <span className="sr-only"> (opens in a new tab)</span>
+              </a>
             </aside>
           </div>
         )

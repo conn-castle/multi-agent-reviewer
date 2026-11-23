@@ -324,8 +324,13 @@ export default function InstallationWizard({
             Closing this tab doesn’t cancel AWS work. Reopen this installation
             from your <a href="/account#installations">MAR account</a> to
             continue; your saved details are kept.{" "}
-            <a href="/install/help" target="_blank" rel="noopener">
-              Step-by-step AWS help ↗
+            <a
+              href="/docs/install#approve-aws-setup"
+              target="_blank"
+              rel="noopener"
+            >
+              Step-by-step AWS help <span aria-hidden="true">↗</span>
+              <span className="sr-only"> (opens in a new tab)</span>
             </a>
           </p>
         </details>
@@ -779,8 +784,9 @@ function LaunchedJourney({
                   Check the setup stack in AWS ↗
                 </a>{" "}
                 or{" "}
-                <a href="/install/help" target="_blank" rel="noopener">
-                  read installation help ↗
+                <a href="/docs/troubleshooting" target="_blank" rel="noopener">
+                  read installation help <span aria-hidden="true">↗</span>
+                  <span className="sr-only"> (opens in a new tab)</span>
                 </a>
                 .
               </p>

@@ -76,7 +76,7 @@ export default async function proxy(
     pathname.startsWith("/account/") ||
     pathname === "/api/account" ||
     pathname.startsWith("/api/account/") ||
-    // Only the installer page reads server auth; /install/help stays public.
+    // /install reads server auth. /docs is public, and /install/help redirects there.
     pathname === "/install" ||
     pathname === "/connect" ||
     pathname === "/api/connect" ||

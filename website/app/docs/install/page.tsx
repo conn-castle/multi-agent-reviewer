@@ -1,0 +1,148 @@
+import type { Metadata } from "next";
+import Guide from "../Guide";
+
+export const metadata: Metadata = {
+  title: "Install MAR in AWS",
+  description:
+    "Walk through CloudFormation approval, GitHub App setup, and finishing a Multi-Agent Reviewer installation.",
+};
+
+export default function InstallGuide() {
+  return (
+    <Guide
+      path="/docs/install"
+      title="Install MAR in AWS"
+      description="Prepare AWS, connect the GitHub account that owns your repositories, then finish setup in your own MAR dashboard."
+    >
+      <h2 id="before-you-start">Before you start</h2>
+      <p>
+        <a href="/docs/aws-setup">Prepare your dedicated AWS account</a> and
+        note its 12-digit ID and deployment Region. Have the GitHub username of
+        the person who will administer the installation. That person must be
+        able to approve the GitHub App on the personal account or organization
+        you want MAR to review.
+      </p>
+      <p>
+        In the{" "}
+        <a href="/account#installations">MAR account’s Installations page</a>,
+        choose <strong>Install MAR</strong>. Confirm commercial or
+        non-commercial use, the GitHub administrator, the AWS account ID, the
+        Region, and how you sign in to AWS. Choose <strong>Open AWS</strong>{" "}
+        when the guide is ready.
+      </p>
+
+      <h2 id="approve-aws-setup">1. Prepare AWS</h2>
+      <ol>
+        <li>
+          Sign in to the AWS console or choose your account and deployment role
+          in IAM Identity Center. Verify the account ID and Region match the MAR
+          form. If either differs, return to MAR and open the installation from
+          the correct AWS session.
+        </li>
+        <li>
+          In CloudFormation’s <strong>Quick create stack</strong> page, keep the
+          name <code>MultiAgentReviewerSetup</code> and the prefilled
+          parameters. Treat the{" "}
+          <a href="/docs/aws-installation-link">
+            installation link and authorizations
+          </a>{" "}
+          as private.
+        </li>
+        <li>
+          Read the IAM acknowledgment, select the checkbox, and choose{" "}
+          <strong>Create stack</strong>. Keep or reopen the original MAR tab to
+          see progress. When MAR confirms your dashboard is ready, choose{" "}
+          <strong>Continue</strong>.
+        </li>
+      </ol>
+      <figure>
+        <img
+          src="/install/cloudformation-create-stack.png"
+          width={950}
+          height={146}
+          alt="The IAM acknowledgment checkbox and Create stack button in AWS CloudFormation."
+        />
+        <figcaption>
+          The acknowledgment appears above Create stack. AWS may mention custom
+          role names, depending on the release.
+        </figcaption>
+      </figure>
+      <h3>What the IAM acknowledgment authorizes</h3>
+      <p>
+        CloudFormation creates IAM roles and policies in your AWS account for
+        the setup workflow and the services MAR runs. The customer-owned
+        CodeBuild role <code>MultiAgentReviewerInstallation</code> can create
+        and update the MAR stacks and manage their IAM roles. Some grants use{" "}
+        <code>Resource: &quot;*&quot;</code> and can affect existing data and
+        workloads across your AWS account, including resources unrelated to MAR.
+      </p>
+      <p>
+        Examples include reading, changing, or deleting S3 data and Secrets
+        Manager secrets, changing KMS key policies or AWS Backup vault access
+        policies, and stopping ECS tasks. The role can also modify existing
+        Lambda functions, Step Functions workflows, and CodeBuild projects.
+        Modified workloads can run with their existing execution roles, which
+        may have permissions beyond the installer role. Effective access depends
+        on applicable AWS policies, including KMS key policies.
+      </p>
+      <p>
+        These examples cover only part of the role’s permissions. Before
+        approving the stack, have your AWS administrator review the full{" "}
+        <code>CustomerInstallation</code> policy under{" "}
+        <code>Resources → InstallerRole</code> in the installer template used by
+        your CloudFormation <strong>Quick create stack</strong> link. Use a
+        dedicated AWS account for MAR.
+      </p>
+      <p>
+        The acknowledgment includes permission to create named IAM resources
+        when the template uses them (<code>CAPABILITY_NAMED_IAM</code>). AWS
+        uses the roles in your account and keeps your AWS credentials in the AWS
+        sign-in flow.{" "}
+        <a href="https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/control-access-with-iam.html#using-iam-capabilities">
+          AWS CloudFormation IAM capabilities
+        </a>
+      </p>
+
+      <h2 id="connect-github">2. Connect GitHub</h2>
+      <ol>
+        <li>
+          On your private setup page, choose{" "}
+          <strong>My personal account</strong> or{" "}
+          <strong>An organization</strong> based on who owns the repositories.
+          Your GitHub administrator is the personal user you confirmed earlier.
+        </li>
+        <li>
+          Continue to GitHub to create the private App. Install it on the
+          selected account and grant access to the repositories you want
+          reviewed. GitHub returns you to setup.
+        </li>
+        <li>
+          Once MAR confirms repository access, choose <strong>Continue</strong>.
+          To add more repositories later, change the App installation’s
+          repository selection in GitHub.
+        </li>
+      </ol>
+
+      <h2 id="finish-setup">3. Finish setup</h2>
+      <p>
+        Sign in to your MAR dashboard with the approved GitHub user and choose{" "}
+        <strong>Finish setup</strong>. AWS creates the remaining resources and
+        links this installation to your original MAR account. When setup is
+        complete, continue to your workspace, configure the reviewers and
+        connect the required provider accounts.
+      </p>
+      <p className="docs-callout">
+        A <code>CREATE_COMPLETE</code> setup stack only confirms AWS created the
+        setup controls. Use <strong>Outputs → ContinueSetup</strong> on{" "}
+        <code>MultiAgentReviewerSetup</code> to confirm the overall stage.{" "}
+        <a href="/docs/troubleshooting#check-cloudformation">
+          Check CloudFormation and resume progress
+        </a>
+        .
+      </p>
+      <p>
+        <a href="/docs/reviews#first-review">Run your first review</a>.
+      </p>
+    </Guide>
+  );
+}

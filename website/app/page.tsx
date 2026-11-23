@@ -34,6 +34,9 @@ export default function Home() {
                 <path d="M7 17 17 7M7 7h10v10" />
               </svg>
             </a>
+            <a className="text-link" href="/docs">
+              Read the docs
+            </a>
             <a className="text-link" href="/#review">
               See a review ↓
             </a>

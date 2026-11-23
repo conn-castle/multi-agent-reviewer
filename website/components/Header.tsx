@@ -42,6 +42,9 @@ export default function Header({
           <span>reviewer</span>
         </span>
       </a>
+      <a className="mobile-docs-link" href="/docs">
+        Docs
+      </a>
       <button
         ref={toggle}
         className="menu-toggle"
@@ -70,6 +73,7 @@ export default function Header({
       >
         <a href="/#how-it-works">How it works</a>
         <a href="/#pricing">Pricing</a>
+        <a href="/docs">Docs</a>
         <a
           href="https://github.com/conn-castle/multi-agent-reviewer"
           target="_blank"

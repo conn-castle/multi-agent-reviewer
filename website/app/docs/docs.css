@@ -1,0 +1,121 @@
+.docs-layout {
+  display: grid;
+  grid-template-columns: minmax(190px, 230px) minmax(0, 740px);
+  align-items: start;
+  gap: clamp(28px, 5vw, 76px);
+  padding: 48px 0 76px;
+  border-top: 1px solid var(--line);
+}
+.docs-navigation {
+  position: sticky;
+  top: 24px;
+  display: grid;
+  gap: 4px;
+}
+.docs-navigation a {
+  padding: 9px 12px;
+  border-radius: 6px;
+  font-size: 15px;
+  line-height: 1.4;
+}
+.docs-navigation a[aria-current="page"] {
+  background: var(--soft);
+  color: var(--coral);
+  font-weight: 650;
+}
+.docs-article {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 17px;
+}
+.docs-article h1 {
+  margin-bottom: 14px;
+  font: 400 clamp(38px, 5vw, 60px)/1.04 var(--serif);
+  letter-spacing: -0.025em;
+}
+.docs-article .docs-intro {
+  margin-bottom: 32px;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1.5;
+}
+.docs-article h2 {
+  margin: 34px 0 10px;
+  font: 400 clamp(26px, 3vw, 34px)/1.15 var(--serif);
+}
+.docs-article h3 {
+  margin: 24px 0 8px;
+  font-size: 18px;
+}
+.docs-article p,
+.docs-article ul,
+.docs-article ol,
+.docs-article dl {
+  margin: 0 0 16px;
+}
+.docs-article ul,
+.docs-article ol {
+  padding-inline-start: 24px;
+}
+.docs-article li + li {
+  margin-top: 8px;
+}
+.docs-article dt {
+  font-weight: 650;
+}
+.docs-article dd {
+  margin: 0 0 12px;
+}
+.docs-article h2[id] {
+  scroll-margin-top: 24px;
+}
+.docs-article a {
+  color: var(--coral);
+}
+.docs-article code {
+  font: 0.9em var(--mono);
+  background: #f3f4ef;
+  padding: 0.05em 0.25em;
+  box-decoration-break: clone;
+}
+.docs-article figure {
+  width: fit-content;
+  max-width: 100%;
+  margin: 20px 0;
+}
+.docs-article figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.docs-article figcaption {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 15px;
+}
+.docs-article .docs-callout {
+  margin: 20px 0;
+  padding: 14px 18px;
+  border-inline-start: 3px solid var(--coral);
+  background: var(--soft);
+}
+@media (max-width: 860px) {
+  .docs-layout {
+    grid-template-columns: minmax(0, 740px);
+    padding-top: 20px;
+    gap: 25px;
+  }
+  .docs-navigation {
+    position: static;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .docs-navigation a {
+    padding: 7px 8px;
+  }
+}

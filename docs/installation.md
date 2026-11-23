@@ -6,14 +6,63 @@ browser worker, developer reviewer tools and native provider CLIs remain separat
 Published availability still depends on the release and distribution qualification
 gates; a source build or local test does not make a release available.
 
+## Recommended AWS setup
+
+Use a dedicated AWS Organizations member account for each GitHub user or
+organization whose repositories you want MAR to review. Name the AWS account
+`mar-{github-account}`, using the GitHub login or organization name that owns
+the repositories. For example, use `mar-example-org` for `example-org` and
+`mar-example-user` for `example-user`, even if the same person administers both.
+
+MAR supports one installation per AWS account across all regions. Each
+installation connects to one GitHub App installation and can review multiple
+repositories owned by that GitHub account. To review both personal and
+organization repositories, use two AWS member accounts in the same AWS
+Organization. You can manage both installations from the same MAR website
+account and use the same GitHub user as the administrator for both.
+
+1. **Create the member account.** Sign in to the AWS Organizations management
+   account with an authorized role. Under **AWS accounts**, choose **Add an AWS
+   account → Create an AWS account**. Enter the `mar-{github-account}` name
+   and a root email address or alias you control that is unique to this AWS
+   account. Wait for the account to become active and record its 12-digit ID.
+   Use your organization's account factory if it manages provisioning through
+   AWS Control Tower. [Create a member account in AWS Organizations](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_accounts_create.html)
+2. **Assign AWS sign-in access.** In IAM Identity Center, assign your installer
+   user or group to the new account using an existing permission set that can
+   deploy MAR. If your organization uses `AdministratorAccess` for this work,
+   assign it on the dedicated member account. Wait for the assignment to
+   complete, then sign in through your existing AWS access portal and verify
+   the account ID. For CLI access, configure an SSO profile for the new account
+   and verify it with `aws sts get-caller-identity --profile PROFILE --query Account --output text`.
+   [Assign access in IAM Identity Center](https://docs.aws.amazon.com/singlesignon/latest/userguide/assignusers.html)
+3. **Verify the destination.** Check the account ID and the
+   [prerequisites](#prerequisites). Before starting fresh, check your MAR
+   **Installations** list and AWS CloudFormation for an existing setup in
+   this account. If you find one, continue the saved setup in its original
+   Region.
+4. **Start browser setup.** In your MAR website account, open **Installations
+   → Install MAR**. Enter the new AWS account ID and a supported Region, choose
+   IAM Identity Center sign-in, and use your existing AWS access portal.
+   Confirm the account ID and Region in AWS before approving the CloudFormation
+   setup stack. In **Connect GitHub**, choose the GitHub personal account or
+   organization that owns the repositories you want MAR to review.
+   [Browser setup and sign-in](#browser-setup-and-sign-in)
+
+You can bring an existing dedicated MAR account into this naming scheme by
+updating its AWS account display name in place. Verify its account ID before
+and after the rename. MAR uses that ID, so the existing installation and
+review history stay with the account. [Update an AWS account name](https://docs.aws.amazon.com/accounts/latest/reference/manage-acct-update-acct-name.html)
+
 ## Prerequisites
 
 - Access to a published release and its digest-pinned ECR Public images.
   Public image access is separate from commercial-use licensing.
-- AWS credentials for a dedicated non-production account in a commercial AWS
-  region supporting the release's Aurora PostgreSQL/Serverless v2 capabilities.
+- AWS credentials for a dedicated account in a commercial AWS Region
+  supporting the release's Aurora PostgreSQL/Serverless v2 capabilities.
+  Use a separate non-production account for test installations.
   Use a short-lived administrator deployment identity, such as IAM Identity
-  Center / SSO or an assumed role; installation creates IAM roles and policies.
+  Center / SSO or an assumed role. Installation creates IAM roles and policies.
 - **10 available unreserved Lambda concurrency slots** for a fresh installation.
   No function has a positive reservation. Background status work queues outside
   Lambda; other functions in the account compete for the same capacity. A quota
@@ -33,9 +82,11 @@ Provider subscriptions and usage are separate.
 
 Start from your MAR account, select the intended AWS account and region, and
 follow the browser approval. Existing installations are not cleared or adopted.
-The approved numeric GitHub owner creates the GitHub App and confirms setup.
-The App credentials go directly to customer AWS. Sign in to the customer dashboard
-with GitHub; owner-granted administrators can manage reviews and settings.
+The GitHub user approved as the installation administrator creates the private
+GitHub App under the selected personal account or organization and confirms
+setup. The App credentials go directly to customer AWS. Sign in to the customer
+dashboard with GitHub. The installation administrator can grant other users
+access to manage reviews and settings.
 
 Installation progress remains the entry point for interrupted setup. Preserve the
 App, credentials and AWS resources when setup reports an inconsistency. Do not

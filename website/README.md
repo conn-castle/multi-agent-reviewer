@@ -148,6 +148,12 @@ when launching publicly; local development uses `MAR_WEBSITE_COMING_SOON=false`
 for the same behavior. The build's runtime environment allowlist preserves this
 setting in the deployed server bundle.
 
+The customer documentation starts at `/docs`, linked from the homepage,
+navigation, and footer. It uses the same preview and public-launch visibility
+as the rest of the site. The installer links to the AWS approval and
+troubleshooting sections. For the launch check, open the homepage signed out
+and follow **Read the docs** to confirm `/docs` opens without a preview cookie.
+
 ## Amplify Hosting
 
 The website targets **managed Amplify Hosting compute**, with a normal Next.js

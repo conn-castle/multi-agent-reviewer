@@ -22,6 +22,7 @@ export default function Footer() {
           </p>
         </div>
         <nav className="footer-navigation" aria-label="Footer">
+          <a href="/docs">Documentation</a>
           <a href="/contact">Contact</a>
         </nav>
       </div>

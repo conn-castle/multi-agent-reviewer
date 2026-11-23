@@ -190,6 +190,7 @@ nav a {
 nav a:not(.nav-cta):hover {
   text-decoration: underline;
 }
+.mobile-docs-link,
 .menu-toggle {
   display: none;
 }
@@ -1148,6 +1149,14 @@ footer {
   .section-caption h2 {
     font-size: 48px;
   }
+  .mobile-docs-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    margin-inline-start: auto;
+    font-size: 16px;
+    font-weight: 600;
+  }
   .menu-toggle {
     display: inline-flex;
     align-items: center;
@@ -1757,6 +1766,7 @@ footer.site-footer {
 .footer-navigation {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
 }
 .footer-navigation a {
   font-size: 16px;
@@ -2915,49 +2925,6 @@ footer.site-footer {
     margin-top: 6px;
   }
 }
-/* The genuine AWS screenshot, clipped to its own rounded card edge so the
-   page shows through outside it (insets/radius measured from the 540x607
-   image, as percentages so the clip scales with the image). */
-.install-help-screenshot {
-  display: block;
-  width: 100%;
-  max-width: 540px;
-  height: auto;
-  margin: 18px 0;
-  clip-path: inset(0.17% 0.56% 0.33% 0.56% round 2.96% / 2.64%);
-}
-.install-help h2 {
-  font: 600 22px/1.35 var(--sans);
-  margin: 34px 0 10px;
-}
-.install-help p,
-.install-help li {
-  font-size: 17px;
-  line-height: 1.65;
-  max-width: 760px;
-}
-.install-help ul {
-  padding-left: 22px;
-}
-.install-help-approval {
-  margin: 20px 0;
-  max-width: 950px;
-}
-.install-help-approval img {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-.install-help-approval figcaption {
-  margin-top: 10px;
-  color: var(--muted);
-  font-size: 15px;
-  line-height: 1.55;
-}
-.install-help li + li {
-  margin-top: 8px;
-}
-
 .installation-spinner {
   display: inline-block;
   width: 18px;
