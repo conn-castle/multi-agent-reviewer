@@ -1077,7 +1077,7 @@ func changeParameters(template []byte, current []ct.Parameter, values map[string
 // errResuming is Aurora Serverless v2 resuming or scaling, which resolves on
 // its own; steps then wait for the database's RDS events. Other database
 // errors fail the step.
-var errResuming = errors.New("check failed: the review history database was still resuming or unavailable")
+var errResuming = errors.New(checkFailed + "the review history database was still resuming or unavailable")
 
 func resuming(e error) bool {
 	return errors.As(e, new(*rdsdatatypes.DatabaseResumingException)) || errors.As(e, new(*rdsdatatypes.DatabaseUnavailableException))
@@ -1095,12 +1095,17 @@ func (u Updater) check(ctx context.Context, st, next State) (StepOutput, error) 
 	return StepOutput{Done: e == nil}, e
 }
 
+// checkFailed begins every error of verified, the Check step's own label, so
+// failureMessage shows that label once whichever step reports them, and the
+// update page tells a check failure from Resume's own.
+const checkFailed = "Check failed: "
+
 // verified requires the endpoints to respond and, when a review count was
 // recorded, the review history to hold exactly that many reviews.
 func (u Updater) verified(ctx context.Context, b Binding, o *Operation) error {
 	for _, url := range []string{b.ManagementOrigin + "/assets/logo.svg", b.WebhookOrigin + "/health", b.Origin + "/assets/logo.svg"} {
 		if e := u.Health(ctx, url); e != nil {
-			return fmt.Errorf("check failed: %s did not respond: %s", url, SafeDiagnostic(e))
+			return fmt.Errorf(checkFailed+"%s did not respond: %s", url, SafeDiagnostic(e))
 		}
 	}
 	if o.Reviews == nil {
@@ -1111,10 +1116,10 @@ func (u Updater) verified(ctx context.Context, b Binding, o *Operation) error {
 		return errResuming
 	}
 	if e != nil {
-		return fmt.Errorf("check failed: could not count saved reviews: %s", SafeDiagnostic(e))
+		return fmt.Errorf(checkFailed+"could not count saved reviews: %s", SafeDiagnostic(e))
 	}
 	if count != *o.Reviews {
-		return fmt.Errorf("check failed: review history has %d reviews, but %d were recorded after pausing; inspect the database and its pre-update backup", count, *o.Reviews)
+		return fmt.Errorf(checkFailed+"review history has %d reviews, but %d were recorded after pausing; inspect the database and its pre-update backup", count, *o.Reviews)
 	}
 	return nil
 }
@@ -1141,7 +1146,9 @@ func (u Updater) resume(ctx context.Context, st, next State) (StepOutput, error)
 	o := next.Operation
 	stacks, atRelease, settled, e := u.stacksAt(ctx, st.Binding, o.Target.BundleID)
 	if e == nil && !settled {
-		e = errors.New("check failed: a CloudFormation stack is still changing")
+		// Resume's own condition, not a check: failureMessage labels it
+		// with this step.
+		e = errors.New("a CloudFormation stack is still changing")
 	}
 	if e == nil {
 		e = u.reopen(ctx, st.Binding, &next, true)
@@ -1229,7 +1236,7 @@ func (u Updater) fail(ctx context.Context, st, next State, message string, workf
 		if e := u.reopen(ctx, st.Binding, &next, workflow); workflow && errors.Is(e, errResuming) {
 			return later(recheck), nil
 		} else if e != nil {
-			o.Phase, o.Failure = "checks_failed", message+" "+e.Error()+" Reviews stay paused."
+			o.Phase, o.Failure = "checks_failed", message+" "+strings.TrimSuffix(e.Error(), ".")+". Reviews stay paused."
 		}
 	}
 	_, e := u.save(ctx, st, next)

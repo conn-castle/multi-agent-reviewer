@@ -287,15 +287,33 @@ export default function InstallationIntro({
       awsTab = window.open("about:blank", "_blank");
       if (awsTab) {
         awsTab.opener = null;
-        awsTab.document.title = "Preparing AWS setup · MAR";
-        const heading = awsTab.document.createElement("h1");
-        heading.textContent = "Preparing your AWS setup…";
-        const note = awsTab.document.createElement("p");
+        const page = awsTab.document;
+        page.title = "Preparing AWS setup · MAR";
+        // Without a viewport, phones lay this page out 980px wide.
+        const viewport = page.createElement("meta");
+        viewport.name = "viewport";
+        viewport.content = "width=device-width,initial-scale=1";
+        page.head.append(viewport);
+        const heading = page.createElement("h1");
+        heading.style.cssText =
+          "display:flex;align-items:center;gap:14px;margin:0 0 16px;font-size:clamp(26px,6vw,34px);line-height:1.25";
+        const spinner = page.createElement("span");
+        spinner.setAttribute("aria-hidden", "true");
+        spinner.style.cssText =
+          "flex:none;width:22px;height:22px;box-sizing:border-box;border:2px solid #dfd4c1;border-top-color:#923f30;border-radius:50%";
+        if (!awsTab.matchMedia("(prefers-reduced-motion: reduce)").matches)
+          spinner.animate(
+            [{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }],
+            { duration: 1000, iterations: Infinity },
+          );
+        heading.append(spinner, "Preparing your AWS setup…");
+        const note = page.createElement("p");
+        note.style.cssText = "margin:0";
         note.textContent =
           "MAR is saving your setup. AWS sign-in will open here shortly. Your installation stays open in the original tab.";
-        awsTab.document.body.style.cssText =
-          "margin:0;padding:15vh 10vw;background:#faf9f6;color:#292d26;font:18px/1.6 system-ui,sans-serif;max-width:720px";
-        awsTab.document.body.append(heading, note);
+        page.body.style.cssText =
+          "margin:0;padding:15vh clamp(20px,10vw,96px);background:#faf9f6;color:#292d26;font:18px/1.6 system-ui,sans-serif;max-width:720px;overflow-wrap:anywhere";
+        page.body.append(heading, note);
       }
       const release = await request("/api/account/install", {
         use: purpose,

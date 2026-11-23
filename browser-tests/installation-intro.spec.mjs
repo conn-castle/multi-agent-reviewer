@@ -113,6 +113,26 @@ test("AWS approval saves one identifiable setup, resumes after reload, and compl
  await expect(page).toHaveURL(`${origin}/install?installation=${id}&step=continue`);
 });
 
+test("the reserved AWS tab waits at phone width, isolated from MAR, until the setup handoff",async({browser})=>{
+ const context=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+ try{
+  const page=await context.newPage();
+  await api(page);
+  let release;const saved=new Promise(done=>release=done);
+  await page.route("**/api/account/install",async r=>{await saved;return r.fallback();});
+  await context.route("https://*.console.aws.amazon.com/**",r=>r.fulfill({body:"AWS approval boundary",contentType:"text/html"}));
+  await page.goto(origin+"/install");await details(page);
+  await page.getByRole("button",{name:"Continue",exact:true}).click();
+  const popup=context.waitForEvent("page");
+  await page.getByRole("button",{name:"Open AWS ↗",exact:true}).click();
+  const aws=await popup;
+  await expect(aws.getByRole("heading",{name:"Preparing your AWS setup…",exact:true})).toBeVisible();
+  expect(await aws.evaluate(()=>({opener:window.opener,width:innerWidth,scroll:document.documentElement.scrollWidth}))).toEqual({opener:null,width:390,scroll:390});
+  release();
+  await expect(aws).toHaveURL(/console\.aws\.amazon\.com/);
+ }finally{await context.close();}
+});
+
 test("invalid SSO details and duplicate AWS destinations retain the form and offer the existing setup",async({page})=>{
  const state=await api(page);await page.goto(origin+"/install");await details(page);
  await page.getByRole("combobox",{name:"How do you sign in to AWS?",exact:true}).selectOption("sso");

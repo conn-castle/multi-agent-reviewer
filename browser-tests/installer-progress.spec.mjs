@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
@@ -105,14 +106,33 @@ test('download approval uses the existing MAR session and one confirmation witho
       approved++;
       return route.fulfill({ json:{ status:'ready' } });
     }
+    // The page's own site stylesheets inside the public frame it renders in.
+    if (url.pathname==='/styles.css') return route.fulfill({ contentType:'text/css', body:['website/app/globals.css','website/app/account/account.css'].map(path => readFileSync(resolve(root,path),'utf8')).join('\n') });
+    if (/^\/fonts\/[\w.-]+$/.test(url.pathname)) return route.fulfill({ body:readFileSync(resolve(root,'website/public'+url.pathname)) });
     expect(url.pathname).toBe('/account/download-renewal');
-    return route.fulfill({ contentType:'text/html', body:'<!doctype html><div id="app"></div><script src="/app.js"></script>' });
+    return route.fulfill({ contentType:'text/html', body:'<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css"><div class="shell"><main id="main"><div id="app"></div></main></div><script src="/app.js"></script></html>' });
   });
   await page.goto(origin+'/account/download-renewal?id='+id);
   await expect(page.getByRole('button',{name:'Renew download access',exact:true})).toBeVisible();
-  await expect(page.getByText('Saved release:',{exact:false})).toContainText('v1.2.3');
+  await expect(page.getByRole('heading',{level:1,name:'Renew download access'})).toBeVisible();
+  // Full identifiers stay readable and wrap within a phone-width page.
+  await expect(page.getByText('Saved release: v1.2.3',{exact:true})).toBeVisible();
+  // The version and action lead; exact identifiers wait behind a disclosure
+  // that opens before the action at phone width without overflowing.
+  await page.setViewportSize({width:390,height:844});
+  const identifiers = page.getByText('Installation and release identifiers',{exact:true});
+  await expect(page.getByText(id,{exact:true})).toBeHidden();
+  expect((await page.getByRole('button',{name:'Renew download access',exact:true}).boundingBox()).y).toBeLessThan((await identifiers.boundingBox()).y);
+  await identifiers.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('definition').filter({hasText:id})).toBeVisible();
+  await expect(page.getByRole('definition').filter({hasText:'a'.repeat(64)})).toHaveText('a'.repeat(64));
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   await expect(page.getByRole('textbox')).toHaveCount(0);
-  await expect(page.getByRole('link',{name:/GitHub/i})).toHaveCount(0);
+  // Renewal itself never sends the user to GitHub; the site frame may link it.
+  const approval = page.getByRole('region',{name:'Renew download access',exact:true});
+  await expect(approval).toBeVisible();
+  await expect(approval.getByRole('link',{name:/GitHub/i})).toHaveCount(0);
   await page.getByRole('button',{name:'Renew download access',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('Return to AWS installation progress');
   expect(approved).toBe(1);

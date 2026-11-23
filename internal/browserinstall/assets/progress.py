@@ -174,7 +174,7 @@ if (token) {
     account_context = '<p class="quiet-note">AWS account ' + html.escape(os.environ["MAR_EXPECTED_ACCOUNT"]) + ' · ' + html.escape(region) + '</p>' if csrf else ""
     checked = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
     status_footer = '<div class="status-footer"><p class="muted" aria-live="off">Checked ' + checked + (' · Updates automatically' if active or pending else '') + '</p><a class="text-button" href="/">↻ Refresh status</a></div>'
-    extra_css = '.panel>h2{font:400 32px/1.2 var(--serif);margin:0 0 20px}.site-label{max-width:260px}.panel p{overflow-wrap:anywhere}.panel button{margin:8px 12px 8px 0}.panel>a{display:inline-block;margin:8px 12px 16px 0}#notice:empty{display:none}'
+    extra_css = '.panel>h2{display:flex;align-items:center;gap:12px;font:400 32px/1.2 var(--serif);margin:0 0 20px}@media(max-width:700px){.panel>h2{align-items:flex-start}}.site-label{max-width:260px}.panel p{overflow-wrap:anywhere}.panel button{margin:8px 12px 8px 0}.panel>a{display:inline-block;margin:8px 12px 16px 0}#notice:empty{display:none}'
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MAR installation progress</title><link rel="icon" href="{JOURNEY_LOGO}" type="image/svg+xml">

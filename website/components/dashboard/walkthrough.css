@@ -103,7 +103,7 @@
 }
 .walkthrough .step-rail strong {
   display: block;
-  color: #8c9482;
+  color: var(--muted);
   font-size: 14px;
   line-height: 1.4;
   margin-top: 1px;
@@ -111,9 +111,19 @@
 }
 .walkthrough .step-rail small {
   display: block;
-  color: #9ca392;
+  color: var(--muted);
   font-size: 14px;
   margin-top: 4px;
+}
+/* Upcoming steps stay readable beside the rail; the compact mobile stepper
+   keeps its dimmed dots. */
+@media (min-width: 701px) {
+  .walkthrough .step-rail button:disabled {
+    opacity: 1;
+  }
+  .walkthrough .step-number {
+    color: var(--muted);
+  }
 }
 .walkthrough .step-rail .current .step-number {
   background: var(--coral);
@@ -312,7 +322,7 @@
   gap: 13px;
 }
 .walkthrough .wizard-actions > div > span {
-  color: #88907d;
+  color: var(--muted);
   font-size: 14px;
   max-width: none;
 }
@@ -647,7 +657,7 @@
   .walkthrough .wizard-panel h1 {
     font-size: 25px;
   }
-  .walkthrough .wizard-actions > div > span {
+  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
     display: none;
   }
   .walkthrough .wizard-header {
@@ -790,9 +800,9 @@
     padding: 9px 11px;
   }
   .walkthrough .wizard-actions > div {
-    gap: 0;
+    gap: 12px;
   }
-  .walkthrough .wizard-actions > div > span {
+  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
     display: none;
   }
   .walkthrough .wizard-footer {
@@ -974,7 +984,7 @@
     grid-template-columns: 205px minmax(0, 1fr);
     gap: 22px;
   }
-  .walkthrough .wizard-actions > div > span {
+  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
     display: none;
   }
 }
@@ -1085,7 +1095,7 @@
   .walkthrough .wizard-actions > div {
     justify-content: flex-start;
   }
-  .walkthrough .wizard-actions > div:not(:has(button)) {
+  .walkthrough .wizard-actions > div:not(:has(button, .action-blocker)) {
     display: none;
   }
   .walkthrough .wizard-actions .back {

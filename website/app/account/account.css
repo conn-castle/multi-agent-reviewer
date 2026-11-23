@@ -833,7 +833,7 @@
 }
 .account-workspace dialog {
   width: min(540px, calc(100vw - 32px));
-  max-height: 85vh;
+  max-height: calc(100dvh - 40px);
   overflow-y: auto;
   border: 1px solid #c7cebd;
   border-radius: 8px;
@@ -841,13 +841,12 @@
   color: var(--ink);
   box-shadow: 0 20px 80px #292b2726;
 }
+/* Centred by the modal's own insets so the header stays within short and
+   mobile viewports. */
 .account-workspace dialog[open] {
   position: fixed;
-  top: 50%;
-  left: 0;
-  right: 0;
+  inset: 0;
   margin: auto;
-  transform: translateY(-50%);
   z-index: 30;
 }
 .account-workspace .dialog-header {
@@ -1042,9 +1041,10 @@
   color: var(--muted);
   margin: 0 0 12px;
 }
+/* Step status, not an action: the setup-next link below is the action. */
 .account-workspace .setup-step-state {
   font-size: 14px;
-  font-weight: 500;
+  color: var(--muted);
 }
 .account-workspace .setup-next {
   display: flex;
@@ -1587,6 +1587,32 @@
   margin-top: 22px;
 }
 
+/* Exact identifiers stay available for support, after the action. */
+.connection-approval .renewal-identifiers {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+  margin-top: 28px;
+  font-size: 16px;
+}
+.connection-approval .renewal-identifiers summary {
+  cursor: pointer;
+}
+.connection-approval .renewal-facts {
+  display: grid;
+  gap: 14px;
+  margin: 16px 0 0;
+}
+.connection-approval .renewal-facts dt {
+  font-size: 16px;
+  font-weight: 600;
+}
+.connection-approval .renewal-facts dd {
+  margin: 2px 0 0;
+}
+.connection-approval .renewal-facts code {
+  font-size: 15px;
+}
+
 /* Installation inventory and progress details. */
 .account-workspace .installations-view {
   max-width: 1240px;
@@ -1924,13 +1950,6 @@
   .account-workspace .installation-progress-dialog .dialog-actions .button {
     width: 100%;
   }
-}
-
-.account-workspace .installations-view dialog[open] {
-  inset: 0;
-  margin: auto;
-  transform: none;
-  max-height: calc(100dvh - 40px);
 }
 
 .account-workspace .installation-progress-steps {

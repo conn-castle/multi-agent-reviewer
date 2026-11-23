@@ -1897,6 +1897,50 @@ func TestUnfinishedPlanningLeavesNoChangeSets(t *testing.T) {
 	}
 }
 
+// A stack still changing when Resume runs is Resume's failure, not a failed
+// check: the stored message and the page name Resume, reviews stay paused,
+// and running the checks again reopens them once the stack settles.
+func TestResumeWhileAStackIsChangingNamesResume(t *testing.T) {
+	h := newHarness(t)
+	page := h.page(nil)
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup", "apply", "check")
+	stack := h.cloud.stacks["MultiAgentReviewer"]
+	settled := stack.StackStatus
+	stack.StackStatus = ct.StackStatusUpdateInProgress
+	_, cause := h.step("resume")
+	if cause == nil {
+		t.Fatal("Resume reopened reviews while a stack was changing")
+	}
+	if _, e := h.fail(cause); e != nil {
+		t.Fatal(e)
+	}
+	st := h.state()
+	if st.AdmissionOpen || st.Operation.Phase != "checks_failed" || st.Operation.Step != "resume" {
+		t.Fatalf("unsettled Resume: open=%v %+v", st.AdmissionOpen, st.Operation)
+	}
+	if want := "Resume failed: a CloudFormation stack is still changing. Reviews stay paused."; st.Operation.Failure != want {
+		t.Fatalf("failure = %q, want %q", st.Operation.Failure, want)
+	}
+	body := h.get(t, page, "/")
+	for _, want := range []string{"Resume needs attention.", "Reviews stay paused because the Resume step did not finish.", "Resume failed: a CloudFormation stack is still changing.", "Run checks again", "Reviews reopen when the checks pass and Resume finishes."} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("page lacks %q: %s", want, body)
+		}
+	}
+	if lower := strings.ToLower(body); strings.Contains(lower, "check failed") || strings.Contains(lower, "when every check passes") {
+		t.Fatalf("page calls Resume's failure a failed check: %s", body)
+	}
+	stack.StackStatus = settled
+	if w := h.post(t, page, "retry-checks", 1); w.Code != 303 {
+		t.Fatalf("retry checks failed: %d %s", w.Code, w.Body.String())
+	}
+	h.through(t, "check", "resume")
+	if st = h.state(); st.Operation.Phase != "complete" || !st.AdmissionOpen {
+		t.Fatalf("checks run again after the stack settled: open=%v %+v", st.AdmissionOpen, st.Operation)
+	}
+}
+
 // A new update cannot start while a stack from an earlier update is still
 // changing; reviews stay paused until the stacks settle.
 func TestStartWaitsUntilEveryStackHasSettled(t *testing.T) {

@@ -172,6 +172,23 @@ test("a confirmed seat selection stays usable when unrelated follow-up reads wou
   await dialog
     .getByRole("button", { name: "Look up account", exact: true })
     .click();
+  await expect(
+    dialog.getByRole("button", { name: "Select account", exact: true }),
+  ).toBeVisible();
+  // The tallest state still opens with its title and close control on screen.
+  for (const [width, height] of [
+    [390, 844],
+    [320, 568],
+  ]) {
+    await page.setViewportSize({ width, height });
+    const title = await dialog
+      .getByRole("heading", { name: "Add GitHub account", exact: true })
+      .boundingBox();
+    expect(title.y).toBeGreaterThanOrEqual(0);
+    await expect(
+      dialog.getByRole("button", { name: "Close dialog", exact: true }),
+    ).toBeInViewport();
+  }
   await dialog
     .getByRole("button", { name: "Select account", exact: true })
     .click();

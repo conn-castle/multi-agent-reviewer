@@ -137,9 +137,22 @@ test("fresh walkthrough saves a single-provider setup, survives reload, and requ
   await page
     .getByRole("button", { name: "Set up reviews", exact: true })
     .click();
-  await expect(
-    page.getByRole("button", { name: "Configure reviewers", exact: true }),
-  ).toBeDisabled();
+  const configure = page.getByRole("button", {
+    name: "Configure reviewers",
+    exact: true,
+  });
+  await expect(configure).toBeDisabled();
+  // The reason it is disabled stays visible and tied to it at every width.
+  const reason = "Connect at least one provider to continue.";
+  await expect(configure).toHaveAccessibleDescription(reason);
+  for (const [width, height] of [
+    [390, 844],
+    [834, 1112],
+    [2048, 1100],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await expect(page.getByText(reason, { exact: true })).toBeVisible();
+  }
   await expect(
     page.getByRole("region", { name: "MAR account connection", exact: true }),
   ).toHaveCount(0);
@@ -182,8 +195,24 @@ test("fresh walkthrough saves a single-provider setup, survives reload, and requ
   await page.reload();
   expect((await workspace(page)).revision).toBe(initial.revision);
   await expect(
-    page.getByRole("checkbox", { name: "Enable muse", exact: true }),
+    page.getByRole("checkbox", { name: "Enable Muse", exact: true }),
   ).toBeChecked();
+  // A second Muse reviewer gets its own name beside the default, which is
+  // shown by provider name while its saved label stays "muse".
+  await page
+    .getByRole("combobox", { name: "Add connected reviewer", exact: true })
+    .click();
+  await page.getByRole("option", { name: /^Muse/ }).click();
+  await expect(page.locator(".reviewer-card-heading strong")).toHaveText([
+    "Muse",
+    "Muse 2",
+  ]);
+  const second = page.getByRole("checkbox", {
+    name: "Enable Muse 2",
+    exact: true,
+  });
+  await expect(second).toBeChecked();
+  await second.uncheck();
   await expect(
     page.getByRole("button", { name: "Confirm repositories", exact: true }),
   ).toBeEnabled();
@@ -230,7 +259,7 @@ test("fresh walkthrough saves a single-provider setup, survives reload, and requ
     "Saving could not be confirmed",
   );
   await expect(
-    page.getByRole("checkbox", { name: "Enable muse", exact: true }),
+    page.getByRole("checkbox", { name: "Enable Muse", exact: true }),
   ).toBeChecked();
   expect((await workspace(page)).revision).toBe(initial.revision);
   fail = false;
@@ -247,6 +276,11 @@ test("fresh walkthrough saves a single-provider setup, survives reload, and requ
   expect(
     saved.defaults.reviewers.filter((r) => r.enabled).map((r) => r.provider),
   ).toEqual(["Muse"]);
+  // The card names the default reviewer by its provider; its saved label is
+  // unchanged.
+  expect(
+    saved.defaults.reviewers.filter((r) => r.enabled).map((r) => r.label),
+  ).toEqual(["muse"]);
   expect(saved.defaults.normalize.provider).toBe("Muse");
   expect(saved.defaults.combine.provider).toBe("Muse");
   expect(saved.ready).toBe(true);

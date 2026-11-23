@@ -20,9 +20,14 @@ export default async function Page({
   const { id } = await searchParams;
   if (!id || !/^[a-f\d-]{36}$/i.test(id))
     return (
-      <main>
-        <h1>Open the download approval link from AWS installation progress.</h1>
-      </main>
+      <section className="connection-approval" aria-labelledby="renewal-title">
+        <p className="eyebrow">AWS installation</p>
+        <h1 id="renewal-title">Renew download access</h1>
+        <p role="alert">
+          This link is incomplete. Open the download approval link from AWS
+          installation progress.
+        </p>
+      </section>
     );
   if (!session.userId)
     return session.redirectToSignIn({

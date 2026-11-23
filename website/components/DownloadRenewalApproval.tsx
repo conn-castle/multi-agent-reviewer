@@ -150,29 +150,32 @@ export default function DownloadRenewalApproval({ id }: { id: string }) {
     }
   }
   return (
-    <main id="main" className="shell setup">
-      <h1>Renew download access</h1>
+    <section className="connection-approval" aria-labelledby="renewal-title">
+      <p className="eyebrow">AWS installation</p>
+      <h1 id="renewal-title">Renew download access</h1>
       <p role="status">{message}</p>
       {signIn ? (
-        <a
-          href={`/sign-in?${new URLSearchParams({ redirect_url: `/account/download-renewal?id=${encodeURIComponent(id)}` })}`}
-        >
-          Sign in and continue
-        </a>
+        <div className="actions">
+          <a
+            className="button"
+            href={`/sign-in?${new URLSearchParams({ redirect_url: `/account/download-renewal?id=${encodeURIComponent(id)}` })}`}
+          >
+            Sign in and continue
+          </a>
+        </div>
       ) : (
         retry && (
-          <button disabled={busy} onClick={() => setRead(read + 1)}>
-            Retry / check saved status
-          </button>
+          <div className="actions">
+            <button disabled={busy} onClick={() => setRead(read + 1)}>
+              Retry / check saved status
+            </button>
+          </div>
         )
       )}
       {preview && (
         <>
           <p>
-            Installation: <code>{preview.installation_id}</code>
-          </p>
-          <p>
-            Saved release: {preview.version} · <code>{preview.release_id}</code>
+            Saved release: <strong>{preview.version}</strong>
           </p>
           <p>
             This grants temporary private downloads and public-profile access
@@ -180,12 +183,31 @@ export default function DownloadRenewalApproval({ id }: { id: string }) {
             and account connections stay unchanged.
           </p>
           {preview.status === "pending" && (
-            <button disabled={busy} onClick={approve}>
-              {busy ? "Renewing…" : "Renew download access"}
-            </button>
+            <div className="actions">
+              <button className="primary" disabled={busy} onClick={approve}>
+                {busy ? "Renewing…" : "Renew download access"}
+              </button>
+            </div>
           )}
+          <details className="renewal-identifiers">
+            <summary>Installation and release identifiers</summary>
+            <dl className="renewal-facts">
+              <div>
+                <dt>Installation ID</dt>
+                <dd>
+                  <code>{preview.installation_id}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>Release ID</dt>
+                <dd>
+                  <code>{preview.release_id}</code>
+                </dd>
+              </div>
+            </dl>
+          </details>
         </>
       )}
-    </main>
+    </section>
   );
 }

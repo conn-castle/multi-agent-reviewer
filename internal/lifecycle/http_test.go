@@ -106,8 +106,24 @@ func TestUpdatePageOffersRunChecksAgainAfterCheckFailure(t *testing.T) {
 		t.Fatal(e)
 	}
 	body := h.get(t, page, "/")
-	if !strings.Contains(body, "Run checks again") || !strings.Contains(body, "https://webhook.test/health did not respond") || strings.Contains(body, "Start update") {
+	if !strings.Contains(body, "Run checks again") || !strings.Contains(body, "Check failed: https://webhook.test/health did not respond") || strings.Contains(body, "Start update") {
 		t.Fatalf("check failure page is wrong: %s", body)
+	}
+	if n := strings.Count(strings.ToLower(body), "check failed:"); n != 1 {
+		t.Fatalf("check failure page labels the failure %d times: %s", n, body)
+	}
+	// Earlier releases stored the label twice; the page still shows it once.
+	st := h.state()
+	legacy := st
+	legacy.Revision++
+	o := st.Operation.clone()
+	o.Failure = "Check failed: check failed: https://webhook.test/health did not respond: HTTP 502. Reviews stay paused."
+	legacy.Operation = &o
+	if e := h.store.Save(context.Background(), st, legacy); e != nil {
+		t.Fatal(e)
+	}
+	if body := h.get(t, page, "/"); !strings.Contains(body, "Check failed: https://webhook.test/health did not respond: HTTP 502.") || strings.Count(strings.ToLower(body), "check failed:") != 1 {
+		t.Fatalf("stored check failure is not shown once: %s", body)
 	}
 	h.cloud.unhealthy = ""
 	if w := h.post(t, page, "retry-checks", 1); w.Code != 303 {
@@ -117,6 +133,77 @@ func TestUpdatePageOffersRunChecksAgainAfterCheckFailure(t *testing.T) {
 	body = h.get(t, page, "/")
 	if !strings.Contains(body, "is installed.") {
 		t.Fatal("completed update not confirmed")
+	}
+}
+
+// Earlier releases recorded "Resume failed: check failed: " both for checks
+// that failed during Resume and for Resume's unsettled stack; the page names
+// the step each actually belongs to.
+func TestUpdatePageNamesTheStepOfStoredResumeFailures(t *testing.T) {
+	h := newHarness(t)
+	page := h.page(nil)
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup", "apply", "check")
+	h.cloud.unhealthy = "https://webhook.test"
+	_, cause := h.step("resume")
+	if cause == nil {
+		t.Fatal("unhealthy endpoint passed Resume's check")
+	}
+	if _, e := h.fail(cause); e != nil {
+		t.Fatal(e)
+	}
+	for _, c := range []struct{ stored, heading, shown, absent string }{
+		{
+			stored:  "Resume failed: check failed: https://webhook.test/health did not respond: HTTP 502. Reviews stay paused.",
+			heading: "Checks need attention.",
+			shown:   "Check failed: https://webhook.test/health did not respond: HTTP 502. Reviews stay paused.",
+			absent:  "Resume failed",
+		},
+		{
+			stored:  "Resume failed: check failed: could not count saved reviews: timeout. Reviews stay paused.",
+			heading: "Checks need attention.",
+			shown:   "Check failed: could not count saved reviews: timeout. Reviews stay paused.",
+			absent:  "Resume failed",
+		},
+		{
+			stored:  "Resume failed: check failed: a CloudFormation stack is still changing. Reviews stay paused.",
+			heading: "Resume needs attention.",
+			shown:   "Resume failed: a CloudFormation stack is still changing. Reviews stay paused.",
+			absent:  "check failed",
+		},
+	} {
+		st := h.state()
+		if st.AdmissionOpen || st.Operation.Phase != "checks_failed" || st.Operation.Step != "resume" {
+			t.Fatalf("failed Resume: open=%v %+v", st.AdmissionOpen, st.Operation)
+		}
+		legacy := st
+		legacy.Revision++
+		o := st.Operation.clone()
+		o.Failure = c.stored
+		legacy.Operation = &o
+		if e := h.store.Save(context.Background(), st, legacy); e != nil {
+			t.Fatal(e)
+		}
+		body := h.get(t, page, "/")
+		for _, want := range []string{c.heading, c.shown, "Run checks again"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("stored %q: page lacks %q: %s", c.stored, want, body)
+			}
+		}
+		if strings.Contains(strings.ToLower(body), strings.ToLower(c.absent)) {
+			t.Fatalf("stored %q: page shows %q: %s", c.stored, c.absent, body)
+		}
+		if n := strings.Count(strings.ToLower(body), "failed:"); n != 1 {
+			t.Fatalf("stored %q: page labels the failure %d times: %s", c.stored, n, body)
+		}
+	}
+	h.cloud.unhealthy = ""
+	if w := h.post(t, page, "retry-checks", 1); w.Code != 303 {
+		t.Fatalf("retry checks failed: %d %s", w.Code, w.Body.String())
+	}
+	h.through(t, "check", "resume")
+	if st := h.state(); st.Operation.Phase != "complete" || !st.AdmissionOpen {
+		t.Fatalf("checks run again: open=%v %+v", st.AdmissionOpen, st.Operation)
 	}
 }
 

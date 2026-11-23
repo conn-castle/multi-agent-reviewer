@@ -979,7 +979,7 @@ test("review settings save through the authenticated handler and retain custom m
 }) => {
   await open(page, "review-settings");
   await page
-    .getByRole("textbox", { name: "codex reviewer name", exact: true })
+    .getByRole("textbox", { name: "Codex reviewer name", exact: true })
     .fill("Security pass");
   await page
     .getByRole("combobox", { name: "Security pass model", exact: true })
@@ -1106,17 +1106,26 @@ test("review drawer keeps long reviewer names and model IDs apart from each othe
     1,
   );
   const name = "ProductionSecurityReviewerAudit";
+  const longModel = "codex" + "ProductionDeploymentIdentifier".repeat(4);
   const agents = [
-    { provider: "Claude", model: "opus", reasoning: "low" },
+    { provider: "Claude", model: "opus", reasoning: "low", label: name },
+    { provider: "Codex", model: longModel, reasoning: "high", label: name },
     {
       provider: "Codex",
-      model: "codex" + "ProductionDeploymentIdentifier".repeat(4),
+      model: longModel,
       reasoning: "high",
+      label:
+        "An extended name for frontend dependency security and runtime compatibility",
+    },
+    {
+      provider: "Codex",
+      model: "example-model",
+      reasoning: "high",
+      label: "Reviewer",
     },
   ].map((agent, i) => ({
     ...agent,
     id: "reviewer-" + i,
-    label: name,
     state: "complete",
     duration: "45s",
     message: "Analyzed the changed files.",
@@ -1134,7 +1143,7 @@ test("review drawer keeps long reviewer names and model IDs apart from each othe
   const rows = detail.locator(".agent-progress > div");
   await expect(rows).toHaveCount(agents.length);
   // 504px is just above the drawer's phone layout, where the row is tightest.
-  for (const width of [504, 1440]) {
+  for (const width of [504, 834, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     expect(
       await detail
@@ -1174,6 +1183,14 @@ test("review drawer keeps long reviewer names and model IDs apart from each othe
               result.some((b) => overlaps(a, b)),
             ),
             resultOutsideRow: result.some((r) => r.right > box.right + 0.5),
+            // Status and time share one line, in order, at the row's end.
+            resultSplit:
+              Math.abs(result[0].top - result[1].top) > 1 ||
+              result[0].right > result[1].left,
+            modelLines: Math.round(
+              model.getBoundingClientRect().height /
+                parseFloat(getComputedStyle(model).lineHeight),
+            ),
           };
         }),
         `reviewer ${i} at ${width}px`,
@@ -1183,7 +1200,19 @@ test("review drawer keeps long reviewer names and model IDs apart from each othe
         nameOverModel: false,
         labelsOverResult: false,
         resultOutsideRow: false,
+        resultSplit: false,
+        modelLines: i === 3 ? 1 : expect.any(Number),
       });
+    // Every reviewer's time ends at the same right edge.
+    const gaps = await rows.evaluateAll((items) =>
+      items.map((el) =>
+        Math.round(
+          el.getBoundingClientRect().right -
+            el.querySelector(".agent-time").getBoundingClientRect().right,
+        ),
+      ),
+    );
+    expect(new Set(gaps).size, `time columns at ${width}px`).toBe(1);
   }
 });
 
@@ -1649,6 +1678,52 @@ test("an unreadable empty result shows a failure and can be retried", async ({
   await expect(
     page.getByRole("heading", { name: "No matching reviews", exact: true }),
   ).toHaveCount(0);
+  // Filters do not explain a failed read, so only Retry is offered.
+  await expect(
+    page.getByRole("button", { name: "Clear filters", exact: true }),
+  ).toHaveCount(0);
+  incomplete = false;
+  await page
+    .getByRole("button", { name: "Retry loading reviews", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", {
+      name: "No reviews in the last 7 days",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Retry loading reviews", exact: true }),
+  ).toHaveCount(0);
+  // Once readable, the sidebar count says what it counts.
+  const nav = page.getByRole("navigation", { name: "Main navigation" });
+  await expect(nav.locator(".nav-count")).toHaveAttribute(
+    "title",
+    "0 running or queued in the review period",
+  );
+  await expect(nav.locator(".nav-count > [aria-hidden]")).toHaveText(
+    "0 active",
+  );
+  await expect(
+    nav.getByRole("link", {
+      name: "Reviews 0 running or queued in the review period",
+      exact: true,
+    }),
+  ).toBeVisible();
+  // A failed read with a filter applied still offers only Retry.
+  incomplete = true;
+  await page
+    .getByRole("textbox", { name: "Search reviews", exact: true })
+    .fill("widget");
+  await expect(
+    page.getByRole("heading", {
+      name: "Review results unavailable",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Clear filters", exact: true }),
+  ).toHaveCount(0);
   incomplete = false;
   await page
     .getByRole("button", { name: "Retry loading reviews", exact: true })
@@ -1657,8 +1732,115 @@ test("an unreadable empty result shows a failure and can be retried", async ({
     page.getByRole("heading", { name: "No matching reviews", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Retry loading reviews", exact: true }),
+    page.getByRole("button", { name: "Clear filters", exact: true }),
+  ).toBeVisible();
+});
+
+test("the sidebar review count stays on its badge within the link at every width", async ({
+  page,
+}) => {
+  // The first page holds at most 100 active reviews.
+  const running = Array.from({ length: 100 }, (_, i) =>
+    reviewRow(String(i + 1).padStart(16, "0"), "Running " + i, "running", 1),
+  );
+  await page.route("**/api/workspace/reviews?**", (route) =>
+    route.fulfill({ json: { reviews: running, nextCursor: "", message: "" } }),
+  );
+  for (const width of [1440, 1100, 900, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page);
+    if (width < 600)
+      await page.getByRole("button", { name: "Toggle navigation" }).click();
+    const link = page
+      .getByRole("navigation", { name: "Main navigation" })
+      .getByRole("link", {
+        name: "Reviews 100 running or queued in the review period",
+        exact: true,
+      });
+    await expect(link).toBeVisible();
+    const fit = await link.evaluate((a) => {
+      const badge = a.querySelector(".nav-count");
+      const box = badge.getBoundingClientRect();
+      const style = getComputedStyle(a);
+      return {
+        clipped: badge.scrollWidth > badge.clientWidth,
+        overflow:
+          box.right -
+          (a.getBoundingClientRect().right -
+            parseFloat(style.paddingRight) -
+            parseFloat(style.borderRightWidth)),
+      };
+    });
+    expect(fit.clipped, `width ${width}`).toBe(false);
+    expect(fit.overflow, `width ${width}`).toBeLessThanOrEqual(0.5);
+  }
+});
+
+test("an empty review list says whether filters or the period hid reviews", async ({
+  page,
+}) => {
+  // Stands in for the server's filtering: an existing review matches only
+  // the unfiltered All reviews query.
+  let existing = null;
+  await page.route("**/api/workspace/reviews?**", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const reviews =
+      existing && !query.get("search") && query.get("tab") === "all"
+        ? [existing]
+        : [];
+    return route.fulfill({ json: { reviews, nextCursor: "", message: "" } });
+  });
+  await open(page);
+  const results = page.locator("#review-results");
+  const period = page.getByRole("combobox", { name: "Review time period" });
+  await expect(
+    results.getByRole("heading", {
+      name: "No reviews in the last 7 days",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    results.getByRole("button", { name: "Clear filters", exact: true }),
   ).toHaveCount(0);
+  // Show all time disappears once used; keyboard focus moves to the period.
+  await results
+    .getByRole("button", { name: "Show all time", exact: true })
+    .focus();
+  await page.keyboard.press("Enter");
+  await expect(period).toHaveValue("all");
+  await expect(
+    results.getByRole("heading", { name: "No reviews yet", exact: true }),
+  ).toBeVisible();
+  await expect(results.getByRole("button")).toHaveCount(0);
+  await expect(period).toBeFocused();
+  // With a review saved, filters that exclude it say so and can be cleared.
+  existing = reviewRow("0000000000000041", "Existing review", "complete", 1);
+  await period.selectOption("7");
+  const row = results.getByRole("button", {
+    name: "Existing review",
+    exact: true,
+  });
+  await expect(row).toBeVisible();
+  await page.getByRole("textbox", { name: "Search reviews" }).fill("missing");
+  await page.getByRole("tab", { name: "Needs attention", exact: true }).click();
+  await expect(
+    results.getByRole("heading", { name: "No matching reviews", exact: true }),
+  ).toBeVisible();
+  await expect(row).toHaveCount(0);
+  // Clear filters also disappears once used; keyboard focus moves to search.
+  await results
+    .getByRole("button", { name: "Clear filters", exact: true })
+    .focus();
+  await page.keyboard.press("Enter");
+  // Clearing restores every filter, not only the last one it sets.
+  const search = page.getByRole("textbox", { name: "Search reviews" });
+  await expect(search).toHaveValue("");
+  await expect(
+    page.getByRole("tab", { name: "All reviews", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(period).toHaveValue("7");
+  await expect(row).toBeVisible();
+  await expect(search).toBeFocused();
 });
 
 test("the authenticated basic management forms remain usable without JavaScript", async ({
@@ -2217,7 +2399,7 @@ test("an empty reviews view discovers newly started work and tabs avoid false co
   await open(page);
   await expect(
     page.getByRole("heading", {
-      name: "No matching reviews",
+      name: "No reviews in the last 7 days",
       exact: true,
     }),
   ).toBeVisible();

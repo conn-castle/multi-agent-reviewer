@@ -239,15 +239,20 @@ select {
   color: var(--coral);
   font-weight: 600;
 }
+/* A compact "N active" label: running and queued reviews. It never shrinks
+   below its text, so the text stays on its background. */
 .nav-count {
+  flex-shrink: 0;
   margin-left: auto;
   display: grid;
   place-items: center;
   background: #f0dfd3;
-  width: 20px;
+  min-width: 20px;
   height: 20px;
+  padding: 0 6px;
   border-radius: 5px;
   font-size: 12px;
+  white-space: nowrap;
 }
 .sidebar nav .nav-settings {
   margin-top: 17px;
@@ -566,7 +571,11 @@ h1 {
   width: 6px;
   height: 6px;
 }
+/* The readiness detail stays visible at every width and wraps beside the
+   status; it explains what needs attention. */
 .readiness-description {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: #6e7665;
 }
@@ -1239,11 +1248,30 @@ tbody tr:hover {
 }
 .agent-progress > div {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 12px 13px;
   border-bottom: 1px solid var(--line);
   font-size: 13px;
+}
+/* A reviewer's message takes its own line under the name, so the model,
+   status and time keep one aligned row at every width. */
+.agent-progress > div > p {
+  flex: 1 0 100%;
+  padding-left: 32px;
+}
+/* Above phone width each row is a grid: a long name or model ID wraps in its
+   own column while status and time stay together at the row's end. */
+@media (min-width: 501px) {
+  .agent-progress > div {
+    display: grid;
+    grid-template-columns: 22px fit-content(40%) minmax(72px, 1fr) auto auto;
+  }
+  .agent-progress > div > p {
+    grid-column: 2 / -1;
+    padding-left: 0;
+  }
 }
 .agent-progress > div:last-child {
   border-bottom: 0;
@@ -1778,6 +1806,11 @@ button.configuration-row:hover {
   .app-shell {
     grid-template-columns: 210px minmax(0, 1fr);
   }
+  /* The narrower sidebars fit the number alone; its title and accessible
+     text still say what it counts. The phone drawer has room for the word. */
+  .nav-count-unit {
+    display: none;
+  }
   .sidebar {
     padding-left: 12px;
     padding-right: 12px;
@@ -1850,9 +1883,6 @@ button.configuration-row:hover {
   }
   .preview-label {
     font-size: 11px;
-  }
-  .readiness-description {
-    display: none;
   }
   .verified-time {
     display: none;
@@ -1992,6 +2022,9 @@ button.configuration-row:hover {
   }
 }
 @media (max-width: 760px) {
+  .nav-count-unit {
+    display: inline;
+  }
   .app-shell {
     display: block;
   }
@@ -2338,8 +2371,9 @@ button.configuration-row:hover {
   .inheritance-badge {
     margin-left: 33px;
   }
+  /* The chevron follows the reviewer count on the wrapped second line. */
   .settings-list .configuration-row > .icon:last-child {
-    display: none;
+    margin-left: 0;
   }
   .installation-row .configuration-name {
     min-width: 150px;
@@ -3368,6 +3402,24 @@ main[tabindex]:focus-visible {
 }
 .installation-overview-heading > .status {
   margin-left: auto;
+}
+/* The update summary sits apart from the installation name, with its link
+   styled as the action it is. */
+.installation-update {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.installation-update h3 {
+  font-size: 14px;
+  font-weight: 550;
+}
+.installation-update p {
+  color: var(--muted);
 }
 .installation-ownership {
   font-size: 12px;
@@ -4816,7 +4868,7 @@ body:has(.repository-modal[open]) {
 }
 .walkthrough .step-rail strong {
   display: block;
-  color: #8c9482;
+  color: var(--muted);
   font-size: 14px;
   line-height: 1.4;
   margin-top: 1px;
@@ -4824,9 +4876,19 @@ body:has(.repository-modal[open]) {
 }
 .walkthrough .step-rail small {
   display: block;
-  color: #9ca392;
+  color: var(--muted);
   font-size: 14px;
   margin-top: 4px;
+}
+/* Upcoming steps stay readable beside the rail; the compact mobile stepper
+   keeps its dimmed dots. */
+@media (min-width: 701px) {
+  .walkthrough .step-rail button:disabled {
+    opacity: 1;
+  }
+  .walkthrough .step-number {
+    color: var(--muted);
+  }
 }
 .walkthrough .step-rail .current .step-number {
   background: var(--coral);
@@ -5025,7 +5087,7 @@ body:has(.repository-modal[open]) {
   gap: 13px;
 }
 .walkthrough .wizard-actions > div > span {
-  color: #88907d;
+  color: var(--muted);
   font-size: 14px;
   max-width: none;
 }
@@ -5360,7 +5422,7 @@ body:has(.repository-modal[open]) {
   .walkthrough .wizard-panel h1 {
     font-size: 25px;
   }
-  .walkthrough .wizard-actions > div > span {
+  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
     display: none;
   }
   .walkthrough .wizard-header {
@@ -5503,9 +5565,9 @@ body:has(.repository-modal[open]) {
     padding: 9px 11px;
   }
   .walkthrough .wizard-actions > div {
-    gap: 0;
+    gap: 12px;
   }
-  .walkthrough .wizard-actions > div > span {
+  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
     display: none;
   }
   .walkthrough .wizard-footer {
@@ -5687,7 +5749,7 @@ body:has(.repository-modal[open]) {
     grid-template-columns: 205px minmax(0, 1fr);
     gap: 22px;
   }
-  .walkthrough .wizard-actions > div > span {
+  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
     display: none;
   }
 }
@@ -5798,7 +5860,7 @@ body:has(.repository-modal[open]) {
   .walkthrough .wizard-actions > div {
     justify-content: flex-start;
   }
-  .walkthrough .wizard-actions > div:not(:has(button)) {
+  .walkthrough .wizard-actions > div:not(:has(button, .action-blocker)) {
     display: none;
   }
   .walkthrough .wizard-actions .back {

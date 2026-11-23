@@ -352,7 +352,18 @@ function Shell({
                 <Icon name={n.icon} />
                 <span>{n.label}</span>
                 {n.id === "reviews" && pendingCount !== undefined && (
-                  <span className="nav-count">{pendingCount}</span>
+                  <span
+                    className="nav-count"
+                    title={`${pendingCount} running or queued in the review period`}
+                  >
+                    <span aria-hidden="true">
+                      {pendingCount}
+                      <span className="nav-count-unit"> active</span>
+                    </span>
+                    <span className="sr-only">
+                      {pendingCount} running or queued in the review period
+                    </span>
+                  </span>
                 )}
               </a>
             ))}
@@ -504,6 +515,14 @@ function ReviewsPage({
   const setRepo = (value: string) => onFilters({ ...filters, repo: value });
   const setPeriod = (value: string) => onFilters({ ...filters, period: value });
   const visible = reviews;
+  const periodRef = useRef<HTMLSelectElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  // Only the default period or All time, with nothing else narrowing results.
+  const unfiltered =
+    tab === "all" &&
+    !search &&
+    repo === "all" &&
+    (period === "7" || period === "all");
   return (
     <>
       <div className="page-heading">
@@ -536,7 +555,7 @@ function ReviewsPage({
               {reviews.filter((review) => review.state !== "complete").length}
             </span>
           </h2>
-          <span>Within your current filters</span>
+          <span>Not yet complete, within your current filters</span>
         </div>
         <div className="active-grid">
           {reviews
@@ -557,6 +576,7 @@ function ReviewsPage({
           <label className="period-select">
             <Icon name="clock" />
             <select
+              ref={periodRef}
               aria-label="Review time period"
               value={period}
               onChange={(e) => setPeriod(e.target.value)}
@@ -611,6 +631,7 @@ function ReviewsPage({
             <label className="search-control">
               <Icon name="search" />
               <input
+                ref={searchRef}
                 aria-label="Search reviews"
                 placeholder="Repository or PR number"
                 value={search}
@@ -728,26 +749,56 @@ function ReviewsPage({
                     ? "Loading reviews…"
                     : failed
                       ? "Review results unavailable"
-                      : "No matching reviews"}
+                      : unfiltered
+                        ? period === "all"
+                          ? "No reviews yet"
+                          : "No reviews in the last 7 days"
+                        : "No matching reviews"}
                 </h3>
                 <p>
                   {loading
                     ? "Fetching current review state…"
                     : failed
                       ? "Retry loading reviews below."
-                      : "Start a pull-request review or change your filters."}
+                      : unfiltered
+                        ? period === "all"
+                          ? "Review a pull request to start your first review."
+                          : "Review a pull request to start one, or show all time to see earlier reviews."
+                        : "Start a pull-request review or change your filters."}
                 </p>
-                <button
-                  className="button button-secondary"
-                  onClick={() => {
-                    setSearch("");
-                    setRepo("all");
-                    setTab("all");
-                    setPeriod("7");
-                  }}
-                >
-                  Clear filters
-                </button>
+                {/* Filters only explain a resolved empty result. */}
+                {loading || failed ? null : unfiltered ? (
+                  period !== "all" && (
+                    <button
+                      className="button button-secondary"
+                      onClick={() => {
+                        setPeriod("all");
+                        // This button disappears; keep focus on the period
+                        // it changed.
+                        periodRef.current?.focus();
+                      }}
+                    >
+                      Show all time
+                    </button>
+                  )
+                ) : (
+                  <button
+                    className="button button-secondary"
+                    onClick={() => {
+                      onFilters({
+                        tab: "all",
+                        search: "",
+                        repo: "all",
+                        period: "7",
+                      });
+                      // This button disappears; keep focus on the first
+                      // filter it cleared.
+                      searchRef.current?.focus();
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                )}
               </div>
             )}
             <div
@@ -1488,6 +1539,7 @@ function InstallationPage({
   readiness: { ready: boolean; message: string };
 }) {
   const workspace = useWorkspace();
+  const readinessDetail = readiness.message.trim();
   return (
     <div className="installation-page">
       <div className="page-heading">
@@ -1514,7 +1566,7 @@ function InstallationPage({
           </Status>
         </div>
         {workspace.update && (
-          <section aria-label="MAR update">
+          <section className="installation-update" aria-label="MAR update">
             <h3>Update MAR</h3>
             <p>
               Installed {workspace.update.installed || "Status unavailable"} ·
@@ -1525,7 +1577,10 @@ function InstallationPage({
               <p role="status">{workspace.update.blocker}</p>
             )}
             {workspace.update.url && (
-              <a className="button secondary" href={workspace.update.url}>
+              <a
+                className="button button-secondary"
+                href={workspace.update.url}
+              >
                 {workspace.update.action || "View update status"}
               </a>
             )}
@@ -1609,7 +1664,13 @@ function InstallationPage({
                 ? "Ready for reviews"
                 : "Review setup needs attention"}
             </h3>
-            <p>{readiness.message} Provider usage limits are separate.</p>
+            <p>
+              {readinessDetail &&
+                (/[.!?]$/.test(readinessDetail)
+                  ? readinessDetail
+                  : readinessDetail + ".") + " "}
+              Provider usage limits are separate.
+            </p>
             <div className="installation-state-links">
               <a href="#connections">
                 Review connections
@@ -2426,7 +2487,7 @@ function ConfigurationEditor({
                                 <label className="reviewer-enabled">
                                   <input
                                     type="checkbox"
-                                    aria-label={`Enable ${r.label}`}
+                                    aria-label={`Enable ${reviewerTitle(r, effective.reviewers)}`}
                                     checked={r.enabled}
                                     onChange={(e) =>
                                       updateReviewer(r.id, {
@@ -2445,22 +2506,21 @@ function ConfigurationEditor({
                                       value={r.label}
                                       required
                                       maxLength={100}
-                                      aria-label={`${r.label} reviewer name`}
+                                      aria-label={`${reviewerTitle(r, effective.reviewers)} reviewer name`}
                                       onChange={(e) =>
                                         updateReviewer(r.id, {
                                           label: e.target.value,
                                         })
                                       }
                                     />
-                                    {r.label !== r.provider && (
-                                      <span>{r.provider}</span>
-                                    )}
+                                    {reviewerTitle(r, effective.reviewers) !==
+                                      r.provider && <span>{r.provider}</span>}
                                   </div>
                                 </div>
                               </td>
                               <td role="cell">
                                 <ModelChoice
-                                  label={`${r.label} model`}
+                                  label={`${reviewerTitle(r, effective.reviewers)} model`}
                                   selection={r}
                                   disabled={inherited}
                                   onChange={(selection) =>
@@ -2470,7 +2530,7 @@ function ConfigurationEditor({
                               </td>
                               <td role="cell">
                                 <ReasoningChoice
-                                  label={`${r.label} reasoning`}
+                                  label={`${reviewerTitle(r, effective.reviewers)} reasoning`}
                                   selection={r}
                                   disabled={inherited}
                                   onChange={(selection) =>
@@ -2481,7 +2541,7 @@ function ConfigurationEditor({
                               <td role="cell">
                                 {r.provider === "Claude" ? (
                                   <ChoiceMenu
-                                    label={`${r.label} review intensity`}
+                                    label={`${reviewerTitle(r, effective.reviewers)} review intensity`}
                                     values={[r.intensity || "medium"]}
                                     disabled={inherited}
                                     options={["low", "medium", "high"].map(
@@ -2514,7 +2574,7 @@ function ConfigurationEditor({
                                   type="button"
                                   className="icon-button remove-reviewer"
                                   title="Remove reviewer; Save applies the change"
-                                  aria-label={`Remove ${r.label} reviewer`}
+                                  aria-label={`Remove ${reviewerTitle(r, effective.reviewers)} reviewer`}
                                   onClick={() =>
                                     change({
                                       reviewers: effective.reviewers.filter(
@@ -2555,15 +2615,12 @@ function ConfigurationEditor({
                           10
                             ? undefined
                             : () => {
-                                const labels = new Set(
-                                  effective.reviewers.map((r) => r.label),
+                                const labels = effective.reviewers.map(
+                                  (r) => r.label,
                                 );
                                 const added = addProviders.map((provider) => {
-                                  let label = provider;
-                                  let suffix = 1;
-                                  while (labels.has(label))
-                                    label = `${provider} ${++suffix}`;
-                                  labels.add(label);
+                                  const label = uniqueLabel(provider, labels);
+                                  labels.push(label);
                                   return {
                                     id:
                                       "reviewer_" +
@@ -3243,7 +3300,10 @@ function SetupWalkthrough({
             (r) => r.provider === provider,
           )!,
           id: "reviewer_" + crypto.randomUUID().replaceAll("-", ""),
-          label: uniqueLabel(provider, c.reviewers),
+          label: uniqueLabel(
+            provider,
+            c.reviewers.map((r) => r.label),
+          ),
           enabled: true,
         },
       ],
@@ -3305,6 +3365,27 @@ function SetupWalkthrough({
       : step === 2
         ? settingsReady
         : true;
+  const disconnected = requiredConnections(config).filter(
+    (p) => !connected.includes(p),
+  );
+  // Why the primary action is disabled, named from the requirement that
+  // failed; shown at every width beside the button.
+  const blocker =
+    step === 1 && !workspace.accountLinked
+      ? "Connect your MAR account to continue."
+      : step === 1 && !canContinue
+        ? "Connect at least one provider to continue."
+        : step === 2 && !canContinue
+          ? selected.length === 0
+            ? "Enable at least one connected reviewer to continue."
+            : selected.length > 10
+              ? "Enable at most 10 reviewers to continue."
+              : "Connect " +
+                disconnected.join(", ") +
+                " or choose connected agents to continue."
+          : step === 4 && !ready
+            ? "Finish the setup above to choose a pull request."
+            : "";
   if (!workspace.installed)
     return (
       <div className="walkthrough">
@@ -3564,11 +3645,15 @@ function SetupWalkthrough({
                         >
                           <div className="reviewer-card-heading">
                             <ProviderMark name={name} />
-                            <strong>{r.label}</strong>
+                            <strong>
+                              {reviewerTitle(r, config.reviewers)}
+                            </strong>
                             <label className="enable-control">
                               <input
                                 type="checkbox"
-                                aria-label={"Enable " + r.label}
+                                aria-label={
+                                  "Enable " + reviewerTitle(r, config.reviewers)
+                                }
                                 checked={r.enabled}
                                 disabled={
                                   pending ||
@@ -3585,7 +3670,9 @@ function SetupWalkthrough({
                             <label>
                               Model
                               <ModelChoice
-                                label={r.label + " model"}
+                                label={
+                                  reviewerTitle(r, config.reviewers) + " model"
+                                }
                                 selection={r}
                                 disabled={
                                   pending ||
@@ -3598,7 +3685,10 @@ function SetupWalkthrough({
                             <label>
                               Reasoning
                               <ReasoningChoice
-                                label={r.label + " reasoning"}
+                                label={
+                                  reviewerTitle(r, config.reviewers) +
+                                  " reasoning"
+                                }
                                 selection={r}
                                 disabled={
                                   pending ||
@@ -3619,7 +3709,10 @@ function SetupWalkthrough({
                             <label className="reviewer-intensity">
                               Review intensity
                               <ChoiceMenu
-                                label={r.label + " review intensity"}
+                                label={
+                                  reviewerTitle(r, config.reviewers) +
+                                  " review intensity"
+                                }
                                 values={[r.intensity || "medium"]}
                                 options={["low", "medium", "high"].map(
                                   (value) => ({
@@ -3984,20 +4077,21 @@ function SetupWalkthrough({
                   <Icon name="arrow" /> Back
                 </button>
               )}
-              <span>
-                {step === 1 && !workspace.accountLinked
-                  ? "Connect your MAR account to continue."
-                  : step === 1 && !canContinue
-                    ? "Connect at least one provider to continue."
-                    : step === 2 && !canContinue
-                      ? "Enable at least one connected reviewer to continue."
-                      : step === 0
-                        ? "Your installation is already complete."
-                        : "You can change these settings later."}
-              </span>
+              {blocker ? (
+                <span className="action-blocker" id="wizard-blocker">
+                  {blocker}
+                </span>
+              ) : (
+                <span>
+                  {step === 0
+                    ? "Your installation is already complete."
+                    : "You can change these settings later."}
+                </span>
+              )}
             </div>
             <button
               className="button button-primary"
+              aria-describedby={blocker ? "wizard-blocker" : undefined}
               disabled={pending || (step === 4 ? !ready : !canContinue)}
               onClick={() => void continueSetup()}
             >
@@ -4022,11 +4116,23 @@ function SetupWalkthrough({
     </div>
   );
 }
-function uniqueLabel(provider: string, reviewers: ReviewerConfig[]) {
-  const labels = new Set(reviewers.map((r) => r.label));
+// An unrenamed default reviewer's stored label is its provider ID; show the
+// provider's name instead, unless another reviewer already uses that name.
+// Labels the operator wrote are shown as written.
+function reviewerTitle(r: ReviewerConfig, reviewers: ReviewerConfig[]) {
+  return r.label === r.provider.toLowerCase() &&
+    !reviewers.some((other) => other.label === r.provider)
+    ? r.provider
+    : r.label;
+}
+
+// Names differing only in case read as one reviewer, so a new reviewer
+// avoids them; an unrenamed default reviewer is shown by provider name.
+function uniqueLabel(provider: string, labels: string[]) {
+  const taken = new Set(labels.map((label) => label.toLowerCase()));
   let label = provider,
     suffix = 1;
-  while (labels.has(label)) label = provider + " " + ++suffix;
+  while (taken.has(label.toLowerCase())) label = provider + " " + ++suffix;
   return label;
 }
 

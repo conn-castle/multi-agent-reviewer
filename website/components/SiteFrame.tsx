@@ -13,7 +13,9 @@ export default function SiteFrame({
   authenticationReady: boolean;
 }) {
   const pathname = usePathname();
-  const workspace = pathname === "/account" || pathname.startsWith("/account/");
+  // Account pages beneath /account, such as download renewal, are standalone
+  // flows that keep the public site frame.
+  const workspace = pathname === "/account";
   const installation = pathname === "/install";
   return (
     <>

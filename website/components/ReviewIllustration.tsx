@@ -1,8 +1,8 @@
 export default function ReviewIllustration() {
   return (
-    <div
+    <figure
       className="hero-visual"
-      aria-label="Independent reviewers contributing to one GitHub review"
+      aria-label="Illustration: independent reviewers contributing to one GitHub review"
     >
       <div className="art-panel" aria-hidden="true"></div>
       <div className="rear-sheet" aria-hidden="true"></div>
@@ -10,7 +10,6 @@ export default function ReviewIllustration() {
         <div className="sheet-header">
           <img src="/github.svg" width="24" height="24" alt="" />
           <span>Your pull request</span>
-          <small>Illustration</small>
         </div>
         <h2>One review in GitHub.</h2>
         <div className="sheet-reviewers" aria-label="Supported reviewers">
@@ -43,6 +42,6 @@ export default function ReviewIllustration() {
           <span>Brought together by MAR.</span>
         </div>
       </div>
-    </div>
+    </figure>
   );
 }

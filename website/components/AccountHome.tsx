@@ -90,9 +90,7 @@ export default function AccountHome({
               <p>Launch the guided installer in your AWS account.</p>
               {installation && (
                 <span className="setup-step-state">
-                  {needsAWS
-                    ? "Continue in your AWS dashboard"
-                    : "Installation started here"}
+                  {needsAWS ? "Installed in AWS" : "Installation started here"}
                 </span>
               )}
             </div>
@@ -110,8 +108,10 @@ export default function AccountHome({
               {needsAWS && (
                 <span className="setup-step-state">
                   {connected
-                    ? "MAR linked · check other connections in AWS"
-                    : "Finish in AWS"}
+                    ? "MAR account linked"
+                    : installation.status === "disconnected"
+                      ? "Disconnected · reconnect in AWS"
+                      : "Not finished in AWS yet"}
                 </span>
               )}
             </div>

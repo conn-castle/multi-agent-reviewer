@@ -44,7 +44,7 @@ var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html
 {{if .Attention}}<div class="actions"><a class="button" href="/setup">Review installation status →</a></div>{{end}}
 {{if .Action}}<p>GitHub asks you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials go directly to your AWS installation; you won’t download or copy them. You can change the App name on GitHub.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><div class="actions"><button type="submit">Create GitHub App →</button></div></form>{{end}}
 {{if .InstallURL}}{{template "github-icon" .}}{{end}}</section>
-<details class="help"><summary>Need help?</summary><p>Open your <a href="/setup">installation status</a> to review progress or resume saved setup. Your GitHub App is retained; don’t create another one. Closing this page doesn’t cancel AWS work.</p></details></div></section></main><p id="status-announcement" class="sr-only" role="status" aria-live="polite"></p>{{template "journey-footer"}}</body></html>` + githubIconHTML + branding.Templates + branding.Journey))
+<details class="help"><summary>Need help or stepping away?</summary><p>Open your <a href="/setup">installation status</a> to review progress or resume saved setup. Your GitHub App is retained; don’t create another one. Closing this page doesn’t cancel AWS work.</p></details></div></section></main><p id="status-announcement" class="sr-only" role="status" aria-live="polite"></p>{{template "journey-footer"}}</body></html>` + githubIconHTML + branding.Templates + branding.Journey))
 
 //go:embed icon.html
 var githubIconHTML string

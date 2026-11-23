@@ -296,6 +296,7 @@ button:disabled,
 }
 .hero-visual {
   position: relative;
+  margin: 0;
   min-width: 0;
   min-height: 470px;
   display: flex;
@@ -339,11 +340,6 @@ button:disabled,
 .sheet-header img {
   width: 24px;
   height: 24px;
-}
-.sheet-header small {
-  font-size: 11px;
-  color: var(--muted);
-  margin-left: auto;
 }
 .hero-sheet h2 {
   font: 400 30px/1.2 var(--serif);
@@ -1320,9 +1316,6 @@ footer {
   .sheet-header {
     gap: 9px;
     font-size: 13px;
-  }
-  .sheet-header small {
-    font-size: 10px;
   }
   .hero-sheet h2 {
     font-size: 28px;
