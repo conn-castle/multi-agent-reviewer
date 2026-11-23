@@ -25,7 +25,7 @@ function unavailable(value, fields) {
 
 const ecsTaskARN = value => typeof value === 'string' && /^arn:aws[a-z-]*:ecs:[a-z0-9-]+:[0-9]{12}:task\/[A-Za-z0-9_-]+\/[A-Za-z0-9]+$/.test(value);
 const stopCodes = new Set(['TaskFailedToStart','EssentialContainerExited','UserInitiated','ServiceSchedulerInitiated','SpotInterruption','TerminationNotice','InfrastructureHealth']);
-const fixedCategories = new Set(['essential_container_exited','out_of_memory','sign_in_ended','workflow_ended']);
+const fixedCategories = new Set(['essential_container_exited','out_of_memory','sign_in_ended','task_state_aborted','workflow_ended']);
 const reasonCategory = value => typeof value==='string' && (fixedCategories.has(value) || /^[A-Za-z0-9 ]{1,64}$/.test(value) && /[A-Za-z0-9]/.test(value)) ? value : undefined;
 // A failure event's error name and a callback's result digest as the
 // recorder stores them.

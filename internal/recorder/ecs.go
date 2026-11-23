@@ -157,6 +157,13 @@ func stoppedReason(unavailable map[string]string, field string, raw json.RawMess
 		category := "workflow_ended"
 		return &category
 	}
+	// Step Functions stops the task a state was waiting on when that state is
+	// aborted. This is the text a StopExecution call gave the task on an
+	// installation.
+	if *value == "The Task state in AWS Step Functions execution ["+group+"] which was managing this resource was aborted" {
+		category := "task_state_aborted"
+		return &category
+	}
 	if category, ok := reasonCategories[*value]; ok {
 		return &category
 	}
@@ -196,7 +203,7 @@ func validCategory(s string) bool {
 			return true
 		}
 	}
-	return s == "workflow_ended" || asciiCategory(s)
+	return s == "workflow_ended" || s == "task_state_aborted" || asciiCategory(s)
 }
 
 func cutLast(s string, separator byte) (string, string, bool) {

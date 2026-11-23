@@ -542,6 +542,8 @@ func TestRecorderStopReasonCategories(t *testing.T) {
 	}{
 		{"known MAR reason", "MAR: workflow " + runID + " has ended", "workflow_ended", ""},
 		{"known AWS reason", "container killed due to memory usage", "out_of_memory", ""},
+		{"state aborted by Step Functions", "The Task state in AWS Step Functions execution [" + statePrefix + ":execution:" + review + ":" + runID + "] which was managing this resource was aborted", "task_state_aborted", ""},
+		{"state aborted for another execution", "The Task state in AWS Step Functions execution [" + statePrefix + ":execution:" + review + ":otherrunotherrun] which was managing this resource was aborted", "", "not_categorised"},
 		{"known ECS prefix", "OutOfMemoryError: PRIVATE", "out_of_memory", ""},
 		{"valid prefix", "Cannot Pull 123: \"PRIVATE\"", "Cannot Pull 123", ""},
 		{"64 boundary", strings.Repeat("A", 64) + ":PRIVATE", strings.Repeat("A", 64), ""},

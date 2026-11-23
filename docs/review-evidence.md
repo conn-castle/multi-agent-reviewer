@@ -1033,9 +1033,14 @@ its discovery when its job's 10-minute window, which starts before the
 workflow, expires. If a sign-in or catalog workflow times out or is stopped
 while its task still runs, the task can be stopped by MAR's lifecycle cleanup,
 which is a Warning with `stopped_reason=workflow_ended`, or by Step Functions.
-A Step Functions stop carries text MAR does not set and is an Error. AWS
-documentation does not state the stop code or reason that stop gives the task;
-the real event awaits proof on an installation.
+A Step Functions stop carries text MAR does not set and is an Error. On an
+installation, stopping a review's execution gave its running task the stop code
+`UserInitiated` and the reason `The Task state in AWS Step Functions execution
+[<execution ARN>] which was managing this resource was aborted`. The kill line
+carries no `stopped_reason` for it. For a review workflow's task,
+`ecs-stop-reports/<sha256(task ARN)>.json` records `stopped_reason` as
+`task_state_aborted`; sign-in and catalog tasks have no such file. A stop
+caused by a workflow time limit has not been observed.
 `stopped_reason` and `container_reason` can identify `out_of_memory` when the
 event establishes that cause. An external stop with no recognized reason
 carries the stop code alone for its cause. An ordinary exit, a generic exit code

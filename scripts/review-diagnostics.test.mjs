@@ -965,6 +965,7 @@ test('offline diagnostics shows each execution ending and joins ECS stop facts b
   assert.deepEqual(report.execution_ends[2].history[4].unavailable,{task_arn:'execution_data_truncated',committed_result_sha256:'execution_data_truncated'});
   assert.equal(report.execution_ends[2].redrive_count,0);
   assert.equal(report.stop_reports[0].exit_code,0);
+  assert.equal(report.stop_reports[0].stopped_reason,'essential_container_exited');
   assert.equal(report.stop_reports[0].container_reason,'CannotPullContainerError');
   assert.equal(report.stop_reports[0].pull_stopped_at,'2026-11-20T11:00:45Z');
   assert.equal(report.stop_reports[0].stopping_at,'2026-11-20T11:02:00Z');
@@ -984,6 +985,10 @@ test('offline diagnostics shows each execution ending and joins ECS stop facts b
     stopped_at:'2026-11-20T11:02:01Z',unavailable:{container_reason:'not_categorised'}};
   put(download,other,base);
   assert.equal(inspectRun(root).stop_reports.find(stop=>stop.path===other).unavailable.container_reason,'not_categorised');
+  // A task stopped because its Step Functions state was aborted.
+  put(download,other,{...base,stop_code:'UserInitiated',stopped_reason:'task_state_aborted'});
+  assert.equal(inspectRun(root).stop_reports.find(stop=>stop.path===other).stopped_reason,'task_state_aborted');
+  put(download,other,base);
   const invalid=fixture().root;
   put(invalid,other,{...base,container_reason:'CannotPullContainerError: PRIVATE'});
   assert.deepEqual(inspectRun(invalid).stop_reports,[]);
