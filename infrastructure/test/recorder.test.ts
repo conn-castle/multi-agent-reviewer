@@ -38,8 +38,42 @@ test.each([false, true])(
     const existing = ids
       .filter((id) => !id.startsWith("ReviewRecorder"))
       .map((id) => [id, resources[id]]);
+    // The stored deployment record lists the recorder under functions. That
+    // entry is the only difference from main in any existing resource: check
+    // it there, remove it, and fingerprint everything else.
+    const recorders = ids.filter(
+      (id) =>
+        id.startsWith("ReviewRecorder") &&
+        resources[id].Type === "AWS::Lambda::Function",
+    );
+    expect(recorders).toHaveLength(1);
+    // Work on a copy so later assertions see the synthesized template.
+    const compared = structuredClone(existing);
+    const record = compared
+      .map(([, resource]) => resource)
+      .find(
+        (resource: any) =>
+          resource.Properties?.Name ===
+          "/multi-agent-reviewer/hosted/deployment",
+      ) as any;
+    const pieces: unknown[] = record?.Properties?.Value?.["Fn::Join"]?.[1];
+    expect(pieces).toBeDefined();
+    const snapshot = JSON.parse(
+      pieces
+        .map((piece, i) => (typeof piece === "string" ? piece : `@@${i}@@`))
+        .join(""),
+    );
+    expect(snapshot.functions.recorder).toStrictEqual({
+      memory_mib: resources[recorders[0]].Properties.MemorySize,
+      timeout_seconds: resources[recorders[0]].Properties.Timeout,
+    });
+    delete snapshot.functions.recorder;
+    record.Properties.Value["Fn::Join"][1] = JSON.stringify(snapshot)
+      .split(/@@(\d+)@@/)
+      .map((part, i) => (i % 2 ? pieces[Number(part)] : part))
+      .filter((part) => part !== "");
     expect(
-      createHash("sha256").update(JSON.stringify(existing)).digest("hex"),
+      createHash("sha256").update(JSON.stringify(compared)).digest("hex"),
     ).toBe(baseline[canary ? "canary" : "default"]);
     const added = ids.filter((id) => id.startsWith("ReviewRecorder"));
     expect(added).toHaveLength(10);

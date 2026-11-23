@@ -2791,6 +2791,9 @@ export class ReviewerStack extends cdk.Stack {
           reconciliation,
           prepare: prepareLambda,
           fixture_prepare: fixturePrepareLambda,
+          // Listed so a reader of stored reviews can tell that the deployment
+          // a review started under included the recorder.
+          recorder,
         }).map(([name, fn]) => {
           const resource = fn.node.defaultChild as lambda.CfnFunction;
           return [

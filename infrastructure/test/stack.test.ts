@@ -5636,9 +5636,15 @@ test("deployed snapshot decodes and validates through deployment.Decode", () => 
     "fixture_prepare",
     "prepare",
     "reconciliation",
+    "recorder",
     "reporting",
     "webhook",
   ]);
+  // The record says whether the deployment included the recorder.
+  expect(decoded.functions.recorder).toEqual({
+    memory_mib: 512,
+    timeout_seconds: 120,
+  });
   expect(decoded.workflow.provider_concurrency).toBe(40);
 });
 
