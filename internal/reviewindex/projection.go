@@ -22,7 +22,6 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
@@ -103,41 +102,45 @@ type Issue struct {
 	Reason       string `json:"reason"`
 	unrecognized bool
 	EventIDs     []int64 `json:"event_ids,omitempty"`
-	// Detail names the failed database action, SQLSTATE and identifiers.
+	// Detail identifies the failed check or database action.
 	Detail string `json:"detail,omitempty"`
 }
 
 type projection struct {
-	ctx            context.Context
-	source         directory
-	run, prefix    string
-	objects        map[string]object
-	issues         []Issue
-	pending        map[string]bool
-	stops          map[[2]string]stopEvidence
-	rows           map[string][]*row
-	review         *row
-	manifest       stage.LoadedRun
-	manifestReason string
-	manifestRoster map[string]string
-	admission      admissionEvidence
-	admissionOnly  bool
-	generations    map[int64]*execution
-	latest         int64
+	ctx                   context.Context
+	source                directory
+	run, prefix           string
+	objects               map[string]object
+	issues                []Issue
+	pending               map[string]bool
+	stops                 map[[2]string]stopEvidence
+	rows                  map[string][]*row
+	review                *row
+	manifest              stage.LoadedRun
+	manifestReason        string
+	manifestRoster        map[string]string
+	admission             admissionEvidence
+	admissionOnly         bool
+	generations           map[int64]*execution
+	latest                int64
+	historyKeys, joinKeys []string
 }
 
 type execution struct {
-	input        *cloudstage.PrepareRequest
-	inputReason  string
-	oldSettings  *oldSettings
-	inputSources []string
-	raw          map[string]json.RawMessage
-	ends         []endRecord
-	endReason    string
-	segmentGaps  map[int32]string
-	rejectedEnds bool
-	fixture      *bool
-	machine      string
+	input                           *cloudstage.PrepareRequest
+	inputReason                     string
+	oldSettings                     *oldSettings
+	inputSources                    []string
+	raw                             map[string]json.RawMessage
+	ends                            []endRecord
+	endReason                       string
+	segmentGaps                     map[int32]string
+	rejectedEnds                    bool
+	fixture                         *bool
+	machine                         string
+	preRecorder, recorderDeployment bool
+	deploymentKey, deploymentReason string
+	legacy                          legacyExecution
 }
 
 type endRecord struct {
@@ -367,7 +370,12 @@ func (p *projection) readInput(g int64, rel string) {
 	key := p.key(rel)
 	body, reason := p.record(key, artifacts.MaxManifestBytes)
 	if reason != "" {
-		x.inputReason = p.reject(key, reason)
+		// Only a generation with no end-record key can be on legacy evidence.
+		if reason == missing && g == 0 && p.manifestV1() && len(x.ends) == 0 && !x.rejectedEnds {
+			x.inputReason = layout
+		} else {
+			x.inputReason = p.reject(key, reason)
+		}
 		return
 	}
 	i, old, ok := decodeStoredInput(body, g)
@@ -492,8 +500,9 @@ func (p *projection) describe() {
 	r := p.review
 	key := p.key(reviewrecord.DescriptionPath)
 	body, reason := p.record(key, reviewrecord.MaxDescriptionBytes)
-	if reason == missing && (p.admissionOnly || p.generations[0].machine == "FixtureMachine") {
+	if reason == missing && (p.admissionOnly || p.generations[0].usesLegacyEvidence() || p.generations[0].machine == "FixtureMachine") {
 		r.mark(layout, "title author_id author_login head_ref base_ref pr_metadata_source pr_metadata_observed_at")
+		p.layoutSources(r, p.generations[0])
 		return
 	}
 	if reason == "" {
@@ -585,6 +594,7 @@ func (p *projection) projectReview() {
 		}
 		r.set("fixture", *x.fixture)
 		p.sourceFor(r, x.inputSources...)
+		p.sourceFor(r, x.legacy.historyKeys...)
 		for _, end := range x.ends {
 			p.sourceFor(r, end.key)
 		}
@@ -613,7 +623,7 @@ func timestamp(raw string) *time.Time {
 }
 
 func (p *projection) projectExecution(g int64, x *execution) {
-	if x.input == nil && len(x.ends) == 0 && (g != 0 || p.admission.outcome == "") {
+	if x.input == nil && len(x.ends) == 0 && (g != 0 || !p.manifestV1() && p.admission.outcome == "") {
 		return
 	}
 	r := newRow(map[string]any{"run_id": p.run, "generation": g})
@@ -625,23 +635,11 @@ func (p *projection) projectExecution(g int64, x *execution) {
 			r.set("requested_by", x.input.Recovery.RequestedBy)
 		}
 		if ref := x.input.Deployment; ref != nil {
-			key, _ := deployment.Key(*ref)
-			body, reason := p.linkedRecord(key, ref.SizeBytes, ref.SHA256, artifacts.MaxManifestBytes)
-			if reason == "" {
-				var wire int
-				if json.Unmarshal(fields(body)["schema_version"], &wire) != nil || wire < 1 {
-					reason = p.reject(key, invalid)
-				} else if wire != 1 {
-					reason = p.reject(key, unknown)
-				} else if !validDeployment(body) {
-					reason = p.reject(key, invalid)
-				}
-			}
-			if reason == "" {
+			if x.deploymentReason == "" {
 				r.set("deployment_sha256", ref.SHA256)
-				p.sourceFor(r, key)
+				p.sourceFor(r, x.deploymentKey)
 			} else {
-				r.mark(reason, "deployment_sha256")
+				r.mark(x.deploymentReason, "deployment_sha256")
 			}
 		}
 	}
@@ -662,6 +660,9 @@ func (p *projection) projectExecution(g int64, x *execution) {
 		for _, end := range x.ends {
 			p.sourceFor(r, end.key)
 		}
+	}
+	if len(x.ends) == 0 && x.preRecorder {
+		p.projectLegacyExecution(g, x, r)
 	}
 	if g == 0 {
 		p.projectAdmissionOutcome(r)
@@ -720,6 +721,7 @@ func fileKey(key string) bool {
 	switch {
 	case rel == "run-manifest.json", rel == reviewrecord.DescriptionPath, rel == cloudstage.StoredInputPath, rel == "admission.json", auxiliaryFiles[rel],
 		attemptKind(rel) != "", strings.HasPrefix(rel, "execution-end/"),
+		statusRecord(rel) != "",
 		strings.HasPrefix(rel, "recovery/") && path.Base(rel) == cloudstage.StoredInputPath:
 		return true
 	}
@@ -746,7 +748,7 @@ func auxiliary(rel string) bool {
 	case "timing", "call-logs", "preparation", "finalization", "context":
 		return len(parts) > 1
 	case "status":
-		return len(parts) > 2 && parts[1] == "timing" || len(parts) == 3 && parts[1] == "join" && strings.HasSuffix(parts[2], ".json")
+		return len(parts) > 2 && parts[1] == "timing"
 	}
 	for i := 1; i < len(parts); i++ {
 		if attemptKind(strings.Join(parts[:i], "/")+"/manifest.json") == "" {
@@ -770,6 +772,7 @@ func (p *projection) collect(keys []string) map[string]string {
 		if rel == "" || rel == "run-manifest.json" || rel == reviewrecord.DescriptionPath || rel == cloudstage.StoredInputPath {
 			continue
 		}
+		statusKind := statusRecord(rel)
 		switch {
 		case artifacts.ValidRelativePath(rel) != nil:
 			p.objects[key] = object{reason: invalid}
@@ -792,6 +795,8 @@ func (p *projection) collect(keys []string) map[string]string {
 			}
 		case rel == "admission.json":
 			hasAdmission = true
+		case statusKind != "":
+			p.collectStatusRecord(statusKind, key)
 		case attemptKind(rel) != "":
 			attempts[rel] = attemptKind(rel)
 		case malformedAttemptKey(rel):

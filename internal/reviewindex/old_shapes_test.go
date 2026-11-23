@@ -172,8 +172,8 @@ func TestHistoricalRunAndInputShapes(t *testing.T) {
 				get(t, c, true, `SELECT fixture FROM mar_index.reviews WHERE run_id=$1`, run)
 			}
 			if tc.input == "" {
-				get(t, c, int64(0), `SELECT count(*) FROM mar_index.executions WHERE run_id=$1`, run)
-				get(t, c, "missing_object", `SELECT unavailable->>'automatic' FROM mar_index.reviews WHERE run_id=$1`, run)
+				get(t, c, int64(1), `SELECT count(*) FROM mar_index.executions WHERE run_id=$1`, run)
+				get(t, c, "not_recorded_in_layout", `SELECT unavailable->>'automatic' FROM mar_index.reviews WHERE run_id=$1`, run)
 				return
 			}
 			get(t, c, false, `SELECT automatic FROM mar_index.reviews WHERE run_id=$1`, run)
@@ -187,8 +187,8 @@ func TestHistoricalRunAndInputShapes(t *testing.T) {
 			}
 		})
 	}
-	get(t, c, int64(2), "SELECT min(projection_version) FROM mar_index.load_state")
-	get(t, c, int64(1), "SELECT version FROM mar_index.schema_version")
+	get(t, c, int64(3), "SELECT min(projection_version) FROM mar_index.load_state")
+	get(t, c, int64(2), "SELECT version FROM mar_index.schema_version")
 }
 
 func historicalResume(i hosted.ExecutionInput, root manifests.ObjectIdentity) hosted.ExecutionInput {

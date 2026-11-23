@@ -126,9 +126,10 @@ func (p *projection) collectHistory(g int64, x *execution) map[slot][]*launch {
 		if arn != "" && arn != e.ExecutionARN {
 			p.issue(end.key, invalid)
 			for _, record := range x.ends {
-				p.probeEndTasks(record)
+				p.probeEndTasks(x, record)
 			}
 			x.ends = nil
+			x.rejectedEnds = true
 			x.endReason = invalid
 			p.classify(x)
 			return slots
@@ -143,7 +144,7 @@ func (p *projection) collectHistory(g int64, x *execution) map[slot][]*launch {
 	p.findSegmentGaps(g, x)
 	for _, end := range x.ends {
 		e := end.record
-		p.probeEndTasks(end)
+		p.probeEndTasks(x, end)
 		submissions := map[int64]recorder.ExecutionTask{}
 		if e.Tasks != nil {
 			for _, task := range *e.Tasks {
@@ -387,12 +388,7 @@ func mergeHistoryLaunch(p *projection, old, current *launch, key string) {
 }
 
 func (p *projection) classify(x *execution) {
-	injected := false
-	if x.input != nil {
-		for _, item := range x.input.Providers {
-			injected = injected || item.ProductOutcome != ""
-		}
-	}
+	injected := fixtureInput(x.input)
 	switch x.machine {
 	case invalid:
 		return
@@ -416,18 +412,18 @@ func (p *projection) classify(x *execution) {
 	x.fixture = &injected
 }
 
-func (p *projection) probeEndTasks(end endRecord) {
+func (p *projection) probeEndTasks(x *execution, end endRecord) {
 	e := end.record
 	if e.Tasks != nil {
 		for _, task := range *e.Tasks {
 			if task.TaskARN != nil {
-				p.stop(*task.TaskARN, e.ExecutionARN, end.key)
+				p.stop(x, *task.TaskARN, e.ExecutionARN, end.key)
 			}
 		}
 	}
 	for _, event := range *e.History {
 		if event.TaskARN != "" {
-			p.stop(event.TaskARN, e.ExecutionARN, end.key)
+			p.stop(x, event.TaskARN, e.ExecutionARN, end.key)
 		}
 	}
 }

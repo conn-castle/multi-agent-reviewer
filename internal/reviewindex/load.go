@@ -23,11 +23,11 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 // projectionVersion is bumped whenever a merged change can alter rows for
 // unchanged sources, so every run is projected again on the next load.
-const projectionVersion = 2
+const projectionVersion = 3
 
 // Load creates or checks the index, projects each run, and reports committed
 // coverage for this sweep. Each run is committed independently.
@@ -140,28 +140,28 @@ func project(ctx context.Context, source directory, run string, keys []string) *
 		issues: []Issue{}, pending: map[string]bool{}, stops: map[[2]string]stopEvidence{}, rows: map[string][]*row{},
 		generations: map[int64]*execution{}}
 	attempts := p.loadAttempts(p.collect(keys))
-	used := map[string]bool{}
-	for _, g := range slices.Sorted(maps.Keys(p.generations)) {
+	generations := slices.Sorted(maps.Keys(p.generations))
+	slots := map[int64]map[slot][]*launch{}
+	for _, g := range generations {
 		x := p.generations[g]
+		p.verifyLayout(x)
 		slices.SortFunc(x.ends, func(a, b endRecord) int { return int(a.redrive) - int(b.redrive) })
-		slots := p.collectHistory(g, x)
-		if g == 0 {
-			p.admissionOnly = endedAtAdmission(x)
-		}
-		p.addLaunchEvidence(g, x, slots, attempts)
-		p.projectExecution(g, x)
-		p.projectSteps(g, x, slots, attempts, used)
-		if len(x.ends) == 0 {
-			key := recorder.ExecutionEndKey(run, g, 0)
-			if _, known := p.objects[key]; !known {
-				_, reason := p.read(key, recorder.MaxExecutionEndBytes)
-				p.issue(key, firstText(reason, invalid))
-			}
-			if g == p.latest {
-				p.pending[key] = true
-			}
-		}
+		slots[g] = p.collectHistory(g, x)
+		p.expectEnd(g, x)
 	}
+	p.readLegacyExecutions(generations, attempts)
+	used := map[string]bool{}
+	for _, g := range generations {
+		x := p.generations[g]
+		if g == 0 {
+			p.admissionOnly = endedAtAdmission(x) || x.usesLegacyEvidence() &&
+				p.admission.outcome != "" && p.admission.outcome != "accepted"
+		}
+		p.addLaunchEvidence(g, x, slots[g], attempts)
+		p.projectExecution(g, x)
+		p.projectSteps(g, x, slots[g], attempts, used)
+	}
+	p.projectLegacySteps(generations, attempts, used)
 	for _, rel := range slices.Sorted(maps.Keys(attempts)) {
 		a := attempts[rel]
 		if a.reason != "" {
@@ -175,6 +175,24 @@ func project(ctx context.Context, source directory, run string, keys []string) *
 	p.reportUnindexed(keys)
 	p.projectReview()
 	return p
+}
+
+func (p *projection) expectEnd(g int64, x *execution) {
+	if len(x.ends) > 0 {
+		return
+	}
+	key := recorder.ExecutionEndKey(p.run, g, 0)
+	if _, known := p.objects[key]; !known {
+		_, reason := p.read(key, recorder.MaxExecutionEndBytes)
+		if reason == missing && x.usesLegacyEvidence() {
+			x.endReason = layout
+			return
+		}
+		p.issue(key, firstText(reason, invalid))
+	}
+	if g == p.latest {
+		p.pending[key] = true
+	}
 }
 
 var nativeChunk = regexp.MustCompile(`^[0-9]{6,}-[a-zA-Z0-9_.-]+$`)
@@ -276,7 +294,7 @@ func setup(ctx context.Context, c *pgx.Conn, rebuild bool) error {
 			return dbError("read index schema version", err)
 		}
 		if count != 1 || version != schemaVersion {
-			return errors.New("mar_index schema version must be 1, use --rebuild")
+			return fmt.Errorf("mar_index schema version must be %d, use --rebuild", schemaVersion)
 		}
 		return nil
 	}

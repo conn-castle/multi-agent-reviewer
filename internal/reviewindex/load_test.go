@@ -217,7 +217,7 @@ func start(t *testing.T, s fixtureStore, mode string, providers ...string) hoste
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode == "deployed" {
+	if mode != "fixture" && mode != "pre-recorder" {
 		i.Deployment = retainDeployment(t, s)
 	}
 	if _, err = hosted.EncodeExecution(t.Context(), i, s); err != nil {
@@ -384,11 +384,19 @@ func hasIssue(t *testing.T, r reviewindex.Report, key, reason string) {
 
 func retainDeployment(t *testing.T, s fixtureStore) *manifests.FixedObjectIdentity {
 	t.Helper()
+	return retainDeploymentFor(t, s, true)
+}
+
+func retainDeploymentFor(t *testing.T, s fixtureStore, recorderPresent bool) *manifests.FixedObjectIdentity {
+	t.Helper()
 	snap := deployment.Snapshot{SchemaVersion: 1, ImageRepository: "example.invalid/mar",
 		Images:    map[string]string{"trusted": "sha256:" + strings.Repeat("a", 64)},
 		Tasks:     map[string]deployment.Task{"review": {Definition: testAWS + "ecs" + testRegion + "task-definition/model:1", Image: "trusted", CPU: 1024, MemoryMiB: 2048, TimeoutSeconds: 600}},
 		Functions: map[string]deployment.Function{"prepare": {MemoryMiB: 512, TimeoutSeconds: 60}},
 		Workflow:  deployment.Workflow{TimeoutSeconds: 3600, ProviderConcurrency: reviewsettings.MaxEnabledReviewers, PlatformVersion: "1.4.0"}}
+	if recorderPresent {
+		snap.Functions["recorder"] = deployment.Function{MemoryMiB: 512, TimeoutSeconds: 60}
+	}
 	ref, err := deployment.Retain(t.Context(), s, testBucket, snap)
 	if err != nil {
 		t.Fatal(err)
@@ -857,8 +865,8 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	runLoad(t, url, s, false)
 	execSQL(t, c, `CREATE TABLE public.index_sentinel (value integer); INSERT INTO public.index_sentinel VALUES (17);
 		CREATE SCHEMA independent; CREATE TABLE independent.index_sentinel(value integer); INSERT INTO independent.index_sentinel VALUES (27);
-		UPDATE mar_index.schema_version SET version=99`)
-	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || !strings.Contains(err.Error(), "--rebuild") {
+		UPDATE mar_index.schema_version SET version=1`)
+	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 2, use --rebuild" {
 		t.Fatalf("expected version error, got %v", err)
 	}
 	execSQL(t, c, `CREATE VIEW independent.outside AS SELECT run_id FROM mar_index.reviews`)
@@ -866,7 +874,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 		t.Fatalf("expected external dependency error, got %v", err)
 	}
 	get(t, c, i.RunID, `SELECT run_id FROM independent.outside`)
-	get(t, c, 99, `SELECT version FROM mar_index.schema_version`)
+	get(t, c, 1, `SELECT version FROM mar_index.schema_version`)
 	execSQL(t, c, `DROP VIEW independent.outside; CREATE SEQUENCE mar_index.unsupported`)
 	if _, err := reviewindex.Load(t.Context(), url, s.dir, true); err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Fatalf("expected unsupported object error, got %v", err)
@@ -886,7 +894,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 		}
 	}
 	get(t, c, "keep me", `SELECT note FROM mar_index.operator_view`)
-	get(t, c, 99, `SELECT version FROM mar_index.schema_version`)
+	get(t, c, 1, `SELECT version FROM mar_index.schema_version`)
 	execSQL(t, c, `DROP VIEW mar_index.operator_view; DROP TABLE mar_index.operator_notes; DROP INDEX mar_index.operator_index`)
 	// An outside object PostgreSQL would drop with the loader's tables blocks
 	// rebuild and survives.
@@ -898,7 +906,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	// Rebuild does not compare definitions: what is attached to the loader's
 	// own tables is dropped with them.
 	runLoad(t, url, s, true)
-	get(t, c, 1, `SELECT version FROM mar_index.schema_version`)
+	get(t, c, 2, `SELECT version FROM mar_index.schema_version`)
 	get(t, c, 0, `SELECT count(*) FROM pg_attribute WHERE attrelid='mar_index.reviews'::regclass AND attname='operator_column'`)
 	get(t, c, 0, `SELECT count(*) FROM pg_statistic_ext WHERE stxname='inside_statistics'`)
 

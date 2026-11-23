@@ -21,7 +21,9 @@ func taskCluster(task string) string {
 	return resource + ":cluster/" + cluster
 }
 
-func (p *projection) stop(task, execution, bindingKey string) stopEvidence {
+// stop reads a task's stop evidence once. Only a generation on legacy
+// evidence never had full reports, so only there is a missing one excused.
+func (p *projection) stop(x *execution, task, execution, bindingKey string) stopEvidence {
 	id := [2]string{task, execution}
 	if existing, ok := p.stops[id]; ok {
 		return existing
@@ -48,7 +50,8 @@ func (p *projection) stop(task, execution, bindingKey string) stopEvidence {
 		}
 	}
 	s.reason = reason
-	if reason != "" {
+	excused := x.usesLegacyEvidence()
+	if reason != "" && (reason != missing || !excused) {
 		p.pending[s.fullKey] = true
 		p.issue(s.fullKey, reason)
 	}
@@ -86,6 +89,9 @@ func (p *projection) stop(task, execution, bindingKey string) stopEvidence {
 	if s.full != nil && s.receipt != nil && s.conflicts() {
 		p.issue(s.fullKey, invalid)
 		p.issue(s.receiptKey, invalid)
+	}
+	if s.reason == missing && excused {
+		s.reason = layout
 	}
 	p.stops[id] = s
 	return s

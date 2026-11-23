@@ -69,6 +69,15 @@ indexing.
 Reporter traces (`status/timing/**`), step timing traces and prepared
 `context/**` files are recognised and not indexed.
 
+Reviews stored before the recorder existed have no end record, review
+description or full stop report. For those the loader takes the execution's
+start, end and status from the stored workflow history and builds one step per
+stored attempt, with `launch_ordinal` -1 when no launch evidence recorded it. A
+selected reviewer with no stored attempt has no step row. Such a run is closed
+when nothing it expects is pending; a run that started under the recorder stays
+open until its records arrive. Schema version 2 is required; use `--rebuild` on
+an older index.
+
 After a failed save the run's transaction is rolled back. The sweep stops with
 exit 1 when the load's context is cancelled or expired, the rollback fails, the
 connection is closed or not idle after the rollback, or PostgreSQL returns an
@@ -108,8 +117,10 @@ Exit 0 means the sweep
 completed without coverage issues, exit 2 means it completed with gaps or open
 runs, and exit 1 means it failed to complete or write the report. A sweep with
 a `load_failed` run writes its report and exits 1. A run stays open while its
-latest generation lacks an end record, an earlier redrive segment lacks its own
-valid end, or a known task lacks a valid full stop report. A recorded
+latest generation lacks an expected end record, an earlier redrive segment
+lacks its expected end, or a known task lacks an expected valid full stop
+report. A recorder record that arrives later replaces the corresponding
+historical evidence on the next load, which can change a step's key. A recorded
 admission-only end explains an absent manifest and review description.
 
 ## Interpret the failure

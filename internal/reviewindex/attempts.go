@@ -241,7 +241,8 @@ func (p *projection) inRoster(reviewer, provider string) bool {
 		return true
 	}
 	if p.manifestRoster != nil {
-		return p.manifestRoster[reviewer] == provider
+		listed, ok := p.manifestRoster[reviewer]
+		return ok && listed == provider
 	}
 	_, err := cloudstage.RunSelection(p.manifest.Manifest, reviewer, provider)
 	return err == nil
@@ -383,6 +384,21 @@ func (p *projection) callback(x *execution, l *launch, a *attempt, all map[strin
 	return err == nil && digest == l.terminal.ResultSHA256, sources
 }
 
+// sameExecution reports whether a launch's execution agrees with the
+// generation's end record or, without one, its verified join. A stored join
+// that did not verify or agree leaves no execution a launch can agree with.
+func (x *execution) sameExecution(arn string) bool {
+	switch {
+	case len(x.ends) > 0:
+		return x.ends[0].record.ExecutionARN == arn
+	case x.legacy.joinBlocked:
+		return false
+	case x.legacy.arn != "":
+		return x.legacy.arn == arn
+	}
+	return true
+}
+
 func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*launch, all map[string]*attempt) {
 	if x.input == nil {
 		return
@@ -390,9 +406,8 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 	for _, work := range x.input.Providers {
 		extractRel := manifests.ExtractionAttemptPath(work.ReviewerKey(), x.input.NormalizationAttemptID)
 		if a := all[extractRel]; a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
-			if (len(x.ends) == 0 || x.ends[0].record.ExecutionARN == a.executionARN) &&
-				a.matches(x, &launch{work: work}) {
-				p.stop(a.taskARN, a.executionARN, a.launchKey)
+			if x.sameExecution(a.executionARN) && a.matches(x, &launch{work: work}) {
+				p.stop(x, a.taskARN, a.executionARN, a.launchKey)
 			} else {
 				p.issue(a.launchKey, invalid)
 			}
@@ -405,7 +420,7 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 		if a == nil || a.reason != "" || a.ordinal == nil || !endName(a.executionARN, p.run, g) {
 			continue
 		}
-		if !executionARNPattern.MatchString(a.executionARN) || len(x.ends) > 0 && x.ends[0].record.ExecutionARN != a.executionARN {
+		if !executionARNPattern.MatchString(a.executionARN) || !x.sameExecution(a.executionARN) {
 			p.issue(a.launchKey, invalid)
 			continue
 		}
@@ -418,7 +433,7 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 		if a.taskARN != "" {
 			if taskBelongs(a.taskARN, a.executionARN) {
 				l.task = a.taskARN
-				p.stop(l.task, l.execution, a.launchKey)
+				p.stop(x, l.task, l.execution, a.launchKey)
 			} else {
 				p.issue(a.launchKey, invalid)
 			}
@@ -504,7 +519,7 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 		a.sources = append(slices.Clone(a.sources), c.sources...)
 		if a.taskARN != "" && c.l.task == "" && c.l.taskReason != invalid && taskBelongs(a.taskARN, c.l.execution) {
 			c.l.task, c.l.taskReason, c.l.launchKey = a.taskARN, "", a.launchKey
-			p.stop(a.taskARN, c.l.execution, a.launchKey)
+			p.stop(x, a.taskARN, c.l.execution, a.launchKey)
 		}
 		bindings[c.l.slot] = &a
 		used[rel] = true
@@ -523,21 +538,14 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 	for _, id := range ids {
 		group := slots[id]
 		l := group[0]
-		r := newRow(map[string]any{"run_id": p.run, "generation": g, "step_folder": id.folder, "launch_ordinal": id.ordinal, "kind": l.kind})
-		r.mark(layout, "reviewer_id provider agent fixture schedule_event_id task_arn task_definition_arn workflow_error outcome classification requested_model reasoning native_version review_intensity native_exit_code container_exit_code native_signal stop_code stop_reason container_reason capture_complete capture_gaps")
-		if l.work.Provider != "" {
-			r.set("reviewer_id", l.work.ReviewerKey())
-			r.set("provider", l.work.Provider)
-		}
-		p.sourceFor(r, x.inputSources...)
+		r := p.newStep(g, x, l)
 		for _, candidate := range group {
 			p.sourceFor(r, candidate.endKeys...)
 		}
-		p.stepFixture(r, x, l.kind)
 		if len(group) > 1 {
 			p.ambiguousStep(r, group)
 			if task, ok := r.values["task_arn"].(string); ok {
-				p.projectStop(r, g, l, p.stop(task, l.execution, firstEnd(l.endKeys)), false)
+				p.projectStop(r, g, l, p.stop(x, task, l.execution, firstEnd(l.endKeys)), false)
 			}
 			p.add("steps", r)
 			continue
@@ -579,7 +587,7 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 			}
 		}
 		if l.task != "" {
-			p.projectStop(r, g, l, p.stop(l.task, l.execution, firstText(l.launchKey, firstEnd(l.endKeys))), true)
+			p.projectStop(r, g, l, p.stop(x, l.task, l.execution, firstText(l.launchKey, firstEnd(l.endKeys))), true)
 		} else if l.taskReason == missing {
 			r.mark(missing, "task_definition_arn stop_code stop_reason container_reason")
 			if _, known := r.values["container_exit_code"]; !known {
@@ -588,6 +596,19 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 		}
 		p.add("steps", r)
 	}
+}
+
+func (p *projection) newStep(g int64, x *execution, l *launch) *row {
+	id := l.slot
+	r := newRow(map[string]any{"run_id": p.run, "generation": g, "step_folder": id.folder, "launch_ordinal": id.ordinal, "kind": l.kind})
+	r.mark(layout, "reviewer_id provider agent fixture schedule_event_id task_arn task_definition_arn workflow_error outcome classification requested_model reasoning native_version review_intensity native_exit_code container_exit_code native_signal stop_code stop_reason container_reason capture_complete capture_gaps")
+	if l.work.Provider != "" {
+		r.set("reviewer_id", l.work.ReviewerKey())
+		r.set("provider", l.work.Provider)
+	}
+	p.sourceFor(r, x.inputSources...)
+	p.stepFixture(r, x, l.kind)
+	return r
 }
 
 // skippedExtraction reports whether the callback committed an extraction

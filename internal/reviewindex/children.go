@@ -55,6 +55,15 @@ func (p *projection) projectAttempt(r *row, g int64, id slot, a *attempt, all ma
 	}
 	if a.normalize != nil {
 		p.warnings(r, g, id, a, all)
+		// Only an attempt that produced output, kept or discarded, had
+		// findings to record.
+		switch a.normalize.SchemaVersion {
+		case normalizationV5, normalizationV6:
+			if a.normalize.NormalizedOutput == nil && a.normalize.DiscardedNormalizedOutput == nil {
+				break
+			}
+			p.issues = append(p.issues, Issue{RunID: p.run, Key: p.key(a.rel), Reason: layout, Detail: "findings were not recorded"})
+		}
 	}
 	p.capture(r, g, id, a)
 }

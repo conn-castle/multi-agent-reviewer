@@ -277,9 +277,12 @@ func validOldResume(input cloudstage.PrepareRequest, generation int64) bool {
 
 // Older schema 1 records met only a positive provider-concurrency rule, which
 // every current record also meets.
-func validDeployment(body []byte) bool {
+func decodeDeployment(body []byte) (deployment.Snapshot, bool) {
 	var s deployment.Snapshot
-	return manifests.DecodeJSON(body, &s) == nil && s.ValidateWithConcurrency(1) == nil
+	if manifests.DecodeJSON(body, &s) != nil || s.ValidateWithConcurrency(1) != nil {
+		return deployment.Snapshot{}, false
+	}
+	return s, true
 }
 
 // hasMember checks for a member even if its value is null. Names are matched

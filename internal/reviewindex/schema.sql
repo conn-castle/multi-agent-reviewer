@@ -61,7 +61,7 @@ CREATE TABLE mar_index.executions (
 
 CREATE TABLE mar_index.steps (
   run_id text NOT NULL, generation bigint NOT NULL, step_folder text NOT NULL,
-  launch_ordinal bigint NOT NULL CONSTRAINT steps_launch_ordinal_check CHECK (launch_ordinal >= 0),
+  launch_ordinal bigint NOT NULL,
   kind text NOT NULL, reviewer_id text, provider text, agent text, fixture boolean,
   schedule_event_id bigint, task_arn text, task_definition_arn text,
   workflow_error text, outcome text, classification text, requested_model text,
@@ -72,6 +72,9 @@ CREATE TABLE mar_index.steps (
   unavailable jsonb NOT NULL,
   sources jsonb NOT NULL CONSTRAINT steps_sources_check CHECK (jsonb_typeof(sources) = 'array'),
   CONSTRAINT steps_pkey PRIMARY KEY (run_id, generation, step_folder, launch_ordinal),
+  CONSTRAINT steps_launch_ordinal_check CHECK (launch_ordinal >= 0 OR
+    (launch_ordinal = -1 AND schedule_event_id IS NULL AND
+      (unavailable ->> 'schedule_event_id') IS NOT DISTINCT FROM 'not_recorded_in_layout')),
   CONSTRAINT steps_run_id_generation_fkey FOREIGN KEY (run_id, generation) REFERENCES mar_index.executions,
   CONSTRAINT steps_unavailable_check CHECK (mar_index.valid_unavailable(unavailable,
     'reviewer_id provider agent fixture schedule_event_id task_arn task_definition_arn workflow_error outcome classification requested_model reasoning native_version review_intensity native_exit_code container_exit_code native_signal stop_code stop_reason container_reason capture_complete capture_gaps',
@@ -145,7 +148,7 @@ CREATE TABLE mar_index.warnings (
 CREATE TABLE mar_index.schema_version (
   singleton boolean CONSTRAINT schema_version_pkey PRIMARY KEY CONSTRAINT schema_version_singleton_check CHECK (singleton), version bigint NOT NULL
 );
-INSERT INTO mar_index.schema_version VALUES (true, 1);
+INSERT INTO mar_index.schema_version VALUES (true, 2);
 
 CREATE TABLE mar_index.load_state (
   run_id text CONSTRAINT load_state_pkey PRIMARY KEY CONSTRAINT load_state_run_id_fkey REFERENCES mar_index.reviews,
