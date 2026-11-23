@@ -10,6 +10,10 @@ import { validateArtifactDestination, stackName } from './publish-public-artifac
 const account = '555566667777';
 const source = 'https://github.com/conn-castle/multi-agent-reviewer';
 const dockerManifest = 'application/vnd.docker.distribution.manifest.v2+json';
+// A registry listing can lag the publisher's own tag write: read again every
+// five seconds, 13 reads in all, before reporting the tag as not visible.
+const tagReadbackReads = 13;
+const tagReadbackIntervalSeconds = 5;
 const sha256 = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const isDigest = digest => typeof digest === 'string' && digest.length === 71 && /^sha256:[a-f0-9]{64}$/.test(digest);
 function run(command, args, { seconds = 120, ...options } = {}) {
@@ -66,6 +70,13 @@ function tagDigest(target, tag) {
   const matching = result.imageDetails.filter(image => image.imageTags?.includes(tag));
   if (matching.length > 1 || (matching.length === 1 && !isDigest(matching[0].imageDigest))) throw new Error(`${target}: registry tag identity is invalid`);
   return matching[0]?.imageDigest ?? null;
+}
+function waitForWrittenTag(target, tag) {
+  for (let read = 1; ; read++) {
+    const digest = tagDigest(target, tag);
+    if (digest !== null || read === tagReadbackReads) return digest;
+    run('sleep', [String(tagReadbackIntervalSeconds)], { seconds: tagReadbackIntervalSeconds + 5 });
+  }
 }
 export function refuseTagConflict(existing, wanted, target) {
   if (existing && existing !== wanted) throw new Error(`${target}: public release tag already names a different digest; refusing overwrite`);
@@ -130,8 +141,11 @@ export function main(env = process.env) {
       run('docker',['buildx','build','--platform','linux/amd64','--provenance=false','--sbom=false','--target',target,'--file','docker/Dockerfile','--tag',local,...Object.entries(labels).flatMap(([key,value])=>['--label',`${key}=${value}`]),'--load','.'],{seconds:1800,stdio:'inherit'});
       run(worker,['internal-native','publish-base','--base',local,'--destination',`public.ecr.aws/${alias}/mar/${target}:${candidate}`,'--out',`${out}/${target}.build.json`],{seconds:1800,stdio:'inherit'});
       const built=JSON.parse(fs.readFileSync(`${out}/${target}.build.json`)).manifest;
-      digest = tagDigest(target, candidate);
-      if (!isDigest(built) || built !== digest) throw new Error(`${target}: candidate push digest differs from build metadata; preserve state and investigate`);
+      const mismatch = `${target}: candidate push digest differs from build metadata; preserve state and investigate`;
+      if (!isDigest(built)) throw new Error(mismatch);
+      digest = waitForWrittenTag(target, candidate);
+      if (digest === null) throw new Error(`${target}: candidate tag ${candidate} was not visible after ${tagReadbackReads} reads; preserve state and investigate`);
+      if (built !== digest) throw new Error(mismatch);
     }
     const raw = verifyImage(alias, target, digest, labels);
     fs.writeFileSync(`${out}/${target}.manifest.json`, raw);
@@ -143,10 +157,13 @@ export function main(env = process.env) {
   for (const target of targets) {
     const current = tagDigest(target, tag);
     refuseTagConflict(current, digests[target], target);
+    let confirmed = current;
     if (!current) {
       aws(['ecr-public', 'put-image', '--registry-id', account, '--repository-name', `mar/${target}`, '--image-manifest', `file://${out}/${target}.manifest.json`, '--image-digest', digests[target], '--image-tag', tag]);
+      confirmed = waitForWrittenTag(target, tag);
+      if (confirmed === null) throw new Error(`${target}: promoted release tag ${tag} was not visible after ${tagReadbackReads} reads`);
     }
-    if (tagDigest(target, tag) !== digests[target]) throw new Error(`${target}: promoted release tag differs from verified candidate`);
+    if (confirmed !== digests[target]) throw new Error(`${target}: promoted release tag differs from verified candidate`);
     verifyImage(alias, target, digests[target], labelsFor(target, tag, revision));
   }
   fs.writeFileSync('.agent-layer/tmp/release-images/images.json', JSON.stringify(Object.fromEntries(targets.map(target => [target, `public.ecr.aws/${alias}/mar/${target}@${digests[target]}`]))));

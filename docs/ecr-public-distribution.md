@@ -178,8 +178,10 @@ this conflict preflight; each exact base is scanned before upload.
 Recheck each version tag immediately before its write, skip an identical digest
 and refuse any different digest. Promote the same verified manifest file with
 [ECR Public PutImage](https://docs.aws.amazon.com/cli/latest/reference/ecr-public/put-image.html),
-passing both the expected `--image-digest` and required `--image-tag`. Verify the
-version-tag digest and raw manifest/media/platform/labels on readback. No second
+passing both the expected `--image-digest` and required `--image-tag`. On readback,
+read the listing up to 13 times, five seconds apart, for a newly written candidate
+or version tag to appear before verifying its digest and raw
+manifest/media/platform/labels. No second
 build or layer copy is part of promotion.
 
 An interrupted candidate push or partial version-tag promotion resumes with the

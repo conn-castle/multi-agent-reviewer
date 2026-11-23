@@ -184,11 +184,11 @@ if (args[0] === 'sts') {
 
 // Isolated real publisher entry point with fake AWS/Docker executables. State
 // survives invocations so tests observe interrupted pushes and promotion retries.
-function publisherFixture(mode, dockerfile = source) {
+function publisherFixture(mode, { dockerfile = source, readback } = {}) {
   const root = fs.mkdtempSync(path.resolve('.agent-layer/tmp/issue98-publisher-cli-'));
   for (const dir of ['bin', 'docker', 'config']) fs.mkdirSync(`${root}/${dir}`, { recursive: true });
   fs.writeFileSync(`${root}/docker/Dockerfile`, dockerfile);
-  fs.writeFileSync(`${root}/state.json`, JSON.stringify({ events: [], images: {}, mode, failed: false }));
+  fs.writeFileSync(`${root}/state.json`, JSON.stringify({ events: [], images: {}, mode, failed: false, readback }));
   const driver = `#!/usr/bin/env node
 const fs=require('node:fs'),crypto=require('node:crypto'),{spawnSync}=require('node:child_process');
 const a=process.argv.slice(2), name=require('node:path').basename(process.argv[1]);
@@ -198,6 +198,7 @@ const arg=k=>a[a.indexOf(k)+1], hash=x=>'sha256:'+crypto.createHash('sha256').up
 if(name==='timeout') {
  state.events.push({kind:'bound',seconds:a[2],command:a.slice(3,6)});save();
  if(mode==='buildtimeout'&&a[3]==='docker'&&a[5]==='build')process.exit(124);
+ if(a[3]==='sleep')process.exit(0);
  const child=spawnSync(a[3],a.slice(4),{stdio:'inherit'});process.exit(child.status??1);
 }
 const target=(arg('--repository-name')??'').replace('mar/','');
@@ -211,7 +212,18 @@ if(name==='aws') {
  case 'describe-images':{
   const r=repo(target);
   if(mode==='conflict-last'&&target==='management')r.tags['v1.2.3']='sha256:'+'b'.repeat(64);
-  output({imageDetails:Object.entries(r.tags).map(([tag,digest])=>({imageTags:[tag],imageDigest:digest}))});break;}
+  const tags={...r.tags};
+  const readback=state.readback;
+  if(readback?.target===target) {
+   const written=state.events.find(e=>e.kind===readback.after&&e.target===target);
+   if(written) {
+    const listed=readback.digests.length>1?readback.digests.shift():readback.digests[0];
+    if(listed===null)delete tags[written.tag];
+    else if(listed!=='written')tags[written.tag]=listed;
+    state.events.push({kind:'readback',target,digest:tags[written.tag]??null});
+   }
+  }
+  output({imageDetails:Object.entries(tags).map(([tag,digest])=>({imageTags:[tag],imageDigest:digest}))});break;}
  case 'put-image':{
   const r=repo(target), raw=fs.readFileSync(arg('--image-manifest').replace('file://',''));
   if(hash(raw)!==arg('--image-digest')||raw.toString()!==r.raw)throw Error('promotion must use exact candidate manifest bytes and expected digest');
@@ -283,6 +295,60 @@ test('publisher single-build immutable candidates promote exact bytes and reuse 
     assert.equal(record.labels['com.multiagentreviewer.target'], target);
   }
 });
+test('publisher succeeds when the promoted release tag appears after several listings', () => {
+  const target = targets[0];
+  const f = publisherFixture('valid', { readback: { target, after: 'promote', digests: [null, null, 'written'] } });
+  const result = f.invoke();
+  assert.equal(result.status, 0, result.stderr);
+  const state = f.read();
+  assert.deepEqual(state.events.filter(e => e.kind === 'readback').map(e => e.digest), [null, null, state.images[target].tags[release]]);
+  assert.deepEqual(state.events.filter(e => e.kind === 'promote').map(e => e.target), targets);
+});
+test('publisher stops promotion when the written release tag never appears', () => {
+  const target = targets[0];
+  const f = publisherFixture('valid', { readback: { target, after: 'promote', digests: [null] } });
+  const result = f.invoke();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /promoted release tag .* was not visible after 13 reads/);
+  const { events } = f.read();
+  assert.equal(events.filter(e => e.kind === 'readback').length, 13);
+  assert.deepEqual(events.filter(e => e.kind === 'promote').map(e => e.target), [target]);
+  assert.equal(fs.existsSync(`${f.root}/.agent-layer/tmp/release-images/images.json`), false);
+});
+test('publisher stops immediately when a promoted release tag appears with a different digest', () => {
+  const target = targets[0];
+  const f = publisherFixture('valid', { readback: { target, after: 'promote', digests: [null, digest] } });
+  const result = f.invoke();
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stderr.trim(), `${target}: promoted release tag differs from verified candidate`);
+  const { events } = f.read();
+  assert.deepEqual(events.filter(e => e.kind === 'readback').map(e => e.digest), [null, digest]);
+  assert.deepEqual(events.filter(e => e.kind === 'promote').map(e => e.target), [target]);
+});
+test('publisher verifies candidates and promotes when a pushed candidate tag appears late', () => {
+  const target = targets[0];
+  const f = publisherFixture('valid', { readback: { target, after: 'build', digests: [null, null, 'written'] } });
+  const result = f.invoke();
+  assert.equal(result.status, 0, result.stderr);
+  const { events } = f.read();
+  const listed = events.filter(e => e.kind === 'readback').map(e => e.digest);
+  assert.deepEqual(listed.slice(0, 3), [null, null, events.find(e => e.kind === 'build').digest]);
+  assert.deepEqual(events.filter(e => e.kind === 'build').map(e => e.target), targets);
+  assert.deepEqual(events.filter(e => e.kind === 'promote').map(e => e.target), targets);
+});
+test('publisher preserves candidate push metadata and stops when the candidate tag never appears', () => {
+  const target = targets[0];
+  const f = publisherFixture('valid', { readback: { target, after: 'build', digests: [null] } });
+  const result = f.invoke();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /candidate tag .* was not visible after 13 reads; preserve state and investigate/);
+  const { events } = f.read();
+  const candidate = candidateTag(release, revision);
+  assert.deepEqual(events.filter(e => e.kind === 'build').map(e => e.target), [target]);
+  assert.equal(events.filter(e => e.kind === 'promote').length, 0);
+  const metadata = JSON.parse(fs.readFileSync(`${f.root}/.agent-layer/tmp/release-images/${candidate}/${target}.build.json`));
+  assert.equal(metadata.manifest, events.find(e => e.kind === 'build').digest);
+});
 test('saved candidate records refuse remote tag drift or disappearance without rebuilding or repinning', () => {
   const f = publisherFixture('valid');
   const first = f.invoke(); assert.equal(first.status, 0, first.stderr);
@@ -332,7 +398,7 @@ test('publisher rejects corrupt bytes, unsupported descriptors/platform and mism
 test('notice removal blocks actual publisher before cloud authentication or any candidate push even with refreshed checksum', () => {
   for (const stage of ['management', 'runtime-deps']) {
     const changed = source.replace(new RegExp(`( AS ${stage}\\n)COPY docs/redistribution /usr/share/doc/mar/third-party\\n`), '$1');
-    const f = publisherFixture('valid', changed), result = f.invoke();
+    const f = publisherFixture('valid', { dockerfile: changed }), result = f.invoke();
     assert.equal(result.status, 1); assert.match(result.stderr, /Notice lineage/);
     assert.deepEqual(f.read().events, []);
   }
