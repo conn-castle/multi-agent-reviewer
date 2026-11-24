@@ -1,7 +1,7 @@
 # Documentation
 
 Multi-Agent Reviewer runs independent, subscription-backed AI reviews in your
-AWS account and publishes one combined review in GitHub. This guide describes
+AWS account and publishes one consolidated review in GitHub. This guide describes
 the current software; proposed behavior is labeled separately.
 
 ## Use MAR

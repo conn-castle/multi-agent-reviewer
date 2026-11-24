@@ -79,11 +79,11 @@ func TestWorkspaceSnapshotShowsEachRepositoryOverOnlyItsOwnOverride(t *testing.T
 		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}, {ID: 43, Name: "acme/gadget"}, {ID: 44, Name: "acme/tool"}}, Total: 3}, nil
 	}
 	one := 1
-	stage := store.doc.Defaults.NormalizationSelection()
+	stage := store.doc.Defaults.NormalizeSelection()
 	stage.Model = "gpt-6-astra"
 	store.doc.Repositories = map[string]reviewsettings.Override{
 		"42": {Name: "acme/widget", AutomaticFollowups: &one},
-		"44": {Name: "acme/tool", NormalizationFields: workspaceAgentOverride(&stage)},
+		"44": {Name: "acme/tool", NormalizeFields: workspaceAgentOverride(&stage)},
 	}
 	response := f.request("GET", "/api/workspace", nil, cookie)
 	var snapshot struct {
@@ -93,13 +93,13 @@ func TestWorkspaceSnapshotShowsEachRepositoryOverOnlyItsOwnOverride(t *testing.T
 		t.Fatalf("snapshot: %d %s", response.Code, response.Body.String())
 	}
 	widget, gadget, tool := snapshot.Repositories[0].Overrides, snapshot.Repositories[1].Overrides, snapshot.Repositories[2].Overrides
-	if widget.Followups == nil || *widget.Followups != 1 || widget.Reviewers != nil || widget.Normalize != nil || widget.Combine != nil {
+	if widget.Followups == nil || *widget.Followups != 1 || widget.Reviewers != nil || widget.Normalize != nil || widget.Consolidate != nil {
 		t.Fatalf("follow-up override: %+v", widget)
 	}
 	if !reflect.DeepEqual(gadget, workspaceConfig{}) {
 		t.Fatalf("a repository without an override took another repository's: %+v", gadget)
 	}
-	if tool.Normalize == nil || *tool.Normalize != (workspaceStage{providerNames[stage.Agent], "gpt-6-astra", stage.Reasoning}) || tool.Combine != nil || tool.Followups != nil {
+	if tool.Normalize == nil || *tool.Normalize != (workspaceStage{providerNames[stage.Agent], "gpt-6-astra", stage.Reasoning}) || tool.Consolidate != nil || tool.Followups != nil {
 		t.Fatalf("stage override: %+v", tool)
 	}
 }

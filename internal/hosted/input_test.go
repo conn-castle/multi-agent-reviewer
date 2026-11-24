@@ -29,15 +29,15 @@ func TestEncodeExecutionReusesExistingInput(t *testing.T) {
 	}
 	first.RunID = "abcdefghijklmnop"
 	settings := reviewsettings.Defaults()
-	settings.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
-	settings.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
+	settings.Normalize = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	settings.Consolidate = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
 	first.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: 42, Settings: settings}
 	raw1, err := EncodeExecution(context.Background(), first, store)
 	if err != nil {
 		t.Fatal(err)
 	}
 	second := first
-	second.NormalizationAttemptID = "otherattempt0001"
+	second.ConsolidationAttemptID = "otherattempt0001"
 	raw2, err := EncodeExecution(context.Background(), second, store)
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestEncodeExecutionReusesExistingInput(t *testing.T) {
 	if err := json.Unmarshal(raw2, &got); err != nil || got.StoredInput == nil || got.Settings != nil {
 		t.Fatalf("compact payload=%+v err=%v", got, err)
 	}
-	if got.StageAgents == nil || got.StageAgents.Normalization != "claude" || got.StageAgents.Combination != "codex" {
+	if got.StageAgents == nil || got.StageAgents.Normalize != "claude" || got.StageAgents.Consolidate != "codex" {
 		t.Fatal("compact execution lost independent agent routing")
 	}
 	if bytes.Contains(raw2, []byte(`"path"`)) {
@@ -113,7 +113,7 @@ func TestEncodeExecutionReusesInputAfterConditionalConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := first
-	second.NormalizationAttemptID = "otherattempt0001"
+	second.ConsolidationAttemptID = "otherattempt0001"
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	raw2, err := EncodeExecution(ctx, second, store)
@@ -136,7 +136,7 @@ func TestEncodeExecutionWaitsForConflictingWriterWithoutTreatingDenialAsAbsence(
 		t.Fatal(err)
 	}
 	second := first
-	second.NormalizationAttemptID = "otherattempt0001"
+	second.ConsolidationAttemptID = "otherattempt0001"
 	store.hidden = 2
 	raw2, err := EncodeExecution(context.Background(), second, store)
 	if err != nil || !bytes.Equal(raw1, raw2) || store.hidden != 0 {
@@ -361,7 +361,7 @@ func worstBranchResult(t *testing.T, p cloudstage.ProviderWork) reviewstatus.Bra
 		case "reconciliation":
 			value.Field(i).SetString("unreconciled")
 		case "extraction":
-			value.Field(i).SetString(string(manifests.ExtractionSkippedNativeFailure))
+			value.Field(i).SetString(string(manifests.NormalizationSkippedNativeFailure))
 		default: // Step Functions error names, bounded by the join's safe-name check.
 			value.Field(i).SetString(strings.Repeat("x", 128))
 		}

@@ -18,14 +18,14 @@ import (
 )
 
 // VerifyFixture checks the committed artifacts of a fixture execution after
-// Wait. An execution status alone is not a verdict: grouping and finalize
+// Wait. An execution status alone is not a verdict: Consolidate and Publish
 // complete successfully even when they commit a failed aggregate.
 //
 // A SUCCEEDED execution requires every provider attempt manifest to record the
 // outcome its fixture injected, and, when any provider was expected to
-// succeed, a successful normalization manifest (or the explicitly injected
-// usage-limit grouping failure). (All-native-failure runs skip
-// grouping by policy, so no normalization manifest exists to check.)
+// succeed, a successful consolidation manifest (or the explicitly injected
+// usage-limit consolidation failure). (All-native-failure runs skip
+// consolidation by policy, so no consolidation manifest exists to check.)
 //
 // With ExpectUnreconciledFailure the execution must instead have failed with
 // provider_reconciliation_failed, every provider other than the injected
@@ -86,7 +86,7 @@ func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, 
 		return nil
 	}
 	phase = "verify_normalization"
-	return verifyFixtureNormalization(ctx, store, started)
+	return verifyFixtureConsolidation(ctx, store, started)
 }
 
 // fixtureExpectation maps an injected product outcome to the committed
@@ -141,10 +141,10 @@ func verifyFixtureProvider(ctx context.Context, store artifacts.Store, started S
 		if err != nil {
 			return err
 		}
-		_, err = stage.LoadExtraction(ctx, store, started.Bucket, run, providers[0], started.NormalizationAttemptID)
-		var failed *stage.ExtractionLoadError
-		if !errors.As(err, &failed) || failed.Reason != stage.ExtractionNotOK || failed.Classification != reviewer.UsageLimit {
-			return failure.New("fixture extraction did not retain the injected usage limit")
+		_, err = stage.LoadNormalization(ctx, store, started.Bucket, run, providers[0], started.ConsolidationAttemptID)
+		var failed *stage.NormalizationLoadError
+		if !errors.As(err, &failed) || failed.Reason != stage.NormalizationNotOK || failed.Classification != reviewer.UsageLimit {
+			return failure.New("fixture normalization did not retain the injected usage limit")
 		}
 	}
 	return nil
@@ -178,21 +178,21 @@ func verifyFixtureUncommitted(ctx context.Context, store artifacts.Store, starte
 	return nil
 }
 
-func verifyFixtureNormalization(ctx context.Context, store artifacts.Store, started Started) error {
-	key, err := artifacts.NormalizationKey(started.RunID, started.NormalizationAttemptID, "manifest.json")
+func verifyFixtureConsolidation(ctx context.Context, store artifacts.Store, started Started) error {
+	key, err := artifacts.ConsolidationKey(started.RunID, started.ConsolidationAttemptID, "manifest.json")
 	if err != nil {
-		return failure.Wrap("fixture normalization identity is invalid", err)
+		return failure.Wrap("fixture consolidation identity is invalid", err)
 	}
 	raw, err := readManifest(ctx, store, started.Bucket, key)
 	if err != nil {
-		return manifestReadFailure("fixture normalization manifest", "", err)
+		return manifestReadFailure("fixture consolidation manifest", "", err)
 	}
-	manifest, err := manifests.DecodeNormalizationAttempt(raw)
+	manifest, err := manifests.DecodeConsolidationAttempt(raw)
 	if err != nil {
-		return failure.Wrap("fixture normalization manifest is invalid", err)
+		return failure.Wrap("fixture consolidation manifest is invalid", err)
 	}
-	if manifest.RunID != started.RunID || manifest.NormalizationAttemptID != started.NormalizationAttemptID {
-		return failure.New("fixture normalization manifest identity mismatch")
+	if manifest.RunID != started.RunID || manifest.ConsolidationAttemptID != started.ConsolidationAttemptID {
+		return failure.New("fixture consolidation manifest identity mismatch")
 	}
 	expectLimit := false
 	for _, p := range started.Providers {
@@ -200,12 +200,12 @@ func verifyFixtureNormalization(ctx context.Context, store artifacts.Store, star
 	}
 	if expectLimit {
 		if manifest.Outcome != "failed" || manifest.Classification != "usage_limit" {
-			return failure.New("fixture grouping did not retain the injected usage limit")
+			return failure.New("fixture consolidation did not retain the injected usage limit")
 		}
 		return nil
 	}
 	if manifest.Outcome != "success" {
-		return failure.New("fixture normalization failed")
+		return failure.New("fixture consolidation failed")
 	}
 	return nil
 }
@@ -232,7 +232,7 @@ func manifestReadFailure(object, name string, err error) error {
 }
 
 // ReviewOutcome is one committed component outcome of a live review:
-// a reviewer (by reviewer key) or "normalization". Failure is the committed,
+// a reviewer (by reviewer key) or "consolidation". Failure is the committed,
 // credential-screened MAR diagnostic.
 type ReviewOutcome struct {
 	Component      string
@@ -241,12 +241,12 @@ type ReviewOutcome struct {
 }
 
 // VerifyReview reads the committed outcomes of a SUCCEEDED live execution.
-// The workflow also succeeds when a reviewer fails or grouping commits a
+// The workflow also succeeds when a reviewer fails or consolidation commits a
 // failed aggregate, which publishes no review, so the execution status alone
 // does not show that a complete review was published. The error reports only
 // missing, unreadable or mismatched records; a committed failure is an
-// outcome whose Classification is not success. Grouping is skipped by policy
-// when no reviewer succeeded, so normalization is then not read.
+// outcome whose Classification is not success. Consolidation is skipped by policy
+// when no reviewer succeeded, so consolidation is then not read.
 func VerifyReview(ctx context.Context, store artifacts.Store, started Started) ([]ReviewOutcome, error) {
 	if started.Fixture || store == nil || !artifacts.ValidID(started.RunID) || !artifacts.ValidBucket(started.Bucket) || len(started.Providers) == 0 {
 		return nil, failure.New("review verification input is invalid")
@@ -276,20 +276,20 @@ func VerifyReview(ctx context.Context, store artifacts.Store, started Started) (
 	if !succeeded {
 		return outcomes, nil
 	}
-	key, err := artifacts.NormalizationKey(started.RunID, started.NormalizationAttemptID, "manifest.json")
+	key, err := artifacts.ConsolidationKey(started.RunID, started.ConsolidationAttemptID, "manifest.json")
 	if err != nil {
-		return outcomes, failure.Wrap("normalization identity is invalid", err)
+		return outcomes, failure.Wrap("consolidation identity is invalid", err)
 	}
 	raw, err := readManifest(ctx, store, started.Bucket, key)
 	if err != nil {
-		return outcomes, manifestReadFailure("normalization manifest", "", err)
+		return outcomes, manifestReadFailure("consolidation manifest", "", err)
 	}
-	manifest, err := manifests.DecodeNormalizationAttempt(raw)
+	manifest, err := manifests.DecodeConsolidationAttempt(raw)
 	if err != nil {
-		return outcomes, failure.Wrap("normalization manifest is invalid", err)
+		return outcomes, failure.Wrap("consolidation manifest is invalid", err)
 	}
-	if manifest.RunID != started.RunID || manifest.NormalizationAttemptID != started.NormalizationAttemptID {
-		return outcomes, failure.New("normalization manifest identity mismatch")
+	if manifest.RunID != started.RunID || manifest.ConsolidationAttemptID != started.ConsolidationAttemptID {
+		return outcomes, failure.New("consolidation manifest identity mismatch")
 	}
 	return append(outcomes, ReviewOutcome{Component: "normalization", Classification: manifest.Classification, Failure: manifest.Failure}), nil
 }

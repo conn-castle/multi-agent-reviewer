@@ -17,9 +17,9 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 )
 
 // runBinary runs the built reviewer with env and returns stdout, the parsed
@@ -155,19 +155,19 @@ func TestFixtureVerdictLogsAWSMetadataOfAServiceFailure(t *testing.T) {
 	}
 }
 
-const finalizeRequestJSON = `{"bucket":"mar-dev-bucket","run_id":"abcdefghijklmnop",
+const publishRequestJSON = `{"bucket":"mar-dev-bucket","run_id":"abcdefghijklmnop",
 "run_manifest":{"path":"run-manifest.json","size_bytes":10,"sha256":"0000000000000000000000000000000000000000000000000000000000000001"},
 "provider_attempts":[{"provider":"codex","attempt":{"path":"providers/codex/review/codexattempt0001/manifest.json","size_bytes":10,"sha256":"0000000000000000000000000000000000000000000000000000000000000002"}}]}`
 
-type finalizeTestDB struct{ closed bool }
+type publishTestDB struct{ closed bool }
 
-func (*finalizeTestDB) ExistingPublication(context.Context, string) (*postgres.Publication, error) {
+func (*publishTestDB) ExistingPublication(context.Context, string) (*postgres.Publication, error) {
 	return nil, nil
 }
-func (*finalizeTestDB) Record(context.Context, postgres.Record, func(context.Context) error) error {
+func (*publishTestDB) Record(context.Context, postgres.Record, func(context.Context) error) error {
 	return nil
 }
-func (d *finalizeTestDB) Close() { d.closed = true }
+func (d *publishTestDB) Close() { d.closed = true }
 
 // blockingStore holds every read until the caller's context ends.
 type blockingStore struct{ emptyStore }
@@ -177,48 +177,48 @@ func (blockingStore) GetVerified(ctx context.Context, _, _ string, _ io.Writer, 
 	return ctx.Err()
 }
 
-func TestFinalizeCommandNamesEachFailureWithItsRun(t *testing.T) {
+func TestPublishCommandNamesEachFailureWithItsRun(t *testing.T) {
 	dir := t.TempDir()
 	valid := filepath.Join(dir, "finalize.json")
 	invalid := filepath.Join(dir, "invalid.json")
-	if err := os.WriteFile(valid, []byte(finalizeRequestJSON), 0o600); err != nil {
+	if err := os.WriteFile(valid, []byte(publishRequestJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(invalid, []byte(`{"run_id":"private request text"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	working := func() finalizeDeps {
-		return finalizeDeps{
+	working := func() publishDeps {
+		return publishDeps{
 			LoadStore:    func(context.Context) (artifacts.Store, error) { return emptyStore{}, nil },
-			OpenDB:       func(context.Context) (finalizeDB, error) { return &finalizeTestDB{}, nil },
-			NewPublisher: func() finalize.Publisher { return nil },
+			OpenDB:       func(context.Context) (publishDB, error) { return &publishTestDB{}, nil },
+			NewPublisher: func() publish.Publisher { return nil },
 			Timeout:      time.Minute,
 		}
 	}
 	for name, tc := range map[string]struct {
 		input    string
-		deps     func(finalizeDeps) finalizeDeps
+		deps     func(publishDeps) publishDeps
 		reason   string
 		detail   string
 		deadline bool
 	}{
 		"invalid request": {input: invalid, reason: "request_invalid"},
 		"store unavailable": {input: valid, reason: "artifact_store_unavailable", detail: "AWS credentials or configuration are not available",
-			deps: func(d finalizeDeps) finalizeDeps {
+			deps: func(d publishDeps) publishDeps {
 				d.LoadStore = func(context.Context) (artifacts.Store, error) {
 					return nil, failure.New("AWS credentials or configuration are not available")
 				}
 				return d
 			}},
 		"database unavailable": {input: valid, reason: "database_unavailable", detail: "database is unavailable",
-			deps: func(d finalizeDeps) finalizeDeps {
-				d.OpenDB = func(context.Context) (finalizeDB, error) { return nil, failure.New("database is unavailable") }
+			deps: func(d publishDeps) publishDeps {
+				d.OpenDB = func(context.Context) (publishDB, error) { return nil, failure.New("database is unavailable") }
 				return d
 			}},
 		"finalization failed": {input: valid, reason: "finalization_failed"},
 		// The command's own bound cuts off a hung dependency.
 		"bounded by the timeout": {input: valid, reason: "finalization_failed", deadline: true,
-			deps: func(d finalizeDeps) finalizeDeps {
+			deps: func(d publishDeps) publishDeps {
 				d.LoadStore = func(context.Context) (artifacts.Store, error) { return blockingStore{}, nil }
 				d.Timeout = 50 * time.Millisecond
 				return d
@@ -232,7 +232,7 @@ func TestFinalizeCommandNamesEachFailureWithItsRun(t *testing.T) {
 			}
 			var out bytes.Buffer
 			started := time.Now()
-			if code := finalizeCommand(context.Background(), []string{"--input", tc.input}, &out, deps); code != 1 {
+			if code := publishCommand(context.Background(), []string{"--input", tc.input}, &out, deps); code != 1 {
 				t.Fatalf("exit=%d", code)
 			}
 			if time.Since(started) > 10*time.Second {
@@ -255,6 +255,6 @@ func TestFinalizeCommandNamesEachFailureWithItsRun(t *testing.T) {
 	}
 }
 
-func (*finalizeTestDB) LockPublication(context.Context, string) (func(), error) {
+func (*publishTestDB) LockPublication(context.Context, string) (func(), error) {
 	return func() {}, nil
 }

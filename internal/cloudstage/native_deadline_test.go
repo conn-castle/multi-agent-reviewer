@@ -46,10 +46,11 @@ func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
 	want := Outcome{Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "native work deadline exceeded"}
 	passed := func() context.Context { return WithNativeDeadline(context.Background(), time.Now().Add(-time.Second)) }
 	for _, kind := range []struct {
-		name string
-		run  func(t *testing.T) Outcome
+		name       string
+		completion string
+		run        func(t *testing.T) Outcome
 	}{
-		{"review", func(t *testing.T) Outcome {
+		{"Review", "review_completion", func(t *testing.T) Outcome {
 			_, raw, host := hostedReviewRun(t, runnerFunc(func(context.Context, reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
 				t.Error("native review started inside the reserve")
 				return reviewer.ProcessResult{}, nil
@@ -60,36 +61,36 @@ func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
 			}
 			return out
 		}},
-		{"extraction", func(t *testing.T) Outcome {
+		{"Normalize", "extraction_completion", func(t *testing.T) Outcome {
 			store, providers := fixtureRun(t, "codex")
 			reviewBranch(t, store, providers[0], "")
 			useTaskWorkRoot(t)
-			req := extractRequest(providers[0])
+			req := normalizeRequest(providers[0])
 			req.Fixture = false
-			out, err := Extract(passed(), stageRaw(t, req), Host{Store: store, Schemas: repoSchemas})
+			out, err := Normalize(passed(), stageRaw(t, req), Host{Store: store, Schemas: repoSchemas})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if m, ok := extractionManifest(t, store, "codex"); !ok || m.ExecutionEvidence != nil {
-				t.Fatalf("extraction started an agent: %+v", m)
+			if m, ok := normalizationManifest(t, store, "codex"); !ok || m.ExecutionEvidence != nil {
+				t.Fatalf("Normalize started an agent: %+v", m)
 			}
 			return out
 		}},
-		{"grouping", func(t *testing.T) Outcome {
+		{"Consolidate", "normalization_completion", func(t *testing.T) Outcome {
 			store, providers := fixtureRun(t, "codex")
 			reviewBranch(t, store, providers[0], "")
-			if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Classification != "success" {
-				t.Fatalf("extraction: %+v, %v", out, err)
+			if out, err := runStage(t, Normalize, store, normalizeRequest(providers[0])); err != nil || out.Classification != "success" {
+				t.Fatalf("Normalize: %+v, %v", out, err)
 			}
 			useTaskWorkRoot(t)
-			req := NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Agent: "codex"}
-			out, err := Normalize(passed(), stageRaw(t, req), Host{Store: store, Schemas: repoSchemas})
+			req := ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm, Providers: providers, Agent: "codex"}
+			out, err := Consolidate(passed(), stageRaw(t, req), Host{Store: store, Schemas: repoSchemas})
 			if err != nil {
 				t.Fatal(err)
 			}
 			for key := range store.objects {
 				if strings.HasPrefix(key, "runs/"+fixtureRunID+"/normalization/"+fixtureNorm+"/evidence/") {
-					t.Fatalf("grouping started an agent: %s", key)
+					t.Fatalf("Consolidate started an agent: %s", key)
 				}
 			}
 			return out
@@ -102,10 +103,10 @@ func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
 				t.Fatalf("outcome = %+v, want %+v", out, want)
 			}
 			all := records()
-			// Review records the stop reason; extraction and combining record
+			// Review records the stop reason; normalization and consolidation record
 			// the phase, which only the cutoff produces.
-			completion := onlyRecord(t, all, map[string]string{"review": "review_completion", "extraction": "extraction_completion", "grouping": "normalization_completion"}[kind.name])
-			if completion["phase"] != "native_work" || kind.name == "review" && completion["reason"] != "deadline_reserve" {
+			completion := onlyRecord(t, all, kind.completion)
+			if completion["phase"] != "native_work" || kind.name == "Review" && completion["reason"] != "deadline_reserve" {
 				t.Fatalf("completion record = %v, want phase native_work and, for review, reason deadline_reserve", completion)
 			}
 			if got := endedWork(all); len(got) != 0 {
@@ -199,17 +200,17 @@ func TestNativeTimeoutBeforeCutoffIsUnchanged(t *testing.T) {
 	}
 }
 
-// Fixture extraction and combining run no agent, so the cutoff does not bound
+// Fixture normalization and consolidation run no agent, so the cutoff does not bound
 // them: inside the reserve they complete as they do without it.
 func TestFixtureWorkInsideReserveCompletes(t *testing.T) {
 	passed := WithNativeDeadline(context.Background(), time.Now().Add(-time.Second))
 	store, providers := fixtureRun(t, "codex")
 	reviewBranch(t, store, providers[0], "")
-	if out, err := Extract(passed, stageRaw(t, extractRequest(providers[0])), Host{Store: store, Schemas: repoSchemas}); err != nil || out.Classification != "success" {
-		t.Fatalf("fixture extraction inside the reserve: %+v, %v", out, err)
+	if out, err := Normalize(passed, stageRaw(t, normalizeRequest(providers[0])), Host{Store: store, Schemas: repoSchemas}); err != nil || out.Classification != "success" {
+		t.Fatalf("fixture Normalize inside the reserve: %+v, %v", out, err)
 	}
-	req := NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true}
-	if out, err := Normalize(passed, stageRaw(t, req), Host{Store: store, Schemas: repoSchemas}); err != nil || out.Classification != "success" {
+	req := ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true}
+	if out, err := Consolidate(passed, stageRaw(t, req), Host{Store: store, Schemas: repoSchemas}); err != nil || out.Classification != "success" {
 		t.Fatalf("fixture combining inside the reserve: %+v, %v", out, err)
 	}
 }

@@ -149,8 +149,8 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 	}
 	required := map[string]bool{}
 	requireStages := func(settings reviewsettings.Settings) {
-		required[settings.NormalizationSelection().Agent] = true
-		required[settings.CombinationSelection().Agent] = true
+		required[settings.NormalizeSelection().Agent] = true
+		required[settings.ConsolidateSelection().Agent] = true
 	}
 	requireStages(doc.Defaults)
 	defaultProviders := doc.Defaults.Enabled()

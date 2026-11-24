@@ -15,11 +15,11 @@ type InstanceOverride struct {
 }
 
 func (o Override) Empty() bool {
-	return o.Instances == nil && o.AutomaticFollowups == nil && o.NormalizationFields == nil && o.CombinationFields == nil
+	return o.Instances == nil && o.AutomaticFollowups == nil && o.NormalizeFields == nil && o.ConsolidateFields == nil
 }
 func (o Override) ReviewersCustomized() bool { return o.Instances != nil }
 func (o Override) validateBlocks() error {
-	for _, s := range []*AgentSelectionOverride{o.NormalizationFields, o.CombinationFields} {
+	for _, s := range []*AgentSelectionOverride{o.NormalizeFields, o.ConsolidateFields} {
 		if s == nil {
 			continue
 		}

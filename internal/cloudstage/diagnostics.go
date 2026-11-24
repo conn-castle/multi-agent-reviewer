@@ -43,7 +43,7 @@ func finishStageTrace(ctx context.Context, out *Outcome, runErr *error, trace *t
 		*runErr = &reviewer.Error{Classification: reviewer.Classify(*runErr), Reason: stageFailureReason(*out, *runErr), Phase: phaseOr(out.Phase, "execution"), Message: out.Message, Cause: *runErr}
 	}
 	*runErr = reviewer.WithSecondary(*runErr, traceErr)
-	out.Status = StatusFinalizerFailed
+	out.Status = StatusStageFailed
 }
 
 // A safe fallback survives S3 diagnostic failure. Never serialize an arbitrary
@@ -55,7 +55,7 @@ func describeStage(ctx context.Context, stage string, raw []byte, out *Outcome, 
 	if *runErr == nil {
 		return
 	}
-	if out.Status == StatusFinalizerFailed && stage != "finalize" {
+	if out.Status == StatusStageFailed && stage != "finalize" {
 		out.Status = stage + "_failed"
 	}
 	// A secondary timing, evidence or cleanup failure must not relabel the
@@ -90,7 +90,7 @@ func describeStage(ctx context.Context, stage string, raw []byte, out *Outcome, 
 	if errors.As(primary, &githubFailure) {
 		attrs = append(attrs, "github_reason", githubFailure.Diagnostic.Reason, "github_status", githubFailure.Diagnostic.Status, "github_code", logctx.Token(githubFailure.Diagnostic.Code))
 	}
-	for _, id := range [][2]string{{"reviewer_id", identity.ReviewerKey}, {logctx.ProviderAttemptID, identity.ProviderAttemptID}, {"normalization_attempt_id", identity.NormalizationAttemptID}} {
+	for _, id := range [][2]string{{"reviewer_id", identity.ReviewerKey}, {logctx.ProviderAttemptID, identity.ProviderAttemptID}, {"normalization_attempt_id", identity.ConsolidationAttemptID}} {
 		if id[1] != "" {
 			attrs = append(attrs, id[0], id[1])
 		}
@@ -125,7 +125,7 @@ func stageFailureReason(out Outcome, err error) string {
 // field is kept only when valid, so a malformed request never puts arbitrary
 // text into stage_failure.
 type stageCorrelation struct {
-	RunID, Provider, ReviewerKey, ProviderAttemptID, NormalizationAttemptID string
+	RunID, Provider, ReviewerKey, ProviderAttemptID, ConsolidationAttemptID string
 	SignInAttemptID                                                         string
 }
 
@@ -145,8 +145,8 @@ func StageLogAttrs(raw []byte) []any {
 	} else if id.SignInAttemptID != "" {
 		attrs = append(attrs, "attempt_id", id.SignInAttemptID)
 	}
-	if id.NormalizationAttemptID != "" {
-		attrs = append(attrs, "normalization_attempt_id", id.NormalizationAttemptID)
+	if id.ConsolidationAttemptID != "" {
+		attrs = append(attrs, "normalization_attempt_id", id.ConsolidationAttemptID)
 	}
 	return attrs
 }
@@ -158,7 +158,7 @@ func stageIdentity(raw []byte) stageCorrelation {
 		ReviewerID             string `json:"reviewer_id"`
 		ProviderAttemptID      string `json:"provider_attempt_id"`
 		AttemptID              string `json:"attempt_id"`
-		NormalizationAttemptID string `json:"normalization_attempt_id"`
+		ConsolidationAttemptID string `json:"normalization_attempt_id"`
 	}
 	var out stageCorrelation
 	if json.Unmarshal(raw, &request) != nil {
@@ -170,7 +170,7 @@ func stageIdentity(raw []byte) stageCorrelation {
 		}
 		return ""
 	}
-	out.RunID, out.ProviderAttemptID, out.NormalizationAttemptID = valid(request.RunID), valid(request.ProviderAttemptID), valid(request.NormalizationAttemptID)
+	out.RunID, out.ProviderAttemptID, out.ConsolidationAttemptID = valid(request.RunID), valid(request.ProviderAttemptID), valid(request.ConsolidationAttemptID)
 	if out.ProviderAttemptID == "" {
 		out.SignInAttemptID = valid(request.AttemptID)
 	}
@@ -197,7 +197,7 @@ func WorkContext(ctx context.Context, mode string, raw []byte, execution string)
 		}
 	}
 	if mode == "normalize" {
-		var req NormalizeRequest
+		var req ConsolidateRequest
 		if json.Unmarshal(raw, &req) == nil && reviewsettings.Known(req.Agent) {
 			ctx = logctx.With(ctx, logctx.Provider, req.Agent)
 		}

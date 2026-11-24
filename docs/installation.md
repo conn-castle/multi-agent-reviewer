@@ -96,7 +96,7 @@ before repairing a missing credential or resuming the saved installation.
 ## Connect reviewer accounts
 
 The dashboard lists Codex, Claude, Antigravity, Grok, and Muse. Connect enabled
-reviewers and the agents selected for normalization and combination, even when
+reviewers and the agents selected for Normalize and Consolidate, even when
 those agents are disabled as reviewers.
 Choose **Connect** and wait for the private task to display its approval link.
 
@@ -124,12 +124,12 @@ are not reused. Do not run CLI and browser login simultaneously for one provider
 
 Muse is opt-in: after connecting it, add a Muse entry in **Review settings**.
 Connecting an account does not change the saved roster. Setup checks installation
-defaults and authorized repositories' effective overrides, including the agents selected for normalization and combination.
+defaults and authorized repositories' effective overrides, including the agents selected for Normalize and Consolidate.
 A partial/unavailable GitHub repository list is not proof a repository lacks access.
 Use **Manage repositories** in GitHub, then reload when access cannot be checked.
 
 Once setup is complete, open a PR or push reviewable changes in an authorized
-repository. Follow the **Multi-Agent Review** Check and read its combined review.
+repository. Follow the **Multi-Agent Review** Check and read its published review.
 This first real run validates subscriptions, webhook delivery, execution, and
 publication; setup receipts and the deterministic fixture do not establish that.
 
@@ -137,8 +137,8 @@ publication; setup receipts and the deterministic fixture do not establish that.
 
 **Installation defaults** apply until a repository customizes a complete settings
 block. The reviewer list is one block: membership, order, labels, enabled state,
-models, reasoning, and review intensity are saved together. Normalizer settings
-(agent, model, reasoning), combiner settings (agent, model, reasoning), and the
+models, reasoning, and review intensity are saved together. Normalize agent settings
+(agent, model, reasoning), Consolidate agent settings (agent, model, reasoning), and the
 follow-up count are separate blocks. Customizing one never customizes another.
 Each block displays its source and one inherit/reset control. Inherited values
 remain visible and read-only until you customize the block. Reset restores the
@@ -168,10 +168,10 @@ prove account/model entitlement. Claude review intensity is separate from
 reasoning effort. Fixed Antigravity model variants determine their reasoning
 suffix. Grok's fast option is separate from low/medium reasoning.
 
-**Normalize the findings** and **Combine the findings** each have independent
+**Normalize the findings** and **Consolidate the findings** each have independent
 agent, model, and reasoning controls, at installation and repository scope.
 Connect both selected agents; disabling an agent as a reviewer does not disable
-its normalization or combination role. Existing shared selections keep using
+its Normalize or Consolidate role. Existing shared selections keep using
 Codex for both stages until changed. Antigravity controlled stages require model
 variants ending in `-low`, `-medium`, or `-high`, with matching reasoning; Agent
 Layer selects the tier through the model ID rather than a separate effort flag.
@@ -187,7 +187,7 @@ drafts. The follow-up setting changes the saved allowance for subsequent admissi
 Duplicate/no-diff triggers consume no allowance and create no Check. Failed
 admitted reviews can consume allowance. All reviewers share one reviewed-commit
 checkpoint; a verified successful native reviewer advances it, even if subsequent
-extraction/publication fails. Failed or newly added reviewers do not have separate
+Normalize, Consolidate, or Publish fails. Failed or newly added reviewers do not have separate
 catch-up coverage. Operator starts bypass automatic limits and deduplication and
 run the selected reviewers afresh; they are not Resume review.
 
@@ -199,7 +199,7 @@ accounts or waiting for reset, then choose Resume on the **latest** failed Check
 Only the MAR owner or a current management administrator can start it.
 
 Recovery pins the original commits/settings, reuses successful native reviews,
-reruns failed native reviewers, and reruns extractions in a new generation. It
+reruns failed native reviewers, and reruns Normalize in a new generation. It
 uses the deployed release and incurs usage. Missing evidence, a different failure,
 or unproven predecessor termination requires investigation instead. Each attempt
 gets a new Check; the failed predecessor remains linked and truthful. Stale

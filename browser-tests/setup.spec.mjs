@@ -216,7 +216,7 @@ test("fresh walkthrough saves a single-provider setup, survives reload, and requ
   await expect(
     page.getByRole("button", { name: "Confirm repositories", exact: true }),
   ).toBeEnabled();
-  for (const title of ["Normalize findings", "Combine findings"]) {
+  for (const title of ["Normalize the findings", "Consolidate the findings"]) {
     const stage = page.getByRole("region", { name: title, exact: true });
     await expect(
       stage.getByRole("button", { name: "Selected", exact: true }),
@@ -484,19 +484,19 @@ test("repository modal keeps its chrome fixed and all fields readable across wid
   // Real dropdown options must remain interactive inside the native modal.
   await dialog
     .getByRole("checkbox", {
-      name: "Use installation defaults for normalization",
+      name: "Use installation defaults for Normalize",
       exact: true,
     })
     .uncheck();
   await dialog
-    .getByRole("combobox", { name: "Normalize findings model", exact: true })
+    .getByRole("combobox", { name: "Normalize the findings model", exact: true })
     .click();
   await page
     .getByRole("option", { name: "Custom model ID…", exact: false })
     .click();
   await expect(
     dialog.getByRole("textbox", {
-      name: "Normalize findings model custom ID",
+      name: "Normalize the findings model custom ID",
       exact: true,
     }),
   ).toBeEditable();
@@ -543,7 +543,7 @@ test("setup keeps a concurrent-edit conflict visible without replacing the local
   await expect(limit).toHaveText("4 follow-ups");
 });
 
-test("normalizer and combiner values stay fully readable on narrow screens", async ({
+test("Normalize and Consolidate values stay fully readable on narrow screens", async ({
   page,
 }) => {
   await page.goto(origin + "/__fixture__/session");
@@ -565,7 +565,7 @@ test("normalizer and combiner values stay fully readable on narrow screens", asy
   await page
     .getByRole("button", { name: "Configure reviewers", exact: true })
     .click();
-  for (const title of ["Normalize findings", "Combine findings"]) {
+  for (const title of ["Normalize the findings", "Consolidate the findings"]) {
     await page
       .getByRole("region", { name: title, exact: true })
       .getByRole("combobox", { name: title + " agent", exact: true })
@@ -576,7 +576,7 @@ test("normalizer and combiner values stay fully readable on narrow screens", asy
   }
   for (const width of [1440, 1024, 768, 760, 390, 320]) {
     await page.setViewportSize({ width, height: 1000 });
-    for (const title of ["Normalize findings", "Combine findings"]) {
+    for (const title of ["Normalize the findings", "Consolidate the findings"]) {
       const region = page.getByRole("region", { name: title, exact: true });
       const boxes = [];
       for (const field of ["agent", "model", "reasoning"]) {
@@ -605,7 +605,7 @@ test("normalizer and combiner values stay fully readable on narrow screens", asy
   }
 });
 
-test("saved synthesis choices replace packaged recommendations", async ({
+test("saved Normalize and Consolidate choices replace packaged recommendations", async ({
   page,
 }) => {
   await page.goto(origin + "/__fixture__/session");
@@ -636,8 +636,8 @@ test("saved synthesis choices replace packaged recommendations", async ({
   await page.goto(origin + "/#setup/settings");
   await page.reload();
   for (const [title, selection] of [
-    ["Normalize findings", "Claude · haiku · High reasoning"],
-    ["Combine findings", "Codex · gpt-6.1-sol · Low reasoning"],
+    ["Normalize the findings", "Claude · haiku · High reasoning"],
+    ["Consolidate the findings", "Codex · gpt-6.1-sol · Low reasoning"],
   ]) {
     const card = page.getByRole("region", { name: title, exact: true });
     await expect(card.locator(".stage-recommendation p")).toHaveText(selection);
@@ -656,7 +656,7 @@ test("model status uses the same popup in walkthrough and repository settings wi
   await page.goto(origin + "/__fixture__/session");
   await page.goto(origin + "/#setup/settings");
   const before = await page
-    .locator(".synthesis-settings")
+    .locator(".stage-agent-settings")
     .evaluate((e) => e.getBoundingClientRect().y + scrollY);
   const status = page.getByRole("button", {
     name: "Model status",
@@ -673,7 +673,7 @@ test("model status uses the same popup in walkthrough and repository settings wi
   const popup = page.getByRole("dialog", { name: "Model status", exact: true });
   await expect(popup).toBeVisible();
   const after = await page
-    .locator(".synthesis-settings")
+    .locator(".stage-agent-settings")
     .evaluate((e) => e.getBoundingClientRect().y + scrollY);
   expect(after).toBeCloseTo(before, 0);
   await page.keyboard.press("Escape");

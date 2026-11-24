@@ -75,8 +75,8 @@ func TestClaudeReviewEffortValidationPreservesStoredHistory(t *testing.T) {
 func TestInvalidConfigurationFailsClosed(t *testing.T) {
 	for _, edit := range []func(*Document){
 		func(d *Document) { d.Defaults.Instances = nil },
-		func(d *Document) { d.Defaults.Normalization.Model = "--unsafe" },
-		func(d *Document) { d.Defaults.Normalization.Reasoning = "" },
+		func(d *Document) { d.Defaults.Normalize.Model = "--unsafe" },
+		func(d *Document) { d.Defaults.Normalize.Reasoning = "" },
 		func(d *Document) { d.Repositories["0"] = Override{Name: "acme/widget"} },
 		func(d *Document) {
 			d.Repositories["42"] = Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]Reviewer{"unknown": {}})}
@@ -94,7 +94,7 @@ func TestInvalidConfigurationFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	d = Empty()
-	d.Repositories["42"] = Override{Name: "acme/widget", NormalizationFields: &AgentSelectionOverride{Agent: ptr("codex"), Model: ptr("--unsafe"), Reasoning: ptr("low")}}
+	d.Repositories["42"] = Override{Name: "acme/widget", NormalizeFields: &AgentSelectionOverride{Agent: ptr("codex"), Model: ptr("--unsafe"), Reasoning: ptr("low")}}
 	if _, err := d.Resolve(42); err == nil || !strings.Contains(err.Error(), "model must") {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 	if err != nil || d.Revision != 1 {
 		t.Fatal(d, err)
 	}
-	d.Defaults.Normalization = &AgentSelection{Agent: "codex", Selection: Selection{Model: "custom-synthesis", Reasoning: "high"}}
+	d.Defaults.Normalize = &AgentSelection{Agent: "codex", Selection: Selection{Model: "custom-synthesis", Reasoning: "high"}}
 	// An explicitly saved Claude effort survives installation-default changes.
 	d.Defaults.Instances[1].Reviewer = Reviewer{true, Selection{Model: "sonnet", Reasoning: "low", ReviewIntensity: "medium"}}
 	if err = store.Save(ctx, d, 1); err != nil {
@@ -156,7 +156,7 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 		t.Fatal("stale update accepted", err)
 	}
 	loaded, err := store.Load(ctx)
-	if err != nil || loaded.Defaults.Normalization.Model != "custom-synthesis" || loaded.Revision != 2 {
+	if err != nil || loaded.Defaults.Normalize.Model != "custom-synthesis" || loaded.Revision != 2 {
 		t.Fatal(loaded, err)
 	}
 	if loaded.Defaults.Instances[1].Reviewer.Reasoning != "low" {
@@ -200,7 +200,7 @@ func TestModernSettingsSaveNeedsOnlyConditionalWrite(t *testing.T) {
 // MAR-authored and the SDK cause must stay classifiable but out of the text.
 func TestFailuresAreAuthoredAndKeepCauses(t *testing.T) {
 	d := Empty()
-	d.Defaults.Normalization.Model = "--unsafe"
+	d.Defaults.Normalize.Model = "--unsafe"
 	_, err := d.Resolve(42)
 	var field *SelectionError
 	if failure.Message(err) != "normalization: model must be a provider model ID (1–128 characters, no spaces)" || !errors.As(err, &field) || field.Field != "model" {

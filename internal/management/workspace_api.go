@@ -37,10 +37,10 @@ type workspaceStage struct {
 }
 
 type workspaceConfig struct {
-	Reviewers *[]workspaceReviewer `json:"reviewers,omitempty"`
-	Normalize *workspaceStage      `json:"normalize,omitempty"`
-	Combine   *workspaceStage      `json:"combine,omitempty"`
-	Followups *int                 `json:"followups,omitempty"`
+	Reviewers   *[]workspaceReviewer `json:"reviewers,omitempty"`
+	Normalize   *workspaceStage      `json:"normalize,omitempty"`
+	Consolidate *workspaceStage      `json:"combine,omitempty"`
+	Followups   *int                 `json:"followups,omitempty"`
 }
 
 type workspaceRepository struct {
@@ -74,7 +74,7 @@ func workspaceAgent(s reviewsettings.AgentSelection) *workspaceStage {
 
 func workspaceDefaults(s reviewsettings.Settings) workspaceConfig {
 	limit := s.FollowupLimit()
-	return workspaceConfig{workspaceRows(s.ReviewerInstances()), workspaceAgent(s.NormalizationSelection()), workspaceAgent(s.CombinationSelection()), &limit}
+	return workspaceConfig{workspaceRows(s.ReviewerInstances()), workspaceAgent(s.NormalizeSelection()), workspaceAgent(s.ConsolidateSelection()), &limit}
 }
 
 func workspaceOverride(o reviewsettings.Override, effective reviewsettings.Settings) workspaceConfig {
@@ -82,11 +82,11 @@ func workspaceOverride(o reviewsettings.Override, effective reviewsettings.Setti
 	if o.Instances != nil {
 		out.Reviewers = workspaceRows(o.Instances)
 	}
-	if o.NormalizationFields != nil {
-		out.Normalize = workspaceAgent(effective.NormalizationSelection())
+	if o.NormalizeFields != nil {
+		out.Normalize = workspaceAgent(effective.NormalizeSelection())
 	}
-	if o.CombinationFields != nil {
-		out.Combine = workspaceAgent(effective.CombinationSelection())
+	if o.ConsolidateFields != nil {
+		out.Consolidate = workspaceAgent(effective.ConsolidateSelection())
 	}
 	out.Followups = o.AutomaticFollowups
 	return out
@@ -262,11 +262,11 @@ func (s workspaceConfig) native() reviewsettings.Settings {
 	}
 	if s.Normalize != nil {
 		value := s.Normalize.native()
-		out.Normalization = &value
+		out.Normalize = &value
 	}
-	if s.Combine != nil {
-		value := s.Combine.native()
-		out.Combination = &value
+	if s.Consolidate != nil {
+		value := s.Consolidate.native()
+		out.Consolidate = &value
 	}
 	out.AutomaticFollowups = s.Followups
 	return out
@@ -314,7 +314,7 @@ func (h Handler) workspaceSave(w http.ResponseWriter, r *http.Request) {
 	settings := submitted.native()
 	id := r.PostForm.Get("repository")
 	if id == "" {
-		if submitted.Reviewers == nil || submitted.Normalize == nil || submitted.Combine == nil || submitted.Followups == nil {
+		if submitted.Reviewers == nil || submitted.Normalize == nil || submitted.Consolidate == nil || submitted.Followups == nil {
 			workspaceError(r, w, 400, "workspace_defaults_incomplete", "Every installation-default block is required.")
 			return
 		}
@@ -344,7 +344,7 @@ func (h Handler) workspaceSave(w http.ResponseWriter, r *http.Request) {
 		if doc.Repositories == nil {
 			doc.Repositories = map[string]reviewsettings.Override{}
 		}
-		override := reviewsettings.Override{Name: name, Instances: settings.Instances, NormalizationFields: workspaceAgentOverride(settings.Normalization), CombinationFields: workspaceAgentOverride(settings.Combination), AutomaticFollowups: settings.AutomaticFollowups}
+		override := reviewsettings.Override{Name: name, Instances: settings.Instances, NormalizeFields: workspaceAgentOverride(settings.Normalize), ConsolidateFields: workspaceAgentOverride(settings.Consolidate), AutomaticFollowups: settings.AutomaticFollowups}
 		if override.Empty() {
 			delete(doc.Repositories, id)
 		} else {

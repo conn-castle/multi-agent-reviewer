@@ -6,28 +6,28 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-func extractionDocumentVersion(instruction string) string {
+func normalizationDocumentVersion(instruction string) string {
 	switch instruction {
 	case "source-extraction.v5", "source-extraction.v6":
 		return "source-extraction.v4"
 	default:
-		return normalize.ExtractionSchemaVersion
+		return findings.NormalizationSchemaVersion
 	}
 }
 
-func validateFindingDocument(source normalize.ProviderSource, body []byte, instruction string) (normalize.FindingDocument, error) {
-	doc, err := normalize.ValidateExtractionDocumentForInstruction(source, body, instruction)
-	if err == nil || !oldExtractionInstruction(instruction) {
+func validateFindingDocument(source findings.ProviderSource, body []byte, instruction string) (findings.FindingDocument, error) {
+	doc, err := findings.ValidateNormalizationDocumentForInstruction(source, body, instruction)
+	if err == nil || !oldNormalizeInstruction(instruction) {
 		return doc, err
 	}
-	wireVersion := extractionDocumentVersion(instruction)
-	if wireVersion == normalize.ExtractionSchemaVersion {
+	wireVersion := normalizationDocumentVersion(instruction)
+	if wireVersion == findings.NormalizationSchemaVersion {
 		// Instructions v7 and v8 use the v9 document and code-fidelity checks.
-		return normalize.ValidateExtractionDocumentForInstruction(source, body, normalize.ExtractionInstructionVersion)
+		return findings.ValidateNormalizationDocumentForInstruction(source, body, findings.NormalizationInstructionVersion)
 	}
 	// Document v4 had no code_sources member and accepted code in comments
 	// without links.
@@ -42,13 +42,13 @@ func validateFindingDocument(source normalize.ProviderSource, body []byte, instr
 			return doc, errors.New("v4 extraction selection contains code_sources")
 		}
 	}
-	return normalize.ValidateExtractionDocumentWithFindingCheck(source, body, wireVersion, validateOldFindingComment)
+	return findings.ValidateNormalizationDocumentWithFindingCheck(source, body, wireVersion, validateOldFindingComment)
 }
 
-func validateOldFindingComment(finding normalize.FindingSelection) error {
+func validateOldFindingComment(finding findings.FindingSelection) error {
 	comment := finding.Comment
-	if strings.TrimSpace(comment) == "" || len(comment) > normalize.MaxInlineBodyBytes-normalize.PublicationReserveBytes ||
-		!utf8.ValidString(comment) || strings.Contains(comment, normalize.MarkerSentinel) ||
+	if strings.TrimSpace(comment) == "" || len(comment) > findings.MaxInlineBodyBytes-findings.PublicationReserveBytes ||
+		!utf8.ValidString(comment) || strings.Contains(comment, findings.MarkerSentinel) ||
 		reviewer.ContainsCredential([]byte(comment)) {
 		return errors.New("invalid v4 extraction comment")
 	}

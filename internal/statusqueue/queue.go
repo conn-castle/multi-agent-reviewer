@@ -114,7 +114,7 @@ func validate(e Envelope) error {
 	case "operator":
 		valid = noncePattern.MatchString(e.RequestID) && e.TaskToken == "" && e.Event.CheckAction == nil
 	}
-	if e.Version != Version || !valid || e.Event.Extraction != nil || e.Event.Normalization != nil || e.Event.Finalization != nil {
+	if e.Version != Version || !valid || e.Event.Normalization != nil || e.Event.Consolidation != nil || e.Event.Publish != nil {
 		return errors.New("invalid status queue envelope")
 	}
 	if e.Kind != "resume" && e.Event.ExecutionARN == "" {

@@ -11,8 +11,8 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -26,9 +26,9 @@ func TestFailureDetailKeepsSafeDiagnosisOnly(t *testing.T) {
 	if strings.Contains(string(EncodeOutcome(out)), "secret credential") {
 		t.Fatal("unclassified error was exposed")
 	}
-	out = withFailureDetail(Outcome{Status: StatusFinalizerFailed}, &finalize.Error{Phase: "github", Message: "GitHub review rejected"})
-	if out.Phase != "github" || out.Message != "finalizer github: GitHub review rejected" {
-		t.Fatalf("lost finalizer phase: %+v", out)
+	out = withFailureDetail(Outcome{Status: StatusStageFailed}, &publish.Error{Phase: "github", Message: "GitHub review rejected"})
+	if out.Phase != "github" || out.Message != "publish github: GitHub review rejected" {
+		t.Fatalf("lost Publish task phase: %+v", out)
 	}
 	service := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/head.json", context.DeadlineExceeded)
 	out = withFailureDetail(Outcome{Status: StatusRecorded}, service)
@@ -64,7 +64,7 @@ func TestDecodePrepareRejectsDisabledAndUnknownReviewers(t *testing.T) {
 	}
 	encode := func(providers []ProviderWork, settings *reviewsettings.Snapshot) []byte {
 		t.Helper()
-		raw, err := json.Marshal(PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", NormalizationAttemptID: "aggregatenorm000", Providers: providers, Settings: settings})
+		raw, err := json.Marshal(PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", ConsolidationAttemptID: "aggregatenorm000", Providers: providers, Settings: settings})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,11 +88,11 @@ func TestDecodePrepareRejectsDisabledAndUnknownReviewers(t *testing.T) {
 	}
 }
 
-func TestDecodeReviewAndFinalizeValidateAttemptIdentity(t *testing.T) {
+func TestDecodeReviewAndPublishValidateAttemptIdentity(t *testing.T) {
 	if _, err := DecodeReview([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"bad"}`)); err == nil {
 		t.Fatal("invalid attempt id was accepted")
 	}
-	req, err := DecodeFinalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"grok","provider_attempt_id":"grokattempt00001"}]}`))
+	req, err := DecodePublish([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"grok","provider_attempt_id":"grokattempt00001"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,11 +121,11 @@ func TestFixtureAndAuthFieldsAreAccepted(t *testing.T) {
 	if err != nil || review.ProductOutcome != "success" || !review.Fixture {
 		t.Fatalf("product_outcome rejected: %+v %v", review, err)
 	}
-	norm, err := DecodeNormalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}],"fixture":true}`))
+	norm, err := DecodeConsolidate([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}],"fixture":true}`))
 	if err != nil || !norm.Fixture || norm.Providers[0].ProductOutcome != "success" {
 		t.Fatalf("fixture rejected: %+v %v", norm, err)
 	}
-	final, err := DecodeFinalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"fixture":true,"skip_github":true}`))
+	final, err := DecodePublish([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"fixture":true,"skip_github":true}`))
 	if err != nil || !final.SkipGitHub || !final.Fixture {
 		t.Fatalf("skip_github rejected: %+v %v", final, err)
 	}
@@ -135,19 +135,19 @@ func TestProductOutcomeRequiresFixtureMode(t *testing.T) {
 	if _, err := DecodeReview([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}`)); err == nil {
 		t.Fatal("product_outcome was accepted without fixture mode")
 	}
-	if _, err := DecodeNormalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}]}`)); err == nil {
+	if _, err := DecodeConsolidate([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}]}`)); err == nil {
 		t.Fatal("normalize provider product_outcome was accepted without fixture mode")
 	}
-	if _, err := DecodeFinalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}]}`)); err == nil {
-		t.Fatal("finalize provider product_outcome was accepted without fixture mode")
+	if _, err := DecodePublish([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}]}`)); err == nil {
+		t.Fatal("publish provider product_outcome was accepted without fixture mode")
 	}
 }
 
 func TestSkipGitHubRequiresFixtureMode(t *testing.T) {
-	if _, err := DecodeFinalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"skip_github":true}`)); err == nil {
+	if _, err := DecodePublish([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"skip_github":true}`)); err == nil {
 		t.Fatal("skip_github was accepted without fixture mode")
 	}
-	if _, err := DecodeNormalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"skip_github":true}`)); err == nil {
+	if _, err := DecodeConsolidate([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"skip_github":true}`)); err == nil {
 		t.Fatal("normalize skip_github was accepted without fixture mode")
 	}
 }
@@ -208,25 +208,25 @@ func TestSecretSafeRequestErrors(t *testing.T) {
 	}
 }
 
-// A finalizer failure keeps its authored cause: the database SQLSTATE or the
-// GitHub request identity survives next to the finalizer's reason, in both
+// A Publish task failure keeps its authored cause: the database SQLSTATE or the
+// GitHub request identity survives next to the Publish task's reason, in both
 // the stage outcome and the stage_failure record.
-func TestStageFailureKeepsFinalizerCauseDetail(t *testing.T) {
+func TestStageFailureKeepsPublishStageCauseDetail(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		err   error
 		phase string
 		want  []string
 	}{
-		{name: "database", phase: "database", err: &finalize.Error{Phase: "database", Message: "history write failed", Cause: failure.New("insert review history (SQLSTATE 23505, constraint review_history_pkey)")},
+		{name: "database", phase: "database", err: &publish.Error{Phase: "database", Message: "history write failed", Cause: failure.New("insert review history (SQLSTATE 23505, constraint review_history_pkey)")},
 			want: []string{"history write failed", "SQLSTATE 23505", "review_history_pkey"}},
-		{name: "github", phase: "github", err: fmt.Errorf("finalize: %w", &finalize.Error{Phase: "github", Message: "GitHub review rejected", Cause: githubcli.HTTPFailure("POST", "repos/acme/widget/pulls/3/reviews", 422, http.Header{"X-Github-Request-Id": []string{"trace-123"}}, nil, errors.New("PRIVATE response"))}),
+		{name: "github", phase: "github", err: fmt.Errorf("finalize: %w", &publish.Error{Phase: "github", Message: "GitHub review rejected", Cause: githubcli.HTTPFailure("POST", "repos/acme/widget/pulls/3/reviews", 422, http.Header{"X-Github-Request-Id": []string{"trace-123"}}, nil, errors.New("PRIVATE response"))}),
 			want: []string{"GitHub review rejected", "http_status=422", "request_id=trace-123"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			records := captureStageLogs(t)
 			runErr := tc.err
-			out := Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed}
+			out := Outcome{Status: StatusStageFailed, Classification: StatusStageFailed}
 			describeStage(context.Background(), "finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			record := onlyRecord(t, records(), "stage_failure")
 			for _, want := range tc.want {

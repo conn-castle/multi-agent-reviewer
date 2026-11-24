@@ -30,14 +30,14 @@ type JoinObservation struct {
 // (invalid_report_error, invalid_unreconciled_error, invalid_status_combination).
 type branchObservation struct {
 	Reconciliation    string
-	Extraction        string
+	Normalization     string
 	ReportError       string
 	UnreconciledError string
 	InvalidReason     string
 }
 
 func invalidBranch(reason string) branchObservation {
-	return branchObservation{Reconciliation: "invalid", Extraction: "invalid", InvalidReason: reason}
+	return branchObservation{Reconciliation: "invalid", Normalization: "invalid", InvalidReason: reason}
 }
 
 // observedBranch strictly decodes one workflow branch result for the expected
@@ -53,16 +53,16 @@ func observedBranch(raw json.RawMessage, p cloudstage.ProviderWork) branchObserv
 		return invalidBranch("identity_mismatch")
 	}
 	switch {
-	case b.ReportError != "" && (b.Extraction != manifests.ExtractionFailed || !safeName(b.ReportError)):
+	case b.ReportError != "" && (b.Normalization != manifests.NormalizationFailed || !safeName(b.ReportError)):
 		return invalidBranch("invalid_report_error")
 	case b.UnreconciledError != "" && (b.Reconciliation != ReconciliationUnreconciled || !safeName(b.UnreconciledError)):
 		return invalidBranch("invalid_unreconciled_error")
-	case b.Reconciliation == ReconciliationRecorded && (b.Extraction == manifests.ExtractionRecorded || b.Extraction == manifests.ExtractionFailed || b.Extraction == manifests.ExtractionSkippedNativeFailure):
-	case b.Reconciliation == ReconciliationUnreconciled && b.Extraction == manifests.ExtractionSkippedNativeFailure && b.ReportError == "":
+	case b.Reconciliation == ReconciliationRecorded && (b.Normalization == manifests.NormalizationRecorded || b.Normalization == manifests.NormalizationFailed || b.Normalization == manifests.NormalizationSkippedNativeFailure):
+	case b.Reconciliation == ReconciliationUnreconciled && b.Normalization == manifests.NormalizationSkippedNativeFailure && b.ReportError == "":
 	default:
 		return invalidBranch("invalid_status_combination")
 	}
-	return branchObservation{Reconciliation: b.Reconciliation, Extraction: string(b.Extraction), ReportError: b.ReportError, UnreconciledError: b.UnreconciledError}
+	return branchObservation{Reconciliation: b.Reconciliation, Normalization: string(b.Normalization), ReportError: b.ReportError, UnreconciledError: b.UnreconciledError}
 }
 
 // normalizedDecision is the gate decision as retained; unknown values are invalid.
@@ -91,16 +91,16 @@ func logUnretainedJoin(ctx context.Context, arn string, observation *JoinObserva
 
 func (r Reporter) retainJoin(ctx context.Context, execution string, req cloudstage.PrepareRequest, observation JoinObservation) error {
 	type instance struct {
-		ReviewerID         string `json:"reviewer_id"`
-		Provider           string `json:"provider"`
-		AttemptID          string `json:"attempt_id"`
-		Reconciliation     string `json:"reconciliation"`
-		Extraction         string `json:"extraction"`
-		ReportError        string `json:"extraction_report_error,omitempty"`
-		UnreconciledError  string `json:"unreconciled_error,omitempty"`
-		InvalidReason      string `json:"invalid_reason,omitempty"`
-		Manifest           string `json:"manifest"`
-		ExtractionManifest string `json:"extraction_manifest"`
+		ReviewerID            string `json:"reviewer_id"`
+		Provider              string `json:"provider"`
+		AttemptID             string `json:"attempt_id"`
+		Reconciliation        string `json:"reconciliation"`
+		Normalization         string `json:"extraction"`
+		ReportError           string `json:"extraction_report_error,omitempty"`
+		UnreconciledError     string `json:"unreconciled_error,omitempty"`
+		InvalidReason         string `json:"invalid_reason,omitempty"`
+		Manifest              string `json:"manifest"`
+		NormalizationManifest string `json:"extraction_manifest"`
 	}
 	decision := normalizedDecision(observation.Decision)
 	// The gate checks only result type, count and reconciliation; an instance
@@ -108,7 +108,7 @@ func (r Reporter) retainJoin(ctx context.Context, execution string, req cloudsta
 	degraded := decision != "passed"
 	instances := make([]instance, 0, len(req.Providers))
 	for i, p := range req.Providers {
-		observed := branchObservation{Reconciliation: "missing", Extraction: "missing"}
+		observed := branchObservation{Reconciliation: "missing", Normalization: "missing"}
 		if i < len(observation.Results) {
 			observed = observedBranch(observation.Results[i], p)
 		}
@@ -119,15 +119,15 @@ func (r Reporter) retainJoin(ctx context.Context, execution string, req cloudsta
 		// Unreachable for a decoded execution input, which validates these
 		// identities; kept so the gate decision is never silently lost.
 		path, err := artifacts.RunKey(req.RunID, manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID))
-		var extractionPath string
+		var normalizationPath string
 		if err == nil {
-			extractionPath, err = artifacts.RunKey(req.RunID, manifests.ExtractionAttemptPath(p.ReviewerKey(), req.NormalizationAttemptID))
+			normalizationPath, err = artifacts.RunKey(req.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), req.ConsolidationAttemptID))
 		}
 		if err != nil {
 			logUnretainedJoin(ctx, execution, &observation, "invalid_instance_identity")
 			return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "evidence", Message: "join evidence instance identity is invalid"}
 		}
-		instances = append(instances, instance{p.ReviewerKey(), p.Provider, p.ProviderAttemptID, observed.Reconciliation, observed.Extraction, observed.ReportError, observed.UnreconciledError, observed.InvalidReason, path, extractionPath})
+		instances = append(instances, instance{p.ReviewerKey(), p.Provider, p.ProviderAttemptID, observed.Reconciliation, observed.Normalization, observed.ReportError, observed.UnreconciledError, observed.InvalidReason, path, normalizationPath})
 	}
 	requestID := ""
 	if invocation, ok := lambdacontext.FromContext(ctx); ok {

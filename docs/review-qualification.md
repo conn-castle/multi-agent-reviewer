@@ -27,13 +27,13 @@ every provider-internal failure can be diagnosed.
 
 | Gate                                            | Actual boundaries exercised                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Deliberate substitutions / limits                                                                                                                                                                                                                                                                          |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Local integration                               | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real per-reviewer extraction and grouping stages with a controlled model, an unchanged selected comment and a nonblocking fidelity warning, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility.                                                                 |
-| Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex normalization adapter and subprocess, extraction/grouping, real GitHub publisher protocol handling, PostgreSQL history and publication recovery                                                                                                                                                                                                                                          | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
-| Native corpus                                   | Real native Codex normalization with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions                                                                                                                                                                                                                                                                                                                                               | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI.                                                                                                                                                                                         |
-| Native containers                               | Current provider images and native tools, configured models/efforts, credential projection, local git fixture, output admission and retained results                                                                                                                                                                                                                                                                                                                                              | Does not exercise normalization, GitHub or database history. Provider completion alone does not establish review quality.                                                                                                                                                                                  |
-| Native end-to-end                               | Legacy four-provider git/gh preparation, provider containers, containerized native normalization, S3 handoffs, finalization, PostgreSQL, GitHub publication and readback                                                                                                                                                                                                                                                                                                                          | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate.                                                                 |
+| Local integration                               | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through normalization validation, consolidation, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real per-reviewer normalization and consolidation stages with a controlled model, an unchanged selected comment and a nonblocking fidelity warning, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility.                                                                 |
+| Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex findings agent and subprocess, Normalize and Consolidate, real GitHub publisher protocol handling, PostgreSQL history and publication recovery                                                                                                                                                                                                                                          | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
+| Native corpus                                   | Real native Codex Normalize and Consolidate with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions                                                                                                                                                                                                                                                                                                                                               | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI.                                                                                                                                                                                         |
+| Native containers                               | Current provider images and native tools, configured models/efforts, credential projection, local git fixture, output admission and retained results                                                                                                                                                                                                                                                                                                                                              | Does not exercise Normalize or Consolidate, GitHub or database history. Provider completion alone does not establish review quality.                                                                                                                                                                                  |
+| Native end-to-end                               | Legacy four-provider git/gh preparation, provider containers, containerized native normalization, S3 handoffs, publication, PostgreSQL, GitHub publication and readback                                                                                                                                                                                                                                                                                                                          | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate.                                                                 |
 | Hosted integration                              | Candidate image digests, IAM, EFS credentials, Fargate, Step Functions, Lambda/Checks and Aurora                                                                                                                                                                                                                                                                                                                                                                                                  | Optional deployment compatibility check. LocalStack cannot prove AWS IAM, scheduling, encryption-at-rest or failure behavior. No release tag is needed to deploy a candidate to dev.                                                                                                                       |
-| Hosted live canary                              | The deployed stack's images, stored native credentials and current subscription allowances through every selected reviewer, extraction, grouping and GitHub publication on a private canary PR                                                                                                                                                                                                                                                                                                    | Optional targeted qualification (below), not a prerequisite to `ship-pr` or part of the automated suite. Proves allowance only when run; a subscription can be exhausted afterward. Consumes provider usage and writes a real review.                                                                      |
+| Hosted live canary                              | The deployed stack's images, stored native credentials and current subscription allowances through every selected reviewer, normalization, consolidation and GitHub publication on a private canary PR                                                                                                                                                                                                                                                                                                    | Optional targeted qualification (below), not a prerequisite to `ship-pr` or part of the automated suite. Proves allowance only when run; a subscription can be exhausted afterward. Consumes provider usage and writes a real review.                                                                      |
 
 Required automated tests must be hermetic: no real GitHub repository, provider
 subscription, AWS account or operator approval. Use local services and controlled
@@ -119,11 +119,11 @@ Use `--with-deps` when Chromium's system libraries are also missing. The local
 qualification script does not replace infrastructure build/lint/test checks;
 see [development](development.md#local-checks).
 
-For a changed normalization runtime, build its candidate image and exercise
+For a changed Normalize or Consolidate runtime, build its candidate image and exercise
 Python plus the actual CLI-help byte-slicing example without native credentials:
 
 ```bash
-node scripts/qualify-images.mjs --targets codex -- go test ./internal/cloudstage -run '^TestNormalizationRuntimeHelpers$' -count=1 -v
+node scripts/qualify-images.mjs --targets codex -- go test ./internal/cloudstage -run '^TestFindingsRuntimeHelpers$' -count=1 -v
 ```
 
 The check runs as UID 65532 with a read-only root filesystem and networking
@@ -228,12 +228,12 @@ build qualification, not a trusted runtime or RDS TLS smoke test; the real local
 suite currently does not consume `MAR_TRUSTED_IMAGE`. Local runs require that CLI on
 PATH, along with the GitHub CLI. A real `gh` subprocess test uses a local HTTPS
 server and synthetic credentials to verify recovery from a transient GitHub
-read failure; it does not contact GitHub. Normalization tests run the real dispatch CLI with offline native-provider
+read failure; it does not contact GitHub. Normalize and Consolidate tests run the real dispatch CLI with offline native-provider
 fixtures, including same-conversation correction and detached-worker cancellation.
 Existing unit tests remain valuable for failure injection; they are not replaced.
-The retained extraction suites use native reviews from PR 29 and PRs 22–24.
-Audited model choices go through the production finding tool, extraction and
-grouping validation, and host renderer. Source preservation and rewrite fidelity
+The retained normalization suites use native reviews from PR 29 and PRs 22–24.
+Audited model choices go through the production finding tool, normalization and
+consolidation validation, and host renderer. Source preservation and rewrite fidelity
 are separate assertions: exact source ranges and attribution are checked
 mechanically, while expected claims, conditions, qualifiers and proposed fixes
 come from independently audited native text. Compound native comments may yield
@@ -241,14 +241,14 @@ several findings, so earlier original-only inventories are baseline evidence, no
 fixed counts. Mechanically valid but misleading rewrites must fail those audited
 expectations, and flagged rewrites must still publish with a nonblocking warning.
 These are real source inputs with controlled model choices, not evidence of live
-extraction or rewrite accuracy; live fidelity requires human-audited replay.
+normalization or rewrite accuracy; live fidelity requires human-audited replay.
 Separate negative cases verify malformed/missing output, cancellation, native
 failure, credential rejection, prompt-like review text and clean reviews with no
 findings.
 
 Infrastructure tests also evaluate the actual synthesized branch-result and
 reconciliation-gate JSONata with the reference JSONata engine, including invalid
-shapes, counts and extraction statuses, and evaluate the success/error handoff. Run `npm test -- --runInBand` in `infrastructure`.
+shapes, counts and normalization statuses, and evaluate the success/error handoff. Run `npm test -- --runInBand` in `infrastructure`.
 This executes the decision expressions, not the AWS Step Functions scheduler.
 JSONata is a development-only test dependency, not a new deployed service.
 The service suite begins one partial-review case with a genuinely absent
@@ -271,13 +271,13 @@ export MAR_QUALIFICATION_AUTH="$PWD/.mar-auth/codex"
 node scripts/qualify.mjs native-corpus
 ```
 
-Use the candidate's actual synthesis selection and canonical local auth
+Use the candidate's actual Normalize and Consolidate selections and canonical local auth
 directory. If only the initial workspace auth store exists, explicitly select
 that directory instead. The script does not log or import credentials.
 
 Container and end-to-end qualification take an administrator settings
 `Snapshot` JSON file: `revision`, `repository_id`, and `settings` containing
-complete effective reviewer-instance, normalizer, and combiner selections,
+complete effective reviewer-instance, Normalize agent, and Consolidate selections,
 subject to the per-gate [known limitations](#known-gate-limitations).
 The file contains configuration, not credentials.
 Repository overrides belong only in the live settings document. Generate
@@ -318,7 +318,7 @@ node scripts/qualify.mjs native-e2e
 ```
 
 This writes a real review. It must not target the MAR shipping PR. It verifies
-configured selections, all retained provider outputs, synthesis completion,
+configured selections, all retained provider outputs, Normalize and Consolidate completion,
 known fixture findings, pinned commit, PostgreSQL publication identity, and
 exact GitHub body/comment readback. GitHub interaction uses the existing
 credential handling; never place tokens in the settings file.
@@ -337,10 +337,10 @@ canary PR:
 go run ./cmd/reviewer hosted-start --repo your-org/example-integration-tests --pr 1
 ```
 
-It passes only when every selected reviewer and normalization commit success; a
+It passes only when every selected reviewer and Consolidate commit success; a
 SUCCEEDED execution alone is not a pass (see `docs/agent-layer/COMMANDS.md`).
 `hosted-fixture` is credential-free and cannot prove native authentication or
-subscription allowance. Extraction and grouping always use the Codex
+subscription allowance. Normalization and consolidation always use the Codex
 subscription, so a Codex `usage_limit` blocks publication even when Codex is
 not a selected reviewer. A `usage_limit` result is not a pass: wait for the
 reported reset or update the subscription. An administrator may explicitly
@@ -365,7 +365,7 @@ The script does not automatically clean up containers or test data.
 ## Heartbeat and preparation logs on a live installation
 
 On an authorized disposable installation, use a normal review, a slow review
-with a detached extraction, a retry or failure, and a full-hour case to verify
+with a detached normalization, a retry or failure, and a full-hour case to verify
 the deployed log delivery and volume.
 
 - At the default level, correlate Info `work_phase` records and Info Check
@@ -395,8 +395,8 @@ completion exit and a pre-start image pull failure.
   writes the kill line again. Verify Warning for a matching MAR workflow
   request and Error for an external stop or confirmed OOM. Check that ordinary
   and pre-start exits produce no kill line.
-- Check coverage for review, extraction and normalization and the absence of
-  kill records for preparation, finalization, sign-in and catalog tasks.
+- Check coverage for review, normalization and consolidation and the absence of
+  kill records for preparation, publication, sign-in and catalog tasks.
 - Verify delivery under log-stream pressure and check incremental billed bytes.
   Check OOM alarm delivery when the Error-filter alarm has been deployed.
 
@@ -404,9 +404,9 @@ completion exit and a pre-start image pull failure.
 
 Retain independent expected admission/side-effect behavior for real webhook,
 settings, coverage, and recovery cases. Use the production public boundaries
-and controlled external protocol responses. The retained extraction corpus and
+and controlled external protocol responses. The retained normalization corpus and
 provenance are indexed in
-[retained-audit.md](../internal/normalize/testdata/retained-audit.md); current
+[retained-audit.md](../internal/findings/testdata/retained-audit.md); current
 admission/recovery cases live with their boundary tests. Historical run reports
 are [indexed separately](history/README.md), not qualification instructions.
 
@@ -422,7 +422,7 @@ MAR retains an `antigravity_stall` process event, requests Go diagnostic stacks
 with SIGQUIT, keeps native-log/stderr capture active, and performs bounded
 process-group cleanup. The result is `native_failed`, not successful partial
 output. It is not automatically continued. Other successful reviewers still
-proceed through extraction, grouping and publication; the failed reviewer is explicitly
+proceed through normalization, consolidation and publication; the failed reviewer is explicitly
 identified by the existing availability summary. If no reviewer succeeds, the
 run remains failed. This contains the native rendering defect; it does not fix it.
 
@@ -448,12 +448,12 @@ traffic, exact delivery counts, platform logs and log-driver behavior. The
 default tests use fixture preparation in the Lambda wrapper and measure the
 live preparation stage through its snapshot upload and capacity-failure
 paths. They use a fake native CLI for review and retained fixture artifacts
-for extraction and grouping. Finalization combines a measured stage setup
+for normalization and consolidation. Publication combines a measured stage setup
 through a classified database failure with a successful publication and
 history write using fake services. The normal and full-hour ticker tests
 exercise the real command, including its outcome stdout, with controlled
 stage work. Installed qualification covers successful live preparation and
-finalizer setup, native extraction and grouping, and the complete container
+Publish task setup, native normalization and consolidation, and the complete container
 and Lambda log streams.
 
 Use an explicitly approved development installation and a dedicated canary
@@ -466,10 +466,10 @@ of those windows, including other reviews and operator polling.
 
 | Case            | Workload and completion evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Normal          | Send a signed delivery, ignored deliveries and a redelivery with the original delivery ID. Verify one admitted run, four committed native results and extractions, a passed join, successful grouping and terminal publication or equivalent canary evidence.                                                                                                                                                                                                                                                                                                          |
-| Slow, full hour | Use a controlled fixture that delays work at real stage boundaries. Use one clock with roughly 10 minutes for admission and preparation, four parallel 28-minute reviewers, four parallel 17-minute extractions and grouping to minute 60. Include orchestration in those windows. Observe the original execution timeout, task stop evidence, whether grouping wrote its own outcome before it was stopped, and whether finalization ran. Record actual timing and any capacity fallback. A short run cannot establish the one-hour total. |
-| Retrying        | Inject a transient first reviewer launch failure and extraction image-pull failure in the fixture, retry dependency calls and redeliver a status operation. Verify a subsequent launch starts, a sibling succeeds and the final result arrives. Count each attempt and verify the redelivery reuses its retained result.                                                                                                                                                                                                                                               |
-| Failing         | In an owned development task induce a reviewer memory kill and a terminal extraction, grouping, storage or reporting failure. Verify the ECS reason, sibling outcomes, retained artifacts and the actual terminal join/publication result. Include repeated STOPPED delivery if exercised.                                                                                                                                                                                                                                                                             |
+| Normal          | Send a signed delivery, ignored deliveries and a redelivery with the original delivery ID. Verify one admitted run, four committed native results and normalization results, a passed join, successful consolidation and terminal publication or equivalent canary evidence.                                                                                                                                                                                                                                                                                                          |
+| Slow, full hour | Use a controlled fixture that delays work at real stage boundaries. Use one clock with roughly 10 minutes for admission and preparation, four parallel 28-minute reviewers, four parallel 17-minute normalization results and consolidation to minute 60. Include orchestration in those windows. Observe the original execution timeout, task stop evidence, whether consolidation wrote its own outcome before it was stopped, and whether publication ran. Record actual timing and any capacity fallback. A short run cannot establish the one-hour total. |
+| Retrying        | Inject a transient first reviewer launch failure and normalization image-pull failure in the fixture, retry dependency calls and redeliver a status operation. Verify a subsequent launch starts, a sibling succeeds and the final result arrives. Count each attempt and verify the redelivery reuses its retained result.                                                                                                                                                                                                                                               |
+| Failing         | In an owned development task induce a reviewer memory kill and a terminal normalization, consolidation, storage or reporting failure. Verify the ECS reason, sibling outcomes, retained artifacts and the actual terminal join/publication result. Include repeated STOPPED delivery if exercised.                                                                                                                                                                                                                                                                             |
 
 The hosted fixture and resume canary can exercise deployed orchestration and
 retained artifacts for controlled reviewer outcomes. Supplement them with an
@@ -485,7 +485,7 @@ retry, reporting and log-delivery settings for each measured case.
    and ECS task ARNs and container streams. Take Lambda invocation counts
    from the `Invocations` metric in `AWS/Lambda`, not from log lines. Use the
    workflow history and receipts to count admission and preparation invocations, native
-   completions, extraction status calls, reconciliation, retries, queue
+   completions, normalization status calls, reconciliation, retries, queue
    messages and worker invocations, the join and terminal reports. Include
    review-caused lifecycle calls such as ECS, execution and database events.
    Record task starts, lifetimes and any missing log delivery near a kill.
@@ -530,14 +530,14 @@ retry, reporting and log-delivery settings for each measured case.
 ## Resume review qualification
 
 The offline recovery tests chain reporter, signed Check action, webhook,
-controller, reused native output, fresh extraction/grouping, finalizer, and
+controller, reused native output, fresh Normalize and Consolidate, Publish task, and
 publication readback. They cover concurrent/stale requests, revoked grants,
 corrupt evidence, active predecessor tasks, lost launch responses, and deployment
 changes. Controlled provider/GitHub responses prove MAR's contracts, not live
 provider allowance or GitHub delivery. Conditional transactions additionally use
 the loopback service integration suite.
 
-`hosted-fixture --usage-limit` injects native/extraction usage-limit failures
+`hosted-fixture --usage-limit` injects native review and Normalize usage-limit failures
 without provider credentials or GitHub publication. Its success means injected
 outcomes were retained. The deployed Check/recovery lifecycle is qualified below.
 
@@ -549,10 +549,10 @@ development workflow that exists only when the stack is synthesized with
 `scripts/package-release.mjs` passes no such context when it builds release
 templates.
 It runs the live admission, preparation, Check reporting, recovery controller
-and finalizer publication against real GitHub, but its reviewers, extraction
-and grouping are the credential-free fixture tasks: no provider or model is
+and Publish task publication against real GitHub, but its reviewers, normalization
+and consolidation are the credential-free fixture tasks: no provider or model is
 called. Its original attempt commits an injected Codex usage limit and
-usage-limit extractions, the eligible PR 31 shape; every recovery generation
+usage-limit normalization results, the eligible PR 31 shape; every recovery generation
 runs the same fixture tasks with success. Only an operator with AWS
 permission to start it can do so, only for that repository and only as a
 manual start: the webhook cannot start it, its first state rejects any other
@@ -583,7 +583,7 @@ signed-in GitHub account that is the MAR owner or a management administrator.
    sibling instance has `reuse_native: true` and its original
    `provider_attempt_id`, and each failed Codex instance has a new attempt ID;
    that execution's history shows one review task per failed Codex instance,
-   none for reused siblings, and an extraction task for every instance.
+   none for reused siblings, and a Normalize task for every instance.
 4. Confirm the new attempt Check runs and then shows "Review published", the
    old Check reads "Superseded by recovery attempt 1" without its button, and
    exactly one submitted review exists on the pinned commit

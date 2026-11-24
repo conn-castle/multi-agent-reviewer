@@ -56,7 +56,7 @@ func TestConfiguredAdmissionAndDisabledRepositories(t *testing.T) {
 		t.Run(tc, func(t *testing.T) {
 			d := reviewsettings.Empty()
 			d.Revision = 3
-			d.Repositories["42"] = reviewsettings.Override{Name: "old-name/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: false, Selection: reviewsettings.Selection{Model: "custom-claude", Reasoning: "high"}}}), NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: textPointer("codex"), Model: textPointer("custom-synthesis"), Reasoning: textPointer("medium")}}
+			d.Repositories["42"] = reviewsettings.Override{Name: "old-name/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: false, Selection: reviewsettings.Selection{Model: "custom-claude", Reasoning: "high"}}}), NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: textPointer("codex"), Model: textPointer("custom-synthesis"), Reasoning: textPointer("medium")}}
 			var storageErr error
 			switch tc {
 			case "all-disabled":
@@ -69,7 +69,7 @@ func TestConfiguredAdmissionAndDisabledRepositories(t *testing.T) {
 			case "unavailable":
 				storageErr = errors.New("outage")
 			case "invalid":
-				d.Defaults.Normalization.Model = ""
+				d.Defaults.Normalize.Model = ""
 			}
 			starter := &fakeStarter{}
 			h := testHandler(starter)
@@ -107,7 +107,7 @@ func TestConfiguredAdmissionAndDisabledRepositories(t *testing.T) {
 				}
 			}
 
-			if len(input.Providers) != 3 || input.Settings == nil || input.Settings.RepositoryID != 42 || input.Settings.Revision != 3 || input.Settings.Settings.Normalization.Model != "custom-synthesis" {
+			if len(input.Providers) != 3 || input.Settings == nil || input.Settings.RepositoryID != 42 || input.Settings.Revision != 3 || input.Settings.Settings.Normalize.Model != "custom-synthesis" {
 				t.Fatal(input)
 			}
 			for _, p := range input.Providers {

@@ -23,12 +23,12 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -53,7 +53,7 @@ func TestDockerRunArgsMountsCheckoutWithoutContextOrCloudCredentials(t *testing.
 			t.Fatalf("leaked %s", leaked)
 		}
 	}
-	norm := strings.Join(containerrun.NormalizeArgs(containerrun.NormalizeJob{
+	norm := strings.Join(containerrun.FindingsAgentArgs(containerrun.FindingsAgentJob{
 		Provider:   reviewer.Grok,
 		Name:       "mar-norm-abcdefghijklmnop-grok",
 		Image:      containerrun.ImageName(reviewer.Codex),
@@ -115,7 +115,7 @@ func (testPublisher) FindMarker(context.Context, string, string, int, string) (*
 	return nil, nil
 }
 
-func (testPublisher) Create(ctx context.Context, _, _ string, _ int, review finalize.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+func (testPublisher) Create(ctx context.Context, _, _ string, _ int, review publish.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
 	if authorize != nil {
 		if err := authorize(ctx); err != nil {
 			return nil, err
@@ -403,8 +403,8 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 			}
 			return nil, nil
 		},
-		RunNormalize: writeApprovedNormalized,
-		Printer:      func(string) {},
+		RunFindingsAgent: writeApprovedConsolidated,
+		Printer:          func(string) {},
 	}
 	db := &testDatabase{}
 	env.Database = db
@@ -437,8 +437,8 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if reviewer.Classify(codex.Err) != reviewer.Success || codex.Manifest.NativeOutput == nil {
 		t.Fatalf("codex=%+v err=%v", codex.Manifest, codex.Err)
 	}
-	if result.Normalization == nil || reviewer.Classify(result.Normalization.Err) != reviewer.Success {
-		t.Fatalf("normalization=%+v", result.Normalization)
+	if result.Consolidation == nil || reviewer.Classify(result.Consolidation.Err) != reviewer.Success {
+		t.Fatalf("consolidation=%+v", result.Consolidation)
 	}
 	if reviewer.Classify(claude.Err) != reviewer.NativeFailed {
 		t.Fatalf("claude class=%s err=%v", reviewer.Classify(claude.Err), claude.Err)
@@ -463,14 +463,14 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if strings.Contains(logs.String(), `"msg":"review_pr_completed"`) {
 		t.Fatalf("published review wrote an aggregate summary: %s", logs)
 	}
-	if codex.ExtractionStatus != manifests.ExtractionRecorded || claude.ExtractionStatus != manifests.ExtractionSkippedNativeFailure {
-		t.Fatalf("extraction codex=%s claude=%s", codex.ExtractionStatus, claude.ExtractionStatus)
+	if codex.NormalizationStatus != manifests.NormalizationRecorded || claude.NormalizationStatus != manifests.NormalizationSkippedNativeFailure {
+		t.Fatalf("Normalize codex=%s claude=%s", codex.NormalizationStatus, claude.NormalizationStatus)
 	}
-	if !strings.Contains(result.Normalization.Review.OverallMarkdown, "1 of 2 reviewers completed.") || !strings.Contains(result.Normalization.Review.OverallMarkdown, "unavailable: provider process failed — ask the operator to inspect its logs.") {
-		t.Fatalf("published review hid the unavailable reviewer: %s", result.Normalization.Review.OverallMarkdown)
+	if !strings.Contains(result.Consolidation.Review.OverallMarkdown, "1 of 2 reviewers completed.") || !strings.Contains(result.Consolidation.Review.OverallMarkdown, "unavailable: provider process failed — ask the operator to inspect its logs.") {
+		t.Fatalf("published review hid the unavailable reviewer: %s", result.Consolidation.Review.OverallMarkdown)
 	}
-	if result.FinalizerErr != nil || result.Finalization == nil || result.Finalization.Publication == nil {
-		t.Fatalf("run was not published: %+v err=%v", result.Finalization, result.FinalizerErr)
+	if result.PublishStageErr != nil || result.Publish == nil || result.Publish.Publication == nil {
+		t.Fatalf("run was not published: %+v err=%v", result.Publish, result.PublishStageErr)
 	}
 	foundManifest := false
 	foundBody := false
@@ -483,7 +483,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 			foundBody = true
 		}
 		if strings.Contains(key, "/extraction/claude/") {
-			t.Errorf("failed native review started extraction: %s", key)
+			t.Errorf("failed native review started Normalize: %s", key)
 		}
 	}
 	store.mu.Unlock()
@@ -494,7 +494,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 		t.Fatal("failed provider uploaded a native body")
 	}
 	if !db.sawDeadline {
-		t.Fatal("finalization context had no deadline")
+		t.Fatal("Publish context had no deadline")
 	}
 	if len(db.records) != 1 {
 		t.Fatalf("records=%d", len(db.records))
@@ -508,13 +508,13 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	}
 }
 
-func TestRunReportsCreatedReviewWhenFinalizationFailsAfterGitHub(t *testing.T) {
+func TestRunReportsCreatedReviewWhenPublicationFailsAfterGitHub(t *testing.T) {
 	logs := captureLogs(t)
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	var printed []string
-	var containerCorrelation, normalizeCorrelation []slog.Attr
+	var containerCorrelation, findingsCorrelation []slog.Attr
 	db := &testDatabase{}
 	env := withHistory(Env{
 		Store:  newMemoryStore(),
@@ -534,11 +534,11 @@ func TestRunReportsCreatedReviewWhenFinalizationFailsAfterGitHub(t *testing.T) {
 			containerCorrelation = logctx.Attrs(ctx)
 			return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 		},
-		RunNormalize: func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		RunFindingsAgent: func(ctx context.Context, job containerrun.FindingsAgentJob) ([]int, error) {
 			if job.Operation == "group" {
-				normalizeCorrelation = logctx.Attrs(ctx)
+				findingsCorrelation = logctx.Attrs(ctx)
 			}
-			return writeApprovedNormalized(ctx, job)
+			return writeApprovedConsolidated(ctx, job)
 		},
 		Printer:  func(line string) { printed = append(printed, line) },
 		Database: db,
@@ -549,11 +549,11 @@ func TestRunReportsCreatedReviewWhenFinalizationFailsAfterGitHub(t *testing.T) {
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
-	if err == nil || !result.Failed || result.FinalizerErr == nil {
-		t.Fatalf("finalization failure was hidden: err=%v failed=%v", err, result.Failed)
+	if err == nil || !result.Failed || result.PublishStageErr == nil {
+		t.Fatalf("Publish failure was hidden: err=%v failed=%v", err, result.Failed)
 	}
-	if result.Finalization == nil || !result.Finalization.Created || result.Finalization.Publication == nil || result.Finalization.Publication.ReviewID != 1 {
-		t.Fatalf("created review was dropped: %+v", result.Finalization)
+	if result.Publish == nil || !result.Publish.Created || result.Publish.Publication == nil || result.Publish.Publication.ReviewID != 1 {
+		t.Fatalf("created review was dropped: %+v", result.Publish)
 	}
 	if len(db.records) != 0 {
 		t.Fatalf("history was recorded: %d", len(db.records))
@@ -566,18 +566,18 @@ func TestRunReportsCreatedReviewWhenFinalizationFailsAfterGitHub(t *testing.T) {
 	if record["level"] != "ERROR" || record["publication"] != want {
 		t.Fatalf("completion record=%v", record)
 	}
-	// A finalizer failure is not a reviewer failure: it is named by reason and
+	// A Publish task failure is not a reviewer failure: it is named by reason and
 	// phase, never mislabelled native_failed.
 	if _, ok := record["classification"]; ok || record["reason"] != "finalization_failed" {
-		t.Fatalf("finalizer failure misclassified: %v", record)
+		t.Fatalf("Publish task failure misclassified: %v", record)
 	}
 	// Container runs get the run and attempt correlation through their context,
 	// so every containerrun failure record carries it.
 	if got := attrMap(containerCorrelation); got["run_id"] != "abcdefghijklmnop" || got["provider_attempt_id"] != "codexattempt0001" || got["provider"] != reviewer.Codex {
 		t.Fatalf("provider container correlation=%v", got)
 	}
-	if got := attrMap(normalizeCorrelation); got["run_id"] != "abcdefghijklmnop" || got["normalization_attempt_id"] != "aggregatenorm000" {
-		t.Fatalf("grouping container correlation=%v", got)
+	if got := attrMap(findingsCorrelation); got["run_id"] != "abcdefghijklmnop" || got["normalization_attempt_id"] != "aggregatenorm000" {
+		t.Fatalf("Consolidate container correlation=%v", got)
 	}
 	// The completion record is the run's only failure record; the caller must
 	// not log it again.
@@ -901,23 +901,23 @@ func writeNormalizeSchema(t *testing.T, root string) {
 	}
 }
 
-// writeApprovedNormalized is a deterministic normalizer: extraction records
+// writeApprovedConsolidated is a deterministic findings agent: normalization records
 // the whole native review as one finding through the actual finding tool, and
-// grouping keeps every finding as its own group.
-func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
+// consolidation keeps every finding as its own group.
+func writeApprovedConsolidated(_ context.Context, job containerrun.FindingsAgentJob) ([]int, error) {
 	input, err := os.ReadFile(filepath.Join(job.InputDir, job.InputFile))
 	if err != nil {
 		return nil, err
 	}
-	if job.Operation == string(normalize.OpExtract) {
+	if job.Operation == string(findings.OpNormalize) {
 		return nil, writeFindingToolFixture(job, map[string]any{"comment": "### Finding\n\n" + strings.TrimSpace(string(input))})
 	}
-	return nil, writeGroupingFixture(job, input, nil)
+	return nil, writeConsolidationFixture(job, input, nil)
 }
 
-// writeGroupingFixture answers one grouping call with singleton groups and
+// writeConsolidationFixture answers one consolidation call with singleton groups and
 // the supplied advisory warnings.
-func writeGroupingFixture(job containerrun.NormalizeJob, input []byte, warnings []normalize.FidelityWarning) error {
+func writeConsolidationFixture(job containerrun.FindingsAgentJob, input []byte, warnings []findings.FidelityWarning) error {
 	var p struct {
 		Findings []struct {
 			ID string `json:"id"`
@@ -926,9 +926,9 @@ func writeGroupingFixture(job containerrun.NormalizeJob, input []byte, warnings 
 	if err := json.Unmarshal(input, &p); err != nil {
 		return err
 	}
-	g := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}
+	g := findings.Consolidation{Groups: []findings.FindingGroup{}, Warnings: []findings.FidelityWarning{}}
 	for _, f := range p.Findings {
-		g.Groups = append(g.Groups, normalize.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct finding."})
+		g.Groups = append(g.Groups, findings.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct finding."})
 	}
 	g.Warnings = append(g.Warnings, warnings...)
 	body, err := json.Marshal(g)
@@ -940,7 +940,7 @@ func writeGroupingFixture(job containerrun.NormalizeJob, input []byte, warnings 
 
 // writeFindingToolFixture drives the real finding tool: one finding spanning
 // the whole mounted source (fields override the add request), then finish.
-func writeFindingToolFixture(job containerrun.NormalizeJob, fields map[string]any) error {
+func writeFindingToolFixture(job containerrun.FindingsAgentJob, fields map[string]any) error {
 	input := filepath.Join(job.InputDir, job.InputFile)
 	state := filepath.Join(job.OutputDir, job.OutputFile)
 	body, err := os.ReadFile(input)
@@ -965,10 +965,10 @@ func writeFindingToolFixture(job containerrun.NormalizeJob, fields map[string]an
 		return err
 	}
 	var result bytes.Buffer
-	if normalize.RunFindingTool([]string{"add"}, bytes.NewReader(raw), &result, &result, env) != 0 {
+	if findings.RunFindingTool([]string{"add"}, bytes.NewReader(raw), &result, &result, env) != 0 {
 		return fmt.Errorf("fixture add: %s", result.String())
 	}
-	if normalize.RunFindingTool([]string{"finish"}, strings.NewReader(""), &result, &result, env) != 0 {
+	if findings.RunFindingTool([]string{"finish"}, strings.NewReader(""), &result, &result, env) != 0 {
 		return fmt.Errorf("fixture finish: %s", result.String())
 	}
 	return nil
@@ -1292,9 +1292,9 @@ func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 	}
 }
 
-func TestRunCompletedNamesFinalizerPhaseWithoutReviewerClassification(t *testing.T) {
+func TestRunCompletedNamesPublishStagePhaseWithoutReviewerClassification(t *testing.T) {
 	logs := captureLogs(t)
-	logRunCompleted(Result{RunID: "abcdefghijklmnop", Failed: true}, "finalization_failed", &finalize.Error{Phase: "database", Message: "history could not be recorded"})
+	logRunCompleted(Result{RunID: "abcdefghijklmnop", Failed: true}, "finalization_failed", &publish.Error{Phase: "database", Message: "history could not be recorded"})
 	record := logRecord(t, logs, "review_pr_completed")
 	if _, ok := record["classification"]; ok || record["level"] != "ERROR" || record["reason"] != "finalization_failed" || record["phase"] != "database" || record["detail"] == "" {
 		t.Fatalf("record=%v", record)

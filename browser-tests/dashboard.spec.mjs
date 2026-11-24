@@ -1017,7 +1017,7 @@ test("review settings stage controls stay whole and readable near the card break
   page,
 }) => {
   await open(page, "review-settings");
-  const stages = ["Normalize findings", "Combine findings"];
+  const stages = ["Normalize the findings", "Consolidate the findings"];
   for (const title of stages) {
     await page
       .getByRole("combobox", { name: title + " agent", exact: true })
@@ -1267,7 +1267,7 @@ test("repository blocks inherit independently and reset through the real setting
     exact: true,
   });
   const normalization = page.getByRole("checkbox", {
-    name: "Use installation defaults for normalization",
+    name: "Use installation defaults for Normalize",
     exact: true,
   });
   await expect(reviewers).toBeChecked();

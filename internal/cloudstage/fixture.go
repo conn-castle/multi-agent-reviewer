@@ -15,9 +15,9 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -26,7 +26,7 @@ import (
 
 // FixturePrepare builds and uploads a deterministic one-commit snapshot for
 // the fixture workflow. It reports failures through the same stage_failure
-// record and phase timing as Prepare; a failure is never a finalizer failure.
+// record and phase timing as Prepare; a failure is never a Publish task failure.
 func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer func() { describeStage(ctx, "fixture-prepare", raw, &outcome, &retErr) }()
 	ctx, outerCancel, err := preparationContext(ctx)
@@ -138,7 +138,7 @@ const fixtureDiff = "diff --git a/README b/README\nindex 1111111..2222222 100644
 
 func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store artifacts.Store, started time.Time) (Outcome, error) {
 	if req.ProductOutcome == "uncommitted" {
-		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(stage.ClassificationArtifactTransfer)}
+		out := Outcome{Status: StatusStageFailed, Provider: req.Provider, Classification: string(stage.ClassificationArtifactTransfer)}
 		return out, failure.New("completion manifest was not committed")
 	}
 	logctx.Phase(ctx, "hydrate_snapshot")
@@ -181,30 +181,30 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store arti
 
 // fixtureNativeReview is deterministic native prose containing one concern
 // and one positive check. Identical prose from several reviewers exercises
-// duplicate grouping and attribution.
+// duplicate consolidation and attribution.
 const fixtureNativeReview = "README now reads \"repo fixture\"; confirm the fixture wording is intentional.\n\nChecked the rest of the diff; no other issues were found.\n"
 
-// fixtureNormalizer replaces only the model: it drives the real finding tool
-// over the source and returns schema-valid grouping, so fixture runs exercise
-// the production extraction, validation, storage and rendering contracts.
+// fixtureFindingsAgent replaces only the model: it drives the real finding tool
+// over the source and returns schema-valid consolidation, so fixture runs exercise
+// the production normalization, validation, storage and rendering contracts.
 // Each call retains real execution evidence (its result snapshot) under the
 // same per-call prefix as a hosted model call.
-type fixtureNormalizer struct {
+type fixtureFindingsAgent struct {
 	evidence reviewer.EvidenceConfig
 }
 
-func (f fixtureNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+func (f fixtureFindingsAgent) Run(ctx context.Context, req findings.Request) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var err error
 	switch req.Operation {
-	case normalize.OpExtract:
-		err = fixtureExtract(req)
-	case normalize.OpGroup:
+	case findings.OpNormalize:
+		err = fixtureNormalize(req)
+	case findings.OpConsolidate:
 		err = fixtureGroup(req)
 	default:
-		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture normalizer does not support operation "+string(req.Operation))
+		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture agent does not support operation "+string(req.Operation))
 	}
 	cfg := reviewer.Config{}
 	evidence := callEvidence(f.evidence, req)
@@ -220,9 +220,9 @@ func (f fixtureNormalizer) Normalize(ctx context.Context, req normalize.Request)
 	return sequence.Finish(err)
 }
 
-// fixtureExtract records the first paragraph as a finding and every later
+// fixtureNormalize records the first paragraph as a finding and every later
 // paragraph as context, then finishes through the finding tool CLI contract.
-func fixtureExtract(req normalize.Request) error {
+func fixtureNormalize(req findings.Request) error {
 	source, err := os.ReadFile(req.InputPath)
 	if err != nil {
 		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture source could not be read")
@@ -237,7 +237,7 @@ func fixtureExtract(req normalize.Request) error {
 			}
 		}
 		var stdout bytes.Buffer
-		if normalize.RunFindingTool(args, &stdin, &stdout, io.Discard, func(name string) string { return env[name] }) != 0 {
+		if findings.RunFindingTool(args, &stdin, &stdout, io.Discard, func(name string) string { return env[name] }) != 0 {
 			return reviewerClass(reviewer.Codex, reviewer.InvalidOutput, "fixture", "fixture finding tool rejected "+args[0]+": "+strings.TrimSpace(stdout.String()))
 		}
 		return nil
@@ -257,7 +257,7 @@ func fixtureExtract(req normalize.Request) error {
 	}
 	state, err := os.ReadFile(statePath)
 	if err != nil {
-		return reviewerClass(reviewer.Codex, reviewer.InvalidOutput, "fixture", "fixture extraction state is missing")
+		return reviewerClass(reviewer.Codex, reviewer.InvalidOutput, "fixture", "fixture Normalize state is missing")
 	}
 	return os.WriteFile(req.OutputPath, state, 0o600)
 }
@@ -291,11 +291,11 @@ func paragraphs(source []byte) [][2]int {
 }
 
 // fixtureGroup groups findings whose normalized comments are identical and
-// selects the first member, returning the production grouping schema.
-func fixtureGroup(req normalize.Request) error {
+// selects the first member, returning the production consolidation schema.
+func fixtureGroup(req findings.Request) error {
 	raw, err := os.ReadFile(req.InputPath)
 	if err != nil {
-		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture grouping input could not be read")
+		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture Consolidate input could not be read")
 	}
 	var input struct {
 		Findings []struct {
@@ -304,19 +304,19 @@ func fixtureGroup(req normalize.Request) error {
 		} `json:"findings"`
 	}
 	if err := json.Unmarshal(raw, &input); err != nil {
-		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture grouping input is invalid")
+		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture Consolidate input is invalid")
 	}
-	grouping := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}
+	consolidation := findings.Consolidation{Groups: []findings.FindingGroup{}, Warnings: []findings.FidelityWarning{}}
 	index := map[string]int{}
 	for _, f := range input.Findings {
 		if i, ok := index[f.Comment]; ok {
-			grouping.Groups[i].Members = append(grouping.Groups[i].Members, f.ID)
+			consolidation.Groups[i].Members = append(consolidation.Groups[i].Members, f.ID)
 			continue
 		}
-		index[f.Comment] = len(grouping.Groups)
-		grouping.Groups = append(grouping.Groups, normalize.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Fixture: identical normalized comment."})
+		index[f.Comment] = len(consolidation.Groups)
+		consolidation.Groups = append(consolidation.Groups, findings.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Fixture: identical normalized comment."})
 	}
-	out, err := json.Marshal(grouping)
+	out, err := json.Marshal(consolidation)
 	if err != nil {
 		return err
 	}

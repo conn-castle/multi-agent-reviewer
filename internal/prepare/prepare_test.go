@@ -420,7 +420,7 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Settings.Normalization = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "separate-synthesis", Reasoning: "high"}}
+	snapshot.Settings.Normalize = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "separate-synthesis", Reasoning: "high"}}
 	req.Settings = &snapshot
 	first, raw1, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), work)
 	if err != nil {
@@ -430,7 +430,7 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if err := json.Unmarshal(raw1, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Settings == nil || decoded.Settings.RepositoryID != 9 || decoded.Settings.Settings.Normalization.Model != "separate-synthesis" {
+	if decoded.Settings == nil || decoded.Settings.RepositoryID != 9 || decoded.Settings.Settings.Normalize.Model != "separate-synthesis" {
 		t.Fatal("settings missing from serialized run manifest")
 	}
 	bad := decoded

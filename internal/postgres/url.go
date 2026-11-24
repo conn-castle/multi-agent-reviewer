@@ -12,7 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
-// SecretJSONEnv is the injected Aurora secret JSON used by hosted finalizers.
+// SecretJSONEnv is the injected Aurora secret JSON used by the hosted Publish task.
 const SecretJSONEnv = "MAR_DATABASE_SECRET"
 
 type secretFields struct {

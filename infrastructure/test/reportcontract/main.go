@@ -41,11 +41,11 @@ func main() {
 	var err error
 	switch {
 	case len(os.Args) == 1:
-		err = extraction(os.Stdin, os.Stdout)
+		err = normalization(os.Stdin, os.Stdout)
 	case len(os.Args) == 3 && os.Args[1] == "provider":
 		err = provider(os.Stdin, os.Stdout, os.Args[2])
 	case len(os.Args) == 2 && (os.Args[1] == "normalization" || os.Args[1] == "finalization"):
-		err = normalization(os.Stdin, os.Stdout)
+		err = consolidation(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "join":
 		err = join(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "outputs":
@@ -81,23 +81,23 @@ func strict(r io.Reader, v any) error {
 	return nil
 }
 
-func extraction(in io.Reader, out io.Writer) error {
+func normalization(in io.Reader, out io.Writer) error {
 	var event reviewstatus.Event
 	if err := strict(in, &event); err != nil {
 		return err
 	}
-	if event.Extraction == nil {
+	if event.Normalization == nil {
 		return fmt.Errorf("extraction report has no extraction request")
 	}
-	request := *event.Extraction
-	status := manifests.ExtractionRecorded
+	request := *event.Normalization
+	status := manifests.NormalizationRecorded
 	if request.TaskFailure != nil {
-		status = manifests.ExtractionFailed
+		status = manifests.NormalizationFailed
 	}
 	branch := reviewstatus.BranchResult{
 		ReviewerID: request.ReviewerID, Provider: request.Provider,
 		ProviderAttemptID: request.ProviderAttemptID,
-		Reconciliation:    reviewstatus.ReconciliationRecorded, Extraction: status,
+		Reconciliation:    reviewstatus.ReconciliationRecorded, Normalization: status,
 	}
 	return json.NewEncoder(out).Encode(struct {
 		ExecutionARN   string                    `json:"execution_arn"`
@@ -108,7 +108,7 @@ func extraction(in io.Reader, out io.Writer) error {
 
 // normalization runs the production aggregate guard against trusted execution
 // input, so the synthesized flow test cannot replace no-start proof with a mock.
-func normalization(in io.Reader, out io.Writer) error {
+func consolidation(in io.Reader, out io.Writer) error {
 	var input struct {
 		Event     reviewstatus.Event        `json:"event"`
 		Execution cloudstage.PrepareRequest `json:"execution"`
@@ -120,7 +120,7 @@ func normalization(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	reporter := reviewstatus.Reporter{SFN: normalizationExecution{input: string(raw)}, Bucket: input.Execution.Bucket, ExecutionPrefix: input.Event.ExecutionARN[:strings.LastIndex(input.Event.ExecutionARN, ":")+1]}
+	reporter := reviewstatus.Reporter{SFN: consolidationExecution{input: string(raw)}, Bucket: input.Execution.Bucket, ExecutionPrefix: input.Event.ExecutionARN[:strings.LastIndex(input.Event.ExecutionARN, ":")+1]}
 	result, err := reporter.ReportResult(context.Background(), input.Event)
 	if err != nil {
 		return err
@@ -131,12 +131,12 @@ func normalization(in io.Reader, out io.Writer) error {
 	}{input.Event, result})
 }
 
-type normalizationExecution struct{ input string }
+type consolidationExecution struct{ input string }
 
-func (e normalizationExecution) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
+func (e consolidationExecution) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
 	return &sfn.DescribeExecutionOutput{Input: aws.String(e.input), Status: types.ExecutionStatusRunning}, nil
 }
-func (normalizationExecution) GetExecutionHistory(context.Context, *sfn.GetExecutionHistoryInput, ...func(*sfn.Options)) (*sfn.GetExecutionHistoryOutput, error) {
+func (consolidationExecution) GetExecutionHistory(context.Context, *sfn.GetExecutionHistoryInput, ...func(*sfn.Options)) (*sfn.GetExecutionHistoryOutput, error) {
 	return nil, fmt.Errorf("normalization probe must not read execution history")
 }
 
@@ -233,8 +233,8 @@ func keys(out io.Writer) error {
 		"status_timing":              "status/timing/" + attempt + "/0001.json",
 		"finalization_timing":        "finalization/timing/" + attempt + "/0001.json",
 		"provider_timing":            strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "timing/" + attempt + "/0001.json",
-		"extraction_timing":          manifests.ExtractionPath(reviewerKey, norm, "timing/"+attempt+"/0001.json"),
-		"normalization_timing":       strings.TrimSuffix(manifests.NormalizationAttemptPath(norm), "manifest.json") + "timing/" + attempt + "/0001.json",
+		"extraction_timing":          manifests.NormalizationPath(reviewerKey, norm, "timing/"+attempt+"/0001.json"),
+		"normalization_timing":       strings.TrimSuffix(manifests.ConsolidationAttemptPath(norm), "manifest.json") + "timing/" + attempt + "/0001.json",
 		"run_manifest":               "run-manifest.json",
 		"stored_input":               cloudstage.StoredInputPath,
 		"recovery_input":             cloudstage.RecoveryInputPath(1),
@@ -246,16 +246,16 @@ func keys(out io.Writer) error {
 		"provider_manifest":          manifests.ProviderAttemptPath(provider, attempt),
 		"native_output":              manifests.ProviderOutputPath(provider, attempt),
 		"provider_launch_evidence":   launchEvidence,
-		"extraction_manifest":        manifests.ExtractionAttemptPath(reviewerKey, norm),
-		"extraction_instruction":     manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionInstructionName),
-		"extraction_output":          manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionOutputName),
-		"extraction_call_log":        manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionCallLogName),
-		"extraction_launch_evidence": manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionLaunchEvidenceName),
-		"extraction_evidence_index":  manifests.ExtractionPath(reviewerKey, norm, "evidence/"+attempt+"/index.json"),
-		"normalization_output":       manifests.NormalizationOutputPath(norm),
-		"normalization_call_log":     manifests.NormalizationCallLogPath(norm),
-		"normalization_manifest":     manifests.NormalizationAttemptPath(norm),
-		"normalization_warnings":     manifests.NormalizationWarningsPath(norm),
+		"extraction_manifest":        manifests.NormalizationAttemptPath(reviewerKey, norm),
+		"extraction_instruction":     manifests.NormalizationPath(reviewerKey, norm, manifests.NormalizationInstructionName),
+		"extraction_output":          manifests.NormalizationPath(reviewerKey, norm, manifests.NormalizationOutputName),
+		"extraction_call_log":        manifests.NormalizationPath(reviewerKey, norm, manifests.NormalizationCallLogName),
+		"extraction_launch_evidence": manifests.NormalizationPath(reviewerKey, norm, manifests.NormalizationLaunchEvidenceName),
+		"extraction_evidence_index":  manifests.NormalizationPath(reviewerKey, norm, "evidence/"+attempt+"/index.json"),
+		"normalization_output":       manifests.ConsolidationOutputPath(norm),
+		"normalization_call_log":     manifests.ConsolidationCallLogPath(norm),
+		"normalization_manifest":     manifests.ConsolidationAttemptPath(norm),
+		"normalization_warnings":     manifests.ConsolidationWarningsPath(norm),
 	}
 	result := map[string]string{}
 	for name, path := range relative {

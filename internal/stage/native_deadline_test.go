@@ -7,32 +7,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-// noAgent fails the test if grouping starts native work.
+// noAgent fails the test if consolidation starts native work.
 type noAgent struct{ t *testing.T }
 
-func (a noAgent) Normalize(context.Context, normalize.Request) error {
-	a.t.Error("grouping started native work after the native-work deadline")
+func (a noAgent) Run(context.Context, findings.Request) error {
+	a.t.Error("Consolidate started native work after the native-work deadline")
 	return errors.New("unexpected native work")
 }
 
-// The native-work deadline bounds only native work: grouping that needs no
+// The native-work deadline bounds only native work: consolidation that needs no
 // agent publishes as it would without the deadline.
-func TestGroupingWithoutFindingsIgnoresPassedNativeDeadline(t *testing.T) {
+func TestConsolidationWithoutFindingsIgnoresPassedNativeDeadline(t *testing.T) {
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Claude, claudeProse})
-	if r := extract(t, store, ids[0], reviewAgent); r.Err != nil || len(r.Findings) != 0 {
-		t.Fatalf("zero-finding extraction: findings=%d err=%v", len(r.Findings), r.Err)
+	if r := normalize(t, store, ids[0], reviewAgent); r.Err != nil || len(r.Findings) != 0 {
+		t.Fatalf("zero-finding Normalize: findings=%d err=%v", len(r.Findings), r.Err)
 	}
 	root, err := filepath.Abs(filepath.Join("..", "..", "schemas"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	schemas, err := normalize.LoadOperationSchemas(root)
+	schemas, err := findings.LoadOperationSchemas(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,14 +43,14 @@ func TestGroupingWithoutFindingsIgnoresPassedNativeDeadline(t *testing.T) {
 	if !reviewer.ReserveEnded(passed) {
 		t.Fatal("test bound does not carry the reserve's stop reason")
 	}
-	result := ExecuteGrouping(context.Background(), GroupingRequest{
-		Store: store, Now: fixedNow, Bucket: testBucket, RunID: testRun, NormalizationAttemptID: testNorm,
-		Providers: ids, Schemas: schemas, Normalizer: noAgent{t}, NativeWork: passed, WorkDir: t.TempDir(),
+	result := ExecuteConsolidate(context.Background(), ConsolidateRequest{
+		Store: store, Now: fixedNow, Bucket: testBucket, RunID: testRun, ConsolidationAttemptID: testNorm,
+		Providers: ids, Schemas: schemas, FindingsAgent: noAgent{t}, NativeWork: passed, WorkDir: t.TempDir(),
 	})
 	if result.Err != nil || result.Review == nil {
-		t.Fatalf("grouping without findings failed after the native-work deadline: %v", result.Err)
+		t.Fatalf("Consolidate without findings failed after the native-work deadline: %v", result.Err)
 	}
-	if m := loadNormalization(t, store, result); m.Outcome != "success" {
+	if m := loadConsolidation(t, store, result); m.Outcome != "success" {
 		t.Fatalf("normalization outcome = %s, want success", m.Outcome)
 	}
 }

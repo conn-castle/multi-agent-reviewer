@@ -24,7 +24,7 @@ type HistoryAPI interface {
 type History struct {
 	API             HistoryAPI
 	Cluster, Secret string
-	// initialized remembers a successful schema probe: finalizers create the
+	// initialized remembers a successful schema probe: Publish tasks create the
 	// schema once and never drop it, so later reads skip the round trip.
 	initialized atomic.Bool
 }
@@ -154,7 +154,7 @@ func (h *History) List(ctx context.Context, q HistoryQuery) ([]Record, error) {
 }
 
 // ready confirms the schema exists. A new installation initializes it on its
-// first finalization; that state is ErrHistoryUninitialized, never an empty
+// first Publish attempt; that state is ErrHistoryUninitialized, never an empty
 // history, and service errors stay errors.
 func (h *History) ready(ctx context.Context) error {
 	if h.initialized.Load() {

@@ -184,7 +184,7 @@ func (unreadableReadinessSettings) Load(context.Context) (reviewsettings.Documen
 	return reviewsettings.Document{}, errors.New("raw settings storage failure")
 }
 
-func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
+func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) {
 	instances := func(enabled, disabled int) []reviewsettings.Instance {
 		items := make([]reviewsettings.Instance, 0, enabled+disabled)
 		for i := 0; i < enabled+disabled; i++ {
@@ -306,15 +306,15 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 			r := d.Defaults.Instances[3].Reviewer
 			r.Enabled = true
 			d.Defaults.Instances[3].Reviewer = r
-			d.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
-			d.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "high"}}
+			d.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+			d.Defaults.Consolidate = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "high"}}
 		}, connected: []string{"claude", "grok"}, ready: true},
 		{name: "missing independent normalizer connection blocks readiness", configure: func(d *reviewsettings.Document) {
-			d.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse", Reasoning: "high"}}
+			d.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse", Reasoning: "high"}}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
 		{name: "repository stage override requires its own connection", configure: func(d *reviewsettings.Document) {
 			agent, model, reasoning := "muse", "muse", "high"
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", CombinationFields: &reviewsettings.AgentSelectionOverride{Agent: &agent, Model: &model, Reasoning: &reasoning}}
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", ConsolidateFields: &reviewsettings.AgentSelectionOverride{Agent: &agent, Model: &model, Reasoning: &reasoning}}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
 		{name: "Codex required with reviewer disabled", configure: func(d *reviewsettings.Document) {
 			for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
@@ -348,32 +348,32 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: []reviewsettings.Instance{{ID: "muse", Label: "Muse", Provider: "muse", Reviewer: muse}}}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
 		{name: "stale repository override names recovery", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
 			d.Defaults.Instances = []reviewsettings.Instance{{ID: "grok-one", Label: "Grok", Provider: "grok", Reviewer: d.Defaults.Instances[3].Reviewer}}
 
 		}, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair"},
 		{name: "resolve failure does not hide oversized defaults", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
 			d.Defaults.Instances = instances(11, 0)
 		}, connected: []string{"codex"}, repositories: []Repository{{ID: 1, Name: "acme/widget"}, {ID: 2, Name: "acme/second"}}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for installation defaults. Open review settings and disable or remove reviewers"},
 		{name: "resolve failure does not hide oversized listed override", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
 			d.Defaults.Instances = instances(1, 0)
 			d.Repositories["2"] = reviewsettings.Override{Name: "acme/second", Instances: instances(11, 0)}
 		}, connected: []string{"codex"}, repositories: []Repository{{ID: 1, Name: "acme/widget"}, {ID: 2, Name: "acme/second"}}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for acme/second (ID 2). Open review settings and disable or remove reviewers", rosterRepositoryID: 2},
 		{name: "resolve failure does not hide oversized unlisted override", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
 			d.Defaults.Instances = instances(1, 0)
 			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(11, 0)}
 		}, connected: []string{"codex"}, incomplete: true, truncated: true, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for unlisted repositories: acme/unlisted (ID 2). Limit the GitHub App to fewer repositories", rosterRepositoryID: 2},
 		{name: "unauthorized stale override does not block readiness", configure: func(d *reviewsettings.Document) {
-			d.Repositories["2"] = reviewsettings.Override{Name: "acme/old", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
+			d.Repositories["2"] = reviewsettings.Override{Name: "acme/old", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
 			d.Defaults.Instances = []reviewsettings.Instance{{ID: "grok-one", Label: "Grok", Provider: "grok", Reviewer: d.Defaults.Instances[3].Reviewer}}
 
 		}, connected: []string{"codex", "grok"}, ready: true},
 		{name: "settings storage unavailable", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "load"},
 		{name: "settings not configured", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "missing"},
-		{name: "invalid settings", configure: func(d *reviewsettings.Document) { d.Defaults.Normalization.Model = "" }, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "invalid"},
+		{name: "invalid settings", configure: func(d *reviewsettings.Document) { d.Defaults.Normalize.Model = "" }, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "invalid"},
 		{name: "incomplete repository list", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, incomplete: true},
 		{name: "truncated list without overrides", connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, ready: true},
 		{name: "truncated list with unseen override and all providers connected", configure: unlistedMuse, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, incomplete: true, truncated: true, ready: true},
@@ -496,7 +496,7 @@ func TestWorkspaceReadinessWarningsHaveStableOrder(t *testing.T) {
 				override := reviewsettings.Override{Name: "acme/repo-" + id, Instances: oversized}
 				if kind == "resolve" {
 					override.Instances = nil
-					override.NormalizationFields = &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}
+					override.NormalizeFields = &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}
 				}
 				doc.Repositories[id] = override
 			}

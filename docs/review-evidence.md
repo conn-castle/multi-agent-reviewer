@@ -20,7 +20,7 @@ integrity, and user-visible publication.
 node scripts/review-diagnostics.mjs .agent-layer/tmp/<download>/runs/<run-id>
 ```
 
-The report inventories reviewer/extraction/grouping attempts, native outcomes,
+The report inventories Review, Normalize, and Consolidate attempts, native outcomes,
 pre-start launch evidence, integrity gaps, advisory warning identities, and
 workflow/task/call timings. It verifies referenced sizes/hashes and refuses
 symlinks. It does not print native text, prompts, or protected warning reasons.
@@ -79,8 +79,8 @@ exits 1; running the load again completes it.
 | Missing completion manifest                        | Uncommitted or unavailable work; distinguish absence from denied/failed storage reads.                  |
 | Native nonzero exit, signal, auth or usage failure | Provider execution outcome; inspect its safe failure and native index.                                  |
 | Pre-start launch failure                           | ECS task/probe evidence; an image/task failure is not a model review.                                   |
-| Successful review, failed extraction               | Native text exists but aggregation cannot safely include it; inspect extraction call/tool validation.   |
-| Grouping validation/correction failure             | Verified findings were not assembled into a valid publication; inspect call log and validator feedback. |
+| Successful review, failed normalization               | Native text exists but aggregation cannot safely include it; inspect normalization call/tool validation.   |
+| Consolidation validation/correction failure             | Verified findings were not assembled into a valid publication; inspect call log and validator feedback. |
 | S3 handoff/integrity error                         | Inspect path/kind, hash/size and service metadata; do not fabricate an empty result.                    |
 | GitHub creation/readback error                     | Publication is failed/ambiguous until reconciled, even if model work completed.                         |
 | `diagnostics_incomplete`                           | Committed product work may exist despite telemetry-storage loss; keep the distinction visible.          |
@@ -94,13 +94,13 @@ successful native text and requires predecessor termination proof. See
 ## Retention and security
 
 Hosted immutable chunks live below each provider attempt's `evidence/native/`
-or each extraction/grouping attempt's `evidence/`. Local Docker writes them to
+or each Normalize and Consolidate attempt's `evidence/`. Local Docker writes them to
 a mounted output directory and the trusted host mirrors accepted chunks to S3;
 cloud credentials never enter that native container. Standalone review/
 normalization commands retain evidence beside their output.
 
 The local host mirror admits Muse `muse-trace-N` and `muse-session-N` chunks,
-as well as extraction `finding-artifact` and grouping `group-artifact` chunks.
+as well as normalization `finding-artifact` and consolidation `group-artifact` chunks.
 It verifies immutable bytes and screening before upload; the offline reader
 accepts the same surfaces and verifies index references and hashes.
 
@@ -134,14 +134,14 @@ no automatic artifact expiration/deletion policy.
 ## Agent output parts
 
 Readers accept the legacy capture and the part layout per attempt. A rollout
-can keep a legacy reviewer result and use parts for its resumed extraction
-and combining attempts. The current capture writer still writes the legacy
+can keep a legacy reviewer result and use parts for its resumed normalization
+and consolidation attempts. The current capture writer still writes the legacy
 layout. The later writer will use the same screened stream bytes and store
 one ordered sequence per launched task.
 
 The key is
 `<step>/evidence/agent-output/<ordinal>/<task>/<number>-<sha256>.gz`. Here
-`<step>` is the existing provider, extraction or normalization attempt folder
+`<step>` is the existing Review, Normalize, or Consolidate attempt folder
 under `runs/<run-id>/`. The ordinal is the zero-based launch attempt (0 to 2).
 The task component is the full ECS task ARN encoded as unpadded Base64URL.
 Part numbers start at 1 and are six zero-padded decimal digits. SHA-256 is the
@@ -198,8 +198,8 @@ diagnostics command then adds a `capture dropped bytes` gap for a terminal
 with dropped bytes, without exposing output.
 An empty listing provides no captured sequence to assess.
 
-The later capture writer will use this format for the reviewer, extraction and
-combining tasks. It will seal each part at 4 MiB or after 10 minutes, cap retained
+The later capture writer will use this format for the reviewer, normalization and
+consolidation tasks. It will seal each part at 4 MiB or after 10 minutes, cap retained
 stream data at 128 MiB and close the sequence on completion or a drained stop. The writer
 logs an error when its bounded attempts to save fail. A missing terminal
 leaves the sequence incomplete and the reader can still inspect verified
@@ -208,7 +208,7 @@ gap. This release only reads these objects.
 
 ### Capture references and readers
 
-Provider and extraction manifests keep `execution_evidence` and their existing
+Provider and normalization manifests keep `execution_evidence` and their existing
 schema versions. A legacy reference continues to name its index. A parts
 reference with a terminal names the last compressed object with its full
 `sha256` and `size_bytes`. A reference without a terminal names the exact
@@ -217,23 +217,23 @@ omits the digest and size. A terminal that reports dropped bytes also requires
 `complete:false` and a gap. A reference check reads only the referenced
 terminal part, as the legacy check reads only the index. Discovery verifies
 the earlier parts. Manifest references are run-relative. References
-in the existing extraction and combining call logs can also use a full key
+in the existing normalization and consolidation call logs can also use a full key
 within the same run. Parts references always stay within their own step.
 
 | Consumer                                      | Capture checks                                                                                                                                                                                                                                           |
 | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Provider and extraction manifest readers      | Strict decoding keeps the existing fields and versions. Reference validation accepts either the legacy index path or a part reference within the exact owning attempt.                                                                                   |
-| Extraction and grouping                       | Extraction preparation reads the reviewer manifest and verified native result. Grouping's shared extraction loader keeps its exact index check for legacy complete captures and verifies a referenced terminal part's digest, size and schema for parts. |
-| Finalization                                  | Verifies the extraction reference and the existing product artifacts and call-log linkage. A compressed reference is verified and decoded as a terminal part. Full prefix discovery stays outside publication.                                           |
-| Status reporter and extraction status handler | Read provider capture completeness from the manifest and derive extraction status through the shared loader. The Check points to the evidence index or agent output parts when a recorded capture is incomplete.                                         |
-| Management                                    | Progress reads the provider manifest. Published finding attribution reads the verified combining call log, including its existing inline input/output, and has no capture-body dependency.                                                               |
-| Resume and recovery                           | Reuse verified native results independently of the capture format. Extraction outcomes use the shared loader and retained ECS stop proof accepts either stop report.                                                                                     |
+| Provider and normalization manifest readers      | Strict decoding keeps the existing fields and versions. Reference validation accepts either the legacy index path or a part reference within the exact owning attempt.                                                                                   |
+| Normalize and Consolidate                      | Normalization preparation reads the reviewer manifest and verified native result. Consolidation's shared normalization loader keeps its exact index check for legacy complete captures and verifies a referenced terminal part's digest, size and schema for parts. |
+| Publish                                       | Verifies the normalization reference and the existing product artifacts and call-log linkage. A compressed reference is verified and decoded as a terminal part. Full prefix discovery stays outside publication.                                           |
+| Status reporter and normalization status handler | Read provider capture completeness from the manifest and derive normalization status through the shared loader. The Check points to the evidence index or agent output parts when a recorded capture is incomplete.                                         |
+| Management                                    | Progress reads the provider manifest. Published finding attribution reads the verified consolidation call log, including its existing inline input/output, and has no capture-body dependency.                                                               |
+| Resume and recovery                           | Reuse verified native results independently of the capture format. Normalization outcomes use the shared loader and retained ECS stop proof accepts either stop report.                                                                                     |
 | Launch reconciler                             | Reads the existing attempt manifest and launch evidence where applicable. A capture reference does not replace launch or completion proof.                                                                                                               |
-| Completion broker                             | Uses the shared loaders and finalization artifact verification. The committed result digest continues to depend on the manifest identities.                                                                                                              |
-| Hosted CLI verification                       | Decodes the committed provider manifests. Fixture verification also uses the shared extraction loader to check an injected extraction outcome.                                                                                                           |
+| Completion broker                             | Uses the shared loaders and publication artifact verification. The committed result digest continues to depend on the manifest identities.                                                                                                              |
+| Hosted CLI verification                       | Decodes the committed provider manifests. Fixture verification also uses the shared normalization loader to check an injected normalization outcome.                                                                                                           |
 | Offline diagnostics and local mirror          | Diagnostics checks each legacy index and its chunks or discovers and verifies all parts even when no attempt manifest was committed. The local mirror continues to transfer the legacy capture made by its local writer.                                 |
 
-Extraction and combining AI call logs keep their existing body, lookup and
+Normalization and consolidation AI call logs keep their existing body, lookup and
 integrity checks. The offline diagnostics reader understands a part reference
 when one appears in a call log.
 
@@ -287,7 +287,7 @@ The offline inspector checks chunk integrity before exposing safe counters; old
 indexes without the field remain unavailable. Persistence removes `--ephemeral`
 while retaining the native `exec review --base` harness, prompts, model/effort,
 tools and final output. Historical zero-only captures cannot recover missing
-child accounting. Extraction and combination usage are separate. These are
+child accounting. Normalization and consolidation usage are separate. These are
 emitted token counters, with no prices, charges or historical estimates.
 
 ## Muse native reviewer usage
@@ -395,7 +395,7 @@ headless events/bootstrap traces. These counters carry no prices or charges.
 
 Use one column per review run and rows for the same stages when comparing runs.
 Within a run, report each reviewer separately and distinguish native execution
-from extraction, startup, grouping, history, publication, and Check reporting.
+from normalization, startup, consolidation, history, publication, and Check reporting.
 
 - Parallel intervals overlap; adding provider durations is not total wall time.
 - Workflow/ECS timing covers admission/task startup/image pull and stage completion.
@@ -409,11 +409,11 @@ from extraction, startup, grouping, history, publication, and Check reporting.
 - Absent measurements are **unknown**, never zero. Provider-emitted API durations
   can omit native review work; compare them with wall time and usage.
 
-Exact safe extraction/grouping instructions, inputs, schemas, outputs, and
-validation results are retained in call logs. Extraction also binds the finding
+Exact safe Normalize and Consolidate instructions, inputs, schemas, outputs, and
+validation results are retained in call logs. Normalization also binds the finding
 CLI help text. Finding source bytes/code quotations are checked mechanically;
 complete coverage does not prove correct interpretation or finding quality.
-Grouping's protected warning artifact can be empty; reasons stay private while
+Consolidate's protected warning artifact can be empty; reasons stay private while
 warning identities are visible. Advisory fidelity warnings do not block otherwise
 valid publication.
 
@@ -519,7 +519,7 @@ repeat it.
 | `generation`               | Recovery generation when available to the stage                      |
 | `provider`, `reviewer_id`  | Review provider and reviewer instance                                |
 | `provider_attempt_id`      | Provider review attempt                                              |
-| `normalization_attempt_id` | Extraction and grouping attempt                                      |
+| `normalization_attempt_id` | Consolidate attempt that links the per-reviewer Normalize results                                      |
 | `launch_attempt`           | Launch attempt a valid reconciliation request states; the first is 0 |
 | `attempt_id`               | Provider sign-in attempt                                             |
 
@@ -557,14 +557,14 @@ dropped with no such sign, between two delivered heartbeats or after the last
 one, including the lines about how the task ended. How often either happens
 awaits measurement on an installation.
 
-`part` names the active top-level stage timing span. Finalization's main work
-and normalization's durable-timing setup have no such span, so heartbeats name
+`part` names the active top-level stage timing span. Publication's main work
+and consolidation's durable-timing setup have no such span, so heartbeats name
 them `finalize` and `initialize_durable_timing` without adding timing records
 or lines. `part` is absent between these and for sign-in and catalog tasks.
 `agent_output_bytes` is the number of bytes of agent output MAR has read so
 far in this step, and it only grows. Review counts the stdout and stderr MAR
-reads from the native process, including continuation output. Extraction and
-normalization count the provider stdout and stderr that the existing follower
+reads from the native process, including continuation output. Normalization and
+consolidation count the provider stdout and stderr that the existing follower
 reads from each turn's detached worker. The count is absent before any output
 has been read and for steps without an agent. For detached workers it is a
 lower bound: output MAR could not read is not in it, such as a file removed
@@ -594,8 +594,8 @@ expire. Older request records use `request_id` where current records use
 top-level `request_id` name is reserved for a future review request ID.
 
 Search for Error `stage_failure` when a stage could not finish, and Error
-`normalization_completion` when grouping could not produce a review.
-A committed reviewer or extraction failure can appear at Warning in
+`normalization_completion` when consolidation could not produce a review.
+A committed reviewer or normalization failure can appear at Warning in
 `review_completion` or `extraction_completion`. These messages retain Error
 when required work or evidence could not be retained, and `review_completion`
 is Error when shared credential storage failed (`phase=auth-source`,
@@ -606,11 +606,11 @@ recorded for one branch. Search for Error `service_failure` for an unhandled
 AWS operation and for Debug `service_failure` when tracing expected absence or
 retryable attempts.
 
-An extraction task that finds its branch's native review failed writes an Info
+A Normalize task that finds its branch's native review failed writes an Info
 `extraction_completion` with `status=skipped` and
 `skip_reason=skipped_native_failure`. It has no `committed` field, so
-`committed=false` still means only a failed commit. It writes no extraction
-manifest. A branch for which no extraction task ran has no
+`committed=false` still means only a failed commit. It writes no normalization
+manifest. A branch for which no normalization task ran has no
 `extraction_completion`; the reporter's `review_extraction_branch` carries the
 branch's `extraction` status, which can also be `skipped_native_failure`.
 
@@ -626,11 +626,11 @@ exists but fails verification, and that failure is not already returned as
 the `reviewer_id` where it applies and `classification=invalid_manifest`. The
 same Error, with `evidence=fidelity_warnings` and
 `classification=missing_outcome`, names a fidelity-warnings record that
-successful grouping referenced but that is missing. The workflow's own report
+successful consolidation referenced but that is missing. The workflow's own report
 step, which runs before the execution ends, does not write it; a retry of the
 later report writes it again. No other missing record is logged: the Check shows
 it, and a step that an interrupted, failed or timed-out execution cut short has
-that execution's own failure records. When an extraction branch's status cannot be derived, or its launch
+that execution's own failure records. When a Normalize branch's status cannot be derived, or its launch
 failure cannot be recorded, Error `review_extraction_branch` names the
 reviewer, provider attempt and ECS `task_arn` when available, and states with
 `failure_recorded` and `record_failure` whether the branch's failure evidence
@@ -840,7 +840,7 @@ text format, look for `REPORT RequestId: <id>`.
 
 ### Reporting and recovery
 
-Extraction branch reporting is in **ExtractionStatusLogs**; serialized Check
+Normalization branch reporting is in **ExtractionStatusLogs**; serialized Check
 publication and other reporting are in **ReviewStatusLogs**. Pre-handler invocation
 throttles appear in Step Functions history because the handler could not log.
 Browser setup and update workers emit structured records with authored failure
@@ -881,18 +881,18 @@ the same target as appropriate.
 
 For publication, retain safe request/status/rate-limit metadata, artifact
 identity, and response digest. Never treat an unreadable review or storage object
-as confirmed absence. The finalizer's marker/readback verifies a pinned-head
-publication; repeated finalization must reconcile it rather than post another.
+as confirmed absence. The Publish task's marker/readback verifies a pinned-head
+publication; repeated publication must reconcile it rather than post another.
 Detailed event/field contracts are maintained in the boundary implementations,
-[finalizer](../internal/finalize/), and [status sources](../infrastructure/lib/stack.ts).
+[Publish task](../internal/publish/), and [status sources](../infrastructure/lib/stack.ts).
 
 ### Hidden attribution lines
 
 An inline comment's body may begin with one hidden line that identifies the
-normalization attempt and the findings behind the comment:
+Consolidate attempt and the findings behind the comment:
 
 ```text
-<!-- mar-review-comment n="<normalization attempt id>" f="<finding id>[ <finding id>...]" -->
+<!-- mar-review-comment n="<consolidation attempt id>" f="<finding id>[ <finding id>...]" -->
 ```
 
 The line is followed by a newline and the comment's visible content, which
@@ -906,11 +906,11 @@ not display HTML comments, but anyone who reads the raw Markdown (for example
 by quoting or editing the comment, or through the API) sees the line. It
 carries identities only. The summary carries no such line.
 
-This release only accepts the line; nothing writes it yet. Normalization,
+This release only accepts the line; nothing writes it yet. Consolidation,
 which decides the groups and renders the bodies, will write it in a later
 release, after this one is installed, so that a release rolled back to this
-one can still read that output. Until then the finalizer posts byte for byte
-what the previous release posts. Every reader of normalized output accepts
+one can still read that output. Until then the Publish task posts byte for byte
+what the previous release posts. Every reader of consolidated output accepts
 exactly one well-formed line as the first line of an inline body and rejects
 any other use of the reserved `<!-- mar-review` prefix exactly as before: a
 malformed, misplaced, repeated or over-long line, a line naming another
@@ -920,27 +920,27 @@ attempt's findings, a line naming any other finding.
 These readers hold the attempt's findings and check that every finding the
 line names is one of them:
 
-- finalization's verification of the stored output, against the findings of
-  the extractions it verified, after which the body is posted unchanged;
-- normalization's own check of the review it renders, against the findings it
+- verification at Publish of the stored output, against the findings of
+  the normalization results it verified, after which the body is posted unchanged;
+- the Consolidate step's own check of the review it renders, against the findings it
   grouped (today every body it renders begins with the visible attribution
   header, so none begins with the line);
-- the review detail page, against its verified grouping evidence; it then
+- the review detail page, against its verified consolidation evidence; it then
   locates findings in the body after the line and shows a body without it;
 - the local review preview, against the verified findings of the run's
-  extractions; it prints a body without the line.
+  normalization results; it prints a body without the line.
 
 These readers check only the line's attempt and the form of its finding IDs,
 because they hold no findings without a new read:
 
-- finalization's verification of output whose normalization manifest records
-  no input, so no extraction is verified;
-- the review detail page when the grouping evidence cannot be read, where it
+- verification at Publish of output whose consolidation manifest records
+  no input, so no normalization is verified;
+- the review detail page when the consolidation evidence cannot be read, where it
   falls back to listing each inline comment, shown without the line.
 
-`normalize.Revalidate`, `normalize.Canonicalize` and `finalize.Render` know no
+`reviewoutput.Revalidate`, `reviewoutput.Canonicalize` and `publish.Render` know no
 attempt and accept no line. The offline diagnostics script verifies the
-normalized output's size and digest and never displays its content. The
+consolidated output's size and digest and never displays its content. The
 finding tool still rejects the prefix in a reviewer's comment: the line is
 written by MAR, never by a model.
 
@@ -977,17 +977,17 @@ is retried, the line's write starts before that retry, after the first cancel.
   includes `target_task_arn` when it is a canonical ECS task ARN.
 - `output_saved` is false when the stage's heartbeat counter has observed
   agent output and the complete output is still uncommitted at the stop. This
-  applies to native review and detached extraction and normalization workers.
+  applies to native review and detached normalization and consolidation workers.
   Other stop sites and invocations without the counter omit the field. Output
   can still be retained after the stop request.
 
-Hosted review, extraction, and combining cut off native work 211 seconds before
+Hosted review, normalization, and consolidation cut off native work 211 seconds before
 the first of the execution deadline, the ECS completion deadline and the local
 execution ceiling, or at the native timeout if it comes first. The cutoff stops
 native processes through the native timeout's path, with the stop reason
 `deadline_reserve`. Once the cutoff has fired the stage is out of time, so no
-other classification matters: when hosted review or a model call of extraction
-or combining fails after it, or would start after it, the stage records a
+other classification matters: when hosted review or a model call of normalization
+or consolidation fails after it, or would start after it, the stage records a
 timeout in phase `native_work`, whatever the agent returned. The timeout
 replaces only the primary failure; secondary failures stay attached and are
 recorded as before. Native work that succeeds after the cutoff records its
@@ -996,10 +996,10 @@ cutoff they can end work slightly before it with their own classification, such
 as Antigravity declining a continuation with
 `continuation_deadline_insufficient`. A native process's retained `started`
 event records that bound as its deadline. Review records the reason
-`deadline_reserve` in `review_completion`; extraction and combining record only
+`deadline_reserve` in `review_completion`; normalization and consolidation record only
 the phase, which nothing else produces, in `extraction_completion` and
-`normalization_completion`. Work that runs no agent, such as fixture extraction
-and combining, or combining with no findings, completes as usual. A detached
+`normalization_completion`. Work that runs no agent, such as fixture normalization
+and consolidation, or consolidation with no findings, completes as usual. A detached
 dispatch launch in flight runs to its existing 30-second bound, which the
 reserve counts, and its agent is then stopped. The reserve covers one successful
 pass through the steps that retain agent output, commit the timeout result, and
@@ -1021,14 +1021,14 @@ cluster:
 
 | Families                                                                  | Count | Launch groups                                               |
 | ------------------------------------------------------------------------- | ----: | ----------------------------------------------------------- |
-| Review, extraction and normalization                                      |    18 | Review, fixture and configured resume-canary workflows      |
-| Preparation and finalization                                              |     2 | Review and configured resume-canary workflows               |
-| Fixture preparation, fixture finalization and fixture launch-failure task |     3 | Fixture workflow                                            |
+| Review, normalization and consolidation                                      |    18 | Review, fixture and configured resume-canary workflows      |
+| Preparation and publication                                              |     2 | Review and configured resume-canary workflows               |
+| Fixture preparation, fixture publication and fixture launch-failure task |     3 | Fixture workflow                                            |
 | Provider sign-in                                                          |     5 | The provider's connection workflow or direct hosted sign-in |
 | Provider model catalog                                                    |     5 | Model catalog workflow                                      |
 | Lifecycle SQL                                                             |     1 | Application stack during provisioning, including updates    |
 
-For review, extraction and normalization, the writer first stores or verifies
+For review, normalization and consolidation, the writer first stores or verifies
 the immutable STOPPED receipt. The other families write the log line only and
 include the configured `task_definition_family`. For a task without a review
 run, use the family and `task_arn` to identify it. The line also carries the
@@ -1124,7 +1124,7 @@ to MAR or repeatedly spending provider allowance.
 ## Recovery evidence
 
 A recovery generation retains its own execution input and attempt identities,
-links reused native successes, commits fresh extractions/grouping, and publishes
+links reused native successes, commits fresh Normalize and Consolidate results, and publishes
 against the original pinned commit. Corrupt/missing predecessor evidence or
 unproven termination blocks admission. A new Check represents each attempt; the
 failed predecessor remains truthful. See the

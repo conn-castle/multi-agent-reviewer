@@ -92,7 +92,7 @@ func TestReportingFailuresAreClassifiedAndAuthored(t *testing.T) {
 }
 
 // Losing the report's own timing evidence after its work finished never
-// fails the report: the Check update and a recorded extraction stand, the
+// fails the report: the Check update and a recorded normalization stand, the
 // storage failure is an ERROR record. A failed report keeps its primary failure.
 func TestReportTimingLossDoesNotFailCommittedReports(t *testing.T) {
 	assertIncomplete := func(t *testing.T, logs *bytes.Buffer) {
@@ -118,15 +118,15 @@ func TestReportTimingLossDoesNotFailCommittedReports(t *testing.T) {
 		}
 		assertIncomplete(t, logs)
 	})
-	t.Run("recorded extraction", func(t *testing.T) {
+	t.Run("recorded Normalize result", func(t *testing.T) {
 		h := newHarness(t)
 		h.prepared()
 		h.provider(0, "success")
-		h.extraction(0, nil)
+		h.normalization(0, nil)
 		h.r.Evidence = &timingFailStore{h.store}
 		logs := captureLogs(t)
 		result, err := h.r.ReportResult(context.Background(), branchEvent("codex", "codexattempt0001", nil))
-		if err != nil || result.Branch == nil || result.Branch.Extraction != manifests.ExtractionRecorded {
+		if err != nil || result.Branch == nil || result.Branch.Normalization != manifests.NormalizationRecorded {
 			t.Fatalf("timing loss changed the branch result: %+v %v", result.Branch, err)
 		}
 		assertIncomplete(t, logs)
@@ -244,7 +244,7 @@ func TestReportingServiceFailuresCarryCorrelation(t *testing.T) {
 		h := newHarness(t)
 		h.prepared()
 		h.provider(0, "success")
-		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{extractionKey("codex"): true}}
+		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{normalizationKey("codex"): true}}
 		logs := captureLogs(t)
 		if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN}); err == nil {
 			t.Fatal("denied listing succeeded")
@@ -256,11 +256,11 @@ func TestReportingServiceFailuresCarryCorrelation(t *testing.T) {
 			}
 		}
 	})
-	t.Run("extraction branch", func(t *testing.T) {
+	t.Run("Normalize branch", func(t *testing.T) {
 		h := newHarness(t)
 		h.prepared()
 		h.provider(0, "success")
-		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{extractionKey("codex"): true}}
+		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{normalizationKey("codex"): true}}
 		logs := captureLogs(t)
 		if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), branchEvent("codex", "codexattempt0001", nil)); err == nil {
 			t.Fatal("denied listing succeeded")
@@ -280,14 +280,14 @@ func TestFidelityWarningListIsCapped(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
 	h.provider(0, "success")
-	codex := h.extraction(0, nil)
+	codex := h.normalization(0, nil)
 	h.provider(1, "success")
-	h.extraction(1, nil)
+	h.normalization(1, nil)
 	link := manifests.LinkedObject{Path: codex.ManifestPath, SizeBytes: codex.ManifestSize, SHA256: codex.ManifestSHA256}
 	var warnings []manifests.FidelityWarningRecord
 	for i := 1; i <= maxListedWarnings+1; i++ {
 		id := fmt.Sprintf("codex-entry-%d", i)
-		warnings = append(warnings, manifests.FidelityWarningRecord{FindingID: id, Provider: "codex", ProviderAttemptID: "codexattempt0001", Extraction: link, GroupRepresentative: id, Selected: true, Reason: "meaning may differ"})
+		warnings = append(warnings, manifests.FidelityWarningRecord{FindingID: id, Provider: "codex", ProviderAttemptID: "codexattempt0001", Normalization: link, GroupRepresentative: id, Selected: true, Reason: "meaning may differ"})
 	}
 	h.normalized("success", warnings...)
 	h.execution.description.Status = types.ExecutionStatusSucceeded

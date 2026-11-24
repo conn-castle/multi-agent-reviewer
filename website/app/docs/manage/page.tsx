@@ -53,8 +53,8 @@ export default function ManageGuide() {
         <li>
           Use review settings to set installation defaults and customize
           individual repositories. A repository can override reviewer
-          selections, normalization, combination, and the automatic follow-up
-          limit independently.
+          selections, Normalize and Consolidate settings, and the automatic
+          follow-up limit independently.
         </li>
       </ul>
 

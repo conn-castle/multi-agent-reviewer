@@ -270,7 +270,7 @@ export function inspectRun(directory) {
     }
     catch(error) { report.gaps.push({path:source,reason:['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file'].includes(error.message)?error.message:'referenced launch evidence missing'}); }
   }
-  function extractionLaunch(ref, source, owner) {
+  function normalizationLaunch(ref, source, owner) {
     const expected='extraction/'+(owner.reviewer_id ?? owner.provider)+'/'+owner.normalization_attempt_id+'/launch-evidence';
     if(!ref || ref.path!==expected || !Number.isInteger(ref.size_bytes) || ref.size_bytes<1 || typeof ref.sha256!=='string' || !/^[a-f0-9]{64}$/.test(ref.sha256)) {
       report.gaps.push({path:source,reason:'referenced launch evidence identity invalid'});
@@ -395,33 +395,33 @@ export function inspectRun(directory) {
         } else if(entry.name==='manifest.json' && obj.schema_version) {
           const schema=typeof obj.schema_version==='string' ? obj.schema_version : '';
           const providerAttempt=schema==='provider-attempt-manifest.v3';
-          const extractionAttempt=schema==='extraction-attempt-manifest.v1';
-          const normalizationAttempt=schema==='normalization-attempt-manifest.v7';
-          if(!providerAttempt && !extractionAttempt && !normalizationAttempt) {
+          const normalizationAttempt=schema==='extraction-attempt-manifest.v1';
+          const consolidationAttempt=schema==='normalization-attempt-manifest.v7';
+          if(!providerAttempt && !normalizationAttempt && !consolidationAttempt) {
             report.gaps.push({path,reason:'attempt manifest schema unsupported'});
             continue;
           }
-          const runMatched=!(providerAttempt || extractionAttempt) || Boolean(runIdentity) && obj.run_id===runIdentity;
-          if(!runMatched) report.gaps.push({path,reason:(extractionAttempt?'extraction':'provider')+' attempt run identity invalid'});
-          if(extractionAttempt) {
+          const runMatched=!(providerAttempt || normalizationAttempt) || Boolean(runIdentity) && obj.run_id===runIdentity;
+          if(!runMatched) report.gaps.push({path,reason:(normalizationAttempt?'extraction':'provider')+' attempt run identity invalid'});
+          if(normalizationAttempt) {
             const where=/^extraction\/([^/]+)\/([a-z0-9]{16})\/manifest\.json$/.exec(canonicalPath);
             if(!where || where[1]!==(obj.reviewer_id ?? obj.provider) || where[2]!==obj.normalization_attempt_id) {
               report.gaps.push({path,reason:'extraction attempt identity invalid'});
               continue;
             }
           }
-          report.attempts.push({path,stage:providerAttempt?'review':extractionAttempt?'extraction':normalizationAttempt?'normalization':undefined,schema:identity(obj.schema_version),provider:identity(obj.provider),reviewer_id:identity(obj.reviewer_id ?? obj.provider),review_intensity:identity(obj.review_intensity),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),normalization_attempt:extractionAttempt?identity(obj.normalization_attempt_id):undefined,outcome:identity(obj.outcome),classification:identity(obj.classification),recorded_by:identity(obj.recorded_by),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string',run:runMatched?identity(obj.run_id):undefined});
-          if((normalizationAttempt || extractionAttempt) && obj.call_log && obj.call_log.path!=='call-log') {
-            report.gaps.push({path,reason:(extractionAttempt?'extraction':'normalization')+' call-log reference invalid'});
+          report.attempts.push({path,stage:providerAttempt?'review':normalizationAttempt?'extraction':consolidationAttempt?'normalization':undefined,schema:identity(obj.schema_version),provider:identity(obj.provider),reviewer_id:identity(obj.reviewer_id ?? obj.provider),review_intensity:identity(obj.review_intensity),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),normalization_attempt:normalizationAttempt?identity(obj.normalization_attempt_id):undefined,outcome:identity(obj.outcome),classification:identity(obj.classification),recorded_by:identity(obj.recorded_by),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string',run:runMatched?identity(obj.run_id):undefined});
+          if((consolidationAttempt || normalizationAttempt) && obj.call_log && obj.call_log.path!=='call-log') {
+            report.gaps.push({path,reason:(normalizationAttempt?'extraction':'normalization')+' call-log reference invalid'});
             continue;
           }
           for(const key of ['native_output','normalized_output','call_log','instruction','output_schema','extraction_output','warnings']) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
           if(schema==='provider-attempt-manifest.v3' && obj.recorded_by==='orchestration') referencedObject(obj.launch_evidence,path,obj);
-          else if(extractionAttempt && obj.recorded_by==='orchestration') extractionLaunch(obj.launch_evidence,path,obj);
-          else if(normalizationAttempt) {
-            // Grouping retains per-call captures; zero findings make no call.
+          else if(normalizationAttempt && obj.recorded_by==='orchestration') normalizationLaunch(obj.launch_evidence,path,obj);
+          else if(consolidationAttempt) {
+            // Consolidate retains per-call captures; zero findings make no call.
             // A failure before any model call has no capture to retain.
             if(obj.call_log) {
               const calls=JSON.parse(read(join(dirname(file),obj.call_log.path),32*1024*1024));
@@ -429,7 +429,7 @@ export function inspectRun(directory) {
             }
             if(obj.warnings) fidelityWarnings(join(dirname(file),obj.warnings.path),obj,path);
           }
-          else if(extractionAttempt) {
+          else if(normalizationAttempt) {
             // Captures exist once a model call ran, which the call log records.
             if(obj.call_log && !obj.execution_evidence) report.gaps.push({path,reason:'referenced evidence index missing'});
             else if(obj.execution_evidence) referencedIndex(obj.execution_evidence,path);
@@ -500,7 +500,7 @@ export function inspectRun(directory) {
     const completed=Boolean(runIdentity) && report.attempts.some(attempt=>attempt.run===runIdentity && attempt.provider===failure.provider && attempt.attempt===failure.attempt && ['success','failed'].includes(attempt.outcome));
     if(!completed) report.gaps.push({path:failure.path,reason:'provider completion missing after reconciliation failure'});
   }
-  // Every successful native review requires its own extraction record.
+  // Every successful native review requires its own Normalize record.
   for(const review of report.attempts.filter(a=>a.stage==='review' && a.run && a.outcome==='success')) {
     if(!report.attempts.some(e=>e.stage==='extraction' && e.run===review.run && e.reviewer_id===review.reviewer_id && e.attempt===review.attempt)) report.gaps.push({path:review.path,reason:'extraction record missing for successful native review'});
   }

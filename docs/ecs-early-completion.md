@@ -1,6 +1,6 @@
 # Native ECS early completion
 
-Review, extraction and grouping retain `ecs:runTask.sync` for launch, prestart
+Review, normalization and consolidation retain `ecs:runTask.sync` for launch, prestart
 reconciliation, branch catches and best-effort cancellation until completion.
 The root host receives `Task.Token` in a separate environment override. After
 the native session finishes, root verifies whole native UID termination,
@@ -75,7 +75,7 @@ CloudWatch workflow execution-data logging is not enabled by this change.
 
 Retained workflow history uses the existing timestamp/type/state allowlist.
 Provider reconciliation screens the token override and copies in reasons before
-building evidence; extraction failure evidence applies the same screening.
+building evidence; normalization failure evidence applies the same screening.
 Malformed causes naming the token/capability are withheld. Root/broker errors,
 reports, GitHub output and STOPPED records never include tokens or capabilities.
 Broker invocation payloads are sensitive trusted traffic and must not be logged.

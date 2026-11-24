@@ -89,8 +89,8 @@ func TestWebhookAdmissionSequence(t *testing.T) {
 		{ID: "second", Label: "Second", Provider: "codex", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-sol", Reasoning: "medium"}}},
 	}
 
-	settings.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
-	settings.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
+	settings.Normalize = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	settings.Consolidate = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
 	document := reviewsettings.Document{Revision: 8, Defaults: settings, Repositories: map[string]reviewsettings.Override{}}
 	data, err := json.Marshal(document)
 	if err != nil {
@@ -180,10 +180,10 @@ func TestWebhookAdmissionSequence(t *testing.T) {
 			if input.Deployment == nil {
 				t.Fatal("execution input lost deployment configuration")
 			}
-			if input.Settings == nil || input.Settings.Revision != document.Revision || input.Settings.RepositoryID != 42 || !reflect.DeepEqual(input.Settings.Settings.Instances, document.Defaults.Instances) || input.Settings.Settings.NormalizationSelection() != document.Defaults.NormalizationSelection() {
+			if input.Settings == nil || input.Settings.Revision != document.Revision || input.Settings.RepositoryID != 42 || !reflect.DeepEqual(input.Settings.Settings.Instances, document.Defaults.Instances) || input.Settings.Settings.NormalizeSelection() != document.Defaults.NormalizeSelection() {
 				t.Fatalf("execution input did not freeze configured reviewers/models/revision: %+v", input.Settings)
 			}
-			if input.Settings.Settings.NormalizationSelection() != *settings.Normalization || input.Settings.Settings.CombinationSelection() != *settings.Combination {
+			if input.Settings.Settings.NormalizeSelection() != *settings.Normalize || input.Settings.Settings.ConsolidateSelection() != *settings.Consolidate {
 				t.Fatal("admitted input lost independent stage selections")
 			}
 			if len(input.Providers) != 2 {

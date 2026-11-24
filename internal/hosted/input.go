@@ -235,7 +235,7 @@ func branchResultBytes(p cloudstage.ProviderWork) int {
 		Provider:          p.Provider,
 		ProviderAttemptID: p.ProviderAttemptID,
 		Reconciliation:    "unreconciled",
-		Extraction:        manifests.ExtractionSkippedNativeFailure,
+		Normalization:     manifests.NormalizationSkippedNativeFailure,
 		ReportError:       name,
 		UnreconciledError: name,
 	})

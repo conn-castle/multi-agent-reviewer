@@ -39,7 +39,7 @@ type StartOptions struct {
 	UsageLimitFixture bool
 	// ResumeCanary starts the deployment's resume-canary workflow on its one
 	// configured repository: live preparation, Checks, recovery and
-	// publication, with fixture reviewers whose Codex review and extractions
+	// publication, with fixture reviewers whose Codex review and normalization results
 	// hit an injected usage limit on the original attempt only.
 	ResumeCanary bool
 	// ExpectUnreconciledFailure injects an uncommitted Grok branch. The
@@ -56,7 +56,7 @@ type Started struct {
 	ARN                    string
 	RunID                  string
 	Bucket                 string
-	NormalizationAttemptID string
+	ConsolidationAttemptID string
 	Providers              []cloudstage.ProviderWork
 	// Fixture reports injected provider outcomes, including a resume canary's.
 	Fixture bool
@@ -75,7 +75,7 @@ type ExecutionInput struct {
 	Repository             string                         `json:"repository"`
 	PullNumber             int                            `json:"pull_number"`
 	Bucket                 string                         `json:"bucket"`
-	NormalizationAttemptID string                         `json:"normalization_attempt_id"`
+	ConsolidationAttemptID string                         `json:"normalization_attempt_id"`
 	Providers              []cloudstage.ProviderWork      `json:"providers"`
 }
 
@@ -176,7 +176,7 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 		ARN:                    arn,
 		RunID:                  input.RunID,
 		Bucket:                 input.Bucket,
-		NormalizationAttemptID: input.NormalizationAttemptID,
+		ConsolidationAttemptID: input.ConsolidationAttemptID,
 		Providers:              input.Providers,
 		Fixture:                opts.Fixture || opts.ResumeCanary,
 	}, nil
@@ -296,7 +296,7 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 		Repository:             opts.Repository,
 		PullNumber:             opts.PullNumber,
 		Bucket:                 opts.Bucket,
-		NormalizationAttemptID: normAttempt,
+		ConsolidationAttemptID: normAttempt,
 		Providers:              work,
 	}, nil
 }

@@ -14,10 +14,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
@@ -42,7 +42,7 @@ func TestLateFailureDoesNotTouchLatestRecovery(t *testing.T) {
 	latest := executionARN + "-recovery"
 	next := h.input
 	next.Recovery = &cloudstage.RecoveryReference{Generation: 2}
-	next.NormalizationAttemptID = "newnormal0000001"
+	next.ConsolidationAttemptID = "newnormal0000001"
 	raw, _ := json.Marshal(next)
 	api := &generationExecutions{latest: latest, old: aws.ToString(h.execution.description.Input), new: string(raw)}
 	h.r.SFN = api
@@ -101,7 +101,7 @@ func TestPublicationReadbackOverridesFailedHistory(t *testing.T) {
 	}
 }
 func TestPublishedMarkerRequiresSubmittedExactIdentity(t *testing.T) {
-	marker := finalize.MarkerLine(runID)
+	marker := publish.MarkerLine(runID)
 	head := strings.Repeat("a", 40)
 	appReview := func(id int64) string {
 		return fmt.Sprintf(`{"id":%d,"body":%q,"state":"COMMENTED","submitted_at":"2026-09-26T12:00:00Z","commit_id":%q,"user":{"login":"mar[bot]"}}`, id, marker, head)
@@ -191,8 +191,8 @@ func TestOrdinarySuccessDoesNotRequestRecoveryEligibility(t *testing.T) {
 	h.prepared()
 	h.provider(0, "success")
 	h.provider(1, "success")
-	h.extraction(0, nil)
-	h.extraction(1, nil)
+	h.normalization(0, nil)
+	h.normalization(1, nil)
 	h.normalized("success")
 	h.execution.description.Status = types.ExecutionStatusSucceeded
 	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
@@ -221,7 +221,7 @@ func TestRecoveryUsesDistinctCheckAndPreservesFailureHistory(t *testing.T) {
 	oldSummary := first.Output.Summary
 	next := h.input
 	next.Recovery = &cloudstage.RecoveryReference{Generation: 1}
-	next.NormalizationAttemptID = "newnormal0000001"
+	next.ConsolidationAttemptID = "newnormal0000001"
 	raw, _ := json.Marshal(next)
 	h.execution.description.Input = aws.String(string(raw))
 	h.execution.description.Status = types.ExecutionStatusRunning
@@ -316,7 +316,7 @@ func TestDescribedNativeFailureShowsCauseWithoutResume(t *testing.T) {
 		return false, nil
 	}
 	check := h.report(t)
-	if check.Conclusion != "failure" || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, "  Diagnostic: "+normalize.LiteralMarkdown(cause)+"\n") || strings.Contains(check.Output.Summary, "\n# Success") || strings.Contains(check.Output.Summary, "\n- retry") {
+	if check.Conclusion != "failure" || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, "  Diagnostic: "+findings.LiteralMarkdown(cause)+"\n") || strings.Contains(check.Output.Summary, "\n# Success") || strings.Contains(check.Output.Summary, "\n- retry") {
 		t.Fatalf("check=%+v", check)
 	}
 }

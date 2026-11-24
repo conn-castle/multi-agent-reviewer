@@ -37,11 +37,11 @@ func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
 		}
 	}
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.ArtifactTransfer, "credential-store", "Credential removal could not be confirmed; retry disconnect before reconnecting", artifacts.ServiceFailure(ctx, "CredentialStore", "Disconnect", req.Provider, err))
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.ArtifactTransfer, "credential-store", "Credential removal could not be confirmed; retry disconnect before reconnecting", artifacts.ServiceFailure(ctx, "CredentialStore", "Disconnect", req.Provider, err))
 	}
 	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, err
 	}
 	handoff, err := authhandoff.New(ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), authhandoff.Binding{Provider: req.Provider, AttemptID: req.AttemptID, HandoffID: req.HandoffID, CheckpointParameter: req.CheckpointParameter, ResultParameter: req.ResultParameter})
 	if err == nil {
@@ -49,7 +49,7 @@ func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
 		err = handoff.PublishDisconnected(ctx)
 	}
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, err
 	}
 	return Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: "success"}, nil
 }

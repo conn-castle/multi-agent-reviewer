@@ -50,7 +50,7 @@ type settingsRow struct {
 	DefaultProvider                         string
 	AgentChoices                            []string
 	ID, Name                                string
-	Inherited, Enabled, Synthesis           bool
+	Inherited, Enabled, StageAgent          bool
 	Model, Reasoning                        string
 	ReviewIntensity, DefaultReviewIntensity string
 	DefaultModel, DefaultReasoning          string
@@ -447,7 +447,7 @@ func (h Handler) saveEdits(ctx context.Context, w http.ResponseWriter, r *http.R
 		for i := range v.Rows {
 			row := &v.Rows[i]
 			row.Inherited = v.ReviewersInherited
-			if row.Synthesis {
+			if row.StageAgent {
 				row.Inherited = updated.ExplicitAgentSelection(strings.TrimPrefix(row.ID, "_")).Empty()
 			}
 		}
@@ -473,13 +473,13 @@ func (h Handler) saveEdits(ctx context.Context, w http.ResponseWriter, r *http.R
 		} else {
 			doc.Defaults.Instances = updated.Instances
 			doc.Defaults.AutomaticFollowups = updated.AutomaticFollowups
-			if updated.NormalizationFields != nil {
-				f := updated.NormalizationFields
-				doc.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: *f.Agent, Selection: reviewsettings.Selection{Model: *f.Model, Reasoning: *f.Reasoning}}
+			if updated.NormalizeFields != nil {
+				f := updated.NormalizeFields
+				doc.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: *f.Agent, Selection: reviewsettings.Selection{Model: *f.Model, Reasoning: *f.Reasoning}}
 			}
-			if updated.CombinationFields != nil {
-				f := updated.CombinationFields
-				doc.Defaults.Combination = &reviewsettings.AgentSelection{Agent: *f.Agent, Selection: reviewsettings.Selection{Model: *f.Model, Reasoning: *f.Reasoning}}
+			if updated.ConsolidateFields != nil {
+				f := updated.ConsolidateFields
+				doc.Defaults.Consolidate = &reviewsettings.AgentSelection{Agent: *f.Agent, Selection: reviewsettings.Selection{Model: *f.Model, Reasoning: *f.Reasoning}}
 			}
 		}
 		if err = h.Settings.Save(ctx, *doc, revision); err == nil {
@@ -545,7 +545,7 @@ func fillRowChoices(v *settingsView) {
 		fixedEffort := ""
 		if row.Provider == "antigravity" {
 			fixedEffort = reviewsettings.AntigravityModelEffort(row.Model)
-			if row.Synthesis {
+			if row.StageAgent {
 				fixedEffort = (reviewsettings.AgentSelection{Agent: row.Provider, Selection: reviewsettings.Selection{Model: row.Model}}).FixedEffort()
 			}
 		}
@@ -564,11 +564,11 @@ func fillRowChoices(v *settingsView) {
 		row.ModelChoices = choicesWithSaved(choices.Models, selectedModel, row.DefaultModel)
 		row.EffortChoices = choicesWithSaved(choices.Efforts, selectedEffort, row.DefaultReasoning)
 		row.ModelChoice, row.DefaultModelChoice = catalogChoice(row.ModelChoices, row.Model), catalogChoice(row.ModelChoices, row.DefaultModel)
-		if row.Synthesis && row.Model == "" {
+		if row.StageAgent && row.Model == "" {
 			row.ModelChoice = ""
 		}
 		row.EffortChoice, row.DefaultEffortChoice = catalogChoice(row.EffortChoices, row.Reasoning), catalogChoice(row.EffortChoices, row.DefaultReasoning)
-		if i < len(v.Rows) && !row.Synthesis && row.Enabled {
+		if i < len(v.Rows) && !row.StageAgent && row.Enabled {
 			v.EnabledCount++
 		}
 	}

@@ -28,8 +28,8 @@ type oldSettings struct {
 
 type oldSettingsContents struct {
 	reviewsettings.Settings
-	Reviewers map[string]reviewsettings.Reviewer `json:"reviewers,omitempty"`
-	Synthesis *reviewsettings.Selection          `json:"synthesis"`
+	Reviewers       map[string]reviewsettings.Reviewer `json:"reviewers,omitempty"`
+	LegacySelection *reviewsettings.Selection          `json:"synthesis"`
 }
 
 func (s *oldSettings) snapshot() *reviewsettings.Snapshot {
@@ -120,7 +120,7 @@ func decodeOldRun(body []byte, run string) (prepare.Manifest, map[string]string,
 			prepare.Manifest
 			Settings *oldSettings `json:"settings"`
 		}
-		if manifests.DecodeJSON(body, &v2) != nil || v2.Settings == nil || v2.Settings.Settings.Synthesis == nil {
+		if manifests.DecodeJSON(body, &v2) != nil || v2.Settings == nil || v2.Settings.Settings.LegacySelection == nil {
 			return prepare.Manifest{}, nil, invalid
 		}
 		old.Manifest, old.Settings = v2.Manifest, v2.Settings
@@ -147,7 +147,7 @@ func decodeOldRun(body []byte, run string) (prepare.Manifest, map[string]string,
 	var settingsRoster map[string]rosterEntry
 	if old.Settings != nil {
 		settingsFields := fields(fields(raw["settings"])["settings"])
-		if v1 && old.Settings.Settings.Synthesis == nil ||
+		if v1 && old.Settings.Settings.LegacySelection == nil ||
 			(!v1 || hasMember(raw, "selected_reviewers")) && !hasMember(settingsFields, "reviewer_instances") {
 			return prepare.Manifest{}, nil, invalid
 		}
@@ -201,7 +201,7 @@ func decodeStoredInput(body []byte, generation int64) (cloudstage.PrepareRequest
 	}
 	raw := fields(body)
 	settingsFields := fields(fields(raw["settings"])["settings"])
-	// Only the older settings shapes have synthesis, so a broken current
+	// Only the older settings shapes have the legacy settings field, so a broken current
 	// settings snapshot stays invalid.
 	if !hasMember(settingsFields, "synthesis") || !hasMember(settingsFields, "reviewer_instances") ||
 		hasMember(raw, "admission", "stored_input", "lifecycle_epoch") ||
@@ -212,14 +212,14 @@ func decodeStoredInput(body []byte, generation int64) (cloudstage.PrepareRequest
 		cloudstage.PrepareRequest
 		Settings *oldSettings `json:"settings"`
 	}
-	if manifests.DecodeJSON(body, &old) != nil || old.Settings == nil || old.Settings.Settings.Synthesis == nil ||
+	if manifests.DecodeJSON(body, &old) != nil || old.Settings == nil || old.Settings.Settings.LegacySelection == nil ||
 		!present(raw, "automatic") {
 		return input, nil, false
 	}
 	input = old.PrepareRequest
 	_, _, repoErr := prepare.ParseRepository(input.Repository)
 	if repoErr != nil || input.PullNumber < 1 || !artifacts.ValidID(input.RunID) ||
-		!artifacts.ValidID(input.NormalizationAttemptID) || !artifacts.ValidBucket(input.Bucket) ||
+		!artifacts.ValidID(input.ConsolidationAttemptID) || !artifacts.ValidBucket(input.Bucket) ||
 		len(input.Providers) == 0 {
 		return input, nil, false
 	}
@@ -264,7 +264,7 @@ func validOldResume(input cloudstage.PrepareRequest, generation int64) bool {
 		return fmt.Sprintf("%x", sum[:8])
 	}
 	if input.Deployment == nil || input.Recovery == nil || input.Recovery.RequestedBy <= 0 ||
-		input.NormalizationAttemptID != attemptID("normalization") {
+		input.ConsolidationAttemptID != attemptID("normalization") {
 		return false
 	}
 	for _, work := range input.Providers {

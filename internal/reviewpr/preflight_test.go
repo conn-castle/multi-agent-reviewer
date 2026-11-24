@@ -69,7 +69,7 @@ func TestRunPreflightFailuresNameTheirCauseBeforeAnyRunState(t *testing.T) {
 		},
 		"schemas missing": {
 			root:   func(t *testing.T, root string) { _ = os.RemoveAll(filepath.Join(root, "schemas")) },
-			detail: "normalized review schema is missing",
+			detail: "consolidated review schema is missing",
 			reason: "schemas_unavailable",
 		},
 		"database not configured": {

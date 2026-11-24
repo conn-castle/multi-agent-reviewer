@@ -58,7 +58,7 @@ func (p *admissionProgress) Admit(_ context.Context, r reviewprogress.Request) (
 	return p.saved, p.err
 }
 func admissionRequest() PrepareRequest {
-	return PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", NormalizationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}}
+	return PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}}
 }
 
 func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {

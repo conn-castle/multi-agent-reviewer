@@ -15,12 +15,12 @@ func finishedRun(h *harness) {
 	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
 }
 
-func TestCurrentRunsStillRequireExtraction(t *testing.T) {
+func TestCurrentRunsStillRequireNormalization(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		setup func(*harness)
 	}{
-		{"v7 success without extraction", func(h *harness) { h.normalized("success") }},
+		{"v7 success without normalization", func(h *harness) { h.normalized("success") }},
 		{"no normalization record", func(*harness) {}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -28,8 +28,8 @@ func TestCurrentRunsStillRequireExtraction(t *testing.T) {
 			finishedRun(h)
 			tc.setup(h)
 			c := h.report(t)
-			if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**codex extraction:** failed to record a completion outcome") {
-				t.Fatalf("missing extraction was hidden:\n%+v", c)
+			if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**codex Normalize:** failed to record a completion outcome") {
+				t.Fatalf("missing Normalize was hidden:\n%+v", c)
 			}
 		})
 	}

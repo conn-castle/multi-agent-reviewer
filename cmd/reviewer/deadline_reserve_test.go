@@ -159,7 +159,7 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 	}
 	review := cloudstage.ReviewRequest{RunID: reserveRun, Bucket: reserveBucket, Provider: "codex", ProviderAttemptID: reserveAttempt}
 	prep := cloudstage.PrepareRequest{RunID: reserveRun, Repository: "acme/widget", PullNumber: 1, Bucket: reserveBucket,
-		NormalizationAttemptID: reserveNorm, Providers: []cloudstage.ProviderWork{{Provider: review.Provider, ProviderAttemptID: reserveAttempt}}}
+		ConsolidationAttemptID: reserveNorm, Providers: []cloudstage.ProviderWork{{Provider: review.Provider, ProviderAttemptID: reserveAttempt}}}
 	if _, err := cloudstage.FixturePrepare(t.Context(), reserveJSON(t, prep), cloudstage.Host{Store: store, PrepareRoot: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
@@ -170,8 +170,8 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 		if _, err := cloudstage.Review(t.Context(), reserveJSON(t, review), cloudstage.Host{Store: store}); err != nil {
 			t.Fatal(err)
 		}
-		request = cloudstage.ExtractRequest{RunID: reserveRun, Bucket: reserveBucket, Provider: review.Provider, ProviderAttemptID: reserveAttempt, NormalizationAttemptID: reserveNorm}
-		resultPath = manifests.ExtractionAttemptPath(review.Provider, reserveNorm)
+		request = cloudstage.NormalizeRequest{RunID: reserveRun, Bucket: reserveBucket, Provider: review.Provider, ProviderAttemptID: reserveAttempt, ConsolidationAttemptID: reserveNorm}
+		resultPath = manifests.NormalizationAttemptPath(review.Provider, reserveNorm)
 	} else {
 		// The fixture preparation uses a single commit. The native review
 		// adapter requires a distinct base even for this offline stub.

@@ -16,17 +16,17 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // No mocked implementations: real git/gh, provider containers and native tools,
-// native normalization, SDK/S3 emulator, finalizer, PostgreSQL, and GitHub.
+// native consolidation, SDK/S3 emulator, Publish task, PostgreSQL, and GitHub.
 // This WRITES a review to an explicitly designated private qualification PR.
 func TestNativeEndToEndQualification(t *testing.T) {
 	if os.Getenv("MAR_NATIVE_E2E") != "1" {
@@ -126,23 +126,23 @@ func TestNativeEndToEndQualification(t *testing.T) {
 		if a.Manifest.Model != want.Model || a.Manifest.Reasoning != want.Reasoning {
 			t.Errorf("%s did not use configured selection", a.Provider)
 		}
-		ext := a.Extraction.Manifest
-		if a.ExtractionStatus != manifests.ExtractionRecorded || ext.Agent != snapshot.Settings.NormalizationSelection().Agent || ext.Model != snapshot.Settings.NormalizationSelection().Model || ext.Reasoning != snapshot.Settings.NormalizationSelection().Reasoning {
-			t.Errorf("%s extraction=%s did not record the configured normalizer selection: %v", a.Provider, a.ExtractionStatus, a.Extraction.Err)
+		ext := a.Normalization.Manifest
+		if a.NormalizationStatus != manifests.NormalizationRecorded || ext.Agent != snapshot.Settings.NormalizeSelection().Agent || ext.Model != snapshot.Settings.NormalizeSelection().Model || ext.Reasoning != snapshot.Settings.NormalizeSelection().Reasoning {
+			t.Errorf("%s Normalize=%s did not record the configured normalizer selection: %v", a.Provider, a.NormalizationStatus, a.Normalization.Err)
 		}
 	}
-	if result.Normalization == nil || result.Normalization.Manifest.Outcome != "success" {
+	if result.Consolidation == nil || result.Consolidation.Manifest.Outcome != "success" {
 		t.Fatal("normalization incomplete")
 	}
-	if result.Normalization.Manifest.Agent != snapshot.Settings.CombinationSelection().Agent || result.Normalization.Manifest.Model != snapshot.Settings.CombinationSelection().Model || result.Normalization.Manifest.Reasoning != snapshot.Settings.CombinationSelection().Reasoning {
+	if result.Consolidation.Manifest.Agent != snapshot.Settings.ConsolidateSelection().Agent || result.Consolidation.Manifest.Model != snapshot.Settings.ConsolidateSelection().Model || result.Consolidation.Manifest.Reasoning != snapshot.Settings.ConsolidateSelection().Reasoning {
 		t.Fatal("normalizer did not use configured selection")
 	}
-	if result.Finalization == nil || result.Finalization.Publication == nil || result.Finalization.Rendered == nil {
+	if result.Publish == nil || result.Publish.Publication == nil || result.Publish.Rendered == nil {
 		t.Fatal("publication missing")
 	}
-	pub := result.Finalization.Publication
+	pub := result.Publish.Publication
 	raceFound, paginationFound := false, false
-	for _, c := range result.Finalization.Rendered.Comments {
+	for _, c := range result.Publish.Rendered.Comments {
 		text := strings.ToLower(c.Body)
 		if c.Path == "internal/users/users.go" && (strings.Contains(text, "concurren") || strings.Contains(text, "race")) {
 			raceFound = true
@@ -166,9 +166,9 @@ func TestNativeEndToEndQualification(t *testing.T) {
 	if err != nil || stored == nil || stored.ReviewID != pub.ReviewID {
 		t.Fatal("published review not recorded in PostgreSQL")
 	}
-	publisher := finalize.NewGitHubPublisher(githubcli.Run)
+	publisher := publish.NewGitHubPublisher(githubcli.Run)
 	parts := strings.Split(repo, "/")
-	found, err := publisher.FindMarker(ctx, parts[0], parts[1], pr, finalize.MarkerLine(result.RunID))
+	found, err := publisher.FindMarker(ctx, parts[0], parts[1], pr, publish.MarkerLine(result.RunID))
 	if err != nil || found == nil || found.ReviewID != pub.ReviewID {
 		t.Fatal("GitHub publication readback failed")
 	}
@@ -182,7 +182,7 @@ func TestNativeEndToEndQualification(t *testing.T) {
 		Body   string
 		Commit string `json:"commit_id"`
 	}
-	if json.Unmarshal(raw, &review) != nil || review.Body != result.Finalization.Rendered.Body || review.Commit != pub.Commit {
+	if json.Unmarshal(raw, &review) != nil || review.Body != result.Publish.Rendered.Body || review.Commit != pub.Commit {
 		t.Fatal("GitHub changed or lost the review body/commit")
 	}
 	_, raw, err = hub.SlurpPages(ctx, path+"/comments")
@@ -201,7 +201,7 @@ func TestNativeEndToEndQualification(t *testing.T) {
 		t.Fatal("invalid GitHub comment readback")
 	}
 	// GitHub can return a different order; compare exact bodies and locations.
-	want := result.Finalization.Rendered.Comments
+	want := result.Publish.Rendered.Comments
 	seen := make([]bool, len(want))
 	count := 0
 	for _, page := range pages {

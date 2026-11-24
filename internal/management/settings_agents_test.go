@@ -32,17 +32,17 @@ func TestStageProviderSwitchRequiresExplicitCatalogModelChoiceThroughHTTP(t *tes
 					previous := reviewsettings.AgentSelection{Agent: tc.previousAgent, Selection: reviewsettings.Selection{Model: tc.previousModel, Reasoning: "low"}}
 					if scope == "installation" {
 						if stage == "_normalization" {
-							store.doc.Defaults.Normalization = &previous
+							store.doc.Defaults.Normalize = &previous
 						} else {
-							store.doc.Defaults.Combination = &previous
+							store.doc.Defaults.Consolidate = &previous
 						}
 					} else {
 						fields := &reviewsettings.AgentSelectionOverride{Agent: &previous.Agent, Model: &previous.Model, Reasoning: &previous.Reasoning}
 						override := reviewsettings.Override{Name: "acme/widget"}
 						if stage == "_normalization" {
-							override.NormalizationFields = fields
+							override.NormalizeFields = fields
 						} else {
-							override.CombinationFields = fields
+							override.ConsolidateFields = fields
 						}
 						store.doc.Repositories["42"] = override
 					}
@@ -96,9 +96,9 @@ func TestStageProviderSwitchRequiresExplicitCatalogModelChoiceThroughHTTP(t *tes
 					if wantModel == customChoice {
 						wantModel = tc.custom
 					}
-					selected, sibling, oldSibling := after.Settings.NormalizationSelection(), after.Settings.CombinationSelection(), before.Settings.CombinationSelection()
+					selected, sibling, oldSibling := after.Settings.NormalizeSelection(), after.Settings.ConsolidateSelection(), before.Settings.ConsolidateSelection()
 					if stage == "_combination" {
-						selected, sibling, oldSibling = after.Settings.CombinationSelection(), after.Settings.NormalizationSelection(), before.Settings.NormalizationSelection()
+						selected, sibling, oldSibling = after.Settings.ConsolidateSelection(), after.Settings.NormalizeSelection(), before.Settings.NormalizeSelection()
 					}
 					if selected.Agent != tc.nextAgent || selected.Model != wantModel || selected.Reasoning != "low" || sibling != oldSibling || !reflect.DeepEqual(after.Settings.ReviewerInstances(), before.Settings.ReviewerInstances()) || after.Settings.FollowupLimit() != before.Settings.FollowupLimit() {
 						t.Fatalf("selection or sibling blocks changed unexpectedly: %+v", after.Settings)
@@ -114,9 +114,9 @@ func TestOverrideRemovalWithIndependentStageSettings(t *testing.T) {
 		t.Run(map[bool]string{true: "accessible", false: "inaccessible"}[accessible], func(t *testing.T) {
 			f := newFixture(t)
 			doc := reviewsettings.Empty()
-			doc.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
+			doc.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
 			model := "repository-model"
-			doc.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", CombinationFields: &reviewsettings.AgentSelectionOverride{Model: &model}}
+			doc.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ConsolidateFields: &reviewsettings.AgentSelectionOverride{Model: &model}}
 			store := &settingsMemory{doc: doc}
 			f.h.Settings = store
 			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
@@ -146,7 +146,7 @@ func TestOverrideRemovalWithIndependentStageSettings(t *testing.T) {
 			if _, exists := store.doc.Repositories["42"]; exists || store.doc.Revision != 1 {
 				t.Fatalf("override was not removed: %+v", store.doc)
 			}
-			if store.doc.Defaults.NormalizationSelection().Agent != "claude" {
+			if store.doc.Defaults.NormalizeSelection().Agent != "claude" {
 				t.Fatal("removal changed installation stage defaults")
 			}
 		})
@@ -196,9 +196,9 @@ func TestAntigravityStageHTTPRejectsIgnoredEffortAndDerivesVariantTier(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			selected := resolved.Settings.NormalizationSelection()
-			if selected.Agent != "antigravity" || selected.Model != tc.model || selected.Reasoning != "high" || resolved.Settings.CombinationSelection().Agent != "codex" {
-				t.Fatalf("saved variant changed or affected combination: %+v", resolved.Settings)
+			selected := resolved.Settings.NormalizeSelection()
+			if selected.Agent != "antigravity" || selected.Model != tc.model || selected.Reasoning != "high" || resolved.Settings.ConsolidateSelection().Agent != "codex" {
+				t.Fatalf("saved variant changed or affected Consolidate: %+v", resolved.Settings)
 			}
 		})
 	}
@@ -234,7 +234,7 @@ func TestSeparateStageSettingsSaveAndReloadThroughHTTP(t *testing.T) {
 	if response.Code != 303 {
 		t.Fatalf("separate settings not saved: %d %s", response.Code, response.Body.String())
 	}
-	n, c := store.doc.Defaults.NormalizationSelection(), store.doc.Defaults.CombinationSelection()
+	n, c := store.doc.Defaults.NormalizeSelection(), store.doc.Defaults.ConsolidateSelection()
 	if n.Agent != "claude" || n.Model != "claude-haiku-5-5" || n.Reasoning != "medium" || c.Agent != "codex" || c.Model != "gpt-6-luna" || c.Reasoning != "high" {
 		t.Fatalf("saved selections differ: %+v %+v", n, c)
 	}
@@ -259,7 +259,7 @@ func TestSeparateStageSettingsSaveAndReloadThroughHTTP(t *testing.T) {
 		t.Fatalf("stage reasoning override not saved: %d %s", response.Code, response.Body.String())
 	}
 	snapshot, err := store.doc.Resolve(42)
-	if err != nil || snapshot.Settings.NormalizationSelection() != n || snapshot.Settings.CombinationSelection().Reasoning != "xhigh" || store.doc.Defaults.CombinationSelection() != c {
+	if err != nil || snapshot.Settings.NormalizeSelection() != n || snapshot.Settings.ConsolidateSelection().Reasoning != "xhigh" || store.doc.Defaults.ConsolidateSelection() != c {
 		t.Fatalf("stage override changed the wrong scope: %+v %v", snapshot, err)
 	}
 

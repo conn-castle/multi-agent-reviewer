@@ -758,7 +758,7 @@ test('no-JavaScript resets reach the server even when a form field is invalid', 
     for (const [name, resetKey, resetValue] of [
       ['Reset follow-ups to installation', 'reset_field', 'followups'],
       ['Reset reviewer list to installation', 'reset_list', 'on'],
-      ['Reset Normalization settings to installation', 'reset_field', '_normalization'],
+      ['Reset Normalize settings to installation', 'reset_field', '_normalization'],
     ]) {
       await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
       if (resetValue === '_normalization') {
@@ -808,7 +808,7 @@ for (const dirty of [false, true]) {
   });
 }
 
-test('normalization agent choices and submitted settings stay independent of combination', async ({ page }) => {
+test('Normalize agent choices and submitted settings stay independent of Consolidate', async ({ page }) => {
   const errors=[];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${baseURL}/settings`);
@@ -836,7 +836,7 @@ test('normalization agent choices and submitted settings stay independent of com
 });
 
 
-test('Antigravity stage variants determine effort without changing the combination agent', async ({ page }) => {
+test('Antigravity stage variants determine effort without changing the Consolidate agent', async ({ page }) => {
   await page.goto(`${baseURL}/settings`);
   await page.locator('#_normalization_agent').selectOption('antigravity');
   await page.locator('#_normalization_model').selectOption('__custom__');
@@ -917,7 +917,7 @@ for (const stage of ['_normalization', '_combination']) {
     await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
     await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('private-claude-model');
     await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('max');
-    await page.getByRole('button',{name:`Reset ${stage==='_normalization'?'Normalization':'Combination'} settings to installation`,exact:true}).click();
+    await page.getByRole('button',{name:`Reset ${stage==='_normalization'?'Normalize':'Consolidate'} settings to installation`,exact:true}).click();
     await expect(page.locator(`#${stage}_agent`)).toHaveValue('codex');
     await expect(page.locator(`#${stage}_model`)).toHaveValue('gpt-5.6-luna');
     await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('low');
@@ -1107,7 +1107,7 @@ test('inherited independent stage blocks restore saved defaults', async ({ page 
   await page.locator('#_normalization_agent').selectOption('codex');
   await expect(page.locator('#_normalization_model')).toHaveValue('');
   await page.locator('#_normalization_model').selectOption('gpt-6.1-sol');
-  await page.getByRole('button', { name: 'Reset Normalization settings to installation', exact: true }).click();
+  await page.getByRole('button', { name: 'Reset Normalize settings to installation', exact: true }).click();
   await expect(page.locator('#_normalization_agent')).toHaveValue('claude');
   await expect(page.locator('#_normalization_model')).toHaveValue('sonnet');
   await expect(page.locator('#_normalization_reasoning')).toHaveValue('high');
@@ -1213,7 +1213,7 @@ test('model refresh updates detached custom reviewer cards before inheritance re
   expect(errors).toEqual([]);
 });
 
-test('model refresh retains the synthesis model placeholder without adding one to efforts', async ({ page }) => {
+test('model refresh retains the stage model placeholder without adding one to efforts', async ({ page }) => {
   await page.route('**/settings/models/refresh', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ providers: [
     { provider: 'codex', models: ['gpt-catalog-new'], efforts: ['low', 'high'], updated: 1800000100, refreshing: false, message: 'Refreshed' },
   ] }) }));

@@ -125,7 +125,7 @@ func brokerFixture(t *testing.T) (Broker, Request, *services, *memory, []byte) {
 	}
 	body, _ := json.Marshal(run)
 	store.objects["runs/abcdefghijklmnop/run-manifest.json"] = body
-	input := cloudstage.PrepareRequest{RunID: run.RunID, Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 1, NormalizationAttemptID: "normalization001", Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001", ProductOutcome: "usage_limit"}}}
+	input := cloudstage.PrepareRequest{RunID: run.RunID, Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 1, ConsolidationAttemptID: "normalization001", Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001", ProductOutcome: "usage_limit"}}}
 	raw, _ := json.Marshal(cloudstage.ReviewRequest{RunID: run.RunID, Bucket: input.Bucket, Provider: "codex", ProviderAttemptID: "codexattempt0001", Fixture: true, ProductOutcome: "usage_limit"})
 	if _, err := cloudstage.Review(ctx, raw, cloudstage.Host{Store: store}); err != nil {
 		t.Fatal(err)
@@ -255,7 +255,7 @@ func TestBrokerMatchesWorkflowFixtureOutcomeTransformations(t *testing.T) {
 				if mode == "review" {
 					raw, _ = json.Marshal(cloudstage.ReviewRequest{RunID: input.RunID, Bucket: input.Bucket, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, Fixture: true, ProductOutcome: tc.actual})
 				} else {
-					raw, _ = json.Marshal(cloudstage.ExtractRequest{RunID: input.RunID, Bucket: input.Bucket, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: input.NormalizationAttemptID, Fixture: true, ProductOutcome: tc.actual})
+					raw, _ = json.Marshal(cloudstage.NormalizeRequest{RunID: input.RunID, Bucket: input.Bucket, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: input.ConsolidationAttemptID, Fixture: true, ProductOutcome: tc.actual})
 				}
 				api.task.Overrides.ContainerOverrides[0].Environment[1].Value = aws.String(string(raw))
 				var err error
@@ -296,7 +296,7 @@ func TestBrokerRejectsDuplicateOrOmittedNormalizeProviders(t *testing.T) {
 			case "unknown reviewer":
 				work[1].ReviewerID = "other-reviewer"
 			}
-			raw, _ := json.Marshal(cloudstage.NormalizeRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: input.PullNumber, NormalizationAttemptID: input.NormalizationAttemptID, Providers: work, Fixture: true})
+			raw, _ := json.Marshal(cloudstage.ConsolidateRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: input.PullNumber, ConsolidationAttemptID: input.ConsolidationAttemptID, Providers: work, Fixture: true})
 			api.task.Overrides.ContainerOverrides[0].Environment[1].Value = aws.String(string(raw))
 			d := b.Definitions[aws.ToString(api.task.TaskDefinitionArn)]
 			d.Stage = "normalize"
@@ -329,7 +329,7 @@ func TestBrokerHydratesNormalizeRequestOnce(t *testing.T) {
 	}
 	store.objects["runs/"+input.RunID+"/execution-input.json"] = body
 	n, sum := artifacts.HashBytes(body)
-	raw, _ := json.Marshal(cloudstage.NormalizeRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: input.PullNumber, NormalizationAttemptID: input.NormalizationAttemptID, StoredInput: &manifests.FixedObjectIdentity{SizeBytes: n, SHA256: sum}, Fixture: true})
+	raw, _ := json.Marshal(cloudstage.ConsolidateRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: input.PullNumber, ConsolidationAttemptID: input.ConsolidationAttemptID, StoredInput: &manifests.FixedObjectIdentity{SizeBytes: n, SHA256: sum}, Fixture: true})
 	var err error
 	req.ResultSHA256, err = cloudstage.CompletionResult(context.Background(), "normalize", raw, store)
 	if err != nil {

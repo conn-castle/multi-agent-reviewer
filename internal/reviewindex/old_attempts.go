@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -62,14 +62,14 @@ func validOldProvider(m manifests.ProviderAttempt) bool {
 	return m.NativeOutput == nil && validDiscard(m.Classification, m.DiscardedNativeOutput)
 }
 
-func decodeExtractionAttempt(body []byte, raw map[string]json.RawMessage) (manifests.ExtractionAttempt, bool, string) {
-	if m, err := manifests.DecodeExtractionAttempt(body); err == nil {
-		return m, false, version(body, "schema_version", manifests.ExtractionAttemptSchema)
+func decodeNormalizationAttempt(body []byte, raw map[string]json.RawMessage) (manifests.NormalizationAttempt, bool, string) {
+	if m, err := manifests.DecodeNormalizationAttempt(body); err == nil {
+		return m, false, version(body, "schema_version", manifests.NormalizationAttemptSchema)
 	}
-	if reason := version(body, "schema_version", manifests.ExtractionAttemptSchema); reason != "" {
-		return manifests.ExtractionAttempt{}, false, reason
+	if reason := version(body, "schema_version", manifests.NormalizationAttemptSchema); reason != "" {
+		return manifests.NormalizationAttempt{}, false, reason
 	}
-	var m manifests.ExtractionAttempt
+	var m manifests.NormalizationAttempt
 	// Older writers recorded a model with every selection or instruction, and
 	// an agent only alongside instruction v8. Anything else is the current shape.
 	if manifests.DecodeJSON(body, &m) != nil || m.Model == "" {
@@ -80,17 +80,17 @@ func decodeExtractionAttempt(body []byte, raw map[string]json.RawMessage) (manif
 		if !withoutAgent {
 			return m, false, invalid
 		}
-	} else if !oldExtractionInstruction(m.Instruction.Version) ||
+	} else if !oldNormalizeInstruction(m.Instruction.Version) ||
 		!withoutAgent && (m.Instruction.Version != "source-extraction.v8" || !reviewsettings.Known(m.Agent)) {
 		return m, false, invalid
 	}
-	if !validOldExtraction(m, raw) {
+	if !validOldNormalize(m, raw) {
 		return m, false, invalid
 	}
 	return m, withoutAgent, ""
 }
 
-func oldExtractionInstruction(version string) bool {
+func oldNormalizeInstruction(version string) bool {
 	switch version {
 	case "source-extraction.v5", "source-extraction.v6", "source-extraction.v7", "source-extraction.v8":
 		return true
@@ -98,8 +98,8 @@ func oldExtractionInstruction(version string) bool {
 	return false
 }
 
-func validOldExtraction(m manifests.ExtractionAttempt, raw map[string]json.RawMessage) bool {
-	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) || !artifacts.ValidID(m.NormalizationAttemptID) ||
+func validOldNormalize(m manifests.NormalizationAttempt, raw map[string]json.RawMessage) bool {
+	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) || !artifacts.ValidID(m.ConsolidationAttemptID) ||
 		!manifests.ValidReviewerKey(m.Provider, m.ReviewerID) ||
 		!validAttempt(m.Outcome, m.Classification, m.StartedAt, m.CompletedAt, m.ElapsedMS) || !safeFailure(m.Failure) ||
 		m.Reasoning == "" || strings.TrimSpace(m.Model) != m.Model || strings.TrimSpace(m.Reasoning) != m.Reasoning {
@@ -115,18 +115,18 @@ func validOldExtraction(m manifests.ExtractionAttempt, raw map[string]json.RawMe
 	}
 	if m.RecordedBy != "" {
 		if m.RecordedBy != "orchestration" || m.Outcome != "failed" || (m.Classification != string(reviewer.LaunchFailed) && m.Classification != string(reviewer.TimedOut)) ||
-			m.Instruction != nil || m.ExtractionOutput != nil || m.CallLog != nil || m.ExecutionEvidence != nil || m.DiscardedExtraction != nil ||
+			m.Instruction != nil || m.NormalizationOutput != nil || m.CallLog != nil || m.ExecutionEvidence != nil || m.DiscardedNormalization != nil ||
 			m.LaunchEvidence.SizeBytes > artifacts.MaxManifestBytes || !validPin(*m.LaunchEvidence,
-			manifests.ExtractionPath(m.ReviewerKey(), m.NormalizationAttemptID, manifests.ExtractionLaunchEvidenceName), 1) {
+			manifests.NormalizationPath(m.ReviewerKey(), m.ConsolidationAttemptID, manifests.NormalizationLaunchEvidenceName), 1) {
 			return false
 		}
 	}
-	if m.Instruction != nil && !validVersioned(m.Instruction, manifests.ExtractionInstructionName, m.Instruction.Version) ||
-		!validRetained(m.CallLog, manifests.ExtractionCallLogName) || !validRetained(m.ExtractionOutput, manifests.ExtractionOutputName) {
+	if m.Instruction != nil && !validVersioned(m.Instruction, manifests.NormalizationInstructionName, m.Instruction.Version) ||
+		!validRetained(m.CallLog, manifests.NormalizationCallLogName) || !validRetained(m.NormalizationOutput, manifests.NormalizationOutputName) {
 		return false
 	}
 	if e := m.ExecutionEvidence; e != nil {
-		prefix := manifests.ExtractionPath(m.ReviewerKey(), m.NormalizationAttemptID, "evidence/")
+		prefix := manifests.NormalizationPath(m.ReviewerKey(), m.ConsolidationAttemptID, "evidence/")
 		if artifacts.ValidRelativePath(e.Path) != nil || !strings.HasPrefix(e.Path, prefix) || !strings.HasSuffix(e.Path, "/index.json") ||
 			!present(fields(raw["execution_evidence"]), "complete") || containsNUL(e.Gap) || e.SizeBytes < 0 ||
 			e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1) ||
@@ -136,38 +136,38 @@ func validOldExtraction(m manifests.ExtractionAttempt, raw map[string]json.RawMe
 	}
 	if m.Outcome == "success" {
 		return m.Input != nil && m.Instruction != nil && m.CallLog != nil && m.ExecutionEvidence != nil &&
-			m.ExtractionOutput != nil && m.DiscardedExtraction == nil
+			m.NormalizationOutput != nil && m.DiscardedNormalization == nil
 	}
-	return m.ExtractionOutput == nil && validDiscard(m.Classification, m.DiscardedExtraction)
+	return m.NormalizationOutput == nil && validDiscard(m.Classification, m.DiscardedNormalization)
 }
 
 // Aggregate normalization v5 and v6 wrote the composed model input twice:
 // beside the result and inside the consumed-input descriptor.
-type aggregateNormalization struct {
-	manifests.NormalizationAttempt
+type aggregateConsolidation struct {
+	manifests.ConsolidationAttempt
 	ModelInput  *manifests.RetainedObject `json:"model_input,omitempty"`
 	DraftOutput *manifests.RetainedObject `json:"draft_output,omitempty"`
 	Input       *struct {
-		manifests.NormalizationInput
+		manifests.ConsolidationInput
 		ModelInput manifests.LinkedObject `json:"model_input"`
 	} `json:"input,omitempty"`
 }
 
-func decodeNormalizationAttempt(body []byte, raw map[string]json.RawMessage) (manifests.NormalizationAttempt, *aggregateNormalization, string) {
-	if m, err := manifests.DecodeNormalizationAttempt(body); err == nil {
-		return m, nil, version(body, "schema_version", manifests.NormalizationAttemptSchema)
+func decodeConsolidationAttempt(body []byte, raw map[string]json.RawMessage) (manifests.ConsolidationAttempt, *aggregateConsolidation, string) {
+	if m, err := manifests.DecodeConsolidationAttempt(body); err == nil {
+		return m, nil, version(body, "schema_version", manifests.ConsolidationAttemptSchema)
 	}
 
 	v5 := version(body, "schema_version", normalizationV5) == ""
 	v6 := version(body, "schema_version", normalizationV6) == ""
 	if v5 || v6 {
-		var old aggregateNormalization
+		var old aggregateConsolidation
 		if manifests.DecodeJSON(body, &old) != nil || hasMember(raw, "agent", "warnings") || v5 && hasMember(raw, "failure") {
-			return old.NormalizationAttempt, nil, invalid
+			return old.ConsolidationAttempt, nil, invalid
 		}
-		m := old.NormalizationAttempt
+		m := old.ConsolidationAttempt
 		if old.Input != nil {
-			m.Input = &old.Input.NormalizationInput
+			m.Input = &old.Input.ConsolidationInput
 			var providers []map[string]json.RawMessage
 			if json.Unmarshal(fields(raw["input"])["providers"], &providers) != nil {
 				return m, nil, invalid
@@ -182,16 +182,16 @@ func decodeNormalizationAttempt(body []byte, raw map[string]json.RawMessage) (ma
 		if v5 {
 			instruction = "normalization-instruction.v5"
 		}
-		if !validOldNormalization(m, instruction, &old) {
+		if !validOldConsolidate(m, instruction, &old) {
 			return m, nil, invalid
 		}
 		return m, &old, ""
 	}
 
-	if reason := version(body, "schema_version", manifests.NormalizationAttemptSchema); reason != "" {
-		return manifests.NormalizationAttempt{}, nil, reason
+	if reason := version(body, "schema_version", manifests.ConsolidationAttemptSchema); reason != "" {
+		return manifests.ConsolidationAttempt{}, nil, reason
 	}
-	var m manifests.NormalizationAttempt
+	var m manifests.ConsolidationAttempt
 	if manifests.DecodeJSON(body, &m) != nil {
 		return m, nil, invalid
 	}
@@ -217,45 +217,45 @@ func decodeNormalizationAttempt(body []byte, raw map[string]json.RawMessage) (ma
 	if m.Instruction != nil {
 		instruction = m.Instruction.Version
 	}
-	if !validOldNormalization(m, instruction, nil) {
+	if !validOldConsolidate(m, instruction, nil) {
 		return m, nil, invalid
 	}
 	return m, nil, ""
 }
 
-func oldGroupingInstruction(m *manifests.NormalizationAttempt) *manifests.VersionedObject {
-	if m.SchemaVersion != manifests.NormalizationAttemptSchema || m.Instruction == nil ||
-		m.Instruction.Version == normalize.GroupingInstructionVersion {
+func oldConsolidateInstruction(m *manifests.ConsolidationAttempt) *manifests.VersionedObject {
+	if m.SchemaVersion != manifests.ConsolidationAttemptSchema || m.Instruction == nil ||
+		m.Instruction.Version == findings.ConsolidationInstructionVersion {
 		return nil
 	}
 	return m.Instruction
 }
 
-func validOldNormalization(m manifests.NormalizationAttempt, instruction string, aggregate *aggregateNormalization) bool {
-	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.NormalizationAttemptID) ||
+func validOldConsolidate(m manifests.ConsolidationAttempt, instruction string, aggregate *aggregateConsolidation) bool {
+	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ConsolidationAttemptID) ||
 		strings.TrimSpace(m.Model) == "" || strings.TrimSpace(m.Reasoning) == "" || !safeFailure(m.Failure) ||
 		!validAttempt(m.Outcome, m.Classification, m.StartedAt, m.CompletedAt, m.ElapsedMS) ||
 		!validVersioned(m.Instruction, "instruction", instruction) ||
-		!validVersioned(m.OutputSchema, normalize.SchemaObjectName, normalize.SchemaVersion) ||
-		!validRetained(m.CallLog, normalize.CallLogFileName) || !validRetained(m.Warnings, manifests.NormalizationWarningsName) ||
-		!validRetained(m.NormalizedOutput, normalize.OutputFileName) ||
+		!validVersioned(m.OutputSchema, findings.SchemaObjectName, findings.SchemaVersion) ||
+		!validRetained(m.CallLog, findings.CallLogFileName) || !validRetained(m.Warnings, manifests.ConsolidationWarningsName) ||
+		!validRetained(m.ConsolidatedOutput, findings.OutputFileName) ||
 		m.RawModelOutputSHA256 != "" && !artifacts.ValidSHA256(m.RawModelOutputSHA256) {
 		return false
 	}
-	if m.Input != nil && !validOldNormalizationInput(m, aggregate == nil) {
+	if m.Input != nil && !validOldConsolidateInput(m, aggregate == nil) {
 		return false
 	}
 	if aggregate != nil {
-		if !validRetained(aggregate.ModelInput, normalize.ModelInputFileName) || !validRetained(aggregate.DraftOutput, "draft-output") ||
-			aggregate.Input != nil && !validPin(aggregate.Input.ModelInput, normalize.ModelInputFileName, 1) {
+		if !validRetained(aggregate.ModelInput, findings.ModelInputFileName) || !validRetained(aggregate.DraftOutput, "draft-output") ||
+			aggregate.Input != nil && !validPin(aggregate.Input.ModelInput, findings.ModelInputFileName, 1) {
 			return false
 		}
 	}
 	if m.Outcome == "failed" {
-		return m.NormalizedOutput == nil && validDiscard(m.Classification, m.DiscardedNormalizedOutput)
+		return m.ConsolidatedOutput == nil && validDiscard(m.Classification, m.DiscardedConsolidatedOutput)
 	}
-	if m.Input == nil || m.NormalizedOutput == nil || m.CallLog == nil || m.Instruction == nil || m.OutputSchema == nil ||
-		m.DiscardedNormalizedOutput != nil {
+	if m.Input == nil || m.ConsolidatedOutput == nil || m.CallLog == nil || m.Instruction == nil || m.OutputSchema == nil ||
+		m.DiscardedConsolidatedOutput != nil {
 		return false
 	}
 	if aggregate == nil {
@@ -265,7 +265,7 @@ func validOldNormalization(m manifests.NormalizationAttempt, instruction string,
 		(m.SchemaVersion != normalizationV5 || aggregate.DraftOutput != nil)
 }
 
-func validOldNormalizationInput(m manifests.NormalizationAttempt, grouping bool) bool {
+func validOldConsolidateInput(m manifests.ConsolidationAttempt, consolidation bool) bool {
 	in := m.Input
 	if !validPin(in.RunManifest, "run-manifest.json", 0) || !validPin(in.Diff, "diff.patch", 0) || len(in.Providers) == 0 {
 		return false
@@ -274,15 +274,15 @@ func validOldNormalizationInput(m manifests.NormalizationAttempt, grouping bool)
 	for _, item := range in.Providers {
 		key := item.ReviewerKey()
 		if !manifests.ValidReviewerKey(item.Provider, item.ReviewerID) || !artifacts.ValidID(item.ProviderAttemptID) || seen[key] ||
-			!grouping && !historicalNativeProvider(item.Provider) ||
+			!consolidation && !historicalNativeProvider(item.Provider) ||
 			!validPin(item.AttemptManifest, manifests.ProviderAttemptPath(item.Provider, item.ProviderAttemptID), 0) ||
 			item.NativeOutput != nil && !validPin(*item.NativeOutput, manifests.ProviderOutputPath(item.Provider, item.ProviderAttemptID), 1) {
 			return false
 		}
 		seen[key] = true
-		if item.Extraction != nil && (item.NativeOutput == nil ||
-			!validPin(*item.Extraction, manifests.ExtractionAttemptPath(key, m.NormalizationAttemptID), 1)) ||
-			grouping && m.Outcome == "success" && item.NativeOutput != nil && item.Extraction == nil {
+		if item.Normalization != nil && (item.NativeOutput == nil ||
+			!validPin(*item.Normalization, manifests.NormalizationAttemptPath(key, m.ConsolidationAttemptID), 1)) ||
+			consolidation && m.Outcome == "success" && item.NativeOutput != nil && item.Normalization == nil {
 			return false
 		}
 	}

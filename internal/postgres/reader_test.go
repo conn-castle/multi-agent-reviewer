@@ -230,7 +230,7 @@ func checkReaderBoundary(t *testing.T, ownerURL string, owner *pgx.Conn, role st
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	// First install: the reader exists before the finalizer creates history.
+	// First install: the reader exists before Publish creates history.
 	password := `p'a"ss\w$$o;--rd ` + "`" + `quote$provision$`
 	api := &transactionalDataAPI{conn: owner}
 	provisioner := ReaderProvisioner{API: api, Cluster: "cluster", MasterSecret: "master", Database: "unused", Role: role}

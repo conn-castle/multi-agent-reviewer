@@ -19,18 +19,18 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/jackc/pgx/v5"
 )
 
 // Connected hermetic pipeline: actual preparation/git, native adapters and
-// subprocess capture, S3 HTTP handoffs, normalization, GitHub publisher and SQL.
+// subprocess capture, S3 HTTP handoffs, consolidation, GitHub publisher and SQL.
 // The external gh protocol and native executables are controlled fixtures.
 // Adapters run on the host; Docker isolation and vendor behavior are NOT proved.
 func TestHermeticReviewPipeline(t *testing.T) {
@@ -72,7 +72,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(ctx)
-	corpus := filepath.Join(repoRoot(t), "internal/normalize/testdata")
+	corpus := filepath.Join(repoRoot(t), "internal/findings/testdata")
 	prose, err := os.ReadFile(filepath.Join(corpus, "pr24-grok.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +111,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 				t.Fatal(err)
 			}
 			hub := &hermeticGitHub{base: base, head: head, id: time.Now().UnixNano(), reject: scenario == "github-rejection", reviews: []map[string]any{}}
-			publisher := finalize.NewGitHubPublisher(hub.run)
+			publisher := publish.NewGitHubPublisher(hub.run)
 			body := prose
 			if scenario == "credential-payload" {
 				body = []byte("-----BEGIN PRIVATE KEY-----\nABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n-----END PRIVATE KEY-----")
@@ -138,7 +138,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					}
 					return nil, (reviewer.GrokReviewer{Config: cfg}).Review(ctx, reviewer.ReviewRequest{CheckoutPath: job.Checkout, BaseCommit: job.Base, HeadCommit: job.Head, OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
 				},
-				RunNormalize: func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+				RunFindingsAgent: func(ctx context.Context, job containerrun.FindingsAgentJob) ([]int, error) {
 					response, err := os.ReadFile(filepath.Join(corpus, "pr24-"+job.Operation+".json"))
 					if err != nil {
 						return nil, err
@@ -152,24 +152,24 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					t.Setenv("PATH", job.OutputDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 					resumeFailure := ""
 					toolCommands := ""
-					if job.Operation == string(normalize.OpExtract) && scenario != "malformed-normalizer" {
+					if job.Operation == string(findings.OpNormalize) && scenario != "malformed-normalizer" {
 						toolCommands = "/bin/sh " + shellFixtureQuote(filepath.Join(corpus, "pr24-findings.sh")) + " >&2\n"
 					}
-					if job.Operation == string(normalize.OpGroup) && scenario != "malformed-normalizer" {
+					if job.Operation == string(findings.OpConsolidate) && scenario != "malformed-normalizer" {
 						// The controlled agent submits the retained selection via
 						// the actual CLI; its final chat is only diagnostic.
-						var grouping normalize.Grouping
-						if err := json.Unmarshal(response, &grouping); err != nil {
+						var consolidation findings.Consolidation
+						if err := json.Unmarshal(response, &consolidation); err != nil {
 							return nil, err
 						}
-						for _, group := range grouping.Groups {
+						for _, group := range consolidation.Groups {
 							payload, err := json.Marshal(group)
 							if err != nil {
 								return nil, err
 							}
 							toolCommands += "printf '%s\\n' " + shellFixtureQuote(string(payload)) + " | reviewer groups add >&2\n"
 						}
-						for _, warning := range grouping.Warnings {
+						for _, warning := range consolidation.Warnings {
 							payload, err := json.Marshal(warning)
 							if err != nil {
 								return nil, err
@@ -188,7 +188,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: reviewer.Codex, Model: job.Model, Reasoning: job.Reasoning, Operation: job.Operation}); err != nil {
 						return nil, err
 					}
-					return nil, normalize.NewDispatch(cfg).Normalize(ctx, normalize.Request{Agent: "codex", Operation: normalize.Operation(job.Operation), InputPath: filepath.Join(job.InputDir, job.InputFile), SchemaPath: filepath.Join(job.SchemaDir, job.SchemaFile), OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
+					return nil, findings.NewDispatch(cfg).Run(ctx, findings.Request{Agent: "codex", Operation: findings.Operation(job.Operation), InputPath: filepath.Join(job.InputDir, job.InputFile), SchemaPath: filepath.Join(job.SchemaDir, job.SchemaFile), OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
 				},
 			}
 			if scenario == "after-publication-crash" {
@@ -237,7 +237,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 				if scenario == "credential-payload" {
 					want = "credential_detected"
 				}
-				if a.Manifest.Classification != want || a.Manifest.NativeOutput != nil || result.Finalization == nil || result.Finalization.Outcome != "failed" || hub.posts != 0 {
+				if a.Manifest.Classification != want || a.Manifest.NativeOutput != nil || result.Publish == nil || result.Publish.Outcome != "failed" || hub.posts != 0 {
 					t.Fatalf("unsafe/false-success provider outcome: class=%s failed=%v posts=%d err=%v", a.Manifest.Classification, result.Failed, hub.posts, runErr)
 				}
 			} else {
@@ -256,26 +256,26 @@ func TestHermeticReviewPipeline(t *testing.T) {
 				}
 			}
 			if scenario == "malformed-normalizer" {
-				if result.Finalization == nil || result.Finalization.Outcome != "failed" || result.Normalization == nil || result.Normalization.Manifest.Outcome != "failed" || hub.posts != 0 {
+				if result.Publish == nil || result.Publish.Outcome != "failed" || result.Consolidation == nil || result.Consolidation.Manifest.Outcome != "failed" || hub.posts != 0 {
 					t.Fatalf("malformed normalization published or passed: %v", runErr)
 				}
 			}
-			if !providerFailed && scenario != "malformed-normalizer" && (result.Normalization == nil || result.Normalization.Err != nil) {
-				t.Fatalf("unexpected normalization failure: %+v", result.Normalization)
+			if !providerFailed && scenario != "malformed-normalizer" && (result.Consolidation == nil || result.Consolidation.Err != nil) {
+				t.Fatalf("unexpected consolidation failure: %+v", result.Consolidation)
 			}
 			switch {
 			case providerFailed:
-				if a.ExtractionStatus != manifests.ExtractionSkippedNativeFailure {
-					t.Fatalf("failed native review was extracted: %s", a.ExtractionStatus)
+				if a.NormalizationStatus != manifests.NormalizationSkippedNativeFailure {
+					t.Fatalf("failed native review was normalized: %s", a.NormalizationStatus)
 				}
 			case scenario == "malformed-normalizer":
-				if a.ExtractionStatus != manifests.ExtractionFailed || a.Extraction.ManifestSHA256 == "" {
-					t.Fatalf("malformed extraction was not an explicit committed failure: %s %v", a.ExtractionStatus, a.Extraction.Err)
+				if a.NormalizationStatus != manifests.NormalizationFailed || a.Normalization.ManifestSHA256 == "" {
+					t.Fatalf("malformed Normalize was not an explicit committed failure: %s %v", a.NormalizationStatus, a.Normalization.Err)
 				}
 			default:
-				e := a.Extraction.Manifest.ExecutionEvidence
-				if a.ExtractionStatus != manifests.ExtractionRecorded || e == nil || !e.Complete {
-					t.Fatalf("extraction was not recorded with complete evidence: %s %+v %v", a.ExtractionStatus, e, a.Extraction.Err)
+				e := a.Normalization.Manifest.ExecutionEvidence
+				if a.NormalizationStatus != manifests.NormalizationRecorded || e == nil || !e.Complete {
+					t.Fatalf("Normalize was not recorded with complete evidence: %s %+v %v", a.NormalizationStatus, e, a.Normalization.Err)
 				}
 				indexKey, err := artifacts.RunKey(result.RunID, e.Path)
 				if err != nil {
@@ -283,11 +283,11 @@ func TestHermeticReviewPipeline(t *testing.T) {
 				}
 				var indexBody bytes.Buffer
 				if err := store.GetVerified(ctx, bucket, indexKey, &indexBody, e.SizeBytes, e.SHA256); err != nil {
-					t.Fatalf("extraction evidence was not retained: %v", err)
+					t.Fatalf("Normalize evidence was not retained: %v", err)
 				}
 			}
 			if scenario == "github-rejection" || scenario == "after-publication-crash" {
-				if !result.Failed || result.FinalizerErr == nil {
+				if !result.Failed || result.PublishStageErr == nil {
 					t.Fatal("publication failure was hidden")
 				}
 				hub.reject = false
@@ -298,7 +298,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Retry from retained artifacts, with a fresh publisher (no identity cache).
-				recovered, err := finalize.Run(ctx, req, finalize.Deps{Store: store, DB: db, Publisher: finalize.NewGitHubPublisher(hub.run)})
+				recovered, err := publish.Run(ctx, req, publish.Deps{Store: store, DB: db, Publisher: publish.NewGitHubPublisher(hub.run)})
 				if err != nil || recovered.Publication == nil {
 					t.Fatalf("publication recovery failed: %v", err)
 				}
@@ -360,7 +360,7 @@ type hermeticGitHub struct {
 	id         int64
 	posts      int
 	reject     bool
-	request    finalize.ReviewRequest
+	request    publish.ReviewRequest
 	reviews    []map[string]any
 }
 

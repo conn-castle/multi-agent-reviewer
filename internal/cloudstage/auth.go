@@ -66,24 +66,24 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 		return authenticateClaude(ctx, req)
 	}
 	if err := requireDurableAuthIsolated(durableAuthMount); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, err
 	}
 	if err := PrepareNativeRuntime(); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, err
 	}
 	source, err := reviewer.ResolveCredentials(durableAuthMount)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.AuthenticationRequired, "credential-store", "Provider credential storage could not be read", err)
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.AuthenticationRequired, "credential-store", "Provider credential storage could not be read", err)
 	}
 	home, auth, completeLogin, err := (reviewer.Config{
 		AuthSource: source, Runtime: RuntimeRoot, Credential: NativeCredential(),
 	}).LoginRuntime(req.Provider)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, err
 	}
 	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.LaunchFailed, "aws-config", "AWS credentials or configuration are not available", err)
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.LaunchFailed, "aws-config", "AWS credentials or configuration are not available", err)
 	}
 	handoff, err := authhandoff.New(ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), authhandoff.Binding{
 		Provider:            req.Provider,
@@ -94,7 +94,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 		ResultParameter:     req.ResultParameter,
 	})
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, err
 	}
 	runErr := runNativeAuth(ctx, req.Provider, home, auth, handoff)
 	logctx.Phase(ctx, "commit_credentials")
@@ -209,12 +209,12 @@ func finishNativeAuth(ctx context.Context, provider string, authErr error, clean
 	cleanupCancel()
 	if authErr != nil {
 		if cleanupErr != nil {
-			return Outcome{Status: StatusFinalizerFailed, Provider: provider}, errors.Join(authErr, cleanupErr)
+			return Outcome{Status: StatusStageFailed, Provider: provider}, errors.Join(authErr, cleanupErr)
 		}
-		return Outcome{Status: StatusFinalizerFailed, Provider: provider}, authErr
+		return Outcome{Status: StatusStageFailed, Provider: provider}, authErr
 	}
 	if err := cleanupErr; err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: provider}, err
+		return Outcome{Status: StatusStageFailed, Provider: provider}, err
 	}
 	out := Outcome{Status: StatusRecorded, Provider: provider, Classification: "success"}
 	return out, nil

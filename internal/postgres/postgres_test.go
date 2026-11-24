@@ -240,7 +240,7 @@ func baseRun(runID string, now time.Time) RunRow {
 		HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40),
 		SelectedReviewers: []string{"codex", "grok"}, PreparedAt: now,
 		RunManifestPath: "run-manifest.json", RunManifestSize: 12, RunManifestSHA256: strings.Repeat("c", 64),
-		FinalizedAt: now,
+		PublishCompletedAt: now,
 	}
 }
 
@@ -254,7 +254,7 @@ func failedRecord(runID string, now time.Time) Record {
 	}
 }
 
-func successfulRecord(runID, providerAttemptID, normalizationAttemptID string, reviewID int64, now time.Time) Record {
+func successfulRecord(runID, providerAttemptID, consolidationAttemptID string, reviewID int64, now time.Time) Record {
 	size := int64(4)
 	rec := failedRecord(runID, now)
 	rec.Attempts = []AttemptRow{
@@ -267,18 +267,18 @@ func successfulRecord(runID, providerAttemptID, normalizationAttemptID string, r
 			RetainedPath: "native-output", RetainedSize: &size, RetainedSHA256: strings.Repeat("1", 64),
 		},
 		{
-			RunID: runID, Scope: "aggregate", Stage: "normalization", AttemptID: normalizationAttemptID,
+			RunID: runID, Scope: "aggregate", Stage: "normalization", AttemptID: consolidationAttemptID,
 			Outcome: "success", Classification: "success", Model: "normalizer", Reasoning: "low",
 			StartedAt: now.Add(time.Second), CompletedAt: now.Add(2 * time.Second), ElapsedMS: 1000,
-			ManifestPath: "normalization/" + normalizationAttemptID + "/manifest.json",
+			ManifestPath: "normalization/" + consolidationAttemptID + "/manifest.json",
 			ManifestSize: 8, ManifestSHA256: strings.Repeat("e", 64),
 			RetainedPath: "normalized-output", RetainedSize: &size, RetainedSHA256: strings.Repeat("2", 64),
 		},
 	}
 	rec.Run.SelectedReviewers = []string{"codex"}
-	rec.Run.NormalizationAttemptID = normalizationAttemptID
-	rec.Run.NormalizationOutcome = "success"
-	rec.Run.NormalizationClassification = "success"
+	rec.Run.ConsolidationAttemptID = consolidationAttemptID
+	rec.Run.ConsolidationOutcome = "success"
+	rec.Run.ConsolidationClassification = "success"
 	rec.Run.GitHubReviewID = &reviewID
 	rec.Run.GitHubReviewURL = fmt.Sprintf("https://github.com/acme/widget/pull/3#pullrequestreview-%d", reviewID)
 	rec.Run.GitHubReviewCommit = rec.Run.HeadCommit
@@ -474,7 +474,7 @@ func TestRecordRollsBackWhenLaterRowConflicts(t *testing.T) {
 	}
 }
 
-func TestRepeatedFinalizationPreservesPublicationAndAttempts(t *testing.T) {
+func TestRepeatedPublicationPreservesPublicationAndAttempts(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
 	now := time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC)
@@ -489,9 +489,9 @@ func TestRepeatedFinalizationPreservesPublicationAndAttempts(t *testing.T) {
 		t.Fatalf("publication=%+v err=%v", pub, err)
 	}
 
-	// Retrying finalization does not rerun providers or change attempt times.
+	// Retrying Publish does not rerun providers or change attempt times.
 	second := first
-	second.Run.FinalizedAt = now.Add(time.Minute)
+	second.Run.PublishCompletedAt = now.Add(time.Minute)
 	if err := db.Record(ctx, second, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -499,12 +499,12 @@ func TestRepeatedFinalizationPreservesPublicationAndAttempts(t *testing.T) {
 	if err != nil || replayed == nil || *replayed != *pub {
 		t.Fatalf("retry changed publication: before=%+v after=%+v err=%v", pub, replayed, err)
 	}
-	var finalizedAt time.Time
-	if err := db.pool.QueryRow(ctx, "SELECT finalized_at FROM review_runs WHERE run_id = $1", runID).Scan(&finalizedAt); err != nil {
+	var publishCompletedAt time.Time
+	if err := db.pool.QueryRow(ctx, "SELECT finalized_at FROM review_runs WHERE run_id = $1", runID).Scan(&publishCompletedAt); err != nil {
 		t.Fatal(err)
 	}
-	if !finalizedAt.Equal(now) {
-		t.Fatalf("retry changed original finalization time: got=%s want=%s", finalizedAt, now)
+	if !publishCompletedAt.Equal(now) {
+		t.Fatalf("retry changed original Publish time: got=%s want=%s", publishCompletedAt, now)
 	}
 	var attempts int
 	if err := db.pool.QueryRow(ctx, "SELECT count(*) FROM stage_attempts WHERE run_id = $1", runID).Scan(&attempts); err != nil {

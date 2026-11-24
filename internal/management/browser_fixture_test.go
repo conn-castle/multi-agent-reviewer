@@ -90,8 +90,8 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	write("settings-model-catalog", catalogFixture.request("GET", "/settings?repository=42", nil, catalogSession))
 
 	emptyStages := reviewsettings.Empty()
-	emptyStages.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
-	emptyStages.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
+	emptyStages.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
+	emptyStages.Defaults.Consolidate = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
 	emptyStages.Repositories["42"] = reviewsettings.Override{Name: "acme/widget"}
 	settings.h.Settings = &settingsMemory{doc: emptyStages}
 	write("settings-inherited-stages", settings.request("GET", "/settings?repository=42", nil, session))
@@ -104,14 +104,14 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	partial := reviewsettings.Empty()
 	model := "future-codex"
 	intensity := "low"
-	synthesis := "future-synthesis"
+	stageModel := "future-synthesis"
 	followups := 0
 	rows := partial.Defaults.ReviewerInstances()
 	rows[0].Model = model
 	rows[1].ReviewIntensity = intensity
-	stage := partial.Defaults.NormalizationSelection()
-	stage.Model = synthesis
-	partial.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: rows, NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, CombinationFields: &reviewsettings.AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, AutomaticFollowups: &followups}
+	stage := partial.Defaults.NormalizeSelection()
+	stage.Model = stageModel
+	partial.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: rows, NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, ConsolidateFields: &reviewsettings.AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, AutomaticFollowups: &followups}
 
 	savedStore := &settingsMemory{doc: partial}
 	settings.h.Settings = savedStore
@@ -166,7 +166,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 
 	// Corrupt current stage data remains removable without a migration.
 	agent := "claude"
-	recovery.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: &agent}}
+	recovery.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: &agent}}
 
 	recoveryStore := &settingsMemory{doc: recovery}
 	settings.h.Settings = recoveryStore

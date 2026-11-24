@@ -31,15 +31,15 @@
 | [internal/install](internal/install/)         | Release validation, AWS checks, image copying, guarded installation/update  |
 | [internal/prepare](internal/prepare/)         | Trusted PR snapshot, checkout sanitization, diff and manifest               |
 | [internal/reviewer](internal/reviewer/)       | Five native provider adapters and process/evidence handling                 |
-| [internal/normalize](internal/normalize/)     | Codex extraction, duplicate selection, validation, deterministic rendering  |
+| [internal/findings](internal/findings/)     | Normalize and Consolidate, source validation, and deterministic rendering  |
 | [internal/stage](internal/stage/)             | Shared immutable handoffs for local and hosted execution                    |
 | [internal/cloudstage](internal/cloudstage/)   | Production stage entrypoints and native login tasks                         |
-| [internal/reviewpr](internal/reviewpr/)       | Local review orchestration and finalization                                 |
+| [internal/reviewpr](internal/reviewpr/)       | Local review orchestration and publication                                 |
 | [internal/hosted](internal/hosted/)           | Hosted starters, fixture verification, login and deployment outputs         |
 | [internal/authhandoff](internal/authhandoff/) | Attempt-bound encrypted browser login handoff                               |
 | [internal/githubapp](internal/githubapp/)     | GitHub App JWT and installation tokens                                      |
 | [internal/githubcli](internal/githubcli/)     | Credential-safe GitHub CLI calls                                            |
-| [internal/finalize](internal/finalize/)       | Artifact revalidation, history, publication and reconciliation              |
+| [internal/publish](internal/publish/)       | Artifact revalidation, history, publication and reconciliation              |
 | [internal/postgres](internal/postgres/)       | Embedded SQL schema and transactional history                               |
 | [internal/artifacts](internal/artifacts/)     | Immutable S3 upload and verified download                                   |
 | [infrastructure](infrastructure/)             | CDK resources, workflow and infrastructure tests                            |

@@ -79,7 +79,7 @@ func useFixtureStorage(t *testing.T) (*memStore, []byte) {
 	previous := prepareWorkRoot
 	prepareWorkRoot = t.TempDir()
 	t.Cleanup(func() { prepareWorkRoot = previous })
-	input := PrepareRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 1, NormalizationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}}
+	input := PrepareRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 1, ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}}
 	body, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)

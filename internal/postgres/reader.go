@@ -104,7 +104,7 @@ const readerBindSQL = `SELECT set_config('mar.reader_role', :role, true) AS role
 // PUBLIC must not supply object-creation paths the database owner controls
 // either: no CREATE in the schema and no temporary tables. Platform-owned
 // built-in function ACLs are not changed. The owner's default privileges extend SELECT to tables
-// the finalizer creates later. Default read-only transactions are defence in
+// the Publish task creates later. Default read-only transactions are defence in
 // depth; the privileges are the boundary.
 const readerProvisionSQL = `DO $provision$
 DECLARE

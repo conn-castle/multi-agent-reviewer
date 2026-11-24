@@ -1,0 +1,880 @@
+package findings
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
+)
+
+func TestDispatchProjectPreservesExpiredContext(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	err := prepareDispatchProject(ctx, reviewer.ProcessSpec{Dir: t.TempDir()})
+	if !errors.Is(err, context.DeadlineExceeded) || reviewer.Classify(err) != reviewer.TimedOut {
+		t.Fatalf("workspace deadline was masked as launch failure: %v", err)
+	}
+}
+
+func TestDispatchMalformedLaunchRecoversNewInvocation(t *testing.T) {
+	for _, failedCommand := range []string{"start", "continue"} {
+		t.Run(failedCommand, func(t *testing.T) {
+			r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
+				if attempt == 1 && failedCommand == "continue" {
+					return invalidSelection, handle
+				}
+				return submitConsolidationFixture(t, spec, validSelection), handle
+			}}
+			cfg, req := correctionFixture(t, nil)
+			var recovered string
+			cfg.Runner = agentRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				result, err := r.Run(ctx, spec)
+				if spec.Args[1] == failedCommand {
+					result.Stdout = []byte("truncated response")
+				}
+				if spec.Args[1] == "inspect" {
+					recovered = spec.Args[2]
+				}
+				return result, err
+			})
+			if err := NewDispatch(cfg).Run(context.Background(), req); err == nil {
+				t.Fatal("malformed launch accepted")
+			}
+			turns := readTurns(t, req.OutputPath)
+			last := turns[len(turns)-1]
+			if recovered == "" || last.InvocationID != recovered {
+				t.Fatalf("new invocation not recovered: %+v %s", turns, recovered)
+			}
+			if len(turns) == 2 && turns[0].InvocationID == last.InvocationID {
+				t.Fatal("previous invocation reused")
+			}
+		})
+	}
+}
+
+// Agent Layer owns the continuation. MAR must continue the handle start
+// returned and accept a correction only when Agent Layer's own record shows it
+// resumed the preceding invocation in the same vendor session.
+func TestDispatchContinuationMustResumeRecordedSession(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		attempt int
+		change  func(map[string]any)
+	}{
+		{"start not fresh", 1, func(r map[string]any) { r["mode"] = "resume" }},
+		{"other handle", 2, func(r map[string]any) { r["name"] = "other-conversation" }},
+		{"fresh restart", 2, func(r map[string]any) { r["mode"] = "fresh"; delete(r, "previous_run_id") }},
+		{"skipped invocation", 2, func(r map[string]any) { r["previous_run_id"] = "11111111-1111-4111-8111-999999999999" }},
+		{"other vendor session", 2, func(r map[string]any) { r["provider_session_id"] = "vendor-session-other" }},
+		{"missing vendor session", 2, func(r map[string]any) { delete(r, "provider_session_id") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
+				if attempt == 1 {
+					return invalidSelection, handle
+				}
+				return submitConsolidationFixture(t, spec, validSelection), handle
+			}, record: func(attempt int, record map[string]any) {
+				if attempt == tc.attempt {
+					tc.change(record)
+				}
+			}}
+			cfg, req := correctionFixture(t, r)
+			err := NewDispatch(cfg).Run(context.Background(), req)
+			if reviewer.Classify(err) != reviewer.InvalidOutput || !strings.Contains(err.Error(), "Agent Layer") {
+				t.Fatalf("session mismatch accepted or misclassified: %v", err)
+			}
+			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+				t.Fatal("unverified session published output")
+			}
+			if turns := readTurns(t, req.OutputPath); len(turns) != tc.attempt || turns[tc.attempt-1].Classification != string(reviewer.InvalidOutput) {
+				t.Fatalf("mismatch was sent to the model for correction: %+v", turns)
+			}
+		})
+	}
+	t.Run("matching record", func(t *testing.T) {
+		r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
+			if attempt == 1 {
+				return invalidSelection, handle
+			}
+			return submitConsolidationFixture(t, spec, validSelection), handle
+		}}
+		cfg, req := correctionFixture(t, r)
+		if err := NewDispatch(cfg).Run(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		var specs []reviewer.ProcessSpec
+		for _, s := range r.calls {
+			specs = s
+		}
+		turns := readTurns(t, req.OutputPath)
+		handle := turns[0].SessionID
+		if len(specs) != 2 || specs[1].Args[1] != "continue" || specs[1].Args[2] != handle || handle == turns[0].InvocationID || handle == turns[0].ProviderSessionID {
+			t.Fatalf("continuation did not use the Agent Layer handle: %v %+v", specs[1].Args, turns)
+		}
+		if turns[1].SessionID != handle || turns[1].ProviderSessionID != turns[0].ProviderSessionID || turns[0].ProviderSessionID != "vendor-session-for-"+handle {
+			t.Fatalf("turn identities not retained: %+v", turns)
+		}
+	})
+}
+
+func TestDispatchTransportFailureDoesNotAskModelToCorrect(t *testing.T) {
+	for _, failure := range []string{"missing", "path"} {
+		t.Run(failure, func(t *testing.T) {
+			r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+				return submitConsolidationFixture(t, spec, validSelection), handle
+			}}
+			cfg, req := correctionFixture(t, nil)
+			cfg.Runner = agentRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				if spec.Args[1] == "continue" {
+					t.Fatal("infrastructure error sent to model")
+				}
+				result, err := r.Run(ctx, spec)
+				if spec.Args[1] == "wait" {
+					var observation dispatchObservation
+					_ = json.Unmarshal(result.Stdout, &observation)
+					if failure == "missing" {
+						_ = os.Remove(observation.ResultPath)
+					} else {
+						observation.ResultPath += "-wrong"
+					}
+					result.Stdout, _ = json.Marshal(observation)
+				}
+				return result, err
+			})
+			if err := NewDispatch(cfg).Run(context.Background(), req); reviewer.Classify(err) != reviewer.NativeFailed {
+				t.Fatalf("wrong classification: %v", err)
+			}
+		})
+	}
+}
+
+func TestDispatchRecoveryInspectionFailureStillCancelsExactWorker(t *testing.T) {
+	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		return submitConsolidationFixture(t, spec, validSelection), handle
+	}}
+	cfg, req := correctionFixture(t, nil)
+	var launched, cancelled string
+	cfg.Runner = agentRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		if spec.Args[1] == "inspect" {
+			return reviewer.ProcessResult{ExitCode: 70}, errors.New("inspection unavailable")
+		}
+		result, err := r.Run(ctx, spec)
+		if spec.Args[1] == "start" {
+			var observation dispatchObservation
+			_ = json.Unmarshal(result.Stdout, &observation)
+			launched = observation.Invocation
+			result.Stdout = []byte("truncated response")
+		}
+		if spec.Args[1] == "cancel" {
+			cancelled = spec.Args[2]
+		}
+		return result, err
+	})
+	if err := NewDispatch(cfg).Run(context.Background(), req); err == nil {
+		t.Fatal("launch failure accepted")
+	}
+	if launched == "" || cancelled != launched {
+		t.Fatalf("worker not cancelled: launched=%s cancelled=%s", launched, cancelled)
+	}
+	turns := readTurns(t, req.OutputPath)
+	if len(turns) != 1 || turns[0].InvocationID != launched || turns[0].SessionID == "" {
+		t.Fatal("invocation evidence lost")
+	}
+}
+
+func TestDispatchCompletedWaitPreservesStopProofWhenCallerCancels(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "normalize"))
+	defer slog.SetDefault(old)
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx = logctx.WithStopCause(ctx, "task_canceled", context.Canceled)
+	defer cancel()
+	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		return submitConsolidationFixture(t, spec, validSelection), handle
+	}}
+	cfg, req := correctionFixture(t, nil)
+	cfg.Runner = agentRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		if spec.Args[1] == "inspect" || spec.Args[1] == "cancel" {
+			t.Fatalf("confirmed worker was queried/cancelled again: %v", spec.Args)
+		}
+		result, err := r.Run(ctx, spec)
+		if spec.Args[1] == "start" {
+			var observation dispatchObservation
+			_ = json.Unmarshal(result.Stdout, &observation)
+			observation.Stopped = false
+			result.Stdout, _ = json.Marshal(observation)
+		}
+		if spec.Args[1] == "wait" {
+			cancel()
+			return result, context.Canceled
+		}
+		return result, err
+	})
+	if err := NewDispatch(cfg).Run(ctx, req); reviewer.Classify(err) != reviewer.Cancelled {
+		t.Fatalf("deadline policy changed: %v", err)
+	}
+	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("published after caller cancellation")
+	}
+	if strings.Contains(logs.String(), `"msg":"stop_requested"`) {
+		t.Fatalf("confirmed worker produced a stop line: %s", logs.String())
+	}
+	turns := readTurns(t, req.OutputPath)
+	for dir := range r.calls {
+		body, err := os.ReadFile(filepath.Join(dir, ".agent-layer/tmp/runs", turns[0].InvocationID, "result.md"))
+		if err != nil || string(body) != validSelection {
+			t.Fatal("completed answer evidence lost")
+		}
+	}
+}
+
+func TestDispatchCloseWaitsForCompletedWorkerDrain(t *testing.T) {
+	id := "11111111-1111-4111-8111-111111111111"
+	waited := false
+	runner := agentRunnerFunc(func(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		if spec.Args[1] == "cancel" {
+			return reviewer.ProcessResult{ExitCode: 70}, errors.New("already completed")
+		}
+		if spec.Args[1] == "wait" {
+			waited = true
+		}
+		body, _ := json.Marshal(dispatchObservation{Handle: "test-handle", Invocation: id, State: "completed", Stopped: waited})
+		return reviewer.ProcessResult{Stdout: body}, nil
+	})
+	sequence := (reviewer.Config{Runner: runner}).NewProcessSequence(context.Background())
+	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: t.TempDir()}, sequence: sequence, handle: "test-handle", invocation: id}
+	if err := d.close(context.Background()); err != nil || !waited || !d.stopped {
+		t.Fatalf("drain not confirmed: %v", err)
+	}
+	if err := sequence.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNormalizationDiscardsStateWhenAnswerContainsCredentials(t *testing.T) {
+	var state string
+	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		state = envValue(spec.ExtraEnv, "MAR_FINDINGS_STATE")
+		if err := os.WriteFile(state, []byte("synthetic-private-token"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return "synthetic-private-token", handle
+	}}
+	cfg, req := correctionFixture(t, r)
+	req.Operation = OpNormalize
+	cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{"synthetic-private-token"}}
+	if err := NewDispatch(cfg).Run(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
+		t.Fatalf("unexpected result: %v", err)
+	}
+	if _, err := os.Lstat(state); !os.IsNotExist(err) {
+		t.Fatal("unsafe Normalize state retained")
+	}
+}
+
+func TestDispatchCloseHandlesCompletionRaces(t *testing.T) {
+	for _, race := range []bool{false, true} {
+		t.Run(fmt.Sprintf("race-%t", race), func(t *testing.T) {
+			calls := []string{}
+			id := "11111111-1111-4111-8111-111111111111"
+			runner := agentRunnerFunc(func(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				calls = append(calls, spec.Args[1])
+				if spec.Args[2] != id {
+					t.Fatal("close did not use exact invocation")
+				}
+				if spec.Args[1] == "cancel" {
+					return reviewer.ProcessResult{ExitCode: 70}, errors.New("already completed")
+				}
+				if spec.Args[1] != "inspect" {
+					t.Fatalf("unexpected command: %v", spec.Args)
+				}
+				body, _ := json.Marshal(dispatchObservation{Handle: "test-native-normalize", Invocation: id, State: "completed", Stopped: !race || len(calls) > 1})
+				return reviewer.ProcessResult{Stdout: body}, nil
+			})
+			sequence := (reviewer.Config{Runner: runner}).NewProcessSequence(context.Background())
+			d := dispatchConversation{spec: reviewer.ProcessSpec{Path: "/bin/true", Dir: t.TempDir()}, sequence: sequence, handle: "test-native-normalize", invocation: id}
+			if err := d.close(context.Background()); err != nil || !d.stopped {
+				t.Fatalf("finished worker not recognized: %v", err)
+			}
+			want := 1
+			if race {
+				want = 3
+			}
+			if len(calls) != want {
+				t.Fatalf("unexpected close calls: %v", calls)
+			}
+			if err := sequence.Finish(nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDispatchMissingStreamsDependOnLaunchEvidence(t *testing.T) {
+	for _, launched := range []bool{false, true} {
+		t.Run(fmt.Sprintf("launched-%t", launched), func(t *testing.T) {
+			dir := t.TempDir()
+			ref := &reviewer.EvidenceReference{}
+			sequence := (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Result: ref}}).NewProcessSequence(context.Background())
+			d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: dir}, sequence: sequence, invocation: "11111111-1111-4111-8111-111111111111"}
+			run := filepath.Join(dir, d.runRelative())
+			if err := os.MkdirAll(run, 0700); err != nil {
+				t.Fatal(err)
+			}
+			record, _ := json.Marshal(map[string]any{"id": d.invocation, "mode": "fresh", "state": "failed", "provider_launch_intent": launched})
+			writeFile(t, run, "dispatch.json", string(record))
+			stop := sequence.FollowOptionalFiles(dir, []string{filepath.Join(d.runRelative(), "provider.stdout"), filepath.Join(d.runRelative(), "provider.stderr"), filepath.Join(d.runRelative(), "provider.events")})
+			stop()
+			err := d.retainArtifacts()
+			finishErr := sequence.Finish(err)
+			if launched {
+				if err == nil || finishErr == nil || ref.Complete {
+					t.Fatalf("missing post-launch streams accepted: %v %+v", err, ref)
+				}
+			} else if err != nil || finishErr != nil || !ref.Complete {
+				t.Fatalf("pre-launch failure invented missing evidence: %v %v %+v", err, finishErr, ref)
+			}
+			index, _ := os.ReadFile(filepath.Join(dir, "evidence/index.json"))
+			if !strings.Contains(string(index), "dispatch-dispatch.json") {
+				t.Fatal("launch record not retained")
+			}
+		})
+	}
+}
+
+func TestDispatchCancellationStopsDetachedProvider(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "normalize"))
+	defer slog.SetDefault(old)
+	cfg, req := correctionFixture(t, nil)
+	bin := filepath.Join(filepath.Dir(req.OutputPath), "codex")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi
+cat >/dev/null
+printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
+echo 'provider-started' >&2
+sleep 60
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cfg.Binary = ""
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx = logctx.WithStopCause(ctx, "task_canceled", context.Canceled)
+	ctx, progress := stageprogress.With(ctx, false)
+	var work string
+	var requests []string
+	cfg.Runner = agentRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		work = spec.Dir
+		if spec.Args[1] == "cancel" {
+			requests = append(requests, spec.Args[2])
+			var stops []map[string]any
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == "stop_requested" {
+					stops = append(stops, line)
+				}
+			}
+			if len(stops) != 1 || stops[0]["reason"] != "task_canceled" || stops[0]["level"] != "WARN" ||
+				stops[0]["target"] != "native_process" || stops[0]["output_saved"] != false || stops[0]["target_task_arn"] != nil ||
+				strings.Contains(logs.String(), "provider-started") {
+				t.Fatalf("invalid stop log at worker cancel: %s", logs.String())
+			}
+		}
+		if spec.Args[1] == "wait" && ctx.Err() == nil {
+			// The provider can write before MAR's file follower sees the bytes.
+			// Cancel only after the observer that drives output_saved sees them.
+			ticks := time.NewTicker(25 * time.Millisecond)
+			defer ticks.Stop()
+			for progress.AgentOutputBytes.Load() == 0 {
+				select {
+				case <-ctx.Done():
+					t.Fatal("MAR never observed the provider output")
+				case <-ticks.C:
+				}
+			}
+			cancel()
+		}
+		return (reviewer.NativeRunner{}).Run(ctx, spec)
+	})
+	ref := &reviewer.EvidenceReference{}
+	evidence := filepath.Join(filepath.Dir(req.OutputPath), "evidence")
+	cfg.Evidence = &reviewer.EvidenceConfig{Directory: evidence, Prefix: "cancel", Result: ref}
+	err := NewDispatch(cfg).Run(ctx, req)
+	t.Logf("cancellation outcome: %v", err)
+	if reviewer.Classify(err) != reviewer.Cancelled {
+		logFixtureDispatchFailures(t, cfg.Runtime)
+		t.Fatalf("cancel: %v", err)
+	}
+	turns := readTurns(t, req.OutputPath)
+	if len(turns) != 1 || turns[0].InvocationID == "" {
+		t.Fatalf("missing invocation evidence: %+v", turns)
+	}
+	if len(requests) != 1 || requests[0] != turns[0].InvocationID {
+		t.Fatalf("wrong worker cancel request: %v, turn=%+v", requests, turns[0])
+	}
+	body, err := os.ReadFile(filepath.Join(work, ".agent-layer/tmp/runs", turns[0].InvocationID, "dispatch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		State           string `json:"state"`
+		Stopped         bool   `json:"termination_confirmed"`
+		SupervisorPID   int    `json:"supervisor_pid"`
+		SupervisorStart string `json:"supervisor_start_identity"`
+		LauncherPID     int    `json:"launcher_pid"`
+		LauncherStart   string `json:"launcher_start_identity"`
+	}
+	if err := json.Unmarshal(body, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.State != "cancelled" || !record.Stopped {
+		t.Fatalf("detached worker not stopped: %+v", record)
+	}
+	joinCtx, joinCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer joinCancel()
+	if err := waitDispatchPublishers(joinCtx, record.SupervisorPID, record.SupervisorStart, record.LauncherPID, record.LauncherStart); err != nil {
+		t.Fatal(err)
+	}
+	if !ref.Complete {
+		t.Fatalf("cancellation lost evidence: %+v", ref)
+	}
+	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("cancelled call published output")
+	}
+}
+
+// PR 31: every normalization ran through Agent Layer while the hosted Codex
+// subscription was exhausted. Codex's retained stream (testdata, evidence
+// sha256 d8084dd8…) ended at its usage-limit error event; Agent Layer's wait
+// reported state failed with that reason, and MAR recorded native_failed.
+// Codex can also end the turn with turn.failed carrying the same notice, which
+// Agent Layer reports as the dispatch's own failure reason.
+func TestDispatchCodexUsageLimitIsUsageLimit(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join("testdata", "pr31-dispatch-codex-usage-limit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnFailed := `{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Sep 30th, 2026 3:02 PM."}}` + "\n"
+	for name, stream := range map[string]string{"error event then exit": string(fixture), "turn.failed": string(fixture) + turnFailed} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			streamPath := writeFile(t, root, "stream.jsonl", stream)
+			auth := filepath.Join(root, "auth")
+			if err := os.Mkdir(auth, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, auth, "auth.json", `{"auth_mode":"test"}`)
+			bin := filepath.Join(root, "bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, bin, "codex", "#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.156.1'; exit; fi\ncat >/dev/null\ncat '"+streamPath+"'\nexit 1\n")
+			if err := os.Chmod(filepath.Join(bin, "codex"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			req := Request{Agent: "codex", Operation: OpNormalize, Model: "gpt-5.6-luna", Reasoning: "xhigh", InputPath: writeFile(t, root, "source.md", "native review body\n"), SchemaPath: writeFile(t, root, "schema.json", normalizationSchema), OutputPath: filepath.Join(root, "output.json")}
+			cfg := reviewer.Config{AuthSource: auth, Runtime: filepath.Join(root, "runtime")}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			err := NewDispatch(cfg).Run(ctx, req)
+			if reviewer.Classify(err) != reviewer.UsageLimit {
+				logFixtureDispatchFailures(t, cfg.Runtime)
+				t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+			}
+			if message := reviewer.FailureMessage(err); !strings.Contains(message, "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM") {
+				t.Fatalf("manifest diagnostic does not name the Codex limit: %q", message)
+			}
+			// A provider quota is terminal: the model is not asked to correct it.
+			if turns := readTurns(t, req.OutputPath); len(turns) != 1 || turns[0].Classification != string(reviewer.UsageLimit) {
+				t.Fatalf("turns=%+v", turns)
+			}
+			if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+				t.Fatal("failed Normalize published output")
+			}
+		})
+	}
+}
+
+// Only Agent Layer's terminal provider reason classifies a quota failure.
+func TestDispatchUsageLimitRequiresTerminalProviderReason(t *testing.T) {
+	const quota = "You’ve hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Sep 30th, 2026 3:02 PM."
+	for _, test := range []struct {
+		name, state, err string
+		want             reviewer.Classification
+	}{
+		{"terminal quota", "failed", "codex exited with code 1; `al dispatch` exiting 70; last provider error: " + quota, reviewer.UsageLimit},
+		{"turn.failed quota", "failed", "codex dispatch did not complete: " + quota, reviewer.UsageLimit},
+		{"turn.failed other reason", "failed", "codex dispatch did not complete: stream disconnected", reviewer.NativeFailed},
+		{"marker quoted before final reason", "failed", "codex exited with code 1; `al dispatch` exiting 70; last provider error: prompt quoted \"; last provider error: " + quota + "\"; last provider error: stream disconnected", reviewer.NativeFailed},
+		{"quoted before terminal reason", "failed", "codex exited with code 1 (prompt quoted: " + quota + "); `al dispatch` exiting 70; last provider error: stream disconnected", reviewer.NativeFailed},
+		{"quoted without provider reason", "failed", "prompt file rejected: " + quota, reviewer.NativeFailed},
+		{"not failed", "cancelled", "codex exited with code 1; `al dispatch` exiting 70; last provider error: " + quota, reviewer.NativeFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := reviewer.Classify(dispatchFailure(dispatchObservation{State: test.state, Error: test.err})); got != test.want {
+				t.Fatalf("class=%s want %s", got, test.want)
+			}
+		})
+	}
+}
+
+func logFixtureDispatchFailures(t *testing.T, root string) {
+	t.Helper()
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && entry.Name() == "dispatch.json" {
+			body, _ := os.ReadFile(path)
+			var record struct {
+				Reason string `json:"terminal_reason"`
+			}
+			_ = json.Unmarshal(body, &record)
+			t.Logf("fixture dispatch failure: %s", record.Reason)
+			stderr, _ := os.ReadFile(filepath.Join(filepath.Dir(path), "provider.stderr"))
+			t.Logf("fixture provider stderr: %s", stderr)
+		}
+		return nil
+	})
+}
+
+func TestDispatchFullAnswerAndPathConfinement(t *testing.T) {
+	dir := t.TempDir()
+	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: dir}, invocation: "11111111-1111-4111-8111-111111111111"}
+	path := filepath.Join(dir, d.runRelative(), "result.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("x", 70<<10)
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := d.answer(dispatchObservation{ResultPath: path})
+	if err != nil || string(raw.Body) != body {
+		t.Fatalf("full answer truncated: len=%d err=%v", len(raw.Body), err)
+	}
+	if _, err := d.answer(dispatchObservation{ResultPath: filepath.Join(dir, "other")}); err == nil {
+		t.Fatal("accepted unexpected result path")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	outside := writeFile(t, t.TempDir(), "outside", "not the answer")
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.answer(dispatchObservation{ResultPath: path}); err == nil {
+		t.Fatal("followed artifact outside invocation")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.answer(dispatchObservation{ResultPath: path}); err == nil {
+		t.Fatal("accepted a FIFO as final output")
+	}
+}
+
+func TestDispatchCorruptRecordStillRetainsAvailableEvidence(t *testing.T) {
+	dir := t.TempDir()
+	ref := &reviewer.EvidenceReference{}
+	sequence := (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Result: ref}}).NewProcessSequence(context.Background())
+	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: dir}, sequence: sequence, invocation: "11111111-1111-4111-8111-111111111111"}
+	run := filepath.Join(dir, d.runRelative())
+	if err := os.MkdirAll(run, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, run, "dispatch.json", `{"id":`)
+	writeFile(t, run, "worker.log", "supervisor evidence\n")
+	err := d.retainArtifacts()
+	if err == nil {
+		t.Fatal("corrupt record accepted")
+	}
+	_ = sequence.Finish(err)
+	if ref.Complete {
+		t.Fatal("corruption hidden from evidence status")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "evidence/index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index reviewer.EvidenceIndex
+	if err := json.Unmarshal(body, &index); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]string{}
+	for _, chunk := range index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, "evidence", filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[chunk.Stream] += string(body)
+	}
+	if seen["dispatch-dispatch.json"] != `{"id":` || seen["dispatch-worker.log"] != "supervisor evidence\n" {
+		t.Fatalf("failure evidence dropped: %v", seen)
+	}
+}
+
+func TestDispatchPromptDoesNotFollowExistingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := writeFile(t, dir, "target", "original")
+	link := filepath.Join(dir, "prompt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDispatchFile(link, []byte("changed"), reviewer.ProcessSpec{}); err == nil {
+		t.Fatal("followed planted prompt symlink")
+	}
+	body, _ := os.ReadFile(target)
+	if string(body) != "original" {
+		t.Fatal("overwrote symlink target")
+	}
+}
+
+func TestClaudeDispatchFailureUsesTerminalDiagnosticsOnly(t *testing.T) {
+	for _, tc := range []struct {
+		notice string
+		want   reviewer.Classification
+	}{
+		{"claude dispatch did not complete: You've hit your session limit", reviewer.UsageLimit},
+		{"claude exited with code 1; last provider error: authentication required", reviewer.AuthenticationRequired},
+		{"prompt quoted You've hit your session limit; last provider error: stream disconnected", reviewer.NativeFailed},
+		{"prompt quoted authentication required", reviewer.NativeFailed},
+	} {
+		if got := reviewer.Classify(dispatchFailureForAgent(reviewer.Claude, dispatchObservation{State: "failed", Error: tc.notice})); got != tc.want {
+			t.Fatalf("%q classified %s; want %s", tc.notice, got, tc.want)
+		}
+	}
+}
+
+func TestMuseDispatchFailureUsesAttestedTerminalQuotaReason(t *testing.T) {
+	const quota = "API error 429: Subscription quota exhausted. (rate_limit_error)"
+	for _, tc := range []struct {
+		notice string
+		want   reviewer.Classification
+	}{
+		{"muse dispatch did not complete: " + quota, reviewer.UsageLimit},
+		{"muse dispatch did not complete: " + quota + "\n", reviewer.UsageLimit},
+		{"muse exited with code 1; last provider error: " + quota + "\r\n", reviewer.UsageLimit},
+		{"muse exited with code 1; last provider error: " + quota, reviewer.UsageLimit},
+		{"muse exited with code 1; last provider error: run ended with Failed: " + quota, reviewer.UsageLimit},
+		{"prompt quoted " + quota, reviewer.NativeFailed},
+		{"muse dispatch did not complete: generic 429", reviewer.NativeFailed},
+		{"muse exited with code 1; last provider error: stream disconnected; quoted " + quota, reviewer.NativeFailed},
+		{"muse dispatch did not complete: " + quota + "\nquoted prose", reviewer.NativeFailed},
+	} {
+		err := dispatchFailureForAgent(reviewer.Muse, dispatchObservation{State: "failed", Error: tc.notice})
+		if got := reviewer.Classify(err); got != tc.want {
+			t.Fatalf("%q classified %s; want %s", tc.notice, got, tc.want)
+		}
+		if tc.want == reviewer.UsageLimit && !strings.Contains(reviewer.FailureMessage(err), "Muse subscription quota was exhausted") {
+			t.Fatalf("terminal quota diagnostic did not identify Muse: %v", err)
+		}
+	}
+}
+
+// AL stop proof covers the provider, not its detached record publisher.
+// Wait only for the pinned record's exact process identities; never signal them.
+func waitDispatchPublishers(ctx context.Context, supervisor int, start string, launcher int, launcherStart string) error {
+	owners := []struct {
+		name  string
+		pid   int
+		start string
+	}{{"supervisor", supervisor, start}, {"launcher", launcher, launcherStart}}
+	for i, owner := range owners {
+		if i == 1 && owner.pid == 0 && owner.start == "" {
+			continue
+		}
+		stamp, err := strconv.ParseUint(strings.TrimPrefix(owner.start, "proc:"), 10, 64)
+		if owner.pid <= 0 || !strings.HasPrefix(owner.start, "proc:") || err != nil || stamp == 0 || owner.start != "proc:"+strconv.FormatUint(stamp, 10) {
+			return fmt.Errorf("invalid %s identity: pid=%d start=%q", owner.name, owner.pid, owner.start)
+		}
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("publisher join: %w", err)
+		}
+		live := false
+		for _, owner := range owners {
+			if owner.pid == 0 {
+				continue
+			}
+			raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", owner.pid))
+			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("inspect %s pid=%d start=%s: %w", owner.name, owner.pid, owner.start, err)
+			}
+			end := strings.LastIndexByte(string(raw), ')')
+			if end < 0 {
+				return fmt.Errorf("invalid %s stat for pid=%d", owner.name, owner.pid)
+			}
+			fields := strings.Fields(string(raw[end+1:]))
+			if len(fields) < 20 {
+				return fmt.Errorf("incomplete %s stat for pid=%d", owner.name, owner.pid)
+			}
+			stamp, err := strconv.ParseUint(fields[19], 10, 64)
+			if err != nil || stamp == 0 {
+				return fmt.Errorf("invalid %s start for pid=%d", owner.name, owner.pid)
+			}
+			if "proc:"+fields[19] != owner.start || fields[0] == "Z" || fields[0] == "X" {
+				continue
+			}
+			live = true
+		}
+		if !live {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("publisher join supervisor=%d/%s launcher=%d/%s: %w", supervisor, start, launcher, launcherStart, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestDispatchPublisherJoin(t *testing.T) {
+	root := t.TempDir()
+	// The owned publisher cannot publish its final record until stdin is released.
+	cmd := exec.Command("/bin/sh", "-c", `read release && printf final > "$1"`, "publisher", filepath.Join(root, "dispatch.json"))
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = input.Close(); _ = cmd.Wait() }()
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(string(raw[strings.LastIndexByte(string(raw), ')')+1:]))
+	start := "proc:" + fields[19]
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, tuple := range []struct{ name, start string }{{"missing", ""}, {"malformed", "proc:no"}, {"noncanonical", "proc:01"}} {
+		t.Run(tuple.name, func(t *testing.T) {
+			if err := waitDispatchPublishers(ctx, cmd.Process.Pid, tuple.start, 0, ""); err == nil {
+				t.Fatal("unknown publisher accepted")
+			}
+		})
+	}
+	// An unrelated live identity must not be joined; the owned process stays live.
+	reused := "proc:" + strconv.FormatUint(^uint64(0), 10)
+	if reused == start {
+		t.Fatal("unexpected synthetic start identity")
+	}
+	if err := waitDispatchPublishers(ctx, cmd.Process.Pid, reused, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	expired, expire := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer expire()
+	if err := waitDispatchPublishers(expired, cmd.Process.Pid, start, 0, ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("live publisher accepted: %v", err)
+	}
+	joined := make(chan error, 1)
+	go func() { joined <- waitDispatchPublishers(ctx, cmd.Process.Pid, start, 0, "") }()
+	select {
+	case err := <-joined:
+		t.Fatalf("join returned before final publication: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	if _, err := input.Write([]byte("release\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-joined; err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(root, "dispatch.json"))
+	if err != nil || string(body) != "final" {
+		t.Fatalf("final publication missing: %q %v", body, err)
+	}
+	// Reaped or zombie publishers have no remaining write lifetime.
+	if err := waitDispatchPublishers(ctx, cmd.Process.Pid, start, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDispatchCloseLogsStopReasonKnownAfterInspectOrOnLaterClose(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	for _, ends := range []string{"during_inspect", "before_later_close"} {
+		t.Run(ends, func(t *testing.T) {
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "normalize").With(logctx.TaskARN, logbudget.TaskARN))
+			defer slog.SetDefault(old)
+			cause := errors.New("stop")
+			parent, end := context.WithCancelCause(context.Background())
+			defer end(nil)
+			work := logctx.WithStopCause(parent, "task_canceled", cause)
+			cancels := 0
+			runner := agentRunnerFunc(func(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				observation := dispatchObservation{Handle: "test-native-normalize", Invocation: id, State: "running"}
+				switch spec.Args[1] {
+				case "inspect":
+					if ends == "during_inspect" {
+						end(cause)
+					}
+				case "cancel":
+					if cancels++; ends == "before_later_close" && cancels == 1 {
+						return reviewer.ProcessResult{ExitCode: 70}, errors.New("cancel failed")
+					}
+					observation.Stopped = true
+				default:
+					t.Fatalf("unexpected command: %v", spec.Args)
+				}
+				body, _ := json.Marshal(observation)
+				return reviewer.ProcessResult{Stdout: body}, nil
+			})
+			sequence := (reviewer.Config{Runner: runner}).NewProcessSequence(context.Background())
+			defer func() { _ = sequence.Finish(nil) }()
+			d := dispatchConversation{spec: reviewer.ProcessSpec{Path: "/bin/true", Dir: t.TempDir()}, sequence: sequence, handle: "test-native-normalize", invocation: id}
+			if ends == "before_later_close" {
+				// The work is still live: the first close has no reason and its cancel fails.
+				if err := d.close(work); err == nil || d.stopped || logs.Len() != 0 {
+					t.Fatalf("first close: err=%v stopped=%v logs=%s", err, d.stopped, logs.String())
+				}
+				end(cause)
+			}
+			if err := d.close(work); err != nil || !d.stopped {
+				t.Fatalf("worker not stopped: %v", err)
+			}
+			var stops []map[string]any
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] == "stop_requested" {
+					stops = append(stops, line)
+				}
+			}
+			if len(stops) != 1 || stops[0]["reason"] != "task_canceled" || stops[0]["target"] != "native_process" || stops[0]["level"] != "WARN" {
+				t.Fatalf("want one task_canceled stop line, got %v", stops)
+			}
+			logbudgettest.Check(t, logbudget.StopRequest, logs.Bytes())
+		})
+	}
+}

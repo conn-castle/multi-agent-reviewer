@@ -34,7 +34,7 @@ const originals = {
     source: "Muse",
   },
 };
-const combined = [
+const consolidated = [
   {
     number: 1,
     title: "Keep the key. Avoid a second charge.",
@@ -65,7 +65,7 @@ export default function ReviewExample() {
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
-  const findings = selected === "all" ? combined : [originals[selected]];
+  const findings = selected === "all" ? consolidated : [originals[selected]];
   return (
     <section
       id="review"
@@ -75,7 +75,7 @@ export default function ReviewExample() {
       <div className="section-caption">
         <h2 id="review-title">See what each agent found.</h2>
         <span>
-          Inspect the independent findings and the combined review in this
+          Inspect the independent findings and the consolidated review in this
           example.
         </span>
       </div>
@@ -158,7 +158,7 @@ export default function ReviewExample() {
                       key === "all" ? "review" : "review-" + key;
                   }}
                 >
-                  {key === "all" ? "Combined" : originals[key].source}
+                  {key === "all" ? "Consolidated" : originals[key].source}
                 </button>
               ))}
             </div>
@@ -167,7 +167,7 @@ export default function ReviewExample() {
                 <article key={finding.number} className="finding">
                   <div className="finding-meta">
                     {selected === "all"
-                      ? "Combined finding "
+                      ? "Consolidated finding "
                       : "Original example finding "}
                     {finding.number}
                   </div>
@@ -182,7 +182,7 @@ export default function ReviewExample() {
         <div className="example-foot">
           <strong>
             {selected === "all"
-              ? "5 reviewers → 1 combined review"
+              ? "5 reviewers → 1 consolidated review"
               : originals[selected].source + " · Original example finding"}
           </strong>
           <span className="delivery-label">
@@ -206,7 +206,7 @@ export default function ReviewExample() {
       </div>
       <p className="demo-note">
         Choose a name to read its original example finding. In MAR, you choose
-        your reviewers; attribution stays attached to the combined review.
+        your reviewers; attribution stays attached to the consolidated review.
       </p>
     </section>
   );

@@ -20,9 +20,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/release"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -62,16 +62,16 @@ type Event struct {
 	// FixtureJoin retains only the join verdict of a fixture execution. The
 	// execution's frozen provider outcomes must all be fixture outcomes.
 	FixtureJoin bool `json:"fixture_join,omitempty"`
-	// Extraction requests one branch's typed extraction result instead of a
+	// Normalization requests one branch's typed normalization result instead of a
 	// Check update. It never reaches the native-provider reconciler.
-	Extraction *ExtractionReport `json:"extraction,omitempty"`
-	// Normalization probes aggregate startup without writing a Check.
-	Normalization *NormalizationRetryProbe `json:"normalization,omitempty"`
-	// Finalization only proves startup safety; it never reports publication.
-	Finalization *FinalizationRetryProbe `json:"finalization,omitempty"`
+	Normalization *NormalizationReport `json:"extraction,omitempty"`
+	// Consolidation probes aggregate startup without writing a Check.
+	Consolidation *ConsolidationRetryProbe `json:"normalization,omitempty"`
+	// Publication only proves startup safety; it never reports publication.
+	Publish *PublicationRetryProbe `json:"finalization,omitempty"`
 	// ProviderBranch names the branch whose native review this Check update
 	// follows; the result then also carries that branch's verified native
-	// outcome, so the workflow need not launch extraction to skip a failure.
+	// outcome, so the workflow need not launch normalization to skip a failure.
 	ProviderBranch *BranchIdentity `json:"provider_branch,omitempty"`
 	// StageStartedAt is overwritten by SFN from a once-captured host timestamp.
 	StageStartedAt    string `json:"stage_started_at,omitempty"`
@@ -104,9 +104,9 @@ type Result struct {
 	Status             string         `json:"status,omitempty"`
 	Conclusion         string         `json:"conclusion,omitempty"`
 	Branch             *BranchResult  `json:"branch,omitempty"`
-	ExtractionRetry    *bool          `json:"extraction_retry,omitempty"`
-	NormalizationRetry *bool          `json:"normalization_retry,omitempty"`
-	FinalizationRetry  *bool          `json:"finalization_retry,omitempty"`
+	NormalizationRetry *bool          `json:"extraction_retry,omitempty"`
+	ConsolidationRetry *bool          `json:"normalization_retry,omitempty"`
+	PublicationRetry   *bool          `json:"finalization_retry,omitempty"`
 	Native             *NativeOutcome `json:"native,omitempty"`
 }
 
@@ -164,13 +164,13 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		generation = req.Recovery.Generation
 	}
 	ctx = logctx.With(ctx, logctx.RunID, req.RunID, logctx.Generation, generation,
-		logctx.NormalizationAttemptID, req.NormalizationAttemptID)
-	if (event.Normalization != nil || event.Finalization != nil) && (event.Normalization != nil && event.Finalization != nil || event.Extraction != nil || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "") {
+		logctx.ConsolidationAttemptID, req.ConsolidationAttemptID)
+	if (event.Consolidation != nil || event.Publish != nil) && (event.Consolidation != nil && event.Publish != nil || event.Normalization != nil || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "") {
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "aggregate retry probe cannot be combined with a Check update or branch report"}
 	}
 	if event.ProviderBranch != nil {
 		branch, found := branchOf(req, *event.ProviderBranch)
-		if !found || event.Extraction != nil || event.Join != nil || event.Failed {
+		if !found || event.Normalization != nil || event.Join != nil || event.Failed {
 			return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "provider report does not name a branch of this execution"}
 		}
 		// Deciding the branch's route never fails or replaces the Check update.
@@ -178,7 +178,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 			if retErr == nil {
 				result.Native = r.nativeOutcome(ctx, req, branch)
 				if result.Native != nil && result.Native.Outcome == "failed" {
-					// The workflow decides the extraction skip after this callback;
+					// The workflow decides the normalization skip after this callback;
 					// this records only the failure the reporter verified.
 					slog.DebugContext(ctx, "native_outcome_verified", "operation", "report_native_outcome", "outcome", "failed",
 						logctx.Provider, branch.Provider, logctx.ReviewerID, logctx.Token(branch.ReviewerKey()), logctx.ProviderAttemptID, branch.ProviderAttemptID)
@@ -190,7 +190,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	// executions cannot create Checks or overwrite the latest attempt.
 	knownCheckID := int64(0)
 	var previousExecutionARN string
-	if event.Extraction == nil && event.Normalization == nil && event.Finalization == nil && r.Recovery != nil {
+	if event.Normalization == nil && event.Consolidation == nil && event.Publish == nil && r.Recovery != nil {
 		var superseded bool
 		knownCheckID, previousExecutionARN, superseded, err = r.latestAttempt(ctx, arn, req, event.Join, result)
 		if superseded || err != nil {
@@ -207,9 +207,9 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if event.FixtureJoin {
 		return r.recordFixtureJoin(ctx, arn, req, event, result)
 	}
-	if event.Extraction != nil && (event.Join != nil || event.Failed) {
+	if event.Normalization != nil && (event.Join != nil || event.Failed) {
 		logUnretainedJoin(ctx, arn, event.Join, "combined_with_extraction")
-		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "extraction report cannot be combined with a Check update"}
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "normalization report cannot be combined with a Check update"}
 	}
 	if event.Join != nil {
 		// Capture before other reporting I/O so a later GitHub or artifact failure
@@ -227,18 +227,18 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 			// fails or replaces the report's own result: the trace already
 			// logged the ERROR stage_timing_storage_failed record, and a
 			// failed report keeps its primary failure. Failing a committed
-			// result (a recorded extraction, an updated Check) would
+			// result (a recorded normalization, an updated Check) would
 			// misreport it.
 			defer trace.Finish(ctx)
 		}
 	}
 	switch {
-	case event.Finalization != nil:
-		return r.finalizationRetry(ctx, req, *event.Finalization, result)
+	case event.Publish != nil:
+		return r.publicationRetry(ctx, req, *event.Publish, result)
+	case event.Consolidation != nil:
+		return r.consolidationRetry(ctx, req, *event.Consolidation, result)
 	case event.Normalization != nil:
-		return r.normalizationRetry(ctx, req, *event.Normalization, result)
-	case event.Extraction != nil:
-		return r.reportBranch(ctx, arn, req, *event.Extraction, result)
+		return r.reportBranch(ctx, arn, req, *event.Normalization, result)
 	}
 	owner, name, _ := prepare.ParseRepository(req.Repository) // DecodePrepare validated it.
 	req.Repository = owner + "/" + name
@@ -295,7 +295,7 @@ func (r Reporter) recordFixtureJoin(ctx context.Context, arn string, req cloudst
 	for _, provider := range req.Providers {
 		fixture = fixture && provider.ProductOutcome != ""
 	}
-	if !fixture || event.Join == nil || event.Extraction != nil {
+	if !fixture || event.Join == nil || event.Normalization != nil {
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "join", Message: "fixture join request does not match a fixture execution"}
 	}
 	if err := r.retainJoin(ctx, arn, req, *event.Join); err != nil {
@@ -337,7 +337,7 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 		// whose Check was already updated would misreport it.
 	}
 	terminal := execution.Status != types.ExecutionStatusRunning || failed
-	finished := terminal || states["Finalize"] == "success"
+	finished := terminal || states["Publish"] == "success"
 	generation := int64(0)
 	if req.Recovery != nil {
 		generation = req.Recovery.Generation
@@ -356,7 +356,7 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 		return nil
 	}
 	// The trusted reporter also observes failed/unreconciled workflows, which
-	// may never reach finalization. A committed reviewer success still counts.
+	// may never reach Publish. A committed reviewer success still counts.
 	var checkpointErr, evidenceErr error
 	defer func() { retErr = joinFailures(retErr, checkpointErr, evidenceErr) }()
 	if execution.StartDate != nil {
@@ -366,14 +366,14 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	s.writeHeader(req, run, runRaw != nil, check.StartedAt, check.Head)
 	switch {
 	case runRaw != nil:
-		s.add("Preparation", "success")
+		s.add("Prepare", "success")
 	case terminal:
-		s.add("Preparation", "failed")
+		s.add("Prepare", "failed")
 	default:
-		s.add("Preparation", "running")
+		s.add("Prepare", "running")
 	}
-	// Decode the verified aggregate record before extraction accounting.
-	normPresent, norm, err := r.normalizationRecord(ctx, req)
+	// Decode the verified aggregate record before normalization accounting.
+	normPresent, norm, err := r.consolidationRecord(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -383,21 +383,21 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	normSuccess := false
 	if normPresent {
 		var normErr error
-		normSuccess, normErr = r.normalizationOutcome(ctx, s, req, run, norm)
+		normSuccess, normErr = r.consolidationOutcome(ctx, s, req, run, norm)
 		evidenceErr = joinFailures(evidenceErr, normErr)
 	} else if successes > 0 || !finished {
-		s.add("Normalization", missingOutcome(states["Normalize"], finished))
+		s.add("Consolidate", missingOutcome(states["Consolidate"], finished))
 	} else {
-		s.add("Normalization", "not_started")
+		s.add("Consolidate", "not_started")
 	}
-	if states["Finalize"] == "success" {
+	if states["Publish"] == "success" {
 		if normSuccess {
-			s.add("Publication and history", "success")
+			s.add("Publish", "success")
 		} else {
-			s.WriteString("- **Publication:** no review published because normalization did not succeed.\n- **History:** recorded.\n")
+			s.WriteString("- **Publish:** no review published because Consolidate did not succeed.\n- **History:** recorded.\n")
 		}
 	} else {
-		s.add("Publication and history", missingOutcome(states["Finalize"], finished))
+		s.add("Publish", missingOutcome(states["Publish"], finished))
 	}
 	if checkpointErr != nil {
 		s.add("Reviewed-commit checkpoint", "failed")
@@ -563,12 +563,12 @@ func pullRequestURL(repository string, pullNumber int) string {
 }
 
 // normalizationRecord reads the aggregate record; norm is nil when it is invalid or another attempt's.
-func (r Reporter) normalizationRecord(ctx context.Context, req cloudstage.PrepareRequest) (present bool, norm *manifests.NormalizationAttempt, err error) {
-	raw, err := r.readRunArtifact(ctx, req.RunID, manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
+func (r Reporter) consolidationRecord(ctx context.Context, req cloudstage.PrepareRequest) (present bool, norm *manifests.ConsolidationAttempt, err error) {
+	raw, err := r.readRunArtifact(ctx, req.RunID, manifests.ConsolidationAttemptPath(req.ConsolidationAttemptID))
 	if err != nil || raw == nil {
 		return false, nil, err
 	}
-	if m, err := manifests.DecodeNormalizationAttempt(raw); err == nil && m.RunID == req.RunID && m.NormalizationAttemptID == req.NormalizationAttemptID {
+	if m, err := manifests.DecodeConsolidationAttempt(raw); err == nil && m.RunID == req.RunID && m.ConsolidationAttemptID == req.ConsolidationAttemptID {
 		return true, &m, nil
 	}
 	return true, nil, nil
@@ -605,7 +605,7 @@ func (s *checkSummary) addText(label, class, text string) {
 
 // lostEvidence names, on the report made after the execution ended, a stored
 // record that failed verification or a fidelity-warnings record that committed
-// grouping referenced but is missing. Other missing records are not logged: a
+// consolidation referenced but is missing. Other missing records are not logged: a
 // step that a stopped, failed or timed-out execution cut short has its own
 // failure lines. A returned error is reported by review_status_update_failed.
 func (s *checkSummary) lostEvidence(ctx context.Context, runID, evidence, reviewerID, class string) {
@@ -646,7 +646,7 @@ func (s *checkSummary) writeHeader(req cloudstage.PrepareRequest, run prepare.Ma
 		fmt.Fprintf(s, "**Recovery attempt %d** uses this original pinned commit and the currently deployed release.\n\n", req.Recovery.Generation)
 		for _, p := range req.Providers {
 			if p.ReuseNative {
-				fmt.Fprintf(s, "- Reused native review: %s; extraction runs again in this recovery.\n", p.ReviewerKey())
+				fmt.Fprintf(s, "- Reused native review: %s; Normalize runs again in this recovery.\n", p.ReviewerKey())
 			}
 		}
 	}
@@ -655,13 +655,13 @@ func (s *checkSummary) writeHeader(req cloudstage.PrepareRequest, run prepare.Ma
 func (s *checkSummary) writeReconnectLinks(managementURL string) {
 	for _, provider := range reviewsettings.Providers {
 		if s.blocked[provider] {
-			name := normalize.ProviderHeading(provider)
+			name := findings.ProviderHeading(provider)
 			fmt.Fprintf(s, "\n[Reconnect or switch %s account](%s/connections/%s). Management shows identity from last sign-in, not live quota. You may instead wait for the provider reset.\n", name, strings.TrimSuffix(managementURL, "/"), provider)
 		}
 	}
 }
 
-// reviewerOutcomes adds each reviewer's outcome (and a native success's extraction) and counts successes.
+// reviewerOutcomes adds each reviewer's outcome (and a native success's normalization) and counts successes.
 func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req cloudstage.PrepareRequest, run prepare.Manifest, runRaw []byte, states map[string]string, finished bool) (successes int, evidenceErr error) {
 	loadedRun := stage.LoadedRun{Manifest: run}
 	loadedRun.Size, loadedRun.SHA256 = artifacts.HashBytes(runRaw)
@@ -697,7 +697,7 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 		}
 		label := provider.ReviewerKey()
 		if runRaw != nil {
-			label = normalize.EscapeMarkdown(run.ReviewerDisplay(provider.ReviewerKey()))
+			label = findings.EscapeMarkdown(run.ReviewerDisplay(provider.ReviewerKey()))
 		}
 		if class == "usage_limit" || class == "authentication_required" {
 			s.block(provider.Provider)
@@ -707,32 +707,32 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 		}
 		s.add(label, class)
 		if detail != "" {
-			fmt.Fprintf(s, "  Diagnostic: %s\n", normalize.LiteralMarkdown(detail))
+			fmt.Fprintf(s, "  Diagnostic: %s\n", findings.LiteralMarkdown(detail))
 		}
 		if incomplete != "" {
 			fmt.Fprintf(s, "- **%s diagnostics:** incomplete capture; inspect the private %s for this attempt.\n", label, incomplete)
 		}
 		if nativeSuccess {
-			missing := missingOutcome(states[provider.ReviewerKey()+extractSuffix], finished)
-			evidenceErr = joinFailures(evidenceErr, r.extractionOutcome(ctx, s, req, loadedRun, provider, label, missing))
+			missing := missingOutcome(states[provider.ReviewerKey()+normalizeSuffix], finished)
+			evidenceErr = joinFailures(evidenceErr, r.normalizationOutcome(ctx, s, req, loadedRun, provider, label, missing))
 		}
 	}
 	return successes, evidenceErr
 }
 
-// extractionOutcome adds a native success's extraction outcome; missing applies while no record exists.
-func (r Reporter) extractionOutcome(ctx context.Context, s *checkSummary, req cloudstage.PrepareRequest, loadedRun stage.LoadedRun, provider cloudstage.ProviderWork, label, missing string) (evidenceErr error) {
-	// Extraction status is derived from its verified artifacts, never
+// normalizationOutcome adds a native success's normalization outcome; missing applies while no record exists.
+func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req cloudstage.PrepareRequest, loadedRun stage.LoadedRun, provider cloudstage.ProviderWork, label, missing string) (evidenceErr error) {
+	// Normalization status is derived from its verified artifacts, never
 	// from task exit or a workflow flag. A missing record is not empty.
-	state, err := r.deriveExtraction(ctx, req.Bucket, loadedRun, provider, req.NormalizationAttemptID)
+	state, err := r.deriveNormalization(ctx, req.Bucket, loadedRun, provider, req.ConsolidationAttemptID)
 	class := state.class
 	if err != nil {
-		evidenceErr = evidenceFailure("reviewer "+provider.ReviewerKey()+" extraction record could not be verified", err)
+		evidenceErr = evidenceFailure("reviewer "+provider.ReviewerKey()+" normalization record could not be verified", err)
 		class = "artifact_transfer_failed"
 	} else if class == "missing" {
 		class = missing
 		if class == "not_started" {
-			class = "missing_outcome" // A successful native review always requires extraction.
+			class = "missing_outcome" // A successful native review always requires Normalize.
 		}
 	}
 	text := reviewer.OutcomeText(class)
@@ -743,21 +743,21 @@ func (r Reporter) extractionOutcome(ctx context.Context, s *checkSummary, req cl
 		text = "ended without a completion record"
 	}
 	if class == "usage_limit" || class == "authentication_required" {
-		s.block(stage.NormalizationSelection(loadedRun.Manifest).Agent)
+		s.block(stage.NormalizeSelection(loadedRun.Manifest).Agent)
 	}
 	if class == "invalid_manifest" {
 		s.lostEvidence(ctx, req.RunID, "extraction", provider.ReviewerKey(), class)
 	}
-	s.addText(label+" extraction", class, text)
+	s.addText(label+" Normalize", class, text)
 	if m := state.manifest; m != nil {
 		if m.Failure != "" {
-			fmt.Fprintf(s, "  Diagnostic: %s\n", normalize.LiteralMarkdown(m.Failure))
+			fmt.Fprintf(s, "  Diagnostic: %s\n", findings.LiteralMarkdown(m.Failure))
 		}
 		if m.RecordedBy == "orchestration" {
-			s.WriteString("  Recorded by the workflow after the extraction task ended without a completion record; inspect the retained launch evidence.\n")
+			s.WriteString("  Recorded by the workflow after the Normalize task ended without a completion record; inspect the retained launch evidence.\n")
 		}
 		if incomplete := incompleteCapture(m.ExecutionEvidence); incomplete != "" {
-			fmt.Fprintf(s, "- **%s extraction diagnostics:** incomplete capture; inspect the private %s for this attempt.\n", label, incomplete)
+			fmt.Fprintf(s, "- **%s Normalize diagnostics:** incomplete capture; inspect the private %s for this attempt.\n", label, incomplete)
 		}
 	}
 	return evidenceErr
@@ -788,11 +788,11 @@ func (r Reporter) recordCheckpoint(ctx context.Context, successes int, run prepa
 	return nil
 }
 
-// normalizationOutcome adds a present aggregate record's outcome; a nil norm means it is invalid.
-func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req cloudstage.PrepareRequest, run prepare.Manifest, norm *manifests.NormalizationAttempt) (normSuccess bool, evidenceErr error) {
+// consolidationOutcome adds a present aggregate record's outcome; a nil norm means it is invalid.
+func (r Reporter) consolidationOutcome(ctx context.Context, s *checkSummary, req cloudstage.PrepareRequest, run prepare.Manifest, norm *manifests.ConsolidationAttempt) (normSuccess bool, evidenceErr error) {
 	if norm == nil {
 		s.lostEvidence(ctx, req.RunID, "normalization", "", "invalid_manifest")
-		s.add("Normalization", "invalid_manifest")
+		s.add("Consolidate", "invalid_manifest")
 		return false, nil
 	}
 	m := *norm
@@ -800,16 +800,16 @@ func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req
 	if m.Classification == "usage_limit" || m.Classification == "authentication_required" {
 		s.block(m.Agent)
 	}
-	s.add("Normalization", m.Classification)
+	s.add("Consolidate", m.Classification)
 	if m.Failure != "" {
-		fmt.Fprintf(s, "  Diagnostic: %s\n", normalize.LiteralMarkdown(m.Failure))
+		fmt.Fprintf(s, "  Diagnostic: %s\n", findings.LiteralMarkdown(m.Failure))
 	}
 	if normSuccess && m.Warnings != nil {
 		warnings, class, err := r.fidelityWarnings(ctx, req.Bucket, m)
 		if err != nil {
 			evidenceErr = evidenceFailure("fidelity warnings record could not be read", err)
 		}
-		// Committed grouping referenced this record, so a missing one is lost.
+		// Committed consolidation referenced this record, so a missing one is lost.
 		if class == "invalid_manifest" || class == "missing_outcome" {
 			s.lostEvidence(ctx, req.RunID, "fidelity_warnings", "", class)
 		}
@@ -823,7 +823,7 @@ func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req
 }
 
 // conclude sets the Check's status, conclusion and title for an execution that is terminal or whose
-// finalization succeeded while still running, and appends any timeout, stop or release notice.
+// publication succeeded while still running, and appends any timeout, stop or release notice.
 func conclude(check *Check, s *checkSummary, execution *sfn.DescribeExecutionOutput, history []types.HistoryEvent, failed, normSuccess bool) {
 	check.Status = "completed"
 	check.Conclusion = "success"
@@ -863,7 +863,7 @@ func (r Reporter) offerResume(ctx context.Context, s *checkSummary, check *Check
 	}
 	if eligible {
 		check.Actions = []Action{{Label: "Resume review", Description: "Retry after restoring provider capacity", Identifier: ResumeAction}}
-		s.WriteString("\nNo combined review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action.\n")
+		s.WriteString("\nNo review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action.\n")
 	}
 	return evidenceErr
 }
@@ -1114,8 +1114,8 @@ func missingOutcome(state string, finished bool) string {
 	return "running"
 }
 
-// extractSuffix keys an instance's extraction task state apart from its review.
-const extractSuffix = "/extract"
+// normalizeSuffix keys an instance's Normalize state separately from its Review state.
+const normalizeSuffix = "/normalize"
 
 // mapIterations attributes events to their Map iteration by ancestry rather
 // than interleaved event order. Parents always precede children in history.
@@ -1159,8 +1159,8 @@ func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWo
 		}
 		p, ok := iterationReviewer(iterations, event, selected[0])
 		switch {
-		case ok && name == "extract":
-			return p.ReviewerKey() + extractSuffix
+		case ok && name == "Normalize":
+			return p.ReviewerKey() + normalizeSuffix
 		case ok && p.Provider == name:
 			return p.ReviewerKey()
 		}
@@ -1214,24 +1214,21 @@ func stageName(name string) string {
 	if strings.HasSuffix(name, "PrepareCapacityFallback") {
 		return "Prepare"
 	}
-	for _, stage := range []string{"Normalize", "Finalize"} {
-		for _, suffix := range []string{"Retry2", "Retry3", "RetryWait1", "RetryWait2"} {
-			if strings.HasSuffix(name, stage+suffix) {
-				return stage
+	// These suffixes are the deployed state names retained in execution history.
+	for _, stage := range []struct{ state, step string }{
+		{"Extract", "Normalize"},
+		{"Normalize", "Consolidate"},
+		{"Finalize", "Publish"},
+	} {
+		for _, suffix := range []string{"", "Retry2", "Retry3", "RetryWait1", "RetryWait2"} {
+			if strings.HasSuffix(name, stage.state+suffix) {
+				return stage.step
 			}
 		}
 	}
-	for _, stage := range []string{"Admission", "Prepare", "Normalize", "Finalize"} {
+	for _, stage := range []string{"Admission", "Prepare"} {
 		if strings.HasSuffix(name, stage) {
 			return stage
-		}
-	}
-	// One extraction task per Map branch; its instance comes from the iteration.
-	// A retry wait is entered only after the recovery guard approves it.
-	// Probe tasks must not overwrite the failed extraction while deciding.
-	for _, suffix := range []string{"Extract", "ExtractRetry2", "ExtractRetry3", "ExtractRetryWait1", "ExtractRetryWait2"} {
-		if strings.HasSuffix(name, suffix) {
-			return "extract"
 		}
 	}
 	for _, provider := range []string{"Codex", "Claude", "Grok", "Antigravity", "Muse"} {

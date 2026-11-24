@@ -25,9 +25,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -406,7 +406,7 @@ func retainDeploymentFor(t *testing.T, s fixtureStore, recorderPresent bool) *ma
 
 type modelWarnings struct{}
 
-func (modelWarnings) Normalize(ctx context.Context, req normalize.Request) error {
+func (modelWarnings) Run(ctx context.Context, req findings.Request) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -426,8 +426,8 @@ func (modelWarnings) Normalize(ctx context.Context, req normalize.Request) error
 		return fmt.Errorf("expected two findings, got %d", len(in.Findings))
 	}
 	a, bID := in.Findings[0].ID, in.Findings[1].ID
-	result := normalize.Grouping{Groups: []normalize.FindingGroup{{Members: []string{a, bID}, Representative: a, Rationale: "Same synthetic passage."}},
-		Warnings: []normalize.FidelityWarning{{FindingID: bID, Reason: "Synthetic wording differs."}}}
+	result := findings.Consolidation{Groups: []findings.FindingGroup{{Members: []string{a, bID}, Representative: a, Rationale: "Same synthetic passage."}},
+		Warnings: []findings.FidelityWarning{{FindingID: bID, Reason: "Synthetic wording differs."}}}
 	b, err = json.Marshal(result)
 	if err != nil {
 		return err
@@ -496,12 +496,12 @@ func providerWithCapture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, 
 	}
 }
 
-func extract(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork) cloudstage.ExtractRequest {
+func normalizeFixture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork) cloudstage.NormalizeRequest {
 	t.Helper()
-	req := cloudstage.ExtractRequest{RunID: i.RunID, Bucket: testBucket, ReviewerID: p.ReviewerKey(), Provider: p.Provider,
-		ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: i.NormalizationAttemptID, Fixture: true}
-	if out, err := cloudstage.Extract(t.Context(), encode(t, req), host(t, s)); err != nil || out.Classification != "success" {
-		t.Fatalf("fixture extraction: %+v %v", out, err)
+	req := cloudstage.NormalizeRequest{RunID: i.RunID, Bucket: testBucket, ReviewerID: p.ReviewerKey(), Provider: p.Provider,
+		ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: i.ConsolidationAttemptID, Fixture: true}
+	if out, err := cloudstage.Normalize(t.Context(), encode(t, req), host(t, s)); err != nil || out.Classification != "success" {
+		t.Fatalf("fixture normalization: %+v %v", out, err)
 	}
 	return req
 }
@@ -522,7 +522,7 @@ func completeRunMode(t *testing.T, s fixtureStore, mode string, providers ...str
 	var tasks []string
 	for index, p := range i.Providers {
 		provider(t, s, i, p, m, true)
-		x := extract(t, s, i, p)
+		x := normalizeFixture(t, s, i, p)
 		selected = append(selected, stage.ProviderAttemptIdentity{Provider: p.Provider, ReviewerID: p.ReviewerID, AttemptID: p.ProviderAttemptID})
 		branch := w.iteration(wait, int32(index))
 		call := cloudstage.ReviewRequest{RunID: i.RunID, Bucket: testBucket, Provider: p.Provider, ReviewerID: p.ReviewerKey(), ProviderAttemptID: p.ProviderAttemptID}
@@ -534,16 +534,16 @@ func completeRunMode(t *testing.T, s fixtureStore, mode string, providers ...str
 		tasks = append(tasks, task)
 		w.task("Extract", reviewed, task, callDigest(t, s, "extract", x), "extract", "")
 	}
-	schemas, err := normalize.LoadOperationSchemas("../../schemas")
+	schemas, err := findings.LoadOperationSchemas("../../schemas")
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := stage.ExecuteGrouping(t.Context(), stage.GroupingRequest{Store: s, Bucket: testBucket, RunID: i.RunID, NormalizationAttemptID: i.NormalizationAttemptID,
-		Providers: selected, Normalizer: modelWarnings{}, Schemas: schemas, WorkDir: t.TempDir(), Now: func() time.Time { return origin }})
+	n := stage.ExecuteConsolidate(t.Context(), stage.ConsolidateRequest{Store: s, Bucket: testBucket, RunID: i.RunID, ConsolidationAttemptID: i.ConsolidationAttemptID,
+		Providers: selected, FindingsAgent: modelWarnings{}, Schemas: schemas, WorkDir: t.TempDir(), Now: func() time.Time { return origin }})
 	if n.Err != nil || len(n.Warnings) != 1 {
-		t.Fatalf("fixture grouping: %+v", n)
+		t.Fatalf("fixture consolidation: %+v", n)
 	}
-	request := cloudstage.NormalizeRequest{RunID: i.RunID, Bucket: testBucket, Repository: i.Repository, PullNumber: i.PullNumber, NormalizationAttemptID: i.NormalizationAttemptID, Providers: i.Providers}
+	request := cloudstage.ConsolidateRequest{RunID: i.RunID, Bucket: testBucket, Repository: i.Repository, PullNumber: i.PullNumber, ConsolidationAttemptID: i.ConsolidationAttemptID, Providers: i.Providers}
 	task := taskARN(30)
 	tasks = append(tasks, task)
 	_, done := w.task("Normalize", w.events[len(w.events)-1].Id, task, callDigest(t, s, "normalize", request), "normalize", "")
@@ -627,7 +627,7 @@ func TestGenerationsFixtureAndRedrive(t *testing.T) {
 
 	next := base
 	next.Providers = slices.Clone(base.Providers)
-	next.NormalizationAttemptID = "newnormalization"
+	next.ConsolidationAttemptID = "newnormalization"
 	next.StoredInputPath = cloudstage.RecoveryInputPath(1)
 	root := encode(t, base)
 	size, sum := artifacts.HashBytes(root)
@@ -637,7 +637,7 @@ func TestGenerationsFixtureAndRedrive(t *testing.T) {
 	next.Providers[0].ReuseNative = true
 	next.Providers[1].ProviderAttemptID = "newnativeattempt"
 	put(t, s, runKey(next.RunID, next.StoredInputPath), encode(t, next))
-	x := extract(t, s, next, next.Providers[0])
+	x := normalizeFixture(t, s, next, next.Providers[0])
 	resume := workflow{machine: "ResumeCanaryMachine", run: next.RunID, generation: 1}
 	branch := resume.iteration(resume.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0)
 	task = taskARN(42)
@@ -659,7 +659,7 @@ func TestGenerationsFixtureAndRedrive(t *testing.T) {
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND generation=0 AND kind='review' AND launch_ordinal=0
 		AND task_arn IS NULL AND unavailable->>'task_arn'='ambiguous_attempt' AND step_folder LIKE '%'||$2`, base.RunID, firstKey)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.timing WHERE run_id=$1 AND step_folder LIKE '%'||$2`, base.RunID, firstKey)
-	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND generation=1 AND kind='extract' AND fixture AND step_folder LIKE '%'||$2`, base.RunID, next.NormalizationAttemptID)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND generation=1 AND kind='extract' AND fixture AND step_folder LIKE '%'||$2`, base.RunID, next.ConsolidationAttemptID)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND generation=1 AND kind='review'`, base.RunID)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.executions WHERE run_id=$1 AND generation=1 AND requested_by=21`, base.RunID)
 }

@@ -21,9 +21,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -208,7 +208,7 @@ func (h Handler) reviewRepositories(r *http.Request, w http.ResponseWriter) ([]R
 func historySummary(rec postgres.Record) reviewSummary {
 	r := rec.Run
 	state, progress := "complete", "Review published"
-	if r.NormalizationOutcome != "success" || r.GitHubReviewURL == "" {
+	if r.ConsolidationOutcome != "success" || r.GitHubReviewURL == "" {
 		state, progress = "interrupted", "Review did not finish publishing. Open the GitHub Check for recovery."
 	}
 	agents := []string{}
@@ -224,8 +224,8 @@ func historySummary(rec postgres.Record) reviewSummary {
 	}
 	var end *time.Time
 	duration := "Unavailable"
-	if !r.FinalizedAt.IsZero() {
-		final := r.FinalizedAt
+	if !r.PublishCompletedAt.IsZero() {
+		final := r.PublishCompletedAt
 		end = &final
 		duration = reviewDuration(final.Sub(r.PreparedAt))
 	}
@@ -244,7 +244,7 @@ func (s *ReviewService) active(ctx context.Context, token string, since time.Tim
 }
 
 // stoppedStatuses end a workflow without success. A review that stops before
-// its finalizer runs, such as a failed preparation, has no history record.
+// its Publish task runs, such as a failed preparation, has no history record.
 var stoppedStatuses = []types.ExecutionStatus{types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted}
 
 // stopped lists the most recent page of each stopped status; more reports
@@ -468,7 +468,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// Reviews that stopped before their finalizer recorded history exist only
+	// Reviews that stopped before their Publish task recorded history exist only
 	// as stopped workflow executions; show them with the first history page.
 	var stopped []reviewSummary
 	if cursor.Time.IsZero() && tab != "running" {
@@ -556,7 +556,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 			messages = append(messages, fmt.Sprintf("Findings counts for %d %s could not be verified and are not shown. Open the review or GitHub for its published findings.", unverified, map[bool]string{true: "review", false: "reviews"}[unverified == 1]))
 		}
 		if unattributed > 0 {
-			messages = append(messages, fmt.Sprintf("%d published %s no verified grouping evidence, so %s findings count is not shown. Open the review for its published summary and comments.", unattributed, map[bool]string{true: "review has", false: "reviews have"}[unattributed == 1], map[bool]string{true: "its", false: "their"}[unattributed == 1]))
+			messages = append(messages, fmt.Sprintf("%d published %s no verified consolidation evidence, so %s findings count is not shown. Open the review for its published summary and comments.", unattributed, map[bool]string{true: "review has", false: "reviews have"}[unattributed == 1], map[bool]string{true: "its", false: "their"}[unattributed == 1]))
 		}
 	}
 	h.Reviews.enrich(r.Context(), rows)
@@ -575,9 +575,9 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 
 // countFindings fills Findings for displayed completed rows from the same
 // verified artifacts as the review detail. A row that cannot be verified, or
-// whose published review has no verified grouping evidence, keeps a null
+// whose published review has no verified consolidation evidence, keeps a null
 // count; it never fails the page or receives a guess. It returns how many
-// rows failed verification and how many lacked grouping evidence.
+// rows failed verification and how many lacked consolidation evidence.
 func (s *ReviewService) countFindings(ctx context.Context, rows []reviewSummary, completed map[string]postgres.Record) (unverified, unattributed int) {
 	slots := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -785,9 +785,9 @@ func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if published.AttributionErr != nil {
 		operationFailed(r.Context(), 503, "review_attribution_unavailable", published.AttributionErr, "run_id", id)
-		detail.Message = "The published review is available, but its grouping evidence could not be verified, so source attribution and the total finding count are unavailable. Some findings may appear only in the review summary. This is expected for older runs or evidence larger than 8 MiB; open GitHub for publication details."
+		detail.Message = "The published review is available, but its consolidation evidence could not be verified, so source attribution and the total finding count are unavailable. Some findings may appear only in the review summary. This is expected for older runs or evidence larger than 8 MiB; open GitHub for publication details."
 	} else {
-		detail.Message = "Findings and source agreement come from the run’s verified grouping evidence. Source panels show the original native reviews. Open GitHub for published inline context and recovery actions."
+		detail.Message = "Findings and source agreement come from the run’s verified consolidation evidence. Source panels show the original native reviews. Open GitHub for published inline context and recovery actions."
 	}
 	rows := []reviewSummary{detail.Review}
 	h.Reviews.enrich(r.Context(), rows)
@@ -804,10 +804,10 @@ type publishedFindings struct {
 	// Findings holds the published summary card, when present, then either the
 	// verified attribution groups or, without attribution, the inline comments.
 	Findings []reviewFinding
-	// Count is the verified total: the number of grouping-evidence groups,
+	// Count is the verified total: the number of consolidation evidence groups,
 	// excluding the summary card. Rendering may place findings in the summary
 	// as general findings, so inline comments alone are not a total. Count is
-	// nil without a successful normalization or without verified grouping
+	// nil without a successful consolidation or without verified consolidation
 	// evidence (AttributionErr says why).
 	Count          *int
 	AttributionErr error
@@ -815,7 +815,7 @@ type publishedFindings struct {
 
 func publishedAttempt(rec postgres.Record) (postgres.AttemptRow, bool) {
 	for _, attempt := range rec.Attempts {
-		if attempt.Stage == "normalization" && attempt.AttemptID == rec.Run.NormalizationAttemptID && attempt.Outcome == "success" {
+		if attempt.Stage == "normalization" && attempt.AttemptID == rec.Run.ConsolidationAttemptID && attempt.Outcome == "success" {
 			return attempt, true
 		}
 	}
@@ -843,30 +843,30 @@ func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Recor
 		return out, nil
 	}
 	raw, err = s.verified(ctx, id, manifests.ObjectIdentity{Path: attempt.ManifestPath, SizeBytes: attempt.ManifestSize, SHA256: attempt.ManifestSHA256}, artifacts.MaxManifestBytes)
-	var norm manifests.NormalizationAttempt
+	var norm manifests.ConsolidationAttempt
 	if err == nil {
-		norm, err = manifests.DecodeNormalizationAttempt(raw)
+		norm, err = manifests.DecodeConsolidationAttempt(raw)
 	}
-	if err == nil && (norm.RunID != id || norm.NormalizationAttemptID != attempt.AttemptID || norm.NormalizedOutput == nil) {
-		err = errors.New("normalization identity mismatch")
+	if err == nil && (norm.RunID != id || norm.ConsolidationAttemptID != attempt.AttemptID || norm.ConsolidatedOutput == nil) {
+		err = errors.New("consolidation identity mismatch")
 	}
 	if err == nil {
-		output := norm.NormalizedOutput
-		raw, err = s.verified(ctx, id, manifests.ObjectIdentity{Path: manifests.NormalizationOutputPath(attempt.AttemptID), SizeBytes: output.SizeBytes, SHA256: output.SHA256}, normalize.OutputLimitBytes)
+		output := norm.ConsolidatedOutput
+		raw, err = s.verified(ctx, id, manifests.ObjectIdentity{Path: manifests.ConsolidationOutputPath(attempt.AttemptID), SizeBytes: output.SizeBytes, SHA256: output.SHA256}, findings.OutputLimitBytes)
 	}
-	var review normalize.Review
+	var review findings.Review
 	if err == nil {
-		review, err = normalize.RevalidateAttempt(raw, normalize.Attribution{AttemptID: attempt.AttemptID})
+		review, err = findings.RevalidateAttempt(raw, findings.Attribution{AttemptID: attempt.AttemptID})
 	}
 	if err != nil {
 		return out, err
 	}
-	evidence, attributionErr := s.groupingEvidence(ctx, out.Manifest, norm)
+	evidence, attributionErr := s.consolidationEvidence(ctx, out.Manifest, norm)
 	if attributionErr == nil {
-		// The verified grouping evidence holds every finding of the attempt:
-		// a hidden line naming any other is rejected as the finalizer rejects
+		// The verified consolidation evidence holds every finding of the attempt:
+		// a hidden line naming any other is rejected as the Publish task rejects
 		// it. Without that evidence the attempt check above is all it has.
-		if _, err := normalize.RevalidateAttempt(raw, evidenceAttribution(attempt.AttemptID, evidence)); err != nil {
+		if _, err := findings.RevalidateAttempt(raw, evidenceAttribution(attempt.AttemptID, evidence)); err != nil {
 			return out, err
 		}
 	}
@@ -882,7 +882,7 @@ func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Recor
 		for i, comment := range review.InlineComments {
 			// The page shows the body as GitHub does, without its hidden
 			// attribution line.
-			out.Findings = append(out.Findings, reviewFinding{ID: strconv.Itoa(i + 1), Title: "Review finding", File: comment.Path, Line: comment.Line, Body: normalize.CommentContent(comment.Body), Sources: []reviewSource{}})
+			out.Findings = append(out.Findings, reviewFinding{ID: strconv.Itoa(i + 1), Title: "Review finding", File: comment.Path, Line: comment.Line, Body: findings.CommentContent(comment.Body), Sources: []reviewSource{}})
 		}
 		return out, nil
 	}

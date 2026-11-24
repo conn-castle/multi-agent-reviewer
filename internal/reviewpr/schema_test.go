@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -218,11 +218,11 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatal("invalid run manifest was accepted")
 	}
 
-	reviewSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", normalize.SchemaFileName))
+	reviewSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", findings.SchemaFileName))
 	for _, path := range []string{"file.go", ".gitignore", ".github/workflows/ci.yml", "dir/file.name", ".../file", "dir with spaces/file.go"} {
-		raw, err := json.Marshal(normalize.Review{
-			OverallMarkdown: "Looks good.", Event: normalize.EventApprove,
-			InlineComments: []normalize.InlineComment{{Path: path, Line: 1, Side: normalize.SideRight, Body: "Check this."}},
+		raw, err := json.Marshal(findings.Review{
+			OverallMarkdown: "Looks good.", Event: findings.EventApprove,
+			InlineComments: []findings.InlineComment{{Path: path, Line: 1, Side: findings.SideRight, Body: "Check this."}},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -232,11 +232,11 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		}
 	}
 	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v7.schema.json"))
-	extractionSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "extraction-attempt-manifest.v1.schema.json"))
-	reviewRaw, err := json.Marshal(normalize.Review{
+	normalizationSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "extraction-attempt-manifest.v1.schema.json"))
+	reviewRaw, err := json.Marshal(findings.Review{
 		OverallMarkdown: "Looks good.",
-		Event:           normalize.EventApprove,
-		InlineComments:  []normalize.InlineComment{},
+		Event:           findings.EventApprove,
+		InlineComments:  []findings.InlineComment{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -280,21 +280,21 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	native := LinkedObject{Path: "providers/codex/review/codexattempt0001/native-output", SizeBytes: 12, SHA256: strings.Repeat("c", 64)}
 	providerManifest := LinkedObject{Path: "providers/codex/review/codexattempt0001/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)}
 	runManifest := LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)}
-	_, extractVersion, err := normalize.InstructionFor(normalize.OpExtract)
+	_, normalizeVersion, err := findings.InstructionFor(findings.OpNormalize)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, groupVersion, err := normalize.InstructionFor(normalize.OpGroup)
+	_, groupVersion, err := findings.InstructionFor(findings.OpConsolidate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	extractionSuccess := manifests.ExtractionAttempt{Agent: "codex",
-		SchemaVersion:          manifests.ExtractionAttemptSchema,
+	normalizationSuccess := manifests.NormalizationAttempt{Agent: "codex",
+		SchemaVersion:          manifests.NormalizationAttemptSchema,
 		RunID:                  "abcdefghijklmnop",
 		Provider:               reviewer.Codex,
 		ProviderAttemptID:      "codexattempt0001",
-		NormalizationAttemptID: "aggregatenorm000",
-		Input:                  &manifests.ExtractionInput{RunManifest: runManifest, ProviderAttempt: providerManifest, Source: native},
+		ConsolidationAttemptID: "aggregatenorm000",
+		Input:                  &manifests.NormalizationInput{RunManifest: runManifest, ProviderAttempt: providerManifest, Source: native},
 		Model:                  "gpt-5.6-luna",
 		Reasoning:              "low",
 		Outcome:                "success",
@@ -302,33 +302,33 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		StartedAt:              "2026-09-04T03:00:00Z",
 		CompletedAt:            "2026-09-04T03:01:00Z",
 		ElapsedMS:              1000,
-		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: extractVersion},
-		ExtractionOutput:       &RetainedObject{Path: "extraction-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
+		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: normalizeVersion},
+		NormalizationOutput:    &RetainedObject{Path: "extraction-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
 		CallLog:                &RetainedObject{Path: "call-log", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
 		ExecutionEvidence:      &reviewer.EvidenceReference{Path: "extraction/codex/aggregatenorm000/evidence/call-01/index.json", SizeBytes: 12, SHA256: strings.Repeat("e", 64), Complete: true},
 	}
-	extractionManifests := map[string]func(*manifests.ExtractionAttempt){
-		"success": func(*manifests.ExtractionAttempt) {},
-		"failed after input": func(m *manifests.ExtractionAttempt) {
-			m.Outcome, m.Classification, m.ExtractionOutput = "failed", "invalid_output", nil
+	normalizationManifests := map[string]func(*manifests.NormalizationAttempt){
+		"success": func(*manifests.NormalizationAttempt) {},
+		"failed after input": func(m *manifests.NormalizationAttempt) {
+			m.Outcome, m.Classification, m.NormalizationOutput = "failed", "invalid_output", nil
 		},
-		"failed before input": func(m *manifests.ExtractionAttempt) {
-			*m = manifests.ExtractionAttempt{Agent: "codex", SchemaVersion: m.SchemaVersion, RunID: m.RunID, Provider: m.Provider, ProviderAttemptID: m.ProviderAttemptID, NormalizationAttemptID: m.NormalizationAttemptID,
+		"failed before input": func(m *manifests.NormalizationAttempt) {
+			*m = manifests.NormalizationAttempt{Agent: "codex", SchemaVersion: m.SchemaVersion, RunID: m.RunID, Provider: m.Provider, ProviderAttemptID: m.ProviderAttemptID, ConsolidationAttemptID: m.ConsolidationAttemptID,
 				Outcome: "failed", Classification: "artifact_transfer_failed", StartedAt: m.StartedAt, CompletedAt: m.CompletedAt, ElapsedMS: m.ElapsedMS}
 		},
 	}
-	for name, mutate := range extractionManifests {
-		m := extractionSuccess
+	for name, mutate := range normalizationManifests {
+		m := normalizationSuccess
 		mutate(&m)
 		raw, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := manifests.DecodeExtractionAttempt(raw); err != nil {
-			t.Fatalf("runtime rejected %s extraction: %v", name, err)
+		if _, err := manifests.DecodeNormalizationAttempt(raw); err != nil {
+			t.Fatalf("runtime rejected %s Normalize: %v", name, err)
 		}
-		if err := validateJSON(extractionSchema, raw); err != nil {
-			t.Fatalf("schema rejected %s extraction: %v", name, err)
+		if err := validateJSON(normalizationSchema, raw); err != nil {
+			t.Fatalf("schema rejected %s Normalize: %v", name, err)
 		}
 	}
 	for name, mutate := range map[string]func(map[string]any){
@@ -337,7 +337,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		"failed with output":       func(m map[string]any) { m["outcome"], m["classification"] = "failed", "invalid_output" },
 		"copied native source":     func(m map[string]any) { m["native_output"] = map[string]any{"path": "native-output"} },
 	} {
-		raw, err := json.Marshal(extractionSuccess)
+		raw, err := json.Marshal(normalizationSuccess)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -350,28 +350,28 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := manifests.DecodeExtractionAttempt(bad); err == nil {
-			t.Fatalf("runtime accepted %s extraction", name)
+		if _, err := manifests.DecodeNormalizationAttempt(bad); err == nil {
+			t.Fatalf("runtime accepted %s Normalize", name)
 		}
-		if err := validateJSON(extractionSchema, bad); err == nil {
-			t.Fatalf("schema accepted %s extraction", name)
+		if err := validateJSON(normalizationSchema, bad); err == nil {
+			t.Fatalf("schema accepted %s Normalize", name)
 		}
 	}
 
-	extraction := LinkedObject{Path: "extraction/codex/aggregatenorm000/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("6", 64)}
-	normSuccess, err := stage.EncodeNormalization(NormalizationManifest{Agent: "codex",
-		SchemaVersion:          normalizationManifestSchema,
+	normalization := LinkedObject{Path: "extraction/codex/aggregatenorm000/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("6", 64)}
+	normSuccess, err := stage.EncodeConsolidation(ConsolidationManifest{Agent: "codex",
+		SchemaVersion:          consolidationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
-		NormalizationAttemptID: "aggregatenorm000",
-		Input: &NormalizationInput{
+		ConsolidationAttemptID: "aggregatenorm000",
+		Input: &ConsolidationInput{
 			RunManifest: runManifest,
 			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 0, SHA256: strings.Repeat("d", 64)},
-			Providers: []manifests.NormalizationProviderInput{{
+			Providers: []manifests.ConsolidationProviderInput{{
 				Provider:          reviewer.Codex,
 				ProviderAttemptID: "codexattempt0001",
 				AttemptManifest:   providerManifest,
 				NativeOutput:      &native,
-				Extraction:        &extraction,
+				Normalization:     &normalization,
 			}},
 		},
 		Model:                "gpt-5.6-luna",
@@ -383,15 +383,15 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		ElapsedMS:            1000,
 		RawModelOutputSHA256: strings.Repeat("e", 64),
 		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: groupVersion},
-		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: normalize.SchemaVersion},
-		NormalizedOutput:     &RetainedObject{Path: "normalized-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
+		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: findings.SchemaVersion},
+		ConsolidatedOutput:   &RetainedObject{Path: "normalized-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
 		CallLog:              &RetainedObject{Path: "call-log", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
 		Warnings:             &RetainedObject{Path: "warnings", SizeBytes: 12, SHA256: strings.Repeat("5", 64)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeNormalizationAttempt(normSuccess); err != nil {
+	if _, err := manifests.DecodeConsolidationAttempt(normSuccess); err != nil {
 		t.Fatalf("runtime rejected success normalization: %v", err)
 	}
 	if err := validateJSON(normSchema, normSuccess); err != nil {
@@ -417,7 +417,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := manifests.DecodeNormalizationAttempt(bad); err == nil {
+		if _, err := manifests.DecodeConsolidationAttempt(bad); err == nil {
 			t.Fatalf("runtime accepted normalization with %s", name)
 		}
 		if err := validateJSON(normSchema, bad); err == nil {
@@ -425,16 +425,16 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		}
 	}
 
-	// A failed extraction blocks grouping before any model call: the
+	// A failed normalization blocks consolidation before any model call: the
 	// committed failure keeps its input linkage but has no call log.
-	blocked, err := stage.EncodeNormalization(NormalizationManifest{Agent: "codex",
-		SchemaVersion:          normalizationManifestSchema,
+	blocked, err := stage.EncodeConsolidation(ConsolidationManifest{Agent: "codex",
+		SchemaVersion:          consolidationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
-		NormalizationAttemptID: "aggregatenorm000",
-		Input: &NormalizationInput{
+		ConsolidationAttemptID: "aggregatenorm000",
+		Input: &ConsolidationInput{
 			RunManifest: runManifest,
 			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 12, SHA256: strings.Repeat("d", 64)},
-			Providers: []manifests.NormalizationProviderInput{{
+			Providers: []manifests.ConsolidationProviderInput{{
 				Provider:          reviewer.Codex,
 				ProviderAttemptID: "codexattempt0001",
 				AttemptManifest:   providerManifest,
@@ -453,7 +453,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeNormalizationAttempt(blocked); err != nil {
+	if _, err := manifests.DecodeConsolidationAttempt(blocked); err != nil {
 		t.Fatalf("runtime rejected extraction-blocked normalization: %v", err)
 	}
 	if err := validateJSON(normSchema, blocked); err != nil {

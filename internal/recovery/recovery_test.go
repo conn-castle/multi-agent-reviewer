@@ -25,12 +25,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -265,7 +265,7 @@ func newFixtureWithCapture(t *testing.T, capture string) *fixture {
 		t.Fatal(err)
 	}
 	put(t, f.s, "run-manifest.json", encoded(manifest))
-	input := hosted.ExecutionInput{RunID: runID, Repository: "acme/repo", PullNumber: 31, Bucket: bucket, Settings: snapshot, Providers: work, NormalizationAttemptID: "normaloriginal01"}
+	input := hosted.ExecutionInput{RunID: runID, Repository: "acme/repo", PullNumber: 31, Bucket: bucket, Settings: snapshot, Providers: work, ConsolidationAttemptID: "normaloriginal01"}
 	raw, err := hosted.EncodeExecution(ctx, input, f.s)
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +288,7 @@ func newFixtureWithCapture(t *testing.T, capture string) *fixture {
 			return
 		}
 		if f.published {
-			fmt.Fprintf(w, `[{"id":21,"body":%q,"state":"COMMENTED","submitted_at":"2026-09-26T12:00:00Z","commit_id":%q,"user":{"login":"mar[bot]"}}]`, finalize.MarkerLine(runID), manifest.HeadCommit)
+			fmt.Fprintf(w, `[{"id":21,"body":%q,"state":"COMMENTED","submitted_at":"2026-09-26T12:00:00Z","commit_id":%q,"user":{"login":"mar[bot]"}}]`, publish.MarkerLine(runID), manifest.HeadCommit)
 			return
 		}
 		io.WriteString(w, "[]")
@@ -307,10 +307,10 @@ func newFixtureWithCapture(t *testing.T, capture string) *fixture {
 		}
 		f.nativeReview(t, p, outcome)
 		if outcome == "success" {
-			f.extract(t, p, input.NormalizationAttemptID, true)
+			f.normalizeFixture(t, p, input.ConsolidationAttemptID, true)
 		}
 	}
-	f.group(t, work, input.NormalizationAttemptID)
+	f.group(t, work, input.ConsolidationAttemptID)
 	if ok, err := f.controller.Offer(ctx, f.request, originalARN); err != nil || !ok {
 		t.Fatalf("offer=%v error=%v", ok, err)
 	}
@@ -341,18 +341,18 @@ type model struct {
 	calls    *int
 }
 
-func (m model) Normalize(_ context.Context, r normalize.Request) error {
+func (m model) Run(_ context.Context, r findings.Request) error {
 	if m.calls != nil {
 		*m.calls++
 	}
 	var out []byte
-	if r.Operation == normalize.OpExtract {
+	if r.Operation == findings.OpNormalize {
 		body, e := os.ReadFile(r.InputPath)
 		if e != nil {
 			return e
 		}
 		_, h := artifacts.HashBytes(body)
-		doc := normalize.FindingDocument{Version: normalize.ExtractionSchemaVersion, SourceSHA256: h, Complete: true, NextID: 2, Selections: []normalize.FindingSelection{{ID: "entry-1", Start: 0, End: len(strings.TrimSpace(string(body))), Kind: "finding", Comment: "### Fixture finding\n\n" + strings.TrimSpace(string(body))}}}
+		doc := findings.FindingDocument{Version: findings.NormalizationSchemaVersion, SourceSHA256: h, Complete: true, NextID: 2, Selections: []findings.FindingSelection{{ID: "entry-1", Start: 0, End: len(strings.TrimSpace(string(body))), Kind: "finding", Comment: "### Fixture finding\n\n" + strings.TrimSpace(string(body))}}}
 		out = encoded(doc)
 	} else {
 		body, e := os.ReadFile(r.InputPath)
@@ -367,53 +367,53 @@ func (m model) Normalize(_ context.Context, r normalize.Request) error {
 		if e = json.Unmarshal(body, &input); e != nil {
 			return e
 		}
-		grouping := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}
+		consolidation := findings.Consolidation{Groups: []findings.FindingGroup{}, Warnings: []findings.FidelityWarning{}}
 		for _, f := range input.Findings {
-			grouping.Groups = append(grouping.Groups, normalize.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "distinct concern"})
+			consolidation.Groups = append(consolidation.Groups, findings.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "distinct concern"})
 		}
-		out = encoded(grouping)
+		out = encoded(consolidation)
 	}
 	if r.Evidence != nil {
 		*r.Evidence = *m.evidence
 	}
 	return os.WriteFile(r.OutputPath, out, 0600)
 }
-func (f *fixture) extract(t *testing.T, p cloudstage.ProviderWork, norm string, limit bool) {
+func (f *fixture) normalizeFixture(t *testing.T, p cloudstage.ProviderWork, norm string, limit bool) {
 	t.Helper()
 	ctx := context.Background()
-	id := stage.ExtractionIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: norm}
-	work, e := stage.PrepareExtraction(ctx, f.s, bucket, id)
+	id := stage.NormalizationIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: norm}
+	work, e := stage.PrepareNormalization(ctx, f.s, bucket, id)
 	if e != nil {
 		t.Fatal(e)
 	}
-	var result normalize.PipelineResult
+	var result findings.PipelineResult
 	if limit {
 		e = &reviewer.Error{Classification: reviewer.UsageLimit, Message: "fixture quota exhausted"}
 	} else {
-		ref := f.captureReference(t, manifests.ExtractionPath(p.ReviewerKey(), norm, "manifest.json"), "evidence/index.json")
-		result, e = normalize.RunExtraction(ctx, model{evidence: ref}, normalize.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
+		ref := f.captureReference(t, manifests.NormalizationPath(p.ReviewerKey(), norm, "manifest.json"), "evidence/index.json")
+		result, e = findings.RunNormalize(ctx, model{evidence: ref}, findings.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
 	}
-	r := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: f.s, Work: work, Started: time.Now(), Result: result, RunErr: e})
-	if !stage.ExtractionCommitted(r) {
+	r := stage.CommitNormalization(ctx, stage.NormalizationCommit{Store: f.s, Work: work, Started: time.Now(), Result: result, RunErr: e})
+	if !stage.NormalizationCommitted(r) {
 		t.Fatal(r.Err)
 	}
 	if !limit && r.Manifest.Outcome != "success" {
 		t.Fatal(r.Err)
 	}
 }
-func (f *fixture) group(t *testing.T, ps []cloudstage.ProviderWork, norm string) stage.NormalizationResult {
+func (f *fixture) group(t *testing.T, ps []cloudstage.ProviderWork, norm string) stage.ConsolidateResult {
 	t.Helper()
 	var ids []stage.ProviderAttemptIdentity
 	for _, p := range ps {
 		ids = append(ids, stage.ProviderAttemptIdentity{ReviewerID: p.ReviewerID, Provider: p.Provider, AttemptID: p.ProviderAttemptID})
 	}
-	schemas, e := normalize.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
+	schemas, e := findings.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
 	if e != nil {
 		t.Fatal(e)
 	}
 	ref := f.captureReference(t, "normalization/"+norm, "evidence/index.json")
-	r := stage.ExecuteGrouping(context.Background(), stage.GroupingRequest{Store: f.s, Bucket: bucket, RunID: runID, NormalizationAttemptID: norm, Providers: ids, Schemas: schemas, Normalizer: model{evidence: ref}, WorkDir: t.TempDir()})
-	if !stage.ManifestCommittedNormalization(r) {
+	r := stage.ExecuteConsolidate(context.Background(), stage.ConsolidateRequest{Store: f.s, Bucket: bucket, RunID: runID, ConsolidationAttemptID: norm, Providers: ids, Schemas: schemas, FindingsAgent: model{evidence: ref}, WorkDir: t.TempDir()})
+	if !stage.ManifestCommittedConsolidation(r) {
 		t.Fatal(r.Err)
 	}
 	return r
@@ -445,7 +445,7 @@ func (d *database) Record(ctx context.Context, r postgres.Record, beforeCommit f
 
 type publisher struct {
 	calls  int
-	review finalize.ReviewRequest
+	review publish.ReviewRequest
 	p      *postgres.Publication
 }
 
@@ -453,7 +453,7 @@ func (p *publisher) Identity(context.Context) (string, error) { return "mar[bot]
 func (p *publisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
 	return p.p, nil
 }
-func (p *publisher) Create(ctx context.Context, _, _ string, _ int, r finalize.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+func (p *publisher) Create(ctx context.Context, _, _ string, _ int, r publish.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
 	if authorize != nil {
 		if err := authorize(ctx); err != nil {
 			return nil, err
@@ -496,11 +496,11 @@ func TestOfferTreatsMissingEvidenceAsIneligible(t *testing.T) {
 	}
 }
 
-func TestOfferTreatsMissingGroupingRecordAsIneligible(t *testing.T) {
+func TestOfferTreatsMissingConsolidationRecordAsIneligible(t *testing.T) {
 	f := newFixture(t)
-	key := "runs/" + runID + "/" + manifests.NormalizationAttemptPath(f.request.NormalizationAttemptID)
+	key := "runs/" + runID + "/" + manifests.ConsolidationAttemptPath(f.request.ConsolidationAttemptID)
 	if _, ok := f.s.objects[key]; !ok {
-		t.Fatalf("grouping record absent: %s", key)
+		t.Fatalf("Consolidate record absent: %s", key)
 	}
 	delete(f.s.objects, key)
 	_, inspectErr := Inspect(context.Background(), f.s, f.request)
@@ -509,7 +509,7 @@ func TestOfferTreatsMissingGroupingRecordAsIneligible(t *testing.T) {
 	}
 	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
 	if err != nil || ok {
-		t.Fatalf("missing grouping offer=%v err=%v", ok, err)
+		t.Fatalf("missing Consolidate offer=%v err=%v", ok, err)
 	}
 }
 
@@ -558,13 +558,13 @@ func testResumePR31Corpus(t *testing.T, layout string) {
 			reruns++
 			f.nativeReview(t, p, "success")
 		}
-		f.extract(t, p, req.NormalizationAttemptID, false)
+		f.normalizeFixture(t, p, req.ConsolidationAttemptID, false)
 		if layout == "legacy" {
 			// Use the same exact-artifact boundary as the completion broker.
-			raw := encoded(cloudstage.ExtractRequest{RunID: runID, Bucket: bucket, Provider: p.Provider, ReviewerID: p.ReviewerID,
-				ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID})
+			raw := encoded(cloudstage.NormalizeRequest{RunID: runID, Bucket: bucket, Provider: p.Provider, ReviewerID: p.ReviewerID,
+				ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: req.ConsolidationAttemptID})
 			if sum, err := cloudstage.CompletionResult(ctx, "extract", raw, f.s); err != nil || sum == "" {
-				t.Fatalf("new-layout extraction completion: digest=%q error=%v", sum, err)
+				t.Fatalf("new-layout Normalize completion: digest=%q error=%v", sum, err)
 			}
 		}
 	}
@@ -580,56 +580,56 @@ func testResumePR31Corpus(t *testing.T, layout string) {
 			t.Fatalf("%s calls=%d", id, count)
 		}
 	}
-	grouped := f.group(t, req.Providers, req.NormalizationAttemptID)
+	grouped := f.group(t, req.Providers, req.ConsolidationAttemptID)
 	if grouped.Manifest.Outcome != "success" {
 		t.Fatal(grouped.Err)
 	}
-	finalReq, e := cloudstage.RequestFromExactKeys(ctx, f.s, cloudstage.FinalizeRequest{RunID: runID, Bucket: bucket, Providers: req.Providers, NormalizationAttemptID: req.NormalizationAttemptID})
+	finalReq, e := cloudstage.RequestFromExactKeys(ctx, f.s, cloudstage.PublishRequest{RunID: runID, Bucket: bucket, Providers: req.Providers, ConsolidationAttemptID: req.ConsolidationAttemptID})
 	if e != nil {
 		t.Fatal(e)
 	}
 	if layout == "legacy" {
 		var part string
 		for key := range f.s.objects {
-			if strings.HasPrefix(key, "runs/"+runID+"/extraction/") && strings.Contains(key, "/"+req.NormalizationAttemptID+"/evidence/agent-output/") {
+			if strings.HasPrefix(key, "runs/"+runID+"/extraction/") && strings.Contains(key, "/"+req.ConsolidationAttemptID+"/evidence/agent-output/") {
 				part = key
 				break
 			}
 		}
 		if part == "" {
-			t.Fatal("resumed extraction stored no capture")
+			t.Fatal("resumed Normalize stored no capture")
 		}
 		body := f.s.objects[part]
 		f.s.objects[part] = []byte("corrupt compressed body")
-		if err := finalize.VerifyArtifacts(ctx, finalReq, f.s); err == nil || !errors.Is(err, artifacts.ErrIntegrity) {
-			t.Fatalf("finalizer accepted the corrupt extraction terminal object: %v", err)
+		if err := publish.VerifyArtifacts(ctx, finalReq, f.s); err == nil || !errors.Is(err, artifacts.ErrIntegrity) {
+			t.Fatalf("Publish task accepted the corrupt Normalize terminal object: %v", err)
 		}
 		f.s.objects[part] = body
 	}
 	pub := &publisher{}
 	db := &database{}
-	deps := finalize.Deps{Store: f.s, DB: db, Publisher: pub}
-	result, e := finalize.Run(ctx, finalReq, deps)
+	deps := publish.Deps{Store: f.s, DB: db, Publisher: pub}
+	result, e := publish.Run(ctx, finalReq, deps)
 	if e != nil {
 		t.Fatal(e)
 	}
 	if result.Publication == nil || pub.calls != 1 || pub.review.CommitID != f.action.Head {
 		t.Fatalf("publication=%+v calls=%d", result.Publication, pub.calls)
 	}
-	if _, e = finalize.Run(ctx, finalReq, deps); e != nil || pub.calls != 1 {
+	if _, e = publish.Run(ctx, finalReq, deps); e != nil || pub.calls != 1 {
 		t.Fatalf("repeat publication: %v calls=%d", e, pub.calls)
 	}
 	if !bytes.Equal(original, f.s.objects["runs/"+runID+"/execution-input.json"]) {
 		t.Fatal("original input overwritten")
 	}
-	extracts := 0
+	normalizes := 0
 	for k := range f.s.objects {
-		if strings.Contains(k, "/extraction/") && strings.Contains(k, req.NormalizationAttemptID) && strings.HasSuffix(k, "/manifest.json") {
-			extracts++
+		if strings.Contains(k, "/extraction/") && strings.Contains(k, req.ConsolidationAttemptID) && strings.HasSuffix(k, "/manifest.json") {
+			normalizes++
 		}
 	}
-	if extracts != 6 {
-		t.Fatalf("fresh extractions=%d", extracts)
+	if normalizes != 6 {
+		t.Fatalf("fresh Normalize results=%d", normalizes)
 	}
 }
 func TestRecoveryDuplicateAndLaterGeneration(t *testing.T) {
@@ -645,14 +645,14 @@ func TestRecoveryDuplicateAndLaterGeneration(t *testing.T) {
 		t.Fatal(e)
 	}
 	req, _, _ := f.controller.input(ctx, f.pr.r)
-	// Native Codex now succeeds, but extraction still has no capacity.
+	// Native Codex now succeeds, but normalization still has no capacity.
 	for _, p := range req.Providers {
 		if !p.ReuseNative {
 			f.nativeReview(t, p, "success")
 		}
-		f.extract(t, p, req.NormalizationAttemptID, true)
+		f.normalizeFixture(t, p, req.ConsolidationAttemptID, true)
 	}
-	f.group(t, req.Providers, req.NormalizationAttemptID)
+	f.group(t, req.Providers, req.ConsolidationAttemptID)
 	f.ex.status[arn] = st.ExecutionStatusSucceeded
 	for _, a := range []reviewstatus.CheckActionRequest{f.action, joined} {
 		if _, e = f.controller.Handle(ctx, a); e != nil {
@@ -684,7 +684,7 @@ func TestRecoveryDuplicateAndLaterGeneration(t *testing.T) {
 		t.Fatal(e)
 	}
 	next, _, _ := f.controller.input(ctx, f.pr.r)
-	if next.NormalizationAttemptID == req.NormalizationAttemptID || f.pr.r.Generation != 2 {
+	if next.ConsolidationAttemptID == req.ConsolidationAttemptID || f.pr.r.Generation != 2 {
 		t.Fatal("normalization generation not advanced")
 	}
 	for _, p := range next.Providers {
@@ -1346,9 +1346,9 @@ func generationTwoLostLaunch(t *testing.T, f *fixture) reviewstatus.CheckActionR
 		if !p.ReuseNative {
 			f.nativeReview(t, p, "success")
 		}
-		f.extract(t, p, req.NormalizationAttemptID, true)
+		f.normalizeFixture(t, p, req.ConsolidationAttemptID, true)
 	}
-	f.group(t, req.Providers, req.NormalizationAttemptID)
+	f.group(t, req.Providers, req.ConsolidationAttemptID)
 	f.ex.status[arn] = st.ExecutionStatusSucceeded
 	f.pr.r.LatestCheckID = 8
 	a := f.action

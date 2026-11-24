@@ -14,7 +14,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -73,14 +73,14 @@ func DecodeProviderAttempt(data []byte) (ProviderAttempt, error) {
 	return manifest, nil
 }
 
-// DecodeNormalizationAttempt strictly decodes and validates a normalization attempt manifest.
-func DecodeNormalizationAttempt(data []byte) (NormalizationAttempt, error) {
-	var manifest NormalizationAttempt
+// DecodeConsolidationAttempt strictly decodes and validates a consolidation attempt manifest.
+func DecodeConsolidationAttempt(data []byte) (ConsolidationAttempt, error) {
+	var manifest ConsolidationAttempt
 	if err := DecodeJSON(data, &manifest); err != nil {
-		return NormalizationAttempt{}, err
+		return ConsolidationAttempt{}, err
 	}
-	if err := validateNormalizationAttempt(manifest); err != nil {
-		return NormalizationAttempt{}, err
+	if err := validateConsolidationAttempt(manifest); err != nil {
+		return ConsolidationAttempt{}, err
 	}
 	return manifest, nil
 }
@@ -346,22 +346,22 @@ func validateLaunchEvidence(e ProviderLaunchEvidence) error {
 	return nil
 }
 
-func validateNormalizationAttempt(m NormalizationAttempt) error {
+func validateConsolidationAttempt(m ConsolidationAttempt) error {
 	// Early failures can precede a verified model selection. Completed model work always names its agent.
 	if !reviewsettings.Known(m.Agent) && (m.Agent != "" || m.Model != "" || m.Outcome == "success") {
-		return fmt.Errorf("combination agent is invalid")
+		return fmt.Errorf("consolidation agent is invalid")
 	}
 	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
-		return fmt.Errorf("unsafe normalization failure detail")
+		return fmt.Errorf("unsafe consolidation failure detail")
 	}
-	if m.SchemaVersion != NormalizationAttemptSchema {
-		return fmt.Errorf("normalization attempt schema is invalid")
+	if m.SchemaVersion != ConsolidationAttemptSchema {
+		return fmt.Errorf("consolidation attempt schema is invalid")
 	}
-	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.NormalizationAttemptID) {
-		return fmt.Errorf("normalization attempt identity is invalid")
+	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ConsolidationAttemptID) {
+		return fmt.Errorf("consolidation attempt identity is invalid")
 	}
 	if strings.TrimSpace(m.Model) == "" || strings.TrimSpace(m.Reasoning) == "" {
-		return fmt.Errorf("normalization attempt model is invalid")
+		return fmt.Errorf("consolidation attempt model is invalid")
 	}
 	if err := ValidateAttemptOutcome(m.Outcome, m.Classification); err != nil {
 		return err
@@ -371,94 +371,94 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 	}
 
 	if m.Outcome == "success" {
-		missing := m.Input == nil || m.NormalizedOutput == nil || m.CallLog == nil || m.Instruction == nil || m.OutputSchema == nil || m.DiscardedNormalizedOutput != nil
+		missing := m.Input == nil || m.ConsolidatedOutput == nil || m.CallLog == nil || m.Instruction == nil || m.OutputSchema == nil || m.DiscardedConsolidatedOutput != nil
 		missing = missing || m.Warnings == nil
 		if missing {
-			return fmt.Errorf("successful normalization attempt is missing output")
+			return fmt.Errorf("successful consolidation attempt is missing output")
 		}
-		if err := validateRetained(m.NormalizedOutput, normalize.OutputFileName); err != nil {
+		if err := validateRetained(m.ConsolidatedOutput, findings.OutputFileName); err != nil {
 			return err
 		}
 	} else {
-		if m.NormalizedOutput != nil {
-			return fmt.Errorf("failed normalization attempt retained output")
+		if m.ConsolidatedOutput != nil {
+			return fmt.Errorf("failed consolidation attempt retained output")
 		}
 		if m.Classification == string(reviewer.CredentialDetected) {
-			if m.DiscardedNormalizedOutput == nil || !artifacts.ValidSHA256(m.DiscardedNormalizedOutput.SHA256) || m.DiscardedNormalizedOutput.Reason != string(reviewer.CredentialDetected) {
-				return fmt.Errorf("credential-rejected normalization attempt is missing discarded output identity")
+			if m.DiscardedConsolidatedOutput == nil || !artifacts.ValidSHA256(m.DiscardedConsolidatedOutput.SHA256) || m.DiscardedConsolidatedOutput.Reason != string(reviewer.CredentialDetected) {
+				return fmt.Errorf("credential-rejected consolidation attempt is missing discarded output identity")
 			}
-		} else if m.DiscardedNormalizedOutput != nil {
-			return fmt.Errorf("normalization discarded output identity is invalid")
+		} else if m.DiscardedConsolidatedOutput != nil {
+			return fmt.Errorf("consolidation discarded output identity is invalid")
 		}
 	}
 	if m.Input != nil {
-		if err := validateNormalizationInput(m, *m.Input); err != nil {
+		if err := validateConsolidationInput(m, *m.Input); err != nil {
 			return err
 		}
 	}
-	if err := validateVersioned(m.Instruction, "instruction", normalize.GroupingInstructionVersion); err != nil {
+	if err := validateVersioned(m.Instruction, "instruction", findings.ConsolidationInstructionVersion); err != nil {
 		return err
 	}
-	if err := validateVersioned(m.OutputSchema, normalize.SchemaObjectName, normalize.SchemaVersion); err != nil {
+	if err := validateVersioned(m.OutputSchema, findings.SchemaObjectName, findings.SchemaVersion); err != nil {
 		return err
 	}
 	for _, item := range []struct {
 		obj  *RetainedObject
 		path string
-	}{{m.CallLog, normalize.CallLogFileName}, {m.Warnings, NormalizationWarningsName}} {
+	}{{m.CallLog, findings.CallLogFileName}, {m.Warnings, ConsolidationWarningsName}} {
 		if err := validateRetained(item.obj, item.path); err != nil {
 			return err
 		}
 	}
 	if m.RawModelOutputSHA256 != "" && !artifacts.ValidSHA256(m.RawModelOutputSHA256) {
-		return fmt.Errorf("normalization raw output digest is invalid")
+		return fmt.Errorf("consolidation raw output digest is invalid")
 	}
 	return nil
 }
 
-func validateNormalizationInput(m NormalizationAttempt, input NormalizationInput) error {
+func validateConsolidationInput(m ConsolidationAttempt, input ConsolidationInput) error {
 	if err := validateLinked(input.RunManifest); err != nil || input.RunManifest.Path != "run-manifest.json" {
-		return fmt.Errorf("normalization run manifest identity is invalid")
+		return fmt.Errorf("consolidation run manifest identity is invalid")
 	}
 	if err := validateLinked(input.Diff); err != nil || input.Diff.Path != "diff.patch" {
-		return fmt.Errorf("normalization diff identity is invalid")
+		return fmt.Errorf("consolidation diff identity is invalid")
 	}
 	if len(input.Providers) < 1 {
-		return fmt.Errorf("normalization provider list is invalid")
+		return fmt.Errorf("consolidation provider list is invalid")
 	}
 	seen := map[string]struct{}{}
 	for _, item := range input.Providers {
 		if !reviewsettings.Known(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) || !ValidReviewerKey(item.Provider, item.ReviewerID) {
-			return fmt.Errorf("normalization provider identity is invalid")
+			return fmt.Errorf("consolidation provider identity is invalid")
 		}
 		if _, dup := seen[item.ReviewerKey()]; dup {
-			return fmt.Errorf("normalization provider list is invalid")
+			return fmt.Errorf("consolidation provider list is invalid")
 		}
 		seen[item.ReviewerKey()] = struct{}{}
 		if err := validateLinked(item.AttemptManifest); err != nil {
-			return fmt.Errorf("normalization provider attempt identity is invalid")
+			return fmt.Errorf("consolidation provider attempt identity is invalid")
 		}
 		if item.AttemptManifest.Path != ProviderAttemptPath(item.Provider, item.ProviderAttemptID) {
-			return fmt.Errorf("normalization provider attempt identity is invalid")
+			return fmt.Errorf("consolidation provider attempt identity is invalid")
 		}
 		if item.NativeOutput != nil {
 			if err := validateLinked(*item.NativeOutput); err != nil {
-				return fmt.Errorf("normalization native output identity is invalid")
+				return fmt.Errorf("consolidation native output identity is invalid")
 			}
 			if item.NativeOutput.Path != ProviderOutputPath(item.Provider, item.ProviderAttemptID) || item.NativeOutput.SizeBytes < 1 {
-				return fmt.Errorf("normalization native output identity is invalid")
+				return fmt.Errorf("consolidation native output identity is invalid")
 			}
 		}
 		// v7: a successful native review is consumed only through its
-		// committed extraction; a failed one never has an extraction. A failed
-		// grouping links only the extractions that verified.
-		if item.NativeOutput == nil && item.Extraction != nil || m.Outcome == "success" && item.NativeOutput != nil && item.Extraction == nil {
-			return fmt.Errorf("normalization extraction identity is invalid")
+		// committed normalization; a failed one has no Normalize result. A failed
+		// consolidation links only the normalization results that verified.
+		if item.NativeOutput == nil && item.Normalization != nil || m.Outcome == "success" && item.NativeOutput != nil && item.Normalization == nil {
+			return fmt.Errorf("linked normalization identity is invalid")
 		}
-		if item.Extraction != nil {
-			if err := validateLinked(*item.Extraction); err != nil || item.Extraction.SizeBytes < 1 ||
-				item.Extraction.Path != ExtractionAttemptPath(item.ReviewerKey(), m.NormalizationAttemptID) {
-				return fmt.Errorf("normalization extraction identity is invalid")
+		if item.Normalization != nil {
+			if err := validateLinked(*item.Normalization); err != nil || item.Normalization.SizeBytes < 1 ||
+				item.Normalization.Path != NormalizationAttemptPath(item.ReviewerKey(), m.ConsolidationAttemptID) {
+				return fmt.Errorf("linked normalization identity is invalid")
 			}
 		}
 	}
@@ -469,14 +469,14 @@ func validateNormalizationInput(m NormalizationAttempt, input NormalizationInput
 // checked by the caller.
 func validateRetained(obj *RetainedObject, path string) error {
 	if obj != nil && (obj.Path != path || obj.SizeBytes < 1 || !artifacts.ValidSHA256(obj.SHA256)) {
-		return fmt.Errorf("normalization %s identity is invalid", path)
+		return fmt.Errorf("consolidation %s identity is invalid", path)
 	}
 	return nil
 }
 
 func validateVersioned(obj *VersionedObject, path, version string) error {
 	if obj != nil && (obj.Path != path || obj.Version != version || obj.SizeBytes < 1 || !artifacts.ValidSHA256(obj.SHA256)) {
-		return fmt.Errorf("normalization %s identity is invalid", path)
+		return fmt.Errorf("consolidation %s identity is invalid", path)
 	}
 	return nil
 }
@@ -525,9 +525,9 @@ func ProviderAttemptPath(provider, attemptID string) string {
 	return "providers/" + provider + "/review/" + attemptID + "/manifest.json"
 }
 
-// NormalizationAttemptPath is the run-relative path for the aggregate normalization manifest.
-func NormalizationAttemptPath(attemptID string) string {
-	return "normalization/" + attemptID + "/manifest.json"
+// ConsolidationAttemptPath is the run-relative path for the aggregate consolidation manifest.
+func ConsolidationAttemptPath(attemptID string) string {
+	return artifacts.ConsolidationFolder + "/" + attemptID + "/manifest.json"
 }
 
 // ProviderOutputPath is the run-relative path for retained native output.
@@ -535,30 +535,30 @@ func ProviderOutputPath(provider, attemptID string) string {
 	return "providers/" + provider + "/review/" + attemptID + "/native-output"
 }
 
-// NormalizationOutputPath is the run-relative path for retained normalized output.
-func NormalizationOutputPath(attemptID string) string {
-	return "normalization/" + attemptID + "/normalized-output"
+// ConsolidationOutputPath is the run-relative path for retained normalized output.
+func ConsolidationOutputPath(attemptID string) string {
+	return artifacts.ConsolidationFolder + "/" + attemptID + "/normalized-output"
 }
 
-// NormalizationInstructionPath is the run-relative instruction artifact path.
-func NormalizationInstructionPath(attemptID string) string {
-	return "normalization/" + attemptID + "/instruction"
+// ConsolidationInstructionPath is the run-relative instruction artifact path.
+func ConsolidationInstructionPath(attemptID string) string {
+	return artifacts.ConsolidationFolder + "/" + attemptID + "/instruction"
 }
 
-// NormalizationSchemaPath is the run-relative output-schema artifact path.
-func NormalizationSchemaPath(attemptID string) string {
-	return "normalization/" + attemptID + "/output-schema"
+// ConsolidationSchemaPath is the run-relative output-schema artifact path.
+func ConsolidationSchemaPath(attemptID string) string {
+	return artifacts.ConsolidationFolder + "/" + attemptID + "/output-schema"
 }
 
-// NormalizationCallLogPath is the run-relative per-call history path.
-func NormalizationCallLogPath(attemptID string) string {
-	return "normalization/" + attemptID + "/call-log"
+// ConsolidationCallLogPath is the run-relative per-call history path.
+func ConsolidationCallLogPath(attemptID string) string {
+	return artifacts.ConsolidationFolder + "/" + attemptID + "/call-log"
 }
 
-// NormalizationWarningsName is the attempt-relative fidelity warnings artifact.
-const NormalizationWarningsName = "warnings"
+// ConsolidationWarningsName is the attempt-relative fidelity warnings artifact.
+const ConsolidationWarningsName = "warnings"
 
-// NormalizationWarningsPath is the run-relative protected fidelity warnings path.
-func NormalizationWarningsPath(attemptID string) string {
-	return "normalization/" + attemptID + "/" + NormalizationWarningsName
+// ConsolidationWarningsPath is the run-relative protected fidelity warnings path.
+func ConsolidationWarningsPath(attemptID string) string {
+	return artifacts.ConsolidationFolder + "/" + attemptID + "/" + ConsolidationWarningsName
 }

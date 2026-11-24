@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 )
 
 const ResumeAction = "resume_review"
@@ -67,7 +67,7 @@ func (g GitHub) ReadCheck(ctx context.Context, repo string, id int64) (CheckIden
 	return c, err
 }
 
-// Published also reconciles a review accepted before finalizer history was saved.
+// Published also reconciles a review accepted before Publish task history was saved.
 func (g GitHub) Published(ctx context.Context, repo string, pr int, marker, head, login string) (bool, error) {
 	found := false
 	for page := 1; ; page++ {
@@ -87,7 +87,7 @@ func (g GitHub) Published(ctx context.Context, repo string, pr int, marker, head
 		for _, r := range reviews {
 			// Another author's copy of the marker is not this App's publication.
 			// Only the publishing login can make the marker ambiguous.
-			if strings.EqualFold(r.State, "PENDING") || r.Submitted == "" || !strings.EqualFold(r.User.Login, login) || !finalize.HasExactMarker(r.Body, marker) {
+			if strings.EqualFold(r.State, "PENDING") || r.Submitted == "" || !strings.EqualFold(r.User.Login, login) || !publish.HasExactMarker(r.Body, marker) {
 				continue
 			}
 			if r.ID <= 0 || r.Commit != head || found {

@@ -491,15 +491,15 @@
   width: 172px;
   flex: none;
 }
-.walkthrough .synthesis-settings {
+.walkthrough .stage-agent-settings {
   border-top: 1px solid var(--line);
   margin-top: 21px;
   padding-top: 17px;
 }
-.walkthrough .synthesis-settings[open] summary {
+.walkthrough .stage-agent-settings[open] summary {
   color: var(--ink);
 }
-.walkthrough .synthesis-settings > p {
+.walkthrough .stage-agent-settings > p {
   font-size: 14px;
   color: var(--muted);
   line-height: 1.7;
@@ -956,7 +956,7 @@
 .walkthrough .field-note,
 .walkthrough .context-note,
 .walkthrough .behavior-section p,
-.walkthrough .synthesis-settings > p {
+.walkthrough .stage-agent-settings > p {
   font-size: 14px;
   line-height: 1.7;
 }
@@ -1127,35 +1127,35 @@
   font-size: 16px;
 }
 
-/* First-launch review: show both synthesis agents; center repository settings. */
-.walkthrough .synthesis-settings {
+/* First-launch review: show the Normalize and Consolidate agents; center repository settings. */
+.walkthrough .stage-agent-settings {
   margin-top: 25px;
   padding-top: 24px;
 }
-.walkthrough .synthesis-settings > h2 {
+.walkthrough .stage-agent-settings > h2 {
   font-size: 18px;
   font-weight: 600;
   letter-spacing: -0.25px;
 }
-.walkthrough .synthesis-settings > p {
+.walkthrough .stage-agent-settings > p {
   margin-top: 9px;
 }
-.walkthrough .synthesis-cards {
+.walkthrough .stage-agent-cards {
   display: grid;
   gap: 16px;
   margin-top: 19px;
 }
-.walkthrough .synthesis-card {
+.walkthrough .stage-agent-card {
   border: 1px solid var(--line);
   border-radius: 7px;
   padding: 18px;
 }
-.walkthrough .synthesis-card-heading {
+.walkthrough .stage-agent-card-heading {
   display: flex;
   align-items: center;
   gap: 9px;
 }
-.walkthrough .synthesis-number {
+.walkthrough .stage-agent-number {
   display: grid;
   place-items: center;
   width: 26px;
@@ -1166,23 +1166,23 @@
   font-size: 14px;
   flex: none;
 }
-.walkthrough .synthesis-card h3 {
+.walkthrough .stage-agent-card h3 {
   font-size: 16px;
   font-weight: 600;
 }
-.walkthrough .synthesis-card > p {
+.walkthrough .stage-agent-card > p {
   font-size: 14px;
   line-height: 1.7;
   color: var(--muted);
   margin-top: 10px;
 }
-.walkthrough .synthesis-fields {
+.walkthrough .stage-agent-fields {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr) minmax(0, 1fr);
   gap: 12px;
   margin-top: 16px;
 }
-.walkthrough .synthesis-fields > label {
+.walkthrough .stage-agent-fields > label {
   display: grid;
   align-content: start;
   gap: 6px;
@@ -1190,7 +1190,7 @@
   color: var(--muted);
   min-width: 0;
 }
-.walkthrough .synthesis-fields .choice-trigger {
+.walkthrough .stage-agent-fields .choice-trigger {
   font-size: 16px;
   min-height: 44px;
 }
@@ -1328,14 +1328,14 @@ body:has(.walkthrough) {
 }
 
 @media (max-width: 960px) {
-  .walkthrough .synthesis-fields {
+  .walkthrough .stage-agent-fields {
     grid-template-columns: minmax(0, 1fr);
   }
   .walkthrough .stage-recommendation {
     flex-direction: column;
     gap: 8px;
   }
-  .walkthrough .synthesis-card {
+  .walkthrough .stage-agent-card {
     padding: 16px;
   }
 }

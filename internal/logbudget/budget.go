@@ -39,38 +39,38 @@ const (
 type Unit string
 
 const (
-	WebhookAccepted Unit = "webhook accepted"
-	WebhookIgnored  Unit = "webhook ignored"
-	WebhookReplay   Unit = "webhook redelivery"
-	Admission       Unit = "admission"
-	PrepareLambda   Unit = "preparation Lambda"
-	PrepareCapacity Unit = "preparation Lambda capacity failure"
-	PrepareTask     Unit = "preparation ECS fallback"
-	Review          Unit = "native review"
-	Extract         Unit = "extraction"
-	ExtractFailed   Unit = "failed extraction"
-	Group           Unit = "grouping"
-	GroupFailed     Unit = "grouping cut off by deadline"
-	FinalizeStage   Unit = "finalization stage"
-	FinalizeRun     Unit = "publication and history"
-	TaskCommand     Unit = "stage command and stdout"
-	ResourceSample  Unit = "final task resource summary"
+	WebhookAccepted   Unit = "webhook accepted"
+	WebhookIgnored    Unit = "webhook ignored"
+	WebhookReplay     Unit = "webhook redelivery"
+	Admission         Unit = "admission"
+	PrepareLambda     Unit = "preparation Lambda"
+	PrepareCapacity   Unit = "preparation Lambda capacity failure"
+	PrepareTask       Unit = "preparation ECS fallback"
+	Review            Unit = "native review"
+	Normalize         Unit = "normalization"
+	NormalizeFailed   Unit = "failed normalization"
+	Consolidate       Unit = "consolidation"
+	ConsolidateFailed Unit = "consolidation cut off by deadline"
+	PublishStage      Unit = "publish stage"
+	PublishRun        Unit = "publication and history"
+	TaskCommand       Unit = "stage command and stdout"
+	ResourceSample    Unit = "final task resource summary"
 
-	Completion    Unit = "completion broker"
-	Recorder      Unit = "recorder delivery"
-	RecorderError Unit = "recorder failed delivery"
-	TaskStopped   Unit = "ordinary STOPPED"
-	TaskKilled    Unit = "kill STOPPED"
-	KillReplay    Unit = "kill STOPPED redelivery"
-	StopRequest   Unit = "stop request"
-	Report        Unit = "report"
-	Join          Unit = "join report"
-	Queue         Unit = "status queue delivery"
-	QueueFailed   Unit = "failed status callback"
-	QueueReplay   Unit = "status callback redelivery"
-	ExtractStatus Unit = "extraction status"
-	ExtractRetry  Unit = "extraction launch retry"
-	Reconcile     Unit = "reviewer launch reconciliation"
+	Completion      Unit = "completion broker"
+	Recorder        Unit = "recorder delivery"
+	RecorderError   Unit = "recorder failed delivery"
+	TaskStopped     Unit = "ordinary STOPPED"
+	TaskKilled      Unit = "kill STOPPED"
+	KillReplay      Unit = "kill STOPPED redelivery"
+	StopRequest     Unit = "stop request"
+	Report          Unit = "report"
+	Join            Unit = "join report"
+	Queue           Unit = "status queue delivery"
+	QueueFailed     Unit = "failed status callback"
+	QueueReplay     Unit = "status callback redelivery"
+	NormalizeStatus Unit = "normalization status"
+	NormalizeRetry  Unit = "normalization launch retry"
+	Reconcile       Unit = "reviewer launch reconciliation"
 
 	Wake Unit = "review-caused lifecycle wake"
 )
@@ -85,38 +85,38 @@ type Allocation struct {
 }
 
 var allocations = map[Unit]Allocation{
-	WebhookAccepted: {Target: 3_480, Observed: 3_155, Lambda: true},
-	WebhookIgnored:  {Target: 1_240, Observed: 1_120, Lambda: true},
-	WebhookReplay:   {Target: 2_470, Observed: 2_245, Lambda: true},
-	Admission:       {Target: 1_680, Observed: 1_526, Lambda: true},
-	PrepareLambda:   {Target: 1_610, Observed: 1_458, Lambda: true},
-	PrepareCapacity: {Target: 1_330, Observed: 1_206, Lambda: true},
-	PrepareTask:     {Target: 1_050, Observed: 946},
-	Review:          {Target: 1_960, Observed: 1_773},
-	Extract:         {Target: 1_550, Observed: 1_408},
-	ExtractFailed:   {Target: 3_760, Observed: 3_412},
-	Group:           {Target: 1_600, Observed: 1_452},
-	GroupFailed:     {Target: 2_920, Observed: 2_646},
-	FinalizeStage:   {Target: 2_480, Observed: 2_249},
-	FinalizeRun:     {Target: 1_680, Observed: 1_524},
-	TaskCommand:     {Target: 570, Observed: 510},
-	ResourceSample:  {Target: 1_260, Observed: 1_137},
-	Completion:      {Target: 840, Observed: 763, Lambda: true},
-	Recorder:        {Target: 910, Observed: 824, Lambda: true},
-	RecorderError:   {Target: 2_050, Observed: 1_858, Lambda: true},
-	TaskStopped:     {Target: 490, Observed: 439, Lambda: true},
-	TaskKilled:      {Target: 1_000, Observed: 903, Lambda: true},
-	KillReplay:      {Target: 940, Observed: 850, Lambda: true},
-	StopRequest:     {Target: 350, Observed: 313},
-	Report:          {Target: 1_250, Observed: 1_136},
-	Join:            {Target: 1_790, Observed: 1_627},
-	Queue:           {Target: 380, Observed: 342, Lambda: true},
-	QueueFailed:     {Target: 1_520, Observed: 1_374, Lambda: true},
-	QueueReplay:     {Target: 800, Observed: 720, Lambda: true},
-	ExtractStatus:   {Target: 2_330, Observed: 2_111, Lambda: true},
-	ExtractRetry:    {Target: 380, Observed: 344, Lambda: true},
-	Reconcile:       {Target: 2_960, Observed: 2_689, Lambda: true},
-	Wake:            {Target: 800, Observed: 725, Lambda: true},
+	WebhookAccepted:   {Target: 3_480, Observed: 3_155, Lambda: true},
+	WebhookIgnored:    {Target: 1_240, Observed: 1_120, Lambda: true},
+	WebhookReplay:     {Target: 2_470, Observed: 2_245, Lambda: true},
+	Admission:         {Target: 1_680, Observed: 1_526, Lambda: true},
+	PrepareLambda:     {Target: 1_610, Observed: 1_458, Lambda: true},
+	PrepareCapacity:   {Target: 1_330, Observed: 1_206, Lambda: true},
+	PrepareTask:       {Target: 1_050, Observed: 946},
+	Review:            {Target: 1_960, Observed: 1_773},
+	Normalize:         {Target: 1_550, Observed: 1_408},
+	NormalizeFailed:   {Target: 3_760, Observed: 3_412},
+	Consolidate:       {Target: 1_600, Observed: 1_452},
+	ConsolidateFailed: {Target: 2_920, Observed: 2_646},
+	PublishStage:      {Target: 2_480, Observed: 2_249},
+	PublishRun:        {Target: 1_680, Observed: 1_524},
+	TaskCommand:       {Target: 570, Observed: 510},
+	ResourceSample:    {Target: 1_260, Observed: 1_137},
+	Completion:        {Target: 840, Observed: 763, Lambda: true},
+	Recorder:          {Target: 910, Observed: 824, Lambda: true},
+	RecorderError:     {Target: 2_050, Observed: 1_858, Lambda: true},
+	TaskStopped:       {Target: 490, Observed: 439, Lambda: true},
+	TaskKilled:        {Target: 1_000, Observed: 903, Lambda: true},
+	KillReplay:        {Target: 940, Observed: 850, Lambda: true},
+	StopRequest:       {Target: 350, Observed: 313},
+	Report:            {Target: 1_250, Observed: 1_136},
+	Join:              {Target: 1_790, Observed: 1_627},
+	Queue:             {Target: 380, Observed: 342, Lambda: true},
+	QueueFailed:       {Target: 1_520, Observed: 1_374, Lambda: true},
+	QueueReplay:       {Target: 800, Observed: 720, Lambda: true},
+	NormalizeStatus:   {Target: 2_330, Observed: 2_111, Lambda: true},
+	NormalizeRetry:    {Target: 380, Observed: 344, Lambda: true},
+	Reconcile:         {Target: 2_960, Observed: 2_689, Lambda: true},
+	Wake:              {Target: 800, Observed: 725, Lambda: true},
 }
 
 func Allowance(unit Unit) Allocation {
@@ -169,16 +169,16 @@ func (w Workload) Counts() map[Unit]int {
 }
 
 // Workloads counts the units one original review causes. Reports, queue
-// deliveries, extraction status calls, completions and task starts follow the
+// deliveries, normalization status calls, completions and task starts follow the
 // live review workflow in infrastructure/lib/stack.ts: every report state the
 // execution reaches (preparation, one provider report per branch, the join,
 // normalized and complete) and every RUNNING and terminal refresh is one
 // status-queue delivery and, at batch size 1, one invocation; each branch that
-// extracts calls the extraction status function once; the completion broker
-// serves review, extraction and grouping tasks, not finalization or
+// extracts calls the normalization status function once; the completion broker
+// serves review, normalization and consolidation tasks, not publication or
 // preparation; every ECS task's STOPPED event invokes the STOPPED writer once,
-// review, extraction and grouping through the evidence rules (which store a
-// receipt) and preparation and finalization through the log-only rule for the
+// review, normalization and consolidation through the evidence rules (which store a
+// receipt) and preparation and publication through the log-only rule for the
 // reported machines (which stores none). The STOPPED writer logs the
 // invocation start. The recorder logs the stop-report commit phase.
 // Assumptions only an
@@ -200,54 +200,54 @@ func Workloads(reviewers int) []Workload {
 	}
 	// Reference normal wall time is about 12.5 minutes and task time about
 	// 17 minutes. Choose integral-minute ticks within those observations;
-	// four 2-minute reviewers and four 1-minute extractions are parallel.
+	// four 2-minute reviewers and four 1-minute normalization results are parallel.
 	normal := func(name string, elapsed, preparationEnd, start time.Duration) Workload {
-		tasks := 2*r + 2                     // reviews, extractions, grouping, finalization
+		tasks := 2*r + 2                     // reviews, normalization results, consolidation, publication
 		reports := 1 + r + 1 + 1 + tasks + 1 // prepared, providers, normalized, complete, RUNNING, terminal
 		return Workload{name, elapsed, preparationEnd, []TaskGroup{
 			{Review, r, start, 2 * time.Minute, false},
-			{Extract, r, start + 2*time.Minute, time.Minute, false},
-			{Group, 1, start + 4*time.Minute, 4 * time.Minute, false},
-			{FinalizeStage, 1, start + 8*time.Minute, time.Minute, false},
+			{Normalize, r, start + 2*time.Minute, time.Minute, false},
+			{Consolidate, 1, start + 4*time.Minute, 4 * time.Minute, false},
+			{PublishStage, 1, start + 8*time.Minute, time.Minute, false},
 		}, review(map[Unit]int{
-			Report: reports, Queue: reports + 1, ExtractStatus: r,
+			Report: reports, Queue: reports + 1, NormalizeStatus: r,
 			Completion: tasks - 1, TaskStopped: tasks, Wake: tasks + 1 + 2,
-			FinalizeRun: 1,
+			PublishRun: 1,
 		})}
 	}
 	typical := normal("normal", 12*time.Minute+30*time.Second, 3*time.Minute, 3*time.Minute)
 
 	// The full hour has one clock: 10 minutes for admission and preparation,
-	// 28 for reviews, then extractions and grouping. Grouping gets a minute
+	// 28 for reviews, then normalization results and consolidation. Consolidation gets a minute
 	// of native time before the reserve. Charge the whole shutdown window,
 	// a broker invocation, and the stop/kill records possible if it overruns.
-	// The grouping boundary test measures both a timeout at the native cutoff
+	// The consolidation boundary test measures both a timeout at the native cutoff
 	// and one that reaches the hard deadline and logs the late timing events.
 	// A shutdown that ends at the cutoff lets the workflow report the
-	// normalized result and run finalization in the rest of the reserve;
-	// charge those too, with finalization at its two-minute work limit.
+	// normalized result and run publication in the rest of the reserve;
+	// charge those too, with publication at its two-minute work limit.
 	groupStart := time.Hour - CompletionReserve - time.Minute
-	tasks := 2*r + 2                     // reviews, extractions, grouping, finalization
+	tasks := 2*r + 2                     // reviews, normalization results, consolidation, publication
 	reports := 1 + r + 1 + 1 + tasks + 1 // prepared, providers, normalized, complete, RUNNING, terminal
 	hour := Workload{"slow / full hour", time.Hour, 10 * time.Minute, []TaskGroup{
 		{Review, r, 10 * time.Minute, 28 * time.Minute, false},
-		{Extract, r, 38 * time.Minute, groupStart - 38*time.Minute, false},
-		{GroupFailed, 1, groupStart, time.Hour - groupStart, false},
-		{FinalizeStage, 1, time.Hour - 2*time.Minute, 2 * time.Minute, false},
+		{Normalize, r, 38 * time.Minute, groupStart - 38*time.Minute, false},
+		{ConsolidateFailed, 1, groupStart, time.Hour - groupStart, false},
+		{PublishStage, 1, time.Hour - 2*time.Minute, 2 * time.Minute, false},
 	}, review(map[Unit]int{
-		Report: reports, Queue: reports + 1, ExtractStatus: r,
+		Report: reports, Queue: reports + 1, NormalizeStatus: r,
 		Completion: tasks - 1, TaskStopped: tasks - 1, TaskKilled: 1, StopRequest: 2,
-		Wake: tasks + 1 + 2, FinalizeRun: 1,
+		Wake: tasks + 1 + 2, PublishRun: 1,
 	})}
 
-	// One review launch and one extraction launch fail before their containers
+	// One review launch and one normalization launch fail before their containers
 	// start: neither reaches RUNNING, a completion or a report, and a
 	// TaskFailedToStart receipt writes no kill record. The review failure is
-	// reconciled once and the extraction failure probed once, each allowing a
+	// reconciled once and the normalization failure probed once, each allowing a
 	// retry. One status delivery's callback fails; its redelivery replays only
 	// the callback. Recovered dependency attempts are Debug.
 	retrying := normal("retrying", 20*time.Minute, 3*time.Minute, 9*time.Minute)
-	retrying.Units[Reconcile], retrying.Units[ExtractRetry] = 1, 1
+	retrying.Units[Reconcile], retrying.Units[NormalizeRetry] = 1, 1
 	retrying.Units[TaskStopped] += 2
 	retrying.Units[Wake] += 2
 	// One recorder PUT fails before the successful delivery already counted.
@@ -258,21 +258,21 @@ func Workloads(reviewers int) []Workload {
 	// An out-of-memory kill ends one reviewer, whose STOPPED event is
 	// redelivered to both receipt targets; the redelivery finds its receipt
 	// already stored. Its launch reconciliation finds it unreconciled; its
-	// branch still sends a provider report but skips extraction. One sibling
-	// extraction fails to store its result and exits non-zero, so its retry
+	// branch still sends a provider report but skips Normalize. One sibling
+	// normalization fails to store its result and exits non-zero, so its retry
 	// probe refuses a retry before the branch reports. The command calls the
 	// completion root only when the stage returns no error
 	// (cmd/reviewer runCloudStage), so neither failed task completes. The
-	// blocked join fails the execution before grouping.
+	// blocked join fails the execution before Consolidate.
 	tasks = 2*r - 1
 	reports = 1 + r + tasks + 1 // prepared, providers, RUNNING, terminal
 	failed := Workload{"failing", 25 * time.Minute, 3 * time.Minute, []TaskGroup{
 		{Review, r - 1, 3 * time.Minute, 2 * time.Minute, false},
 		{Review, 1, 3 * time.Minute, 12 * time.Minute, true},
-		{Extract, r - 2, 5 * time.Minute, time.Minute, false},
-		{ExtractFailed, 1, 5 * time.Minute, time.Minute, false},
+		{Normalize, r - 2, 5 * time.Minute, time.Minute, false},
+		{NormalizeFailed, 1, 5 * time.Minute, time.Minute, false},
 	}, review(map[Unit]int{
-		Report: reports, Queue: reports + 1, ExtractStatus: r - 1, ExtractRetry: 1,
+		Report: reports, Queue: reports + 1, NormalizeStatus: r - 1, NormalizeRetry: 1,
 		Completion: tasks - 2, TaskStopped: tasks - 1, TaskKilled: 1, KillReplay: 1,
 		Wake: tasks + 1 + 1 + 2, Reconcile: 1,
 	})}

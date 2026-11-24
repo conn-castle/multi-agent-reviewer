@@ -15,8 +15,8 @@ func TestCustomizedBlocksPersistAllValuesAcrossDefaultsChanges(t *testing.T) {
 	rows := d.Defaults.ReviewerInstances()
 	rows[0].Enabled = false
 	rows[1].ReviewIntensity = "low"
-	stage := d.Defaults.NormalizationSelection()
-	d.Repositories["42"] = Override{Name: "acme/widget", Instances: rows, NormalizationFields: &AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, CombinationFields: &AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, AutomaticFollowups: ptr(0)}
+	stage := d.Defaults.NormalizeSelection()
+	d.Repositories["42"] = Override{Name: "acme/widget", Instances: rows, NormalizeFields: &AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, ConsolidateFields: &AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, AutomaticFollowups: ptr(0)}
 	store := DynamoStore{API: &database{}, Table: "settings"}
 	if err := store.Save(context.Background(), d, 0); err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func TestCustomizedBlocksPersistAllValuesAcrossDefaultsChanges(t *testing.T) {
 	if err := loaded.SetReviewerInstances(rows); err != nil {
 		t.Fatal(err)
 	}
-	loaded.Defaults.Normalization = &AgentSelection{Agent: "claude", Selection: Selection{Model: "new-normalization", Reasoning: "high"}}
+	loaded.Defaults.Normalize = &AgentSelection{Agent: "claude", Selection: Selection{Model: "new-normalization", Reasoning: "high"}}
 	loaded.Defaults.AutomaticFollowups = ptr(4)
 	if err := store.Save(context.Background(), loaded, loaded.Revision); err != nil {
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func TestCustomizedBlocksPersistAllValuesAcrossDefaultsChanges(t *testing.T) {
 	}
 	codex, _ := after.Settings.FindInstance("codex")
 	claude, _ := after.Settings.FindInstance("claude")
-	if codex.Enabled || codex.Model != before.Settings.ReviewerInstances()[0].Model || codex.Reasoning != "low" || codex.Label != "codex" || claude.ReviewIntensity != "low" || claude.Reasoning != "high" || len(after.Settings.ReviewerInstances()) != 5 || after.Settings.FollowupLimit() != 0 || after.Settings.NormalizationSelection() != before.Settings.NormalizationSelection() || after.Settings.CombinationSelection() != before.Settings.CombinationSelection() {
+	if codex.Enabled || codex.Model != before.Settings.ReviewerInstances()[0].Model || codex.Reasoning != "low" || codex.Label != "codex" || claude.ReviewIntensity != "low" || claude.Reasoning != "high" || len(after.Settings.ReviewerInstances()) != 5 || after.Settings.FollowupLimit() != 0 || after.Settings.NormalizeSelection() != before.Settings.NormalizeSelection() || after.Settings.ConsolidateSelection() != before.Settings.ConsolidateSelection() {
 		t.Fatalf("intent or inheritance lost: %+v", after)
 	}
 	if before.Settings.ReviewerInstances()[0].Reasoning != "low" || len(before.Settings.ReviewerInstances()) != 5 {

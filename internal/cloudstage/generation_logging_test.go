@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
@@ -37,7 +37,7 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 		name string
 		run  func(context.Context, []byte, Host) (Outcome, error)
 	}{
-		{"prepare", Prepare}, {"normalize", Normalize}, {"finalize", Finalize},
+		{"prepare", Prepare}, {"normalize", Consolidate}, {"finalize", Publish},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// -9: the request carries Recovery generation 9 inline and no
@@ -47,7 +47,7 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 				path := StoredInputPath
 				stored := PrepareRequest{
 					RunID: fixtureRunID, Repository: "acme/widget", PullNumber: 1,
-					Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm,
+					Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm,
 					Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}},
 				}
 				if generation > 0 {
@@ -62,8 +62,8 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 				host := Host{
 					Mint:        func(context.Context, string, string, bool) (string, error) { return "fixture-token", nil },
 					TokenRunner: func(string) prepare.Runner { return nil },
-					Schemas: func() (normalize.OperationSchemas, error) {
-						return normalize.OperationSchemas{}, errors.New("test schema unavailable")
+					Schemas: func() (findings.OperationSchemas, error) {
+						return findings.OperationSchemas{}, errors.New("test schema unavailable")
 					},
 				}
 				size, sum := artifacts.HashBytes(body)
@@ -83,11 +83,11 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 				var request any = stored
 				switch tc.name {
 				case "normalize":
-					request = NormalizeRequest{RunID: stored.RunID, Repository: stored.Repository, PullNumber: stored.PullNumber,
-						Bucket: stored.Bucket, NormalizationAttemptID: stored.NormalizationAttemptID, StoredInputPath: stored.StoredInputPath, StoredInput: stored.StoredInput, Recovery: stored.Recovery, Providers: providers}
+					request = ConsolidateRequest{RunID: stored.RunID, Repository: stored.Repository, PullNumber: stored.PullNumber,
+						Bucket: stored.Bucket, ConsolidationAttemptID: stored.ConsolidationAttemptID, StoredInputPath: stored.StoredInputPath, StoredInput: stored.StoredInput, Recovery: stored.Recovery, Providers: providers}
 				case "finalize":
-					request = FinalizeRequest{RunID: stored.RunID, Repository: stored.Repository, PullNumber: stored.PullNumber,
-						Bucket: stored.Bucket, NormalizationAttemptID: stored.NormalizationAttemptID, StoredInputPath: stored.StoredInputPath, StoredInput: stored.StoredInput, Recovery: stored.Recovery, Providers: providers}
+					request = PublishRequest{RunID: stored.RunID, Repository: stored.Repository, PullNumber: stored.PullNumber,
+						Bucket: stored.Bucket, ConsolidationAttemptID: stored.ConsolidationAttemptID, StoredInputPath: stored.StoredInputPath, StoredInput: stored.StoredInput, Recovery: stored.Recovery, Providers: providers}
 				}
 				raw, err := json.Marshal(request)
 				if err != nil {

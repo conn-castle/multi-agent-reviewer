@@ -21,12 +21,12 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -158,7 +158,7 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{t: t, objects: map[string][]byte{}}
 	h.store = &evidenceStore{objects: map[string][]byte{}, run: h.objects}
-	h.input = cloudstage.PrepareRequest{RunID: runID, Repository: "acme/widget", PullNumber: 7, Bucket: "test-artifacts", NormalizationAttemptID: normID, Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}, {Provider: "claude", ProviderAttemptID: "claudeattempt001"}}}
+	h.input = cloudstage.PrepareRequest{RunID: runID, Repository: "acme/widget", PullNumber: 7, Bucket: "test-artifacts", ConsolidationAttemptID: normID, Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}, {Provider: "claude", ProviderAttemptID: "claudeattempt001"}}}
 	raw, _ := json.Marshal(h.input)
 	h.execution = &executionStub{description: sfn.DescribeExecutionOutput{Input: aws.String(string(raw)), Status: types.ExecutionStatusRunning}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -323,30 +323,30 @@ func (h *harness) provider(index int, class string) {
 	h.put(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID), m)
 }
 
-// extraction commits one branch's extraction through the stage boundary the
-// extraction task uses. runErr nil commits a verified one-finding extraction.
-func (h *harness) extraction(index int, runErr error) stage.ExtractionResult {
+// normalization commits one branch's normalization through the stage boundary the
+// normalization task uses. runErr nil commits a verified one-finding extraction.
+func (h *harness) normalization(index int, runErr error) stage.NormalizationResult {
 	h.t.Helper()
 	p := h.input.Providers[index]
 	ctx := context.Background()
-	work, err := stage.PrepareExtraction(ctx, h.store, h.input.Bucket, stage.ExtractionIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: normID})
+	work, err := stage.PrepareNormalization(ctx, h.store, h.input.Bucket, stage.NormalizationIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: normID})
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	capture := []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`)
-	evidence := "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), normID, "evidence/call-01/index.json")
+	evidence := "runs/" + runID + "/" + manifests.NormalizationPath(p.ReviewerKey(), normID, "evidence/call-01/index.json")
 	h.store.objects[evidence] = capture
 	size, sum := artifacts.HashBytes(capture)
 	body := nativeBody(p.Provider)
-	doc, _ := json.Marshal(normalize.FindingDocument{Version: normalize.ExtractionSchemaVersion, SourceSHA256: fmt.Sprintf("%x", sha256.Sum256(body)), NextID: 2, Complete: true,
-		Selections: []normalize.FindingSelection{{ID: "entry-1", Kind: "finding", Start: 0, End: len(body) - 1, Comment: "### Empty input panics\n\nThe parser panics on empty input."}}})
-	result := normalize.PipelineResult{Log: []normalize.CallRecord{{ExecutionEvidence: &reviewer.EvidenceReference{Path: evidence, Complete: true, SizeBytes: size, SHA256: sum}}}, LogBytes: []byte("[]\n")}
+	doc, _ := json.Marshal(findings.FindingDocument{Version: findings.NormalizationSchemaVersion, SourceSHA256: fmt.Sprintf("%x", sha256.Sum256(body)), NextID: 2, Complete: true,
+		Selections: []findings.FindingSelection{{ID: "entry-1", Kind: "finding", Start: 0, End: len(body) - 1, Comment: "### Empty input panics\n\nThe parser panics on empty input."}}})
+	result := findings.PipelineResult{Log: []findings.CallRecord{{ExecutionEvidence: &reviewer.EvidenceReference{Path: evidence, Complete: true, SizeBytes: size, SHA256: sum}}}, LogBytes: []byte("[]\n")}
 	if runErr == nil {
-		result.Extraction = doc
+		result.Normalization = doc
 	}
-	committed := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: h.store, Work: work, Started: time.Now().Add(-time.Minute), Result: result, RunErr: runErr})
-	if !stage.ExtractionCommitted(committed) || (runErr == nil) != (committed.Status == manifests.ExtractionRecorded) {
-		h.t.Fatalf("extraction was not committed as requested: %+v", committed)
+	committed := stage.CommitNormalization(ctx, stage.NormalizationCommit{Store: h.store, Work: work, Started: time.Now().Add(-time.Minute), Result: result, RunErr: runErr})
+	if !stage.NormalizationCommitted(committed) || (runErr == nil) != (committed.Status == manifests.NormalizationRecorded) {
+		h.t.Fatalf("Normalize was not committed as requested: %+v", committed)
 	}
 	return committed
 }
@@ -359,24 +359,24 @@ func (h *harness) normalized(class string, warnings ...manifests.FidelityWarning
 	linked := func(path string) manifests.LinkedObject {
 		return manifests.LinkedObject{Path: path, SizeBytes: 1, SHA256: sha}
 	}
-	m := manifests.NormalizationAttempt{Agent: "codex", SchemaVersion: manifests.NormalizationAttemptSchema, RunID: runID, NormalizationAttemptID: normID, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
+	m := manifests.ConsolidationAttempt{Agent: "codex", SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: runID, ConsolidationAttemptID: normID, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
 	if class == "success" {
-		_, groupVersion, _ := normalize.InstructionFor(normalize.OpGroup)
+		_, groupVersion, _ := findings.InstructionFor(findings.OpConsolidate)
 		m.Outcome = "success"
-		m.NormalizedOutput = retained("normalized-output")
+		m.ConsolidatedOutput = retained("normalized-output")
 		m.CallLog = retained("call-log")
 		m.Instruction = &manifests.VersionedObject{Path: "instruction", SizeBytes: 1, SHA256: sha, Version: groupVersion}
-		m.OutputSchema = &manifests.VersionedObject{Path: "output-schema", SizeBytes: 1, SHA256: sha, Version: normalize.SchemaVersion}
-		m.Input = &manifests.NormalizationInput{RunManifest: linked("run-manifest.json"), Diff: linked("diff.patch"), Providers: []manifests.NormalizationProviderInput{{Provider: "codex", ProviderAttemptID: h.input.Providers[0].ProviderAttemptID, AttemptManifest: linked(manifests.ProviderAttemptPath("codex", h.input.Providers[0].ProviderAttemptID))}}}
+		m.OutputSchema = &manifests.VersionedObject{Path: "output-schema", SizeBytes: 1, SHA256: sha, Version: findings.SchemaVersion}
+		m.Input = &manifests.ConsolidationInput{RunManifest: linked("run-manifest.json"), Diff: linked("diff.patch"), Providers: []manifests.ConsolidationProviderInput{{Provider: "codex", ProviderAttemptID: h.input.Providers[0].ProviderAttemptID, AttemptManifest: linked(manifests.ProviderAttemptPath("codex", h.input.Providers[0].ProviderAttemptID))}}}
 		if warnings == nil {
 			warnings = []manifests.FidelityWarningRecord{}
 		}
-		raw, _ := json.Marshal(manifests.FidelityWarnings{SchemaVersion: manifests.FidelityWarningsSchema, RunID: runID, NormalizationAttemptID: normID, Warnings: warnings})
-		h.objects[manifests.NormalizationWarningsPath(normID)] = raw
+		raw, _ := json.Marshal(manifests.FidelityWarnings{SchemaVersion: manifests.FidelityWarningsSchema, RunID: runID, ConsolidationAttemptID: normID, Warnings: warnings})
+		h.objects[manifests.ConsolidationWarningsPath(normID)] = raw
 		size, sum := artifacts.HashBytes(raw)
-		m.Warnings = &manifests.RetainedObject{Path: manifests.NormalizationWarningsName, SizeBytes: size, SHA256: sum}
+		m.Warnings = &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: size, SHA256: sum}
 	}
-	h.put(manifests.NormalizationAttemptPath(normID), m)
+	h.put(manifests.ConsolidationAttemptPath(normID), m)
 }
 func entered(id int64, name string) types.HistoryEvent {
 	return types.HistoryEvent{Id: id, Type: types.HistoryEventTypeTaskStateEntered, StateEnteredEventDetails: &types.StateEnteredEventDetails{Name: aws.String("ReviewMachine" + name)}}
@@ -452,7 +452,7 @@ func TestProgressThenPartialCompletionUpdatesOnePinnedCheck(t *testing.T) {
 	h.execution.history = append(h.execution.history, ended(3, 1, types.HistoryEventTypeTaskSucceeded), ended(4, 2, types.HistoryEventTypeTaskSucceeded), entered(5, "Finalize"), ended(6, 5, types.HistoryEventTypeTaskSucceeded))
 	h.execution.description.Status = types.ExecutionStatusSucceeded
 	c = h.report(t)
-	if c.Conclusion != "action_required" || c.Head != strings.Repeat("a", 40) || !strings.Contains(c.Output.Summary, "subscription usage limit reached") || !strings.Contains(c.Output.Summary, "**Publication and history:** finished successfully") {
+	if c.Conclusion != "action_required" || c.Head != strings.Repeat("a", 40) || !strings.Contains(c.Output.Summary, "subscription usage limit reached") || !strings.Contains(c.Output.Summary, "**Publish:** finished successfully") {
 		t.Fatalf("completion = %+v", c)
 	}
 	// A late progress notification must reload the final state, not regress it.
@@ -473,7 +473,7 @@ func TestOperationalOutcomes(t *testing.T) {
 		{"login", "authentication_required", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "action_required", "login required"},
 		{"native timeout", "timed_out", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "timed out"},
 		{"normalization failure", "success", "invalid_output", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "no review published"},
-		{"publication failure", "success", "success", types.ExecutionStatusFailed, types.HistoryEventTypeTaskFailed, "failure", "**Publication and history:** failed"},
+		{"publication failure", "success", "success", types.ExecutionStatusFailed, types.HistoryEventTypeTaskFailed, "failure", "**Publish:** failed"},
 		{"workflow timeout", "success", "success", types.ExecutionStatusTimedOut, types.HistoryEventTypeTaskTimedOut, "timed_out", "workflow timed out"},
 		{"workflow stopped", "success", "success", types.ExecutionStatusAborted, types.HistoryEventTypeTaskFailed, "cancelled", "workflow was stopped"},
 	} {
@@ -481,10 +481,10 @@ func TestOperationalOutcomes(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
 			h.provider(0, "success")
-			h.extraction(0, nil)
+			h.normalization(0, nil)
 			h.provider(1, tc.provider)
 			if tc.provider == "success" {
-				h.extraction(1, nil)
+				h.normalization(1, nil)
 			}
 			h.normalized(tc.norm)
 			h.execution.description.Status = tc.status
@@ -506,7 +506,7 @@ func TestOperationalOutcomes(t *testing.T) {
 	}
 }
 
-// A completed report reads every default reviewer's review and extraction
+// A completed report reads every default reviewer's review and normalization
 // evidence, so the report allowance is measured at the qualified reviewer count.
 func TestFourReviewerCompletedReportLogBudget(t *testing.T) {
 	h := newHarness(t)
@@ -539,7 +539,7 @@ func TestFourReviewerCompletedReportLogBudget(t *testing.T) {
 	h.execution.description.Input = aws.String(string(input))
 	for i := range h.input.Providers {
 		h.provider(i, "success")
-		h.extraction(i, nil)
+		h.normalization(i, nil)
 	}
 	h.normalized("success")
 	h.execution.description.Status = types.ExecutionStatusSucceeded
@@ -561,8 +561,8 @@ func TestFourReviewerCompletedReportLogBudget(t *testing.T) {
 }
 
 // PR 31: the shared Codex subscription limit failed the Codex review and every
-// extraction, so nothing published. The Check must ask for operator action and
-// name the limited normalizer instead of a generic provider-process failure.
+// normalization, so nothing published. The Check must ask for operator action and
+// name the limited findings agent instead of a generic provider-process failure.
 func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
 	for _, operation := range []string{"extraction", "combination"} {
 		t.Run(operation, func(t *testing.T) {
@@ -574,8 +574,8 @@ func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
 				t.Fatal(err)
 			}
 			settings := reviewsettings.Defaults()
-			settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
-			settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Grok, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}
+			settings.Normalize = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+			settings.Consolidate = &reviewsettings.AgentSelection{Agent: reviewer.Grok, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}
 			run.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: run.Repository.ID, Settings: settings}
 			h.put("run-manifest.json", run)
 			for i := range h.input.Providers {
@@ -584,17 +584,17 @@ func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
 				if operation == "extraction" {
 					err = &reviewer.Error{Classification: reviewer.UsageLimit, Message: "fixture subscription limit"}
 				}
-				h.extraction(i, err)
+				h.normalization(i, err)
 			}
 			want := reviewer.Claude
 			if operation == "combination" {
 				h.normalized("authentication_required")
-				var m manifests.NormalizationAttempt
-				if err := json.Unmarshal(h.objects[manifests.NormalizationAttemptPath(normID)], &m); err != nil {
+				var m manifests.ConsolidationAttempt
+				if err := json.Unmarshal(h.objects[manifests.ConsolidationAttemptPath(normID)], &m); err != nil {
 					t.Fatal(err)
 				}
 				m.Agent = reviewer.Grok
-				h.put(manifests.NormalizationAttemptPath(normID), m)
+				h.put(manifests.ConsolidationAttemptPath(normID), m)
 				want = reviewer.Grok
 			}
 			h.execution.description.Status = types.ExecutionStatusSucceeded
@@ -606,12 +606,12 @@ func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
 	}
 }
 
-func TestCodexUsageLimitDuringExtractionRequiresAction(t *testing.T) {
+func TestCodexUsageLimitDuringNormalizationRequiresAction(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
 	h.provider(0, "usage_limit")
 	h.provider(1, "success")
-	h.extraction(1, &reviewer.Error{Provider: "normalizer", Classification: reviewer.UsageLimit, Phase: "dispatch", Message: "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM"})
+	h.normalization(1, &reviewer.Error{Provider: "normalizer", Classification: reviewer.UsageLimit, Phase: "dispatch", Message: "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM"})
 	h.normalized("usage_limit")
 	h.execution.description.Status = types.ExecutionStatusSucceeded
 	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
@@ -620,8 +620,8 @@ func TestCodexUsageLimitDuringExtractionRequiresAction(t *testing.T) {
 		t.Fatalf("check = %+v", c)
 	}
 	for _, want := range []string{
-		"**claude extraction:** subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically",
-		"Diagnostic: " + normalize.LiteralMarkdown("normalizer dispatch: usage_limit: Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM"),
+		"**claude Normalize:** subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically",
+		"Diagnostic: " + findings.LiteralMarkdown("normalizer dispatch: usage_limit: Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM"),
 		"no review published",
 	} {
 		if !strings.Contains(c.Output.Summary, want) {
@@ -665,7 +665,7 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 			run.SelectedReviewers = []string{h.input.Providers[0].Provider, tc.provider}
 			h.put("run-manifest.json", run)
 			h.provider(0, "success")
-			h.extraction(0, nil)
+			h.normalization(0, nil)
 			h.provider(1, string(tc.class))
 			p := h.input.Providers[1]
 			path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
@@ -694,10 +694,10 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 			// outcomes are ineligible, so neither surface promises a Resume action.
 			h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) { return false, nil }
 			check := h.report(t)
-			if check.Conclusion != tc.conclusion || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, ":** "+tc.guidance+"\n") || !strings.Contains(check.Output.Summary, "Diagnostic: "+normalize.LiteralMarkdown(m.Failure)) {
+			if check.Conclusion != tc.conclusion || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, ":** "+tc.guidance+"\n") || !strings.Contains(check.Output.Summary, "Diagnostic: "+findings.LiteralMarkdown(m.Failure)) {
 				t.Fatalf("Check lost guidance/cause or claimed success/resume: %+v", check)
 			}
-			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewDispatch(reviewer.Config{}), normalize.PipelineWork{Agent: "codex", WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
+			grouped, err := findings.RunConsolidate(context.Background(), findings.NewDispatch(reviewer.Config{}), findings.PipelineWork{Agent: "codex", WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []findings.ProviderSource{
 				{Provider: reviewer.Codex, ReviewerID: "successful-review", Model: "test", Body: []byte("No findings."), Classification: "success"},
 				{Provider: tc.provider, Model: "test", Classification: m.Classification, Failure: m.Failure},
 			}, nil)
@@ -705,11 +705,11 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 				t.Fatalf("host summary: %v", err)
 			}
 			summary := grouped.Final.Review.OverallMarkdown
-			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "unavailable: "+tc.guidance+".") || !strings.Contains(summary, normalize.LiteralMarkdown(m.Failure)) {
+			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "unavailable: "+tc.guidance+".") || !strings.Contains(summary, findings.LiteralMarkdown(m.Failure)) {
 				t.Fatalf("review lost guidance/cause: %s", summary)
 			}
 			for _, withheld := range []string{"private-request", "2026-02-30", "sk-ant-api03-"} {
-				if strings.Contains(check.Output.Summary+summary, withheld) || strings.Contains(check.Output.Summary+summary, normalize.LiteralMarkdown(withheld)) {
+				if strings.Contains(check.Output.Summary+summary, withheld) || strings.Contains(check.Output.Summary+summary, findings.LiteralMarkdown(withheld)) {
 					t.Fatalf("private or invalid native detail reached public output: %s", withheld)
 				}
 			}
@@ -840,20 +840,20 @@ func TestPreparationProgressRequiresEnteredTaskAfterSuccessfulAdmission(t *testi
 				}
 				return
 			}
-			if len(h.checks) != 1 || h.checks[0].Head != strings.Repeat("a", 40) || h.checks[0].Status != "in_progress" || !strings.Contains(h.checks[0].Output.Summary, "**Preparation:** running") {
+			if len(h.checks) != 1 || h.checks[0].Head != strings.Repeat("a", 40) || h.checks[0].Status != "in_progress" || !strings.Contains(h.checks[0].Output.Summary, "**Prepare:** running") {
 				t.Fatalf("preparation progress = %+v", h.checks)
 			}
 		})
 	}
 }
 
-func TestRunningGroupingAndFinalizationAreVisibleBeforeCompletion(t *testing.T) {
+func TestRunningConsolidationAndPublicationAreVisibleBeforeCompletion(t *testing.T) {
 	for _, tc := range []struct {
 		stage string
 		label string
 	}{
-		{"Normalize", "Normalization"},
-		{"Finalize", "Publication and history"},
+		{"Normalize", "Consolidate"},
+		{"Finalize", "Publish"},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
 			h := newHarness(t)
@@ -867,7 +867,7 @@ func TestRunningGroupingAndFinalizationAreVisibleBeforeCompletion(t *testing.T) 
 	}
 }
 
-func TestRetriedFinalizationShowsCurrentAttemptAndThenTerminalOutcome(t *testing.T) {
+func TestRetriedPublicationShowsCurrentAttemptAndThenTerminalOutcome(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
 	h.execution.history = []types.HistoryEvent{
@@ -878,13 +878,13 @@ func TestRetriedFinalizationShowsCurrentAttemptAndThenTerminalOutcome(t *testing
 		ended(5, 4, types.HistoryEventTypeTaskStarted),
 	}
 	c := h.report(t)
-	if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**Publication and history:** running") {
+	if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**Publish:** running") {
 		t.Fatalf("retry reported the previous attempt's failure: %s", c.Output.Summary)
 	}
 	h.execution.history = append(h.execution.history, ended(6, 5, types.HistoryEventTypeTaskFailed))
 	h.execution.description.Status = types.ExecutionStatusFailed
 	c = h.report(t)
-	if c.Status != "completed" || c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**Publication and history:** failed") {
+	if c.Status != "completed" || c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**Publish:** failed") {
 		t.Fatalf("final failure was hidden: %+v", c)
 	}
 }
@@ -930,7 +930,7 @@ func TestInvalidCompletionRecordIsAnExplicitStageFailure(t *testing.T) {
 	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**claude:** invalid completion record") || strings.Contains(c.Output.Summary, "private text") {
 		t.Fatalf("check=%+v", c)
 	}
-	// Codex's extraction, which the failed execution never recorded, is not
+	// Codex's normalization, which the failed execution never recorded, is not
 	// lost evidence: only the invalid record is logged.
 	if record := oneRecord(t, logs, "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "review" ||
 		record["classification"] != "invalid_manifest" || record["reviewer_id"] != h.input.Providers[1].ReviewerKey() {
@@ -1044,7 +1044,7 @@ func TestWholeExecutionTimeoutPreservesCompletedSiblingAndMissingTail(t *testing
 		t.Fatalf("progress=%+v", progress)
 	}
 	h.provider(0, "success")
-	h.extraction(0, nil)
+	h.normalization(0, nil)
 	h.execution.description.Status = types.ExecutionStatusTimedOut
 	// A whole-execution timeout need not produce TaskTimedOut or a branch
 	// completion. Standard execution status is the terminal authority.
@@ -1052,7 +1052,7 @@ func TestWholeExecutionTimeoutPreservesCompletedSiblingAndMissingTail(t *testing
 	if terminal.Status != "completed" || terminal.Conclusion != "timed_out" || len(h.checks) != 1 {
 		t.Fatalf("terminal=%+v checks=%d", terminal, len(h.checks))
 	}
-	for _, text := range []string{"**codex:** finished successfully", "**claude:** failed to record a completion outcome", "**Normalization:** did not run", "**Publication and history:** did not run", "workflow timed out"} {
+	for _, text := range []string{"**codex:** finished successfully", "**claude:** failed to record a completion outcome", "**Consolidate:** did not run", "**Publish:** did not run", "workflow timed out"} {
 		if !strings.Contains(terminal.Output.Summary, text) {
 			t.Fatalf("missing %q:\n%s", text, terminal.Output.Summary)
 		}
@@ -1327,14 +1327,14 @@ func TestStatusArtifactReadFactsAreRetained(t *testing.T) {
 	}
 }
 
-func TestInvalidNormalizationRecordIsAnExplicitStageFailure(t *testing.T) {
+func TestInvalidConsolidationRecordIsAnExplicitStageFailure(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
-	h.objects[manifests.NormalizationAttemptPath(normID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
+	h.objects[manifests.ConsolidationAttemptPath(normID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
 	h.execution.description.Status = types.ExecutionStatusFailed
 	logs := captureLogs(t)
 	c := h.report(t)
-	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "- **Normalization:** invalid completion record") || strings.Contains(c.Output.Summary, "private text") {
+	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "- **Consolidate:** invalid completion record") || strings.Contains(c.Output.Summary, "private text") {
 		t.Fatalf("check=%+v", c)
 	}
 	if record := oneRecord(t, logs, "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "normalization" || record["classification"] != "invalid_manifest" {

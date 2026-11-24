@@ -279,8 +279,8 @@ reviewers and recommended stages as a local draft. These choices take effect
 only when the user saves or continues. Show only connected
 providers when adding reviewers or selecting a stage agent; retain enabled
 saved reviewers whose connection needs repair. Reviewers keep their individual
-model/reasoning choices and Claude review intensity. Normalization and
-combination each have a visible explanation, agent/model/reasoning controls and
+model/reasoning choices and Claude review intensity. Normalize and
+Consolidate each have a visible explanation, agent/model/reasoning controls and
 a recommended starting point. Existing installations use their saved stage
 selections; a new configuration uses runtime defaults and available connections.
 Model status opens a centered popup without expanding the settings layout;
@@ -301,7 +301,7 @@ account admission.
 
 Repository overrides use the same settings editor as the dashboard, in a
 centered modal with a fixed header and fixed save controls. Connection status
-for each synthesis stage appears in its heading beside the inheritance badge.
+for each of the Normalize and Consolidate steps appears in its heading beside the inheritance badge.
 Repository lists use labeled, distinct pills for inherited and customized settings. Only the settings body scrolls. Stack labeled fields on narrow screens
 instead of requiring horizontal scrolling or shrinking text. Preserve independent
 inheritance, saved revisions and conflict handling. Walkthrough and repository
@@ -503,7 +503,7 @@ implementation exists yet.
 - Provider sign-in happens from the customer's dashboard. Show the account
   identity when the provider exposes it, and distinguish unavailable identity
   information from a failed connection.
-- Normalization and combination independently select their provider, model and
+- Normalize and Consolidate independently select their provider, model and
   reasoning. Connect the providers required by both stages and enabled reviewers,
   including applicable repository overrides. Codex is the default stage
   provider, not a mandatory connection for every configuration.

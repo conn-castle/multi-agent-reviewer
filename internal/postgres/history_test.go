@@ -155,7 +155,7 @@ func TestHistoryProbesSchemaOnceAndRejectsInvalidQueries(t *testing.T) {
 	ctx := context.Background()
 	api := &countingAPI{HistoryAPI: &transactionalDataAPI{conn: owner}}
 	history := &History{API: api, Cluster: "cluster", Secret: "secret"}
-	// Before the first finalization the schema is absent: an explicit state,
+	// Before the first Publish attempt the schema is absent: an explicit state,
 	// never empty history, and it is probed again until it exists.
 	for i := 0; i < 2; i++ {
 		if _, err := history.List(ctx, HistoryQuery{Repositories: []int64{42}}); !errors.Is(err, ErrHistoryUninitialized) {

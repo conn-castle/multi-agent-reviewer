@@ -11,9 +11,9 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -45,7 +45,7 @@ func RefreshCatalog(ctx context.Context, raw []byte, _ Host) (Outcome, error) {
 		if err != nil {
 			return modelcatalog.Choices{}, err
 		}
-		choices, err := (normalize.DispatchNormalizer{Config: native}).DiscoverOptions(ctx, job.Provider)
+		choices, err := (findings.DispatchAgent{Config: native}).DiscoverOptions(ctx, job.Provider)
 		releaseStageCredentials(ctx, job.Provider, native)
 		return choices, err
 	})

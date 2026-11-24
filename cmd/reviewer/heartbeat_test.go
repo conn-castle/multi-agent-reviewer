@@ -380,14 +380,14 @@ func TestReviewClockLogBudget(t *testing.T) {
 			// keep the whole command stream observable.
 			for _, task := range workload.Tasks {
 				stage := map[logbudget.Unit]string{
-					logbudget.Review: "review", logbudget.Extract: "extract",
-					logbudget.Group: "normalize", logbudget.GroupFailed: "normalize", logbudget.FinalizeStage: "finalize",
+					logbudget.Review: "review", logbudget.Normalize: "extract",
+					logbudget.Consolidate: "normalize", logbudget.ConsolidateFailed: "normalize", logbudget.PublishStage: "finalize",
 				}[task.Stage]
 				if stage == "" {
 					t.Fatalf("no command fixture for %s", task.Stage)
 				}
 				t.Run(stage, func(t *testing.T) {
-					if task.Stage != logbudget.GroupFailed {
+					if task.Stage != logbudget.ConsolidateFailed {
 						measureStageClock(t, stage, task.Duration, false)
 						return
 					}
@@ -409,7 +409,7 @@ func TestReviewClockLogBudget(t *testing.T) {
 // measureStageClock runs the stage command with injected heartbeat ticks for
 // duration. It replaces the process-wide logger, stage table, ticker and
 // os.Stdout, so tests that use it must not run in parallel. With deadline set,
-// the original execution deadline ends the stage's work, as when grouping
+// the original execution deadline ends the stage's work, as when consolidation
 // reaches the end of the execution hour; the caller runs it in a synctest
 // bubble, whose clock moves only while every goroutine in it waits, so the
 // deadline passes after the stage is waiting for it however slowly the
@@ -437,7 +437,7 @@ func measureStageClock(t *testing.T, stage string, duration time.Duration, deadl
 		if !errors.Is(context.Cause(ctx), cloudstage.ErrExecutionDeadline) {
 			return cloudstage.Outcome{}, context.Cause(ctx)
 		}
-		// The outcome grouping commits at the execution deadline, asserted by
+		// The outcome consolidation commits at the execution deadline, asserted by
 		// internal/cloudstage TestGroupingDeadlineLogBudget.
 		return cloudstage.Outcome{RunID: "abcdefghijklmnop", Stage: stage, Status: cloudstage.StatusRecorded, Classification: "timed_out", Message: "stage deadline exceeded", DiagnosticsIncomplete: true}, nil
 	}, &logs)

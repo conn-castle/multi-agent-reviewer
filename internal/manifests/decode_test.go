@@ -11,12 +11,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *testing.T) {
+func TestDecodeConsolidationAttemptRejectsMalformedOptionalFailureMetadata(t *testing.T) {
 	validSHA := strings.Repeat("a", 64)
-	base := NormalizationAttempt{Agent: "codex",
-		SchemaVersion:          NormalizationAttemptSchema,
+	base := ConsolidationAttempt{Agent: "codex",
+		SchemaVersion:          ConsolidationAttemptSchema,
 		RunID:                  "abcdefghijklmnop",
-		NormalizationAttemptID: "aggregatenorm000",
+		ConsolidationAttemptID: "aggregatenorm000",
 		Model:                  "gpt-5.6-luna",
 		Reasoning:              "low",
 		Outcome:                "failed",
@@ -29,34 +29,34 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeNormalizationAttempt(append(raw, '\n')); err != nil {
+	if _, err := DecodeConsolidationAttempt(append(raw, '\n')); err != nil {
 		t.Fatalf("valid failed attempt rejected: %v", err)
 	}
 	linked := LinkedObject{Path: "diff.patch", SizeBytes: 4, SHA256: validSHA}
 	cases := []struct {
 		name string
-		mut  func(*NormalizationAttempt)
+		mut  func(*ConsolidationAttempt)
 	}{
-		{"invalid input path", func(m *NormalizationAttempt) {
+		{"invalid input path", func(m *ConsolidationAttempt) {
 			bad := linked
 			bad.Path = "../secret"
-			m.Input = &NormalizationInput{
+			m.Input = &ConsolidationInput{
 				RunManifest: linked,
 				Diff:        bad,
-				Providers: []NormalizationProviderInput{{
+				Providers: []ConsolidationProviderInput{{
 					Provider:          reviewer.Codex,
 					ProviderAttemptID: "codexattempt0001",
 					AttemptManifest:   LinkedObject{Path: ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), SizeBytes: 4, SHA256: validSHA},
 				}},
 			}
 		}},
-		{"invalid instruction version", func(m *NormalizationAttempt) {
+		{"invalid instruction version", func(m *ConsolidationAttempt) {
 			m.Instruction = &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "other"}
 		}},
-		{"invalid output schema path", func(m *NormalizationAttempt) {
+		{"invalid output schema path", func(m *ConsolidationAttempt) {
 			m.OutputSchema = &VersionedObject{Path: "schema.json", SizeBytes: 4, SHA256: validSHA, Version: "normalized-review.v2"}
 		}},
-		{"invalid raw digest", func(m *NormalizationAttempt) {
+		{"invalid raw digest", func(m *ConsolidationAttempt) {
 			m.RawModelOutputSHA256 = "not-a-digest"
 		}},
 	}
@@ -68,7 +68,7 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := DecodeNormalizationAttempt(append(raw, '\n')); err == nil {
+			if _, err := DecodeConsolidationAttempt(append(raw, '\n')); err == nil {
 				t.Fatal("malformed optional metadata was accepted")
 			}
 		})

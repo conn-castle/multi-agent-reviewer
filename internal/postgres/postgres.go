@@ -389,14 +389,14 @@ type RunRow struct {
 	RunManifestPath             string
 	RunManifestSize             int64
 	RunManifestSHA256           string
-	NormalizationAttemptID      string
-	NormalizationOutcome        string
-	NormalizationClassification string
+	ConsolidationAttemptID      string
+	ConsolidationOutcome        string
+	ConsolidationClassification string
 	GitHubReviewID              *int64
 	GitHubReviewURL             string
 	GitHubReviewCommit          string
 	PublisherLogin              string
-	FinalizedAt                 time.Time
+	PublishCompletedAt          time.Time
 }
 
 // AttemptRow is one append-only stage_attempts record.
@@ -423,7 +423,7 @@ type AttemptRow struct {
 	DiscardedReason string
 }
 
-// Record is one finalizer transaction.
+// Record is one Publish transaction.
 type Record struct {
 	Run      RunRow
 	Attempts []AttemptRow
@@ -576,8 +576,8 @@ func updateRunOutcome(ctx context.Context, tx pgx.Tx, run RunRow) error {
 		run.GitHubReviewURL = existing.GitHubReviewURL
 		run.GitHubReviewCommit = existing.GitHubReviewCommit
 		run.PublisherLogin = existing.PublisherLogin
-		if !existing.FinalizedAt.IsZero() {
-			run.FinalizedAt = existing.FinalizedAt
+		if !existing.PublishCompletedAt.IsZero() {
+			run.PublishCompletedAt = existing.PublishCompletedAt
 		}
 	}
 	tag, err := tx.Exec(ctx, `
@@ -593,10 +593,10 @@ UPDATE review_runs SET
  WHERE run_id = $1
    AND (github_review_id IS NULL OR github_review_id IS NOT DISTINCT FROM $5)`,
 		run.RunID,
-		nullIfEmpty(run.NormalizationAttemptID), nullIfEmpty(run.NormalizationOutcome),
-		nullIfEmpty(run.NormalizationClassification),
+		nullIfEmpty(run.ConsolidationAttemptID), nullIfEmpty(run.ConsolidationOutcome),
+		nullIfEmpty(run.ConsolidationClassification),
 		run.GitHubReviewID, nullIfEmpty(run.GitHubReviewURL), nullIfEmpty(run.GitHubReviewCommit),
-		nullIfEmpty(run.PublisherLogin), run.FinalizedAt,
+		nullIfEmpty(run.PublisherLogin), run.PublishCompletedAt,
 	)
 	if err != nil {
 		return databaseError("review run could not be updated", err)
@@ -610,7 +610,7 @@ UPDATE review_runs SET
 func selectRun(ctx context.Context, tx pgx.Tx, runID string) (RunRow, error) {
 	var row RunRow
 	var normID, normOutcome, normClass, url, commit, login *string
-	var finalized *time.Time
+	var publishCompleted *time.Time
 	err := tx.QueryRow(ctx, `
 SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
        base_commit, head_commit, merge_base_commit, selected_reviewers, prepared_at,
@@ -622,19 +622,19 @@ SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
 		&row.RunID, &row.RepositoryOwner, &row.RepositoryName, &row.RepositoryID, &row.PullRequest,
 		&row.BaseCommit, &row.HeadCommit, &row.MergeBaseCommit, &row.SelectedReviewers, &row.PreparedAt,
 		&row.RunManifestPath, &row.RunManifestSize, &row.RunManifestSHA256,
-		&normID, &normOutcome, &normClass, &row.GitHubReviewID, &url, &commit, &login, &finalized,
+		&normID, &normOutcome, &normClass, &row.GitHubReviewID, &url, &commit, &login, &publishCompleted,
 	)
 	if err != nil {
 		return RunRow{}, databaseError("review run could not be read", err)
 	}
-	row.NormalizationAttemptID = deref(normID)
-	row.NormalizationOutcome = deref(normOutcome)
-	row.NormalizationClassification = deref(normClass)
+	row.ConsolidationAttemptID = deref(normID)
+	row.ConsolidationOutcome = deref(normOutcome)
+	row.ConsolidationClassification = deref(normClass)
 	row.GitHubReviewURL = deref(url)
 	row.GitHubReviewCommit = deref(commit)
 	row.PublisherLogin = deref(login)
-	if finalized != nil {
-		row.FinalizedAt = *finalized
+	if publishCompleted != nil {
+		row.PublishCompletedAt = *publishCompleted
 	}
 	return row, nil
 }

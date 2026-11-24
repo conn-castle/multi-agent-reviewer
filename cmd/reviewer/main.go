@@ -29,13 +29,13 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
 	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -77,9 +77,9 @@ func runMain(readTaskARN func(context.Context) (string, error)) int {
 		return 0
 
 	case "findings":
-		return normalize.RunFindingTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
+		return findings.RunFindingTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
 	case "groups":
-		return normalize.RunGroupTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
+		return findings.RunGroupTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv)
 	case "demo-native":
 		return runDemo(os.Args[2:])
 	case "review-pr":
@@ -87,9 +87,9 @@ func runMain(readTaskARN func(context.Context) (string, error)) int {
 	case "review":
 		return runReview(os.Args[2:])
 	case "normalize":
-		return runNormalize(os.Args[2:])
+		return runFindingsAgentCommand(os.Args[2:])
 	case "finalize":
-		return runFinalize(os.Args[2:])
+		return runPublish(os.Args[2:])
 	case "cloud-stage":
 		return runCloudStage(os.Args[2:], identity)
 	case "hosted-start":
@@ -333,25 +333,25 @@ func parseReviewPROptions(args []string) (reviewpr.Options, error) {
 	}, nil
 }
 
-// finalizeDB is the finalizer's history database with its connection closer.
-type finalizeDB interface {
-	finalize.Database
+// publishDB is the Publish task's history database with its connection closer.
+type publishDB interface {
+	publish.Database
 	Close()
 }
 
-// finalizeDeps are the external boundaries of the finalize retry command.
-type finalizeDeps struct {
+// publishDeps are the external boundaries of the finalize retry command.
+type publishDeps struct {
 	LoadStore    func(context.Context) (artifacts.Store, error)
-	OpenDB       func(context.Context) (finalizeDB, error)
-	NewPublisher func() finalize.Publisher
+	OpenDB       func(context.Context) (publishDB, error)
+	NewPublisher func() publish.Publisher
 	// Timeout bounds the whole attempt, as review-pr and the hosted stage do.
 	Timeout time.Duration
 }
 
-func runFinalize(args []string) int {
+func runPublish(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return finalizeCommand(ctx, args, os.Stdout, finalizeDeps{
+	return publishCommand(ctx, args, os.Stdout, publishDeps{
 		LoadStore: func(ctx context.Context) (artifacts.Store, error) {
 			store, _, err := artifacts.LoadDefault(ctx)
 			if err != nil {
@@ -359,22 +359,22 @@ func runFinalize(args []string) int {
 			}
 			return store, nil
 		},
-		OpenDB: func(ctx context.Context) (finalizeDB, error) {
+		OpenDB: func(ctx context.Context) (publishDB, error) {
 			db, err := postgres.Open(ctx, postgres.URLFromEnv())
 			if err != nil {
 				return nil, err
 			}
 			return db, nil
 		},
-		NewPublisher: func() finalize.Publisher { return finalize.NewGitHubPublisher(githubcli.Run) },
-		Timeout:      finalize.DefaultTimeout,
+		NewPublisher: func() publish.Publisher { return publish.NewGitHubPublisher(githubcli.Run) },
+		Timeout:      publish.DefaultTimeout,
 	})
 }
 
-// finalizeCommand retries one finalization from a finalize.json request. Every
+// publishCommand retries one publication from a finalize.json request. Every
 // failure is one finalize_failed record with a stable reason; the result is
 // printed to out.
-func finalizeCommand(ctx context.Context, args []string, out io.Writer, deps finalizeDeps) int {
+func publishCommand(ctx context.Context, args []string, out io.Writer, deps publishDeps) int {
 	fs := flag.NewFlagSet("finalize", flag.ContinueOnError)
 	input := fs.String("input", "", "path to a finalize.json request")
 	if err := parseFlags(fs, args); err != nil {
@@ -396,12 +396,12 @@ func finalizeCommand(ctx context.Context, args []string, out io.Writer, deps fin
 		slog.Error("finalize_failed", "reason", reason, "detail", detail)
 		return 1
 	}
-	req, err := finalize.DecodeRequest(raw)
+	req, err := publish.DecodeRequest(raw)
 	if err != nil {
 		slog.Error("finalize_failed", append([]any{"reason", "request_invalid"}, failureAttrs(err)...)...)
 		return 1
 	}
-	// Every record logged with ctx (finalizer, S3, GitHub) carries the run.
+	// Every record logged with ctx (Publish task, S3, GitHub) carries the run.
 	ctx = logctx.With(ctx, "run_id", req.RunID)
 	// The retry path has the same bound as review-pr and the hosted stage, so
 	// a hung GitHub or PostgreSQL call cannot hold it forever.
@@ -419,7 +419,7 @@ func finalizeCommand(ctx context.Context, args []string, out io.Writer, deps fin
 		return 1
 	}
 	defer db.Close()
-	result, err := finalize.Run(ctx, req, finalize.Deps{Store: store, DB: db, Publisher: deps.NewPublisher()})
+	result, err := publish.Run(ctx, req, publish.Deps{Store: store, DB: db, Publisher: deps.NewPublisher()})
 	if err != nil {
 		slog.ErrorContext(ctx, "finalize_failed", append([]any{"reason", "finalization_failed"}, failureAttrs(err)...)...)
 		return 1
@@ -506,7 +506,7 @@ func reviewFailed(statusPath, provider string, err error) int {
 	return 1
 }
 
-func runNormalize(args []string) int {
+func runFindingsAgentCommand(args []string) int {
 	fs := flag.NewFlagSet("normalize", flag.ContinueOnError)
 	agent := fs.String("agent", reviewer.Codex, "native agent for the controlled stage")
 	inputPath := fs.String("input", "", "absolute composed model-input path")
@@ -522,19 +522,19 @@ func runNormalize(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if _, ok := ctx.Deadline(); !ok {
-		bounded, cancel := context.WithTimeout(ctx, normalize.DefaultTimeout)
+		bounded, cancel := context.WithTimeout(ctx, findings.DefaultTimeout)
 		ctx = logctx.WithDeadlineStopReason(bounded, ctx, "native_timeout")
 		defer cancel()
 	}
 
-	req := normalize.Request{
+	req := findings.Request{
 		Agent:      *agent,
 		InputPath:  *inputPath,
 		SchemaPath: *schemaPath,
 		OutputPath: *output,
 		Model:      *model,
 		Reasoning:  *reasoning,
-		Operation:  normalize.Operation(*operation),
+		Operation:  findings.Operation(*operation),
 	}
 	statusPath := statusPathFor(*output)
 	cfg := reviewer.Config{}
@@ -546,12 +546,12 @@ func runNormalize(args []string) int {
 		err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *agent, Model: *model, Reasoning: *reasoning, Operation: *operation})
 	}
 	if err == nil {
-		err = normalize.NewDispatch(cfg).Normalize(ctx, req)
+		err = findings.NewDispatch(cfg).Run(ctx, req)
 	}
 	writeStatus(statusPath, "normalize", err)
 	if err != nil {
 		attrs := failureAttrs(err)
-		if op := normalize.Operation(*operation); op == normalize.OpExtract || op == normalize.OpGroup {
+		if op := findings.Operation(*operation); op == findings.OpNormalize || op == findings.OpConsolidate {
 			attrs = append([]any{"operation", *operation}, attrs...)
 		}
 		slog.Error("normalize_failed", attrs...)
@@ -611,9 +611,9 @@ type reviewStatus struct {
 var cloudStages = map[string]func(context.Context, []byte, cloudstage.Host) (cloudstage.Outcome, error){
 	"prepare":         cloudstage.Prepare,
 	"review":          cloudstage.Review,
-	"extract":         cloudstage.Extract,
-	"normalize":       cloudstage.Normalize,
-	"finalize":        cloudstage.Finalize,
+	"extract":         cloudstage.Normalize,
+	"normalize":       cloudstage.Consolidate,
+	"finalize":        cloudstage.Publish,
 	"auth":            cloudstage.Authenticate,
 	"catalog":         cloudstage.RefreshCatalog,
 	"fixture-prepare": cloudstage.FixturePrepare,
@@ -876,7 +876,7 @@ func startHostedReview(ctx context.Context, clients hosted.Clients, outputs host
 		return hostedFailed(logctx.With(ctx, "run_id", started.RunID), command, "start_failed", err)
 	}
 	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
-	slog.InfoContext(ctx, "hosted_review_started", "normalization_attempt_id", started.NormalizationAttemptID, "providers", len(started.Providers))
+	slog.InfoContext(ctx, "hosted_review_started", "normalization_attempt_id", started.ConsolidationAttemptID, "providers", len(started.Providers))
 	return reviewVerdict(ctx, clients.SFN, clients.Store, started, os.Stdout)
 }
 
@@ -889,7 +889,7 @@ func startResumeCanary(ctx context.Context, clients hosted.Clients, outputs host
 		return hostedFailed(logctx.With(ctx, "run_id", started.RunID), command, "start_failed", err)
 	}
 	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
-	slog.InfoContext(ctx, "hosted_resume_canary_started", "normalization_attempt_id", started.NormalizationAttemptID, "providers", len(started.Providers))
+	slog.InfoContext(ctx, "hosted_resume_canary_started", "normalization_attempt_id", started.ConsolidationAttemptID, "providers", len(started.Providers))
 	verify := func(ctx context.Context, result hosted.WaitResult) error {
 		return hosted.VerifyFixture(ctx, clients.Store, started, result, opts)
 	}
@@ -909,7 +909,7 @@ func resumeCanaryVerdict(ctx context.Context, api hosted.SFNAPI, verify func(con
 }
 
 // reviewVerdict waits for a started live review and passes only when every
-// reviewer and normalization committed success. A SUCCEEDED execution can
+// reviewer and consolidation committed success. A SUCCEEDED execution can
 // still have failed reviewers or published nothing.
 func reviewVerdict(ctx context.Context, api hosted.SFNAPI, store artifacts.Store, started hosted.Started, out io.Writer) int {
 	const command = "hosted-start"
@@ -1125,7 +1125,7 @@ func runHostedFixture(args []string) int {
 		return hostedFailed(logctx.With(ctx, "run_id", started.RunID), command, "start_failed", err)
 	}
 	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
-	slog.InfoContext(ctx, "hosted_fixture_started", "normalization_attempt_id", started.NormalizationAttemptID, "providers", len(started.Providers))
+	slog.InfoContext(ctx, "hosted_fixture_started", "normalization_attempt_id", started.ConsolidationAttemptID, "providers", len(started.Providers))
 	verify := func(ctx context.Context, result hosted.WaitResult) error {
 		return hosted.VerifyFixture(ctx, clients.Store, started, result, opts)
 	}
@@ -1191,12 +1191,12 @@ func stepFunctionsName(value string) string {
 func failureAttrs(err error) []any {
 	attrs := []any{"detail", reviewer.FailureMessage(err), "error_types", artifacts.CauseTypes(err)}
 	var classified *reviewer.Error
-	var finalizeErr *finalize.Error
+	var publishErr *publish.Error
 	switch {
 	case errors.As(err, &classified):
 		attrs = append(attrs, "classification", string(classified.Classification), "phase", classified.Phase)
-	case errors.As(err, &finalizeErr):
-		attrs = append(attrs, "phase", finalizeErr.Phase)
+	case errors.As(err, &publishErr):
+		attrs = append(attrs, "phase", publishErr.Phase)
 	}
 	if d, ok := artifacts.ServiceDetails(err); ok {
 		attrs = append(attrs, d.LogAttr())

@@ -328,7 +328,7 @@ func TestEvidenceGapRecordCarriesBranchIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &EvidenceConfig{Directory: blocked, Prefix: "runs/abcdefghijklmnop/extraction/grok-fast/normalattempt001/evidence", Provider: Codex, Operation: "extract", Result: &EvidenceReference{},
-		RunID: "abcdefghijklmnop", ReviewerID: "grok-fast", AttemptID: "providerattempt1", NormalizationAttemptID: "normalattempt001"}
+		RunID: "abcdefghijklmnop", ReviewerID: "grok-fast", AttemptID: "providerattempt1", ConsolidationAttemptID: "normalattempt001"}
 	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: cfg})
 	defer result.Zero()
 	if err != nil {

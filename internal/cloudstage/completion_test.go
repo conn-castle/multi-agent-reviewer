@@ -19,18 +19,18 @@ func TestCompletionVerifiesCommittedSuccessFailureAndSkip(t *testing.T) {
 			}
 			reviewBranch(t, store, p, product)
 			review := ReviewRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, Fixture: true, ProductOutcome: product}
-			extract := extractRequest(p)
+			normalize := normalizeRequest(p)
 			if kind == "extraction usage limit" {
-				extract.ProductOutcome = "extraction_usage_limit"
+				normalize.ProductOutcome = "extraction_usage_limit"
 			}
-			if _, err := runStage(t, Extract, store, extract); err != nil {
+			if _, err := runStage(t, Normalize, store, normalize); err != nil {
 				t.Fatal(err)
 			}
-			norm := NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Providers: providers, NormalizationAttemptID: fixtureNorm, Fixture: true}
-			if _, err := runStage(t, Normalize, store, norm); err != nil {
+			norm := ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Providers: providers, ConsolidationAttemptID: fixtureNorm, Fixture: true}
+			if _, err := runStage(t, Consolidate, store, norm); err != nil {
 				t.Fatal(err)
 			}
-			for mode, req := range map[string]any{"review": review, "extract": extract, "normalize": norm} {
+			for mode, req := range map[string]any{"review": review, "extract": normalize, "normalize": norm} {
 				raw, _ := json.Marshal(req)
 				if sum, err := CompletionResult(context.Background(), mode, raw, store); err != nil || len(sum) != 64 {
 					t.Fatalf("%s completion sum=%s error=%v", mode, sum, err)

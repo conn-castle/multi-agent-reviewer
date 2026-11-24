@@ -73,19 +73,19 @@ var absenceStores = []struct {
 	{"denied read without a probe is not absence", func(m *memStore) artifacts.Store { return deniedMissStore{m} }, false},
 }
 
-func TestConditionedListingStillIdentifiesMissingExtraction(t *testing.T) {
+func TestConditionedListingStillIdentifiesMissingNormalization(t *testing.T) {
 	for _, tc := range absenceStores {
 		t.Run(tc.name, func(t *testing.T) {
 			base := newMemStore()
 			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, codexReview})
-			if r := extract(t, base, ids[0], reviewAgent); r.Status != manifests.ExtractionRecorded {
-				t.Fatalf("sibling extraction: %v", r.Err)
+			if r := normalize(t, base, ids[0], reviewAgent); r.Status != manifests.NormalizationRecorded {
+				t.Fatalf("sibling Normalize: %v", r.Err)
 			}
 			result := group(t, tc.wrap(base), ids, reviewAgent)
-			m := loadNormalization(t, base, result)
-			want := "reviewer claude extraction failed verification"
+			m := loadConsolidation(t, base, result)
+			want := "reviewer claude normalization failed verification"
 			if tc.absent {
-				want = "reviewer claude has no committed extraction"
+				want = "reviewer claude has no committed normalization"
 			}
 			if m.Outcome != "failed" || !strings.Contains(m.Failure, want) {
 				t.Fatalf("outcome=%s failure=%q want %q", m.Outcome, m.Failure, want)
@@ -112,20 +112,20 @@ func TestConditionedListingStillIdentifiesMissingProviderCompletion(t *testing.T
 	}
 }
 
-func TestConditionedListingStillRecordsExtractionLaunchFailure(t *testing.T) {
+func TestConditionedListingStillRecordsNormalizationLaunchFailure(t *testing.T) {
 	for _, tc := range absenceStores {
 		t.Run(tc.name, func(t *testing.T) {
 			base := newMemStore()
 			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
-			f := ExtractionLaunchFailure{
-				Identity: ExtractionIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, NormalizationAttemptID: testNorm},
+			f := NormalizationLaunchFailure{
+				Identity: NormalizationIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, ConsolidationAttemptID: testNorm},
 				Bucket:   testBucket, Error: "States.TaskFailed",
 				ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run",
 			}
 			store := tc.wrap(base)
-			r, err := RecordExtractionLaunchFailure(context.Background(), store, fixedNow, f)
+			r, err := RecordNormalizationLaunchFailure(context.Background(), store, fixedNow, f)
 			if tc.absent {
-				if err != nil || !ExtractionCommitted(r) || r.Manifest.RecordedBy != "orchestration" {
+				if err != nil || !NormalizationCommitted(r) || r.Manifest.RecordedBy != "orchestration" {
 					t.Fatalf("absent manifest was not recorded: %+v err=%v", r, err)
 				}
 				// Absence is expected here: it is probed first, so no denied
@@ -136,13 +136,13 @@ func TestConditionedListingStillRecordsExtractionLaunchFailure(t *testing.T) {
 				return
 			}
 			var classified *reviewer.Error
-			if err == nil || !errors.As(err, &classified) || classified.Message != "extraction manifest existence check failed" || reviewer.Classify(err) != ClassificationArtifactTransfer {
+			if err == nil || !errors.As(err, &classified) || classified.Message != "normalization manifest existence check failed" || reviewer.Classify(err) != ClassificationArtifactTransfer {
 				t.Fatalf("unproven absence was treated as absent: %+v err=%v", r, err)
 			}
 			if !errors.As(err, new(accessDenied)) {
 				t.Fatalf("denial cause was dropped: %v", err)
 			}
-			if len(base.keysUnder(path.Dir(manifests.ExtractionAttemptPath(reviewer.Codex, testNorm)))) != 0 {
+			if len(base.keysUnder(path.Dir(manifests.NormalizationAttemptPath(reviewer.Codex, testNorm)))) != 0 {
 				t.Fatal("wrote evidence without proving the canonical manifest absent")
 			}
 		})
@@ -173,13 +173,13 @@ func TestUnresolvedAttemptPublishesConfiguredSelection(t *testing.T) {
 		t.Fatal("early failure no longer identifies unverified input")
 	}
 	store.put(t, manifests.ProviderAttemptPath(reviewer.Claude, ids[1].AttemptID), raw)
-	if r := extract(t, store, ids[0], reviewAgent); r.Status != manifests.ExtractionRecorded {
-		t.Fatalf("sibling extraction: %v", r.Err)
+	if r := normalize(t, store, ids[0], reviewAgent); r.Status != manifests.NormalizationRecorded {
+		t.Fatalf("sibling Normalize: %v", r.Err)
 	}
 	result := group(t, store, ids, reviewAgent)
-	loadNormalization(t, store, result)
+	loadConsolidation(t, store, result)
 	if result.Review == nil {
-		t.Fatalf("grouping did not publish: %v", result.Err)
+		t.Fatalf("Consolidate did not publish: %v", result.Err)
 	}
 	published, err := json.Marshal(result.Review)
 	if err != nil {

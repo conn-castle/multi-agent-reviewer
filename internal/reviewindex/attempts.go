@@ -10,8 +10,8 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -20,8 +20,8 @@ type attempt struct {
 	kind, rel, reason                               string
 	raw                                             map[string]json.RawMessage
 	provider                                        *manifests.ProviderAttempt
-	extract                                         *manifests.ExtractionAttempt
-	normalize                                       *manifests.NormalizationAttempt
+	normalization                                   *manifests.NormalizationAttempt
+	consolidate                                     *manifests.ConsolidationAttempt
 	sources                                         []string
 	launchKey, executionARN, taskARN, workflowError string
 	ordinal                                         *int
@@ -99,11 +99,11 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 		}
 		a.provider = &m
 	case "extract":
-		m, captureAgent, reason := decodeExtractionAttempt(body, a.raw)
+		m, captureAgent, reason := decodeNormalizationAttempt(body, a.raw)
 		if reason != "" {
 			return reason
 		}
-		if m.RunID != p.run || a.rel != manifests.ExtractionAttemptPath(m.ReviewerKey(), m.NormalizationAttemptID) ||
+		if m.RunID != p.run || a.rel != manifests.NormalizationAttemptPath(m.ReviewerKey(), m.ConsolidationAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
 			return invalid
 		}
@@ -130,13 +130,13 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			if reason != "" {
 				return reason
 			}
-			if reason = version(raw, "schema_version", manifests.ExtractionLaunchEvidenceSchema); reason != "" {
+			if reason = version(raw, "schema_version", manifests.NormalizationLaunchEvidenceSchema); reason != "" {
 				return p.reject(a.launchKey, reason)
 			}
-			if manifests.VerifyExtractionLaunchEvidence(raw, m) != nil {
+			if manifests.VerifyNormalizationLaunchEvidence(raw, m) != nil {
 				return p.reject(a.launchKey, invalid)
 			}
-			var e manifests.ExtractionLaunchEvidence
+			var e manifests.NormalizationLaunchEvidence
 			if manifests.DecodeJSON(raw, &e) != nil {
 				return p.reject(a.launchKey, invalid)
 			}
@@ -146,13 +146,13 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			a.executionARN, a.taskARN, a.workflowError = e.ExecutionARN, e.TaskARN, e.Error
 			a.sources = append(a.sources, a.launchKey)
 		}
-		a.extract, a.captureAgent = &m, captureAgent
+		a.normalization, a.captureAgent = &m, captureAgent
 	case "normalize":
-		m, aggregate, reason := decodeNormalizationAttempt(body, a.raw)
+		m, aggregate, reason := decodeConsolidationAttempt(body, a.raw)
 		if reason != "" {
 			return reason
 		}
-		if m.RunID != p.run || a.rel != manifests.NormalizationAttemptPath(m.NormalizationAttemptID) ||
+		if m.RunID != p.run || a.rel != manifests.ConsolidationAttemptPath(m.ConsolidationAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
 			return invalid
 		}
@@ -170,7 +170,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			if !found {
 				return mismatch
 			}
-			if _, reason = p.linked(p.key(in.Diff.Path), in.Diff.SizeBytes, in.Diff.SHA256, normalize.DiffLimitBytes); reason != "" {
+			if _, reason = p.linked(p.key(in.Diff.Path), in.Diff.SizeBytes, in.Diff.SHA256, findings.DiffLimitBytes); reason != "" {
 				return reason
 			}
 			a.sources = append(a.sources, p.key(in.Diff.Path))
@@ -183,15 +183,15 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 					(item.NativeOutput == nil) != (provider.NativeOutput == nil) || item.NativeOutput != nil && !nativeLink(provider, *item.NativeOutput) {
 					return invalid
 				}
-				if item.Extraction == nil {
+				if item.Normalization == nil {
 					continue
 				}
-				if reason = p.attemptLink(a, *item.Extraction, all); reason != "" {
+				if reason = p.attemptLink(a, *item.Normalization, all); reason != "" {
 					return reason
 				}
-				e := all[item.Extraction.Path].extract
+				e := all[item.Normalization.Path].normalization
 				if e == nil || e.ReviewerID != item.ReviewerID || e.Provider != item.Provider || e.ProviderAttemptID != item.ProviderAttemptID ||
-					e.NormalizationAttemptID != m.NormalizationAttemptID {
+					e.ConsolidationAttemptID != m.ConsolidationAttemptID {
 					return invalid
 				}
 			}
@@ -201,21 +201,21 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 				return reason
 			}
 		}
-		a.normalize = &m
+		a.consolidate = &m
 	}
 	return ""
 }
 
-func (p *projection) verifyAggregateInput(a *attempt, aggregate *aggregateNormalization) string {
+func (p *projection) verifyAggregateInput(a *attempt, aggregate *aggregateConsolidation) string {
 	folder := strings.TrimSuffix(a.rel, "/manifest.json") + "/"
 	// Failure can precede the model-input write, even after the writer
 	// constructed its consumed-input descriptor.
 	if pin := aggregate.ModelInput; pin != nil {
-		key := p.key(folder + normalize.ModelInputFileName)
+		key := p.key(folder + findings.ModelInputFileName)
 		if aggregate.Input != nil && (aggregate.Input.ModelInput.SHA256 != pin.SHA256 || aggregate.Input.ModelInput.SizeBytes != pin.SizeBytes) {
 			return p.reject(key, mismatch)
 		}
-		if _, reason := p.linked(key, pin.SizeBytes, pin.SHA256, normalize.ModelInputLimitBytes); reason != "" {
+		if _, reason := p.linked(key, pin.SizeBytes, pin.SHA256, findings.ModelInputLimitBytes); reason != "" {
 			return reason
 		}
 		a.sources = append(a.sources, key)
@@ -224,7 +224,7 @@ func (p *projection) verifyAggregateInput(a *attempt, aggregate *aggregateNormal
 		key := p.key(folder + pin.Path)
 		// The writer stored the draft re-encoded, so it can exceed the raw
 		// model-output limit; it shares the model input's bound.
-		if _, reason := p.linked(key, pin.SizeBytes, pin.SHA256, normalize.ModelInputLimitBytes); reason != "" {
+		if _, reason := p.linked(key, pin.SizeBytes, pin.SHA256, findings.ModelInputLimitBytes); reason != "" {
 			return reason
 		}
 		a.sources = append(a.sources, key)
@@ -235,7 +235,7 @@ func (p *projection) verifyAggregateInput(a *attempt, aggregate *aggregateNormal
 // inRoster requires an attempt's reviewer to be in the verified run
 // manifest's roster with this provider, whenever that manifest is available.
 // What model ran is recorded as stored; whether it matches the run's settings
-// is the finalizer's publish gate.
+// is the Publish task's publish gate.
 func (p *projection) inRoster(reviewer, provider string) bool {
 	if p.manifestReason != "" {
 		return true
@@ -299,14 +299,14 @@ func (a *attempt) matches(x *execution, l *launch) bool {
 		m := a.provider
 		return m.Provider == l.work.Provider && m.ReviewerKey() == l.work.ReviewerKey() && m.ProviderAttemptID == l.work.ProviderAttemptID
 	}
-	if a.extract != nil {
-		m := a.extract
+	if a.normalization != nil {
+		m := a.normalization
 		return m.Provider == l.work.Provider && m.ReviewerKey() == l.work.ReviewerKey() && m.ProviderAttemptID == l.work.ProviderAttemptID &&
-			m.NormalizationAttemptID == x.input.NormalizationAttemptID
+			m.ConsolidationAttemptID == x.input.ConsolidationAttemptID
 	}
-	if a.normalize != nil {
-		m := a.normalize
-		if m.NormalizationAttemptID != x.input.NormalizationAttemptID {
+	if a.consolidate != nil {
+		m := a.consolidate
+		if m.ConsolidationAttemptID != x.input.ConsolidationAttemptID {
 			return false
 		}
 		if m.Input == nil {
@@ -316,7 +316,7 @@ func (a *attempt) matches(x *execution, l *launch) bool {
 			return false
 		}
 		for _, expected := range x.input.Providers {
-			if !slices.ContainsFunc(m.Input.Providers, func(item manifests.NormalizationProviderInput) bool {
+			if !slices.ContainsFunc(m.Input.Providers, func(item manifests.ConsolidationProviderInput) bool {
 				return item.Provider == expected.Provider && item.ReviewerKey() == expected.ReviewerKey() && item.ProviderAttemptID == expected.ProviderAttemptID
 			}) {
 				return false
@@ -353,8 +353,8 @@ func (p *projection) callback(x *execution, l *launch, a *attempt, all map[strin
 			return false, nil
 		}
 		if l.kind == "extract" {
-			// A failed native review commits a skipped extraction: its result
-			// has no extraction manifest (cloudstage.Extract).
+			// A failed native review commits a skipped normalization: its result
+			// has no normalization manifest (cloudstage.Normalize).
 			if a == nil {
 				if m.Outcome != "failed" {
 					return false, nil
@@ -404,8 +404,8 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 		return
 	}
 	for _, work := range x.input.Providers {
-		extractRel := manifests.ExtractionAttemptPath(work.ReviewerKey(), x.input.NormalizationAttemptID)
-		if a := all[extractRel]; a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
+		normalizeRel := manifests.NormalizationAttemptPath(work.ReviewerKey(), x.input.ConsolidationAttemptID)
+		if a := all[normalizeRel]; a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
 			if x.sameExecution(a.executionARN) && a.matches(x, &launch{work: work}) {
 				p.stop(x, a.taskARN, a.executionARN, a.launchKey)
 			} else {
@@ -574,7 +574,7 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 				if l.terminal.ResultSHA256 != "" && known.reason == "" {
 					reason = mismatch
 				}
-			} else if p.skippedExtraction(r, x, l, all) {
+			} else if p.skippedNormalization(r, x, l, all) {
 				// A designed skip leaves no attempt facts to record.
 			} else if l.terminal.Type == "TaskSucceeded" && !(l.kind == "normalize" && l.terminal.ResultSHA256 != "") {
 				_, reason = p.read(p.key(rel), artifacts.MaxManifestBytes)
@@ -611,9 +611,9 @@ func (p *projection) newStep(g int64, x *execution, l *launch) *row {
 	return r
 }
 
-// skippedExtraction reports whether the callback committed an extraction
+// skippedNormalization reports whether the callback committed a normalization
 // skipped after its native review failed.
-func (p *projection) skippedExtraction(r *row, x *execution, l *launch, all map[string]*attempt) bool {
+func (p *projection) skippedNormalization(r *row, x *execution, l *launch, all map[string]*attempt) bool {
 	if l.kind != "extract" {
 		return false
 	}
@@ -685,8 +685,8 @@ func evidenceFor(a *attempt) (*reviewer.EvidenceReference, string, string) {
 	switch {
 	case a.provider != nil:
 		return a.provider.ExecutionEvidence, a.provider.Provider, "review"
-	case a.extract != nil:
-		return a.extract.ExecutionEvidence, a.extract.Agent, string(normalize.OpExtract)
+	case a.normalization != nil:
+		return a.normalization.ExecutionEvidence, a.normalization.Agent, string(findings.OpNormalize)
 	}
 	return nil, "", ""
 }

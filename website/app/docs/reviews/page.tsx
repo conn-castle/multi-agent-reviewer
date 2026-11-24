@@ -12,16 +12,16 @@ export default function ReviewsGuide() {
     <Guide
       path="/docs/reviews"
       title="Run and recover reviews"
-      description="MAR posts a Multi-Agent Review check for progress and publishes the combined findings as a review on the pull request."
+      description="MAR posts a Multi-Agent Review check for progress and publishes the consolidated findings as a review on the pull request."
     >
       <h2 id="first-review">Run your first review</h2>
       <ol>
         <li>
           Open the MAR dashboard in your AWS account and finish configuring the
           reviewers. In <strong>Connections</strong>, connect the providers for
-          the enabled reviewers and the agents selected to normalize and combine
-          their findings. Those two stages also need connected accounts when
-          their providers are disabled as reviewers.
+          the enabled reviewers and the agents selected to normalize and
+          consolidate their findings. Those two stages also need connected
+          accounts when their providers are disabled as reviewers.
         </li>
         <li>
           Make sure the GitHub App can access the repository. Open or update a
@@ -30,7 +30,7 @@ export default function ReviewsGuide() {
         </li>
         <li>
           Follow the <strong>Multi-Agent Review</strong> check in GitHub. Read
-          the combined findings in the PR review when it finishes.
+          the consolidated findings in the PR review when it finishes.
         </li>
       </ol>
 

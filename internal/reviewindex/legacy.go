@@ -327,7 +327,7 @@ func (p *projection) mergeLegacyHistory(x *execution) string {
 func predatesHistory(attempts map[string]*attempt) bool {
 	for _, a := range attempts {
 		if a.reason == "" && (a.provider != nil && a.provider.SchemaVersion == providerV1 ||
-			a.normalize != nil && a.normalize.SchemaVersion == normalizationV5) {
+			a.consolidate != nil && a.consolidate.SchemaVersion == normalizationV5) {
 			return true
 		}
 	}

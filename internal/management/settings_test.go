@@ -252,7 +252,7 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 		t.Fatal("new installation did not display independent high reasoning / medium review intensity")
 	}
 	if strings.Contains(page.Body.String(), "recommends approval or changes") || !strings.Contains(page.Body.String(), "advisory COMMENT review") {
-		t.Fatal("synthesis copy still describes approval-or-change recommendations")
+		t.Fatal("Normalize and Consolidate copy still describes approval-or-change recommendations")
 	}
 	form := defaultSettingsForm(csrf(t, page), 0, store.doc.Defaults)
 	for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
@@ -292,7 +292,7 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	}
 	claude, _ := snapshot.Settings.FindInstance("claude")
 	codex, _ := snapshot.Settings.FindInstance("codex")
-	if claude.Model != "repo-model" || !claude.Enabled || codex.Model != reviewsettings.DefaultReviewer("codex").Model || snapshot.Settings.NormalizationSelection().Model != "separate-final-model" {
+	if claude.Model != "repo-model" || !claude.Enabled || codex.Model != reviewsettings.DefaultReviewer("codex").Model || snapshot.Settings.NormalizeSelection().Model != "separate-final-model" {
 		t.Fatal(snapshot)
 	}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
@@ -332,8 +332,8 @@ func TestClaudeSettingsSaveIndependentIntensity(t *testing.T) {
 		form.Set(p+"_reasoning", v.Reasoning)
 		form.Set(p+"_enabled", "on")
 	}
-	form.Set("synthesis_model", d.Defaults.NormalizationSelection().Model)
-	form.Set("synthesis_reasoning", d.Defaults.NormalizationSelection().Reasoning)
+	form.Set("synthesis_model", d.Defaults.NormalizeSelection().Model)
+	form.Set("synthesis_reasoning", d.Defaults.NormalizeSelection().Reasoning)
 	form.Set("claude_model", "opus")
 	form.Set("claude_reasoning", "high")
 	form.Set("claude_review_intensity", "max")
@@ -388,7 +388,7 @@ func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
 	}
 	snap, _ := store.doc.Resolve(42)
 	claude, _ := snap.Settings.FindInstance("claude")
-	if claude.Enabled || claude.Model != "custom-claude" || snap.Settings.NormalizationSelection().Model != "custom-synthesis" {
+	if claude.Enabled || claude.Model != "custom-claude" || snap.Settings.NormalizeSelection().Model != "custom-synthesis" {
 		t.Fatal(snap)
 	}
 	if got := f.request("POST", "/settings", form, cookie); got.Code != 409 || store.saves != 1 {
@@ -589,7 +589,7 @@ func hasOption(page, id, value string) bool {
 // stored settings stay exactly as they were.
 func TestSettingsRefusalsLeaveStoredSettingsUnchanged(t *testing.T) {
 	unresolvable := reviewsettings.Empty()
-	unresolvable.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
+	unresolvable.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
 	withOverride := reviewsettings.Empty()
 	withOverride.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"codex": {Enabled: false, Selection: reviewsettings.Selection{Model: "repo-model", Reasoning: "high"}}})}
 	invalidSave := failure.Wrap("automatic follow-ups must be a non-negative whole number", errors.Join(reviewsettings.ErrInvalid, errors.New("validation")))

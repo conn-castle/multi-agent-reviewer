@@ -96,9 +96,9 @@ const NATIVE_SOURCE_OBJECTS = [
   "runs/*/providers/*/review/*/evidence/launch/*.json",
 ];
 
-// Objects the extraction reader verifies, including the legacy capture index
+// Objects the normalization reader verifies, including the legacy capture index
 // or the referenced terminal agent-output part.
-const EXTRACTION_OBJECTS = [
+const NORMALIZATION_OBJECTS = [
   ...[
     "manifest.json",
     "instruction",
@@ -110,9 +110,9 @@ const EXTRACTION_OBJECTS = [
   "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
 ];
 
-// The only extraction objects trusted orchestration records for a branch whose
-// extraction task ended without committing a manifest.
-const EXTRACTION_FAILURE_OBJECTS = [
+// The only normalization objects trusted orchestration records for a branch whose
+// normalization task ended without committing a manifest.
+const NORMALIZATION_FAILURE_OBJECTS = [
   "runs/*/extraction/*/*/launch-evidence",
   "runs/*/extraction/*/*/manifest.json",
 ];
@@ -126,11 +126,11 @@ const PREPARED_RUN_OBJECTS = [
   "runs/*/run-manifest.json",
 ];
 
-// The completion manifests Finalize probes by exact key before reading. Its
+// The completion manifests Publish probes by exact key before reading. Its
 // ListBucket is conditioned to these keys, so an uncommitted completion
 // manifest is proven absent rather than read as a denied GET. The run
 // manifest must exist by then and is read without a probe.
-const FINALIZE_EXACT_OBJECTS = [
+const PUBLISH_EXACT_OBJECTS = [
   "runs/*/providers/*/review/*/manifest.json",
   "runs/*/normalization/*/manifest.json",
 ];
@@ -151,22 +151,22 @@ const REPORTING_READS = [
   "runs/*/preparation.json",
   "runs/*/run-manifest.json",
   ...NATIVE_SOURCE_OBJECTS,
-  ...EXTRACTION_OBJECTS,
+  ...NORMALIZATION_OBJECTS,
   "runs/*/normalization/*/manifest.json",
   "runs/*/normalization/*/warnings",
 ];
 
-const EXTRACTION_STATUS_READS = [
+const NORMALIZATION_STATUS_READS = [
   "runs/*/run-manifest.json",
   ...NATIVE_SOURCE_OBJECTS,
-  ...EXTRACTION_OBJECTS,
+  ...NORMALIZATION_OBJECTS,
 ];
 
 // Highest zero-based review launch attempt: manifests.MaxLaunchAttempt and the
 // provider-launch-evidence schema's launch_attempt maximum.
 const MAX_LAUNCH_ATTEMPT = 2;
 
-const EXTRACTION_STATUSES = [
+const NORMALIZATION_STATUSES = [
   "recorded",
   "failed",
   "skipped_native_failure",
@@ -217,7 +217,7 @@ export class ReviewerStack extends cdk.Stack {
 
     const prepareSg = taskSecurityGroup(this, "PrepareSg", vpc);
     const modelSg = taskSecurityGroup(this, "ModelSg", vpc);
-    const finalizerSg = taskSecurityGroup(this, "FinalizerSg", vpc);
+    const publishSg = taskSecurityGroup(this, "FinalizerSg", vpc);
     const efsSg = new ec2.SecurityGroup(this, "EfsSg", {
       vpc,
       allowAllOutbound: true,
@@ -229,7 +229,7 @@ export class ReviewerStack extends cdk.Stack {
       allowAllOutbound: true,
       description: "Aurora",
     });
-    auroraSg.addIngressRule(finalizerSg, ec2.Port.tcp(5432), "finalizer");
+    auroraSg.addIngressRule(publishSg, ec2.Port.tcp(5432), "finalizer");
 
     const bucket = s3.Bucket.fromBucketName(
       this,
@@ -594,23 +594,23 @@ export class ReviewerStack extends cdk.Stack {
       reviewTasks[provider].imageDigest = props.imageDigests[provider];
     }
 
-    // Extraction reads only its verified run/native source and writes only its
-    // own prefix. Grouping (the normalize stage) reads committed extractions
+    // Normalize reads only its verified run/native source and writes only its
+    // own prefix. Consolidate reads committed Normalize results
     // and the diff. Neither reads the checkout; the normalizer image is shared.
-    const extractionReads = [
+    const normalizationReads = [
       "runs/*/run-manifest.json",
       ...NATIVE_SOURCE_OBJECTS,
     ];
-    const groupingReads = [
+    const consolidationReads = [
       "runs/*/recovery/*/execution-input.json",
       "runs/*/run-manifest.json",
       "runs/*/execution-input.json",
       "runs/*/diff.patch",
       ...NATIVE_SOURCE_OBJECTS,
-      ...EXTRACTION_OBJECTS,
+      ...NORMALIZATION_OBJECTS,
     ];
-    const extractTasks: Record<string, StageTask> = {};
-    const normalizeTasks: Record<string, StageTask> = {};
+    const normalizationTasks: Record<string, StageTask> = {};
+    const consolidationTasks: Record<string, StageTask> = {};
     for (const agent of [
       "codex",
       "claude",
@@ -619,8 +619,18 @@ export class ReviewerStack extends cdk.Stack {
       "muse",
     ] as const) {
       for (const [stage, reads, writes, targets] of [
-        ["extract", extractionReads, "runs/*/extraction/", extractTasks],
-        ["normalize", groupingReads, "runs/*/normalization/", normalizeTasks],
+        [
+          "extract",
+          normalizationReads,
+          "runs/*/extraction/",
+          normalizationTasks,
+        ],
+        [
+          "normalize",
+          consolidationReads,
+          "runs/*/normalization/",
+          consolidationTasks,
+        ],
       ] as const) {
         const base = stage === "extract" ? "ExtractTask" : "NormalizeTask";
         const task = providerStage(
@@ -653,8 +663,8 @@ export class ReviewerStack extends cdk.Stack {
         targets[agent] = task;
       }
     }
-    const extractTask = extractTasks.codex;
-    const normalizeTask = normalizeTasks.codex;
+    const normalizationTask = normalizationTasks.codex;
+    const consolidationTask = consolidationTasks.codex;
 
     const fixtureReviewTask = trustedStage(this, "FixtureReviewTask", {
       cpu: 256,
@@ -698,42 +708,49 @@ export class ReviewerStack extends cdk.Stack {
     fixtureLaunchFailedTask.imageDigest = failedFixtureDigest;
     repository.grantPull(fixtureLaunchFailedTask.definition.executionRole!);
 
-    const fixtureExtractTask = trustedStage(this, "FixtureExtractTask", {
+    const fixtureNormalizationTask = trustedStage(this, "FixtureExtractTask", {
       cpu: 256,
       memory: 512,
       image: trustedImage,
       command: ["cloud-stage", "extract"],
       securityGroup: modelSg,
       bucket,
-      s3ReadPatterns: extractionReads,
+      s3ReadPatterns: normalizationReads,
       s3WritePrefix: "runs/*/extraction/",
       s3VerifiedWrites: ["runs/*/extraction/*/*/timing/*"],
     });
-    fixtureExtractTask.expectedImage = repository.repositoryUriForDigest(
+    fixtureNormalizationTask.expectedImage = repository.repositoryUriForDigest(
       props.imageDigests.trusted,
     );
-    const fixtureNormalizeTask = trustedStage(this, "FixtureNormalizeTask", {
-      cpu: 256,
-      memory: 512,
-      image: trustedImage,
-      command: ["cloud-stage", "normalize"],
-      securityGroup: modelSg,
-      bucket,
-      s3ReadPatterns: groupingReads.filter(
-        (p) => p !== "runs/*/recovery/*/execution-input.json",
-      ),
-      s3WritePrefix: "runs/*/normalization/",
-      s3VerifiedWrites: ["runs/*/normalization/*/timing/*"],
-    });
-    fixtureNormalizeTask.expectedImage = repository.repositoryUriForDigest(
+    const fixtureConsolidationTask = trustedStage(
+      this,
+      "FixtureNormalizeTask",
+      {
+        cpu: 256,
+        memory: 512,
+        image: trustedImage,
+        command: ["cloud-stage", "normalize"],
+        securityGroup: modelSg,
+        bucket,
+        s3ReadPatterns: consolidationReads.filter(
+          (p) => p !== "runs/*/recovery/*/execution-input.json",
+        ),
+        s3WritePrefix: "runs/*/normalization/",
+        s3VerifiedWrites: ["runs/*/normalization/*/timing/*"],
+      },
+    );
+    fixtureConsolidationTask.expectedImage = repository.repositoryUriForDigest(
       props.imageDigests.trusted,
     );
     // Loaders tell a missing provider manifest, native source, diff, or
-    // extraction from denied access with an exact-key list probe. The run
+    // normalization from denied access with an exact-key list probe. The run
     // manifest and stored input must exist by then and are read without one.
     // Fixture stages get the same grants so fixture runs exercise the same
     // absence path.
-    for (const task of [...Object.values(extractTasks), fixtureExtractTask]) {
+    for (const task of [
+      ...Object.values(normalizationTasks),
+      fixtureNormalizationTask,
+    ]) {
       grantExactListing(
         bucket,
         task.definition.taskRole,
@@ -741,22 +758,22 @@ export class ReviewerStack extends cdk.Stack {
       );
     }
     for (const task of [
-      ...Object.values(normalizeTasks),
-      fixtureNormalizeTask,
+      ...Object.values(consolidationTasks),
+      fixtureConsolidationTask,
     ]) {
       grantExactListing(bucket, task.definition.taskRole, [
         "runs/*/diff.patch",
         ...NATIVE_SOURCE_OBJECTS,
-        ...EXTRACTION_OBJECTS,
+        ...NORMALIZATION_OBJECTS,
       ]);
     }
 
-    const finalizeTask = trustedStage(this, "FinalizeTask", {
+    const publishTask = trustedStage(this, "FinalizeTask", {
       cpu: 256,
       memory: 512,
       image: trustedImage,
       command: ["cloud-stage", "finalize"],
-      securityGroup: finalizerSg,
+      securityGroup: publishSg,
       bucket,
       githubKey,
       githubAppId: props.githubAppId,
@@ -765,25 +782,25 @@ export class ReviewerStack extends cdk.Stack {
       s3VerifiedWrites: ["runs/*/finalization/timing/*"],
       databaseSecret: aurora.secret,
     });
-    const fixtureFinalizeTask = trustedStage(this, "FixtureFinalizeTask", {
+    const fixturePublishTask = trustedStage(this, "FixtureFinalizeTask", {
       cpu: 256,
       memory: 512,
       image: trustedImage,
       command: ["cloud-stage", "finalize"],
-      securityGroup: finalizerSg,
+      securityGroup: publishSg,
       bucket,
       s3ReadPatterns: ["runs/*"],
       s3VerifiedWrites: ["runs/*/finalization/timing/*"],
       databaseSecret: aurora.secret,
     });
-    for (const task of [finalizeTask, fixtureFinalizeTask]) {
+    for (const task of [publishTask, fixturePublishTask]) {
       task.expectedImage = repository.repositoryUriForDigest(
         props.imageDigests.trusted,
       );
       grantExactListing(
         bucket,
         task.definition.taskRole,
-        FINALIZE_EXACT_OBJECTS,
+        PUBLISH_EXACT_OBJECTS,
       );
     }
 
@@ -843,19 +860,19 @@ export class ReviewerStack extends cdk.Stack {
         stage: "review",
         fixture: false,
       })),
-      ...Object.values(extractTasks).map((task) => ({
+      ...Object.values(normalizationTasks).map((task) => ({
         task,
         stage: "extract",
         fixture: false,
       })),
-      ...Object.values(normalizeTasks).map((task) => ({
+      ...Object.values(consolidationTasks).map((task) => ({
         task,
         stage: "normalize",
         fixture: false,
       })),
       { task: fixtureReviewTask, stage: "review", fixture: true },
-      { task: fixtureExtractTask, stage: "extract", fixture: true },
-      { task: fixtureNormalizeTask, stage: "normalize", fixture: true },
+      { task: fixtureNormalizationTask, stage: "extract", fixture: true },
+      { task: fixtureConsolidationTask, stage: "normalize", fixture: true },
     ];
     // Lambda environment variables have a 4 KB total limit. Share repeated
     // ARN prefixes and image URIs while retaining every exact definition/revision.
@@ -935,14 +952,14 @@ export class ReviewerStack extends cdk.Stack {
       "runs/*/run-manifest.json",
       ...RECOVERY_READS.filter((p) => p !== "runs/*/checkout.tar.gz"),
       ...NATIVE_SOURCE_OBJECTS,
-      ...EXTRACTION_OBJECTS,
+      ...NORMALIZATION_OBJECTS,
       "runs/*/normalization/*/*",
     ];
     grantReadOnly(bucket, completionBroker.role!, completionReads);
     grantExactListing(bucket, completionBroker.role!, [
       ...NATIVE_SOURCE_OBJECTS,
-      ...EXTRACTION_OBJECTS,
-      ...FINALIZE_EXACT_OBJECTS,
+      ...NORMALIZATION_OBJECTS,
+      ...PUBLISH_EXACT_OBJECTS,
     ]);
     completionBroker.addToRolePolicy(
       new iam.PolicyStatement({
@@ -975,7 +992,7 @@ export class ReviewerStack extends cdk.Stack {
               ),
             )
           : stage === "extract"
-            ? EXTRACTION_OBJECTS
+            ? NORMALIZATION_OBJECTS
             : ["runs/*/normalization/*/*"];
       grantReadOnly(bucket, task.definition.taskRole, ownReads);
       grantExactListing(
@@ -1063,8 +1080,8 @@ export class ReviewerStack extends cdk.Stack {
     githubKey.grantRead(reporting);
     grantCreateOnly(bucket, reporting.role!, "runs/*/status/");
     grantVerifiedWrites(bucket, reporting.role!, ["runs/*/status/timing/*"]);
-    // Reporting derives each branch's extraction status from verified
-    // artifacts, which revalidates extraction against the native source.
+    // Reporting derives each branch's normalization status from verified
+    // artifacts, which revalidates normalization against the native source.
     grantReadOnly(bucket, reporting.role!, [
       ...REPORTING_READS,
       ...RECOVERY_READS,
@@ -1073,7 +1090,7 @@ export class ReviewerStack extends cdk.Stack {
     reporting.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],
-        resources: EXTRACTION_FAILURE_OBJECTS.map((pattern) =>
+        resources: NORMALIZATION_FAILURE_OBJECTS.map((pattern) =>
           bucket.arnForObjects(pattern),
         ),
       }),
@@ -1084,9 +1101,9 @@ export class ReviewerStack extends cdk.Stack {
       ...REPORTING_READS,
       "ecs-stopped/*.json",
     ]);
-    // Branch extraction bookkeeping uses the reporting image, but has its
+    // Branch normalization bookkeeping uses the reporting image, but has its
     // own capacity and no GitHub identity or Check-writing permissions.
-    const extractionStatus = new lambda.DockerImageFunction(
+    const normalizationStatus = new lambda.DockerImageFunction(
       this,
       "ExtractionStatus",
       {
@@ -1106,23 +1123,27 @@ export class ReviewerStack extends cdk.Stack {
       },
     );
     (
-      extractionStatus.node.defaultChild as lambda.CfnFunction
+      normalizationStatus.node.defaultChild as lambda.CfnFunction
     ).addPropertyOverride(
       "Code.ImageUri",
       repository.repositoryUriForDigest(props.imageDigests["review-status"]),
     );
-    grantReadOnly(bucket, extractionStatus.role!, EXTRACTION_STATUS_READS);
-    grantExactListing(bucket, extractionStatus.role!, [
+    grantReadOnly(
+      bucket,
+      normalizationStatus.role!,
+      NORMALIZATION_STATUS_READS,
+    );
+    grantExactListing(bucket, normalizationStatus.role!, [
       ...NATIVE_SOURCE_OBJECTS,
-      ...EXTRACTION_OBJECTS,
+      ...NORMALIZATION_OBJECTS,
     ]);
-    grantVerifiedWrites(bucket, extractionStatus.role!, [
+    grantVerifiedWrites(bucket, normalizationStatus.role!, [
       "runs/*/status/timing/*",
     ]);
-    extractionStatus.addToRolePolicy(
+    normalizationStatus.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],
-        resources: EXTRACTION_FAILURE_OBJECTS.map((pattern) =>
+        resources: NORMALIZATION_FAILURE_OBJECTS.map((pattern) =>
           bucket.arnForObjects(pattern),
         ),
       }),
@@ -1307,16 +1328,16 @@ export class ReviewerStack extends cdk.Stack {
       prepareSg,
       reviewTasks,
       modelSg,
-      extract: extractTask,
-      normalize: normalizeTask,
-      extractTasks,
-      normalizeTasks,
-      finalize: finalizeTask,
-      finalizerSg,
+      normalization: normalizationTask,
+      consolidation: consolidationTask,
+      normalizationTasks,
+      consolidationTasks,
+      publish: publishTask,
+      publishSg,
       fixture: false,
       bucket,
       reporting: statusQueue,
-      extractionStatus,
+      normalizationStatus,
       reconciliation,
       imageRepository: props.imageRepositoryName,
       imageRepositoryURI: repository.repositoryUri,
@@ -1329,14 +1350,14 @@ export class ReviewerStack extends cdk.Stack {
       prepareSg,
       reviewTasks: fixtureReviewTasks,
       modelSg,
-      extract: fixtureExtractTask,
-      normalize: fixtureNormalizeTask,
-      finalize: fixtureFinalizeTask,
-      finalizerSg,
+      normalization: fixtureNormalizationTask,
+      consolidation: fixtureConsolidationTask,
+      publish: fixturePublishTask,
+      publishSg,
       fixture: true,
       bucket,
       joinReporting: statusQueue,
-      extractionStatus,
+      normalizationStatus,
       reconciliation,
       fixtureLaunchFailedTask,
       imageRepository: props.imageRepositoryName,
@@ -1365,15 +1386,15 @@ export class ReviewerStack extends cdk.Stack {
             prepareSg,
             reviewTasks: fixtureReviewTasks,
             modelSg,
-            extract: fixtureExtractTask,
-            normalize: fixtureNormalizeTask,
-            finalize: finalizeTask,
-            finalizerSg,
+            normalization: fixtureNormalizationTask,
+            consolidation: fixtureConsolidationTask,
+            publish: publishTask,
+            publishSg,
             fixture: false,
             canaryRepository,
             bucket,
             reporting: statusQueue,
-            extractionStatus,
+            normalizationStatus,
             reconciliation,
             admission,
             imageRepository: props.imageRepositoryName,
@@ -1518,9 +1539,9 @@ export class ReviewerStack extends cdk.Stack {
       ],
     });
     if (canaryMachine) {
-      // The canary uses fixture grouping with real stored launch inputs and
+      // The canary uses fixture Consolidate with real stored launch inputs and
       // recovery lineage, so it must verify the same deployment/input objects.
-      grantReadOnly(bucket, fixtureNormalizeTask.definition.taskRole, [
+      grantReadOnly(bucket, fixtureConsolidationTask.definition.taskRole, [
         "deployments/*.json",
         "runs/*/recovery/*/execution-input.json",
       ]);
@@ -1556,7 +1577,7 @@ export class ReviewerStack extends cdk.Stack {
     });
     // Separate policy avoids a CloudFormation dependency cycle between the
     // function and the workflows that invoke it. Fixture executions report
-    // extraction status and the join verdict, without GitHub updates.
+    // normalization status and the join verdict, without GitHub updates.
     new iam.Policy(this, "ReviewStatusExecutionRead", {
       roles: [reporting.role!],
       statements: [
@@ -1574,7 +1595,7 @@ export class ReviewerStack extends cdk.Stack {
       ],
     });
     new iam.Policy(this, "ExtractionStatusExecutionRead", {
-      roles: [extractionStatus.role!],
+      roles: [normalizationStatus.role!],
       statements: [
         new iam.PolicyStatement({
           actions: ["states:DescribeExecution"],
@@ -1892,7 +1913,7 @@ export class ReviewerStack extends cdk.Stack {
       image: trustedImage,
       cpu: 256,
       memory: 512,
-      securityGroup: finalizerSg,
+      securityGroup: publishSg,
       command: ["lifecycle-sql"],
       databaseSecret: aurora.secret,
     });
@@ -1946,7 +1967,7 @@ export class ReviewerStack extends cdk.Stack {
       Cluster: cluster.clusterArn,
       Definition: lifecycleSQL.definition.taskDefinitionArn,
       Subnets: vpc.publicSubnets.map((subnet) => subnet.subnetId),
-      SecurityGroups: [finalizerSg.securityGroupId],
+      SecurityGroups: [publishSg.securityGroupId],
     };
     const historyReaderProvisioner = new lambda.DockerImageFunction(
       this,
@@ -2644,10 +2665,10 @@ export class ReviewerStack extends cdk.Stack {
       };
     };
     const workflows = [
-      stopOnlyRule("Review", [prepareTask, finalizeTask], reportedMachines),
+      stopOnlyRule("Review", [prepareTask, publishTask], reportedMachines),
       stopOnlyRule(
         "Fixture",
-        [fixturePrepareTask, fixtureFinalizeTask, fixtureLaunchFailedTask],
+        [fixturePrepareTask, fixturePublishTask, fixtureLaunchFailedTask],
         [fixtureMachine],
       ),
       stopOnlyRule("Catalog", catalogTasks, [catalogMachine]),
@@ -2800,19 +2821,19 @@ export class ReviewerStack extends cdk.Stack {
       tasks: Object.fromEntries(
         Object.entries({
           prepare: prepareTask,
-          extract: extractTask,
-          normalize: normalizeTask,
+          extract: normalizationTask,
+          normalize: consolidationTask,
           ...Object.fromEntries(
-            Object.entries(extractTasks)
+            Object.entries(normalizationTasks)
               .filter(([agent]) => agent !== "codex")
               .map(([agent, task]) => [`extract-${agent}`, task]),
           ),
           ...Object.fromEntries(
-            Object.entries(normalizeTasks)
+            Object.entries(consolidationTasks)
               .filter(([agent]) => agent !== "codex")
               .map(([agent, task]) => [`normalize-${agent}`, task]),
           ),
-          finalize: finalizeTask,
+          finalize: publishTask,
           ...reviewTasks,
         }).map(([name, task]) => [
           name,
@@ -2870,8 +2891,8 @@ export class ReviewerStack extends cdk.Stack {
     grantReadOnly(bucket, admission.role!, ["deployments/*.json"]);
     for (const task of [
       prepareTask,
-      ...Object.values(normalizeTasks),
-      finalizeTask,
+      ...Object.values(consolidationTasks),
+      publishTask,
     ]) {
       grantReadOnly(bucket, task.definition.taskRole, ["deployments/*.json"]);
     }
@@ -2879,9 +2900,9 @@ export class ReviewerStack extends cdk.Stack {
     const fixtureTasks = [
       fixturePrepareTask,
       fixtureReviewTask,
-      fixtureExtractTask,
-      fixtureNormalizeTask,
-      fixtureFinalizeTask,
+      fixtureNormalizationTask,
+      fixtureConsolidationTask,
+      fixturePublishTask,
     ];
     for (const task of fixtureTasks)
       task.definition.taskRole.addToPrincipalPolicy(
@@ -3505,9 +3526,9 @@ interface MachineOpts {
   admission?: lambda.IFunction;
   reporting?: sqs.IQueue;
   joinReporting?: sqs.IQueue;
-  // Trusted artifact reader that derives each branch's extraction status and
-  // records caught extraction task failures. Never the native reconciler.
-  extractionStatus: lambda.IFunction;
+  // Trusted artifact reader that derives each branch's normalization status and
+  // records caught normalization task failures. Never the native reconciler.
+  normalizationStatus: lambda.IFunction;
   reconciliation: lambda.IFunction;
   imageRepository: string;
   imageRepositoryURI: string;
@@ -3519,12 +3540,12 @@ interface MachineOpts {
   prepareSg: ec2.ISecurityGroup;
   reviewTasks: Record<string, StageTask>;
   modelSg: ec2.ISecurityGroup;
-  extract: StageTask;
-  normalize: StageTask;
-  extractTasks?: Record<string, StageTask>;
-  normalizeTasks?: Record<string, StageTask>;
-  finalize: StageTask;
-  finalizerSg: ec2.ISecurityGroup;
+  normalization: StageTask;
+  consolidation: StageTask;
+  normalizationTasks?: Record<string, StageTask>;
+  consolidationTasks?: Record<string, StageTask>;
+  publish: StageTask;
+  publishSg: ec2.ISecurityGroup;
   fixture: boolean;
   // Resume canary: live topology with fixture stage outcomes, limited to
   // this repository.
@@ -3548,12 +3569,16 @@ function stateMachine(
   });
   const defs = [
     opts.prepare.definition,
-    opts.extract.definition,
-    opts.normalize.definition,
-    opts.finalize.definition,
+    opts.normalization.definition,
+    opts.consolidation.definition,
+    opts.publish.definition,
     ...Object.values(opts.reviewTasks).map((task) => task.definition),
-    ...Object.values(opts.extractTasks ?? {}).map((task) => task.definition),
-    ...Object.values(opts.normalizeTasks ?? {}).map((task) => task.definition),
+    ...Object.values(opts.normalizationTasks ?? {}).map(
+      (task) => task.definition,
+    ),
+    ...Object.values(opts.consolidationTasks ?? {}).map(
+      (task) => task.definition,
+    ),
     ...(opts.fixtureLaunchFailedTask
       ? [opts.fixtureLaunchFailedTask.definition]
       : []),
@@ -3588,7 +3613,7 @@ function stateMachine(
   if (opts.reporting) opts.reporting.grantSendMessages(role);
   if (opts.joinReporting) opts.joinReporting.grantSendMessages(role);
   if (opts.admission) opts.admission.grantInvoke(role);
-  opts.extractionStatus.grantInvoke(role);
+  opts.normalizationStatus.grantInvoke(role);
   opts.reconciliation.grantInvoke(role);
   return new sfn.StateMachine(scope, id, {
     stateMachineType: sfn.StateMachineType.STANDARD,
@@ -3683,31 +3708,31 @@ function reviewDefinition(
     false,
     true,
   );
-  const finalize = guardedPullFlow(
+  const publish = guardedPullFlow(
     scope,
     id,
     opts,
     "Finalize",
-    opts.finalize,
+    opts.publish,
     aggregateRequest(injectsOutcomes(opts), opts.fixture),
     reportComplete,
     reportFailure,
   );
-  const reportNormalized = reportThen(
+  const reportConsolidated = reportThen(
     scope,
     `${id}ReportNormalized`,
     opts.reporting,
-    finalize,
+    publish,
   );
-  const normalize = agentStageFlow(
+  const consolidate = agentStageFlow(
     scope,
     id,
     opts,
     "Normalize",
-    opts.normalize,
-    opts.normalizeTasks,
+    opts.consolidation,
+    opts.consolidationTasks,
     aggregateRequest(injectsOutcomes(opts), opts.fixture, true),
-    reportNormalized,
+    reportConsolidated,
   );
   const reconciliationGate = new sfn.Choice(scope, `${id}ReconciliationGate`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
@@ -3717,8 +3742,8 @@ function reviewDefinition(
     cause:
       "one or more provider outcomes could not be authoritatively reconciled",
   });
-  // Every branch must report a reconciled native outcome. Extraction status
-  // does not gate: grouping verifies every branch from durable artifacts and
+  // Every branch must report a reconciled native outcome. Normalize status
+  // does not gate: Consolidate verifies every branch from durable artifacts and
   // commits the failed aggregate that blocks publication.
   reconciliationGate.when(
     sfn.Condition.jsonata(
@@ -3728,7 +3753,7 @@ function reviewDefinition(
       scope,
       `${id}ReportJoined`,
       opts.joinReporting ?? opts.reporting,
-      normalize,
+      consolidate,
       false,
       false,
       "passed",
@@ -3893,7 +3918,7 @@ function jsonataList(values: readonly string[]): string {
   return `[${values.map((value) => `'${value}'`).join(", ")}]`;
 }
 
-// Each branch reviews, reconciles, then extracts independently of siblings.
+// Each branch runs Review, reconciles, then runs Normalize independently of siblings.
 // Every failure is caught, so the Map never cancels other branches, and each
 // branch ends with one typed result for the join.
 function branch(
@@ -3922,51 +3947,51 @@ function branch(
     outputs: `{% {
     ${identity},
     "reconciliation": "recorded",
-    "extraction": $states.input.extraction_status in ${jsonataList(EXTRACTION_STATUSES)} ? $states.input.extraction_status : "failed",
+    "extraction": $states.input.extraction_status in ${jsonataList(NORMALIZATION_STATUSES)} ? $states.input.extraction_status : "failed",
     "extraction_report_error": $states.input.extraction_report_error
   } %}`,
   });
-  const report = reportExtraction(
+  const report = reportNormalization(
     scope,
     `${id}ReportExtraction`,
-    opts.extractionStatus,
+    opts.normalizationStatus,
     result,
   );
-  const firstExtract = agentStageFlow(
+  const firstNormalize = agentStageFlow(
     scope,
     id,
     opts,
     "Extract",
-    opts.extract,
-    opts.extractTasks,
-    extractRequest(injectsOutcomes(opts)),
+    opts.normalization,
+    opts.normalizationTasks,
+    normalizationRequest(injectsOutcomes(opts)),
     report,
   );
-  const extraction = new sfn.Choice(scope, `${id}ExtractionChoice`, {
+  const normalization = new sfn.Choice(scope, `${id}ExtractionChoice`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
   // The provider report verified a committed native failure for this branch:
-  // report its skipped extraction without launching a task. Any other recorded
-  // outcome, including an unverified one, extracts and the task's own guard
+  // report that Normalize was skipped without launching a task. Any other recorded
+  // outcome, including an unverified one, runs Normalize and the task's own guard
   // still skips a failure.
-  extraction.when(
+  normalization.when(
     sfn.Condition.jsonata(
       "{% $states.input.reconciliation.status = 'recorded' and $states.input.native_outcome = 'failed' %}",
     ),
     report,
   );
-  extraction.when(
+  normalization.when(
     sfn.Condition.jsonata(
       "{% $states.input.reconciliation.status = 'recorded' %}",
     ),
-    firstExtract!,
+    firstNormalize!,
   );
-  extraction.otherwise(unreconciled);
+  normalization.otherwise(unreconciled);
   const reported = reportThen(
     scope,
     `${id}ReportProvider`,
     opts.reporting,
-    extraction,
+    normalization,
     false,
     false,
     undefined,
@@ -4017,7 +4042,7 @@ function branch(
   });
   reuse.when(
     sfn.Condition.jsonata("{% $states.input.reuse_native = true %}"),
-    firstExtract!,
+    firstNormalize!,
   );
   return reuse.otherwise(reviewChoice);
 }
@@ -4082,11 +4107,11 @@ function lambdaStartedAt(id: string): string {
   return `{% $${id}StartedAt %}`;
 }
 
-// The extraction task exits 0 for verified success, a committed failed
+// The normalization task exits 0 for verified success, a committed failed
 // manifest, and a skipped native failure alike, so the trusted reporting reader
 // derives the status from durable artifacts. It records a caught task failure
 // (task ARN, cause) first and binds the identity to the execution input.
-function reportExtraction(
+function reportNormalization(
   scope: Construct,
   id: string,
   fn: lambda.IFunction,
@@ -4126,7 +4151,7 @@ function reportExtraction(
 }
 
 // Only a trusted pre-start pull verdict admits another launch. Both model
-// stages share the extraction policy: three launches, 15/30-second waits, and
+// stages share the normalization policy: three launches, 15/30-second waits, and
 // removal of the old failure before recovery. Started work is never retried.
 function stageAgentExpression(stage: "normalization" | "combination"): string {
   return `$exists($states.input.stage_agents.${stage}) ? $states.input.stage_agents.${stage} : ($exists($states.input.settings.settings.${stage}.agent) ? $states.input.settings.settings.${stage}.agent : "codex")`;
@@ -4191,7 +4216,7 @@ function guardedPullFlow(
   const failure = `${prefix}_failure`;
   const retry = `${prefix}_retry`;
   // Aggregate reporting derives failures from durable completion artifacts.
-  // Branch extraction reporting still needs its caught ECS failure contract.
+  // Branch normalization reporting still needs its caught ECS failure contract.
   const completed =
     stage === "Normalize"
       ? new sfn.Pass(scope, `${id}${stage}Complete`, {
@@ -4219,7 +4244,7 @@ function guardedPullFlow(
       opts.cluster,
       opts.vpc,
       task,
-      stage === "Finalize" ? opts.finalizerSg : opts.modelSg,
+      stage === "Finalize" ? opts.publishSg : opts.modelSg,
       stage === "Finalize" ? 5 * 60 : 45 * 60,
       request,
       stage !== "Finalize",
@@ -4326,7 +4351,7 @@ function stageRetryProbe(
       QueryLanguage: "JSONata",
       Resource: "arn:aws:states:::lambda:invoke",
       Arguments: {
-        FunctionName: opts.extractionStatus.functionArn,
+        FunctionName: opts.normalizationStatus.functionArn,
         Payload: {
           stage_started_at: lambdaStartedAt(id),
           execution_deadline: executionDeadline(),
@@ -4696,7 +4721,7 @@ function reviewRequest(fixture: boolean): string {
 }
 
 // Identity only: the source, model and effort come from committed artifacts.
-function extractRequest(fixture: boolean): string {
+function normalizationRequest(fixture: boolean): string {
   const injected = fixture
     ? '"product_outcome": $exists($states.input.product_outcome) ? $states.input.product_outcome : "",'
     : "";
@@ -4716,11 +4741,11 @@ function extractRequest(fixture: boolean): string {
 function aggregateRequest(
   fixture: boolean,
   skipGitHub = fixture,
-  combination = false,
+  consolidate = false,
 ): string {
   return `{% $string({
     "run_id": $states.input.run_id,
-    ${combination ? `"agent": ${stageAgentExpression("combination")},` : ""}
+    ${consolidate ? `"agent": ${stageAgentExpression("combination")},` : ""}
     "repository": $states.input.repository,
     "pull_number": $states.input.pull_number,
     "bucket": $states.input.bucket,

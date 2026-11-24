@@ -28,7 +28,7 @@ func (s *checkpointStore) Complete(_ context.Context, repo int64, pr int, a revi
 	return s.err
 }
 
-func TestReporterRecordsAnySuccessWithoutNormalizationOrGitHub(t *testing.T) {
+func TestReporterRecordsAnySuccessWithoutConsolidationOrGitHub(t *testing.T) {
 	for _, scenario := range []string{"success_with_missing_sibling", "success_while_running", "success_with_failed_sibling", "success_with_unreadable_sibling", "all_failed", "wrong_input", "checkpoint_failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			h := newHarness(t)

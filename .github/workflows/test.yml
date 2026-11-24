@@ -230,7 +230,7 @@ jobs:
             variable="${pair#*:}"
             echo "$variable=${!variable}-${pair%%:*}-runtime" >> "$GITHUB_ENV"
           done
-      - name: Qualify native normalization commands offline
+      - name: Qualify native Normalize and Consolidate commands offline
         # 150s compile + 3*(120s run + 75s cleanup) + 75s retry + 60s reserve.
         timeout-minutes: 15
         env:
@@ -272,7 +272,7 @@ jobs:
           trap finish_native_dispatch EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
-          run_native_command timeout -k 30s 120s env CGO_ENABLED=0 go test -c -o .agent-layer/tmp/native-qualification/normalize.test ./internal/normalize
+          run_native_command timeout -k 30s 120s env CGO_ENABLED=0 go test -c -o .agent-layer/tmp/native-qualification/normalize.test ./internal/findings
           for pair in $NATIVE_DISPATCH_TARGETS; do
             target="${pair%%:*}"
             variable="${pair#*:}"
@@ -403,7 +403,7 @@ jobs:
         env:
           NATIVE_TARGETS: codex:MAR_NORMALIZATION_IMAGE muse:MAR_MUSE_IMAGE
         run: *prepare-native-runtimes
-      - name: Qualify native normalization commands offline
+      - name: Qualify native Normalize and Consolidate commands offline
         # 150s compile + 120s run + 75s cleanup + 75s retry + 60s reserve.
         timeout-minutes: 8
         env:

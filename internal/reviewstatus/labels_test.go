@@ -14,7 +14,7 @@ import (
 )
 
 // Exercise the reporter and GitHub HTTP boundary with separately committed
-// native/extraction outcomes. Identical saved labels must not hide which failed.
+// Review and Normalize outcomes. Identical saved labels must not hide which failed.
 func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 	for _, tc := range []struct {
 		name, provider, label, secondReasoning, secondIntensity string
@@ -82,8 +82,8 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			h.extraction(0, nil)
-			h.extraction(1, &reviewer.Error{Classification: reviewer.UsageLimit, Phase: "extract", Message: "subscription usage limit was reached"})
+			h.normalization(0, nil)
+			h.normalization(1, &reviewer.Error{Classification: reviewer.UsageLimit, Phase: "extract", Message: "subscription usage limit was reached"})
 			check := h.report(t)
 			first := tc.label + " · " + selection.Model + " · " + selection.Reasoning + " reasoning"
 			second := tc.label + " · " + secondSelection.Model + " · " + secondSelection.Reasoning + " reasoning"
@@ -102,7 +102,7 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 			first, second = escape.Replace(first), escape.Replace(second)
 			for _, want := range []string{
 				"**" + first + ":** finished successfully", "**" + second + ":** finished successfully",
-				"**" + first + " extraction:** finished successfully", "**" + second + " extraction:** subscription usage limit",
+				"**" + first + " Normalize:** finished successfully", "**" + second + " Normalize:** subscription usage limit",
 				"**" + second + " diagnostics:** incomplete capture",
 			} {
 				if !strings.Contains(check.Output.Summary, want) {

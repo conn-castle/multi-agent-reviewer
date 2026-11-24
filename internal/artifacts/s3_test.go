@@ -59,21 +59,21 @@ func TestValidBucketAndPaths(t *testing.T) {
 	if !ValidID("abcdefghijklmnop") || ValidID("short") || ValidID("ABCDEFGHIJKLMNOP") {
 		t.Fatal("id validation")
 	}
-	prefix, err := NormalizationPrefix("abcdefghijklmnop", "normalize0000001")
+	prefix, err := ConsolidationPrefix("abcdefghijklmnop", "normalize0000001")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if prefix != "runs/abcdefghijklmnop/normalization/normalize0000001" {
 		t.Fatalf("prefix=%s", prefix)
 	}
-	key, err := NormalizationKey("abcdefghijklmnop", "normalize0000001", "normalized-output")
+	key, err := ConsolidationKey("abcdefghijklmnop", "normalize0000001", "normalized-output")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if key != "runs/abcdefghijklmnop/normalization/normalize0000001/normalized-output" {
 		t.Fatalf("key=%s", key)
 	}
-	if _, err := NormalizationPrefix("abcdefghijklmnop", "bad"); err == nil || failure.Message(err) != "attempt identity is invalid" {
+	if _, err := ConsolidationPrefix("abcdefghijklmnop", "bad"); err == nil || failure.Message(err) != "attempt identity is invalid" {
 		t.Fatalf("invalid attempt id was accepted or unauthored: %v", err)
 	}
 }

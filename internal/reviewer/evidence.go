@@ -35,13 +35,13 @@ type EvidenceConfig struct {
 	Result                                *EvidenceReference
 	// Correlation identities, MAR-validated by the stage host, that name the
 	// run and branch on evidence records. Empty identities are omitted.
-	RunID, ReviewerID, AttemptID, NormalizationAttemptID string
+	RunID, ReviewerID, AttemptID, ConsolidationAttemptID string
 }
 
 // correlation returns the set identities as slog key/value pairs.
 func (c EvidenceConfig) correlation() []any {
 	var attrs []any
-	for _, id := range [][2]string{{"run_id", c.RunID}, {"reviewer_id", c.ReviewerID}, {logctx.ProviderAttemptID, c.AttemptID}, {"normalization_attempt_id", c.NormalizationAttemptID}} {
+	for _, id := range [][2]string{{"run_id", c.RunID}, {"reviewer_id", c.ReviewerID}, {logctx.ProviderAttemptID, c.AttemptID}, {"normalization_attempt_id", c.ConsolidationAttemptID}} {
 		if id[1] != "" {
 			attrs = append(attrs, id[0], id[1])
 		}

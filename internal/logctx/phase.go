@@ -99,7 +99,7 @@ func lambdaIdentity(ctx context.Context, raw []byte) context.Context {
 	}
 	type identity struct {
 		branch
-		Extraction      branch          `json:"extraction"`
+		Normalization   branch          `json:"extraction"`
 		ProviderBranch  branch          `json:"provider_branch"`
 		LaunchAttempt   json.RawMessage `json:"launch_attempt"`
 		LegacyExecution string          `json:"execution"`
@@ -107,7 +107,7 @@ func lambdaIdentity(ctx context.Context, raw []byte) context.Context {
 		Step            string          `json:"step"`
 		RawPath         string          `json:"rawPath"`
 
-		NormalizationAttempt string          `json:"normalization_attempt_id"`
+		ConsolidationAttempt string          `json:"normalization_attempt_id"`
 		Execution            string          `json:"execution_arn"`
 		Task                 string          `json:"task_arn"`
 		Run                  string          `json:"run_id"`
@@ -183,12 +183,12 @@ func lambdaIdentity(ctx context.Context, raw []byte) context.Context {
 	if workID.MatchString(in.Run) && Token(in.Run) != "" {
 		ctx = With(ctx, RunID, in.Run)
 	}
-	if workID.MatchString(in.NormalizationAttempt) {
-		ctx = With(ctx, NormalizationAttemptID, in.NormalizationAttempt)
+	if workID.MatchString(in.ConsolidationAttempt) {
+		ctx = With(ctx, ConsolidationAttemptID, in.ConsolidationAttempt)
 	}
 	b := in.branch
-	if in.Extraction.Provider != "" {
-		b = in.Extraction
+	if in.Normalization.Provider != "" {
+		b = in.Normalization
 	} else if in.ProviderBranch.Provider != "" {
 		b = in.ProviderBranch
 	}

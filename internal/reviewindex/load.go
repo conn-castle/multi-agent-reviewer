@@ -418,7 +418,7 @@ func (p *projection) attemptHasEnd(a *attempt) bool {
 		if x.input == nil {
 			continue
 		}
-		if a.normalize != nil && a.matches(x, &launch{}) {
+		if a.consolidate != nil && a.matches(x, &launch{}) {
 			return len(x.ends) > 0
 		}
 		for _, work := range x.input.Providers {

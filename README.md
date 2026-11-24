@@ -2,17 +2,19 @@
 
 <a href="docs/branding.md"><img src="internal/branding/assets/logo.svg" width="112" height="112" alt="Multi-Agent Reviewer logo"></a>
 
-Independent pull request reviews from the AI agents you already use, combined
+Independent pull request reviews from the AI agents you already use, consolidated
 into one GitHub review. MAR runs in your AWS account using your existing provider
 subscriptions. Your connected AI providers process the code they review.
 
 ## How it works
 
-1. MAR prepares an immutable snapshot of the pull request.
-2. Your selected reviewers examine the same changes independently, in parallel.
-3. Your selected normalization agent extracts their findings; your selected
-   combination agent groups overlapping findings and retains source attribution.
-4. One combined review and a **Multi-Agent Review** progress Check appear in GitHub.
+1. **Prepare** an immutable snapshot of the pull request.
+2. **Review** the same changes independently with each selected reviewer in parallel.
+3. **Normalize** each successful native review into source-linked comments.
+4. **Consolidate** duplicate findings, select representative comments, and retain source attribution.
+5. **Publish** one GitHub review and record the run history.
+
+The **Multi-Agent Review** Check shows progress.
 
 MAR uses Codex and Claude's built-in review modes. For Antigravity, Grok, and
 Muse, it supplies only a minimal request to review the target changes. MAR does
@@ -29,11 +31,11 @@ distribution and qualification gates:
 1. [Install MAR in your browser](docs/installation.md) in your AWS account.
 2. Approve the customer-owned GitHub App and choose its repositories.
 3. Sign in to the dashboard and connect the accounts selected for your reviewers
-   and normalization and combination stages.
+   and the agents for Normalize and Consolidate.
 4. Open or update a pull request and follow its **Multi-Agent Review** Check.
 
 Supported reviewers are Codex, Claude, Antigravity, Grok, and opt-in Muse.
-Normalization and combination each have their own agent, model, and reasoning
+Normalize and Consolidate each have their own agent, model, and reasoning
 settings in the dashboard and default to Codex. Connect those stage agents as
 well as your reviewers; Codex is required when selected for either role.
 The dashboard supports multiple configurations of a provider and up to ten
@@ -56,11 +58,11 @@ release availability gates. Source changes do not imply a published or deployed 
 - Saving settings does not trigger a review. New commits, merge, and closure do
   not cancel an admitted review; results stay attached to its pinned commit.
 - Agent failures remain visible. Successful siblings can contribute, but a
-  successful native review whose findings cannot be extracted blocks publication.
+  successful native review that cannot be normalized blocks publication.
   Operational success does not establish the correctness of the findings.
 
 The GitHub Check shows execution status and recovery actions; findings appear
-in the combined review. The permanent 👀 reaction acknowledges receipt and is
+in the consolidated review. The permanent 👀 reaction acknowledges receipt and is
 not a live progress indicator. For eligible provider usage-limit failures,
 restore the account's allowance and choose **Resume review** on the Check;
 completed native reviews are reused. See [recovery](docs/installation.md#recover-an-eligible-usage-limit-failure).

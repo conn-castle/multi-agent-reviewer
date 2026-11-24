@@ -76,7 +76,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Phase: "initialize_durable_timing", DiagnosticsIncomplete: true}, err
+		return Outcome{Status: StatusStageFailed, Phase: "initialize_durable_timing", DiagnosticsIncomplete: true}, err
 	}
 	defer func() { finishStageTrace(ctx, &outcome, &retErr, trace) }()
 	logctx.Phase(ctx, "mint_github_token")
@@ -215,7 +215,7 @@ func writePreparationResult(ctx context.Context, store artifacts.Store, req Prep
 // preparationFailed records the telemetry phase that failed; describeStage
 // keeps it unless a classified error names its own phase.
 func preparationFailed(phase string, err error) (Outcome, error) {
-	out := Outcome{Status: StatusFinalizerFailed, Phase: phase}
+	out := Outcome{Status: StatusStageFailed, Phase: phase}
 	var classified *reviewer.Error
 	if errors.As(err, &classified) && classified.Phase == "execution_deadline" && classified.Classification == reviewer.TimedOut {
 		out.Classification = string(reviewer.TimedOut)

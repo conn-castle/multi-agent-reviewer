@@ -10,12 +10,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
-func TestNormalizeEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *testing.T) {
+func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *testing.T) {
 	for _, agent := range []string{reviewer.Claude, reviewer.Grok, reviewer.Codex} {
 		for _, tc := range []struct {
 			name, path, phase, diagnostic string
@@ -28,7 +28,7 @@ func TestNormalizeEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *testi
 				reviewBranch(t, store, providers[0], "success")
 				delete(store.objects, "runs/"+fixtureRunID+"/"+tc.path)
 				records := captureStageLogs(t)
-				out, err := runStage(t, Normalize, store, NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Agent: agent, NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
+				out, err := runStage(t, Consolidate, store, ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Agent: agent, ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
 				wantAgent := agent
 				var failure *reviewer.Error
 				if !errors.As(err, &failure) || failure.Provider != wantAgent || failure.Classification != stage.ClassificationArtifactTransfer {
@@ -66,26 +66,26 @@ func TestNormalizeEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *testi
 	}
 }
 
-type normalizationManifestFailureStore struct{ *memStore }
+type consolidationManifestFailureStore struct{ *memStore }
 
-func (s normalizationManifestFailureStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
+func (s consolidationManifestFailureStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
 	if strings.Contains(key, "/normalization/") && strings.HasSuffix(key, "/manifest.json") {
 		return errors.New("normalization manifest upload unavailable")
 	}
 	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
 }
 
-func TestNormalizeUncommittedFailurePrefersVerifiedAgent(t *testing.T) {
+func TestConsolidateUncommittedFailurePrefersVerifiedAgent(t *testing.T) {
 	store, providers := fixtureRun(t, reviewer.Codex)
 	reviewBranch(t, store, providers[0], "success")
-	req := NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Agent: reviewer.Claude, NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true}
+	req := ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Agent: reviewer.Claude, ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true}
 	raw, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := Normalize(context.Background(), raw, Host{Store: normalizationManifestFailureStore{store}, Schemas: repoSchemas})
+	out, err := Consolidate(context.Background(), raw, Host{Store: consolidationManifestFailureStore{store}, Schemas: repoSchemas})
 	var failure *reviewer.Error
-	if !errors.As(err, &failure) || failure.Provider != reviewer.Codex || out.Status != "normalize_failed" || !strings.Contains(err.Error(), "scheduled combination agent differs from frozen run settings") {
+	if !errors.As(err, &failure) || failure.Provider != reviewer.Codex || out.Status != "normalize_failed" || !strings.Contains(err.Error(), "scheduled consolidation agent differs from frozen run settings") {
 		t.Fatalf("scheduled hint overrode verified frozen selection: outcome=%+v err=%v", out, err)
 	}
 }
@@ -99,11 +99,11 @@ func TestStageSetupFailuresNameSelectedAgent(t *testing.T) {
 	for _, agent := range []string{reviewer.Claude, reviewer.Grok} {
 		for _, operation := range []string{"extract", "normalize"} {
 			t.Run(operation+"/"+agent, func(t *testing.T) {
-				var request any = ExtractRequest{RunID: fixtureRunID, Bucket: "test-artifacts", Agent: agent, Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001", NormalizationAttemptID: fixtureNorm}
-				run := Extract
+				var request any = NormalizeRequest{RunID: fixtureRunID, Bucket: "test-artifacts", Agent: agent, Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001", ConsolidationAttemptID: fixtureNorm}
+				run := Normalize
 				if operation == "normalize" {
-					request = NormalizeRequest{RunID: fixtureRunID, Bucket: "test-artifacts", Agent: agent, NormalizationAttemptID: fixtureNorm, Providers: []ProviderWork{{Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}}}
-					run = Normalize
+					request = ConsolidateRequest{RunID: fixtureRunID, Bucket: "test-artifacts", Agent: agent, ConsolidationAttemptID: fixtureNorm, Providers: []ProviderWork{{Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}}}
+					run = Consolidate
 				}
 				raw, err := json.Marshal(request)
 				if err != nil {
@@ -121,10 +121,10 @@ func TestStageSetupFailuresNameSelectedAgent(t *testing.T) {
 
 func TestWrongStageImageFailsBeforeCredentialOrNativeSetup(t *testing.T) {
 	t.Setenv("MAR_STAGE_AGENT", reviewer.Codex)
-	n := &hostedNormalizer{}
+	n := &hostedFindingsAgent{}
 	// Neither credentials nor model input exists: the frozen-agent mismatch
 	// must be diagnosed before those can start or fail native work.
-	err := n.Normalize(context.Background(), normalize.Request{Agent: reviewer.Claude, Model: "haiku", Reasoning: "medium"})
+	err := n.Run(context.Background(), findings.Request{Agent: reviewer.Claude, Model: "haiku", Reasoning: "medium"})
 	var failure *reviewer.Error
 	if !errors.As(err, &failure) || failure.Classification != reviewer.InvalidRequest || failure.Message != "stage runtime agent differs from frozen run settings" {
 		t.Fatalf("wrong image was not rejected at selection: %v", err)

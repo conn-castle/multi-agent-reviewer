@@ -29,7 +29,7 @@ func blockSettingsForm(token string, revision int64, defaults reviewsettings.Set
 			f.Set(item.ID+"_review_intensity", item.EffectiveReviewIntensity())
 		}
 	}
-	for id, selection := range map[string]reviewsettings.AgentSelection{"_normalization": defaults.NormalizationSelection(), "_combination": defaults.CombinationSelection()} {
+	for id, selection := range map[string]reviewsettings.AgentSelection{"_normalization": defaults.NormalizeSelection(), "_combination": defaults.ConsolidateSelection()} {
 		f.Set(id+"_agent", selection.Agent)
 		f.Set(id+"_model", selection.Model)
 		f.Set(id+"_reasoning", selection.Reasoning)
@@ -145,7 +145,7 @@ func TestRepositoryHTTPBlocksCustomizeAndResetIndependently(t *testing.T) {
 				t.Fatal(err)
 			}
 			o := d.Repositories["42"]
-			if o.ReviewersCustomized() != (block == "reviewers") || (o.NormalizationFields != nil) != (block == "_normalization") || (o.CombinationFields != nil) != (block == "_combination") || (o.AutomaticFollowups != nil) != (block == "followups") {
+			if o.ReviewersCustomized() != (block == "reviewers") || (o.NormalizeFields != nil) != (block == "_normalization") || (o.ConsolidateFields != nil) != (block == "_combination") || (o.AutomaticFollowups != nil) != (block == "followups") {
 				t.Fatal("customizing one block changed another", o)
 			}
 			// Change every installation block, replacing all reviewer identities.
@@ -185,17 +185,17 @@ func TestRepositoryHTTPBlocksCustomizeAndResetIndependently(t *testing.T) {
 			if block == "reviewers" {
 				wantList = before.Settings.ReviewerInstances()
 			}
-			wantN, wantC, wantF := d.Defaults.NormalizationSelection(), d.Defaults.CombinationSelection(), d.Defaults.FollowupLimit()
+			wantN, wantC, wantF := d.Defaults.NormalizeSelection(), d.Defaults.ConsolidateSelection(), d.Defaults.FollowupLimit()
 			if block == "_normalization" {
-				wantN = before.Settings.NormalizationSelection()
+				wantN = before.Settings.NormalizeSelection()
 			}
 			if block == "_combination" {
-				wantC = before.Settings.CombinationSelection()
+				wantC = before.Settings.ConsolidateSelection()
 			}
 			if block == "followups" {
 				wantF = before.Settings.FollowupLimit()
 			}
-			if !reflect.DeepEqual(after.Settings.ReviewerInstances(), wantList) || after.Settings.NormalizationSelection() != wantN || after.Settings.CombinationSelection() != wantC || after.Settings.FollowupLimit() != wantF {
+			if !reflect.DeepEqual(after.Settings.ReviewerInstances(), wantList) || after.Settings.NormalizeSelection() != wantN || after.Settings.ConsolidateSelection() != wantC || after.Settings.FollowupLimit() != wantF {
 				t.Fatal("installation edit broke custom or inherited blocks", after)
 			}
 			page = f.request("GET", "/settings?repository=42", nil, cookie)
@@ -216,7 +216,7 @@ func TestRepositoryHTTPBlocksCustomizeAndResetIndependently(t *testing.T) {
 				t.Fatal(err)
 			}
 			inherited, err := d.Resolve(42)
-			if err != nil || len(d.Repositories) != 0 || !reflect.DeepEqual(inherited.Settings.ReviewerInstances(), d.Defaults.ReviewerInstances()) || inherited.Settings.NormalizationSelection() != d.Defaults.NormalizationSelection() || inherited.Settings.CombinationSelection() != d.Defaults.CombinationSelection() || inherited.Settings.FollowupLimit() != 5 {
+			if err != nil || len(d.Repositories) != 0 || !reflect.DeepEqual(inherited.Settings.ReviewerInstances(), d.Defaults.ReviewerInstances()) || inherited.Settings.NormalizeSelection() != d.Defaults.NormalizeSelection() || inherited.Settings.ConsolidateSelection() != d.Defaults.ConsolidateSelection() || inherited.Settings.FollowupLimit() != 5 {
 				t.Fatal("reset did not resume complete inheritance", inherited, err)
 			}
 			remove := url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "revision": {"3"}, "repository": {"42"}, "remove_all": {"on"}}
@@ -317,7 +317,7 @@ func TestRepositoryHTTPCompleteListsRetainIdentityAndEmptyIntent(t *testing.T) {
 				t.Fatal(err)
 			}
 			o := d.Repositories["42"]
-			if o.NormalizationFields != nil || o.CombinationFields != nil || o.AutomaticFollowups != nil {
+			if o.NormalizeFields != nil || o.ConsolidateFields != nil || o.AutomaticFollowups != nil {
 				t.Fatal("list edit changed other blocks or saved sparse fields", o)
 			}
 			reset := blockSettingsForm(token, 3, d.Defaults)

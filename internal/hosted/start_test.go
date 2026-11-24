@@ -157,14 +157,14 @@ func TestStartMintsAttemptIDsAndExposesFixtureInput(t *testing.T) {
 	if input.Providers[0].ProviderAttemptID == input.Providers[1].ProviderAttemptID {
 		t.Fatal("attempt ids were reused")
 	}
-	if input.NormalizationAttemptID == "" {
+	if input.ConsolidationAttemptID == "" {
 		t.Fatal("normalization attempt id was not minted")
 	}
-	if input.Providers[0].ProviderAttemptID == input.NormalizationAttemptID {
+	if input.Providers[0].ProviderAttemptID == input.ConsolidationAttemptID {
 		t.Fatal("normalization attempt id reused a provider attempt id")
 	}
 	// The caller verifies committed artifacts by the identities actually sent.
-	if !started.Fixture || started.RunID != input.RunID || started.Bucket != input.Bucket || started.NormalizationAttemptID != input.NormalizationAttemptID ||
+	if !started.Fixture || started.RunID != input.RunID || started.Bucket != input.Bucket || started.ConsolidationAttemptID != input.ConsolidationAttemptID ||
 		len(started.Providers) != 2 || started.Providers[0] != input.Providers[0] || started.Providers[1] != input.Providers[1] {
 		t.Fatalf("started=%+v input=%+v", started, input)
 	}
@@ -274,7 +274,7 @@ func TestWaitResultProvedUnreconciledFailure(t *testing.T) {
 		t.Fatal("expected unreconciled failure was not recognized")
 	}
 	for _, result := range []WaitResult{
-		// The previous finalizer proof is no longer the fixture's terminal error.
+		// The previous Publish task proof is no longer the fixture's terminal error.
 		{Status: string(types.ExecutionStatusFailed), Error: "finalizer_failed"},
 		{Status: string(types.ExecutionStatusFailed), Error: "States.QueryEvaluationError", Cause: "provider_reconciliation_failed"},
 		{Status: string(types.ExecutionStatusSucceeded), Error: "provider_reconciliation_failed"},
@@ -392,8 +392,8 @@ func TestStartLiveUsesLiveMachineWithoutProductOutcomes(t *testing.T) {
 func TestHostedStartRetainsIndependentStageSelections(t *testing.T) {
 	ctx := context.Background()
 	settings := reviewsettings.Defaults()
-	settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
-	settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Muse, Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
+	settings.Normalize = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	settings.Consolidate = &reviewsettings.AgentSelection{Agent: reviewer.Muse, Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
 	snapshot := reviewsettings.Snapshot{Revision: 7, RepositoryID: 42, Settings: settings}
 	api := &fakeSFN{}
 	clients := liveStartClients(api)
@@ -406,12 +406,12 @@ func TestHostedStartRetainsIndependentStageSelections(t *testing.T) {
 	if err := json.Unmarshal([]byte(api.input), &wire); err != nil {
 		t.Fatal(err)
 	}
-	if wire.StageAgents == nil || wire.StageAgents.Normalization != reviewer.Claude || wire.StageAgents.Combination != reviewer.Muse || wire.Settings != nil || wire.StoredInput == nil || len(wire.Providers) != 1 || wire.Providers[0].Provider != reviewer.Grok || wire.Providers[0].ProductOutcome != "" {
+	if wire.StageAgents == nil || wire.StageAgents.Normalize != reviewer.Claude || wire.StageAgents.Consolidate != reviewer.Muse || wire.Settings != nil || wire.StoredInput == nil || len(wire.Providers) != 1 || wire.Providers[0].Provider != reviewer.Grok || wire.Providers[0].ProductOutcome != "" {
 		t.Fatalf("hosted scheduling lost independent live selections: %+v", wire)
 	}
 	// A later caller edit cannot change the settings already retained for this run.
-	snapshot.Settings.Normalization.Model = "edited-later"
-	snapshot.Settings.Combination.Agent = reviewer.Grok
+	snapshot.Settings.Normalize.Model = "edited-later"
+	snapshot.Settings.Consolidate.Agent = reviewer.Grok
 	key, err := artifacts.RunKey(started.RunID, "execution-input.json")
 	if err != nil {
 		t.Fatal(err)
@@ -424,7 +424,7 @@ func TestHostedStartRetainsIndependentStageSelections(t *testing.T) {
 	if err := json.Unmarshal(body.Bytes(), &retained); err != nil || retained.Settings == nil {
 		t.Fatal("hosted settings snapshot missing", err)
 	}
-	n, c := retained.Settings.Settings.NormalizationSelection(), retained.Settings.Settings.CombinationSelection()
+	n, c := retained.Settings.Settings.NormalizeSelection(), retained.Settings.Settings.ConsolidateSelection()
 	if retained.Settings.Revision != 7 || n.Agent != reviewer.Claude || n.Model != "haiku" || n.Reasoning != "medium" || c.Agent != reviewer.Muse || c.Model != "muse-spark-1.3" || c.Reasoning != "high" {
 		t.Fatalf("retained stage settings changed: %+v %+v", n, c)
 	}

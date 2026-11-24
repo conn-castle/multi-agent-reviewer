@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
-func TestConfiguredRunRetainsReviewerAndSeparateSynthesisSelection(t *testing.T) {
+func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) {
 	ctx := context.Background()
 	work := t.TempDir()
 	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
@@ -39,8 +39,8 @@ func TestConfiguredRunRetainsReviewerAndSeparateSynthesisSelection(t *testing.T)
 	d := reviewsettings.Empty()
 	d.Revision = 7
 	d.Defaults.Instances[providerIndex("codex")].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "review-model", Reasoning: "high"}}
-	d.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
-	d.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
+	d.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
+	d.Defaults.Consolidate = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
 	snapshot, err := d.Resolve(1)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestConfiguredRunRetainsReviewerAndSeparateSynthesisSelection(t *testing.T)
 		put(store, "runs/"+run+"/"+rel, body)
 	}
 	// Change current configuration after admission; the run must not read it again.
-	d.Defaults.Normalization.Model = "later-default"
+	d.Defaults.Normalize.Model = "later-default"
 	raw, _ = json.Marshal(ReviewRequest{RunID: run, Bucket: "mar-dev-bucket", Provider: "codex", ProviderAttemptID: attempt, Fixture: true})
 	out, err := Review(ctx, raw, Host{Store: store})
 	if err != nil || out.Status != StatusRecorded {
@@ -73,18 +73,18 @@ func TestConfiguredRunRetainsReviewerAndSeparateSynthesisSelection(t *testing.T)
 	if provider.Model != "review-model" || provider.Reasoning != "high" {
 		t.Fatal(provider)
 	}
-	raw, _ = json.Marshal(ExtractRequest{RunID: run, Bucket: "mar-dev-bucket", Provider: "codex", ProviderAttemptID: attempt, NormalizationAttemptID: norm, Fixture: true})
-	if out, err = Extract(ctx, raw, Host{Store: store}); err != nil || out.Classification != "success" {
+	raw, _ = json.Marshal(NormalizeRequest{RunID: run, Bucket: "mar-dev-bucket", Provider: "codex", ProviderAttemptID: attempt, ConsolidationAttemptID: norm, Fixture: true})
+	if out, err = Normalize(ctx, raw, Host{Store: store}); err != nil || out.Classification != "success" {
 		t.Fatal(out, err)
 	}
-	raw, _ = json.Marshal(NormalizeRequest{RunID: run, Bucket: "mar-dev-bucket", NormalizationAttemptID: norm, Providers: req.Providers, Fixture: true})
-	out, err = Normalize(ctx, raw, Host{Store: store, Schemas: func() (normalize.OperationSchemas, error) {
-		return normalize.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
+	raw, _ = json.Marshal(ConsolidateRequest{RunID: run, Bucket: "mar-dev-bucket", ConsolidationAttemptID: norm, Providers: req.Providers, Fixture: true})
+	out, err = Consolidate(ctx, raw, Host{Store: store, Schemas: func() (findings.OperationSchemas, error) {
+		return findings.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
 	}})
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" {
 		t.Fatal(out, err)
 	}
-	var normalized manifests.NormalizationAttempt
+	var normalized manifests.ConsolidationAttempt
 	if err = json.Unmarshal(store.objects["runs/"+run+"/normalization/"+norm+"/manifest.json"], &normalized); err != nil {
 		t.Fatal(err)
 	}

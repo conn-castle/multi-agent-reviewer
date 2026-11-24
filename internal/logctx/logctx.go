@@ -21,7 +21,7 @@ const (
 	RunID                  = "run_id"
 	Generation             = "generation"
 	ProviderAttemptID      = "provider_attempt_id"
-	NormalizationAttemptID = "normalization_attempt_id"
+	ConsolidationAttemptID = "normalization_attempt_id"
 	LaunchAttempt          = "launch_attempt"
 	ReviewerID             = "reviewer_id"
 	Provider               = "provider"
@@ -291,7 +291,7 @@ func visit(a slog.Attr, add func(slog.Attr)) {
 // Unknown identities do not obscure a known value from the context.
 func emptyIdentity(a slog.Attr) bool {
 	switch a.Key {
-	case RunID, Provider, ReviewerID, ProviderAttemptID, NormalizationAttemptID, TaskARN,
+	case RunID, Provider, ReviewerID, ProviderAttemptID, ConsolidationAttemptID, TaskARN,
 		LambdaRequestID, HTTPRequestID, CodeBuildBuildID, "attempt_id", "execution_arn",
 		"github_request_id", "service_request_id":
 		return a.Value.Kind() == slog.KindString && a.Value.String() == ""

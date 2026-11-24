@@ -317,5 +317,5 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 			return classFailure("review checkpoint could not be saved", ErrStorage, artifacts.ServiceFailure(ctx, "DynamoDB", "TransactWriteItems", s.Table, err))
 		}
 	}
-	return classFailure("review checkpoint remained busy; retry finalization", ErrBusy, nil)
+	return classFailure("review checkpoint remained busy; retry Publish", ErrBusy, nil)
 }

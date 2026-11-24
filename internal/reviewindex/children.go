@@ -6,10 +6,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -25,13 +25,13 @@ func (p *projection) projectAttempt(r *row, g int64, id slot, a *attempt, all ma
 		agent, model, reasoning, intensity, outcome, classification = m.Provider, m.Model, m.Reasoning, m.ReviewIntensity, m.Outcome, m.Classification
 		start, end, elapsed, signal = m.StartedAt, m.CompletedAt, m.ElapsedMS, m.NativeSignal
 		nativeExit, containerExit = m.NativeExitCode, m.ContainerExitCode
-	case a.extract != nil:
-		m := a.extract
+	case a.normalization != nil:
+		m := a.normalization
 		agent, model, reasoning, outcome, classification = m.Agent, m.Model, m.Reasoning, m.Outcome, m.Classification
 		start, end, elapsed, signal = m.StartedAt, m.CompletedAt, m.ElapsedMS, m.NativeSignal
 		nativeExit, containerExit = m.NativeExitCode, m.ContainerExitCode
-	case a.normalize != nil:
-		m := a.normalize
+	case a.consolidate != nil:
+		m := a.consolidate
 		agent, model, reasoning, outcome, classification = m.Agent, m.Model, m.Reasoning, m.Outcome, m.Classification
 		start, end, elapsed, signal = m.StartedAt, m.CompletedAt, m.ElapsedMS, m.NativeSignal
 		nativeExit, containerExit = m.NativeExitCode, m.ContainerExitCode
@@ -50,16 +50,16 @@ func (p *projection) projectAttempt(r *row, g int64, id slot, a *attempt, all ma
 		measured = &elapsed
 	}
 	p.timing(g, &id, spanKey("manifest", id), "manifest", timestamp(start), timestamp(end), measured, "", "", p.key(a.rel), sources...)
-	if a.extract != nil && a.extract.ExtractionOutput != nil {
+	if a.normalization != nil && a.normalization.NormalizationOutput != nil {
 		p.findings(r, g, id, a, all)
 	}
-	if a.normalize != nil {
+	if a.consolidate != nil {
 		p.warnings(r, g, id, a, all)
 		// Only an attempt that produced output, kept or discarded, had
 		// findings to record.
-		switch a.normalize.SchemaVersion {
+		switch a.consolidate.SchemaVersion {
 		case normalizationV5, normalizationV6:
-			if a.normalize.NormalizedOutput == nil && a.normalize.DiscardedNormalizedOutput == nil {
+			if a.consolidate.ConsolidatedOutput == nil && a.consolidate.DiscardedConsolidatedOutput == nil {
 				break
 			}
 			p.issues = append(p.issues, Issue{RunID: p.run, Key: p.key(a.rel), Reason: layout, Detail: "findings were not recorded"})
@@ -323,38 +323,38 @@ func containsNUL(values ...string) bool {
 	return false
 }
 
-func (p *projection) findingDocument(a *attempt, all map[string]*attempt) (normalize.FindingDocument, []string, bool) {
-	m := a.extract
+func (p *projection) findingDocument(a *attempt, all map[string]*attempt) (findings.FindingDocument, []string, bool) {
+	m := a.normalization
 	folder := strings.TrimSuffix(a.rel, "/manifest.json")
 	in := m.Input.Source
 	key := p.key(in.Path)
-	native, reason := p.linked(key, in.SizeBytes, in.SHA256, normalize.NativeBodyLimitBytes)
+	native, reason := p.linked(key, in.SizeBytes, in.SHA256, findings.NativeBodyLimitBytes)
 	if reason != "" {
-		return normalize.FindingDocument{}, nil, false
+		return findings.FindingDocument{}, nil, false
 	}
 	inst := m.Instruction
 	instructionKey := p.key(folder + "/" + inst.Path)
-	if _, reason = p.linked(instructionKey, inst.SizeBytes, inst.SHA256, normalize.CallLogLimitBytes); reason != "" {
-		return normalize.FindingDocument{}, nil, false
+	if _, reason = p.linked(instructionKey, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes); reason != "" {
+		return findings.FindingDocument{}, nil, false
 	}
-	out := m.ExtractionOutput
+	out := m.NormalizationOutput
 	outputKey := p.key(folder + "/" + out.Path)
-	body, reason := p.linkedRecord(outputKey, out.SizeBytes, out.SHA256, normalize.OutputLimitBytes)
+	body, reason := p.linkedRecord(outputKey, out.SizeBytes, out.SHA256, findings.OutputLimitBytes)
 	if reason == "" {
-		reason = version(body, "version", extractionDocumentVersion(inst.Version))
+		reason = version(body, "version", normalizationDocumentVersion(inst.Version))
 		if reason != "" {
 			p.issue(outputKey, reason)
 		}
 	}
 	if reason != "" {
-		return normalize.FindingDocument{}, nil, false
+		return findings.FindingDocument{}, nil, false
 	}
 	matched := all[m.Input.ProviderAttempt.Path].provider
-	source := normalize.ProviderSource{Body: native, Provider: matched.Provider, ReviewerID: matched.ReviewerID, Model: matched.Model, Attempt: matched.ProviderAttemptID}
+	source := findings.ProviderSource{Body: native, Provider: matched.Provider, ReviewerID: matched.ReviewerID, Model: matched.Model, Attempt: matched.ProviderAttemptID}
 	doc, err := validateFindingDocument(source, body, inst.Version)
 	if err != nil {
 		p.issue(outputKey, invalid)
-		return normalize.FindingDocument{}, nil, false
+		return findings.FindingDocument{}, nil, false
 	}
 	return doc, []string{key, instructionKey, outputKey}, true
 }
@@ -365,7 +365,7 @@ func (p *projection) findings(step *row, g int64, id slot, a *attempt, all map[s
 		return
 	}
 	for _, item := range doc.Selections {
-		r := newChild(p, g, id, step, map[string]any{"selection_id": item.ID, "kind": item.Kind, "native_key": a.extract.Input.Source.Path,
+		r := newChild(p, g, id, step, map[string]any{"selection_id": item.ID, "kind": item.Kind, "native_key": a.normalization.Input.Source.Path,
 			"start_byte": item.Start, "end_byte": item.End})
 		r.mark(layout, "path line side")
 		r.text("path", item.Path)
@@ -379,8 +379,8 @@ func (p *projection) findings(step *row, g int64, id slot, a *attempt, all map[s
 }
 
 func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[string]*attempt) {
-	m := a.normalize
-	key := p.key(manifests.NormalizationWarningsPath(m.NormalizationAttemptID))
+	m := a.consolidate
+	key := p.key(manifests.ConsolidationWarningsPath(m.ConsolidationAttemptID))
 	if m.Warnings == nil {
 		return
 	}
@@ -395,27 +395,27 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 		return
 	}
 	w, err := manifests.DecodeFidelityWarnings(raw)
-	if err != nil || w.RunID != p.run || w.NormalizationAttemptID != m.NormalizationAttemptID || m.Input == nil {
+	if err != nil || w.RunID != p.run || w.ConsolidationAttemptID != m.ConsolidationAttemptID || m.Input == nil {
 		p.issue(key, invalid)
 		return
 	}
 	foundBy := map[string]string{}
 	var sources []string
-	// A historical grouping attempt's warnings follow its pinned instruction.
-	if inst := oldGroupingInstruction(m); inst != nil {
+	// A historical consolidation attempt's warnings follow its pinned instruction.
+	if inst := oldConsolidateInstruction(m); inst != nil {
 		instructionKey := p.key(strings.TrimSuffix(a.rel, "manifest.json") + inst.Path)
-		if _, reason := p.linked(instructionKey, inst.SizeBytes, inst.SHA256, normalize.CallLogLimitBytes); reason != "" {
+		if _, reason := p.linked(instructionKey, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes); reason != "" {
 			return
 		}
 		sources = append(sources, instructionKey)
 	}
 	if len(w.Warnings) > 0 {
 		for _, item := range m.Input.Providers {
-			if item.Extraction == nil {
+			if item.Normalization == nil {
 				continue
 			}
-			e := all[item.Extraction.Path]
-			if e == nil || e.reason != "" || e.extract == nil || e.extract.ExtractionOutput == nil {
+			e := all[item.Normalization.Path]
+			if e == nil || e.reason != "" || e.normalization == nil || e.normalization.NormalizationOutput == nil {
 				continue
 			}
 			doc, refs, ok := p.findingDocument(e, all)
@@ -425,7 +425,7 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 			sources = append(sources, refs...)
 			for _, selection := range doc.Selections {
 				if selection.Kind == "finding" {
-					foundBy[e.extract.ReviewerKey()+"-"+selection.ID] = e.extract.ReviewerKey()
+					foundBy[e.normalization.ReviewerKey()+"-"+selection.ID] = e.normalization.ReviewerKey()
 				}
 			}
 		}
@@ -437,14 +437,14 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 		p.issue(key, invalid)
 		return
 	}
-	extractions := map[string]manifests.NormalizationProviderInput{}
+	normalizations := map[string]manifests.ConsolidationProviderInput{}
 	for _, item := range m.Input.Providers {
-		if item.Extraction != nil {
-			extractions[item.ReviewerKey()] = item
+		if item.Normalization != nil {
+			normalizations[item.ReviewerKey()] = item
 		}
 	}
 	for i, item := range w.Warnings {
-		if finalize.ValidateWarningLinks(item, extractions, foundBy) != nil {
+		if publish.ValidateWarningLinks(item, normalizations, foundBy) != nil {
 			p.issue(key, invalid)
 			continue
 		}
@@ -471,18 +471,18 @@ func (p *projection) probeAttemptFiles(a *attempt) {
 	folder := strings.TrimSuffix(a.rel, "/manifest.json") + "/"
 	if a.provider != nil && a.provider.NativeOutput != nil {
 		file := a.provider.NativeOutput
-		probe(folder+file.Path, file.SizeBytes, file.SHA256, normalize.NativeBodyLimitBytes)
+		probe(folder+file.Path, file.SizeBytes, file.SHA256, findings.NativeBodyLimitBytes)
 	}
-	if a.extract != nil && a.extract.ExtractionOutput != nil {
-		out, inst := a.extract.ExtractionOutput, a.extract.Instruction
-		probe(folder+out.Path, out.SizeBytes, out.SHA256, normalize.OutputLimitBytes)
-		probe(folder+inst.Path, inst.SizeBytes, inst.SHA256, normalize.CallLogLimitBytes)
+	if a.normalization != nil && a.normalization.NormalizationOutput != nil {
+		out, inst := a.normalization.NormalizationOutput, a.normalization.Instruction
+		probe(folder+out.Path, out.SizeBytes, out.SHA256, findings.OutputLimitBytes)
+		probe(folder+inst.Path, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes)
 	}
-	if a.normalize != nil && a.normalize.Warnings != nil {
-		file := a.normalize.Warnings
+	if a.consolidate != nil && a.consolidate.Warnings != nil {
+		file := a.consolidate.Warnings
 		probe(folder+file.Path, file.SizeBytes, file.SHA256, manifests.MaxWarningsBytes)
-		if inst := oldGroupingInstruction(a.normalize); inst != nil {
-			probe(folder+inst.Path, inst.SizeBytes, inst.SHA256, normalize.CallLogLimitBytes)
+		if inst := oldConsolidateInstruction(a.consolidate); inst != nil {
+			probe(folder+inst.Path, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes)
 		}
 	}
 	if e, _, _ := evidenceFor(a); e != nil && strings.HasSuffix(e.Path, "/index.json") && e.SizeBytes > 0 {

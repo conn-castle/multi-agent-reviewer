@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 )
 
@@ -20,57 +20,57 @@ func commentLine(attempt string, findings ...string) string {
 	return `<!-- mar-review-comment n="` + attempt + `" f="` + strings.Join(findings, " ") + `" -->` + "\n"
 }
 
-// withStoredOutput replaces a published run's normalized output with review,
-// encoded as normalization stores it, and relinks the attempt manifest.
-func withStoredOutput(t *testing.T, store *memoryArtifacts, record postgres.Record, review normalize.Review) postgres.Record {
+// withStoredOutput replaces a published run's consolidated output with review,
+// encoded as consolidation stores it, and relinks the attempt manifest.
+func withStoredOutput(t *testing.T, store *memoryArtifacts, record postgres.Record, review findings.Review) postgres.Record {
 	t.Helper()
 	p := publishedRun{store: store}
-	run, attempt := record.Run.RunID, record.Run.NormalizationAttemptID
+	run, attempt := record.Run.RunID, record.Run.ConsolidationAttemptID
 	raw, err := json.MarshalIndent(review, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	size, sum := p.put(t, run, manifests.NormalizationOutputPath(attempt), append(raw, '\n'))
-	key, err := artifacts.RunKey(run, manifests.NormalizationAttemptPath(attempt))
+	size, sum := p.put(t, run, manifests.ConsolidationOutputPath(attempt), append(raw, '\n'))
+	key, err := artifacts.RunKey(run, manifests.ConsolidationAttemptPath(attempt))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var norm manifests.NormalizationAttempt
+	var norm manifests.ConsolidationAttempt
 	if err := json.Unmarshal(store.objects[key], &norm); err != nil {
 		t.Fatal(err)
 	}
-	norm.NormalizedOutput.SizeBytes, norm.NormalizedOutput.SHA256 = size, sum
+	norm.ConsolidatedOutput.SizeBytes, norm.ConsolidatedOutput.SHA256 = size, sum
 	encoded, err := json.Marshal(norm)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record.Attempts[0].ManifestSize, record.Attempts[0].ManifestSHA256 = p.put(t, run, manifests.NormalizationAttemptPath(attempt), encoded)
+	record.Attempts[0].ManifestSize, record.Attempts[0].ManifestSHA256 = p.put(t, run, manifests.ConsolidationAttemptPath(attempt), encoded)
 	return record
 }
 
 // A body that begins with its attempt's attribution line is read as the
 // renderer's shape after the line, and shown without it. A line naming another
-// attempt, or a finding the verified grouping evidence does not hold, is
+// attempt, or a finding the verified consolidation evidence does not hold, is
 // rejected as main rejects the reserved prefix.
 func TestReviewDetailReadsBodiesWithTheirAttributionLine(t *testing.T) {
 	const run = "aaaaaaaaaaaaaaaa"
 	attempt := "normattempt" + run[:5]
-	attributed := normalize.Review{OverallMarkdown: "2 findings.", Event: normalize.EventComment, InlineComments: []normalize.InlineComment{
+	attributed := findings.Review{OverallMarkdown: "2 findings.", Event: findings.EventComment, InlineComments: []findings.InlineComment{
 		{Body: commentLine(attempt, "codex-entry-1", "claude-entry-1") + "**Codex · gpt-5 (primary)** — Also found by Claude · sonnet\n\nExpire revoked sessions.", Path: "auth.go", Line: 3, Side: "RIGHT"},
 		{Body: commentLine(attempt, "claude-entry-2") + "**Claude · sonnet (primary)**\n\nLabel the logout button.", Path: "page.html", Line: 9, Side: "RIGHT"},
 	}}
-	plain := normalize.Review{OverallMarkdown: "2 findings.", Event: normalize.EventComment, InlineComments: []normalize.InlineComment{
+	plain := findings.Review{OverallMarkdown: "2 findings.", Event: findings.EventComment, InlineComments: []findings.InlineComment{
 		{Body: "Placeholder.", Path: "auth.go", Line: 3, Side: "RIGHT"},
 	}}
-	withBody := func(body string) normalize.Review {
+	withBody := func(body string) findings.Review {
 		review := plain
-		review.InlineComments = []normalize.InlineComment{{Body: body, Path: "auth.go", Line: 3, Side: "RIGHT"}}
+		review.InlineComments = []findings.InlineComment{{Body: body, Path: "auth.go", Line: 3, Side: "RIGHT"}}
 		return review
 	}
 	// raw returns the detail response for a run whose stored output is review
-	// and whose grouping evidence is groups; withoutEvidence leaves its
-	// grouping call log unreadable.
-	raw := func(t *testing.T, review normalize.Review, groups string, withoutEvidence bool) (int, string) {
+	// and whose consolidation evidence is groups; withoutEvidence leaves its
+	// consolidation call log unreadable.
+	raw := func(t *testing.T, review findings.Review, groups string, withoutEvidence bool) (int, string) {
 		t.Helper()
 		f, history, _, _, cookie, _ := reviewsFixture(t)
 		store := &memoryArtifacts{}
@@ -79,7 +79,7 @@ func TestReviewDetailReadsBodiesWithTheirAttributionLine(t *testing.T) {
 		response := f.request("GET", "/api/workspace/reviews/"+run, nil, cookie)
 		return response.Code, response.Body.String()
 	}
-	detail := func(t *testing.T, review normalize.Review, withoutEvidence bool) reviewDetail {
+	detail := func(t *testing.T, review findings.Review, withoutEvidence bool) reviewDetail {
 		t.Helper()
 		code, body := raw(t, review, twoGroups, withoutEvidence)
 		var value reviewDetail
@@ -119,7 +119,7 @@ func TestReviewDetailReadsBodiesWithTheirAttributionLine(t *testing.T) {
 		"another attempt's line without evidence": {commentLine("otherattempt0000", "codex-entry-1") + "Expire revoked sessions.", twoGroups, true},
 		"a finding the evidence does not hold":    {commentLine(attempt, "codex-entry-999") + "Expire revoked sessions.", twoGroups, false},
 		"one finding the evidence does not hold":  {commentLine(attempt, "codex-entry-1", "codex-entry-999") + "Expire revoked sessions.", twoGroups, false},
-		// Grouping made no call because extraction found nothing.
+		// Consolidation made no call because normalization found nothing.
 		"a finding when there were none": {commentLine(attempt, "codex-entry-1") + "Expire revoked sessions.", "", false},
 	} {
 		t.Run(name+" is rejected as the reserved prefix", func(t *testing.T) {
@@ -128,7 +128,7 @@ func TestReviewDetailReadsBodiesWithTheirAttributionLine(t *testing.T) {
 			}
 		})
 	}
-	// Without the grouping evidence the page holds no findings of the attempt,
+	// Without the consolidation evidence the page holds no findings of the attempt,
 	// so it checks the line's attempt and the IDs' form only.
 	t.Run("without evidence only the attempt is checked", func(t *testing.T) {
 		value := detail(t, withBody(commentLine(attempt, "codex-entry-999")+"Expire revoked sessions."), true)

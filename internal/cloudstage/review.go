@@ -26,13 +26,13 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	req, err := DecodeReview(raw)
 	phase(err)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
+		return Outcome{Status: StatusStageFailed}, err
 	}
 	ctx = telemetry.Reviewer(ctx, req.Provider, req.ReviewerKey(), req.ProviderAttemptID)
 	ctx, cancel := withStageTimeout(ctx, reviewer.DefaultTimeout)
 	defer cancel()
 	if req.Fixture && req.ProductOutcome == "launch_failed" {
-		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(reviewer.LaunchFailed)}
+		out := Outcome{Status: StatusStageFailed, Provider: req.Provider, Classification: string(reviewer.LaunchFailed)}
 		return out, failure.New("launch_failed fixture must not reach the review container")
 	}
 	phase = telemetry.StartStage(ctx, "load_artifact_store")
@@ -185,7 +185,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 
 func commitReview(ctx context.Context, host Host, store artifacts.Store, req ReviewRequest, started time.Time, manifest *stage.AttemptManifest, runErr error, inspected *reviewer.InspectedOutput) (Outcome, error) {
 	if err := reviewer.TerminateContainerNative(); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
+		return Outcome{Status: StatusStageFailed}, err
 	}
 
 	if manifest == nil {
@@ -273,7 +273,7 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 	}
 	slog.Log(ctx, level, "review_completion", attrs...)
 	if !stage.ManifestCommitted(committed) {
-		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: committed.Manifest.Classification}
+		out := Outcome{Status: StatusStageFailed, Provider: req.Provider, Classification: committed.Manifest.Classification}
 		if committed.Err != nil {
 			return out, committed.Err
 		}
@@ -284,6 +284,6 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 }
 
 func uncommittedReview(req ReviewRequest, host Host, class reviewer.Classification, message string) (Outcome, error) {
-	out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(class)}
+	out := Outcome{Status: StatusStageFailed, Provider: req.Provider, Classification: string(class)}
 	return out, reviewerClass(req.Provider, class, "launch", message)
 }

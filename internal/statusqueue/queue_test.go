@@ -318,12 +318,12 @@ func TestPoisonAndDirectEventsAreAcknowledgedWithoutEffects(t *testing.T) {
 		t.Fatal("poison caused report")
 	}
 }
-func TestFinalizationProbeCannotEnterReportingQueue(t *testing.T) {
+func TestPublicationProbeCannotEnterReportingQueue(t *testing.T) {
 	for _, kind := range []string{"workflow", "refresh"} {
 		t.Run(kind, func(t *testing.T) {
 			w, store, cb, calls := setup()
 			e := envelope()
-			e.Event.Finalization = &reviewstatus.FinalizationRetryProbe{}
+			e.Event.Publish = &reviewstatus.PublicationRetryProbe{}
 			if kind == "refresh" {
 				e.Kind = "refresh"
 				e.TaskToken = ""

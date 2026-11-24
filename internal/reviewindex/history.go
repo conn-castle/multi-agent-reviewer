@@ -83,14 +83,14 @@ func stateSlot(e recorder.ExecutionHistoryEvent, x *execution) (slot, string, cl
 		return slot{}, kind, cloudstage.ProviderWork{}
 	}
 	if kind == "normalize" {
-		return slot{strings.TrimSuffix(manifests.NormalizationAttemptPath(x.input.NormalizationAttemptID), "/manifest.json"), ordinal}, kind, cloudstage.ProviderWork{}
+		return slot{strings.TrimSuffix(manifests.ConsolidationAttemptPath(x.input.ConsolidationAttemptID), "/manifest.json"), ordinal}, kind, cloudstage.ProviderWork{}
 	}
 	for _, work := range x.input.Providers {
 		if e.Reviewer != work.ReviewerKey() {
 			continue
 		}
 		if kind == "extract" {
-			return slot{strings.TrimSuffix(manifests.ExtractionAttemptPath(work.ReviewerKey(), x.input.NormalizationAttemptID), "/manifest.json"), ordinal}, kind, work
+			return slot{strings.TrimSuffix(manifests.NormalizationAttemptPath(work.ReviewerKey(), x.input.ConsolidationAttemptID), "/manifest.json"), ordinal}, kind, work
 		}
 		if work.Provider == provider && !work.ReuseNative {
 			return slot{strings.TrimSuffix(manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID), "/manifest.json"), ordinal}, kind, work

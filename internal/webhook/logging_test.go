@@ -364,7 +364,7 @@ func TestInvalidSettingsDecisionNamesTheRejectedField(t *testing.T) {
 	h := testHandler(&fakeStarter{})
 	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	d := reviewsettings.Empty()
-	d.Defaults.Normalization.Model = ""
+	d.Defaults.Normalize.Model = ""
 	h.Settings = settingsStore{doc: d}
 	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
 	if err != nil || out.StatusCode != 503 {

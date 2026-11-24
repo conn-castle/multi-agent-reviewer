@@ -1,6 +1,6 @@
 // Command review-status is one Lambda image serving trusted functions selected
 // by MAR_HANDLER_MODE: "reconcile-launch" (provider launch reconciliation),
-// "admission", "extraction" (branch bookkeeping), "ecs-completion",
+// "admission", "extraction" (Normalize branch bookkeeping), "ecs-completion",
 // "ecs-stopped" and the GitHub Check reporter.
 package main
 
@@ -271,14 +271,14 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 			// This function has no GitHub credentials or Check permissions. Refuse
 			// mixed events before reading any execution or artifact state.
 			modes := 0
-			for _, active := range []bool{event.Extraction != nil, event.Normalization != nil, event.Finalization != nil} {
+			for _, active := range []bool{event.Normalization != nil, event.Consolidation != nil, event.Publish != nil} {
 				if active {
 					modes++
 				}
 			}
 			if modes != 1 || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "" {
 				slog.ErrorContext(ctx, "review_extraction_request_rejected", "handler_mode", "extraction", "classification", string(reviewer.InvalidRequest), "reason", "mixed_or_missing_extraction")
-				return reviewstatus.Result{}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "extraction handler accepts only an extraction report or aggregate retry probe"}
+				return reviewstatus.Result{}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "Normalize handler accepts only a Normalize report or an aggregate retry probe"}
 			}
 			return handler.handle(ctx, event)
 		}, nil

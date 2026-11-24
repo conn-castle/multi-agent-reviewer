@@ -16,8 +16,8 @@ export default function Home() {
           </h1>
           <p className="lead">
             Put Codex, Claude, Antigravity, Grok, and Muse to work on your pull
-            requests. Each reviews your code independently; MAR combines their
-            findings into one review in GitHub.
+            requests. Each reviews your code independently; MAR consolidates
+            their findings into one review in GitHub.
           </p>
           <div className="actions">
             <a className="button" href="/get-started">
@@ -122,7 +122,7 @@ export default function Home() {
             <div className="flow-symbol">
               <img src="/logo.svg" alt="" aria-hidden="true" />
             </div>
-            <h3>Combined findings</h3>
+            <h3>Consolidated findings</h3>
             <p>MAR groups overlapping findings and preserves their sources.</p>
           </li>
           <li className="flow-step">
@@ -271,8 +271,8 @@ export default function Home() {
             <p>
               An AWS account you can deploy into, access to your GitHub
               repositories, and your reviewer subscriptions. Codex is also
-              needed to combine findings, even when you choose other reviewers.
-              Installation happens in your browser.
+              needed to consolidate findings, even when you choose other
+              reviewers. Installation happens in your browser.
             </p>
           </details>
         </div>

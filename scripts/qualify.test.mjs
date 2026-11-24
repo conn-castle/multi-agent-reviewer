@@ -200,7 +200,7 @@ test('local qualification runs every script test file and the management browser
 // remaining part may run; test events report each package go test received.
 const partGo=`if [ "$1" = list ]; then
   shift
-  if [ "$1" = ./... ]; then set -- ./cmd/a ./internal/b ./internal/cloudstage ./internal/lifecycle ./internal/normalize ./internal/reviewer; fi
+  if [ "$1" = ./... ]; then set -- ./cmd/a ./internal/b ./internal/cloudstage ./internal/lifecycle ./internal/findings ./internal/reviewer; fi
   for p in "$@"; do printf 'm/%s\\n' "\${p#./}"; done
   exit 0
 fi
@@ -234,7 +234,7 @@ test('hosted parts run only their steps and together cover every local step and 
   const packages=part=>reports[part].report.steps.find(step=>step.name==='go').packages;
   assert.deepEqual(packages('native-cloudstage'),['m/internal/cloudstage']);
   assert.deepEqual(packages('native-reviewer'),['m/internal/reviewer']);
-  assert.deepEqual(packages('lifecycle-normalize'),['m/internal/lifecycle','m/internal/normalize']);
+  assert.deepEqual(packages('lifecycle-normalize'),['m/internal/findings','m/internal/lifecycle']);
   assert.deepEqual(packages('go'),['m/cmd/a','m/internal/b'],'every unnamed package must run in the remaining part');
   const {result,report}=combine(repo,partNames.map(part=>reports[part].file));
   assert.equal(result.status,0,result.stderr);

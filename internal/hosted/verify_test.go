@@ -14,8 +14,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -124,45 +124,45 @@ func commitInjected(t *testing.T, store *fixtureStore, started Started) {
 	}
 }
 
-func commitNormalization(t *testing.T, store *fixtureStore, started Started, outcome string, class reviewer.Classification) {
+func commitConsolidation(t *testing.T, store *fixtureStore, started Started, outcome string, class reviewer.Classification) {
 	t.Helper()
-	_, instructionVersion, _ := normalize.InstructionFor(normalize.OpGroup)
-	m := manifests.NormalizationAttempt{Agent: "codex",
-		SchemaVersion: manifests.NormalizationAttemptSchema, RunID: started.RunID, NormalizationAttemptID: started.NormalizationAttemptID,
+	_, instructionVersion, _ := findings.InstructionFor(findings.OpConsolidate)
+	m := manifests.ConsolidationAttempt{Agent: "codex",
+		SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: started.RunID, ConsolidationAttemptID: started.ConsolidationAttemptID,
 		Model: "fixture-model", Reasoning: "fixture-reasoning", Outcome: outcome, Classification: string(class),
 		StartedAt: "2026-09-22T00:00:00Z", CompletedAt: "2026-09-22T00:00:01Z", ElapsedMS: 1000,
 	}
 	if outcome == "success" {
-		input := &manifests.NormalizationInput{
+		input := &manifests.ConsolidationInput{
 			RunManifest: manifests.LinkedObject{Path: "run-manifest.json", SizeBytes: 10, SHA256: digest},
 			Diff:        manifests.LinkedObject{Path: "diff.patch", SizeBytes: 10, SHA256: digest},
 		}
 		for _, work := range started.Providers {
-			entry := manifests.NormalizationProviderInput{
+			entry := manifests.ConsolidationProviderInput{
 				ReviewerID: work.ReviewerID, Provider: work.Provider, ProviderAttemptID: work.ProviderAttemptID,
 				AttemptManifest: manifests.LinkedObject{Path: manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID), SizeBytes: 10, SHA256: digest},
 			}
 			if work.ProductOutcome == "success" {
 				entry.NativeOutput = &manifests.LinkedObject{Path: manifests.ProviderOutputPath(work.Provider, work.ProviderAttemptID), SizeBytes: 10, SHA256: digest}
-				entry.Extraction = &manifests.LinkedObject{Path: manifests.ExtractionAttemptPath(work.ReviewerKey(), started.NormalizationAttemptID), SizeBytes: 10, SHA256: digest}
+				entry.Normalization = &manifests.LinkedObject{Path: manifests.NormalizationAttemptPath(work.ReviewerKey(), started.ConsolidationAttemptID), SizeBytes: 10, SHA256: digest}
 			}
 			input.Providers = append(input.Providers, entry)
 		}
 		m.Input = input
 		m.Instruction = &manifests.VersionedObject{Path: "instruction", SizeBytes: 10, SHA256: digest, Version: instructionVersion}
-		m.OutputSchema = &manifests.VersionedObject{Path: normalize.SchemaObjectName, SizeBytes: 10, SHA256: digest, Version: normalize.SchemaVersion}
-		m.NormalizedOutput = &manifests.RetainedObject{Path: normalize.OutputFileName, SizeBytes: 10, SHA256: digest}
-		m.CallLog = &manifests.RetainedObject{Path: normalize.CallLogFileName, SizeBytes: 10, SHA256: digest}
-		m.Warnings = &manifests.RetainedObject{Path: manifests.NormalizationWarningsName, SizeBytes: 10, SHA256: digest}
+		m.OutputSchema = &manifests.VersionedObject{Path: findings.SchemaObjectName, SizeBytes: 10, SHA256: digest, Version: findings.SchemaVersion}
+		m.ConsolidatedOutput = &manifests.RetainedObject{Path: findings.OutputFileName, SizeBytes: 10, SHA256: digest}
+		m.CallLog = &manifests.RetainedObject{Path: findings.CallLogFileName, SizeBytes: 10, SHA256: digest}
+		m.Warnings = &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: 10, SHA256: digest}
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeNormalizationAttempt(raw); err != nil {
+	if _, err := manifests.DecodeConsolidationAttempt(raw); err != nil {
 		t.Fatalf("test manifest is invalid: %v", err)
 	}
-	key, err := artifacts.NormalizationKey(started.RunID, started.NormalizationAttemptID, "manifest.json")
+	key, err := artifacts.ConsolidationKey(started.RunID, started.ConsolidationAttemptID, "manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestVerifyFixtureAcceptsCommittedInjectedOutcomes(t *testing.T) {
 	started := startFixture(t, opts)
 	store := &fixtureStore{objects: map[string][]byte{}}
 	commitInjected(t, store, started)
-	commitNormalization(t, store, started, "success", reviewer.Success)
+	commitConsolidation(t, store, started, "success", reviewer.Success)
 	if err := VerifyFixture(context.Background(), store, started, succeeded(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -207,24 +207,24 @@ func TestVerifyFixtureAcceptsCommittedInjectedOutcomes(t *testing.T) {
 	started = startFixture(t, launch)
 	store = &fixtureStore{objects: map[string][]byte{}}
 	commitInjected(t, store, started)
-	commitNormalization(t, store, started, "success", reviewer.Success)
+	commitConsolidation(t, store, started, "success", reviewer.Success)
 	if err := VerifyFixture(context.Background(), store, started, succeeded(), launch); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// A successful execution is not a verdict: grouping commits a failed aggregate
-// and finalize still exits 0 when extraction or grouping breaks.
-func TestVerifyFixtureRejectsSucceededExecutionWithFailedNormalization(t *testing.T) {
+// A successful execution is not a verdict: consolidation commits a failed aggregate
+// and finalize still exits 0 when normalization or consolidation breaks.
+func TestVerifyFixtureRejectsSucceededExecutionWithFailedConsolidation(t *testing.T) {
 	started := startFixture(t, StartOptions{})
 	store := &fixtureStore{objects: map[string][]byte{}}
 	commitInjected(t, store, started)
-	commitNormalization(t, store, started, "failed", reviewer.InvalidOutput)
-	wantVerifyFailure(t, VerifyFixture(context.Background(), store, started, succeeded(), StartOptions{}), "fixture normalization failed")
+	commitConsolidation(t, store, started, "failed", reviewer.InvalidOutput)
+	wantVerifyFailure(t, VerifyFixture(context.Background(), store, started, succeeded(), StartOptions{}), "fixture consolidation failed")
 
 	store = &fixtureStore{objects: map[string][]byte{}}
 	commitInjected(t, store, started)
-	wantVerifyFailure(t, VerifyFixture(context.Background(), store, started, succeeded(), StartOptions{}), "fixture normalization manifest is missing")
+	wantVerifyFailure(t, VerifyFixture(context.Background(), store, started, succeeded(), StartOptions{}), "fixture consolidation manifest is missing")
 }
 
 func TestVerifyFixtureRejectsProviderOutcomeMismatch(t *testing.T) {
@@ -240,7 +240,7 @@ func TestVerifyFixtureRejectsProviderOutcomeMismatch(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			store := &fixtureStore{objects: map[string][]byte{}}
 			commitInjected(t, store, started)
-			commitNormalization(t, store, started, "success", reviewer.Success)
+			commitConsolidation(t, store, started, "success", reviewer.Success)
 			commitProvider(t, store, started, providerWork(t, started, test.provider), test.outcome, test.class)
 			wantVerifyFailure(t, VerifyFixture(context.Background(), store, started, succeeded(), StartOptions{}), "fixture provider outcome mismatch: "+test.provider)
 		})
@@ -254,7 +254,7 @@ func TestVerifyFixtureRequiresOrchestrationRecordedLaunchFailure(t *testing.T) {
 	started := startFixture(t, opts)
 	store := &fixtureStore{objects: map[string][]byte{}}
 	commitInjected(t, store, started)
-	commitNormalization(t, store, started, "success", reviewer.Success)
+	commitConsolidation(t, store, started, "success", reviewer.Success)
 	work := providerWork(t, started, reviewer.Antigravity)
 	container := providerManifest(started, work, "failed", reviewer.LaunchFailed)
 	container.RecordedBy, container.LaunchEvidence = "", nil
@@ -271,7 +271,7 @@ func TestVerifyFixtureDistinguishesMissingFromUnreadableManifest(t *testing.T) {
 	}
 	store := &fixtureStore{objects: map[string][]byte{}}
 	commitInjected(t, store, started)
-	commitNormalization(t, store, started, "success", reviewer.Success)
+	commitConsolidation(t, store, started, "success", reviewer.Success)
 	delete(store.objects, key)
 	wantVerifyFailure(t, VerifyFixture(context.Background(), store, started, succeeded(), StartOptions{}), "fixture provider manifest is missing: codex")
 
@@ -292,7 +292,7 @@ func TestVerifyFixtureRequiresSucceededExecution(t *testing.T) {
 	started := startFixture(t, StartOptions{})
 	store := &fixtureStore{objects: map[string][]byte{}}
 	commitInjected(t, store, started)
-	commitNormalization(t, store, started, "success", reviewer.Success)
+	commitConsolidation(t, store, started, "success", reviewer.Success)
 	for _, result := range []WaitResult{
 		{Status: string(types.ExecutionStatusFailed), Error: "finalizer_failed"},
 		unreconciled(),
@@ -302,7 +302,7 @@ func TestVerifyFixtureRequiresSucceededExecution(t *testing.T) {
 	}
 }
 
-func TestVerifyFixtureAllNativeFailuresNeedNoNormalization(t *testing.T) {
+func TestVerifyFixtureAllNativeFailuresNeedNoConsolidation(t *testing.T) {
 	started := startFixture(t, StartOptions{Providers: []string{reviewer.Claude}})
 	store := &fixtureStore{objects: map[string][]byte{}}
 	commitInjected(t, store, started)
@@ -319,7 +319,7 @@ func TestVerifyFixtureUnreconciledFailureProof(t *testing.T) {
 	if err := VerifyFixture(context.Background(), store, started, unreconciled(), opts); err != nil {
 		t.Fatal(err)
 	}
-	// The retired finalizer proof, success, and a Cause-only match never prove it.
+	// The retired Publish task proof, success, and a Cause-only match never prove it.
 	for _, result := range []WaitResult{
 		{Status: string(types.ExecutionStatusFailed), Error: "finalizer_failed"},
 		{Status: string(types.ExecutionStatusFailed), Error: "States.TaskFailed", Cause: "provider_reconciliation_failed"},
@@ -420,14 +420,14 @@ func TestVerifyFixtureRejectsInvalidInput(t *testing.T) {
 
 // liveStarted is a live execution's identity: no fixture outcomes are injected.
 func liveStarted() Started {
-	return Started{ARN: "arn:live", RunID: "abcdefghijklmnop", Bucket: fixtureBucket, NormalizationAttemptID: "normattempt00001",
+	return Started{ARN: "arn:live", RunID: "abcdefghijklmnop", Bucket: fixtureBucket, ConsolidationAttemptID: "normattempt00001",
 		Providers: []cloudstage.ProviderWork{
 			{Provider: reviewer.Codex, ReviewerID: reviewer.Codex, ProviderAttemptID: "codexattempt0001"},
 			{Provider: reviewer.Claude, ReviewerID: "claude-low", ProviderAttemptID: "claudeattempt001"},
 		}}
 }
 
-// PR 31 runs SUCCEEDED while the Codex review and grouping committed
+// PR 31 runs SUCCEEDED while the Codex review and consolidation committed
 // usage_limit failures and no review was published.
 func TestVerifyReviewReportsCommittedFailuresOfASucceededExecution(t *testing.T) {
 	started := liveStarted()
@@ -436,7 +436,7 @@ func TestVerifyReviewReportsCommittedFailuresOfASucceededExecution(t *testing.T)
 	codex.Failure = "codex exec-review: usage_limit: subscription usage limit was reached (exit code 1)"
 	storeProvider(t, store, started, started.Providers[0], codex)
 	commitProvider(t, store, started, started.Providers[1], "success", reviewer.Success)
-	commitNormalization(t, store, started, "failed", reviewer.UsageLimit)
+	commitConsolidation(t, store, started, "failed", reviewer.UsageLimit)
 	outcomes, err := VerifyReview(context.Background(), store, started)
 	if err != nil {
 		t.Fatal(err)
@@ -454,7 +454,7 @@ func TestVerifyReviewReportsCommittedFailuresOfASucceededExecution(t *testing.T)
 
 func TestVerifyReviewRequiresCommittedRecords(t *testing.T) {
 	started := liveStarted()
-	// Grouping is skipped when no reviewer succeeded; there is nothing to read.
+	// Consolidation is skipped when no reviewer succeeded; there is nothing to read.
 	store := &fixtureStore{objects: map[string][]byte{}}
 	for _, work := range started.Providers {
 		commitProvider(t, store, started, work, "failed", reviewer.NativeFailed)
@@ -462,10 +462,10 @@ func TestVerifyReviewRequiresCommittedRecords(t *testing.T) {
 	if outcomes, err := VerifyReview(context.Background(), store, started); err != nil || len(outcomes) != 2 || outcomes[0].Classification != "native_failed" {
 		t.Fatalf("outcomes=%+v err=%v", outcomes, err)
 	}
-	// A successful reviewer requires a committed normalization record.
+	// A successful reviewer requires a committed consolidation record.
 	commitProvider(t, store, started, started.Providers[1], "success", reviewer.Success)
 	_, err := VerifyReview(context.Background(), store, started)
-	wantVerifyFailure(t, err, "normalization manifest is missing")
+	wantVerifyFailure(t, err, "consolidation manifest is missing")
 	// A denied read is not reported as absence.
 	key, _ := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0001"))
 	store.denied = map[string]bool{key: true}
@@ -477,10 +477,10 @@ func TestVerifyReviewReportsACompleteReview(t *testing.T) {
 	started := liveStarted()
 	store := &fixtureStore{objects: map[string][]byte{}}
 	for i := range started.Providers {
-		started.Providers[i].ProductOutcome = "success" // links each extraction in the committed grouping input
+		started.Providers[i].ProductOutcome = "success" // links each normalization in the committed consolidation input
 		commitProvider(t, store, started, started.Providers[i], "success", reviewer.Success)
 	}
-	commitNormalization(t, store, started, "success", reviewer.Success)
+	commitConsolidation(t, store, started, "success", reviewer.Success)
 	outcomes, err := VerifyReview(context.Background(), store, started)
 	if err != nil || len(outcomes) != 3 || outcomes[2] != (ReviewOutcome{Component: "normalization", Classification: "success"}) {
 		t.Fatalf("outcomes=%+v err=%v", outcomes, err)

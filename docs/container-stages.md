@@ -1,27 +1,27 @@
 # Container stages
 
 The `cloud-stage` command runs one stage, then exits. It does not schedule the
-next stage. Run preparation once; reviews concurrently, each followed by its own
-extraction as soon as it ends; grouping (`normalize`) after every review and
-extraction finishes; and finalization last. Stage artifacts are immutable
+next stage. Prepare runs once. Review runs concurrently for the selected
+reviewers, and Normalize runs as each successful native review finishes.
+Consolidate waits for every branch, then Publish runs last. Stage artifacts are immutable
 S3 objects; containers need no shared checkout or output volume.
 
 ## Runtime requirements
 
-Build `trusted` for preparation/finalization and the corresponding provider
-runtime for reviews; extraction and grouping each use their selected agent's
+Build `trusted` for Prepare and Publish and the corresponding provider
+runtime for reviews; normalization and consolidation each use their selected agent's
 prepared provider runtime. `docker/Dockerfile` provider targets are payload-free
 bases. Installation, upgrades and local build drivers automatically acquire pinned
 tools with the shared Go assembler before these images run. The trusted target
 runs directly and contains GitHub CLI, not a model.
 
-The common runtime parent supplies Python 3 for extraction/grouping JSON
-processing and exact UTF-8 byte slicing in every provider image. Normalization
+The common runtime parent supplies Python 3 for Normalize and Consolidate JSON
+processing and exact UTF-8 byte slicing in every provider image. Normalize and Consolidate
 instructions and `reviewer findings --help` name this supported helper and show a byte-preserving submission.
 Other helpers such as jq, Node, Ruby and file are not part of this runtime
 contract.
 
-The stage parent runs as root. Review/normalization children run as UID/GID
+The stage parent runs as root. Review, Normalize, and Consolidate children run as UID/GID
 65532 with a restricted environment. These entrypoints cannot use the local
 `review-pr` driver's unprivileged-parent launch flags unchanged. They need
 CHOWN, DAC_OVERRIDE, FOWNER, SETUID, and SETGID capabilities to read mounted
@@ -33,34 +33,34 @@ Before launching a native child, the parent restores `/tmp` to sticky mode
 
 Review-pipeline containers need AWS S3 access and a region. Authentication uses
 SSM/EFS, not S3. Hosted identity comes from task roles; local parent credentials
-may use environment variables, never literal command arguments. Direct prepare/finalize containers
+may use environment variables, never literal command arguments. Direct Prepare and Publish containers
 receive `MAR_GITHUB_APP_ID`, `MAR_GITHUB_INSTALLATION_ID`, and
-`MAR_GITHUB_APP_PRIVATE_KEY`. Finalize receives `MAR_DATABASE_URL` or the
+`MAR_GITHUB_APP_PRIVATE_KEY`. Publish receives `MAR_DATABASE_URL` or the
 injected Aurora secret `MAR_DATABASE_SECRET`. When `MAR_DATABASE_SECRET` is
-used, the finalizer connects using `sslmode=verify-full` against the official
+used, the Publish task connects using `sslmode=verify-full` against the official
 Amazon RDS Global CA bundle pinned at `/etc/ssl/certs/rds-ca-bundle.pem` in
 the trusted container image. To upgrade this trust bundle, download the
 official `global-bundle.pem` from
 `https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`, compute
 its SHA256 digest, update the `ADD --checksum=sha256:...` directive in
 `docker/Dockerfile` (`trusted` target), and rebuild the trusted image.
-Fixture finalize does not receive GitHub App credentials. The parent does
+Fixture Publish does not receive GitHub App credentials. The parent does
 not pass these credentials to the native child.
 
-All reviewers and selected normalization/combination agents use native YOLO permissions, with no
+All reviewers and selected Normalize/Consolidate agents use native YOLO permissions, with no
 interactive approval or command-specific allowlist. The outer container, not
 the agent's approval UI, enforces isolation. Provider auth remains accessible
 to its own native child; trusted orchestration credentials are not forwarded
 to native environments. Fargate's task endpoint remains a residual authority
 risk: see [trust boundaries](architecture.md#trust-and-credentials). Native
-reviewer adapters invoke their tools directly; extraction/grouping require the
+reviewer adapters invoke their tools directly; Normalize and Consolidate require the
 checksum-pinned Agent Layer executable bundled in the images. Do not run the native
-`review`/`normalize` entrypoints directly on an unsandboxed development host.
+`review`, `extract`, or `normalize` entrypoints directly on an unsandboxed development host.
 
 Hosted Codex, Antigravity, Grok, and Muse review/auth tasks mount provider
-credentials from EFS at `/var/lib/mar/auth`. Extraction and grouping use the same
+credentials from EFS at `/var/lib/mar/auth`. Normalization and consolidation use the same
 mount when their selected agent is one of these providers. Hosted Claude review,
-extraction, and grouping tasks receive the subscription setup token from SSM
+normalization, and consolidation tasks receive the subscription setup token from SSM
 through `CLAUDE_CODE_OAUTH_TOKEN` and do not mount EFS. Auth uses provider-specific
 private candidate or shared
 credential layouts and publishes credentials after native login succeeds. The root-owned parent permits traversal by the native child.
@@ -110,22 +110,22 @@ Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
 `native_failed`, `uncommitted`, or `launch_failed`. The last value is hosted
 workflow control for a dedicated task definition with a nonexistent digest and
 never reaches the container request. `product_outcome` is rejected unless
-`fixture` is true. Fixture extract/normalize/finalize requests must set `fixture`.
-`skip_github` is allowed only on fixture normalize and finalize
+`fixture` is true. Fixture `extract`, `normalize`, and `finalize` requests must set `fixture`.
+`skip_github` is allowed only on fixture `normalize` and `finalize`
 requests, not on fixture review or `fixture-prepare`. Unknown fields remain
 rejected. Use the same run ID, bucket, and selected attempts across stages.
 Downstream requests may carry `repository` and `pull_number`, but these do not
 override verified S3 identity. Hosted native models and reasoning use the settings
-snapshot in the verified run manifest. Normalization and combination have
+snapshot in the verified run manifest. Normalize and Consolidate have
 independent agent/model/reasoning selections; absent stage fields preserve the
 older shared Codex selection.
 Legacy runs without a snapshot and credential-free fixtures use the documented
-low-cost development defaults. The extract request carries identities and an optional
+low-cost development defaults. The `extract` request carries identities and an optional
 scheduled-agent hint; the source, selected agent/model/reasoning, and paths come from verified S3
 artifacts. A routing or runtime agent mismatch fails before native work.
-`normalize` only groups committed extractions and never extracts. Fixture extraction and grouping
-replace only the model: they drive the real `reviewer findings` tool, extraction
-commit, grouping validation, and host renderer deterministically.
+The `normalize` command runs Consolidate over the committed Normalize results. Fixture Normalize and Consolidate tasks
+replace only the model: they drive the real `reviewer findings` tool, normalization
+commit, consolidation validation, and host renderer deterministically.
 
 Example review invocation, with `MAR_CLOUD_REQUEST` already set to the review
 request and AWS credentials already in the shell environment. `MAR_STAGE_AUTH_DIR`
@@ -147,13 +147,13 @@ docker run --rm --read-only --security-opt no-new-privileges \
 
 Once a valid stage command starts, stdout contains one JSON outcome. `recorded`
 means the stage committed its result, not necessarily that the model succeeded;
-check `classification`. Extraction's `recorded` covers both a verified
-extraction and a committed failed extraction manifest; its `noop` means the
-native review failed, so there is no source to extract. A manifest that could not
+check `classification`. Normalize's `recorded` covers both a verified
+normalization and a committed failed normalization manifest; its `noop` means the
+native review failed, so there is no source to normalize. A manifest that could not
 be committed exits nonzero, and the hosted workflow records the caught task
-failure as a failed extraction. Normalization's `noop` means all selected
+failure as a failed normalization. Consolidate's `noop` means all selected
 reviews failed, so there is nothing to group. When a successful review lacks a
-verified extraction, grouping commits a failed normalization instead of
+verified normalization, consolidation commits a failed consolidation instead of
 publishing without its findings. Preparation's `noop` with `duplicate_head`
 means another run already claimed that PR head. Preparation also writes
 `runs/<run_id>/preparation.json`; the hosted workflow reads its decision before
@@ -161,14 +161,14 @@ launching any reviewers. Infrastructure/uncommitted-handoff failures exit nonzer
 Invalid CLI usage also exits nonzero. Errors are written to stderr as JSON
 records without native output or credentials. A failed stage logs one ERROR
 `stage_failure` record and reports status `<stage>_failed` (for example
-`fixture-prepare_failed`; finalization reports `finalizer_failed`), carrying the MAR-authored message and, for
-preparation, fixture preparation, and finalization, the failing phase. A stage
+`fixture-prepare_failed`; publication reports `finalizer_failed`), carrying the MAR-authored message and, for
+preparation, fixture preparation, and publication, the failing phase. A stage
 that completed but could not store its own timing evidence still succeeds
 (exit 0) with `diagnostics_incomplete=true` and an ERROR
 `stage_timing_storage_failed` record; see
 [operational logs](review-evidence.md#operational-logs). Find numbered events
-under the private stage timing prefix. Native review, extraction, and
-grouping each have a 30-minute deadline. Preparation and fixture preparation
+under the private stage timing prefix. Native review, normalization, and
+consolidation each have a 30-minute deadline. Preparation and fixture preparation
 retain their 12-minute work deadline. Hosted preparation now invokes the
 existing trusted image through `/opt/mar/trusted-stage` in a non-VPC Lambda
 with 10 GiB scratch. Each invocation owns its GitHub token, Git/gh environment
@@ -178,22 +178,22 @@ upload selects the existing larger-scratch Fargate preparation task. Partial or
 ambiguous uploads, permission errors and application failures fail explicitly.
 Lambda invocation retries and every capacity-fallback attempt share the original
 900-second preparation envelope, capped by the original execution's one-hour
-limit. Finalization retains its 2-minute deadline and Fargate path.
+limit. Publication retains its 2-minute deadline and Fargate path.
 
 Hosted review tasks carry their owning Step Functions execution ARN in the ECS
 task group. Their `RUNNING` events refresh the existing serialized PR Check
-reporter during preparation, native review, extraction, grouping and
-finalization. The event supplies only the execution identity; the reporter
+reporter during preparation, native review, normalization, consolidation and
+publication. The event supplies only the execution identity; the reporter
 reloads current workflow history and committed artifacts, including for delayed
 or duplicate events. Authentication and standalone fixture executions are
 excluded. Preparation is shown only after successful admission and entry into
 its task, so a retained head alone cannot make a rejected run visible. Existing
 completion and failure reports remain in place.
 
-Finalization verifies S3 evidence, including every linked extraction and the
+Publish verifies S3 evidence, including every linked normalization and the
 fidelity warnings, records PostgreSQL history, and publishes at most one
-`COMMENT` GitHub review exactly as grouping rendered it. Retry it with the same request to reuse the publication.
-Missing completion or extraction manifests are errors, not successful empty
+`COMMENT` GitHub review exactly as Consolidate rendered it. Retry it with the same request to reuse the publication.
+Missing completion or normalization manifests are errors, not successful empty
 reviews. The sole
 automatic repair is an externally proven pre-start task failure; it never
 creates native output or native execution evidence.
@@ -211,12 +211,12 @@ consistent; an ECS inventory alone does not prove immediate Lambda
 quiescence. Browser updates pause admission and drain active work without
 force-stopping it. Local/container preparation keeps its existing entrypoint and paths.
 
-Hosted finalization runs `cloud-stage finalize` in the existing trusted ECS task.
+Hosted Publish runs `cloud-stage finalize` in the existing trusted ECS task.
 It verifies exact S3 artifacts, holds the PostgreSQL publication lock, checks
 accepted response and marker identities, and records immutable history in the
 same process that publishes the GitHub review. The workflow waits through
-`ecs:runTask.sync` with a five-minute task envelope; finalization work remains
-bounded to two minutes and the original execution deadline. Finalizer tasks use
+`ecs:runTask.sync` with a five-minute task envelope; publication work remains
+bounded to two minutes and the original execution deadline. Publish tasks use
 public IPv4 subnets for GitHub access and their own security group for private
 Aurora access. No NAT gateway or IPv6 egress route is needed.
 

@@ -61,10 +61,10 @@ unqualified.
 There is no license admission gate today.
 
 Recent merges also provide Lambda preparation with bounded Fargate fallback,
-early ECS completion, independent normalization and combination agent settings,
+early ECS completion, independent Normalize and Consolidate agent settings,
 automatic provider model catalogs and bounded diagnostic-write recovery. Reuse
 their current runtime, lifecycle and evidence paths rather than recreating them
-for browser installation. Normalization and combination each require their
+for browser installation. Normalize and Consolidate each require their
 selected provider's connection; Codex is the legacy/default choice, not a
 mandatory provider. Catalog refresh runs in customer AWS and must preserve
 saved settings and repository inheritance; discovery is not proof of allowance
@@ -243,7 +243,7 @@ Use existing code boundaries:
 | Endpoints and phased infrastructure | `infrastructure/lib/stack.ts`, `cmd/management/main.go` | Bootstrap-capable handlers and explicit resource ownership; identical URLs before/after completion and retry; no replacement of existing customer endpoints/storage/workflow identities |
 | GitHub setup and administrator binding | `internal/githubonboarding/`, `internal/management/config.go`, `internal/management/handler.go` | Freeze approved numeric administrator; bounded, one-time App exchange; wrong user/replay/race rejection; final callback addresses; GitHub permission verification |
 | Progress and recovery | Independent browser lifecycle and customer-owned durable storage | Customer AWS owns deployment progress after the browser closes; idempotent restart joins the intended release/attempt and retains App credentials and completed steps |
-| Reviewer and stage readiness | `internal/management/readiness.go`, `internal/reviewsettings/`, `internal/modelcatalog/` | Enabled reviewers plus selected normalizer/combiner providers; real catalog errors/staleness visible; preserve saved choices, overrides and inheritance |
+| Reviewer and stage readiness | `internal/management/readiness.go`, `internal/reviewsettings/`, `internal/modelcatalog/` | Enabled reviewers plus selected Normalize/Consolidate providers; real catalog errors/staleness visible; preserve saved choices, overrides and inheritance |
 
 The current endpoints belong to the full `MultiAgentReviewer` application;
 they are not an independent setup facade. The original management startup required
@@ -387,7 +387,7 @@ reviewer/stage workflow directly (`infrastructure/lib/stack.ts`, `RecoveryMode`)
 A licensing check only in admission or preparation would therefore miss Resume.
 Insert a narrowly authorized trusted license-control boundary after a genuine
 prepared run exists and before any agent work, and on every Resume before
-unfinished review, normalization or combination work. Establish the existing
+unfinished review, Normalize or Consolidate work. Establish the existing
 prepared run/recovery root before returning a recoverable licensing denial:
 today `internal/recovery/controller.go` requires that root. Test blocked Check
 → purchase/reconnect → Resume on the same logical review, without duplicate-head

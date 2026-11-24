@@ -138,7 +138,7 @@ func TestCompleteGivesUpAfter32ConflictsAsBusy(t *testing.T) {
 	raw, _ := json.Marshal(admitted)
 	api := &fakeAPI{items: map[string]string{"1/2/run/abcdefghijklmnop": string(raw), "1/2/state": `{"revision":1,"ordinal":1}`}, writeErr: &types.TransactionConflictException{Message: aws.String("PRIVATE_SDK_TEXT")}}
 	err := DynamoStore{API: api, Table: "mar-progress"}.Complete(context.Background(), 1, 2, admitted)
-	if api.transactCalls != 32 || err == nil || err.Error() != "review checkpoint remained busy; retry finalization" || !errors.Is(err, ErrBusy) {
+	if api.transactCalls != 32 || err == nil || err.Error() != "review checkpoint remained busy; retry Publish" || !errors.Is(err, ErrBusy) {
 		t.Fatalf("calls=%d err=%v", api.transactCalls, err)
 	}
 }

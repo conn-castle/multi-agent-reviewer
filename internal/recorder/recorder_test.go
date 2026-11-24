@@ -62,7 +62,7 @@ var testFamilies = map[string]uint8{
 func testInput() cloudstage.PrepareRequest {
 	return cloudstage.PrepareRequest{
 		RunID: runID, Repository: "acme/widget", PullNumber: 7, Bucket: testBucket,
-		NormalizationAttemptID: "ponmlkjihgfedcba",
+		ConsolidationAttemptID: "ponmlkjihgfedcba",
 		Providers:              []cloudstage.ProviderWork{{Provider: "grok", ProviderAttemptID: "aaaaaaaaaaaaaaaa"}},
 	}
 }

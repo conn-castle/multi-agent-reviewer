@@ -46,16 +46,16 @@ func oneRecord(t *testing.T, logs *bytes.Buffer, msg string) map[string]any {
 }
 
 func TestJoinDiagnosticsThroughReporter(t *testing.T) {
-	branch := func(i int, reconciliation, extraction string) string {
+	branch := func(i int, reconciliation, normalization string) string {
 		ids := [][2]string{{"codex", "codexattempt0001"}, {"claude", "claudeattempt001"}}
-		return `{"reviewer_id":"` + ids[i][0] + `","provider":"` + ids[i][0] + `","provider_attempt_id":"` + ids[i][1] + `","reconciliation":"` + reconciliation + `","extraction":"` + extraction + `"}`
+		return `{"reviewer_id":"` + ids[i][0] + `","provider":"` + ids[i][0] + `","provider_attempt_id":"` + ids[i][1] + `","reconciliation":"` + reconciliation + `","extraction":"` + normalization + `"}`
 	}
 	with := func(result, field, value string) string {
 		return strings.Replace(result, `"}`, `","`+field+`":"`+value+`"}`, 1)
 	}
 	reportFailed := with(branch(1, "recorded", "failed"), "extraction_report_error", "Lambda.ServiceException")
 	unreconciledTimeout := with(branch(1, "unreconciled", "skipped_native_failure"), "unreconciled_error", "States.Timeout")
-	// want holds reconciliation, extraction, invalid_reason, report error and
+	// want holds reconciliation, normalization, invalid_reason, report error and
 	// unreconciled error per instance.
 	for _, tc := range []struct {
 		name, decision, results string
@@ -63,8 +63,8 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 		errorLevel              bool
 	}{
 		{"complete", "passed", `[` + branch(0, "recorded", "recorded") + `,` + branch(1, "recorded", "skipped_native_failure") + `]`, [][5]string{{"recorded", "recorded"}, {"recorded", "skipped_native_failure"}}, false},
-		// A failed extraction stays an extraction outcome; the native branch was still reconciled.
-		{"extraction failed", "passed", `[` + branch(0, "recorded", "failed") + `,` + branch(1, "recorded", "recorded") + `]`, [][5]string{{"recorded", "failed"}, {"recorded", "recorded"}}, false},
+		// A failed normalization stays a normalization outcome; the native branch was still reconciled.
+		{"Normalize failed", "passed", `[` + branch(0, "recorded", "failed") + `,` + branch(1, "recorded", "recorded") + `]`, [][5]string{{"recorded", "failed"}, {"recorded", "recorded"}}, false},
 		{"blocked", "blocked", `[` + branch(0, "recorded", "recorded") + `,` + branch(1, "unreconciled", "skipped_native_failure") + `]`, [][5]string{{"recorded", "recorded"}, {"unreconciled", "skipped_native_failure"}}, true},
 		// The workflow names why the branch is unreconciled; only the error name survives.
 		{"unreconciled cause", "blocked", `[` + branch(0, "recorded", "recorded") + `,` + unreconciledTimeout + `]`, [][5]string{{"recorded", "recorded"}, {"unreconciled", "skipped_native_failure", "", "", "States.Timeout"}}, true},
@@ -107,15 +107,15 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 				Expected  int    `json:"expected_count"`
 				Received  int    `json:"received_count"`
 				Instances []struct {
-					Reconciliation     string `json:"reconciliation"`
-					ReportError        string `json:"extraction_report_error"`
-					UnreconciledError  string `json:"unreconciled_error"`
-					InvalidReason      string `json:"invalid_reason"`
-					Extraction         string `json:"extraction"`
-					Manifest           string `json:"manifest"`
-					ExtractionManifest string `json:"extraction_manifest"`
-					Attempt            string `json:"attempt_id"`
-					Reviewer           string `json:"reviewer_id"`
+					Reconciliation        string `json:"reconciliation"`
+					ReportError           string `json:"extraction_report_error"`
+					UnreconciledError     string `json:"unreconciled_error"`
+					InvalidReason         string `json:"invalid_reason"`
+					Normalization         string `json:"extraction"`
+					Manifest              string `json:"manifest"`
+					NormalizationManifest string `json:"extraction_manifest"`
+					Attempt               string `json:"attempt_id"`
+					Reviewer              string `json:"reviewer_id"`
 				} `json:"instances"`
 			}
 			check := func(got joinRecord, raw []byte) {
@@ -125,8 +125,8 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 				}
 				for i, want := range tc.want {
 					in := got.Instances[i]
-					if in.Reconciliation != want[0] || in.Extraction != want[1] || in.InvalidReason != want[2] || in.ReportError != want[3] || in.UnreconciledError != want[4] || !strings.Contains(in.Manifest, in.Attempt+"/manifest.json") ||
-						in.ExtractionManifest != "runs/"+runID+"/extraction/"+in.Reviewer+"/"+normID+"/manifest.json" {
+					if in.Reconciliation != want[0] || in.Normalization != want[1] || in.InvalidReason != want[2] || in.ReportError != want[3] || in.UnreconciledError != want[4] || !strings.Contains(in.Manifest, in.Attempt+"/manifest.json") ||
+						in.NormalizationManifest != "runs/"+runID+"/extraction/"+in.Reviewer+"/"+normID+"/manifest.json" {
 						t.Fatalf("wrong instance %d evidence: %s", i, raw)
 					}
 				}
@@ -385,7 +385,7 @@ func TestJoinDecisionLoggedWhenReportingStopsBeforeRetention(t *testing.T) {
 		}},
 		{"invalid_input", func(h *harness, _ *Event) { h.r.Bucket = "another-bucket" }},
 		{"combined_with_extraction", func(_ *harness, e *Event) {
-			e.Extraction = &ExtractionReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001"}
+			e.Normalization = &NormalizationReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001"}
 		}},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
@@ -451,7 +451,7 @@ func TestRetainedWorkflowHistoryNamesGateWithoutPayloads(t *testing.T) {
 		if err := json.Unmarshal(raw, &got); err != nil || got.Version != "workflow-timing.v2" || strings.Contains(string(raw), "PRIVATE_PAYLOAD") {
 			t.Fatalf("missing state names or leaked payload: %s", raw)
 		}
-		// Extraction launch, start and finish are attributed to their branch;
+		// Normalization launch, start and finish are attributed to their branch;
 		// the gate after the Map belongs to no branch.
 		for _, e := range got.Events {
 			want := ""
@@ -486,14 +486,14 @@ func TestFourReviewerJoinLogBudget(t *testing.T) {
 				})
 				results = append(results, BranchResult{
 					Provider: instance.Provider, ReviewerID: instance.ID, ProviderAttemptID: attempt,
-					Reconciliation: ReconciliationRecorded, Extraction: manifests.ExtractionRecorded,
+					Reconciliation: ReconciliationRecorded, Normalization: manifests.NormalizationRecorded,
 				})
 			}
 			decision := "passed"
 			if blocked {
 				decision = "blocked"
 				results[0].Reconciliation = "unreconciled"
-				results[0].Extraction = manifests.ExtractionSkippedNativeFailure
+				results[0].Normalization = manifests.NormalizationSkippedNativeFailure
 			}
 			input, err := json.Marshal(h.input)
 			if err != nil {

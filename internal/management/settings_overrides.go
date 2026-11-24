@@ -30,7 +30,7 @@ func parseBlockSettings(r *http.Request, doc reviewsettings.Document, v *setting
 	previous := map[string]reviewsettings.AgentSelection{}
 	for _, row := range v.Rows {
 		originals[row.ID] = row.Provider
-		if row.Synthesis {
+		if row.StageAgent {
 			previous[row.ID] = reviewsettings.AgentSelection{Agent: row.Provider, Selection: reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}}
 		}
 	}
@@ -100,9 +100,9 @@ func parseBlockSettings(r *http.Request, doc reviewsettings.Document, v *setting
 		if !inherited {
 			fields = reviewsettings.AgentSelectionOverride{Agent: &stage.Provider, Model: &stage.Model, Reasoning: &stage.Reasoning}
 			if stage.ID == "_normalization" {
-				o.NormalizationFields = &fields
+				o.NormalizeFields = &fields
 			} else {
-				o.CombinationFields = &fields
+				o.ConsolidateFields = &fields
 			}
 		}
 		v.Rows = append(v.Rows, stage)

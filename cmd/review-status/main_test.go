@@ -155,7 +155,7 @@ func TestNewHandlerDispatchesByMode(t *testing.T) {
 	}
 }
 
-func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
+func TestNormalizationHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 	logs := captureLogs(t)
 	objects := &objectStub{}
 	handler, err := testOperationHandler("extraction", env(map[string]string{
@@ -166,35 +166,35 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 	}
 	report := handler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))
 	arn := githubEnv["MAR_EXECUTION_PREFIX"] + "run"
-	branch := &reviewstatus.ExtractionReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001",
+	branch := &reviewstatus.NormalizationReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001",
 		TaskFailure: &reviewstatus.TaskFailure{Error: "States.TaskFailed", Cause: "invalid cause"},
-		RetryProbe:  &reviewstatus.ExtractionRetryProbe{ClusterARN: "cluster", TaskDefinitionARN: "task", Image: "image"}}
-	detail := reviewstatus.Event{ExecutionARN: arn, Extraction: branch}
+		RetryProbe:  &reviewstatus.NormalizationRetryProbe{ClusterARN: "cluster", TaskDefinitionARN: "task", Image: "image"}}
+	detail := reviewstatus.Event{ExecutionARN: arn, Normalization: branch}
 	detail.Detail.ExecutionARN = "PRIVATE_DETAIL_ARN"
 	events := []reviewstatus.Event{
 		{ExecutionARN: arn},
-		{ExecutionARN: arn, Extraction: branch, Failed: true},
-		{ExecutionARN: arn, Extraction: branch, ProviderBranch: &reviewstatus.BranchIdentity{}},
-		{ExecutionARN: arn, Extraction: branch, CheckAction: &reviewstatus.CheckActionRequest{}},
-		{ExecutionARN: arn, Extraction: branch, Join: &reviewstatus.JoinObservation{}},
-		{ExecutionARN: arn, Extraction: branch, WorkflowFailure: &reviewstatus.WorkflowFailure{}},
-		{ExecutionARN: arn, Extraction: branch, FixtureJoin: true},
+		{ExecutionARN: arn, Normalization: branch, Failed: true},
+		{ExecutionARN: arn, Normalization: branch, ProviderBranch: &reviewstatus.BranchIdentity{}},
+		{ExecutionARN: arn, Normalization: branch, CheckAction: &reviewstatus.CheckActionRequest{}},
+		{ExecutionARN: arn, Normalization: branch, Join: &reviewstatus.JoinObservation{}},
+		{ExecutionARN: arn, Normalization: branch, WorkflowFailure: &reviewstatus.WorkflowFailure{}},
+		{ExecutionARN: arn, Normalization: branch, FixtureJoin: true},
 		detail,
 	}
-	normalization := &reviewstatus.NormalizationRetryProbe{TaskFailure: branch.TaskFailure, Task: *branch.RetryProbe}
+	consolidation := &reviewstatus.ConsolidationRetryProbe{TaskFailure: branch.TaskFailure, Task: *branch.RetryProbe}
 	mixedEvents := events[1:]
 	for _, event := range mixedEvents {
-		event.Extraction = nil
-		event.Normalization = normalization
+		event.Normalization = nil
+		event.Consolidation = consolidation
 		events = append(events, event)
 	}
-	finalization := &reviewstatus.FinalizationRetryProbe{TaskFailure: branch.TaskFailure, Task: *branch.RetryProbe}
+	publication := &reviewstatus.PublicationRetryProbe{TaskFailure: branch.TaskFailure, Task: *branch.RetryProbe}
 	for _, event := range mixedEvents {
-		event.Extraction = nil
-		event.Finalization = finalization
+		event.Normalization = nil
+		event.Publish = publication
 		events = append(events, event)
 	}
-	events = append(events, reviewstatus.Event{ExecutionARN: arn, Extraction: branch, Normalization: normalization}, reviewstatus.Event{ExecutionARN: arn, Extraction: branch, Finalization: finalization}, reviewstatus.Event{ExecutionARN: arn, Normalization: normalization, Finalization: finalization})
+	events = append(events, reviewstatus.Event{ExecutionARN: arn, Normalization: branch, Consolidation: consolidation}, reviewstatus.Event{ExecutionARN: arn, Normalization: branch, Publish: publication}, reviewstatus.Event{ExecutionARN: arn, Consolidation: consolidation, Publish: publication})
 	for _, event := range events {
 		ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "extraction-rejection-request"})
 		if _, err := logctxtest.Invoke(t, ctx, invocation("extraction", report, aws.Config{}, ""), event); invokeError(t, err).Type != "ReportFailed.invalid_request" {
@@ -216,18 +216,18 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Extraction: branch})
-	if err != nil || result.ExtractionRetry == nil || *result.ExtractionRetry || result.Branch != nil {
+	result, err := probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Normalization: branch})
+	if err != nil || result.NormalizationRetry == nil || *result.NormalizationRetry || result.Branch != nil {
 		t.Fatalf("retry probe result = %+v, %v", result, err)
 	}
-	result, err = probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Normalization: normalization})
-	if err != nil || result.NormalizationRetry == nil || *result.NormalizationRetry || result.Branch != nil {
+	result, err = probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Consolidation: consolidation})
+	if err != nil || result.ConsolidationRetry == nil || *result.ConsolidationRetry || result.Branch != nil {
 		t.Fatalf("normalization probe = %+v, %v", result, err)
 	}
 
-	result, err = probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Finalization: finalization})
-	if err != nil || result.FinalizationRetry == nil || *result.FinalizationRetry || result.Branch != nil {
-		t.Fatalf("finalization probe = %+v, %v", result, err)
+	result, err = probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Publish: publication})
+	if err != nil || result.PublicationRetry == nil || *result.PublicationRetry || result.Branch != nil {
+		t.Fatalf("Publish probe = %+v, %v", result, err)
 	}
 }
 
@@ -434,7 +434,7 @@ func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 	}
 }
 
-func TestExtractionFailureLogNamesBranchAndTask(t *testing.T) {
+func TestNormalizationFailureLogNamesBranchAndTask(t *testing.T) {
 	logs := captureLogs(t)
 	objects := &queuedReportStore{objectStub{bodies: map[string][]byte{}}}
 	input := strings.Replace(reportInput(t), `"provider":"codex"`, `"reviewer_id":"codex-security","provider":"codex"`, 1)
@@ -446,12 +446,12 @@ func TestExtractionFailureLogNamesBranchAndTask(t *testing.T) {
 	}
 	report := handler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))
 	arn := githubEnv["MAR_EXECUTION_PREFIX"] + "run"
-	event := reviewstatus.Event{ExecutionARN: arn, Extraction: &reviewstatus.ExtractionReport{
+	event := reviewstatus.Event{ExecutionARN: arn, Normalization: &reviewstatus.NormalizationReport{
 		ReviewerID: "codex-security", Provider: "codex", ProviderAttemptID: "codexattempt0001",
 		TaskFailure: &reviewstatus.TaskFailure{Error: "States.TaskFailed", Cause: fmt.Sprintf(`{"TaskArn":%q,"Detail":"PRIVATE_CAUSE_TEXT"}`, logbudget.TaskARN)},
 	}}
 	if _, err := logctxtest.Invoke(t, context.Background(), invocation("extraction", report, aws.Config{}, ""), event); err == nil {
-		t.Fatal("extraction status unexpectedly succeeded")
+		t.Fatal("Normalize status unexpectedly succeeded")
 	}
 	var got []map[string]any
 	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
@@ -467,7 +467,7 @@ func TestExtractionFailureLogNamesBranchAndTask(t *testing.T) {
 		branch[0]["task_failure"] != true || branch[0]["failure_recorded"] == nil ||
 		update[0]["execution_arn"] != arn || update[0]["failure"] != "extraction s3-download: artifact_transfer_failed: run manifest could not be verified" ||
 		strings.Contains(logs.String(), "PRIVATE_CAUSE_TEXT") {
-		t.Fatalf("unusable extraction failure records: %s", logs)
+		t.Fatalf("unusable Normalize failure records: %s", logs)
 	}
 }
 
@@ -550,7 +550,7 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 	for k, v := range githubEnv {
 		values[k] = v
 	}
-	input, err := json.Marshal(cloudstage.PrepareRequest{RunID: "testrun000000001", Repository: "acme/widget", PullNumber: 7, Bucket: testBucket, NormalizationAttemptID: "testnorm00000001",
+	input, err := json.Marshal(cloudstage.PrepareRequest{RunID: "testrun000000001", Repository: "acme/widget", PullNumber: 7, Bucket: testBucket, ConsolidationAttemptID: "testnorm00000001",
 		Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -604,7 +604,7 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 // reportInput is a valid review execution input in the test bucket.
 func reportInput(t *testing.T) string {
 	t.Helper()
-	input, err := json.Marshal(cloudstage.PrepareRequest{RunID: "testrun000000001", Repository: "acme/widget", PullNumber: 7, Bucket: testBucket, NormalizationAttemptID: "testnorm00000001",
+	input, err := json.Marshal(cloudstage.PrepareRequest{RunID: "testrun000000001", Repository: "acme/widget", PullNumber: 7, Bucket: testBucket, ConsolidationAttemptID: "testnorm00000001",
 		Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -626,7 +626,7 @@ func TestReporterKeepsADeadlineReserve(t *testing.T) {
 		report: func(ctx context.Context, _ reviewstatus.Event) (reviewstatus.Result, error) {
 			calls++
 			workDeadline, _ = ctx.Deadline()
-			return reviewstatus.Result{RunID: "testrun000000001"}, &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "extraction record could not be read from storage"}
+			return reviewstatus.Result{RunID: "testrun000000001"}, &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "normalization record could not be read from storage"}
 		},
 	}
 	_, err := r.handle(ctx, reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"})
@@ -1035,7 +1035,7 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 		logbudgettest.Check(t, c.unit, logs.Bytes())
 	}
 
-	// Preparation and finalization tasks reach the same writer log-only: no
+	// Preparation and publication tasks reach the same writer log-only: no
 	// receipt is stored. An ordinary stop writes nothing; the workflow-ended
 	// cleanup's stop writes a kill record that also names the family.
 	receipts := len(store.bodies)
@@ -1073,12 +1073,12 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 		connectionGroup = "arn:aws:states:us-east-1:123456789012:execution:CodexConnectionA0BDCA1D-CoNnEcT:connection-31"
 		catalogGroup    = "arn:aws:states:us-east-1:123456789012:execution:ModelCatalogMachine1E2D3C4B-CaTaLoG:catalog-31"
 		// Longer than Token's 128 characters, as a long stack name makes it.
-		stackGroup     = "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer-Installation-With-A-Long-Stack-Name/a10ca680-74aa-11ed-afa5-12a876543210"
-		prepareFamily  = "MultiAgentReviewerPrepareTask07F4C9F1"
-		finalizeFamily = "MultiAgentReviewerFinalizeTaskC1F747AA"
-		authFamily     = "MultiAgentReviewerCodexAuthTaskB8995914"
-		directGroup    = "family:" + authFamily
-		sqlFamily      = "multi-agent-reviewer-lifecycle-sql"
+		stackGroup    = "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer-Installation-With-A-Long-Stack-Name/a10ca680-74aa-11ed-afa5-12a876543210"
+		prepareFamily = "MultiAgentReviewerPrepareTask07F4C9F1"
+		publishFamily = "MultiAgentReviewerFinalizeTaskC1F747AA"
+		authFamily    = "MultiAgentReviewerCodexAuthTaskB8995914"
+		directGroup   = "family:" + authFamily
+		sqlFamily     = "multi-agent-reviewer-lifecycle-sql"
 	)
 	settings := map[string]string{
 		"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["sha256:pinned"],"definitions":[{"name":"review:25","stage":"review","image":0}]}`,
@@ -1139,8 +1139,8 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 		{name: "live preparation", family: prepareFamily, group: reviewGroup},
 		{name: "canary preparation", family: prepareFamily, group: canaryGroup},
 		{name: "fixture preparation", family: "MultiAgentReviewerFixturePrepareTaskE83DB92B", group: fixtureGroup},
-		{name: "live finalization", family: finalizeFamily, group: reviewGroup, reason: "MAR: workflow review-31 has ended", level: "WARN", stoppedReason: "workflow_ended"},
-		{name: "canary finalization", family: finalizeFamily, group: canaryGroup},
+		{name: "live Publish", family: publishFamily, group: reviewGroup, reason: "MAR: workflow review-31 has ended", level: "WARN", stoppedReason: "workflow_ended"},
+		{name: "canary Publish", family: publishFamily, group: canaryGroup},
 		{name: "fixture finalization", family: "MultiAgentReviewerFixtureFinalizeTaskCD0CA361", group: fixtureGroup},
 		{name: "fixture launch-failure task that started", family: "MultiAgentReviewerFixtureLaunchFailedTask1E917135", group: fixtureGroup},
 		{name: "browser sign-in", family: authFamily, group: connectionGroup, reason: "hosted authentication aborted"},
@@ -1202,7 +1202,7 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 		{"normalize", reviewGroup, "MAR: workflow review-31 has ended", true},
 		{"fixture-normalize", fixtureGroup, "MAR: workflow fixture-31 has ended", true},
 		{prepareFamily, reviewGroup, "MAR: workflow review-31 has ended", false},
-		{finalizeFamily, reviewGroup, "MAR: workflow review-31 has ended", false},
+		{publishFamily, reviewGroup, "MAR: workflow review-31 has ended", false},
 		{"MultiAgentReviewerFixturePrepareTaskE83DB92B", fixtureGroup, "MAR: workflow fixture-31 has ended", false},
 		{"MultiAgentReviewerFixtureFinalizeTaskCD0CA361", fixtureGroup, "MAR: workflow fixture-31 has ended", false},
 		{"MultiAgentReviewerFixtureLaunchFailedTask1E917135", fixtureGroup, "MAR: workflow fixture-31 has ended", false},

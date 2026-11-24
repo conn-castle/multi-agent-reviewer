@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -402,14 +402,14 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 				}
 			}
 			source := providerSource(prepare.Manifest{}, LoadedProviderAttempt{Provider: reviewer.Muse, Manifest: m})
-			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewDispatch(reviewer.Config{}), normalize.PipelineWork{Agent: "codex", WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
+			grouped, err := findings.RunConsolidate(context.Background(), findings.NewDispatch(reviewer.Config{}), findings.PipelineWork{Agent: "codex", WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []findings.ProviderSource{
 				{Provider: reviewer.Claude, Model: "opus", Classification: "success", Body: []byte("No findings.")}, source,
 			}, nil)
 			if err != nil || grouped.Final == nil {
-				t.Fatalf("host grouping: %v", err)
+				t.Fatalf("host Consolidate: %v", err)
 			}
 			summary := grouped.Final.Review.OverallMarkdown
-			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "Muse · test-model unavailable: ") || !strings.Contains(summary, normalize.LiteralMarkdown(m.Failure)) {
+			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "Muse · test-model unavailable: ") || !strings.Contains(summary, findings.LiteralMarkdown(m.Failure)) {
 				t.Fatalf("summary lost partial availability or cause: %s", summary)
 			}
 			if tc.class == reviewer.UsageLimit && (!strings.Contains(summary, "wait for the provider allowance to reset") || !strings.Contains(summary, "this review will not retry automatically")) {

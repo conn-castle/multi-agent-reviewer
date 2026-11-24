@@ -15,9 +15,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewindex"
@@ -93,7 +93,7 @@ func TestUnfinishedAttemptWaitsForEndRecord(t *testing.T) {
 	m := prepareRun(t, s, i, true)
 	p := i.Providers[0]
 	provider(t, s, i, p, m, false)
-	extract(t, s, i, p)
+	normalizeFixture(t, s, i, p)
 	r := runLoad(t, url, s, false)
 	if len(r.Issues) != 1 || r.Issues[0].Key != recorder.ExecutionEndKey(i.RunID, 0, 0) || r.Issues[0].Reason != "missing_object" {
 		t.Fatalf("expected only pending end evidence: %v", r.Issues)
@@ -126,7 +126,7 @@ func TestOmittedFactsStayUnknownOrUseMeasuredBounds(t *testing.T) {
 	fullStop(t, s, taskARN(61), w.arn())
 
 	j := completeRun(t, s)
-	warnings := runKey(j.RunID, manifests.NormalizationWarningsPath(j.NormalizationAttemptID))
+	warnings := runKey(j.RunID, manifests.ConsolidationWarningsPath(j.ConsolidationAttemptID))
 	doc := stored[map[string]json.RawMessage](t, s, warnings)
 	var leaves []map[string]json.RawMessage
 	if err := json.Unmarshal(doc["warnings"], &leaves); err != nil {
@@ -135,18 +135,18 @@ func TestOmittedFactsStayUnknownOrUseMeasuredBounds(t *testing.T) {
 	delete(leaves[0], "selected")
 	doc["warnings"] = encode(t, leaves)
 	size, sum := artifacts.HashBytes(replaceStored(t, s, warnings, doc))
-	normKey := runKey(j.RunID, manifests.NormalizationAttemptPath(j.NormalizationAttemptID))
-	n := stored[manifests.NormalizationAttempt](t, s, normKey)
+	normKey := runKey(j.RunID, manifests.ConsolidationAttemptPath(j.ConsolidationAttemptID))
+	n := stored[manifests.ConsolidationAttempt](t, s, normKey)
 	n.Warnings.SizeBytes, n.Warnings.SHA256 = size, sum
-	raw, err := stage.EncodeNormalization(n)
+	raw, err := stage.EncodeConsolidation(n)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(s.path(normKey), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	request := cloudstage.NormalizeRequest{RunID: j.RunID, Bucket: testBucket, Repository: j.Repository, PullNumber: j.PullNumber,
-		NormalizationAttemptID: j.NormalizationAttemptID, Providers: j.Providers}
+	request := cloudstage.ConsolidateRequest{RunID: j.RunID, Bucket: testBucket, Repository: j.Repository, PullNumber: j.PullNumber,
+		ConsolidationAttemptID: j.ConsolidationAttemptID, Providers: j.Providers}
 	replaceCallback(t, s, j.RunID, taskARN(30), callDigest(t, s, "normalize", request))
 
 	r := runLoad(t, url, s, false)
@@ -183,9 +183,9 @@ func TestCallbackWithWrongDigestWithholdsAttemptFactsAndChildren(t *testing.T) {
 	}
 	r := runLoad(t, url, s, false)
 	for _, p := range i.Providers {
-		hasIssue(t, r, runKey(i.RunID, manifests.ExtractionAttemptPath(p.ReviewerKey(), i.NormalizationAttemptID)), "hash_mismatch")
+		hasIssue(t, r, runKey(i.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)), "hash_mismatch")
 	}
-	hasIssue(t, r, runKey(i.RunID, manifests.NormalizationAttemptPath(i.NormalizationAttemptID)), "hash_mismatch")
+	hasIssue(t, r, runKey(i.RunID, manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)), "hash_mismatch")
 	get(t, c, 3, `SELECT count(*) FROM mar_index.steps WHERE kind IN ('extract','normalize')
 		AND task_arn IS NOT NULL AND outcome IS NULL AND unavailable->>'outcome'='hash_mismatch'`)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.findings`)
@@ -246,7 +246,7 @@ func TestConflictingEndsAndStopFacts(t *testing.T) {
 }
 
 // Whether an attempt's recorded model matches the run's settings is the
-// finalizer's publish gate, not a condition for indexing.
+// Publish task's publish gate, not a condition for indexing.
 func TestRecordedModelOutsideSettingsIsIndexed(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
@@ -254,11 +254,11 @@ func TestRecordedModelOutsideSettingsIsIndexed(t *testing.T) {
 	if i.Settings == nil {
 		t.Fatal("configured run must store settings")
 	}
-	normRel := manifests.NormalizationAttemptPath(i.NormalizationAttemptID)
+	normRel := manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)
 	normKey := runKey(i.RunID, normRel)
-	n := stored[manifests.NormalizationAttempt](t, s, normKey)
+	n := stored[manifests.ConsolidationAttempt](t, s, normKey)
 	n.Model = "unselected-model"
-	raw, err := stage.EncodeNormalization(n)
+	raw, err := stage.EncodeConsolidation(n)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +390,7 @@ func recoveryInput(t *testing.T, base hosted.ExecutionInput) hosted.ExecutionInp
 	t.Helper()
 	next := base
 	next.Providers = slices.Clone(base.Providers)
-	next.NormalizationAttemptID = "newnormalization"
+	next.ConsolidationAttemptID = "newnormalization"
 	next.StoredInputPath = cloudstage.RecoveryInputPath(1)
 	size, sum := artifacts.HashBytes(encode(t, base))
 	next.Recovery = &cloudstage.RecoveryReference{RequestedBy: 21, Generation: 1,
@@ -427,23 +427,23 @@ func TestCorruptReceiptExplainsMissingStopFacts(t *testing.T) {
 		AND unavailable->>'stop_code'='invalid_record' AND unavailable->>'task_definition_arn'='invalid_record'`, task)
 }
 
-func TestExtractionOutputUsesFinalizerLimit(t *testing.T) {
+func TestNormalizationOutputUsesPublishStageLimit(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := completeRun(t, s)
 	p := i.Providers[0]
-	extRel := manifests.ExtractionAttemptPath(p.ReviewerKey(), i.NormalizationAttemptID)
+	extRel := manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)
 	extKey := runKey(i.RunID, extRel)
-	outKey := runKey(i.RunID, strings.TrimSuffix(extRel, "manifest.json")+manifests.ExtractionOutputName)
+	outKey := runKey(i.RunID, strings.TrimSuffix(extRel, "manifest.json")+manifests.NormalizationOutputName)
 	// Trailing whitespace keeps the document valid while exceeding the limit.
-	body := append(storedBytes(t, s, outKey), bytes.Repeat([]byte(" "), normalize.OutputLimitBytes)...)
+	body := append(storedBytes(t, s, outKey), bytes.Repeat([]byte(" "), findings.OutputLimitBytes)...)
 	if err := os.WriteFile(s.path(outKey), body, 0600); err != nil {
 		t.Fatal(err)
 	}
 	size, sum := artifacts.HashBytes(body)
 	e := stored[map[string]json.RawMessage](t, s, extKey)
-	e["extraction_output"] = encode(t, manifests.RetainedObject{Path: manifests.ExtractionOutputName, SizeBytes: size, SHA256: sum})
-	if _, err := manifests.DecodeExtractionAttempt(replaceStored(t, s, extKey, e)); err != nil {
+	e["extraction_output"] = encode(t, manifests.RetainedObject{Path: manifests.NormalizationOutputName, SizeBytes: size, SHA256: sum})
+	if _, err := manifests.DecodeNormalizationAttempt(replaceStored(t, s, extKey, e)); err != nil {
 		t.Fatal(err)
 	}
 	identity := func(rel string) manifests.ObjectIdentity {
@@ -492,35 +492,35 @@ func TestLaterEndFillsEarlierEventFacts(t *testing.T) {
 	get(t, c, true, `SELECT ended_at IS NOT NULL AND elapsed_ms IS NOT NULL FROM mar_index.timing WHERE timing_key=$1`, fmt.Sprintf("workflow/%d", scheduled))
 }
 
-func TestSkippedExtractionAfterProviderFailureIsNotMissing(t *testing.T) {
+func TestSkippedNormalizationAfterProviderFailureIsNotMissing(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
 	m := prepareRun(t, s, i, true)
 	p := i.Providers[0]
 	providerWith(t, s, i, p, m, false, false, nil)
-	x := cloudstage.ExtractRequest{RunID: i.RunID, Bucket: testBucket, ReviewerID: p.ReviewerKey(), Provider: p.Provider,
-		ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: i.NormalizationAttemptID, Fixture: true}
-	if out, err := cloudstage.Extract(t.Context(), encode(t, x), host(t, s)); err != nil || out.Status != cloudstage.StatusNoop {
-		t.Fatalf("provider failure should skip extraction: %+v %v", out, err)
+	x := cloudstage.NormalizeRequest{RunID: i.RunID, Bucket: testBucket, ReviewerID: p.ReviewerKey(), Provider: p.Provider,
+		ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: i.ConsolidationAttemptID, Fixture: true}
+	if out, err := cloudstage.Normalize(t.Context(), encode(t, x), host(t, s)); err != nil || out.Status != cloudstage.StatusNoop {
+		t.Fatalf("provider failure should skip Normalize: %+v %v", out, err)
 	}
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	call := cloudstage.ReviewRequest{RunID: i.RunID, Bucket: testBucket, Provider: p.Provider, ReviewerID: p.ReviewerKey(), ProviderAttemptID: p.ProviderAttemptID}
-	reviewTask, extractTask := taskARN(65), taskARN(66)
+	reviewTask, normalizeTask := taskARN(65), taskARN(66)
 	_, reviewed := w.task("GrokReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), reviewTask, callDigest(t, s, "review", call), "review", "")
-	_, done := w.task("Extract", reviewed, extractTask, callDigest(t, s, "extract", x), "extract", "")
+	_, done := w.task("Extract", reviewed, normalizeTask, callDigest(t, s, "extract", x), "extract", "")
 	w.end(t, s, i, types.ExecutionStatusSucceeded, done)
 	fullStop(t, s, reviewTask, w.arn())
-	fullStop(t, s, extractTask, w.arn())
+	fullStop(t, s, normalizeTask, w.arn())
 	r := runLoad(t, url, s, false)
-	extKey := runKey(i.RunID, manifests.ExtractionAttemptPath(p.ReviewerKey(), i.NormalizationAttemptID))
+	extKey := runKey(i.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID))
 	for _, issue := range r.Issues {
 		if issue.Key == extKey {
-			t.Fatalf("designed extraction skip reported: %+v", issue)
+			t.Fatalf("expected Normalize skip reported: %+v", issue)
 		}
 	}
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE kind='extract' AND task_arn=$1 AND outcome IS NULL
-		AND unavailable->>'outcome'='not_recorded_in_layout'`, extractTask)
+		AND unavailable->>'outcome'='not_recorded_in_layout'`, normalizeTask)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE kind='review' AND outcome='failed'`)
 }
 

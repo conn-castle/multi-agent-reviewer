@@ -2,8 +2,8 @@ package artifacts
 
 import "testing"
 
-func TestExtractionKeysStayInTheirOwnPrefix(t *testing.T) {
-	key, err := ExtractionKey("abcdefghijklmnop", "claude-medium", "normattempt00001", "manifest.json")
+func TestNormalizationKeysStayInTheirOwnPrefix(t *testing.T) {
+	key, err := NormalizationKey("abcdefghijklmnop", "claude-medium", "normattempt00001", "manifest.json")
 	if err != nil || key != "runs/abcdefghijklmnop/extraction/claude-medium/normattempt00001/manifest.json" {
 		t.Fatalf("key=%q err=%v", key, err)
 	}
@@ -14,7 +14,7 @@ func TestExtractionKeysStayInTheirOwnPrefix(t *testing.T) {
 		{"claude", "NOT-AN-ID", "manifest.json"},
 		{"claude", "normattempt00001", "../manifest.json"},
 	} {
-		if key, err := ExtractionKey("abcdefghijklmnop", tc.reviewer, tc.norm, tc.rel); err == nil {
+		if key, err := NormalizationKey("abcdefghijklmnop", tc.reviewer, tc.norm, tc.rel); err == nil {
 			t.Fatalf("escaping extraction key accepted: %q", key)
 		}
 	}

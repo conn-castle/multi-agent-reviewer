@@ -37,7 +37,7 @@ func TestDeploymentReferenceRejectsTamperedSnapshotBeforeHydration(t *testing.T)
 	if _, err := deployment.Decode(withEnvironment); err == nil || !strings.Contains(err.Error(), "JSON is invalid") {
 		t.Fatalf("unlisted deployment field accepted: %v", err)
 	}
-	input := PrepareRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 7, NormalizationAttemptID: "normalattempt001", Deployment: ref,
+	input := PrepareRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 7, ConsolidationAttemptID: "normalattempt001", Deployment: ref,
 		Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "providerattempt1"}},
 	}
 	body, err := json.Marshal(input)

@@ -1,8 +1,8 @@
 package reviewpr
 
 import (
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -16,21 +16,21 @@ type (
 	InputIdentity         = manifests.InputIdentity
 	RetainedObject        = manifests.RetainedObject
 	DiscardedObject       = manifests.DiscardedObject
-	NormalizationManifest = manifests.NormalizationAttempt
-	NormalizationInput    = manifests.NormalizationInput
+	ConsolidationManifest = manifests.ConsolidationAttempt
+	ConsolidationInput    = manifests.ConsolidationInput
 	LinkedObject          = manifests.LinkedObject
 	VersionedObject       = manifests.VersionedObject
 )
 
-const normalizationManifestSchema = manifests.NormalizationAttemptSchema
+const consolidationManifestSchema = manifests.ConsolidationAttemptSchema
 
-// NormalizationAttempt is the run-scoped terminal normalization result.
-type NormalizationAttempt struct {
+// ConsolidationAttempt is the run-scoped terminal consolidation result.
+type ConsolidationAttempt struct {
 	AttemptID      string
-	Manifest       NormalizationManifest
+	Manifest       ConsolidationManifest
 	ManifestSHA256 string
 	ManifestSize   int64
-	Review         *normalize.Review
+	Review         *findings.Review
 	Warnings       []manifests.FidelityWarningRecord
 	Skipped        bool
 	Err            error

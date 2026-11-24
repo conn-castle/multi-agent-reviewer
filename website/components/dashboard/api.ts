@@ -11,6 +11,7 @@ export type Stage = { provider: string; model: string; reasoning: string };
 export type ReviewConfig = {
   reviewers: Reviewer[];
   normalize: Stage;
+  // The workspace API uses the existing key for Consolidate.
   combine: Stage;
   followups: number;
 };

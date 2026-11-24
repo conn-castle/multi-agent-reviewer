@@ -17,9 +17,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -30,7 +30,7 @@ type Host struct {
 	ResolveIdentity func(context.Context, string, string, int) (prepare.PullIdentity, error)
 	CompareChanges  func(context.Context, string, string, string, string) (bool, error)
 	Progress        reviewprogress.Store
-	Schemas         func() (normalize.OperationSchemas, error)
+	Schemas         func() (findings.OperationSchemas, error)
 	Store           artifacts.Store
 	Now             func() time.Time
 	Prepare         func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
@@ -93,7 +93,7 @@ func (h Host) defaults() Host {
 		h.PrepareRoot = prepareWorkRoot
 	}
 	if h.Schemas == nil {
-		h.Schemas = loadNormalizationSchemas
+		h.Schemas = loadFindingsSchemas
 	}
 	if h.Now == nil {
 		h.Now = func() time.Time { return time.Now().UTC() }
@@ -232,10 +232,10 @@ func logEndedDeadline(ctx context.Context, level slog.Level, attrs ...any) {
 	slog.Log(ctx, level, "stage_deadline_ended_work", append([]any{"deadline", ended}, attrs...)...)
 }
 
-func loadNormalizationSchemas() (normalize.OperationSchemas, error) {
-	schemas, err := normalize.LoadOperationSchemas("/opt/mar/schemas")
+func loadFindingsSchemas() (findings.OperationSchemas, error) {
+	schemas, err := findings.LoadOperationSchemas("/opt/mar/schemas")
 	if err != nil {
-		return normalize.OperationSchemas{}, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "normalized review schema is missing")
+		return findings.OperationSchemas{}, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "consolidated review schema is missing")
 	}
 	return schemas, nil
 }

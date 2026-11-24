@@ -1,4 +1,4 @@
-// Package stage holds the shared provider and aggregate normalization attempt
+// Package stage holds the shared provider and aggregate consolidation attempt
 // contracts used by both the local review-pr driver and container stage hosts.
 package stage
 
@@ -11,7 +11,7 @@ import (
 )
 
 const attemptManifestSchema = manifests.ProviderAttemptSchema
-const normalizationManifestSchema = manifests.NormalizationAttemptSchema
+const consolidationManifestSchema = manifests.ConsolidationAttemptSchema
 
 // ClassificationArtifactTransfer is a handoff failure, distinct from model failure.
 const ClassificationArtifactTransfer reviewer.Classification = manifests.ClassificationArtifactTransfer
@@ -21,8 +21,8 @@ type (
 	InputIdentity         = manifests.InputIdentity
 	RetainedObject        = manifests.RetainedObject
 	DiscardedObject       = manifests.DiscardedObject
-	NormalizationManifest = manifests.NormalizationAttempt
-	NormalizationInput    = manifests.NormalizationInput
+	ConsolidationManifest = manifests.ConsolidationAttempt
+	ConsolidationInput    = manifests.ConsolidationInput
 	LinkedObject          = manifests.LinkedObject
 	VersionedObject       = manifests.VersionedObject
 )

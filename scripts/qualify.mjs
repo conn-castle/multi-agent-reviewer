@@ -58,7 +58,7 @@ const localSteps=['services','go','dashboard-build','website','vet','diagnostics
 const parts={
   'native-cloudstage':{steps:['services','go'],go:['./internal/cloudstage'],env:['MAR_NORMALIZATION_IMAGE','MAR_CLAUDE_IMAGE','MAR_GROK_IMAGE','MAR_ANTIGRAVITY_IMAGE']},
   'native-reviewer':{steps:['services','go'],go:['./internal/reviewer'],env:['MAR_MUSE_BINARY','MAR_CODEX_REVIEW_NATIVE_BINARY']},
-  'lifecycle-normalize':{steps:['services','go'],go:['./internal/lifecycle','./internal/normalize']},
+  'lifecycle-normalize':{steps:['services','go'],go:['./internal/lifecycle','./internal/findings']},
   'go':{steps:['services','go','vet'],go:'remaining'},
   'website':{steps:['services','dashboard-build','website']},
   'scripts':{steps:['diagnostics']},
@@ -299,7 +299,7 @@ try {
     if(steps.has('management-browser')) run('management-browser','npm',['test','--prefix','browser-tests']);
   } else if(mode==='native-corpus') {
     requireEnv('MAR_QUALIFICATION_MODEL','MAR_QUALIFICATION_REASONING','MAR_QUALIFICATION_AUTH');
-    run('native-corpus','go',['test','./internal/normalize','-run','^TestNativePR24Qualification$','-count=1','-v','-timeout=12m'],{MAR_NATIVE_QUALIFICATION:'1'});
+    run('native-corpus','go',['test','./internal/findings','-run','^TestNativePR24Qualification$','-count=1','-v','-timeout=12m'],{MAR_NATIVE_QUALIFICATION:'1'});
   } else if(mode==='native-containers') {
     requireEnv('MAR_QUALIFICATION_SETTINGS','MAR_CLAUDE_SETUP_TOKEN_FILE');
     run('native-containers','go',['test','./internal/demo','-run','^TestNativeContainerQualification$','-count=1','-v','-timeout=45m'],{MAR_NATIVE_CONTAINERS:'1'});

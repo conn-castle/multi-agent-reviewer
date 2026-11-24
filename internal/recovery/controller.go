@@ -19,10 +19,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
@@ -225,7 +225,7 @@ func (r *resume) handle(ctx context.Context) (string, error) {
 		slog.InfoContext(ctx, "review_resume_stale_check", "run_id", r.a.RunID, "check_id", r.a.CheckID, "generation", r.a.Generation, "latest_generation", r.root.Generation)
 		return "", nil
 	}
-	published, err := r.gh.Published(ctx, r.req.Repository, r.req.PullNumber, finalize.MarkerLine(r.a.RunID), r.run.HeadCommit, r.bot)
+	published, err := r.gh.Published(ctx, r.req.Repository, r.req.PullNumber, publish.MarkerLine(r.a.RunID), r.run.HeadCommit, r.bot)
 	if err != nil {
 		return "", err
 	}
@@ -329,7 +329,7 @@ func (r *resume) nextRequest(ctx context.Context, req cloudstage.PrepareRequest,
 	}
 	req.Recovery = &cloudstage.RecoveryReference{RequestedBy: r.a.SenderID, Generation: generation, OriginalInput: original, PreviousInput: r.root.Input}
 	req.StoredInputPath = cloudstage.RecoveryInputPath(generation)
-	req.NormalizationAttemptID = attemptID(r.a.RunID, generation, "normalization")
+	req.ConsolidationAttemptID = attemptID(r.a.RunID, generation, "normalization")
 	for i := range req.Providers {
 		p := &req.Providers[i]
 		p.ReuseNative = evidence.Providers[i].Manifest.Outcome == "success"
@@ -547,5 +547,5 @@ func (c Controller) Published(ctx context.Context, req cloudstage.PrepareRequest
 	if check.App.ID != c.AppID || check.RunID != req.RunID || check.Head != run.HeadCommit || check.App.Slug == "" {
 		return false, failure.New("publication Check identity differs from root run")
 	}
-	return gh.Published(ctx, req.Repository, req.PullNumber, finalize.MarkerLine(req.RunID), run.HeadCommit, check.App.Slug+"[bot]")
+	return gh.Published(ctx, req.Repository, req.PullNumber, publish.MarkerLine(req.RunID), run.HeadCommit, check.App.Slug+"[bot]")
 }

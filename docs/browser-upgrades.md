@@ -79,8 +79,8 @@ complete. See [How the update waits](#how-the-update-waits).
    own registration the same way.
 
    After Pause the writer gate is closed and every checked write is refused:
-   AWS changes by review tasks and Lambda functions, Finalize's GitHub review
-   and Finalize's review-history COMMIT. A finished workflow's tasks are also
+   AWS changes by review tasks and Lambda functions, the GitHub review posted by Publish
+   and the review-history COMMIT. A finished workflow's tasks are also
    refused when they start and at each checked write, even after reviews
    reopen; its Lambda steps are not, but each Lambda invocation has its own
    bounded registration that Pause waits for. Limits: a write that passed its

@@ -719,15 +719,15 @@ func TestTaskStoppedEventSettlesOnlyItsRegistration(t *testing.T) {
 	execution, other := executionNamed("ended"), executionNamed("also-ended")
 	w := r.workflow(t, execution, "launched", "SUCCEEDED")
 	untouched := r.workflow(t, other, "launched", "SUCCEEDED")
-	finalizer := taskNamed("finalizer")
+	publisher := taskNamed("finalizer")
 	// ECS still describes the task as running when its STOPPED event arrives.
-	r.fake.task(finalizer, fakeTask{group: execution, desired: "RUNNING", last: "RUNNING"})
+	r.fake.task(publisher, fakeTask{group: execution, desired: "RUNNING", last: "RUNNING"})
 	token := strings.Repeat("9", 64)
 	auth := maintenance.Writer{ID: "ecs-auth", Kind: "ecs-request", Native: reviewClusterName, Token: token, Definition: authDefinition, Request: `{"clientToken":"x"}`, LaunchState: "uncertain"}
 	if e := r.store.Barrier().Register(r.ctx, auth, true); e != nil {
 		t.Fatal(e)
 	}
-	stopped := events.CloudWatchEvent{Source: "aws.ecs", Detail: mustJSON(map[string]any{"taskArn": finalizer, "group": execution, "clusterArn": "arn:aws:ecs:us-east-1:111122223333:cluster/" + reviewClusterName, "lastStatus": "STOPPED", "desiredStatus": "STOPPED"})}
+	stopped := events.CloudWatchEvent{Source: "aws.ecs", Detail: mustJSON(map[string]any{"taskArn": publisher, "group": execution, "clusterArn": "arn:aws:ecs:us-east-1:111122223333:cluster/" + reviewClusterName, "lastStatus": "STOPPED", "desiredStatus": "STOPPED"})}
 	if e := r.a.NativeEvent(r.ctx, stopped); e != nil {
 		t.Fatal(e)
 	}
@@ -886,10 +886,10 @@ func TestStoppedEventsOwnTask(t *testing.T) {
 			r := newCloseRig(t)
 			execution := executionNamed("ended")
 			w := r.workflow(t, execution, "launched", "SUCCEEDED")
-			finalizer := taskNamed("finalizer")
-			r.fake.task(finalizer, fakeTask{group: execution, desired: "RUNNING", last: "RUNNING"})
-			r.fake.missing[finalizer] = c.missing
-			stopped := events.CloudWatchEvent{Source: "aws.ecs", Detail: mustJSON(map[string]any{"taskArn": finalizer, "group": execution, "clusterArn": c.cluster, "lastStatus": "STOPPED"})}
+			publisher := taskNamed("finalizer")
+			r.fake.task(publisher, fakeTask{group: execution, desired: "RUNNING", last: "RUNNING"})
+			r.fake.missing[publisher] = c.missing
+			stopped := events.CloudWatchEvent{Source: "aws.ecs", Detail: mustJSON(map[string]any{"taskArn": publisher, "group": execution, "clusterArn": c.cluster, "lastStatus": "STOPPED"})}
 			e := r.a.NativeEvent(r.ctx, stopped)
 			if e != nil || r.open(t, w.ID) == c.closed {
 				t.Fatalf("NativeEvent=%v; open=%v", e, r.open(t, w.ID))

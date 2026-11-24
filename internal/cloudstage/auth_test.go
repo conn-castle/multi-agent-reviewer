@@ -64,13 +64,13 @@ func TestNativeAuthFinishesWithBoundedCleanupEvenAfterCancellation(t *testing.T)
 			if got != nil || out.Status != StatusRecorded {
 				t.Fatal("successful cleanup did not complete auth")
 			}
-		} else if !errors.Is(got, authErr) || out.Status != StatusFinalizerFailed {
+		} else if !errors.Is(got, authErr) || out.Status != StatusStageFailed {
 			t.Fatal("native error hidden")
 		}
 	}
 	cleanupErr := errors.New("checkpoint cleanup failed")
 	out, err := finishNativeAuth(context.Background(), "codex", nil, func(context.Context) error { return cleanupErr })
-	if !errors.Is(err, cleanupErr) || out.Status != StatusFinalizerFailed {
+	if !errors.Is(err, cleanupErr) || out.Status != StatusStageFailed {
 		t.Fatal("cleanup failure reported as unqualified success")
 	}
 }
@@ -635,7 +635,7 @@ func TestFinishAuthTaskReportsHandoffServiceFailure(t *testing.T) {
 		t.Fatal("denied result publication succeeded")
 	}
 	req := AuthRequest{Provider: "codex", AttemptID: "codexattempt0001"}
-	out, err := finishAuthTask(context.Background(), req, time.Now(), Outcome{Status: StatusFinalizerFailed, Provider: "codex"}, publishErr)
+	out, err := finishAuthTask(context.Background(), req, time.Now(), Outcome{Status: StatusStageFailed, Provider: "codex"}, publishErr)
 	if !errors.Is(err, publishErr) || out.Status != "auth_failed" || out.Classification != "artifact_transfer_failed" || out.Phase != "auth-handoff" || out.Message != "saved connection could not be confirmed" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}

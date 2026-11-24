@@ -117,7 +117,7 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	dir := t.TempDir()
 	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Operation: "extract",
-		RunID: "abcdefghijklmnop", ReviewerID: "backend", AttemptID: "codexattempt0001", NormalizationAttemptID: "aggregatenorm000"})
+		RunID: "abcdefghijklmnop", ReviewerID: "backend", AttemptID: "codexattempt0001", ConsolidationAttemptID: "aggregatenorm000"})
 	c.mu.Lock()
 	for i := 0; i < 63; i++ {
 		c.gap("earlier gap " + strings.Repeat("x", i+1))

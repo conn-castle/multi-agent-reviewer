@@ -7,7 +7,7 @@ import (
 )
 
 // AgentSelection configures a MAR-controlled stage, independently of reviewers.
-// Native /review intensity does not apply to extraction or combination.
+// Native /review intensity does not apply to either Normalize or Consolidate.
 type AgentSelection struct {
 	Agent string `json:"agent"`
 	Selection
@@ -24,7 +24,7 @@ func (s AgentSelection) Validate() error {
 		return failure.New("stage agent must be a supported native provider")
 	}
 	if s.ReviewIntensity != "" {
-		return failure.New("normalization and combination do not use native review intensity")
+		return failure.New("Normalize and Consolidate do not use native review intensity")
 	}
 	if err := s.Selection.ValidateForProvider(s.Agent); err != nil {
 		return err
@@ -32,7 +32,7 @@ func (s AgentSelection) Validate() error {
 	if s.Agent == "antigravity" {
 		fixed := s.FixedEffort()
 		if fixed == "" {
-			return &SelectionError{Field: "model", Message: "Antigravity normalization and combination require a model variant ending in -low, -medium, or -high"}
+			return &SelectionError{Field: "model", Message: "Antigravity Normalize and Consolidate require a model variant ending in -low, -medium, or -high"}
 		}
 		if s.Reasoning != fixed {
 			return &SelectionError{Field: "reasoning", Message: "Antigravity stage reasoning must match the tier in its model variant"}
@@ -55,21 +55,21 @@ func (s AgentSelection) FixedEffort() string {
 	return ""
 }
 
-func (s Settings) NormalizationSelection() AgentSelection {
-	if s.Normalization == nil {
+func (s Settings) NormalizeSelection() AgentSelection {
+	if s.Normalize == nil {
 		return AgentSelection{}
 	}
-	return *s.Normalization
+	return *s.Normalize
 }
-func (s Settings) CombinationSelection() AgentSelection {
-	if s.Combination == nil {
+func (s Settings) ConsolidateSelection() AgentSelection {
+	if s.Consolidate == nil {
 		return AgentSelection{}
 	}
-	return *s.Combination
+	return *s.Consolidate
 }
 
 func (s Settings) validateAgentSelections() error {
-	for name, selection := range map[string]*AgentSelection{"normalization": s.Normalization, "combination": s.Combination} {
+	for name, selection := range map[string]*AgentSelection{"normalization": s.Normalize, "combination": s.Consolidate} {
 		if selection == nil {
 			return failure.New(name + " selection is required")
 		}
@@ -89,23 +89,23 @@ func (o AgentSelectionOverride) apply(s *AgentSelection) {
 }
 
 func (o Override) ExplicitAgentSelection(operation string) AgentSelectionOverride {
-	if operation == "normalization" && o.NormalizationFields != nil {
-		return *o.NormalizationFields
+	if operation == "normalization" && o.NormalizeFields != nil {
+		return *o.NormalizeFields
 	}
-	if operation == "combination" && o.CombinationFields != nil {
-		return *o.CombinationFields
+	if operation == "combination" && o.ConsolidateFields != nil {
+		return *o.ConsolidateFields
 	}
 	return AgentSelectionOverride{}
 }
 
 func (o Override) applyAgentSelections(s *Settings, defaults Settings) error {
-	normalization, combination := defaults.NormalizationSelection(), defaults.CombinationSelection()
-	if o.NormalizationFields != nil {
-		o.NormalizationFields.apply(&normalization)
+	normalizeAgent, consolidateAgent := defaults.NormalizeSelection(), defaults.ConsolidateSelection()
+	if o.NormalizeFields != nil {
+		o.NormalizeFields.apply(&normalizeAgent)
 	}
-	if o.CombinationFields != nil {
-		o.CombinationFields.apply(&combination)
+	if o.ConsolidateFields != nil {
+		o.ConsolidateFields.apply(&consolidateAgent)
 	}
-	s.Normalization, s.Combination = &normalization, &combination
+	s.Normalize, s.Consolidate = &normalizeAgent, &consolidateAgent
 	return s.validateAgentSelections()
 }

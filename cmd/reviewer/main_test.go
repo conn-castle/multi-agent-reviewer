@@ -479,9 +479,9 @@ func TestParseReviewPROptionsRequiresRepoPRBucket(t *testing.T) {
 	}
 }
 
-func TestParseFinalizeRequiresInput(t *testing.T) {
+func TestParsePublishRequiresInput(t *testing.T) {
 	logs := captureLogs(t)
-	if code := runFinalize(nil); code != 2 {
+	if code := runPublish(nil); code != 2 {
 		t.Fatalf("missing input exit=%d", code)
 	}
 	record := findRecord(t, jsonRecords(t, logs.Bytes()), "command_invalid")
@@ -490,7 +490,7 @@ func TestParseFinalizeRequiresInput(t *testing.T) {
 	}
 }
 
-func TestFinalizeNamesWhyTheRequestCannotBeRead(t *testing.T) {
+func TestPublishNamesWhyTheRequestCannotBeRead(t *testing.T) {
 	dir := t.TempDir()
 	unreadable := filepath.Join(dir, "finalize.json")
 	if err := os.WriteFile(unreadable, []byte("{}"), 0o000); err != nil {
@@ -505,7 +505,7 @@ func TestFinalizeNamesWhyTheRequestCannotBeRead(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			logs := captureLogs(t)
-			if code := runFinalize([]string{"--input", tc.path}); code != 1 {
+			if code := runPublish([]string{"--input", tc.path}); code != 1 {
 				t.Fatalf("exit=%d", code)
 			}
 			record := findRecord(t, jsonRecords(t, logs.Bytes()), "finalize_failed")
@@ -799,8 +799,8 @@ func TestFixtureVerdictRequiresVerifiedArtifacts(t *testing.T) {
 	}{
 		{name: "succeeded and verified", api: execution(sfntypes.ExecutionStatusSucceeded, ""), wantCode: 0, wantVerify: true,
 			wantLines: []string{"fixture status: SUCCEEDED error: none execution: " + started.ARN, "fixture verified"}},
-		{name: "succeeded but artifacts disagree", api: execution(sfntypes.ExecutionStatusSucceeded, ""), verifyErr: failure.New("fixture normalization failed"), wantCode: 1, wantVerify: true,
-			wantLines: []string{"fixture status: SUCCEEDED", "fixture verification failed: fixture normalization failed"}, wantReason: "verification_failed"},
+		{name: "succeeded but artifacts disagree", api: execution(sfntypes.ExecutionStatusSucceeded, ""), verifyErr: failure.New("fixture consolidation failed"), wantCode: 1, wantVerify: true,
+			wantLines: []string{"fixture status: SUCCEEDED", "fixture verification failed: fixture consolidation failed"}, wantReason: "verification_failed"},
 		{name: "failed shows the terminal error", api: execution(sfntypes.ExecutionStatusFailed, "finalizer_failed"), wantCode: 1,
 			wantLines: []string{"fixture status: FAILED error: finalizer_failed execution: " + started.ARN}, wantReason: "execution_failed"},
 		{name: "unreconciled failure proved", api: execution(sfntypes.ExecutionStatusFailed, "provider_reconciliation_failed"), expect: true, wantCode: 0, wantVerify: true,
@@ -846,7 +846,7 @@ func TestFixtureVerdictRequiresVerifiedArtifacts(t *testing.T) {
 func TestFixtureVerdictUsesCommittedArtifactVerification(t *testing.T) {
 	// The production verifier refuses a proved unreconciled failure whose
 	// sibling manifests cannot be read.
-	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:fixture:abcdefghijklmnop", RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", NormalizationAttemptID: "normattempt00001", Fixture: true,
+	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:fixture:abcdefghijklmnop", RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", ConsolidationAttemptID: "normattempt00001", Fixture: true,
 		Providers: []cloudstage.ProviderWork{{Provider: reviewer.Codex, ReviewerID: reviewer.Codex, ProviderAttemptID: "codexattempt0001", ProductOutcome: "success"}, {Provider: reviewer.Grok, ReviewerID: reviewer.Grok, ProviderAttemptID: "grokattempt00001", ProductOutcome: "uncommitted"}}}
 	opts := hosted.StartOptions{Fixture: true, ExpectUnreconciledFailure: true}
 	verify := func(ctx context.Context, result hosted.WaitResult) error {
@@ -899,11 +899,11 @@ func (s manifestStore) GetExact(_ context.Context, _ string, key string, dest io
 	return size, sum, nil
 }
 
-// PR 31 runs SUCCEEDED, but the Codex review and every extraction hit the
+// PR 31 runs SUCCEEDED, but the Codex review and every normalization hit the
 // Codex usage limit and no review was published. As a readiness canary,
 // hosted-start must fail and name the committed failures.
 func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
-	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:live:abcdefghijklmnop", RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", NormalizationAttemptID: "normattempt00001",
+	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:live:abcdefghijklmnop", RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", ConsolidationAttemptID: "normattempt00001",
 		Providers: []cloudstage.ProviderWork{{Provider: reviewer.Codex, ReviewerID: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}, {Provider: reviewer.Claude, ReviewerID: "claude-low", ProviderAttemptID: "claudeattempt001"}}}
 	digest := strings.Repeat("a", 64)
 	commit := func(objects map[string][]byte, path string, value any) {
@@ -939,7 +939,7 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 			"normalization: usage_limit",
 			"hosted review incomplete: codex usage_limit, normalization usage_limit",
 		}},
-		{name: "missing normalization record", codex: reviewer.Success, wantCode: 1, wantReason: "verification_failed", wantLines: []string{"review verification failed: normalization manifest is missing"}},
+		{name: "missing normalization record", codex: reviewer.Success, wantCode: 1, wantReason: "verification_failed", wantLines: []string{"review verification failed: consolidation manifest is missing"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objects := map[string][]byte{}
@@ -950,7 +950,7 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 			commit(objects, manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), attempt(started.Providers[0], tc.codex, detail))
 			commit(objects, manifests.ProviderAttemptPath(reviewer.Claude, "claudeattempt001"), attempt(started.Providers[1], reviewer.Success, ""))
 			if tc.norm {
-				commit(objects, manifests.NormalizationAttemptPath(started.NormalizationAttemptID), manifests.NormalizationAttempt{Agent: "codex", SchemaVersion: manifests.NormalizationAttemptSchema, RunID: started.RunID, NormalizationAttemptID: started.NormalizationAttemptID,
+				commit(objects, manifests.ConsolidationAttemptPath(started.ConsolidationAttemptID), manifests.ConsolidationAttempt{Agent: "codex", SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: started.RunID, ConsolidationAttemptID: started.ConsolidationAttemptID,
 					Model: "m", Reasoning: "r", Outcome: "failed", Classification: string(reviewer.UsageLimit), StartedAt: "2026-09-26T12:56:24Z", CompletedAt: "2026-09-26T12:56:25Z", ElapsedMS: 688})
 			}
 			logs := captureLogs(t)

@@ -116,7 +116,7 @@ func putLegacyJoin(t *testing.T, s fixtureStore, run, name, version, arn, bucket
 		instance["outcome"] = "recorded"
 	} else {
 		instance["reconciliation"], instance["extraction"] = "recorded", "recorded"
-		instance["extraction_manifest"] = runKey(run, manifests.ExtractionAttemptPath("codex", historicalNormID))
+		instance["extraction_manifest"] = runKey(run, manifests.NormalizationAttemptPath("codex", historicalNormID))
 	}
 	historicalPut(t, s, run, rel, wire{"version": "review-join." + version, "execution_arn": arn,
 		"run_id": run, "bucket": bucket, "time": origin, "decision": "passed",
@@ -429,7 +429,7 @@ func TestPreRecorderV1ProjectAttemptsWithoutInput(t *testing.T) {
 	p, native := historicalProvider(t, s, i, root, 1, false)
 	pin := historicalPut(t, s, i.RunID, manifests.ProviderAttemptPath("codex", historicalProviderID), p)
 	norm := historicalAggregate(t, s, i, root, diff, pin, native, 5)
-	normPath := manifests.NormalizationAttemptPath(i.NormalizationAttemptID)
+	normPath := manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)
 	historicalPut(t, s, i.RunID, normPath, norm)
 
 	// A failed normalization never had findings to record.
@@ -441,8 +441,8 @@ func TestPreRecorderV1ProjectAttemptsWithoutInput(t *testing.T) {
 	failed := historicalAggregate(t, s, f, froot, fdiff, fpin, fnative, 5)
 	failed["outcome"], failed["classification"] = "failed", "launch_failed"
 	delete(failed, "normalized_output")
-	failedPath := runKey(f.RunID, manifests.NormalizationAttemptPath(f.NormalizationAttemptID))
-	historicalPut(t, s, f.RunID, manifests.NormalizationAttemptPath(f.NormalizationAttemptID), failed)
+	failedPath := runKey(f.RunID, manifests.ConsolidationAttemptPath(f.ConsolidationAttemptID))
+	historicalPut(t, s, f.RunID, manifests.ConsolidationAttemptPath(f.ConsolidationAttemptID), failed)
 
 	// Output discarded for a credential did exist, so its findings are missing.
 	d := historicalInput("v1-discarded-normalization")
@@ -454,8 +454,8 @@ func TestPreRecorderV1ProjectAttemptsWithoutInput(t *testing.T) {
 	discarded["outcome"], discarded["classification"] = "failed", "credential_detected"
 	discarded["discarded_normalized_output"] = manifests.DiscardedObject{SHA256: strings.Repeat("d", 64), Reason: "credential_detected"}
 	delete(discarded, "normalized_output")
-	discardedPath := runKey(d.RunID, manifests.NormalizationAttemptPath(d.NormalizationAttemptID))
-	historicalPut(t, s, d.RunID, manifests.NormalizationAttemptPath(d.NormalizationAttemptID), discarded)
+	discardedPath := runKey(d.RunID, manifests.ConsolidationAttemptPath(d.ConsolidationAttemptID))
+	historicalPut(t, s, d.RunID, manifests.ConsolidationAttemptPath(d.ConsolidationAttemptID), discarded)
 
 	report := runLoad(t, url, s, false)
 	if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == failedPath }) {
@@ -612,7 +612,7 @@ func TestPreRecorderAttemptUsesEarliestMatchingInput(t *testing.T) {
 				join.machine = "DifferentMachine"
 				putLegacyJoin(t, s, input.RunID, "join", "v2", join.arn(), testBucket)
 			}
-			attemptKey := putFailedExtraction(t, s, input.RunID, launch.arn(), taskARN(62))
+			attemptKey := putFailedNormalization(t, s, input.RunID, launch.arn(), taskARN(62))
 			report := runLoad(t, url, s, false)
 			if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool {
 				return i.Key == attemptKey && i.Reason == "invalid_record"
@@ -627,16 +627,16 @@ func TestPreRecorderAttemptUsesEarliestMatchingInput(t *testing.T) {
 	}
 }
 
-func putFailedExtraction(t *testing.T, s fixtureStore, run, execution, task string) string {
+func putFailedNormalization(t *testing.T, s fixtureStore, run, execution, task string) string {
 	t.Helper()
-	x := historicalAttemptFacts(manifests.ExtractionAttemptSchema, run)
+	x := historicalAttemptFacts(manifests.NormalizationAttemptSchema, run)
 	x["agent"], x["provider"], x["provider_attempt_id"], x["normalization_attempt_id"] = "codex", "codex", historicalProviderID, historicalNormID
 	x["outcome"], x["classification"], x["recorded_by"] = "failed", "launch_failed", "orchestration"
-	x["launch_evidence"] = historicalPut(t, s, run, manifests.ExtractionPath("codex", historicalNormID, manifests.ExtractionLaunchEvidenceName),
-		manifests.ExtractionLaunchEvidence{SchemaVersion: manifests.ExtractionLaunchEvidenceSchema, RunID: run, Provider: "codex",
-			ProviderAttemptID: historicalProviderID, NormalizationAttemptID: historicalNormID, RecordedAt: origin.Format(time.RFC3339),
+	x["launch_evidence"] = historicalPut(t, s, run, manifests.NormalizationPath("codex", historicalNormID, manifests.NormalizationLaunchEvidenceName),
+		manifests.NormalizationLaunchEvidence{SchemaVersion: manifests.NormalizationLaunchEvidenceSchema, RunID: run, Provider: "codex",
+			ProviderAttemptID: historicalProviderID, ConsolidationAttemptID: historicalNormID, RecordedAt: origin.Format(time.RFC3339),
 			ExecutionARN: execution, TaskARN: task, Error: "States.TaskFailed"})
-	rel := manifests.ExtractionAttemptPath("codex", historicalNormID)
+	rel := manifests.NormalizationAttemptPath("codex", historicalNormID)
 	historicalPut(t, s, run, rel, x)
 	return runKey(run, rel)
 }
@@ -663,7 +663,7 @@ func TestPreRecorderVerifiedLaunchAndReceipt(t *testing.T) {
 				At: origin.Format(time.RFC3339), Identity: "image", RequestID: "probe", Status: "not_found"}})
 	historicalPut(t, s, i.RunID, providerPath, p)
 	task := taskARN(61)
-	putFailedExtraction(t, s, i.RunID, w.arn(), task)
+	putFailedNormalization(t, s, i.RunID, w.arn(), task)
 	writeReceipt(t, s, task, w.arn(), "EssentialContainerExited")
 	if report := runLoad(t, url, s, false); len(report.Open) != 0 {
 		t.Fatalf("missing full report opened the pre-recorder run: %+v", report.Open)
@@ -702,12 +702,12 @@ func TestPreRecorderLaunchDisagreesWithJoin(t *testing.T) {
 				At: origin.Format(time.RFC3339), Identity: "image", RequestID: "probe", Status: "not_found"}})
 	historicalPut(t, s, i.RunID, providerPath, p)
 	task := taskARN(63)
-	putFailedExtraction(t, s, i.RunID, launch.arn(), task)
+	putFailedNormalization(t, s, i.RunID, launch.arn(), task)
 	// A probed report would be read and rejected.
 	put(t, s, recorder.ReportKey(task), []byte("{"))
 	report := runLoad(t, url, s, false)
 	hasIssue(t, report, runKey(i.RunID, launchRel), "invalid_record")
-	hasIssue(t, report, runKey(i.RunID, manifests.ExtractionPath("codex", historicalNormID, manifests.ExtractionLaunchEvidenceName)), "invalid_record")
+	hasIssue(t, report, runKey(i.RunID, manifests.NormalizationPath("codex", historicalNormID, manifests.NormalizationLaunchEvidenceName)), "invalid_record")
 	if len(report.Open) != 0 || slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == recorder.ReportKey(task) }) {
 		t.Fatalf("launch for another execution was probed: %+v", report)
 	}
@@ -816,7 +816,7 @@ func TestPreRecorderConflictingJoinsBindNoLaunch(t *testing.T) {
 	first := putLegacyJoin(t, s, i.RunID, "first", "v2", launch.arn(), testBucket)
 	second := putLegacyJoin(t, s, i.RunID, "second", "v2", other.arn(), testBucket)
 	task := taskARN(64)
-	putFailedExtraction(t, s, i.RunID, launch.arn(), task)
+	putFailedNormalization(t, s, i.RunID, launch.arn(), task)
 	// A probed report would be read and rejected.
 	put(t, s, recorder.ReportKey(task), []byte("{"))
 	report := runLoad(t, url, s, false)
@@ -825,7 +825,7 @@ func TestPreRecorderConflictingJoinsBindNoLaunch(t *testing.T) {
 	}) {
 		t.Fatalf("join conflict was not reported: %+v", report.Issues)
 	}
-	hasIssue(t, report, runKey(i.RunID, manifests.ExtractionPath("codex", historicalNormID, manifests.ExtractionLaunchEvidenceName)), "invalid_record")
+	hasIssue(t, report, runKey(i.RunID, manifests.NormalizationPath("codex", historicalNormID, manifests.NormalizationLaunchEvidenceName)), "invalid_record")
 	if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == recorder.ReportKey(task) }) {
 		t.Fatalf("a launch bound despite conflicting joins: %+v", report.Issues)
 	}
@@ -852,12 +852,12 @@ func TestPreRecorderUnverifiedJoinBindsNoLaunch(t *testing.T) {
 			}
 			join := putJoinInstances(t, s, i.RunID, "join", named.arn(), instance)
 			task := taskARN(65 + n)
-			putFailedExtraction(t, s, i.RunID, launch.arn(), task)
+			putFailedNormalization(t, s, i.RunID, launch.arn(), task)
 			// A probed report would be read and rejected.
 			put(t, s, recorder.ReportKey(task), []byte("{"))
 			report := runLoad(t, url, s, false)
 			hasIssue(t, report, join, "invalid_record")
-			hasIssue(t, report, runKey(i.RunID, manifests.ExtractionPath("codex", historicalNormID, manifests.ExtractionLaunchEvidenceName)), "invalid_record")
+			hasIssue(t, report, runKey(i.RunID, manifests.NormalizationPath("codex", historicalNormID, manifests.NormalizationLaunchEvidenceName)), "invalid_record")
 			if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == recorder.ReportKey(task) }) {
 				t.Fatalf("a launch bound despite an unverified join: %+v", report.Issues)
 			}

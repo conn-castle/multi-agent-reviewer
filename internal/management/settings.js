@@ -174,7 +174,7 @@ const restoreList = () => {
   for (const row of customRows) row.remove();
   const defaults = document.getElementById("installation-reviewer-rows").content.cloneNode(true);
   for (const row of [...defaults.querySelectorAll("[data-reviewer-id]")]) {
-    form.insertBefore(row, form.querySelector(".synthesis-heading"));
+    form.insertBefore(row, form.querySelector(".stage-agents-heading"));
   }
   updateSummary();
 };
@@ -182,7 +182,7 @@ listControl?.addEventListener("change", () => {
   if (listControl.checked) restoreList();
   else {
     for (const row of form.querySelectorAll("[data-reviewer-id]")) row.remove();
-    for (const row of customRows) form.insertBefore(row, form.querySelector(".synthesis-heading"));
+    for (const row of customRows) form.insertBefore(row, form.querySelector(".stage-agents-heading"));
     updateSummary();
   }
 });
@@ -287,7 +287,7 @@ function addReviewer(provider, values) {
     const button = document.createElement("button"); button.type = "button"; button.dataset.action = action; button.textContent = title; actions.append(button);
   }
   row.append(actions);
-  form.insertBefore(row, form.querySelector(".synthesis-heading"));
+  form.insertBefore(row, form.querySelector(".stage-agents-heading"));
   updateSummary();
   row.querySelector(`#${id}_label`).focus();
   return row;

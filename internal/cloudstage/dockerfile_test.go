@@ -14,7 +14,7 @@ import (
 
 // Exercises the installed Python helper and the CLI's actual help example in
 // the candidate container, without credentials, networking or model calls.
-func TestNormalizationRuntimeHelpers(t *testing.T) {
+func TestFindingsRuntimeHelpers(t *testing.T) {
 	image := os.Getenv("MAR_NORMALIZATION_IMAGE")
 	if image == "" {
 		t.Skip("MAR_NORMALIZATION_IMAGE must name a built candidate provider image")
@@ -157,7 +157,7 @@ func TestGrokRuntimeRepositoryDiscovery(t *testing.T) {
 	}
 }
 
-func TestRuntimeBaseCopiesSchemasForNormalizerImage(t *testing.T) {
+func TestRuntimeBaseCopiesSchemasForFindingsAgentImage(t *testing.T) {
 	data, err := os.ReadFile(dockerfilePath(t))
 	if err != nil {
 		t.Fatal(err)

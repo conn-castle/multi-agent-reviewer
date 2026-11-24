@@ -2223,8 +2223,8 @@ function requiredConnections(config: ReviewConfig) {
 }
 const configBlockTitles: Record<ConfigBlock, string> = {
   reviewers: "Independent reviewers",
-  normalize: "Normalize findings",
-  combine: "Combine findings",
+  normalize: "Normalize the findings",
+  combine: "Consolidate the findings",
   followups: "Automatic follow-up reviews",
 };
 function ModelCatalogControls() {
@@ -2469,9 +2469,9 @@ function ConfigurationEditor({
                   {block === "reviewers"
                     ? "reviewers"
                     : block === "normalize"
-                      ? "normalization"
+                      ? "Normalize"
                       : block === "combine"
-                        ? "combination"
+                        ? "Consolidate"
                         : "follow-ups"}
                 </label>
               )}
@@ -3785,10 +3785,10 @@ function SetupWalkthrough({
                   </button>
                 </p>
                 <section
-                  className="synthesis-settings"
-                  aria-labelledby="synthesis-title"
+                  className="stage-agent-settings"
+                  aria-labelledby="stage-agent-title"
                 >
-                  <h2 id="synthesis-title">
+                  <h2 id="stage-agent-title">
                     Turn reviews into one clear result
                   </h2>
                   <p>
@@ -3796,12 +3796,12 @@ function SetupWalkthrough({
                     findings for GitHub. Choose from the providers you connected
                     in the previous step.
                   </p>
-                  <div className="synthesis-cards">
+                  <div className="stage-agent-cards">
                     {(["normalize", "combine"] as const).map((key) => {
                       const title =
                           key === "normalize"
-                            ? "Normalize findings"
-                            : "Combine findings",
+                            ? "Normalize the findings"
+                            : "Consolidate the findings",
                         suggestion = recommendedStage(
                           key,
                           workspace,
@@ -3814,22 +3814,22 @@ function SetupWalkthrough({
                           );
                       return (
                         <section
-                          className="synthesis-card"
+                          className="stage-agent-card"
                           key={key}
                           aria-label={title}
                         >
-                          <div className="synthesis-card-heading">
-                            <span className="synthesis-number">
+                          <div className="stage-agent-card-heading">
+                            <span className="stage-agent-number">
                               {key === "normalize" ? "1" : "2"}
                             </span>
                             <h3>{title}</h3>
                           </div>
                           <p>
                             {key === "normalize"
-                              ? "The normalizer turns each reviewer's output into structured findings, keeping the original source attached."
-                              : "The combiner groups overlapping findings from all reviewers into one review for GitHub, keeping distinct issues separate."}
+                              ? "Normalize turns each reviewer's output into structured findings, keeping the original source attached."
+                              : "Consolidate groups overlapping findings from all reviewers into one review for GitHub, keeping distinct issues separate."}
                           </p>
-                          <div className="synthesis-fields">
+                          <div className="stage-agent-fields">
                             <label>
                               Agent
                               <ChoiceMenu

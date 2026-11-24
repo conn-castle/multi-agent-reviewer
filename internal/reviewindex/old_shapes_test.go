@@ -56,7 +56,7 @@ func syntheticID(label string) string {
 
 func historicalInput(run string) hosted.ExecutionInput {
 	return hosted.ExecutionInput{RunID: syntheticID(run), Bucket: testBucket, Repository: "test-owner/sample", PullNumber: 17,
-		NormalizationAttemptID: historicalNormID, Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: historicalProviderID}}}
+		ConsolidationAttemptID: historicalNormID, Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: historicalProviderID}}}
 }
 
 func historicalPut(t *testing.T, s fixtureStore, run, rel string, body any) manifests.ObjectIdentity {
@@ -102,7 +102,7 @@ func historicalRun(t *testing.T, s fixtureStore, i hosted.ExecutionInput, versio
 
 func historicalInputWire(i hosted.ExecutionInput, shape string) wire {
 	raw := wire{"run_id": i.RunID, "bucket": i.Bucket, "repository": i.Repository, "pull_number": i.PullNumber,
-		"normalization_attempt_id": i.NormalizationAttemptID, "providers": i.Providers, "automatic": i.Automatic}
+		"normalization_attempt_id": i.ConsolidationAttemptID, "providers": i.Providers, "automatic": i.Automatic}
 	if shape != "" {
 		raw["settings"] = historicalSettings(shape)
 	}
@@ -195,7 +195,7 @@ func historicalResume(i hosted.ExecutionInput, root manifests.ObjectIdentity) ho
 	i.Recovery = &cloudstage.RecoveryReference{RequestedBy: 27, Generation: 1,
 		OriginalInput: manifests.FixedObjectIdentity{SizeBytes: root.SizeBytes, SHA256: root.SHA256}, PreviousInput: root}
 	i.StoredInputPath = cloudstage.RecoveryInputPath(1)
-	i.NormalizationAttemptID = syntheticID(i.RunID + "/1/normalization")
+	i.ConsolidationAttemptID = syntheticID(i.RunID + "/1/normalization")
 	return i
 }
 
@@ -409,12 +409,12 @@ func historicalWorkflow(t *testing.T, s fixtureStore, i hosted.ExecutionInput, r
 func historicalAggregate(t *testing.T, s fixtureStore, i hosted.ExecutionInput, root, diff, pin, native manifests.ObjectIdentity, version int) wire {
 	t.Helper()
 	norm := historicalAttemptFacts(fmt.Sprintf("normalization-attempt-manifest.v%d", version), i.RunID)
-	folder := "normalization/" + i.NormalizationAttemptID
+	folder := "normalization/" + i.ConsolidationAttemptID
 	modelInput := historicalObject(t, s, i.RunID, folder, "model-input", []byte("synthetic composed input"))
 	norm["input"] = wire{"run_manifest": root, "diff": diff, "model_input": modelInput, "providers": []wire{
 		{"provider": "codex", "provider_attempt_id": historicalProviderID, "attempt_manifest": pin, "native_output": native},
 	}}
-	norm["normalization_attempt_id"], norm["model_input"] = i.NormalizationAttemptID, modelInput
+	norm["normalization_attempt_id"], norm["model_input"] = i.ConsolidationAttemptID, modelInput
 	norm["raw_model_output_sha256"] = strings.Repeat("f", 64)
 	norm["instruction"] = historicalVersioned(t, s, i.RunID, folder, "instruction", fmt.Sprintf("normalization-instruction.v%d", version))
 	norm["output_schema"] = historicalVersioned(t, s, i.RunID, folder, "output-schema", "normalized-review.v3")
@@ -438,7 +438,7 @@ func TestHistoricalProviderAndAggregateNormalization(t *testing.T) {
 		p, native := historicalProvider(t, s, i, root, version-4, version == 6)
 		pin := historicalPut(t, s, i.RunID, manifests.ProviderAttemptPath("codex", historicalProviderID), p)
 		norm := historicalAggregate(t, s, i, root, diff, pin, native, version)
-		folder := "normalization/" + i.NormalizationAttemptID
+		folder := "normalization/" + i.ConsolidationAttemptID
 		n := historicalPut(t, s, i.RunID, folder+"/manifest.json", norm)
 		historicalWorkflow(t, s, i, root, pin, manifests.ObjectIdentity{}, n)
 	}
@@ -464,11 +464,11 @@ func historicalExtraction(t *testing.T, s fixtureStore, i hosted.ExecutionInput,
 	instructionVersion int, defect string) (wire, string) {
 	t.Helper()
 	p := i.Providers[0]
-	rel := manifests.ExtractionAttemptPath(p.ReviewerKey(), i.NormalizationAttemptID)
+	rel := manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)
 	folder := strings.TrimSuffix(rel, "/manifest.json")
-	m := historicalAttemptFacts(manifests.ExtractionAttemptSchema, i.RunID)
+	m := historicalAttemptFacts(manifests.NormalizationAttemptSchema, i.RunID)
 	m["provider"], m["provider_attempt_id"] = p.Provider, p.ProviderAttemptID
-	m["normalization_attempt_id"] = i.NormalizationAttemptID
+	m["normalization_attempt_id"] = i.ConsolidationAttemptID
 	m["input"] = wire{"run_manifest": root, "provider_attempt": provider, "source": native}
 	if defect == "uninstructed" || defect == "uninstructed-agent" {
 		m["outcome"], m["classification"] = "failed", "native_failed"
@@ -552,8 +552,8 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	cases := []struct {
-		name, defect          string
-		instruction, grouping int
+		name, defect               string
+		instruction, consolidation int
 	}{
 		{"instruction5", "", 5, 4},
 		{"instruction6", "", 6, 4},
@@ -589,7 +589,7 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 		p, native := historicalProvider(t, s, i, root, 3, false)
 		provider := historicalPut(t, s, i.RunID, manifests.ProviderAttemptPath("codex", historicalProviderID), p)
 		x, rel := historicalExtraction(t, s, i, root, provider, native, tc.instruction, tc.defect)
-		if tc.grouping == 7 || tc.defect == "later-agent" {
+		if tc.consolidation == 7 || tc.defect == "later-agent" {
 			x["agent"] = "claude"
 		}
 		var extract manifests.ObjectIdentity
@@ -600,9 +600,9 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 		} else {
 			extract = historicalPut(t, s, i.RunID, rel, x)
 		}
-		norm := historicalAttemptFacts(manifests.NormalizationAttemptSchema, i.RunID)
-		folder := "normalization/" + i.NormalizationAttemptID
-		norm["normalization_attempt_id"] = i.NormalizationAttemptID
+		norm := historicalAttemptFacts(manifests.ConsolidationAttemptSchema, i.RunID)
+		folder := "normalization/" + i.ConsolidationAttemptID
+		norm["normalization_attempt_id"] = i.ConsolidationAttemptID
 		work := wire{"provider": "codex", "provider_attempt_id": historicalProviderID, "attempt_manifest": provider, "native_output": native}
 		norm["input"] = wire{"run_manifest": root, "diff": diff, "providers": []wire{work}}
 		if tc.defect == "uninstructed" || tc.defect == "uninstructed-agent" {
@@ -612,14 +612,14 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 			}
 		} else {
 			work["extraction"] = extract
-			norm["instruction"] = historicalVersioned(t, s, i.RunID, folder, "instruction", fmt.Sprintf("duplicate-selection.v%d", tc.grouping))
+			norm["instruction"] = historicalVersioned(t, s, i.RunID, folder, "instruction", fmt.Sprintf("duplicate-selection.v%d", tc.consolidation))
 			norm["output_schema"] = historicalVersioned(t, s, i.RunID, folder, "output-schema", "normalized-review.v3")
 			norm["call_log"] = historicalObject(t, s, i.RunID, folder, "call-log", []byte("synthetic"))
 			norm["normalized_output"] = historicalObject(t, s, i.RunID, folder, "normalized-output", []byte("synthetic"))
-			if tc.grouping >= 7 && tc.defect != "grouping-v7-no-agent" || tc.defect == "grouping-agent" {
+			if tc.consolidation >= 7 && tc.defect != "grouping-v7-no-agent" || tc.defect == "grouping-agent" {
 				norm["agent"] = "codex"
 			}
-			warnings := wire{"schema_version": "fidelity-warnings.v1", "run_id": i.RunID, "normalization_attempt_id": i.NormalizationAttemptID,
+			warnings := wire{"schema_version": "fidelity-warnings.v1", "run_id": i.RunID, "normalization_attempt_id": i.ConsolidationAttemptID,
 				"warnings": []wire{{"finding_id": "codex-entry-1", "provider": "codex", "provider_attempt_id": historicalProviderID,
 					"extraction": extract, "group_representative": "codex-entry-1", "selected": true, "reason": "Synthetic reason."}}}
 			norm["warnings"] = historicalObject(t, s, i.RunID, folder, "warnings", encode(t, warnings))
@@ -641,8 +641,8 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			run := syntheticID(tc.name)
-			extract := manifests.ExtractionAttemptPath("codex", historicalNormID)
-			norm := manifests.NormalizationAttemptPath(historicalNormID)
+			extract := manifests.NormalizationAttemptPath("codex", historicalNormID)
+			norm := manifests.ConsolidationAttemptPath(historicalNormID)
 			switch tc.defect {
 			case "grouping-agent", "grouping-v7-no-agent":
 				hasIssue(t, report, runKey(run, norm), "invalid_record")
@@ -712,7 +712,7 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 				FROM mar_index.findings WHERE run_id=$1 AND selection_id='entry-2'`, run)
 			get(t, c, true, `SELECT warning_ordinal=0 AND finding_id='codex-entry-1' AND group_representative='codex-entry-1' AND selected
 				FROM mar_index.warnings WHERE run_id=$1`, run)
-			if tc.grouping < 7 {
+			if tc.consolidation < 7 {
 				get(t, c, true, `SELECT outcome='success' AND agent IS NULL AND unavailable->>'agent'='not_recorded_in_layout'
 					FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, run)
 				get(t, c, true, `SELECT sources @> jsonb_build_array(jsonb_build_object('key', $2::text)) FROM mar_index.warnings WHERE run_id=$1`,
@@ -726,7 +726,7 @@ func TestHistoricalReadersRejectUnidentifiedOrDamagedShapes(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	providerPath := manifests.ProviderAttemptPath("codex", historicalProviderID)
-	aggregatePath := manifests.NormalizationAttemptPath(historicalNormID)
+	aggregatePath := manifests.ConsolidationAttemptPath(historicalNormID)
 	cases := []struct {
 		name, path, reason string
 	}{

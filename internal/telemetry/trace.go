@@ -97,7 +97,7 @@ func Reviewer(ctx context.Context, provider, reviewerID, attemptID string) conte
 	return logctx.With(ctx, logctx.Provider, provider, logctx.ReviewerID, reviewerID, logctx.ProviderAttemptID, attemptID)
 }
 
-// With creates a unique stage attempt so finalization retries cannot overwrite
+// With creates a unique stage attempt so Publish retries cannot overwrite
 // previous timing evidence. The prefix carries run/provider/attempt identity.
 func With(ctx context.Context, store artifacts.Store, bucket, prefix string) (context.Context, *Trace, error) {
 	id, err := artifacts.NewID()

@@ -37,17 +37,17 @@ type Reviewer struct {
 type Settings struct {
 	Instances          []Instance      `json:"reviewer_instances"`
 	AutomaticFollowups *int            `json:"automatic_followups,omitempty"`
-	Normalization      *AgentSelection `json:"normalization"`
-	Combination        *AgentSelection `json:"combination"`
+	Normalize          *AgentSelection `json:"normalization"`
+	Consolidate        *AgentSelection `json:"combination"`
 }
 
 // Each repository block either inherits or stores its complete independent value.
 type Override struct {
-	Instances           []Instance              `json:"reviewer_instances"`
-	AutomaticFollowups  *int                    `json:"automatic_followups,omitempty"`
-	Name                string                  `json:"name"`
-	NormalizationFields *AgentSelectionOverride `json:"normalization_fields,omitempty"`
-	CombinationFields   *AgentSelectionOverride `json:"combination_fields,omitempty"`
+	Instances          []Instance              `json:"reviewer_instances"`
+	AutomaticFollowups *int                    `json:"automatic_followups,omitempty"`
+	Name               string                  `json:"name"`
+	NormalizeFields    *AgentSelectionOverride `json:"normalization_fields,omitempty"`
+	ConsolidateFields  *AgentSelectionOverride `json:"combination_fields,omitempty"`
 }
 
 type Document struct {
@@ -76,7 +76,7 @@ func Defaults() Settings {
 	}
 	stage := AgentSelection{Agent: "codex", Selection: Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}
 	other := stage
-	return Settings{Instances: rows, Normalization: &stage, Combination: &other}
+	return Settings{Instances: rows, Normalize: &stage, Consolidate: &other}
 }
 
 func DefaultReviewer(provider string) Reviewer {
@@ -326,8 +326,8 @@ func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 func (d Document) resolve(repositoryID int64) (Settings, error) {
 	s := d.Defaults
 	s.Instances = append([]Instance{}, d.Defaults.Instances...)
-	normal, combined := d.Defaults.NormalizationSelection(), d.Defaults.CombinationSelection()
-	s.Normalization, s.Combination = &normal, &combined
+	normalize, consolidate := d.Defaults.NormalizeSelection(), d.Defaults.ConsolidateSelection()
+	s.Normalize, s.Consolidate = &normalize, &consolidate
 	o := d.Repositories[strconv.FormatInt(repositoryID, 10)]
 	if o.Instances != nil {
 		s.Instances = append([]Instance{}, o.Instances...)

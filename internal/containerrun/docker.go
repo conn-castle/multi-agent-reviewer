@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -41,8 +41,8 @@ type Job struct {
 	ReviewIntensity      string
 }
 
-// NormalizeJob is one isolated normalizer container invocation.
-type NormalizeJob struct {
+// FindingsAgentJob is one isolated findings-agent container invocation.
+type FindingsAgentJob struct {
 	ClaudeSetupTokenFile string
 	Provider             string
 	Name                 string
@@ -198,19 +198,19 @@ func Run(ctx context.Context, job Job) ([]int, error) {
 }
 
 // RunNormalize starts and waits for one normalizer container.
-func RunNormalize(ctx context.Context, job NormalizeJob) ([]int, error) {
+func RunFindingsAgent(ctx context.Context, job FindingsAgentJob) ([]int, error) {
 	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
 		if err := ValidateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
 			return nil, err
 		}
-		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", NormalizeArgs(job))
+		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", FindingsAgentArgs(job))
 	}
 	shared, err := sharedJobAuth(job.Provider, job.Auth)
 	if err != nil {
 		return nil, err
 	}
 	job.Auth = shared
-	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", NormalizeArgs(job))
+	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", FindingsAgentArgs(job))
 }
 
 // ValidateClaudeSetupTokenFile checks the credential-file boundary before a
@@ -680,14 +680,14 @@ func RunArgs(job Job) []string {
 }
 
 // NormalizeArgs is the docker run argument list for one normalizer job.
-func NormalizeArgs(job NormalizeJob) []string {
+func FindingsAgentArgs(job FindingsAgentJob) []string {
 	inputFile := job.InputFile
 	if inputFile == "" {
 		inputFile = "model-input"
 	}
 	schemaFile := job.SchemaFile
 	if schemaFile == "" {
-		schemaFile = normalize.SchemaFileName
+		schemaFile = findings.SchemaFileName
 	}
 	outputFile := job.OutputFile
 	if outputFile == "" {

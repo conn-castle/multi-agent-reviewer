@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -66,8 +66,8 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 	const execution = "arn:aws:states:us-east-1:123456789012:execution:review:run"
 	base := newMemStore()
 	ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
-	launch := ExtractionLaunchFailure{
-		Identity: ExtractionIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, NormalizationAttemptID: testNorm},
+	launch := NormalizationLaunchFailure{
+		Identity: NormalizationIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, ConsolidationAttemptID: testNorm},
 		Bucket:   testBucket, Error: "States.TaskFailed", ExecutionARN: execution,
 	}
 	correlated := func() context.Context {
@@ -79,15 +79,15 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 		level    string
 		expected bool
 	}{
-		{name: "extraction launch evidence", level: "ERROR", commit: func(ctx context.Context) {
-			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.ExtractionLaunchEvidenceName}
-			if _, err := RecordExtractionLaunchFailure(ctx, store, fixedNow, launch); err == nil {
+		{name: "normalization launch evidence", level: "ERROR", commit: func(ctx context.Context) {
+			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.NormalizationLaunchEvidenceName}
+			if _, err := RecordNormalizationLaunchFailure(ctx, store, fixedNow, launch); err == nil {
 				t.Fatal("denied launch evidence upload reported success")
 			}
 		}},
-		{name: "extraction launch evidence retried by the caller", level: "WARN", expected: true, commit: func(ctx context.Context) {
-			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.ExtractionLaunchEvidenceName}
-			if _, err := RecordExtractionLaunchFailure(artifacts.WithExpectedFailureLevel(ctx, slog.LevelWarn), store, fixedNow, launch); err == nil {
+		{name: "Normalize launch evidence retried by the caller", level: "WARN", expected: true, commit: func(ctx context.Context) {
+			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.NormalizationLaunchEvidenceName}
+			if _, err := RecordNormalizationLaunchFailure(artifacts.WithExpectedFailureLevel(ctx, slog.LevelWarn), store, fixedNow, launch); err == nil {
 				t.Fatal("denied launch evidence upload reported success")
 			}
 		}},
@@ -100,21 +100,21 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 				t.Fatalf("denied native output upload: %+v", result.Manifest)
 			}
 		}},
-		{name: "normalization manifest", level: "ERROR", commit: func(ctx context.Context) {
+		{name: "consolidation manifest", level: "ERROR", commit: func(ctx context.Context) {
 			root, err := filepath.Abs(filepath.Join("..", "..", "schemas"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			schemas, err := normalize.LoadOperationSchemas(root)
+			schemas, err := findings.LoadOperationSchemas(root)
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.NormalizationAttemptPath(testNorm)}
-			result := ExecuteGrouping(ctx, GroupingRequest{
-				Store: store, Now: fixedNow, Bucket: testBucket, RunID: testRun, NormalizationAttemptID: testNorm,
-				Providers: ids, Schemas: schemas, Normalizer: reviewAgent, WorkDir: t.TempDir(),
+			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.ConsolidationAttemptPath(testNorm)}
+			result := ExecuteConsolidate(ctx, ConsolidateRequest{
+				Store: store, Now: fixedNow, Bucket: testBucket, RunID: testRun, ConsolidationAttemptID: testNorm,
+				Providers: ids, Schemas: schemas, FindingsAgent: reviewAgent, WorkDir: t.TempDir(),
 			})
-			if ManifestCommittedNormalization(result) {
+			if ManifestCommittedConsolidation(result) {
 				t.Fatal("denied normalization manifest reported committed")
 			}
 		}},

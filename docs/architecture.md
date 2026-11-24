@@ -1,7 +1,7 @@
 # Architecture
 
 MAR reviews GitHub pull requests through independent native subscription agents
-and publishes one combined review. The deployed application, repository access,
+and publishes one consolidated review. The deployed application, repository access,
 provider credentials, review artifacts, and history live in the customer's AWS
 account. AI providers receive the material their agents process. Proposed public
 website and billing behavior is separate: see [user experience design](user-experience.md).
@@ -10,12 +10,12 @@ website and billing behavior is separate: see [user experience design](user-expe
 
 ```mermaid
 flowchart LR
-    G[GitHub webhook or operator start] --> P[Trusted preparation]
+    G[GitHub webhook or operator start] --> P[Prepare]
     P --> S[Immutable PR snapshot in S3]
-    S --> R[Parallel native reviewer instances]
-    R --> E[Selected-agent normalization for each successful review]
-    E --> N[Selected-agent combination step]
-    N --> F[Trusted finalization]
+    S --> R[Review in parallel]
+    R --> E[Normalize each successful review]
+    E --> N[Consolidate]
+    N --> F[Publish]
     F --> H[Aurora history]
     F --> V[One GitHub review]
     P & R & E & N & F --> C[GitHub progress Check]
@@ -24,17 +24,22 @@ flowchart LR
 Go implements the application, container stages, installer, and management API.
 TypeScript CDK defines the infrastructure and Standard Step Functions workflow.
 Native reviewers run in separate one-shot Fargate tasks. Each successful branch
-starts extraction immediately; grouping waits for every branch to finish.
+starts normalization immediately; consolidation waits for every branch to finish.
 Repeated configurations of one provider are separate reviewer instances, not
 additional provider types.
 
+Existing runs use `extraction/` for Normalize artifacts, `normalization/`
+for Consolidate artifacts, and `finalization/timing/` for Publish timing.
+Their recorded Step Functions task names are `Extract`, `Normalize`, and
+`Finalize`, respectively.
+
 | Component           | Responsibility                                                                           | Source                                                                              |
 | ------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Preparation         | Authorize/admit the run, freeze settings and commits, sanitize checkout, commit snapshot | [prepare](../internal/prepare/), [cloudstage](../internal/cloudstage/)              |
+| Prepare             | Authorize/admit the run, freeze settings and commits, sanitize checkout, commit snapshot | [prepare](../internal/prepare/), [cloudstage](../internal/cloudstage/)              |
 | Review              | Run one native reviewer and retain its terminal text and execution evidence              | [reviewer](../internal/reviewer/)                                                   |
-| Extraction          | Turn one successful native review into source-linked comments                            | [normalize](../internal/normalize/), [stage](../internal/stage/)                    |
-| Grouping            | Select one existing comment per duplicate group without rewriting it                     | [normalize](../internal/normalize/)                                                 |
-| Finalization        | Revalidate evidence, record history, reconcile and publish                               | [finalize](../internal/finalize/), [postgres](../internal/postgres/)                |
+| Normalize           | Turn one successful native review into source-linked comments                            | [findings](../internal/findings/), [stage](../internal/stage/)                    |
+| Consolidate         | Select one existing comment per duplicate group without rewriting it                     | [findings](../internal/findings/)                                                 |
+| Publish             | Revalidate evidence, record history, reconcile and publish                               | [publish](../internal/publish/), [postgres](../internal/postgres/)                |
 | Status and recovery | Report execution health; admit eligible usage-limit recovery                             | [infrastructure](../infrastructure/lib/stack.ts), [recovery](../internal/recovery/) |
 | Management          | GitHub sign-in, access grants, provider connections, effective review settings           | [management](../internal/management/)                                               |
 
@@ -46,7 +51,7 @@ upload. Invocation replay verifies the immutable snapshot; both paths share the
 original stage budget and identity.
 
 Preparation pins the repository, pull request, base/head commits, review range,
-reviewer identities/selections, and independent normalization/combination
+reviewer identities/selections, and independent Normalize/Consolidate
 selections. It writes an archive, full postable diff, metadata, and checksums before committing the run
 manifest. Consumers verify sizes and hashes and use independent materialized
 copies. The native review range can be incremental; placement is checked against
@@ -69,7 +74,7 @@ material; whether a native mode reads them is provider-owned behavior.
 Model, reasoning, review-intensity, and supported fast selections come from saved
 settings and the native adapter. Transport, permission, isolation, and diagnostic
 flags do not replace the vendor's review behavior. Native adapters invoke their
-CLIs directly. **Normalization and combination use bundled Agent Layer** to dispatch their
+CLIs directly. **Normalize and Consolidate use bundled Agent Layer** to dispatch their
 selected agents, continue corrections in the same session, and prove termination.
 
 The selected terminal native review body is preserved exactly. Tool output,
@@ -78,7 +83,7 @@ are separate execution evidence. A transport's successful exit is not itself a
 valid review. See the [instruction inventory](agent-instructions.md) and
 [evidence contract](review-evidence.md).
 
-## Extraction, grouping, and publication
+## Normalize, Consolidate, and Publish
 
 Each stage dispatches through the same Agent Layer adapter and validated local
 tools. Hosted routing uses that agent's existing provider image and credentials;
@@ -92,14 +97,13 @@ The expanded deployment provenance remains one SSM parameter, using the
 Advanced tier's 8 KiB capacity. Configured task identities and resources are
 retained for every supported stage agent.
 
-Normalization operates on the original native Markdown and the local finding
+Normalize operates on the original native Markdown and the local finding
 tool; it does not receive the reviewed checkout. The tool stores exact source
 byte ranges, validates quoted native code, and revalidates comments. Corrections
 preserve accepted entries and stay in the same session. A successful review
-whose extraction is unusable blocks aggregation rather than silently losing its
-findings.
+whose Normalize step fails blocks Consolidate and publication.
 
-Grouping receives verified findings, original source text, and candidate comments.
+Consolidate receives verified findings, original source text, and candidate comments.
 The agent submits each group and advisory warning through `reviewer groups`
 (`add`, `warn`, `remove`, `unwarn`, `list`, `finish`). The tool validates known
 IDs, unique membership and representative selection before saving accepted
@@ -112,20 +116,20 @@ general with an explicit placement explanation. Fidelity warnings are retained
 as nonblocking diagnostics. Byte/code checks do not prove the semantic accuracy
 of model-written prose or the correctness of findings.
 
-For MAR-controlled extraction and grouping, final agent chat is retained only
+For MAR-controlled normalization and consolidation, final agent chat is retained only
 as diagnostic evidence: application results and completion come from validated
 tool state. Vendor-native raw reviewer prose is the intentional exception.
 Native completion and process shutdown still must succeed independently of tool
-completion. Grouping snapshots contain group documents and use the
+completion. Consolidation snapshots contain group documents and use the
 `group-artifact` execution-evidence stream.
 
 Validation currently limits native bodies to 1 MiB, diffs to 8 MiB, publication
 bodies to 65,535 bytes, and inline comments to 100. Oversized output fails
 explicitly; MAR does not truncate it or post continuation reviews.
 
-The finalizer verifies the immutable artifacts again and holds a transactional
+Publish verifies the immutable artifacts again and holds a transactional
 publication lock while reconciling GitHub and recording history. A hidden run
-marker identifies the intended publication. Repeated finalization uses the same
+marker identifies the intended publication. A Publish retry uses the same
 request and reuses a verified publication. Ambiguous or failed readback is an
 error, not proof of success. This is an effectively-once workflow across GitHub
 and the database, not a distributed exactly-once transaction.
@@ -138,13 +142,13 @@ explicitly. It does not create approval or change-request verdicts.
 
 | Store                  | Canonical responsibility                                                               |
 | ---------------------- | -------------------------------------------------------------------------------------- |
-| S3                     | Immutable input, native output/evidence, extraction, grouping and completion manifests |
+| S3                     | Immutable input, native output/evidence, normalization, consolidation and completion manifests |
 | Step Functions / ECS   | Live workflow/task state and termination evidence                                      |
 | DynamoDB               | Automatic admission, reviewed-commit checkpoint, allowance and management state        |
 | Aurora PostgreSQL      | Terminal run/attempt history and publication index                                     |
 | EFS / SSM SecureString | Required native credentials and GitHub/management secrets                              |
 
-Artifacts are under `runs/<run_id>/`; provider, extraction, grouping, and recovery
+Artifacts are under `runs/<run_id>/`; provider, normalization, consolidation, and recovery
 attempts have separate identities. Completion manifests are written after their
 objects and bind those objects by size/hash. Missing or unreadable manifests
 are not successful empty results. Historical immutable formats are verified
@@ -165,18 +169,18 @@ failed run. Operator starts and eligible recovery are separate admission paths.
 
 One successful verified native reviewer advances the shared PR commit-coverage
 checkpoint. Failed or newly added reviewers do not independently catch up on
-older changes. Coverage is not proof that extraction or publication succeeded.
+older changes. Coverage is not proof that normalization or publication succeeded.
 Settings are frozen per admitted run; saving them does not start a review.
 
 The customer-owned GitHub App supplies repository access and dashboard sign-in.
 Access is by explicit stable GitHub user-ID grants; all added users are
 administrators. Organization membership is not an implicit grant or revocation.
 Installation defaults and whole-block repository overrides determine effective
-settings. The reviewer list, normalizer selection, combiner selection, and
+settings. The reviewer list, Normalize selection, Consolidate selection, and
 follow-up limit inherit or override independently. A customized block retains
 all its values when installation defaults change. At most ten reviewer instances
-may be enabled. Normalization and
-combination each select an agent, model, and reasoning effort independently of
+may be enabled. Normalize and
+Consolidate each select an agent, model, and reasoning effort independently of
 the reviewer roster. Their selected agents need credentials even when those
 agents are disabled as reviewers.
 
@@ -190,19 +194,19 @@ actionable failures. See [installation](installation.md) for user tasks.
 ## Failure, retry, and cancellation
 
 Provider failures are committed outcomes and do not stop successful siblings.
-All-native-failure runs skip grouping. An uncommitted/unreconciled branch is an
+All-native-failure runs skip consolidation. An uncommitted/unreconciled branch is an
 infrastructure failure, not a fabricated provider result. Diagnostic storage
 loss can coexist with an otherwise committed result and is reported explicitly.
 
-Native review and extraction may relaunch after trusted evidence proves the
+Native review and normalization may relaunch after trusted evidence proves the
 task failed **before native work started**, under bounded retry rules. They do
-not automatically replay an executed model. Extraction/grouping corrections use
+not automatically replay an executed model. Normalize and Consolidate corrections use
 the same session. Antigravity's supported continuation resumes the exact native
 session; its stall detector and cleanup rules are documented in
 [diagnostics](review-evidence.md).
 
-Stage deadlines are bounded: preparation 12 minutes, native review/extraction/
-grouping 30 minutes each, finalization 2 minutes, and native login 15 minutes.
+Stage deadlines are bounded: Prepare 12 minutes, Review, Normalize, and
+Consolidate 30 minutes each, Publish 2 minutes, and native login 15 minutes.
 Hosted task limits include additional startup/cleanup time. The entire hosted
 review execution has a one-hour elapsed wall-clock ceiling shared by parallel
 branches. It may cut off later stages even when their individual maxima have
@@ -247,13 +251,13 @@ positive concurrency reservation. See [review evidence](review-evidence.md)
 for private reporting evidence and failure correlation. Reporting
 retries safe GET/PATCH operations and token minting, while Check/reaction POSTs
 remain single attempts with existing external-ID reconciliation on later reports. Native
-process groups receive termination and then hard kill if needed; normalization
+process groups receive termination and then hard kill if needed; Normalize and Consolidate
 cancels dispatch and requires durable termination proof. An uncatchable kill can leave incomplete evidence; missing completion evidence
 never establishes success. A valid completion committed before the kill can
 still establish the recorded result.
 
 Eligible usage-limit recovery preserves the original input/settings and successful
-native reviews, reruns only failed native reviewers, and re-extracts sources in a
+native reviews, reruns only failed native reviewers, and reruns Normalize in a
 new generation. It requires verified predecessor evidence and stopped work;
 missing termination proof prevents a successor. Each recovery attempt has its
 own truthful GitHub Check. See [Resume review](installation.md#recover-an-eligible-usage-limit-failure).
@@ -274,7 +278,7 @@ user's UID. Both use closed credential environments, private homes, and
 independent inputs. Native reviewers do not inherit GitHub, database, or
 AWS credential environment variables, sibling sessions, or metered API keys.
 Normalizers receive source/findings and do not receive the repository checkout.
-Hosted preparation and the trusted ECS finalizer mint scoped GitHub installation tokens in trusted code;
+Hosted preparation and the trusted ECS Publish task mint scoped GitHub installation tokens in trusted code;
 local preparation/publication use trusted host GitHub authentication.
 
 Hosted task IAM roles are reusable and authorize matching artifact prefixes
@@ -310,7 +314,7 @@ fail-closed credential check. Scanning is not a general secret-discovery guarant
 The deployment uses one-shot Fargate, scale-to-zero Lambda, Standard Step
 Functions, and one Aurora Serverless v2 writer. There is no ECS service, NAT
 gateway, or load balancer. Tasks use outbound network access; only the trusted
-finalizer ECS tasks have database ingress. The management application reads bounded, repository-scoped history through RDS
+Publish ECS tasks have database ingress. The management application reads bounded, repository-scoped history through RDS
 Data API while Aurora remains private. It authenticates as `mar_history_reader`,
 a login role that can SELECT MAR's tables but cannot insert, update, delete or
 truncate review history, or create or alter tables and schemas; it never
@@ -327,11 +331,11 @@ in a bound parameter, and is retained with the secret. Changing it manually
 breaks history reads until one of those provisioning inputs changes, so it
 must not be changed outside the stack. The same transaction revokes PUBLIC's schema CREATE
 and temporary-table rights, grants SELECT on current tables and, through the
-owner's default privileges, on tables finalizers create later, sets read-only
+owner's default privileges, on tables Publish tasks create later, sets read-only
 default transactions as defence in depth, and fails the deployment unless the
 database confirms the role has no write, DDL or elevated privilege on MAR's
 schema. Removing the stack leaves the role and data in place. Current active executions, stopped
-executions that ended before their finalizer recorded history, and immutable
+executions that ended before their Publish task recorded history, and immutable
 review evidence come from Step Functions and S3; the browser receives no storage
 credentials or arbitrary SQL interface. Manual starts freeze configuration once
 and use a durable request identity to reconcile lost start responses through the
@@ -349,12 +353,12 @@ recovery points kept 30 days. Retention across stack lifecycles
 is distinct from the backup window. Removing the application stack also removes
 its S3 deletion-deny policy; it does not erase the retained bucket.
 
-Local Docker/Compose execution uses the same prepare/stage/normalization/finalizer
+Local Docker/Compose execution uses the same Prepare, Review, Normalize, Consolidate, and Publish
 boundaries with real S3 and GitHub. Deterministic hosted fixtures replace native
 model work and do not prove provider login or entitlement. See
 [development](development.md), [container stages](container-stages.md), and
 [qualification](review-qualification.md) for commands and their limits.
 
-Native review, extraction and grouping tasks can finish their existing ECS `.sync`
+Native review, normalization and consolidation tasks can finish their existing ECS `.sync`
 states through trusted early completion. See [native ECS completion](ecs-early-completion.md)
 for root participation, token custody, termination and retained STOPPED proof.

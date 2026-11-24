@@ -362,7 +362,7 @@ func TestCreatePrepareWorkDirRejectsExistingDirectory(t *testing.T) {
 	}
 }
 
-func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
+func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 	useTaskWorkRoot(t)
 	store := &memStore{objects: map[string][]byte{}}
 	manifest := stage.NewProviderManifest("abcdefghijklmnop", "codex", "codexattempt0001", "gpt-5.6-luna", "low", stringsRepeat("a", 64), 1, time.Now().UTC())
@@ -377,7 +377,7 @@ func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
 	put(store, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", body)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	records := captureStageLogs(t)
-	out, err := Normalize(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
+	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 	if err != nil || out.Status != StatusNoop {
 		t.Fatalf("outcome=%+v err=%v objects=%d", out, err, len(store.objects))
 	}
@@ -394,7 +394,7 @@ func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
 	}
 }
 
-func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
+func TestConsolidateMissingCompletionFailsWithoutWriting(t *testing.T) {
 	useTaskWorkRoot(t)
 	var logs bytes.Buffer
 	prior := slog.Default()
@@ -402,12 +402,12 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 	defer slog.SetDefault(prior)
 	store := &memStore{objects: map[string][]byte{}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
-	out, err := Normalize(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
+	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 	if err == nil || out.Status != "normalize_failed" || out.Stage != "normalize" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	if !strings.Contains(logs.String(), `"operation":"hydrate_grouping_input"`) || strings.Contains(logs.String(), `"msg":"stage_timing"`) {
-		t.Fatalf("wrong grouping phases: %s", &logs)
+		t.Fatalf("wrong Consolidate phases: %s", &logs)
 	}
 	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "normalization_completion")
 	if record["level"] != "ERROR" || record["committed"] != false || record["normalization_attempt_id"] != "aggregatenorm000" || record["classification"] == "" {
@@ -428,7 +428,7 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 	}
 }
 
-func TestNormalizePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testing.T) {
+func TestConsolidatePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testing.T) {
 	useTaskWorkRoot(t)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	for _, tc := range []struct {
@@ -445,7 +445,7 @@ func TestNormalizePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testing
 		}(), want: "provider completion manifest is corrupt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := Normalize(context.Background(), raw, Host{Store: tc.store, Schemas: repoSchemas})
+			out, err := Consolidate(context.Background(), raw, Host{Store: tc.store, Schemas: repoSchemas})
 			if err == nil || out.Status != "normalize_failed" || !strings.Contains(out.Message, tc.want) {
 				t.Fatalf("outcome=%+v err=%v want=%q", out, err, tc.want)
 			}

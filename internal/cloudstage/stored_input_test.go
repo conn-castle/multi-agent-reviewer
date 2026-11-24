@@ -12,12 +12,12 @@ import (
 )
 
 func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *testing.T) {
-	input := PrepareRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 7, NormalizationAttemptID: "normalattempt001"}
+	input := PrepareRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 7, ConsolidationAttemptID: "normalattempt001"}
 	settings := reviewsettings.Defaults()
 	settings.Instances = []reviewsettings.Instance{}
 
-	settings.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
-	settings.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
+	settings.Normalize = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	settings.Consolidate = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
 	for i := 0; i < 40; i++ {
 		id := fmt.Sprintf("opus-%02d", i)
 		settings.Instances = append(settings.Instances, reviewsettings.Instance{ID: id, Label: "Identical comparison reviewer", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
@@ -71,20 +71,20 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	if _, err := DecodeExecutionInput(badRaw); err == nil {
 		t.Fatal("obsolete path field accepted")
 	}
-	norm := NormalizeRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: 7, NormalizationAttemptID: input.NormalizationAttemptID, StoredInput: ref}
+	norm := ConsolidateRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: 7, ConsolidationAttemptID: input.ConsolidationAttemptID, StoredInput: ref}
 	if err = norm.hydrate(context.Background(), store); err != nil || len(norm.Providers) != 40 {
 		t.Fatal("normalization lost inputs", err)
 	}
-	final := FinalizeRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: 7, NormalizationAttemptID: input.NormalizationAttemptID, StoredInput: ref}
+	final := PublishRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: 7, ConsolidationAttemptID: input.ConsolidationAttemptID, StoredInput: ref}
 	if err = final.hydrate(context.Background(), store); err != nil || len(final.Providers) != 40 {
-		t.Fatal("finalization lost inputs", err)
+		t.Fatal("Publish lost inputs", err)
 	}
 	wrongRoute := compact
-	wrongRoute.StageAgents = &StageAgents{Normalization: "codex", Combination: "claude"}
+	wrongRoute.StageAgents = &StageAgents{Normalize: "codex", Consolidate: "claude"}
 	if err = wrongRoute.hydrate(context.Background(), store); err == nil {
 		t.Fatal("accepted routing that differs from frozen stage selections")
 	}
-	if decoded.Settings.Settings.NormalizationSelection() != *settings.Normalization || decoded.Settings.Settings.CombinationSelection() != *settings.Combination {
+	if decoded.Settings.Settings.NormalizeSelection() != *settings.Normalize || decoded.Settings.Settings.ConsolidateSelection() != *settings.Consolidate {
 		t.Fatal("hydration changed independent model or reasoning selections")
 	}
 	compact.PullNumber = 8

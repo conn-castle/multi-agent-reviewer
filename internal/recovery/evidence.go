@@ -125,14 +125,14 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 			continue
 		}
 		successes++
-		id := stage.ExtractionIdentity{RunID: req.RunID, ReviewerID: m.ReviewerID, Provider: m.Provider, ProviderAttemptID: m.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID}
-		if _, err := stage.PrepareExtraction(ctx, store, req.Bucket, id); err != nil {
+		id := stage.NormalizationIdentity{RunID: req.RunID, ReviewerID: m.ReviewerID, Provider: m.Provider, ProviderAttemptID: m.ProviderAttemptID, ConsolidationAttemptID: req.ConsolidationAttemptID}
+		if _, err := stage.PrepareNormalization(ctx, store, req.Bucket, id); err != nil {
 			return out, err
 		}
-		_, err := stage.LoadExtraction(ctx, store, req.Bucket, run, p, req.NormalizationAttemptID)
+		_, err := stage.LoadNormalization(ctx, store, req.Bucket, run, p, req.ConsolidationAttemptID)
 		if err != nil {
-			var e *stage.ExtractionLoadError
-			if !errors.As(err, &e) || e.Reason != stage.ExtractionNotOK || e.Classification != reviewer.UsageLimit {
+			var e *stage.NormalizationLoadError
+			if !errors.As(err, &e) || e.Reason != stage.NormalizationNotOK || e.Classification != reviewer.UsageLimit {
 				return out, ErrIneligible
 			}
 			limited = true
@@ -140,31 +140,31 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 	}
 	if successes > 0 {
 		var b bytes.Buffer
-		key, _ := artifacts.RunKey(req.RunID, manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
+		key, _ := artifacts.RunKey(req.RunID, manifests.ConsolidationAttemptPath(req.ConsolidationAttemptID))
 		if _, _, err := store.GetExact(ctx, req.Bucket, key, &b, artifacts.MaxManifestBytes); err != nil {
 			absent, probeErr := artifacts.Absent(ctx, store, req.Bucket, key, err)
 			if probeErr != nil {
-				return out, failure.Wrap("normalization attempt manifest could not be read", errors.Join(err, probeErr))
+				return out, failure.Wrap("consolidation attempt manifest could not be read", errors.Join(err, probeErr))
 			}
 			if absent {
-				return out, failure.Wrap("normalization attempt manifest is missing", errors.Join(stage.ErrMissing, err))
+				return out, failure.Wrap("consolidation attempt manifest is missing", errors.Join(stage.ErrMissing, err))
 			}
 			return out, err
 		}
-		m, err := manifests.DecodeNormalizationAttempt(b.Bytes())
+		m, err := manifests.DecodeConsolidationAttempt(b.Bytes())
 		if err != nil {
 			return out, err
 		}
-		if m.SchemaVersion != manifests.NormalizationAttemptSchema || m.RunID != req.RunID || m.NormalizationAttemptID != req.NormalizationAttemptID || m.Outcome != "failed" || m.Classification != "usage_limit" {
+		if m.SchemaVersion != manifests.ConsolidationAttemptSchema || m.RunID != req.RunID || m.ConsolidationAttemptID != req.ConsolidationAttemptID || m.Outcome != "failed" || m.Classification != "usage_limit" {
 			return out, ErrIneligible
 		}
 		if m.Input == nil || m.Input.RunManifest.Path != "run-manifest.json" || m.Input.RunManifest.SizeBytes != run.Size || m.Input.RunManifest.SHA256 != run.SHA256 || len(m.Input.Providers) != len(out.Providers) {
-			return out, failure.New("grouping input does not match recovery lineage")
+			return out, failure.New("consolidation input does not match recovery lineage")
 		}
 		for i, p := range out.Providers {
 			linked := m.Input.Providers[i]
 			if linked.ReviewerKey() != p.Manifest.ReviewerKey() || linked.ProviderAttemptID != p.AttemptID || linked.AttemptManifest.Path != p.ManifestPath || linked.AttemptManifest.SHA256 != p.ManifestSHA256 || linked.AttemptManifest.SizeBytes != p.ManifestSize {
-				return out, failure.New("grouping selected different native evidence")
+				return out, failure.New("consolidation selected different native evidence")
 			}
 		}
 		limited = true

@@ -41,7 +41,7 @@ func (p *projection) legacyRosterMatch(g int64, x *execution, a *attempt) (cloud
 		return cloudstage.ProviderWork{}, false
 	}
 	if x.input != nil {
-		if a.normalize != nil {
+		if a.consolidate != nil {
 			return cloudstage.ProviderWork{}, a.matches(x, &launch{})
 		}
 		for _, work := range x.input.Providers {
@@ -65,12 +65,12 @@ func (p *projection) legacyRosterMatch(g int64, x *execution, a *attempt) (cloud
 	case a.provider != nil && !a.provider.UnverifiedInput():
 		m := a.provider
 		return cloudstage.ProviderWork{Provider: m.Provider, ReviewerID: m.ReviewerID}, p.inRoster(m.ReviewerKey(), m.Provider)
-	case a.extract != nil && a.extract.Input != nil:
-		m := a.extract
+	case a.normalization != nil && a.normalization.Input != nil:
+		m := a.normalization
 		return cloudstage.ProviderWork{Provider: m.Provider, ReviewerID: m.ReviewerID}, p.inRoster(m.ReviewerKey(), m.Provider)
-	case a.normalize != nil && a.normalize.Input != nil:
-		items := a.normalize.Input.Providers
-		return cloudstage.ProviderWork{}, len(items) > 0 && !slices.ContainsFunc(items, func(item manifests.NormalizationProviderInput) bool {
+	case a.consolidate != nil && a.consolidate.Input != nil:
+		items := a.consolidate.Input.Providers
+		return cloudstage.ProviderWork{}, len(items) > 0 && !slices.ContainsFunc(items, func(item manifests.ConsolidationProviderInput) bool {
 			return !p.inRoster(item.ReviewerKey(), item.Provider)
 		})
 	}

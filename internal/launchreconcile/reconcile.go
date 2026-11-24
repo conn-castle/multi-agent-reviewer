@@ -127,16 +127,16 @@ type causeRequest struct {
 	Fixture           bool   `json:"fixture,omitempty"`
 }
 
-// ExtractionPullFailure proves that an extraction task failed while pulling
+// NormalizationPullFailure proves that a normalization task failed while pulling
 // its pinned image, before its container or model process could start. The
 // workflow may retry only this case; other task failures remain terminal.
-type ExtractionPullFailure struct {
+type NormalizationPullFailure struct {
 	RunID                  string
 	Bucket                 string
 	Provider               string
 	ReviewerID             string
 	ProviderAttemptID      string
-	NormalizationAttemptID string
+	ConsolidationAttemptID string
 	ClusterARN             string
 	TaskDefinitionARN      string
 	Image                  string
@@ -181,8 +181,8 @@ func PrestartPullRequest(errorName, rawCause string, expected PullTaskIdentity) 
 	return json.RawMessage(rawRequest), true
 }
 
-func RetryableExtractionPull(errorName, rawCause string, expected ExtractionPullFailure) bool {
-	if expected.RunID == "" || expected.Bucket == "" || expected.Provider == "" || expected.ProviderAttemptID == "" || expected.NormalizationAttemptID == "" {
+func RetryableNormalizationPull(errorName, rawCause string, expected NormalizationPullFailure) bool {
+	if expected.RunID == "" || expected.Bucket == "" || expected.Provider == "" || expected.ProviderAttemptID == "" || expected.ConsolidationAttemptID == "" {
 		return false
 	}
 	raw, ok := PrestartPullRequest(errorName, rawCause, PullTaskIdentity{ClusterARN: expected.ClusterARN, TaskDefinitionARN: expected.TaskDefinitionARN, Image: expected.Image})
@@ -195,12 +195,12 @@ func RetryableExtractionPull(errorName, rawCause string, expected ExtractionPull
 		Provider               string `json:"provider"`
 		ReviewerID             string `json:"reviewer_id"`
 		ProviderAttemptID      string `json:"provider_attempt_id"`
-		NormalizationAttemptID string `json:"normalization_attempt_id"`
+		ConsolidationAttemptID string `json:"normalization_attempt_id"`
 	}
 	if json.Unmarshal(raw, &request) != nil {
 		return false
 	}
-	return request.RunID == expected.RunID && request.Bucket == expected.Bucket && request.Provider == expected.Provider && request.ReviewerID == expected.ReviewerID && request.ProviderAttemptID == expected.ProviderAttemptID && request.NormalizationAttemptID == expected.NormalizationAttemptID
+	return request.RunID == expected.RunID && request.Bucket == expected.Bucket && request.Provider == expected.Provider && request.ReviewerID == expected.ReviewerID && request.ProviderAttemptID == expected.ProviderAttemptID && request.ConsolidationAttemptID == expected.ConsolidationAttemptID
 }
 
 type taskContainer struct {

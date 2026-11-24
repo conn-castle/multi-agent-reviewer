@@ -15,7 +15,7 @@ import (
 // Keep only control-plane timestamps/types, never event input/output, task
 // overrides or provider-controlled causes. Repeated reports use unique names.
 // Events inside a Map iteration name their reviewer instance so review and
-// extraction launch/start/finish timings are attributable per branch.
+// normalization launch/start/finish timings are attributable per branch.
 func retainControlHistory(ctx context.Context, store artifacts.Store, bucket, run string, history []types.HistoryEvent, providers []cloudstage.ProviderWork) error {
 	type event struct {
 		ID       int64      `json:"id"`

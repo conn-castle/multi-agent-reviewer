@@ -63,10 +63,10 @@ func TestPostCommitTimingFailurePreservesCommittedFactAndPrimaryCause(t *testing
 	}
 }
 
-func TestFixtureFinalizationNeverReportsRealPublication(t *testing.T) {
+func TestFixturePublicationNeverReportsRealPublication(t *testing.T) {
 	t.Setenv("MAR_FIXTURE_MODE", "1")
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"fixture":true,"skip_github":true}`)
-	out, err := Finalize(context.Background(), raw, Host{Store: &failStore{err: errors.New("fixture storage failure")}})
+	out, err := Publish(context.Background(), raw, Host{Store: &failStore{err: errors.New("fixture storage failure")}})
 	if err == nil || out.Publication != "skipped_fixture" || out.Stage != "finalize" {
 		t.Fatalf("false fixture publication: %+v %v", out, err)
 	}
@@ -148,7 +148,7 @@ func TestStageFailureIsOneStructuredErrorRecord(t *testing.T) {
 	records := captureStageLogs(t)
 	code := 3
 	runErr := error(&reviewer.Error{Provider: reviewer.Claude, Classification: reviewer.NativeFailed, Phase: "review", Message: "native process failed", ExitCode: &code, Signal: "SIGKILL"})
-	out := Outcome{Status: StatusFinalizerFailed, Provider: reviewer.Claude, Classification: string(reviewer.NativeFailed)}
+	out := Outcome{Status: StatusStageFailed, Provider: reviewer.Claude, Classification: string(reviewer.NativeFailed)}
 	describeStage(context.Background(), "review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 	record := onlyRecord(t, records(), "stage_failure")
 	for key, want := range map[string]any{
@@ -172,7 +172,7 @@ func TestStageFailureIsOneStructuredErrorRecord(t *testing.T) {
 func TestStageFailureNamesDeadlineWithoutRawErrorText(t *testing.T) {
 	records := captureStageLogs(t)
 	runErr := fmt.Errorf("PRIVATE_DEPENDENCY_TEXT: %w", context.DeadlineExceeded)
-	out := Outcome{Status: StatusFinalizerFailed}
+	out := Outcome{Status: StatusStageFailed}
 	describeStage(context.Background(), "finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 	record := onlyRecord(t, records(), "stage_failure")
 	if record["reason"] != "stage_deadline" || record["deadline_exceeded"] != true || record["cancelled"] != false || strings.Contains(fmt.Sprint(record), "PRIVATE_DEPENDENCY_TEXT") {
@@ -209,7 +209,7 @@ func TestStageFailureKeepsAuthoredMessageAndNamesUnauthoredTypes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			records := captureStageLogs(t)
 			runErr := tc.err
-			out := Outcome{Status: StatusFinalizerFailed, Phase: "load_execution_input"}
+			out := Outcome{Status: StatusStageFailed, Phase: "load_execution_input"}
 			describeStage(context.Background(), "prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			record := onlyRecord(t, records(), "stage_failure")
 			if record["message"] != tc.message || out.Message != tc.message || record["phase"] != "load_execution_input" || record["status"] != "prepare_failed" {
@@ -227,7 +227,7 @@ func TestStageFailureKeepsAuthoredMessageAndNamesUnauthoredTypes(t *testing.T) {
 }
 
 // stage_failure names the branch it belongs to, so parallel reviewer,
-// extraction and normalization failures of one run can be told apart even
+// normalization and consolidation failures of one run can be told apart even
 // when the stage failed before it bound its telemetry identity.
 func TestStageFailureCarriesBranchIdentity(t *testing.T) {
 	for _, tc := range []struct {
@@ -248,7 +248,7 @@ func TestStageFailureCarriesBranchIdentity(t *testing.T) {
 		t.Run(tc.stage, func(t *testing.T) {
 			records := captureStageLogs(t)
 			runErr := failure.New("S3 store could not be opened")
-			out := Outcome{Status: StatusFinalizerFailed}
+			out := Outcome{Status: StatusStageFailed}
 			describeStage(context.Background(), tc.stage, []byte(tc.raw), &out, &runErr)
 			record := onlyRecord(t, records(), "stage_failure")
 			if record["run_id"] != "abcdefghijklmnop" || record["message"] != "S3 store could not be opened" {
@@ -278,7 +278,7 @@ func TestTimingLossKeepsAuthoredPrimaryMessageAndStagePhase(t *testing.T) {
 		t.Fatal(err)
 	}
 	primary := failure.New("independent token permission failure")
-	out := Outcome{Status: StatusFinalizerFailed, Phase: "acquire_github_credentials"}
+	out := Outcome{Status: StatusStageFailed, Phase: "acquire_github_credentials"}
 	finishStageTrace(ctx, &out, &primary, trace)
 	describeStage(context.Background(), "prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
 	if !out.DiagnosticsIncomplete || out.Phase != "acquire_github_credentials" || out.Message != "independent token permission failure" || !strings.Contains(reviewer.FailureSummary(primary), out.Message) || reviewer.Classify(primary) != reviewer.NativeFailed {
@@ -339,7 +339,7 @@ func TestSecondaryTimingFailureDoesNotRelabelPrimary(t *testing.T) {
 			}
 			records := captureStageLogs(t)
 			runErr := tc.primary()
-			out := Outcome{Status: StatusFinalizerFailed}
+			out := Outcome{Status: StatusStageFailed}
 			finishStageTrace(ctx, &out, &runErr, trace)
 			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			if !errors.Is(runErr, tc.timing) || !out.DiagnosticsIncomplete {
@@ -373,7 +373,7 @@ func TestDeclaredSecondaryDoesNotRelabelPrimary(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			records := captureStageLogs(t)
-			out := Outcome{Status: StatusFinalizerFailed}
+			out := Outcome{Status: StatusStageFailed}
 			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
 			record := onlyRecord(t, records(), "stage_failure")
 			if record["reason"] != "output_failed" || record["deadline_exceeded"] != false || record["cancelled"] != false || record["service_request_id"] != nil {
@@ -400,7 +400,7 @@ func TestExhaustedTimingBudgetLeavesStageLabelsIntact(t *testing.T) {
 			out := Outcome{Status: StatusRecorded, Classification: "success"}
 			if !committed {
 				runErr = &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
-				out = Outcome{Status: StatusFinalizerFailed}
+				out = Outcome{Status: StatusStageFailed}
 			}
 			finishStageTrace(ctx, &out, &runErr, trace)
 			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)

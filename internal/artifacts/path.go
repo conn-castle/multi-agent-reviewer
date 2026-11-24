@@ -12,6 +12,10 @@ import (
 const (
 	maxKeyLength      = 1024
 	maxRelativeLength = 512
+
+	// These folder names are part of the stored artifact layout.
+	NormalizationFolder = "extraction"
+	ConsolidationFolder = "normalization"
 )
 
 // ValidRelativePath accepts a clean, slash-separated relative artifact path.
@@ -64,11 +68,11 @@ func attemptSectionPrefix(runID, provider, attemptID, section string) (string, e
 	return RunPrefix(runID) + "/providers/" + provider + "/" + section + "/" + attemptID, nil
 }
 
-func normalizationPrefix(runID, attemptID string) (string, error) {
+func consolidationPrefix(runID, attemptID string) (string, error) {
 	if !ValidID(runID) || !ValidID(attemptID) {
 		return "", failure.New("attempt identity is invalid")
 	}
-	return RunPrefix(runID) + "/normalization/" + attemptID, nil
+	return RunPrefix(runID) + "/" + ConsolidationFolder + "/" + attemptID, nil
 }
 
 func joinArtifactKey(prefix, relative string) (string, error) {
@@ -96,33 +100,32 @@ func AttemptKey(runID, provider, attemptID, relative string) (string, error) {
 	return joinArtifactKey(prefix, relative)
 }
 
-// NormalizationPrefix is the S3 key prefix for the run-scoped normalization attempt.
-func NormalizationPrefix(runID, attemptID string) (string, error) {
-	return normalizationPrefix(runID, attemptID)
+// ConsolidationPrefix is the S3 key prefix for the run-scoped consolidation attempt.
+func ConsolidationPrefix(runID, attemptID string) (string, error) {
+	return consolidationPrefix(runID, attemptID)
 }
 
-// NormalizationKey joins a run-scoped normalization prefix with a relative path.
-func NormalizationKey(runID, attemptID, relative string) (string, error) {
-	prefix, err := NormalizationPrefix(runID, attemptID)
+// ConsolidationKey joins a run-scoped consolidation prefix with a relative path.
+func ConsolidationKey(runID, attemptID, relative string) (string, error) {
+	prefix, err := ConsolidationPrefix(runID, attemptID)
 	if err != nil {
 		return "", err
 	}
 	return joinArtifactKey(prefix, relative)
 }
 
-// ExtractionPrefix is the S3 key prefix for one reviewer's per-source
-// extraction within a run-scoped normalization attempt. It is distinct from
-// the provider-writable review prefix and the grouping normalization prefix.
-func ExtractionPrefix(runID, reviewerKey, normalizationAttemptID string) (string, error) {
-	if !ValidID(runID) || !ValidID(normalizationAttemptID) || !validSegment(reviewerKey) {
-		return "", failure.New("extraction identity is invalid")
+// NormalizationPrefix is the S3 key prefix for one reviewer's Normalize result.
+// The result is linked to the review's Consolidate attempt.
+func NormalizationPrefix(runID, reviewerKey, consolidationAttemptID string) (string, error) {
+	if !ValidID(runID) || !ValidID(consolidationAttemptID) || !validSegment(reviewerKey) {
+		return "", failure.New("normalization identity is invalid")
 	}
-	return RunPrefix(runID) + "/extraction/" + reviewerKey + "/" + normalizationAttemptID, nil
+	return RunPrefix(runID) + "/" + NormalizationFolder + "/" + reviewerKey + "/" + consolidationAttemptID, nil
 }
 
-// ExtractionKey joins an extraction prefix with a validated relative path.
-func ExtractionKey(runID, reviewerKey, normalizationAttemptID, relative string) (string, error) {
-	prefix, err := ExtractionPrefix(runID, reviewerKey, normalizationAttemptID)
+// NormalizationKey joins a normalization prefix with a validated relative path.
+func NormalizationKey(runID, reviewerKey, consolidationAttemptID, relative string) (string, error) {
+	prefix, err := NormalizationPrefix(runID, reviewerKey, consolidationAttemptID)
 	if err != nil {
 		return "", err
 	}

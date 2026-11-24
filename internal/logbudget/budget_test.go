@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -23,8 +23,8 @@ func TestReviewLogBudget(t *testing.T) {
 
 	workLimit := map[Unit]time.Duration{
 		PrepareTask: PreparationLimit, Review: reviewer.DefaultTimeout,
-		Extract: normalize.DefaultTimeout, ExtractFailed: normalize.DefaultTimeout,
-		Group: normalize.DefaultTimeout, GroupFailed: normalize.DefaultTimeout, FinalizeStage: finalize.DefaultTimeout,
+		Normalize: findings.DefaultTimeout, NormalizeFailed: findings.DefaultTimeout,
+		Consolidate: findings.DefaultTimeout, ConsolidateFailed: findings.DefaultTimeout, PublishStage: publish.DefaultTimeout,
 	}
 	for unit, a := range allocations {
 		if a.Target <= 0 || a.Observed > a.Target {
@@ -34,7 +34,7 @@ func TestReviewLogBudget(t *testing.T) {
 	for _, workload := range Workloads(reviewers) {
 		t.Run(workload.Name, func(t *testing.T) {
 			// CDK bounds are 15m preparation, 45m review/extraction/grouping,
-			// 5m finalization and 60m for the whole execution. The Go work
+			// 5m publication and 60m for the whole execution. The Go work
 			// limits below are tighter; allow remaining wall time for orchestration.
 			var taskTime, lastTaskEnd time.Duration
 			for _, task := range workload.Tasks {

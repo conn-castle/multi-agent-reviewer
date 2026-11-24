@@ -4,12 +4,12 @@ import "github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 
 const (
 	ProviderAttemptSchema          = "provider-attempt-manifest.v3"
-	NormalizationAttemptSchema     = "normalization-attempt-manifest.v7"
+	ConsolidationAttemptSchema     = "normalization-attempt-manifest.v7"
 	LaunchEvidenceSchema           = "provider-launch-evidence.v1"
 	RunManifestSchema              = "run-manifest.v2"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
-	ScopeExtraction                = "extraction"
+	ScopeNormalize                 = "extraction"
 	MaxLaunchAttempt               = 2
 	// UnresolvedSelection is the model and reasoning of an attempt that failed
 	// before its snapshot and settings were resolved. It is never a model name.
@@ -61,7 +61,7 @@ func (p ProviderAttempt) UnverifiedInput() bool {
 		p.Input.RunManifestPath == "run-manifest.json" &&
 		p.Input.RunManifestSHA256 == "" && p.Input.RunManifestSizeBytes == 0
 }
-func (p NormalizationProviderInput) ReviewerKey() string {
+func (p ConsolidationProviderInput) ReviewerKey() string {
 	return ReviewerKey(p.Provider, p.ReviewerID)
 }
 
@@ -85,51 +85,51 @@ type DiscardedObject struct {
 	Reason string `json:"reason"`
 }
 
-// NormalizationAttempt is the run-scoped normalization-attempt completion marker.
-type NormalizationAttempt struct {
-	Agent                     string              `json:"agent,omitempty"`
-	Failure                   string              `json:"failure,omitempty"`
-	SchemaVersion             string              `json:"schema_version"`
-	RunID                     string              `json:"run_id"`
-	NormalizationAttemptID    string              `json:"normalization_attempt_id"`
-	Input                     *NormalizationInput `json:"input,omitempty"`
-	Model                     string              `json:"model"`
-	Reasoning                 string              `json:"reasoning"`
-	Outcome                   string              `json:"outcome"`
-	Classification            string              `json:"classification"`
-	StartedAt                 string              `json:"started_at"`
-	CompletedAt               string              `json:"completed_at"`
-	ElapsedMS                 int64               `json:"elapsed_ms"`
-	NativeExitCode            *int                `json:"native_exit_code,omitempty"`
-	NativeSignal              string              `json:"native_signal,omitempty"`
-	ContainerExitCode         *int                `json:"container_exit_code,omitempty"`
-	RawModelOutputSHA256      string              `json:"raw_model_output_sha256,omitempty"`
-	Instruction               *VersionedObject    `json:"instruction,omitempty"`
-	OutputSchema              *VersionedObject    `json:"output_schema,omitempty"`
-	NormalizedOutput          *RetainedObject     `json:"normalized_output,omitempty"`
-	CallLog                   *RetainedObject     `json:"call_log,omitempty"`
-	Warnings                  *RetainedObject     `json:"warnings,omitempty"`
-	DiscardedNormalizedOutput *DiscardedObject    `json:"discarded_normalized_output,omitempty"`
+// ConsolidationAttempt is the run-scoped normalization-attempt completion marker.
+type ConsolidationAttempt struct {
+	Agent                       string              `json:"agent,omitempty"`
+	Failure                     string              `json:"failure,omitempty"`
+	SchemaVersion               string              `json:"schema_version"`
+	RunID                       string              `json:"run_id"`
+	ConsolidationAttemptID      string              `json:"normalization_attempt_id"`
+	Input                       *ConsolidationInput `json:"input,omitempty"`
+	Model                       string              `json:"model"`
+	Reasoning                   string              `json:"reasoning"`
+	Outcome                     string              `json:"outcome"`
+	Classification              string              `json:"classification"`
+	StartedAt                   string              `json:"started_at"`
+	CompletedAt                 string              `json:"completed_at"`
+	ElapsedMS                   int64               `json:"elapsed_ms"`
+	NativeExitCode              *int                `json:"native_exit_code,omitempty"`
+	NativeSignal                string              `json:"native_signal,omitempty"`
+	ContainerExitCode           *int                `json:"container_exit_code,omitempty"`
+	RawModelOutputSHA256        string              `json:"raw_model_output_sha256,omitempty"`
+	Instruction                 *VersionedObject    `json:"instruction,omitempty"`
+	OutputSchema                *VersionedObject    `json:"output_schema,omitempty"`
+	ConsolidatedOutput          *RetainedObject     `json:"normalized_output,omitempty"`
+	CallLog                     *RetainedObject     `json:"call_log,omitempty"`
+	Warnings                    *RetainedObject     `json:"warnings,omitempty"`
+	DiscardedConsolidatedOutput *DiscardedObject    `json:"discarded_normalized_output,omitempty"`
 }
 
-// NormalizationInput binds a run-scoped normalization attempt to immutable
-// objects. Grouping reads verified per-reviewer extractions.
-type NormalizationInput struct {
+// ConsolidationInput binds a run-scoped consolidation attempt to immutable
+// objects. Consolidation reads verified per-reviewer Normalize results.
+type ConsolidationInput struct {
 	RunManifest LinkedObject                 `json:"run_manifest"`
 	Diff        LinkedObject                 `json:"diff"`
-	Providers   []NormalizationProviderInput `json:"providers"`
+	Providers   []ConsolidationProviderInput `json:"providers"`
 }
 
-// NormalizationProviderInput names one committed provider attempt consumed by
+// ConsolidationProviderInput names one committed provider attempt consumed by
 // aggregate normalization. Failed attempts have no native body. In v7 every
-// successful attempt links its committed extraction manifest.
-type NormalizationProviderInput struct {
+// successful attempt links its committed normalization manifest.
+type ConsolidationProviderInput struct {
 	ReviewerID        string        `json:"reviewer_id,omitempty"`
 	Provider          string        `json:"provider"`
 	ProviderAttemptID string        `json:"provider_attempt_id"`
 	AttemptManifest   LinkedObject  `json:"attempt_manifest"`
 	NativeOutput      *LinkedObject `json:"native_output,omitempty"`
-	Extraction        *LinkedObject `json:"extraction,omitempty"`
+	Normalization     *LinkedObject `json:"extraction,omitempty"`
 }
 
 // LinkedObject is one immutable S3 object identity relative to the run prefix.

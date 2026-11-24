@@ -28,7 +28,7 @@ func (f metadataTransport) RoundTrip(r *http.Request) (*http.Response, error) { 
 // summary of a task that runs the full hour, with the attributes a stage
 // container attaches and deployed-width identities.
 func TestTaskResourceSummaryLogBudget(t *testing.T) {
-	const run, attempt, normalization = "abcdefghijklmnop", "antigravity00000", "normalattempt001"
+	const run, attempt, consolidation = "abcdefghijklmnop", "antigravity00000", "normalattempt001"
 	for _, tc := range []struct {
 		stage, taskType, agent string
 		request                map[string]any
@@ -38,9 +38,9 @@ func TestTaskResourceSummaryLogBudget(t *testing.T) {
 	}{
 		{"review", "AntigravityReviewTask", "", map[string]any{"run_id": run, "repository": "acme/widget", "pull_number": 7, "bucket": "mar-dev-bucket", "provider": "antigravity", "reviewer_id": "antigravity", "provider_attempt_id": attempt}, 1, 2048,
 			[]string{logctx.RunID, logctx.Provider, logctx.ReviewerID, logctx.ProviderAttemptID}},
-		{"extract", "AntigravityExtractTask", "antigravity", map[string]any{"run_id": run, "agent": "antigravity", "bucket": "mar-dev-bucket", "reviewer_id": "antigravity", "provider": "antigravity", "provider_attempt_id": attempt, "normalization_attempt_id": normalization}, 0.5, 2048,
+		{"extract", "AntigravityExtractTask", "antigravity", map[string]any{"run_id": run, "agent": "antigravity", "bucket": "mar-dev-bucket", "reviewer_id": "antigravity", "provider": "antigravity", "provider_attempt_id": attempt, "normalization_attempt_id": consolidation}, 0.5, 2048,
 			[]string{logctx.RunID, logctx.Provider, logctx.ReviewerID, logctx.ProviderAttemptID, "normalization_attempt_id", "stage_agent"}},
-		{"normalize", "AntigravityNormalizeTask", "antigravity", map[string]any{"run_id": run, "repository": "acme/widget", "pull_number": 7, "bucket": "mar-dev-bucket", "normalization_attempt_id": normalization}, 0.5, 2048,
+		{"normalize", "AntigravityNormalizeTask", "antigravity", map[string]any{"run_id": run, "repository": "acme/widget", "pull_number": 7, "bucket": "mar-dev-bucket", "normalization_attempt_id": consolidation}, 0.5, 2048,
 			[]string{logctx.RunID, "normalization_attempt_id", "stage_agent"}},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {

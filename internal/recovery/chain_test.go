@@ -18,8 +18,8 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
@@ -97,14 +97,14 @@ func (g *githubState) serve(t *testing.T) *httptest.Server {
 	}))
 }
 
-// chainPublisher is the finalizer's GitHub write: one submitted review on the pinned commit.
+// chainPublisher is the Publish task's GitHub write: one submitted review on the pinned commit.
 type chainPublisher struct{ g *githubState }
 
 func (p chainPublisher) Identity(context.Context) (string, error) { return "mar[bot]", nil }
 func (p chainPublisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
 	return nil, nil
 }
-func (p chainPublisher) Create(ctx context.Context, _, _ string, _ int, r finalize.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+func (p chainPublisher) Create(ctx context.Context, _, _ string, _ int, r publish.ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
 	if authorize != nil {
 		if err := authorize(ctx); err != nil {
 			return nil, err
@@ -223,7 +223,7 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 		t.Fatal("stale Check started another recovery")
 	}
 
-	// Recovery execution: only Codex runs natively; every reviewer extracts.
+	// Recovery execution: only Codex runs natively; every reviewer is normalized.
 	req, _, err := f.controller.input(ctx, f.pr.r)
 	if err != nil {
 		t.Fatal(err)
@@ -232,14 +232,14 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 		if !p.ReuseNative {
 			f.nativeReview(t, p, "success")
 		}
-		f.extract(t, p, req.NormalizationAttemptID, false)
+		f.normalizeFixture(t, p, req.ConsolidationAttemptID, false)
 	}
-	f.group(t, req.Providers, req.NormalizationAttemptID)
-	finalReq, err := cloudstage.RequestFromExactKeys(ctx, f.s, cloudstage.FinalizeRequest{RunID: runID, Bucket: bucket, Providers: req.Providers, NormalizationAttemptID: req.NormalizationAttemptID})
+	f.group(t, req.Providers, req.ConsolidationAttemptID)
+	finalReq, err := cloudstage.RequestFromExactKeys(ctx, f.s, cloudstage.PublishRequest{RunID: runID, Bucket: bucket, Providers: req.Providers, ConsolidationAttemptID: req.ConsolidationAttemptID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: f.s, DB: &database{}, Publisher: chainPublisher{gh}}); err != nil {
+	if _, err := publish.Run(ctx, finalReq, publish.Deps{Store: f.s, DB: &database{}, Publisher: chainPublisher{gh}}); err != nil {
 		t.Fatal(err)
 	}
 	f.ex.mu.Lock()

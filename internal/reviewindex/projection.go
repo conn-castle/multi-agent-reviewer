@@ -430,7 +430,7 @@ func (p *projection) readInput(g int64, rel string) {
 			if number >= g || earlier.input == nil {
 				continue
 			}
-			if earlier.input.NormalizationAttemptID == i.NormalizationAttemptID {
+			if earlier.input.ConsolidationAttemptID == i.ConsolidationAttemptID {
 				x.inputReason = p.reject(key, invalid)
 				return
 			}

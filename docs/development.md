@@ -193,14 +193,14 @@ go run ./cmd/reviewer review-pr --repo owner/name --pr 123 --bucket your-dev-buc
 ```
 
 Choose an unused database name if this one exists. `review-pr` checks GitHub
-publisher identity, AWS/bucket access, database connectivity, and Codex synthesis
-login before admission. It uses immutable S3 input and commits branch/grouping
-outcomes before trusted history/publication. `--providers codex,grok` selects a
-subset. A failed extraction of successful native text blocks grouping; a provider
+publisher identity, AWS/bucket access, database connectivity, and login for the selected
+Normalize and Consolidate agents before admission. It uses immutable S3 input and commits the branch and Consolidate
+outcomes before Publish records history and publishes. `--providers codex,grok` selects a
+subset. A failed normalization of successful native text blocks consolidation; a provider
 failure does not stop siblings. Nonzero infrastructure/publication results require
 investigation even if some models succeeded.
 
-Retry finalization with its retained request without rerunning models:
+Retry Publish with its retained request without rerunning models:
 
 ```bash
 go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/finalize.json

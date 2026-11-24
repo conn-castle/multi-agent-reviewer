@@ -11,19 +11,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-func TestClaudeNormalizerSetupTokenMountIsPrivateAndProviderScoped(t *testing.T) {
-	args := strings.Join(NormalizeArgs(NormalizeJob{Provider: reviewer.Claude, Auth: "/legacy-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
+func TestClaudeFindingsAgentSetupTokenMountIsPrivateAndProviderScoped(t *testing.T) {
+	args := strings.Join(FindingsAgentArgs(FindingsAgentJob{Provider: reviewer.Claude, Auth: "/legacy-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
 	if !strings.Contains(args, "/private/setup-token:/claude-setup-token:ro") || !strings.Contains(args, "MAR_CLAUDE_SETUP_TOKEN_FILE=/claude-setup-token") || !strings.Contains(args, "REVIEWER_AUTH_SOURCE=/runtime") || !strings.Contains(args, "--agent\nclaude") {
 		t.Fatal("controlled stage missing its private Claude token handoff")
 	}
 	if strings.Contains(args, "/legacy-auth") || strings.Contains(args, "CLAUDE_CODE_OAUTH_TOKEN=") {
 		t.Fatal("credentials exposed in container arguments")
 	}
-	other := strings.Join(NormalizeArgs(NormalizeJob{Provider: reviewer.Grok, Auth: "/grok-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
+	other := strings.Join(FindingsAgentArgs(FindingsAgentJob{Provider: reviewer.Grok, Auth: "/grok-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
 	if strings.Contains(other, "setup-token") {
 		t.Fatal("another agent received Claude credentials")
 	}
@@ -155,8 +155,8 @@ func TestSharedJobAuthAllowsEmptyExistingAntigravityStore(t *testing.T) {
 	}
 }
 
-func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
-	rawArgs := NormalizeArgs(NormalizeJob{
+func TestFindingsArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
+	rawArgs := FindingsAgentArgs(FindingsAgentJob{
 		Provider:   reviewer.Grok,
 		Name:       "mar-norm-abcdefghijklmnop-grok",
 		Image:      ImageName(reviewer.Grok),
@@ -187,7 +187,7 @@ func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
 	if !slices.Contains(rawArgs, "normalize") {
 		t.Fatal("missing normalize command")
 	}
-	if !slices.Contains(rawArgs, "/schema/"+normalize.SchemaFileName) {
+	if !slices.Contains(rawArgs, "/schema/"+findings.SchemaFileName) {
 		t.Fatalf("container default schema file=%s", args)
 	}
 	if strings.Contains(args, "/checkout") {

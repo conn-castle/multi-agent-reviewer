@@ -11,10 +11,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -55,7 +55,7 @@ type PrepareRequest struct {
 	Repository             string                         `json:"repository"`
 	PullNumber             int                            `json:"pull_number"`
 	Bucket                 string                         `json:"bucket"`
-	NormalizationAttemptID string                         `json:"normalization_attempt_id"`
+	ConsolidationAttemptID string                         `json:"normalization_attempt_id"`
 	Providers              []ProviderWork                 `json:"providers"`
 }
 
@@ -71,9 +71,9 @@ type ReviewRequest struct {
 	Fixture           bool   `json:"fixture,omitempty"`
 }
 
-// ExtractRequest identifies one branch's extraction. It carries identities
+// NormalizeRequest identifies one branch's Normalize task. It carries identities
 // only: the source, model and reasoning come from committed run artifacts.
-type ExtractRequest struct {
+type NormalizeRequest struct {
 	Agent                  string `json:"agent,omitempty"`
 	ProductOutcome         string `json:"product_outcome,omitempty"`
 	RunID                  string `json:"run_id"`
@@ -81,11 +81,11 @@ type ExtractRequest struct {
 	ReviewerID             string `json:"reviewer_id,omitempty"`
 	Provider               string `json:"provider"`
 	ProviderAttemptID      string `json:"provider_attempt_id"`
-	NormalizationAttemptID string `json:"normalization_attempt_id"`
+	ConsolidationAttemptID string `json:"normalization_attempt_id"`
 	Fixture                bool   `json:"fixture,omitempty"`
 }
 
-type NormalizeRequest struct {
+type ConsolidateRequest struct {
 	Agent                  string                         `json:"agent,omitempty"`
 	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
 	Recovery               *RecoveryReference             `json:"recovery,omitempty"`
@@ -94,13 +94,13 @@ type NormalizeRequest struct {
 	Repository             string                         `json:"repository,omitempty"`
 	PullNumber             int                            `json:"pull_number,omitempty"`
 	Bucket                 string                         `json:"bucket"`
-	NormalizationAttemptID string                         `json:"normalization_attempt_id"`
+	ConsolidationAttemptID string                         `json:"normalization_attempt_id"`
 	Providers              []ProviderWork                 `json:"providers"`
 	Fixture                bool                           `json:"fixture,omitempty"`
 	SkipGitHub             bool                           `json:"skip_github,omitempty"`
 }
 
-type FinalizeRequest struct {
+type PublishRequest struct {
 	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
 	Recovery               *RecoveryReference             `json:"recovery,omitempty"`
 	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
@@ -108,7 +108,7 @@ type FinalizeRequest struct {
 	Repository             string                         `json:"repository,omitempty"`
 	PullNumber             int                            `json:"pull_number,omitempty"`
 	Bucket                 string                         `json:"bucket"`
-	NormalizationAttemptID string                         `json:"normalization_attempt_id"`
+	ConsolidationAttemptID string                         `json:"normalization_attempt_id"`
 	Providers              []ProviderWork                 `json:"providers"`
 	Fixture                bool                           `json:"fixture,omitempty"`
 	SkipGitHub             bool                           `json:"skip_github,omitempty"`
@@ -156,11 +156,11 @@ func withFailureDetail(out Outcome, err error) Outcome {
 		out.ExitCode, out.Signal = classified.ExitCode, classified.Signal
 		return out
 	}
-	var finalizer *finalize.Error
-	if errors.As(err, &finalizer) {
-		// The full credential-screened finalizer text keeps the authored cause
+	var publisher *publish.Error
+	if errors.As(err, &publisher) {
+		// The full credential-screened Publish task text keeps the authored cause
 		// (for example a SQLSTATE or GitHub request detail) with its reason.
-		out.Phase, out.Message = phaseOr(finalizer.Phase, out.Phase), reviewer.FailureMessage(finalizer)
+		out.Phase, out.Message = phaseOr(publisher.Phase, out.Phase), reviewer.FailureMessage(publisher)
 		return out
 	}
 	if message, ok := artifacts.ServiceMessage(err); ok {
@@ -203,9 +203,10 @@ func phaseOr(named, recorded string) string {
 }
 
 const (
-	StatusRecorded        = "recorded"
-	StatusFinalizerFailed = "finalizer_failed"
-	StatusNoop            = "noop"
+	StatusRecorded = "recorded"
+	// Stage failures retain the legacy wire value used by the workflow.
+	StatusStageFailed = "finalizer_failed"
+	StatusNoop        = "noop"
 )
 
 func LoadRequest(raw []byte, dest any) error {
@@ -248,17 +249,6 @@ func DecodeReview(raw []byte) (ReviewRequest, error) {
 	return req, nil
 }
 
-func DecodeExtract(raw []byte) (ExtractRequest, error) {
-	var req ExtractRequest
-	if err := LoadRequest(raw, &req); err != nil {
-		return ExtractRequest{}, err
-	}
-	if err := validateExtract(req); err != nil {
-		return ExtractRequest{}, err
-	}
-	return req, nil
-}
-
 func DecodeNormalize(raw []byte) (NormalizeRequest, error) {
 	var req NormalizeRequest
 	if err := LoadRequest(raw, &req); err != nil {
@@ -270,13 +260,24 @@ func DecodeNormalize(raw []byte) (NormalizeRequest, error) {
 	return req, nil
 }
 
-func DecodeFinalize(raw []byte) (FinalizeRequest, error) {
-	var req FinalizeRequest
+func DecodeConsolidate(raw []byte) (ConsolidateRequest, error) {
+	var req ConsolidateRequest
 	if err := LoadRequest(raw, &req); err != nil {
-		return FinalizeRequest{}, err
+		return ConsolidateRequest{}, err
 	}
-	if err := validateFinalize(req); err != nil {
-		return FinalizeRequest{}, err
+	if err := validateConsolidate(req); err != nil {
+		return ConsolidateRequest{}, err
+	}
+	return req, nil
+}
+
+func DecodePublish(raw []byte) (PublishRequest, error) {
+	var req PublishRequest
+	if err := LoadRequest(raw, &req); err != nil {
+		return PublishRequest{}, err
+	}
+	if err := validatePublish(req); err != nil {
+		return PublishRequest{}, err
 	}
 	return req, nil
 }
@@ -314,7 +315,7 @@ func validatePrepare(req PrepareRequest) error {
 	if !artifacts.ValidID(req.RunID) {
 		return failure.New("run id is invalid")
 	}
-	if !artifacts.ValidID(req.NormalizationAttemptID) {
+	if !artifacts.ValidID(req.ConsolidationAttemptID) {
 		return failure.New("attempt identity is invalid")
 	}
 	if _, _, err := prepare.ParseRepository(req.Repository); err != nil {
@@ -360,7 +361,7 @@ func validateReview(req ReviewRequest) error {
 	return requireFixtureMode(req.Fixture, false, req.ProductOutcome)
 }
 
-func validateExtract(req ExtractRequest) error {
+func validateNormalize(req NormalizeRequest) error {
 	if err := validProductOutcome(req.ProductOutcome); err != nil {
 		return err
 	}
@@ -376,15 +377,15 @@ func validateExtract(req ExtractRequest) error {
 	return req.Identity().Validate()
 }
 
-func (r ExtractRequest) Identity() stage.ExtractionIdentity {
-	return stage.ExtractionIdentity{RunID: r.RunID, ReviewerID: r.ReviewerID, Provider: r.Provider, ProviderAttemptID: r.ProviderAttemptID, NormalizationAttemptID: r.NormalizationAttemptID}
+func (r NormalizeRequest) Identity() stage.NormalizationIdentity {
+	return stage.NormalizationIdentity{RunID: r.RunID, ReviewerID: r.ReviewerID, Provider: r.Provider, ProviderAttemptID: r.ProviderAttemptID, ConsolidationAttemptID: r.ConsolidationAttemptID}
 }
 
-func validateNormalize(req NormalizeRequest) error {
+func validateConsolidate(req ConsolidateRequest) error {
 	if req.StoredInput != nil {
 		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0)
 	}
-	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.NormalizationAttemptID) {
+	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.ConsolidationAttemptID) {
 		return failure.New("attempt identity is invalid")
 	}
 	if !artifacts.ValidBucket(req.Bucket) {
@@ -396,11 +397,11 @@ func validateNormalize(req NormalizeRequest) error {
 	return requireFixtureMode(req.Fixture, req.SkipGitHub, providerProductOutcome(req.Providers))
 }
 
-func validateFinalize(req FinalizeRequest) error {
+func validatePublish(req PublishRequest) error {
 	if req.StoredInput != nil {
 		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0)
 	}
-	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.NormalizationAttemptID) {
+	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.ConsolidationAttemptID) {
 		return failure.New("attempt identity is invalid")
 	}
 	if !artifacts.ValidBucket(req.Bucket) {

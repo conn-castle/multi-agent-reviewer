@@ -93,7 +93,7 @@ func TestLocalS3ConcurrentDeliveriesReuseOneCompleteDescriptor(t *testing.T) {
 	if err := json.Unmarshal(stored.Bytes(), &canonical); err != nil {
 		t.Fatal(err)
 	}
-	if canonical.NormalizationAttemptID != compact.NormalizationAttemptID || canonical.Providers[0].ProviderAttemptID != compact.Providers[0].ProviderAttemptID {
+	if canonical.ConsolidationAttemptID != compact.ConsolidationAttemptID || canonical.Providers[0].ProviderAttemptID != compact.Providers[0].ProviderAttemptID {
 		t.Fatal("workflow schedule differs from immutable winner")
 	}
 }

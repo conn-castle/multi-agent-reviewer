@@ -88,7 +88,7 @@ func (r *PrepareRequest) hydrate(ctx context.Context, store artifacts.Store) err
 	if err != nil {
 		return err
 	}
-	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.NormalizationAttemptID != input.NormalizationAttemptID || r.Automatic != input.Automatic || r.LifecycleEpoch != input.LifecycleEpoch {
+	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.ConsolidationAttemptID != input.ConsolidationAttemptID || r.Automatic != input.Automatic || r.LifecycleEpoch != input.LifecycleEpoch {
 		return failure.New("stored preparation identity differs from request")
 	}
 	if r.StageAgents != nil && *r.StageAgents != *StageAgentsFor(input.Settings) {
@@ -98,7 +98,7 @@ func (r *PrepareRequest) hydrate(ctx context.Context, store artifacts.Store) err
 	*r = input
 	return nil
 }
-func (r *NormalizeRequest) hydrate(ctx context.Context, store artifacts.Store) error {
+func (r *ConsolidateRequest) hydrate(ctx context.Context, store artifacts.Store) error {
 	if r.StoredInput == nil {
 		return nil
 	}
@@ -106,13 +106,13 @@ func (r *NormalizeRequest) hydrate(ctx context.Context, store artifacts.Store) e
 	if err != nil {
 		return err
 	}
-	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.NormalizationAttemptID != input.NormalizationAttemptID {
-		return failure.New("stored normalization identity differs from request")
+	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.ConsolidationAttemptID != input.ConsolidationAttemptID {
+		return failure.New("stored consolidation identity differs from request")
 	}
 	r.Providers, r.Recovery, r.StoredInput = input.Providers, input.Recovery, nil
-	return validateNormalize(*r)
+	return validateConsolidate(*r)
 }
-func (r *FinalizeRequest) hydrate(ctx context.Context, store artifacts.Store) error {
+func (r *PublishRequest) hydrate(ctx context.Context, store artifacts.Store) error {
 	if r.StoredInput == nil {
 		return nil
 	}
@@ -120,11 +120,11 @@ func (r *FinalizeRequest) hydrate(ctx context.Context, store artifacts.Store) er
 	if err != nil {
 		return err
 	}
-	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.NormalizationAttemptID != input.NormalizationAttemptID {
-		return failure.New("stored finalization identity differs from request")
+	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.ConsolidationAttemptID != input.ConsolidationAttemptID {
+		return failure.New("stored publication identity differs from request")
 	}
 	r.Providers, r.Recovery, r.StoredInput = input.Providers, input.Recovery, nil
-	return validateFinalize(*r)
+	return validatePublish(*r)
 }
 
 func RecoveryInputPath(generation int64) string {

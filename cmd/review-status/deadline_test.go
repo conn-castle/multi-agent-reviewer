@@ -53,7 +53,7 @@ func TestWorkflowHandlerMetadataMatrix(t *testing.T) {
 						t.Fatal(err)
 					}
 					if mode == "extraction" {
-						event.Extraction = &reviewstatus.ExtractionReport{}
+						event.Normalization = &reviewstatus.NormalizationReport{}
 					}
 					_, err = handler(context.Background(), event)
 				}

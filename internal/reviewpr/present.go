@@ -7,9 +7,9 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -23,7 +23,7 @@ func printPreviews(print func(string), agg Result) {
 
 // previewOrReason is the printed preview. A render failure is logged and
 // takes the preview's place as its MAR-authored reason, so it is never silent.
-func previewOrReason(runID string, a normalize.Attribution, head string, review normalize.Review) string {
+func previewOrReason(runID string, a findings.Attribution, head string, review findings.Review) string {
 	preview, err := renderAttemptPreview(runID, a, head, review)
 	if err == nil {
 		return preview
@@ -32,27 +32,27 @@ func previewOrReason(runID string, a normalize.Attribution, head string, review 
 	return "preview unavailable: " + reviewer.FailureMessage(err)
 }
 
-// renderPreview knows no normalization attempt, so it accepts no attribution
+// renderPreview knows no consolidation attempt, so it accepts no attribution
 // line.
-func renderPreview(runID, head string, review normalize.Review) (string, error) {
-	return renderAttemptPreview(runID, normalize.Attribution{}, head, review)
+func renderPreview(runID, head string, review findings.Review) (string, error) {
+	return renderAttemptPreview(runID, findings.Attribution{}, head, review)
 }
 
 // previewAttribution is what the local run already holds about its
-// normalization attempt: grouping ran over exactly the verified findings of
-// its extractions, so an attribution line may name only those.
-func previewAttribution(normalizationAttemptID string, attempts []ProviderAttempt) normalize.Attribution {
+// consolidation attempt: consolidation ran over exactly the verified findings of
+// its normalization results, so an attribution line may name only those.
+func previewAttribution(consolidationAttemptID string, attempts []ProviderAttempt) findings.Attribution {
 	known := map[string]bool{}
 	for _, attempt := range attempts {
-		for _, finding := range attempt.Extraction.Findings {
+		for _, finding := range attempt.Normalization.Findings {
 			known[finding.ID] = true
 		}
 	}
-	return normalize.Attribution{AttemptID: normalizationAttemptID, IsFinding: func(id string) bool { return known[id] }}
+	return findings.Attribution{AttemptID: consolidationAttemptID, IsFinding: func(id string) bool { return known[id] }}
 }
 
-func renderAttemptPreview(runID string, a normalize.Attribution, head string, review normalize.Review) (string, error) {
-	rendered, err := finalize.RenderAttempt(runID, head, a, review)
+func renderAttemptPreview(runID string, a findings.Attribution, head string, review findings.Review) (string, error) {
+	rendered, err := publish.RenderAttempt(runID, head, a, review)
 	if err != nil {
 		return "", err
 	}
@@ -66,7 +66,7 @@ func renderAttemptPreview(runID string, a normalize.Attribution, head string, re
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
-func writePreviewComments(b *strings.Builder, heading string, comments []finalize.ReviewComment) {
+func writePreviewComments(b *strings.Builder, heading string, comments []publish.ReviewComment) {
 	if len(comments) == 0 {
 		b.WriteString(heading + ": none\n")
 		return
@@ -75,7 +75,7 @@ func writePreviewComments(b *strings.Builder, heading string, comments []finaliz
 	for i, comment := range comments {
 		fmt.Fprintf(b, "%d. %s %s:%d\n", i+1, strconv.Quote(comment.Path), comment.Side, comment.Line)
 		// As GitHub shows it: without the hidden attribution line.
-		b.WriteString(strings.TrimRight(normalize.CommentContent(comment.Body), "\n"))
+		b.WriteString(strings.TrimRight(findings.CommentContent(comment.Body), "\n"))
 		b.WriteByte('\n')
 	}
 }
@@ -96,8 +96,8 @@ func printSummary(print func(string), agg Result) {
 			attempt.Manifest.Classification,
 			attempt.AttemptID,
 			reviewArtifact(attempt),
-			attempt.ExtractionStatus,
-			extractionClass(attempt),
+			attempt.NormalizationStatus,
+			normalizationClass(attempt),
 		)
 	}
 	_ = w.Flush()
@@ -107,10 +107,10 @@ func printSummary(print func(string), agg Result) {
 	normOutcome := "skipped"
 	normClass := ""
 	normAttempt := ""
-	if agg.Normalization != nil && !agg.Normalization.Skipped {
-		normOutcome = agg.Normalization.Manifest.Outcome
-		normClass = agg.Normalization.Manifest.Classification
-		normAttempt = agg.Normalization.AttemptID
+	if agg.Consolidation != nil && !agg.Consolidation.Skipped {
+		normOutcome = agg.Consolidation.Manifest.Outcome
+		normClass = agg.Consolidation.Manifest.Classification
+		normAttempt = agg.Consolidation.AttemptID
 	}
 	print("normalize: " + normOutcome)
 	if normClass != "" {
@@ -119,10 +119,10 @@ func printSummary(print func(string), agg Result) {
 	if normAttempt != "" {
 		print("normalize-attempt: " + normAttempt)
 	}
-	if agg.Normalization != nil && len(agg.Normalization.Warnings) > 0 {
+	if agg.Consolidation != nil && len(agg.Consolidation.Warnings) > 0 {
 		// Advisory only; reasons stay in the protected warnings artifact.
-		ids := make([]string, 0, len(agg.Normalization.Warnings))
-		for _, w := range agg.Normalization.Warnings {
+		ids := make([]string, 0, len(agg.Consolidation.Warnings))
+		for _, w := range agg.Consolidation.Warnings {
 			ids = append(ids, w.FindingID)
 		}
 		print("fidelity-warnings: " + strings.Join(ids, ", "))
@@ -131,8 +131,8 @@ func printSummary(print func(string), agg Result) {
 }
 
 func publicationSummary(agg Result) string {
-	f := agg.Finalization
-	if agg.FinalizerErr != nil {
+	f := agg.Publish
+	if agg.PublishStageErr != nil {
 		if f == nil || f.Publication == nil || !(f.Created || f.Reused) {
 			return "finalizer-failed"
 		}
@@ -153,7 +153,7 @@ func publicationSummary(agg Result) string {
 	return "recorded"
 }
 
-func publicationStatus(f finalize.Result) string {
+func publicationStatus(f publish.Result) string {
 	if f.Reused {
 		return "reused"
 	}
@@ -170,12 +170,12 @@ func reviewArtifact(attempt ProviderAttempt) string {
 	return ""
 }
 
-func extractionClass(attempt ProviderAttempt) string {
-	if attempt.ExtractionStatus == manifests.ExtractionSkippedNativeFailure {
+func normalizationClass(attempt ProviderAttempt) string {
+	if attempt.NormalizationStatus == manifests.NormalizationSkippedNativeFailure {
 		return ""
 	}
-	if attempt.Extraction.Manifest.Classification != "" {
-		return attempt.Extraction.Manifest.Classification
+	if attempt.Normalization.Manifest.Classification != "" {
+		return attempt.Normalization.Manifest.Classification
 	}
-	return string(reviewer.Classify(attempt.Extraction.Err))
+	return string(reviewer.Classify(attempt.Normalization.Err))
 }

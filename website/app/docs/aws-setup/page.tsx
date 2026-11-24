@@ -101,7 +101,7 @@ export default function AWSSetup() {
         <li>
           Have access to an eligible MAR release, a GitHub user who can approve
           the App on the intended GitHub account, and accounts for the reviewers
-          and the agents that will prepare the combined review.
+          and the agents for Normalize and Consolidate.
         </li>
       </ul>
       <p>
