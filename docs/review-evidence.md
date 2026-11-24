@@ -493,13 +493,28 @@ has its own deadline and failure reason. Exhausted event storage failures retain
 ## Operational logs
 
 Each MAR stack's CloudFormation `LogLevel` accepts `DEBUG`, `INFO`, `WARN` and
-`ERROR` and defaults to `INFO`. Change it only after setup has completed and
+`ERROR` and defaults to `INFO`. `DEBUG` covers MAR's own lines only; the
+setup functions and the downloader keep dependency records, such as the AWS
+SDK's, at Warning and above. Change it only after setup has completed and
 while no review or update is running. Use one CloudFormation update per stack
 whose logging should change, keeping its current template and every other
 parameter's previous value. A review that is running or is admitted during an
 application-stack change can fail, and that change also reruns database schema
 provisioning. Older application and lifecycle stacks get `INFO` when their next
 MAR update introduces the parameter.
+
+Every CloudWatch log group managed by the application and update stacks
+keeps 30 days. An update reduces retention for the update system's Lambda log
+groups from 90 days to 30 days, so CloudWatch deletes their entries older
+than 30 days. Export those entries before the update if you need them.
+Lambda creates the setup log groups and CodeBuild creates its build log groups
+on demand. Those groups follow the account's CloudWatch retention settings.
+[CloudWatch log retention](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/Working-with-log-groups-and-streams.html).
+
+After the update, the provider sign-in timing rules stop sending ECS and Step
+Functions events directly to CloudWatch Logs. Existing entries in the retained
+**AuthTimingLogs** group expire after 30 days. The existing CloudWatch Logs
+resource policy for that group stays in place.
 
 Go services and stage containers write one JSON object per log line. Lambda
 functions and the CodeBuild worker log to stdout. Stage containers log to
@@ -837,44 +852,26 @@ successful recovery; exhausted/permanent failures stay explicit.
 
 ### Lambda platform logs
 
-The application and update templates configure JSON logs with application
-level `DEBUG` for their Go Lambda functions. The shared system level is
-`INFO`, with a `WARN` override for the review recorder. MAR's writer emits
-`INFO` and above, and Lambda assigns `INFO` to
-application output without a level, so the application level filters none of
-MAR's lines. The writer's own level is what limits them: a line below `INFO`
-would need the writer changed, not only this setting. The browser setup template's Python functions keep text logs with
-no level setting, as before: on the Python runtime an application level also
-sets the root logger's level, which would let the AWS SDK's debug records,
-including response bodies, into the logs.
+The application and update Lambda functions use JSON logs with AWS system level
+`WARN`. New installations also use these settings for the browser setup
+functions. A MAR update leaves the original setup stack in place, so its
+functions keep their existing log format and settings. MAR's `LogLevel`
+controls which application lines are written.
 
-After deployment, look for AWS system events by their `type` and use `time` for
-the event timestamp. The AWS schema describes `platform.start` and
-`platform.report` with the invocation ID at `record.requestId`. The report's
-`record.metrics` can include `durationMs`, `billedDurationMs`,
-`memorySizeMB`, `maxMemoryUsedMB` and `initDurationMs`. At system level
-`INFO`, AWS assigns `platform.start` and a successful `platform.report` to
-`INFO`, and an event with a non-success status, and `platform.logsDropped`, to
-`WARN`, so they are written. A successful `platform.runtimeDone` is `DEBUG` and
-is not written.
-[Lambda system log format](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-logformat.html),
-[system log levels](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-log-level.html),
+At system level `WARN`, a routine successful invocation writes no AWS system lines.
+When a handler returns or raises an error, the invocation writes only the
+application or runtime error line. On a timeout or an out-of-memory kill,
+Lambda writes `platform.runtimeDone` and `platform.report` with the failure
+status. Both were observed on a Python function and are not yet confirmed on a
+Go function.
+Look up the invocation by `record.requestId` in the AWS events and by
+`lambda_request_id` in MAR's Go logs. AWS system events display their
+timestamp in `time`.
+[Lambda system log levels](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-log-level.html),
 [platform event schema](https://docs.aws.amazon.com/lambda/latest/dg/telemetry-schema-reference.html).
 
-A log group can hold both formats. Entries written before the change keep
-their text format, and output a function writes that is not JSON can stay
-text after it. For an older invocation, look for `START` and
-`REPORT RequestId: <id>` in text where JSON has `platform.start` and
-`type = "platform.report"` with `record.requestId = "<id>"`. AWS documents no
-JSON counterpart of the text `END` line. Within MAR's Go logs, use
-`lambda_request_id` for the same invocation. Still awaiting verification on a
-development installation: the exact CloudWatch events for invocation end and
-failures, including timeouts; whether `platform.report` carries
-`initDurationMs` where the text `REPORT` line showed an init duration; whether
-`platform.initStart` for MAR's image functions carries a runtime version, which
-AWS assigns to `INFO`, or none, which AWS assigns to `DEBUG` and is then not
-written; the stored fields on MAR's Go logs; and the framing of Go runtime
-text.
+Older text logs remain readable until they expire. For an invocation logged in
+text format, look for `REPORT RequestId: <id>`.
 
 ### Reporting and recovery
 
@@ -1198,8 +1195,8 @@ changes are introduced. At 1,000 reviews/month × six tasks × seven records per
 30-minute task × a conservative 2 KiB/record, ingestion is about 0.086 GB/month.
 At the [current CloudWatch Logs example rate](https://aws.amazon.com/cloudwatch/pricing/)
 of $0.50/GB (US East, checked 2026-11-16), this is about $0.043/month before free
-tier, with negligible two-week retention storage. Even doubling this volume
-stays well under $0.25/month. Metadata polling stays inside the task; there are
+tier, with negligible storage for 30 days of retention. Even doubling this
+volume stays well under $0.25/month. Metadata polling stays inside the task; there are
 no metric API calls. Query scan costs depend on the selected groups/time range.
 
 ## Antigravity stalls
@@ -1284,7 +1281,7 @@ writer gate, a throttled, timed-out or unavailable AWS read, a missing
 execution, and a history that may still be lagging behind its terminal event,
 and logs these at Error only on the final receive. A delivery that keeps
 retrying eventually reaches the dead-letter queue after the receive limit. The
-recorder uses the same seven-day log retention as the application's review
+recorder uses the same 30-day log retention as the application's review
 status function.
 
 During an update, a leftover recorder registration can hold the drain for at
@@ -1342,7 +1339,7 @@ maintenance activity. Successful deliveries add no CloudWatch log volume.
 The estimate assumes small SQS messages and no redelivery, idle polls or
 free-tier credits. S3 object retention is additional. Preparation fallback,
 additional launches and retries increase request and compute costs. Failure
-logs incur ingestion and seven-day storage charges.
+logs incur ingestion and 30-day storage charges.
 [Lambda pricing](https://aws.amazon.com/lambda/pricing/) ·
 [S3 pricing](https://aws.amazon.com/s3/pricing/) ·
 [SQS pricing](https://aws.amazon.com/sqs/pricing/) ·

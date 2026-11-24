@@ -131,7 +131,7 @@ export class LifecycleStack extends cdk.Stack {
       MAR_AWS_ACCOUNT: this.account,
       MAR_CATALOG_URL: catalogURL.valueAsString,
     };
-    const logging = Object.entries(platformLogging.goLambda)
+    const logging = Object.entries(platformLogging.lambda)
       .map(([name, value]) => `${name}=${value}`)
       .join(" ");
     const fn = (id: string, mode: string, seconds: number) => {
@@ -144,7 +144,7 @@ export class LifecycleStack extends cdk.Stack {
         ],
       });
       const log = new logs.LogGroup(this, `${id}Logs`, {
-        retention: logs.RetentionDays.THREE_MONTHS,
+        retention: logs.RetentionDays.ONE_MONTH,
         removalPolicy: cdk.RemovalPolicy.RETAIN,
       });
       const f = new lambda.CfnFunction(this, id, {

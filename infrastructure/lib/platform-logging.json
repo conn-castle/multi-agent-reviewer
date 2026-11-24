@@ -5,16 +5,10 @@
     "AllowedValues": ["DEBUG", "INFO", "WARN", "ERROR"],
     "Description": "The minimum level for Multi-Agent Reviewer application logs."
   },
-  "goLambda": {
+  "lambda": {
     "LogFormat": "JSON",
     "ApplicationLogLevel": "DEBUG",
-    "SystemLogLevel": "INFO"
-  },
-  "goLambdaOverrides": {
-    "ReviewRecorder": { "SystemLogLevel": "WARN" }
-  },
-  "pythonLambda": {
-    "LogFormat": "Text"
+    "SystemLogLevel": "WARN"
   },
   "stepFunctions": {
     "Level": "OFF",

@@ -788,7 +788,7 @@ export class ReviewerStack extends cdk.Stack {
           ),
         },
         logGroup: new logs.LogGroup(this, `${id}Logs`, {
-          retention: logs.RetentionDays.TWO_WEEKS,
+          retention: logs.RetentionDays.ONE_MONTH,
         }),
       });
       (fn.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
@@ -901,7 +901,7 @@ export class ReviewerStack extends cdk.Stack {
         MAR_GITHUB_PRIVATE_KEY_PARAMETER: props.githubPrivateKeyParameterName,
       },
       logGroup: new logs.LogGroup(this, "ReviewStatusLogs", {
-        retention: logs.RetentionDays.ONE_WEEK,
+        retention: logs.RetentionDays.ONE_MONTH,
       }),
     });
     // Explicit digest URI also handles unresolved release parameters for Lambda.
@@ -975,7 +975,7 @@ export class ReviewerStack extends cdk.Stack {
           MAR_BUCKET: bucket.bucketName,
         },
         logGroup: new logs.LogGroup(this, "ExtractionStatusLogs", {
-          retention: logs.RetentionDays.ONE_WEEK,
+          retention: logs.RetentionDays.ONE_MONTH,
         }),
       },
     );
@@ -1014,7 +1014,7 @@ export class ReviewerStack extends cdk.Stack {
           MAR_HANDLER_MODE: "reconcile-launch",
         },
         logGroup: new logs.LogGroup(this, "LaunchReconciliationLogs", {
-          retention: logs.RetentionDays.TWO_WEEKS,
+          retention: logs.RetentionDays.ONE_MONTH,
         }),
       },
     );
@@ -1079,7 +1079,7 @@ export class ReviewerStack extends cdk.Stack {
         MAR_GITHUB_PRIVATE_KEY_PARAMETER: props.githubPrivateKeyParameterName,
       },
       logGroup: new logs.LogGroup(this, "ReviewAdmissionLogs", {
-        retention: logs.RetentionDays.TWO_WEEKS,
+        retention: logs.RetentionDays.ONE_MONTH,
       }),
     });
     (admission.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
@@ -1127,7 +1127,7 @@ export class ReviewerStack extends cdk.Stack {
         ephemeralStorageSize: cdk.Size.gibibytes(10),
         environment: { MAR_HANDLER_MODE: mode },
         logGroup: new logs.LogGroup(this, `${id}Logs`, {
-          retention: logs.RetentionDays.TWO_WEEKS,
+          retention: logs.RetentionDays.ONE_MONTH,
         }),
       });
       (fn.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
@@ -1585,12 +1585,14 @@ export class ReviewerStack extends cdk.Stack {
       );
     }
 
-    // ECS task records are short-lived. Preserve only timing/identity fields,
-    // never the raw event (which includes command/environment overrides).
+    // Keep the existing group so its sign-in timing events expire in place.
     const authTimingLogs = new logs.LogGroup(this, "AuthTimingLogs", {
-      retention: logs.RetentionDays.TWO_WEEKS,
+      retention: logs.RetentionDays.ONE_MONTH,
     });
-    const authTimingPolicy = new logs.ResourcePolicy(this, "AuthTimingPolicy", {
+
+    // The update role cannot delete this account-level Logs resource policy.
+    // Keep it in the stack. Nothing writes through it once the rules are removed.
+    new logs.ResourcePolicy(this, "AuthTimingPolicy", {
       policyStatements: [
         new iam.PolicyStatement({
           principals: [
@@ -1605,92 +1607,6 @@ export class ReviewerStack extends cdk.Stack {
         }),
       ],
     });
-    const timingEvents: Array<{
-      id: string;
-      source: string;
-      detailType: string;
-      detail: Record<string, string[]>;
-      fields: Record<string, string>;
-    }> = [
-      {
-        id: "AuthTaskTiming",
-        source: "aws.ecs",
-        detailType: "ECS Task State Change",
-        detail: {
-          clusterArn: [cluster.clusterArn],
-          taskDefinitionArn: Object.values(authTasks).map(
-            (task) => task.definition.taskDefinitionArn,
-          ),
-          lastStatus: ["RUNNING", "STOPPED"],
-        },
-        fields: {
-          task_arn: "$.detail.taskArn",
-          task_definition: "$.detail.taskDefinitionArn",
-          status: "$.detail.lastStatus",
-          created_at: "$.detail.createdAt",
-          pull_started_at: "$.detail.pullStartedAt",
-          pull_stopped_at: "$.detail.pullStoppedAt",
-          started_at: "$.detail.startedAt",
-          stopped_at: "$.detail.stoppedAt",
-          availability_zone: "$.detail.availabilityZone",
-          cpu: "$.detail.cpu",
-          memory: "$.detail.memory",
-          platform_version: "$.detail.platformVersion",
-          image_digest: "$.detail.containers[0].imageDigest",
-          stop_code: "$.detail.stopCode",
-        },
-      },
-      {
-        id: "AuthWorkflowTiming",
-        source: "aws.states",
-        detailType: "Step Functions Execution Status Change",
-        detail: {
-          stateMachineArn: Object.values(connectionMachines).map(
-            (machine) => machine.stateMachineArn,
-          ),
-        },
-        fields: {
-          execution_arn: "$.detail.executionArn",
-          status: "$.detail.status",
-          started_at: "$.detail.startDate",
-          stopped_at: "$.detail.stopDate",
-        },
-      },
-    ];
-    for (const event of timingEvents) {
-      const { fields } = event;
-      const rule = new events.CfnRule(this, event.id, {
-        eventPattern: {
-          source: [event.source],
-          "detail-type": [event.detailType],
-          detail: event.detail,
-        },
-        targets: [
-          {
-            id: "TimingLog",
-            arn: this.formatArn({
-              service: "logs",
-              resource: "log-group",
-              resourceName: authTimingLogs.logGroupName,
-              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
-            }),
-            inputTransformer: {
-              inputPathsMap: { eventTime: "$.time", ...fields },
-              // The message is one JSON object so Logs Insights discovers each
-              // field. Every value is quoted: an absent ECS timestamp becomes
-              // "" rather than invalid JSON or zero latency.
-              inputTemplate: `{"timestamp":<eventTime>,"message":${JSON.stringify(
-                `{${[
-                  `"event":"${event.id}"`,
-                  ...Object.keys(fields).map((key) => `"${key}":"<${key}>"`),
-                ].join(",")}}`,
-              )}}`,
-            },
-          },
-        ],
-      });
-      rule.node.addDependency(authTimingPolicy);
-    }
 
     const authTable = new dynamodb.Table(this, "ManagementAuth", {
       partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
@@ -1760,7 +1676,7 @@ export class ReviewerStack extends cdk.Stack {
           MAR_AUTH_TABLE: authTable.tableName,
         },
         logGroup: new logs.LogGroup(this, "ReviewAuthorizerLogs", {
-          retention: logs.RetentionDays.ONE_WEEK,
+          retention: logs.RetentionDays.ONE_MONTH,
         }),
       },
     );
@@ -1925,7 +1841,7 @@ export class ReviewerStack extends cdk.Stack {
           MAR_AWS_ACCOUNT: this.account,
         },
         logGroup: new logs.LogGroup(this, "HistoryReaderProvisionerLogs", {
-          retention: logs.RetentionDays.ONE_WEEK,
+          retention: logs.RetentionDays.ONE_MONTH,
         }),
       },
     );
@@ -2064,7 +1980,7 @@ export class ReviewerStack extends cdk.Stack {
         MAR_GITHUB_INSTALLATION_ID: githubIdString(props.githubInstallationId),
       },
       logGroup: new logs.LogGroup(this, "ManagementLogs", {
-        retention: logs.RetentionDays.ONE_WEEK,
+        retention: logs.RetentionDays.ONE_MONTH,
       }),
     });
     (management.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
@@ -2341,7 +2257,7 @@ export class ReviewerStack extends cdk.Stack {
           MAR_AUTH_TABLE: authTable.tableName,
         },
         logGroup: new logs.LogGroup(this, "ModelCatalogResultLogs", {
-          retention: logs.RetentionDays.ONE_WEEK,
+          retention: logs.RetentionDays.ONE_MONTH,
         }),
       },
     );
@@ -3179,7 +3095,7 @@ function trustedStage(
   });
   dropCaps(linux);
   const logGroup = new logs.LogGroup(scope, `${id}Logs`, {
-    retention: logs.RetentionDays.TWO_WEEKS,
+    retention: logs.RetentionDays.ONE_MONTH,
     removalPolicy: cdk.RemovalPolicy.DESTROY,
   });
   const secrets: Record<string, ecs.Secret> = {};
@@ -3285,7 +3201,7 @@ function providerStage(
   });
   dropCaps(linux);
   const logGroup = new logs.LogGroup(scope, `${id}Logs`, {
-    retention: logs.RetentionDays.TWO_WEEKS,
+    retention: logs.RetentionDays.ONE_MONTH,
     removalPolicy: cdk.RemovalPolicy.DESTROY,
   });
   const secrets: Record<string, ecs.Secret> = {};

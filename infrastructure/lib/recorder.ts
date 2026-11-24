@@ -37,7 +37,7 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
     removalPolicy: cdk.RemovalPolicy.RETAIN,
   });
   const logGroup = new logs.LogGroup(scope, "ReviewRecorderLogs", {
-    retention: logs.RetentionDays.ONE_WEEK,
+    retention: logs.RetentionDays.ONE_MONTH,
   });
   const table = scope.formatArn({
     service: "dynamodb",

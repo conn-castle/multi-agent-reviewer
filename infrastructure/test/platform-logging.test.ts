@@ -53,7 +53,7 @@ test("a function that is not an image fails synthesis", () => {
   );
 });
 
-test("the recorder overrides the shared system level and preserves its log group", () => {
+test("each function has system WARN and keeps its log group", () => {
   const stack = new cdk.Stack(new cdk.App(), "Probe");
   applyPlatformLogging(stack, "INFO");
   const repository = ecr.Repository.fromRepositoryName(
@@ -61,10 +61,7 @@ test("the recorder overrides the shared system level and preserves its log group
     "Images",
     "mar-images",
   );
-  const checks = [
-    ["ReviewRecorder", "WARN"],
-    ["OtherFunction", "INFO"],
-  ].map(([id, level]) => {
+  const checks = ["ReviewRecorder", "OtherFunction"].map((id) => {
     const logGroup = new logs.LogGroup(stack, `${id}Logs`);
     const groupId = stack.getLogicalId(
       logGroup.node.defaultChild as logs.CfnLogGroup,
@@ -76,16 +73,16 @@ test("the recorder overrides the shared system level and preserves its log group
     const logicalId = stack.getLogicalId(
       fn.node.defaultChild as lambda.CfnFunction,
     );
-    return { logicalId, groupId, level };
+    return { logicalId, groupId };
   });
   const functions = Template.fromStack(stack).findResources(
     "AWS::Lambda::Function",
   );
-  for (const { logicalId, groupId, level } of checks) {
+  for (const { logicalId, groupId } of checks) {
     expect(functions[logicalId].Properties.LoggingConfig).toEqual({
       LogFormat: "JSON",
       ApplicationLogLevel: "DEBUG",
-      SystemLogLevel: level,
+      SystemLogLevel: "WARN",
       LogGroup: { Ref: groupId },
     });
   }

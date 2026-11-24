@@ -5,11 +5,6 @@ import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import { IConstruct } from "constructs";
 import platformLogging from "./platform-logging.json";
 
-const goLambdaOverrides: Record<
-  string,
-  Partial<typeof platformLogging.goLambda>
-> = platformLogging.goLambdaOverrides;
-
 export function applicationLogLevel(stack: cdk.Stack): string {
   const { Type, Default, AllowedValues, Description } =
     platformLogging.logLevel;
@@ -26,19 +21,16 @@ export function applyPlatformLogging(stack: cdk.Stack, level: string): void {
   cdk.Aspects.of(stack).add({
     visit(node: IConstruct) {
       if (node instanceof lambda.CfnFunction) {
-        // On a managed runtime an application log level can also set the
-        // language's root logger level, as it does for Python.
+        // On Python, the profile's application level also sets the root
+        // logger, admitting AWS SDK debug records. The setup functions cap it
+        // in app-logging.py; a managed-runtime function here would not.
         if (node.packageType !== "Image")
           throw new Error(
-            `${node.node.path} is not an image function; the shared Lambda logging settings are only for MAR's Go images`,
+            `${node.node.path} is not an image function; a managed runtime needs its dependency loggers capped before it can use the shared Lambda logging profile`,
           );
         node.addPropertyOverride("Environment.Variables.MAR_LOG_LEVEL", level);
         // Set the leaves so an existing LogGroup reference survives.
-        const functionId = node.node.scope?.node.id ?? "";
-        for (const [name, value] of Object.entries({
-          ...platformLogging.goLambda,
-          ...goLambdaOverrides[functionId],
-        }))
+        for (const [name, value] of Object.entries(platformLogging.lambda))
           node.addPropertyOverride(`LoggingConfig.${name}`, value);
       } else if (node instanceof ecs.ContainerDefinition) {
         node.addEnvironment("MAR_LOG_LEVEL", level);

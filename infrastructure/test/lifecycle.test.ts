@@ -190,7 +190,7 @@ test.each([false, true])(
       expect(resource.Properties.LoggingConfig).toEqual({
         LogFormat: "JSON",
         ApplicationLogLevel: "DEBUG",
-        SystemLogLevel: "INFO",
+        SystemLogLevel: "WARN",
         LogGroup: fullConfig.LogGroup,
       });
       expect(bootstrap.Resources[fullConfig.LogGroup.Ref]).toEqual(
@@ -202,6 +202,19 @@ test.each([false, true])(
     }
   },
 );
+
+test("every update stack log group retains 30 days", () => {
+  const groups = Template.fromJSON(release().lifecycle).findResources(
+    "AWS::Logs::LogGroup",
+  );
+  expect(Object.keys(groups)).toHaveLength(4);
+  for (const [id, group] of Object.entries(groups)) {
+    expect({ id, retention: group.Properties?.RetentionInDays }).toEqual({
+      id,
+      retention: 30,
+    });
+  }
+});
 
 test("the update stack pins function and state machine logging", () => {
   const { assets, lifecycle } = release();
@@ -222,13 +235,12 @@ test("the update stack pins function and state machine logging", () => {
       new RegExp(`^${id}Logs[A-F0-9]{8}$`).test(group),
     );
     expect(groupIds).toHaveLength(1);
-    // MAR's Go image; a Python function must not get the JSON profile.
     expect(fn.Properties.PackageType).toBe("Image");
     expect(fn.Properties.Runtime).toBeUndefined();
     expect(fn.Properties.LoggingConfig).toEqual({
       LogFormat: "JSON",
       ApplicationLogLevel: "DEBUG",
-      SystemLogLevel: "INFO",
+      SystemLogLevel: "WARN",
       LogGroup: { Ref: groupIds[0] },
     });
   }

@@ -9,12 +9,14 @@ const productionContext = JSON.parse(
   readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
 ).context;
 
-// Fingerprints of every non-recorder resource synthesized from main 806b127.
-// Generated with the release packaging flags, including its digest parameters;
-// sort by logical ID while preserving each resource's original JSON bytes.
+// Fingerprints of every non-recorder resource, synthesized with the release
+// packaging flags and parameters and sorted by logical ID. They were taken from
+// this repository after Lambda system logging moved to WARN and log retention
+// to 30 days; before that change they matched main 806b127. Regenerate them only
+// for an intended change outside the recorder.
 const baseline = {
-  default: "4790cc600ce00a513d511aa6336b35ffd2709e8d1ee8d53f82c3f5c3185d61bc",
-  canary: "1277c03fb35ca492c16747392f5d4f6664412c49a79d2831a59839621efb0ea6",
+  default: "b1e2886236a23a36fa8c96fe721bfda314bf6f0433d2b61b790866c14cfa6036",
+  canary: "fe31e5e5f0f9bb4e94db8d5dfa7405727cc0f728cecb718448896f4c1c1ece5b",
 };
 
 function synth(canary: boolean) {
@@ -31,14 +33,14 @@ function synth(canary: boolean) {
 }
 
 test.each([false, true])(
-  "existing application resources equal main and recorder routing is isolated (canary=%s)",
+  "recorder routing is isolated from the rest of the application (canary=%s)",
   (canary) => {
     const { Resources: resources } = synth(canary);
     const ids = Object.keys(resources).sort();
     const existing = ids
       .filter((id) => !id.startsWith("ReviewRecorder"))
       .map((id) => [id, resources[id]]);
-    // Keep the recorder isolation comparison against the original baseline.
+    // Keep the recorder isolation comparison against the resource baseline.
     // The installation-wide environment setting is verified independently
     // against every synthesized function and task in lifecycle.test.ts.
     const recorders = ids.filter(
@@ -119,7 +121,7 @@ test.each([false, true])(
     });
     const [fnID, fn] = get("ReviewRecorder", "AWS::Lambda::Function");
     const [logID, log] = get("ReviewRecorderLogs", "AWS::Logs::LogGroup");
-    expect(log.Properties.RetentionInDays).toBe(7);
+    expect(log.Properties.RetentionInDays).toBe(30);
     expect(fn.Properties).toMatchObject({
       Architectures: ["x86_64"],
       ImageConfig: { EntryPoint: ["/var/runtime/review-recorder"] },

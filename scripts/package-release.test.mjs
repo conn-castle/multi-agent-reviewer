@@ -335,6 +335,8 @@ test("the generated setup template projects its log level to every function and 
   const byType = type => Object.entries(Resources).filter(([, r]) => r.Type === type);
 
   assert.deepEqual(byType("AWS::ECS::TaskDefinition"), []);
+  // Lambda and CodeBuild create their groups on first write; an update leaves
+  // this stack in place, so it must not declare groups it cannot later manage.
   assert.deepEqual(byType("AWS::Logs::LogGroup"), []);
   const functions = byType("AWS::Lambda::Function");
   const projects = byType("AWS::CodeBuild::Project");
@@ -348,11 +350,13 @@ test("the generated setup template projects its log level to every function and 
     "ControlTask", "Progress", "Starter", "StatusReporter",
   ]);
   for (const [id, fn] of functions) {
-    // Today's text output, pinned: under JSON with a level, the Python runtime
-    // would open the root logger to the AWS SDK's debug records.
     assert.deepEqual(fn.Properties.Environment.Variables.MAR_LOG_LEVEL, { Ref: "LogLevel" }, id);
     assert.match(fn.Properties.Runtime, /^python/, id);
-    assert.deepEqual(fn.Properties.LoggingConfig, { LogFormat: "Text" }, id);
+    assert.deepEqual(fn.Properties.LoggingConfig, {
+      LogFormat: "JSON",
+      ApplicationLogLevel: "DEBUG",
+      SystemLogLevel: "WARN",
+    }, id);
     const roleId = fn.Properties.Role["Fn::GetAtt"][0];
     assert.ok(Resources[roleId].Properties.ManagedPolicyArns.some(
       arn => arn["Fn::Sub"].endsWith("/AWSLambdaBasicExecutionRole"),
@@ -368,6 +372,49 @@ test("the generated setup template projects its log level to every function and 
     }, id);
     const roleId = machine.Properties.RoleArn["Fn::GetAtt"][0];
     assert.doesNotMatch(JSON.stringify(Resources[roleId]), /"logs:/i);
+  }
+});
+
+// Lambda's Python runtime sets the root logger to the function's application
+// log level (DEBUG here) and attaches its own handler before loading the code.
+const lambdaRuntime = String.raw`
+import logging, sys, types
+root = logging.getLogger()
+root.setLevel(logging.DEBUG)
+handler = logging.StreamHandler(sys.stdout)
+handler.setFormatter(logging.Formatter("runtime %(name)s %(message)s"))
+root.addHandler(handler)
+sdk = types.SimpleNamespace(client=None, Session=None, SigV4Auth=None, AWSRequest=None,
+                            Config=None, ClientError=Exception)
+for name in ["boto3", "botocore", "botocore.auth", "botocore.awsrequest", "botocore.config", "botocore.exceptions"]:
+    sys.modules[name] = sdk
+module = {"__name__": "index"}
+exec(compile(open(sys.argv[1]).read(), "index", "exec"), module)
+for level in ["debug", "info", "warning"]:
+    getattr(logging.getLogger("botocore.endpoint"), level)("sdk " + level)
+    getattr(module["app_log"], level)("mar " + level)
+`;
+
+test("generated setup functions keep SDK debug records out of the logs while MAR's level is honoured", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mar-setup-logging-"));
+  try {
+    for (const [id, fn] of Object.entries(browserStarter().Resources).filter(([, r]) => r.Type === "AWS::Lambda::Function")) {
+      const source = path.join(dir, `${id}.py`);
+      fs.writeFileSync(source, fn.Properties.Code.ZipFile);
+      // Lines in emission order: each SDK record precedes MAR's record at the same level.
+      for (const [level, expected] of [
+        ["DEBUG", ["mar debug", "mar info", "runtime botocore.endpoint sdk warning", "mar warning"]],
+        ["WARN", ["runtime botocore.endpoint sdk warning", "mar warning"]],
+      ]) {
+        const env = { ...Object.fromEntries(Object.keys(fn.Properties.Environment.Variables).map(name => [name, "x"])), MAR_LOG_LEVEL: level };
+        const result = spawnSync("timeout", ["-k", "10s", "60s", "python3", "-I", "-B", "-c", lambdaRuntime, source],
+          { encoding: "utf8", env: { PATH: process.env.PATH, ...env }, timeout: 90_000 });
+        assert.equal(result.status, 0, `${id} ${level}: ${result.stderr}`);
+        assert.deepEqual(result.stdout.trim().split("\n"), expected, `${id} ${level}`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

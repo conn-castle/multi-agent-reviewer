@@ -11,6 +11,11 @@ _installation_level = {"DEBUG": logging.DEBUG, "INFO": logging.INFO,
 if _installation_level is None:
     raise ValueError("MAR_LOG_LEVEL must be DEBUG, INFO, WARN or ERROR")
 
+# Lambda's application log level also sets Python's root logger, which would
+# admit AWS SDK debug records. Keep dependencies at Python's default WARNING;
+# MAR's own logger below is detached from the root and filters by LogLevel.
+logging.getLogger().setLevel(logging.WARNING)
+
 
 def _app_logger(stream):
     logger = logging.Logger("mar", _installation_level)

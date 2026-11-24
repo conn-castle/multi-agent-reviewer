@@ -165,111 +165,20 @@ test("review task starts refresh canonical Checks across every stage without tas
   }
 });
 
-test("auth timing preserves only scoped lifecycle metadata, never auth payloads", () => {
+test("retains the sign-in timing log group and its resource policy", () => {
   const template = synth();
-  const resources = template.toJSON().Resources;
-  const timingLog = Object.entries(resources).find(([id]) =>
-    id.startsWith("AuthTimingLogs"),
-  )!;
-  expect((timingLog[1] as any).Properties.RetentionInDays).toBe(14);
-  const rules = Object.entries(resources).filter(
-    ([id, resource]) =>
-      (resource as any).Type === "AWS::Events::Rule" &&
-      /Auth(Task|Workflow)Timing/.test(id),
-  );
-  expect(rules).toHaveLength(2);
-  for (const [id, resource] of rules) {
-    const props = (resource as any).Properties;
-    const target = props.Targets[0];
-    const targetArn = JSON.stringify(target.Arn);
-    expect(targetArn).toContain(":log-group:");
-    expect(targetArn).toContain(JSON.stringify({ Ref: timingLog[0] }));
-    expect(targetArn).not.toContain("*");
-    expect(target.Input).toBeUndefined();
-    expect(target.InputPath).toBeUndefined();
-    const paths = Object.values(target.InputTransformer.InputPathsMap);
-    expect(paths).toContain("$.time");
-    expect(paths.every((path) => typeof path === "string")).toBe(true);
-    if (id.startsWith("AuthTaskTiming")) {
-      expect(props.EventPattern.source).toEqual(["aws.ecs"]);
-      expect(props.EventPattern.detail.lastStatus).toEqual([
-        "RUNNING",
-        "STOPPED",
-      ]);
-      expect(props.EventPattern.detail.clusterArn).toHaveLength(1);
-      const definitions = props.EventPattern.detail.taskDefinitionArn;
-      expect(definitions).toHaveLength(5);
-      for (const ref of definitions) {
-        const task = resources[ref.Ref];
-        expect(task.Type).toBe("AWS::ECS::TaskDefinition");
-        expect(task.Properties.ContainerDefinitions[0].Command).toEqual([
-          "cloud-stage",
-          "auth",
-        ]);
-      }
-      expect(paths.sort()).toEqual(
-        [
-          "$.time",
-          "$.detail.taskArn",
-          "$.detail.taskDefinitionArn",
-          "$.detail.lastStatus",
-          "$.detail.createdAt",
-          "$.detail.pullStartedAt",
-          "$.detail.pullStoppedAt",
-          "$.detail.startedAt",
-          "$.detail.stoppedAt",
-          "$.detail.availabilityZone",
-          "$.detail.cpu",
-          "$.detail.memory",
-          "$.detail.platformVersion",
-          "$.detail.containers[0].imageDigest",
-          "$.detail.stopCode",
-        ].sort(),
-      );
-    } else {
-      expect(props.EventPattern.source).toEqual(["aws.states"]);
-      expect(props.EventPattern.detail.stateMachineArn).toHaveLength(5);
-      expect(paths.sort()).toEqual(
-        [
-          "$.time",
-          "$.detail.executionArn",
-          "$.detail.status",
-          "$.detail.startDate",
-          "$.detail.stopDate",
-        ].sort(),
-      );
-    }
-    const body = JSON.parse(
-      target.InputTransformer.InputTemplate.replace(
-        "<eventTime>",
-        '"<eventTime>"',
-      ),
-    );
-    expect(body.timestamp).toBe("<eventTime>");
-    // The log message is itself one JSON record whose every value is a quoted
-    // placeholder, so an absent ECS field still yields valid JSON.
-    const fields = Object.fromEntries(
-      Object.keys(target.InputTransformer.InputPathsMap)
-        .filter((key) => key !== "eventTime")
-        .map((key) => [key, `<${key}>`]),
-    );
-    expect(JSON.parse(body.message)).toEqual({
-      event: id.startsWith("AuthTaskTiming")
-        ? "AuthTaskTiming"
-        : "AuthWorkflowTiming",
-      ...fields,
-    });
-    expect(Object.keys(JSON.parse(body.message))[0]).toBe("event");
-    expect(body.message).not.toMatch(
-      /aws.events.event|overrides|checkpoint|response/,
-    );
-  }
-  const policy = Object.entries(resources).find(([id]) =>
-    id.startsWith("AuthTimingPolicy"),
-  )![1] as any;
+  expect(
+    template.findResources("AWS::Logs::LogGroup").AuthTimingLogsD3240CBB,
+  ).toMatchObject({
+    DeletionPolicy: "Retain",
+    UpdateReplacePolicy: "Retain",
+  });
+  const policy = template.findResources(
+    "AWS::Logs::ResourcePolicy",
+  ).AuthTimingPolicyResourcePolicy5D20C2A5;
   const fragments = policy.Properties.PolicyDocument["Fn::Join"][1];
   expect(fragments.filter((part: unknown) => typeof part !== "string")).toEqual(
-    [{ "Fn::GetAtt": [timingLog[0], "Arn"] }],
+    [{ "Fn::GetAtt": ["AuthTimingLogsD3240CBB", "Arn"] }],
   );
   const statement = JSON.parse(
     fragments
@@ -290,6 +199,22 @@ test("auth timing preserves only scoped lifecycle metadata, never auth payloads"
   expect(statement.Condition).toEqual({
     StringEquals: { "aws:SourceAccount": "333344445555" },
   });
+});
+
+test("sign-in timing rules no longer deliver directly to CloudWatch Logs", () => {
+  const template = synth();
+  const resources = template.toJSON().Resources;
+  const rules = template.findResources("AWS::Events::Rule");
+  expect({
+    resources: Object.keys(resources).filter((id) =>
+      /^Auth(Task|Workflow)Timing/.test(id),
+    ),
+    targets: Object.keys(rules).filter((id) =>
+      JSON.stringify(rules[id].Properties.Targets ?? []).includes(
+        "AuthTimingLogsD3240CBB",
+      ),
+    ),
+  }).toEqual({ resources: [], targets: [] });
 });
 
 test("release parameters match required installer inputs and the optional catalog setting", () => {
@@ -5005,26 +4930,26 @@ test("log groups keep their documented retention", () => {
   const tasks = Object.keys(template.findResources("AWS::ECS::TaskDefinition"));
   // Task log groups are named after their task definition.
   // Task groups are deleted with the stack; service groups are retained.
-  const retention: Array<[RegExp, number, string]> = [
-    [/^Webhook/, 30, "Retain"],
-    [/^ReviewStatus/, 7, "Retain"],
-    [/^ReviewRecorder/, 7, "Retain"],
-    [/^ExtractionStatus/, 7, "Retain"],
-    [/^ReviewAuthorizer/, 7, "Retain"],
-    [/^Management/, 7, "Retain"],
-    [/^ModelCatalogResult/, 7, "Retain"],
-    [/^HistoryReaderProvisioner/, 7, "Retain"],
-    [/^ReviewAdmission/, 14, "Retain"],
-    [/^(Fixture)?PrepareLambda/, 14, "Retain"],
-    [/^LaunchReconciliation/, 14, "Retain"],
-    [/^AuthTiming/, 14, "Retain"],
-    [/^ECSCompletion|^ECSStoppedEvidence/, 14, "Retain"],
-    [/Task|^LifecycleSQL|^LifecycleEFS/, 14, "Delete"],
+  const removalPolicies: Array<[RegExp, string]> = [
+    [/^Webhook/, "Retain"],
+    [/^ReviewStatus/, "Retain"],
+    [/^ReviewRecorder/, "Retain"],
+    [/^ExtractionStatus/, "Retain"],
+    [/^ReviewAuthorizer/, "Retain"],
+    [/^Management/, "Retain"],
+    [/^ModelCatalogResult/, "Retain"],
+    [/^HistoryReaderProvisioner/, "Retain"],
+    [/^ReviewAdmission/, "Retain"],
+    [/^(Fixture)?PrepareLambda/, "Retain"],
+    [/^LaunchReconciliation/, "Retain"],
+    [/^AuthTiming/, "Retain"],
+    [/^ECSCompletion|^ECSStoppedEvidence/, "Retain"],
+    [/Task|^LifecycleSQL|^LifecycleEFS/, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
   expect(groups).toHaveLength(tasks.length + 15);
   for (const [id, resource] of groups) {
-    const rule = retention.find(([pattern]) => pattern.test(id));
+    const rule = removalPolicies.find(([pattern]) => pattern.test(id));
     expect({
       id,
       days: resource.Properties.RetentionInDays,
@@ -5032,9 +4957,9 @@ test("log groups keep their documented retention", () => {
       replacement: resource.UpdateReplacePolicy,
     }).toEqual({
       id,
-      days: rule?.[1],
-      deletion: rule?.[2],
-      replacement: rule?.[2],
+      days: 30,
+      deletion: rule?.[1],
+      replacement: rule?.[1],
     });
   }
   // Every task definition writes to its own group (deleted with the stack).
@@ -5095,14 +5020,14 @@ test.each([false, true])(
     const functions = template.findResources("AWS::Lambda::Function");
     expect(Object.keys(functions)).toHaveLength(14);
     for (const [id, fn] of Object.entries(functions)) {
-      // MAR's Go images; Python functions must not get the JSON profile.
+      // The application stack runs Go images.
       expect(fn.Properties.PackageType).toBe("Image");
       expect(fn.Properties.Runtime).toBeUndefined();
       const construct = id.replace(/[A-F0-9]{8}$/, "");
       expect(fn.Properties.LoggingConfig).toEqual({
         LogFormat: "JSON",
         ApplicationLogLevel: "DEBUG",
-        SystemLogLevel: construct === "ReviewRecorder" ? "WARN" : "INFO",
+        SystemLogLevel: "WARN",
         LogGroup: logGroup(construct),
       });
     }

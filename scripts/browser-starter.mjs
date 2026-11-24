@@ -8,12 +8,11 @@ const platformLogging = createRequire(import.meta.url)('../infrastructure/lib/pl
 function applyPlatformLogging(resources, level) {
   for (const resource of Object.values(resources)) {
     if (resource.Type === 'AWS::Lambda::Function') {
-      // Python's own logger filters while Text keeps the existing JSON lines.
       resource.Properties.Environment ??= { Variables: {} };
       resource.Properties.Environment.Variables.MAR_LOG_LEVEL = level;
       resource.Properties.LoggingConfig = {
         ...resource.Properties.LoggingConfig,
-        ...platformLogging.pythonLambda,
+        ...platformLogging.lambda,
       };
     } else if (resource.Type === 'AWS::CodeBuild::Project') {
       (resource.Properties.Environment.EnvironmentVariables ??= []).push({ Name: 'MAR_LOG_LEVEL', Value: level, Type: 'PLAINTEXT' });

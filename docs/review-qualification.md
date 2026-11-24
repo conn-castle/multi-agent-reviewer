@@ -440,10 +440,12 @@ run remains failed. This contains the native rendering defect; it does not fix i
 
 Rule 10 caps ingestion and storage at $1 per 10,000 reviews. The working
 ceiling is **169,000 bytes per review** at the plan's first-tier ingestion
-and storage prices, allowing up to 90 days of retention. Run the offline
-composition with `go test -v ./internal/logbudget`. Its totals multiply caps
-on real boundary-test output by scenario counts and include 1,500 provisional
-bytes per Lambda invocation. An interim overage means the cost gate still
+and storage prices, using a conservative 90-day storage allowance. Run the
+offline composition with `go test -v ./internal/logbudget`. Its totals multiply caps
+on real boundary-test output by scenario counts and include an offline reserve
+of 1,500 bytes per Lambda invocation for AWS platform records, which the
+installed measurement replaces. At Lambda system level `WARN` a successful
+invocation writes no AWS system line. An interim overage means the cost gate still
 needs evidence. Offline stage and function tests cover selected workloads and
 fake external services. They lack live orchestration, provider and publication
 traffic, exact delivery counts, platform logs and log-driver behavior. The
@@ -484,8 +486,9 @@ retry, reporting and log-delivery settings for each measured case.
    the terminal execution, late STOPPED and status reports, and ingestion
    settling. Record delivery IDs and outcomes, the run ID, execution ARN and
    recovery generation, reviewer and task attempt IDs, Lambda request IDs
-   and ECS task ARNs and container streams. Use the workflow history and
-   receipts to count admission and preparation invocations, native
+   and ECS task ARNs and container streams. Take Lambda invocation counts
+   from the `Invocations` metric in `AWS/Lambda`, not from log lines. Use the
+   workflow history and receipts to count admission and preparation invocations, native
    completions, extraction status calls, reconciliation, retries, queue
    messages and worker invocations, the join and terminal reports. Include
    review-caused lifecycle calls such as ECS, execution and database events.
@@ -497,7 +500,7 @@ retry, reporting and log-delivery settings for each measured case.
    timing for init and other lines lacking an ID. Sum uncompressed UTF-8
    bytes of the stored message fields. Include ECS stdout outcomes,
    MAR-authored child stderr, partial records, Lambda runtime text and errors,
-   and native platform records. Keep unmatched bytes in the isolated case
+   and any AWS platform failure reports. Keep unmatched bytes in the isolated case
    total until explained. Report per group and boundary the MAR,
    platform and unmatched bytes, plus event counts.
 3. Cross-check against the per-log-group sums of `IncomingBytes` and
@@ -506,11 +509,10 @@ retry, reporting and log-delivery settings for each measured case.
    isolated repeat if unrelated traffic prevents attribution. The offline
    26-byte per-event reserve comes from API batch sizing with unconfirmed
    applicability to billing. Compare message totals with and without that
-   reserve, and use the service's `IncomingBytes` directly. Record warm,
-   cold, handler-error and timeout/crash platform samples. Use the greater
-   of the observed platform bytes and the provisional allowance for the
-   development projection until a representative sample validates a new
-   bound.
+   reserve, and use the service's `IncomingBytes` directly. Platform bytes
+   are the AWS failure reports that appear, such as for a timeout or an
+   out-of-memory kill; successful invocations add none. These observed bytes
+   replace the offline per-invocation reserve in the development projection.
    [CloudWatch Logs metrics](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch-Logs-Monitoring-CloudWatch-Metrics.html).
    [PutLogEvents batch sizing](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutLogEvents.html).
 4. Compare each attributed ingestion total with the ceiling and report the
@@ -525,10 +527,9 @@ retry, reporting and log-delivery settings for each measured case.
 5. In separate quiet windows, measure idle Replay including downstream
    metadata calls, queued Replay, wakes with and without a parked update,
    management page loads and polling, one scheduled catalog refresh
-   including its workers, and one sign-in including provider work and
-   event-only auth timing. Also report installer and update build logs and
-   their platform records. Count invocations, messages and bytes per unit.
-   Extrapolate bytes per day using the actual schedules and stated operator
+   including its workers, and one provider sign-in. Also report installer and
+   update build logs and any AWS platform failure reports. Count invocations
+   from Lambda metrics, and messages and bytes per unit from the logs. Extrapolate bytes per day using the schedules and operator
    rates. Move calls caused by the measured review into that review's total.
 
 ## Resume review qualification
