@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 var ErrPaused = errors.New("MAR is paused for an update")
@@ -80,6 +82,35 @@ func Conflict(err error) bool {
 	}
 	return false
 }
+
+// logRegistrationCancelled records DynamoDB's reason codes, in transaction-item
+// order, for a cancelled registration transaction. A failed condition is a
+// race the code handles, so it is Info; any other reason is a Warn. It does
+// nothing unless err is a cancelled transaction.
+func logRegistrationCancelled(ctx context.Context, operation, kind string, err error) {
+	var canceled *types.TransactionCanceledException
+	if !errors.As(err, &canceled) {
+		return
+	}
+	level := slog.LevelInfo
+	codes := make([]string, len(canceled.CancellationReasons))
+	for i, reason := range canceled.CancellationReasons {
+		code := aws.ToString(reason.Code)
+		if code != "None" && code != "ConditionalCheckFailed" {
+			level = slog.LevelWarn
+		}
+		codes[i] = logctx.Token(code)
+	}
+	attrs := []slog.Attr{
+		slog.String("operation", operation),
+		slog.Any("cancellation_reason_codes", codes),
+	}
+	if kind != "" {
+		attrs = append(attrs, slog.String("writer_kind", kind))
+	}
+	slog.LogAttrs(ctx, level, "maintenance_registration_cancelled", attrs...)
+}
+
 func (s Store) Open(ctx context.Context, gate string) (bool, error) {
 	if s.Table == "" || s.API == nil {
 		return false, errors.New("lifecycle barrier is not configured")
@@ -142,15 +173,17 @@ func (s Store) Register(ctx context.Context, w Writer, admission bool) error {
 	_, err := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{Check(s.Table, gate), {Put: &types.Put{TableName: aws.String(s.Table), Item: item, ConditionExpression: aws.String("attribute_not_exists(pk)")}}}})
 	if Conflict(err) {
 		open, e := s.Open(ctx, gate)
+		if e == nil && !open {
+			return ErrPaused
+		}
+		logRegistrationCancelled(ctx, "register", w.Kind, err)
 		if e != nil {
 			return e
-		}
-		if !open {
-			return ErrPaused
 		}
 		return ErrConflict
 	}
 	if err != nil {
+		logRegistrationCancelled(ctx, "register", w.Kind, err)
 		return fmt.Errorf("register maintenance writer: %w", err)
 	}
 	return nil

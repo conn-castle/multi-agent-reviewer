@@ -161,11 +161,12 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 		_, e = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{Check(s.Table, "admission_open"), {Update: &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_owner=:owner, launch_state=:pending, launch_request=:request, started=:started"), ConditionExpression: aws.String("pin=:pin AND (#native=:native) AND (launch_state=:prepared OR launch_state=:rejected)"), ExpressionAttributeNames: map[string]string{"#native": "native"}, ExpressionAttributeValues: map[string]dt.AttributeValue{":owner": S(w.LaunchOwner), ":pending": S("pending"), ":request": S(w.Request), ":pin": S(w.Pin), ":native": S(w.Native), ":prepared": S("prepared"), ":rejected": S("rejected"), ":started": N(w.Started)}}}}})
 		if Conflict(e) {
 			open, readErr := s.Open(ctx, "admission_open")
+			if readErr == nil && !open {
+				return middleware.InitializeOutput{}, middleware.Metadata{}, ErrPaused
+			}
+			logRegistrationCancelled(ctx, "claim_native_launch", w.Kind, e)
 			if readErr != nil {
 				return middleware.InitializeOutput{}, middleware.Metadata{}, readErr
-			}
-			if !open {
-				return middleware.InitializeOutput{}, middleware.Metadata{}, ErrPaused
 			}
 			winner, readErr := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), ConsistentRead: aws.Bool(true)})
 			if readErr != nil {
@@ -179,6 +180,7 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 			return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch is already registered or unconfirmed (%s); inspect the retained exact launch request and native identity before retrying", w.ID)
 		}
 		if e != nil {
+			logRegistrationCancelled(ctx, "claim_native_launch", w.Kind, e)
 			return middleware.InitializeOutput{}, middleware.Metadata{}, e
 		}
 	}
