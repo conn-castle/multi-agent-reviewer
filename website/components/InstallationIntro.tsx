@@ -723,7 +723,7 @@ export default function InstallationIntro({
                   </select>
                 </div>
                 {awsSignIn === "sso" && (
-                  <div className="install-field">
+                  <div className="install-field install-sso-portal-field">
                     <label htmlFor="installation-sso-portal">
                       AWS access portal URL
                     </label>

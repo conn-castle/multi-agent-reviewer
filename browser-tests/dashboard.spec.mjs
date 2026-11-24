@@ -2584,3 +2584,43 @@ test("customer installation displays real API version metadata and one persisten
   );
   await expect(update.getByRole("link")).toHaveCount(1);
 });
+
+test("finding source counts use the singular for one source", async ({
+  page,
+}) => {
+  const review = {
+    ...reviewRow("0000000000000031", "Sourced findings", "complete", 1),
+    findings: 2,
+  };
+  const source = (provider) => ({
+    label: provider,
+    provider,
+    body: "Reported by " + provider + ".",
+  });
+  const findings = [
+    { id: "one", sources: [source("Codex")] },
+    { id: "two", sources: [source("Codex"), source("Claude")] },
+  ].map((finding) => ({
+    ...finding,
+    priority: "P2",
+    title: "Finding " + finding.id,
+    file: "main.go",
+    line: 1,
+    body: "Finding body.",
+  }));
+  await page.route("**/api/workspace/reviews**", (route) =>
+    route.fulfill({
+      json: new URL(route.request().url()).pathname.endsWith(review.id)
+        ? { review, agents: [], findings, message: "" }
+        : { reviews: [review], nextCursor: "", message: "" },
+    }),
+  );
+  await open(page);
+  await page.getByRole("button", { name: review.title, exact: true }).click();
+  const detail = page.getByRole("dialog");
+  await detail.getByRole("button", { name: "Findings", exact: true }).click();
+  await expect(detail.locator(".finding-card summary")).toHaveText([
+    "1 independent source",
+    "2 independent sources",
+  ]);
+});

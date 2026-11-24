@@ -165,6 +165,12 @@
   max-width: 420px;
   margin-top: 12px;
 }
+@media (width > 550px) {
+  /* Wide enough for the full example portal URL placeholder. */
+  .installation-setup .install-sso-portal-field {
+    max-width: 420px;
+  }
+}
 
 /* Preserve the wizard's heading hierarchy inside the account frame. */
 .account-workspace .installation-setup .journey-current h2 {

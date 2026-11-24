@@ -1447,7 +1447,7 @@ tbody tr:hover {
 }
 .finding-card > p {
   font-size: 13px;
-  color: #828f75;
+  color: var(--muted);
   line-height: 1.85;
   margin-bottom: 15px;
 }
@@ -1461,7 +1461,7 @@ tbody tr:hover {
   align-items: center;
   gap: 8px;
   font-size: 11px;
-  color: #909e81;
+  color: var(--muted);
   list-style: none;
 }
 .finding-card summary::-webkit-details-marker {
@@ -1484,7 +1484,7 @@ tbody tr:hover {
 }
 .source-excerpt p {
   font-size: 12px;
-  color: #879a75;
+  color: var(--muted);
   line-height: 1.8;
   margin-top: 7px;
 }
@@ -3475,7 +3475,22 @@ main[tabindex]:focus-visible {
   border-top: 1px solid var(--line);
 }
 .installation-readiness > form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: end;
   margin-top: 20px;
+}
+.installation-readiness > form label {
+  display: grid;
+  gap: 8px;
+  flex: 0 1 320px;
+  min-width: 0;
+}
+.installation-readiness > form input {
+  border: 1px solid var(--muted);
+  border-radius: 6px;
+  padding: 10px 12px;
 }
 .installation-state-row {
   display: flex;

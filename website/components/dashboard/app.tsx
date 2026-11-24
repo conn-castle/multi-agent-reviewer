@@ -1011,7 +1011,8 @@ function ReviewDetail({
                           names={finding.sources.map((s) => s.provider)}
                         />
                         <span>
-                          {finding.sources.length} independent sources
+                          {finding.sources.length} independent{" "}
+                          {finding.sources.length === 1 ? "source" : "sources"}
                         </span>
                         <Icon name="chevron" />
                       </summary>

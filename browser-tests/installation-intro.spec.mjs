@@ -133,6 +133,26 @@ test("the reserved AWS tab waits at phone width, isolated from MAR, until the se
  }finally{await context.close();}
 });
 
+test("the AWS access portal field aligns with the other AWS fields on phones", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 520, height: 844 });
+  await api(page);
+  await page.goto(origin + "/install");
+  await details(page);
+  await page
+    .getByRole("combobox", { name: "How do you sign in to AWS?", exact: true })
+    .selectOption("sso");
+
+  const account = await page
+    .getByRole("textbox", { name: "AWS account ID", exact: true })
+    .boundingBox();
+  const portal = await page
+    .getByRole("textbox", { name: "AWS access portal URL", exact: true })
+    .boundingBox();
+  expect(portal).toMatchObject({ x: account.x, width: account.width });
+});
+
 test("invalid SSO details and duplicate AWS destinations retain the form and offer the existing setup",async({page})=>{
  const state=await api(page);await page.goto(origin+"/install");await details(page);
  await page.getByRole("combobox",{name:"How do you sign in to AWS?",exact:true}).selectOption("sso");
