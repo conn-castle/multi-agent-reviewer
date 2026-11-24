@@ -40,7 +40,7 @@ func TestLifecycleBrowserServer(t *testing.T) {
 			h.clock = h.clock.Add(2 * time.Minute)
 		case "readable":
 			h.sfn.err = nil
-		case "next":
+		case "next", "start-backup":
 			o := h.state().Operation
 			if o == nil || o.Phase != "running" {
 				return errors.New("no running update")
@@ -48,6 +48,9 @@ func TestLifecycleBrowserServer(t *testing.T) {
 			step := o.Step
 			if finished(*o, step) {
 				step = Steps[slices.Index(Steps, step)+1]
+			}
+			if path == "start-backup" && step != "backup" {
+				return fmt.Errorf("expected backup step, got %q", step)
 			}
 			// The workflow starts Prepare and Pause together; Prepare plans
 			// the stack updates, and its image job ends during Back up.
@@ -60,6 +63,9 @@ func TestLifecycleBrowserServer(t *testing.T) {
 			if step == "backup" {
 				if _, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil {
 					return e
+				}
+				if path == "start-backup" {
+					return nil
 				}
 				h.cloud.complete()
 				if _, e := h.updater.Worker(context.Background(), h.input("prepared")); e != nil {
@@ -77,6 +83,23 @@ func TestLifecycleBrowserServer(t *testing.T) {
 		}
 		return nil
 	}
+	// Keep screenshot-only cases independent of the active workflow fixture.
+	resuming := newHarness(t)
+	resuming.start(t)
+	resuming.through(t, "prepare", "pause", "backup", "apply", "check")
+	// Show the recorded step before the worker finishes reopening reviews.
+	resuming.store.state.Operation.Step = "resume"
+	failed := newHarness(t)
+	failed.start(t)
+	if _, err := failed.fail(errors.New("Prepare failed: AWS could not build the update image")); err != nil {
+		t.Fatal(err)
+	}
+	// Views that show an installation with no update are independent of the
+	// workflow fixture, whatever ran before them.
+	available := newHarness(t).page(nil)
+	upToDate := newHarness(t).page(ErrUpToDate)
+	unavailable := newHarness(t).page(errors.New("the release catalog could not be read"))
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/__fixture__/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -98,7 +121,27 @@ func TestLifecycleBrowserServer(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		_ = r.ParseForm()
-		h.page(nil).Serve(w, r, Actor{ID: 1, Login: "owner", CSRF: "csrf"})
+		actor := Actor{ID: 1, Login: "owner", CSRF: "csrf"}
+		page := h.page(nil)
+		if h.state().Binding.Installed == h.target.BundleID {
+			page = h.page(ErrUpToDate)
+			page.Pending = func(context.Context) (int, error) { return 0, nil }
+		}
+		switch r.URL.Query().Get("visual") {
+		case "sign-in":
+			actor, page = Actor{}, available
+		case "administrator":
+			actor, page = Actor{ID: 2, Login: "administrator", CSRF: "csrf"}, available
+		case "up-to-date":
+			page = upToDate
+		case "unavailable":
+			page = unavailable
+		case "resume":
+			page = resuming.page(nil)
+		case "failed":
+			page = failed.page(nil)
+		}
+		page.Serve(w, r, actor)
 	})
 	listener, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {

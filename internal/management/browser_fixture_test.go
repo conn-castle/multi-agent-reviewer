@@ -245,12 +245,20 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	if reviewIdentity.AdminID == 0 {
 		reviewIdentity.AdminID = 77
 	}
-	for name, record := range map[string]Record{
-		"bootstrap-sign-in": {},
-		"bootstrap-finish":  {User: User{ID: reviewIdentity.AdminID, Login: identity.Administrator}, CSRF: "fixture-csrf"},
+	owner := User{ID: reviewIdentity.AdminID, Login: identity.Administrator}
+	signedIn := Record{User: owner, CSRF: "fixture-csrf"}
+	for name, view := range map[string]struct {
+		session Record
+		ready   bool
+	}{
+		"bootstrap-sign-in":            {Record{}, true},
+		"bootstrap-sign-in-unverified": {Record{}, false},
+		"bootstrap-github-unverified":  {signedIn, false},
+		"bootstrap-finish":             {signedIn, true},
+		"bootstrap-other-user":         {Record{User: User{ID: owner.ID + 1, Login: "another-admin"}, CSRF: "fixture-csrf"}, true},
 	} {
 		out := httptest.NewRecorder()
-		renderBootstrap(branding.WithInstallation(context.Background(), identity), out, Config{Owner: User{ID: reviewIdentity.AdminID, Login: identity.Administrator}}, record, true)
+		renderBootstrap(branding.WithInstallation(context.Background(), identity), out, Config{Owner: owner}, view.session, view.ready)
 		write(name, out)
 	}
 }

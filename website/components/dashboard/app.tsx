@@ -523,6 +523,10 @@ function ReviewsPage({
     !search &&
     repo === "all" &&
     (period === "7" || period === "all");
+  // A failed or incomplete read can leave out reviews, so the rows shown are
+  // not a total: the active count is unknown and the footer says how many
+  // rows are shown. With no rows, nothing is reported as zero.
+  const countUnknown = failed && !visible.length;
   return (
     <>
       <div className="page-heading">
@@ -550,12 +554,26 @@ function ReviewsPage({
       <section className="activity-section" aria-labelledby="activity-title">
         <div className="section-heading">
           <h2 id="activity-title">
-            Happening now{" "}
-            <span>
-              {reviews.filter((review) => review.state !== "complete").length}
-            </span>
+            Happening now
+            {!failed && (
+              <>
+                {" "}
+                <span>
+                  {
+                    reviews.filter((review) => review.state !== "complete")
+                      .length
+                  }
+                </span>
+              </>
+            )}
           </h2>
-          <span>Not yet complete, within your current filters</span>
+          <span>
+            {countUnknown
+              ? "Unavailable until review history can be read"
+              : failed
+                ? "Count unavailable while review status is incomplete"
+                : "Not yet complete, within your current filters"}
+          </span>
         </div>
         <div className="active-grid">
           {reviews
@@ -806,7 +824,9 @@ function ReviewsPage({
               hidden={infrastructureStarted !== null && !visible.length}
             >
               <span role="status">
-                {visible.length} {visible.length === 1 ? "review" : "reviews"}
+                {countUnknown
+                  ? "Review count unavailable"
+                  : `${visible.length} ${visible.length === 1 ? "review" : "reviews"}${failed ? " shown (incomplete)" : ""}`}
               </span>
               <span>Times shown in your local timezone</span>
             </div>

@@ -1385,6 +1385,67 @@ test("agent sign-in shows staged progress and copies approval details without re
   expect(starts).toBe(1);
 });
 
+test("connection actions stay inside the table at tablet width after a failed sign-in", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 834, height: 1112 });
+  await open(page, "connections");
+  const table = page.locator(".connection-table-wrap");
+  // Every header and action lies within the table card.
+  const contained = async (state) => {
+    const box = await table.boundingBox();
+    for (const target of [
+      page.getByRole("columnheader", { name: "Actions", exact: true }),
+      ...(await table.getByRole("button").all()),
+    ]) {
+      const item = await target.boundingBox();
+      expect(item.x, state).toBeGreaterThanOrEqual(box.x);
+      expect(item.x + item.width, state).toBeLessThanOrEqual(box.x + box.width);
+    }
+    expect(
+      await table.evaluate((wrap) => wrap.scrollWidth <= wrap.clientWidth),
+      state,
+    ).toBe(true);
+  };
+  await contained("all connected");
+  const codex = page
+    .getByRole("row")
+    .filter({ has: page.getByText("Codex", { exact: true }) });
+  await codex
+    .getByRole("button", { name: "Reconnect Codex", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Starting Codex", exact: true }),
+  ).toBeVisible();
+  expect(
+    (await fetch(origin + "/__fixture__/fail/codex", { method: "POST" }))
+      .status,
+  ).toBe(204);
+  await expect(codex).toContainText("Connection task failed");
+  await expect(
+    codex.getByRole("button", { name: "Connect Codex", exact: true }),
+  ).toHaveText(/Connect account/);
+  await expect(
+    codex.getByRole("button", { name: "Disconnect Codex", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("4 connected", { exact: true })).toBeVisible();
+  await contained("Codex sign-in failed");
+  // Later tests expect Codex connected.
+  await codex
+    .getByRole("button", { name: "Connect Codex", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Starting Codex", exact: true }),
+  ).toBeVisible();
+  expect(
+    (await fetch(origin + "/__fixture__/complete/codex", { method: "POST" }))
+      .status,
+  ).toBe(204);
+  await expect(
+    codex.getByRole("button", { name: "Reconnect Codex", exact: true }),
+  ).toBeVisible();
+});
+
 test("disconnect warns about active work and reports completion before reconnect is offered", async ({
   page,
 }) => {
@@ -1652,6 +1713,19 @@ test("partial active status never appears as a zero running count", async ({
       .getByRole("navigation", { name: "Main navigation" })
       .locator(".nav-count"),
   ).toHaveCount(0);
+  // The rows that were read stay, but are not a total, and the active count
+  // is unknown.
+  await expect(page.locator(".table-footer").getByRole("status")).toHaveText(
+    "1 review shown (incomplete)",
+  );
+  const activity = page.locator(".activity-section .section-heading");
+  await expect(activity.getByRole("heading")).toHaveText("Happening now");
+  await expect(activity).toContainText(
+    "Count unavailable while review status is incomplete",
+  );
+  await expect(
+    page.getByRole("button", { name: "Retry loading reviews", exact: true }),
+  ).toBeVisible();
 });
 
 test("an unreadable empty result shows a failure and can be retried", async ({
@@ -1682,6 +1756,14 @@ test("an unreadable empty result shows a failure and can be retried", async ({
   await expect(
     page.getByRole("button", { name: "Clear filters", exact: true }),
   ).toHaveCount(0);
+  // Nothing was read, so no count is reported as zero.
+  const footer = page.locator(".table-footer").getByRole("status");
+  const activity = page.locator(".activity-section .section-heading");
+  await expect(footer).toHaveText("Review count unavailable");
+  await expect(activity.getByRole("heading")).toHaveText("Happening now");
+  await expect(activity).toContainText(
+    "Unavailable until review history can be read",
+  );
   incomplete = false;
   await page
     .getByRole("button", { name: "Retry loading reviews", exact: true })
@@ -1692,6 +1774,9 @@ test("an unreadable empty result shows a failure and can be retried", async ({
       exact: true,
     }),
   ).toBeVisible();
+  // A read that found no reviews does count them.
+  await expect(footer).toHaveText("0 reviews");
+  await expect(activity.getByRole("heading")).toHaveText("Happening now 0");
   await expect(
     page.getByRole("button", { name: "Retry loading reviews", exact: true }),
   ).toHaveCount(0);

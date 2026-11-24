@@ -34,6 +34,8 @@
 .notice > svg:first-child + * {
   flex: 1;
   min-width: 0;
+  /* Long identifiers, such as AWS execution IDs, wrap inside the notice. */
+  overflow-wrap: anywhere;
 }
 .notice.warning {
   background: #fffaf0;

@@ -38,6 +38,9 @@ test('the owner starts an update and the page follows the six steps without relo
  }
  await fixture('next');
  await expect(page.getByText('MAR v1.2.3 is installed.')).toBeVisible({timeout:15000});
+ // With no newer release, the steps show the finished update, not a new one.
+ await expect(page.getByRole('heading',{name:'MAR is up to date.'})).toBeVisible();
+ await expect(page.locator('.milestones li')).toHaveText(steps.map(label=>'✓'+label+'Complete'));
 });
 
 test('a failed check keeps reviews paused and offers Run checks again',async({page})=>{
@@ -63,7 +66,14 @@ test('an open update page shows when the update status cannot be read',async({pa
  await fixture('next');
  await expect(await current(page)).toContainText('Pause reviews',{timeout:15000});
  await fixture('unreadable');
- await expect(page.getByText('status could not be read',{exact:false})).toBeVisible({timeout:15000});
+ const notice=page.getByRole('alert').filter({hasText:'status could not be read'});
+ await expect(notice).toBeVisible({timeout:15000});
+ // The full execution ID wraps inside the notice on a phone.
+ await page.setViewportSize({width:390,height:844});
+ await expect(notice).toContainText(/\(execution [0-9a-f-]{20,}\)/);
+ expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+ const box=await notice.boundingBox(),text=await notice.locator('span').boundingBox();
+ expect(box.x+box.width).toBeLessThanOrEqual(390);expect(text.x+text.width).toBeLessThanOrEqual(box.x+box.width);
  await fixture('readable');
  await expect(page.getByText('status could not be read',{exact:false})).toHaveCount(0,{timeout:15000});
 });

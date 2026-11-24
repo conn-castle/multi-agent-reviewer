@@ -134,6 +134,10 @@ func TestUpdatePageOffersRunChecksAgainAfterCheckFailure(t *testing.T) {
 	if !strings.Contains(body, "is installed.") {
 		t.Fatal("completed update not confirmed")
 	}
+	// A release that can still be started keeps the steps of that update.
+	if !strings.Contains(body, "Start update") || strings.Count(body, "Up next") != len(StepLabels) || strings.Contains(body, "<small>Complete</small>") {
+		t.Fatalf("startable release after a completed update does not show the steps ahead: %s", body)
+	}
 }
 
 // Earlier releases recorded "Resume failed: check failed: " both for checks

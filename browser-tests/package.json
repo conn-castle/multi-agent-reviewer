@@ -2,7 +2,8 @@
   "name": "multi-agent-reviewer-browser-tests",
   "private": true,
   "scripts": {
-    "test": "playwright test"
+    "test": "playwright test",
+    "screenshots": "node screenshots/run.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0"

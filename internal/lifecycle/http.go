@@ -278,6 +278,11 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 		switch {
 		case errors.Is(unavailable, ErrUpToDate):
 			p.Heading, p.Description, p.Next = "MAR is up to date.", "No newer release is published.", "Reload this page later to check again."
+			// With nothing newer to start, the steps show the recorded update
+			// that finished rather than a prospective one.
+			if o != nil && o.Phase == "complete" {
+				p.Steps = branding.LabeledSteps(StepLabels, len(StepLabels), len(StepLabels))
+			}
 		case unavailable != nil:
 			p.Blocker = strings.TrimSpace(p.Blocker + " Update unavailable: " + SafeDiagnostic(unavailable))
 			p.Next = "Reload this page after a compatible release is published."
