@@ -250,8 +250,23 @@ test("packages browser metadata and matching checksums without public CLI archiv
     }
   }
   assert.doesNotThrow(() => checkImageParameters(bundle.application_template));
-  // The installer role can create every managed policy the synthesized stack declares.
   const starter = browserStarter();
+  const assets = bundle.assets_template;
+  const [vaultId, vaultAttribute] = assets.Outputs.ReviewBackupVaultName.Value["Fn::GetAtt"];
+  assert.equal(vaultAttribute, "BackupVaultName");
+  assert.equal(assets.Resources[vaultId].Type, "AWS::Backup::BackupVault");
+  const vaultArn = "arn:aws:backup:us-east-1:111122223333:backup-vault:mar-auth-s3-7o4rcrfjwqk0";
+  const keyArn = "arn:aws:kms:us-east-1:111122223333:key/74ff8aa3-69e4-4c2f-944d-35243669c705";
+  const assetsCreation = [
+    ["cloudformation:CreateStack", "arn:aws:cloudformation:us-east-1:111122223333:stack/MarAssets/fixture"],
+    ...["CreateBackupVault", "DescribeBackupVault", "GetBackupVaultAccessPolicy", "GetBackupVaultNotifications",
+      "ListTags", "TagResource"].map(action => [`backup:${action}`, vaultArn]),
+    ...["Mount", "MountCapsule"].map(action => [`backup-storage:${action}`, "*"]),
+    ...["CreateGrant", "GenerateDataKey", "Decrypt", "RetireGrant", "DescribeKey"].map(action => [`kms:${action}`, keyArn]),
+  ];
+  for (const [action, arn] of assetsCreation)
+    assert.ok(installerAllows(starter, action, arn), `MarAssets creation needs ${action} on ${arn}`);
+  // The installer role can create every managed policy the synthesized application declares.
   for (const [id, { Type, Properties }] of Object.entries(bundle.application_template.Resources)) {
     if (Type !== "AWS::IAM::ManagedPolicy") continue;
     for (const key of ["Path", "ManagedPolicyName"])

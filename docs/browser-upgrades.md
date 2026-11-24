@@ -343,6 +343,10 @@ checks pass and records the new release only if every stack is at it.
 The page links to the workflow execution in the AWS console. Restore from a
 pre-update backup into new resources; never restore over live data.
 
+The first update to this release creates the review-file vault in `MarAssets`
+and the plan in `MultiAgentReviewer`. After the update, check the first backup
+in AWS Backup. [Check coverage](installation.md#check-coverage)
+
 ## Requests while paused
 
 New review requests are acknowledged only after durable storage in the
@@ -355,7 +359,8 @@ execution admitted before the pause cannot cross the reopened admission epoch.
 
 Independent of updates, the `ManagementAuth` table has point-in-time recovery,
 and saved review-tool credentials on EFS are backed up daily by AWS Backup into
-the application's retained `mar-auth-*` vault and kept for 30 days. AWS backup
+the application's retained vault, named `mar-auth-` followed by the last part
+of the application stack's ID, and kept for 30 days. AWS backup
 and storage charges apply.
 
 ## Switching an older installation to this update system
@@ -400,9 +405,10 @@ SSM parameter, which only named a role the new system no longer has.
    update that stack again. If the stack ends `UPDATE_ROLLBACK_FAILED`, finish
    the rollback with CloudFormation's `continue-update-rollback` first. The
    rollback keeps the new, empty backup vault if it had been created, and the
-   next attempt cannot create a vault of the same name. The vault is
-   `mar-auth-` followed by the last part of the application stack's ID. Delete
-   it first, with the operator's credentials, using
+   next attempt cannot create a vault of the same name. The credentials
+   vault is `mar-auth-` followed by the last part of the application stack's
+   ID (the `mar-auth-s3-` review-file vault belongs to `MarAssets`). Delete
+   the empty credentials vault first, with the operator's credentials, using
    `aws backup delete-backup-vault`, which AWS refuses for a vault that holds
    recovery points.
 5. Open the update page. It may offer the release just installed; starting it

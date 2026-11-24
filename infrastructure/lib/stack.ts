@@ -21,6 +21,7 @@ import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import { Construct } from "constructs";
 import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
 import { reviewRecorder } from "./recorder";
+import { reviewBackupVaultName } from "./review-backup";
 
 export const DROPPED_CAPABILITIES = [
   "AUDIT_WRITE",
@@ -264,6 +265,131 @@ export class ReviewerStack extends cdk.Stack {
       },
     });
 
+    const reviewBackups = new backup.BackupPlan(this, "ReviewFilesBackupPlan", {
+      backupPlanName: "MARReviewFiles",
+      backupVault: backup.BackupVault.fromBackupVaultName(
+        this,
+        "ReviewFilesBackupVault",
+        reviewBackupVaultName(props.artifactBucketName),
+      ),
+      backupPlanRules: [
+        new backup.BackupPlanRule({
+          ruleName: "Continuous",
+          enableContinuousBackup: true,
+          scheduleExpression: events.Schedule.cron({ minute: "0", hour: "2" }),
+          scheduleExpressionTimezone: cdk.TimeZone.of("UTC"),
+          startWindow: cdk.Duration.hours(2),
+          completionWindow: cdk.Duration.days(2),
+          deleteAfter: cdk.Duration.days(35),
+        }),
+        new backup.BackupPlanRule({
+          ruleName: "Monthly",
+          enableContinuousBackup: false,
+          scheduleExpression: events.Schedule.cron({
+            minute: "0",
+            hour: "14",
+            day: "1",
+          }),
+          scheduleExpressionTimezone: cdk.TimeZone.of("UTC"),
+          startWindow: cdk.Duration.hours(2),
+          completionWindow: cdk.Duration.days(2),
+          deleteAfter: cdk.Duration.days(365),
+        }),
+      ],
+    });
+    (
+      reviewBackups.node.defaultChild as backup.CfnBackupPlan
+    ).addPropertyOverride("BackupPlan.AdvancedBackupSettings", [
+      { ResourceType: "S3", BackupOptions: { BackupACLs: "disabled" } },
+    ]);
+    reviewBackups.addSelection("ReviewFiles", {
+      backupSelectionName: "MARReviewFiles",
+      resources: [backup.BackupResource.fromArn(bucket.bucketArn)],
+      disableDefaultBackupPolicy: true,
+      role: new iam.Role(this, "AWSBackupS3Role", {
+        assumedBy: new iam.ServicePrincipal("backup.amazonaws.com"),
+        inlinePolicies: {
+          ReviewFilesBackup: new iam.PolicyDocument({
+            statements: [
+              new iam.PolicyStatement({
+                actions: [
+                  "s3:GetBucketAcl",
+                  "s3:GetBucketLocation",
+                  "s3:GetBucketNotification",
+                  "s3:GetBucketTagging",
+                  "s3:GetBucketVersioning",
+                  "s3:ListBucket",
+                  "s3:ListBucketVersions",
+                  "s3:GetInventoryConfiguration",
+                  "s3:PutInventoryConfiguration",
+                  "s3:PutBucketNotification",
+                ],
+                resources: [bucket.bucketArn],
+              }),
+              new iam.PolicyStatement({
+                actions: ["s3:ListTagsForResource"],
+                resources: [bucket.bucketArn],
+                conditions: {
+                  StringEquals: {
+                    "aws:PrincipalAccount": "${aws:ResourceAccount}",
+                  },
+                },
+              }),
+              new iam.PolicyStatement({
+                actions: [
+                  "s3:GetObject",
+                  "s3:GetObjectAcl",
+                  "s3:GetObjectTagging",
+                  "s3:GetObjectVersion",
+                  "s3:GetObjectVersionAcl",
+                  "s3:GetObjectVersionTagging",
+                ],
+                resources: [bucket.arnForObjects("*")],
+              }),
+              new iam.PolicyStatement({
+                actions: [
+                  "events:DeleteRule",
+                  "events:DescribeRule",
+                  "events:DisableRule",
+                  "events:EnableRule",
+                  "events:ListTargetsByRule",
+                  "events:PutRule",
+                  "events:PutTargets",
+                  "events:RemoveTargets",
+                ],
+                resources: [
+                  this.formatArn({
+                    service: "events",
+                    resource: "rule",
+                    resourceName: "AwsBackupManagedRule*",
+                    arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+                  }),
+                ],
+              }),
+              new iam.PolicyStatement({
+                actions: [
+                  "cloudwatch:GetMetricData",
+                  "events:ListRules",
+                  "s3:ListAllMyBuckets",
+                ],
+                resources: ["*"],
+              }),
+              new iam.PolicyStatement({
+                actions: ["backup:TagResource"],
+                resources: [
+                  this.formatArn({
+                    service: "backup",
+                    resource: "recovery-point",
+                    resourceName: "*",
+                    arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+                  }),
+                ],
+              }),
+            ],
+          }),
+        },
+      }),
+    });
     const authFs = new efs.FileSystem(this, "AuthFs", {
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },

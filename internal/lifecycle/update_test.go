@@ -548,6 +548,13 @@ func TestUpdatePlansPreserveStackLogLevelsAndUseTheDefaultForLegacyStacks(t *tes
 
 func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing.T) {
 	h := newHarness(t)
+	h.cloud.planned["MarAssets"] = []ct.Change{{
+		ResourceChange: &ct.ResourceChange{
+			Action:            ct.ChangeActionAdd,
+			ResourceType:      aws.String("AWS::Backup::BackupVault"),
+			LogicalResourceId: aws.String("ReviewFilesBackupVault"),
+		},
+	}}
 	h.start(t)
 	if len(h.sfn.inputs) != 1 || aws.ToString(h.sfn.inputs[0].StateMachineArn) != machineARN {
 		t.Fatalf("update workflow not started once: %+v", h.sfn.inputs)
@@ -662,21 +669,24 @@ func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing
 
 func TestUpdateRefusesToRemoveOrReplaceDataStores(t *testing.T) {
 	cases := []struct {
+		stack       string
 		kind        string
 		action      ct.ChangeAction
 		replacement ct.Replacement
 	}{
-		{"AWS::RDS::DBCluster", ct.ChangeActionModify, ct.ReplacementTrue},
-		{"AWS::DynamoDB::Table", ct.ChangeActionRemove, ""},
-		{"AWS::S3::Bucket", ct.ChangeActionModify, ct.ReplacementConditional},
-		{"AWS::EFS::FileSystem", ct.ChangeActionRemove, ""},
-		{"AWS::KMS::Key", ct.ChangeActionModify, ct.ReplacementTrue},
-		{"AWS::Backup::BackupVault", ct.ChangeActionRemove, ""},
+		{"MultiAgentReviewer", "AWS::RDS::DBCluster", ct.ChangeActionModify, ct.ReplacementTrue},
+		{"MultiAgentReviewer", "AWS::DynamoDB::Table", ct.ChangeActionRemove, ""},
+		{"MarAssets", "AWS::S3::Bucket", ct.ChangeActionModify, ct.ReplacementConditional},
+		{"MultiAgentReviewer", "AWS::EFS::FileSystem", ct.ChangeActionRemove, ""},
+		{LifecycleStack, "AWS::KMS::Key", ct.ChangeActionModify, ct.ReplacementTrue},
+		{"MarAssets", "AWS::Backup::BackupVault", ct.ChangeActionRemove, ""},
+		{"MarAssets", "AWS::Backup::BackupVault", ct.ChangeActionModify, ct.ReplacementTrue},
+		{"MarAssets", "AWS::Backup::BackupVault", ct.ChangeActionModify, ct.ReplacementConditional},
 	}
 	for _, c := range cases {
-		t.Run(c.kind, func(t *testing.T) {
+		t.Run(c.kind+"/"+string(c.action)+string(c.replacement), func(t *testing.T) {
 			h := newHarness(t)
-			h.cloud.planned[LifecycleStack] = []ct.Change{{ResourceChange: &ct.ResourceChange{Action: c.action, Replacement: c.replacement, ResourceType: aws.String(c.kind), LogicalResourceId: aws.String("Store")}}}
+			h.cloud.planned[c.stack] = []ct.Change{{ResourceChange: &ct.ResourceChange{Action: c.action, Replacement: c.replacement, ResourceType: aws.String(c.kind), LogicalResourceId: aws.String("Store")}}}
 			h.start(t)
 			h.through(t, "prepare")
 			// Planning finishes while Pause runs; the refusal comes before

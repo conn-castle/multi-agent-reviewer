@@ -38,14 +38,28 @@ function policiesFor(resources: any, role: string) {
     .flatMap((r: any) => r.Properties.PolicyDocument.Statement);
 }
 
-function deploymentStatements() {
-  const resources = template().Resources;
+function deploymentStatements(resources = template().Resources) {
   const role = Object.keys(resources).find(
     (id) =>
       id.startsWith("DeploymentRole") &&
       resources[id].Type === "AWS::IAM::Role",
   )!;
   return policiesFor(resources, role);
+}
+
+function reviewFilesBackup() {
+  const { assets, application } = release();
+  const resources = application.Resources;
+  const [selectionId] = Object.entries<any>(resources).find(
+    ([, r]) =>
+      r.Type === "AWS::Backup::BackupSelection" &&
+      r.Properties.BackupSelection.SelectionName === "MARReviewFiles",
+  )!;
+  const { BackupPlanId, BackupSelection } = resources[selectionId].Properties;
+  const [planId] = BackupPlanId["Fn::GetAtt"];
+  const [roleId] = BackupSelection.IamRoleArn["Fn::GetAtt"];
+  const [vaultId] = assets.Outputs.ReviewBackupVaultName.Value["Fn::GetAtt"];
+  return { assets, selectionId, planId, vaultId, roleId, resources };
 }
 
 test("no release template contains null, which CloudFormation refuses", () => {
@@ -475,21 +489,28 @@ test("ended review work and stopped update executions are reported to the Failur
 // Evaluate the shipped templates, rather than inventing a machine namespace.
 // These physical names use the CFN logical-ID naming contract already used by
 // the app's completion broker and do not set/replace StateMachineName.
-function literal(v: any): any {
-  if (Array.isArray(v)) return v.map(literal);
+function literal(v: any, refs: Record<string, string> = {}): any {
+  if (Array.isArray(v)) return v.map((child) => literal(child, refs));
   if (v && typeof v === "object") {
     if (v.Ref)
       return (
+        refs[v.Ref] ??
         (
           {
             "AWS::Partition": "aws",
             "AWS::Region": "us-east-1",
             "AWS::AccountId": "111122223333",
           } as any
-        )[v.Ref] ?? `${v.Ref}-native`
+        )[v.Ref] ??
+        `${v.Ref}-native`
       );
     if (v["Fn::GetAtt"]) return `reference:${v["Fn::GetAtt"].join(":")}`;
-    if (v["Fn::Join"]) return literal(v["Fn::Join"][1]).join(v["Fn::Join"][0]);
+    if (v["Fn::Join"])
+      return literal(v["Fn::Join"][1], refs).join(v["Fn::Join"][0]);
+    if (v["Fn::Split"])
+      return literal(v["Fn::Split"][1], refs).split(v["Fn::Split"][0]);
+    if (v["Fn::Select"])
+      return literal(v["Fn::Select"][1], refs)[Number(v["Fn::Select"][0])];
   }
   return v;
 }
@@ -518,7 +539,7 @@ const permits = (
           if (operator === "Null")
             return (value === undefined) === (expected === "true");
           if (value === undefined) return false;
-          const allowed = [expected].flat().map(literal);
+          const allowed = [expected].flat().map((item) => literal(item));
           if (
             ["StringEquals", "ArnEquals", "ForAllValues:StringEquals"].includes(
               operator,
@@ -567,10 +588,11 @@ test("backups run with the configured backup role into the retained update vault
   const selections = Object.values(app).filter(
     (r: any) => r.Type === "AWS::Backup::BackupSelection",
   ) as any[];
-  expect(selections).toHaveLength(1);
-  const role =
-    selections[0].Properties.BackupSelection.IamRoleArn["Fn::GetAtt"][0];
-  named("MultiAgentReviewer", role, app[role]);
+  expect(selections).toHaveLength(2);
+  for (const { Properties } of selections) {
+    const [role] = Properties.BackupSelection.IamRoleArn["Fn::GetAtt"];
+    named("MultiAgentReviewer", role, app[role]);
+  }
   expect(env.MAR_LIFECYCLE_KEY).toEqual({ "Fn::GetAtt": [key, "Arn"] });
   expect(env.MAR_LIFECYCLE_VAULT).toEqual({
     "Fn::GetAtt": [vault, "BackupVaultName"],
@@ -2072,6 +2094,316 @@ test("the deployment role can create the application's credentials backup vault"
   }
 });
 
+const backupRegionAccount = "us-east-1:111122223333";
+const backupUUID = "0a1b2c3d-1111-2222-3333-444455556666";
+const generatedBucket = "marassets-artifacts82dd59a1-7o4rcrfjwqk0";
+const assetsVaultName = (
+  assets: any,
+  vaultId: string,
+  bucket = generatedBucket,
+) =>
+  literal(assets.Resources[vaultId].Properties.BackupVaultName, {
+    [assets.Outputs.Bucket.Value.Ref]: bucket,
+  });
+
+test("the installed deployment role can provision and maintain review-file backups", () => {
+  const { assets, roleId, vaultId } = reviewFilesBackup();
+  const vaultArn = `arn:aws:backup:${backupRegionAccount}:backup-vault:${assetsVaultName(assets, vaultId)}`;
+  // AWS Backup returns a UUID as the synthesized selection's BackupPlanId attribute.
+  const planArn = `arn:aws:backup:${backupRegionAccount}:backup-plan:${backupUUID}`;
+  const installedFixture = JSON.parse(
+    readFileSync(
+      resolve(__dirname, "fixtures/alpha50-deployment-backup-permissions.json"),
+      "utf8",
+    ),
+  );
+  // The fixture projects the IAM, Backup, Backup Storage and KMS statements
+  // verbatim from the released Alpha.50 lifecycle template for ordinary CI.
+  const releasedPath = process.env.MAR_ALPHA50_LIFECYCLE_TEMPLATE;
+  const installed = releasedPath
+    ? deploymentStatements(
+        JSON.parse(readFileSync(releasedPath, "utf8")).Resources,
+      )
+    : installedFixture;
+  if (releasedPath) {
+    expect(
+      installed.filter((s: any) =>
+        actions(s).some((a: string) =>
+          ["iam", "backup", "backup-storage", "kms"].some((service) =>
+            matches(a.toLowerCase().split(":")[0], service),
+          ),
+        ),
+      ),
+    ).toEqual(installedFixture);
+  }
+  const backupKeyArn = `arn:aws:kms:${backupRegionAccount}:key/${backupUUID}`;
+  const roleArn = `arn:aws:iam::111122223333:role/MultiAgentReviewer-${roleId}-A1B2C3D4E5F6`;
+  const serviceLinkedRoleArn =
+    "arn:aws:iam::111122223333:role/aws-service-role/backup.amazonaws.com/AWSServiceRoleForBackup";
+  const checks: [string, string[], Record<string, string>?][] = [
+    [
+      vaultArn,
+      [
+        "backup:CreateBackupVault",
+        "backup:DescribeBackupVault",
+        "backup:GetBackupVaultAccessPolicy",
+        "backup:GetBackupVaultNotifications",
+        "backup:ListTags",
+        "backup:TagResource",
+        "backup:UntagResource",
+      ],
+    ],
+    [
+      planArn,
+      [
+        "backup:CreateBackupPlan",
+        "backup:GetBackupPlan",
+        "backup:UpdateBackupPlan",
+        "backup:DeleteBackupPlan",
+        "backup:ListTags",
+        "backup:TagResource",
+        "backup:UntagResource",
+        "backup:CreateBackupSelection",
+        "backup:GetBackupSelection",
+        "backup:DeleteBackupSelection",
+      ],
+    ],
+    ["*", ["backup-storage:Mount", "backup-storage:MountCapsule"]],
+    [backupKeyArn, ["kms:DescribeKey"]],
+    [
+      backupKeyArn,
+      [
+        "kms:CreateGrant",
+        "kms:GenerateDataKey",
+        "kms:Decrypt",
+        "kms:RetireGrant",
+      ],
+      { "kms:ViaService": "backup.us-east-1.amazonaws.com" },
+    ],
+    [
+      roleArn,
+      [
+        "iam:CreateRole",
+        "iam:GetRole",
+        "iam:UpdateRole",
+        "iam:UpdateRoleDescription",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:DeleteRole",
+        "iam:PutRolePolicy",
+        "iam:GetRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:ListRolePolicies",
+        "iam:ListAttachedRolePolicies",
+        "iam:ListRoleTags",
+        "iam:TagRole",
+        "iam:UntagRole",
+      ],
+    ],
+    [
+      roleArn,
+      ["iam:PassRole"],
+      { "iam:PassedToService": "backup.amazonaws.com" },
+    ],
+    [
+      serviceLinkedRoleArn,
+      ["iam:CreateServiceLinkedRole"],
+      { "iam:AWSServiceName": "backup.amazonaws.com" },
+    ],
+  ];
+  for (const [version, statements] of [
+    ["current", deploymentStatements()],
+    ["alpha.50", installed],
+  ] as const) {
+    const missing = checks.flatMap(([arn, required, context]) =>
+      required
+        .filter((action) => !permits(statements, action, arn, context))
+        .map((action) => ({ action, arn })),
+    );
+    // Every installation already has the AWS Backup service role because installation creates the credential backup selection.
+    expect({ version, missing }).toEqual({
+      version,
+      missing: [
+        {
+          action: "iam:CreateServiceLinkedRole",
+          arn: serviceLinkedRoleArn,
+        },
+      ],
+    });
+  }
+});
+
+test("the review bucket has a retained vault, 35-day PITR, and a separate monthly snapshot window", () => {
+  const { assets, selectionId, planId, vaultId, roleId, resources } =
+    reviewFilesBackup();
+  const vault = assets.Resources[vaultId];
+  const vaultName = assetsVaultName(assets, vaultId);
+  expect({
+    ...vault,
+    Properties: {
+      ...vault.Properties,
+      BackupVaultName: vaultName,
+    },
+  }).toEqual({
+    Type: "AWS::Backup::BackupVault",
+    DeletionPolicy: "Retain",
+    UpdateReplacePolicy: "Retain",
+    Properties: {
+      BackupVaultName: "mar-auth-s3-7o4rcrfjwqk0",
+      BackupVaultTags: { Purpose: "MAR review files" },
+    },
+  });
+  expect(vaultName).toMatch(/^[a-zA-Z0-9_-]{2,50}$/);
+  const replacementBucket = "marassets-artifacts82dd59a1-4ukiglzx4ptw";
+  expect(assetsVaultName(assets, vaultId, replacementBucket)).toBe(
+    "mar-auth-s3-4ukiglzx4ptw",
+  );
+  expect(assets.Outputs.ReviewBackupVaultName.Value).toEqual({
+    "Fn::GetAtt": [vaultId, "BackupVaultName"],
+  });
+  expect(resources[planId].Type).toBe("AWS::Backup::BackupPlan");
+  const plan = resources[planId].Properties.BackupPlan;
+  expect({
+    ...plan,
+    BackupPlanRule: plan.BackupPlanRule.map((rule: any) => ({
+      ...rule,
+      TargetBackupVault: literal(rule.TargetBackupVault, {
+        ArtifactsBucket: generatedBucket,
+      }),
+    })),
+  }).toEqual({
+    BackupPlanName: "MARReviewFiles",
+    AdvancedBackupSettings: [
+      { ResourceType: "S3", BackupOptions: { BackupACLs: "disabled" } },
+    ],
+    BackupPlanRule: [
+      {
+        RuleName: "Continuous",
+        EnableContinuousBackup: true,
+        ScheduleExpression: "cron(0 2 * * ? *)",
+        ScheduleExpressionTimezone: "UTC",
+        StartWindowMinutes: 120,
+        CompletionWindowMinutes: 2880,
+        TargetBackupVault: vaultName,
+        Lifecycle: { DeleteAfterDays: 35 },
+      },
+      {
+        RuleName: "Monthly",
+        EnableContinuousBackup: false,
+        ScheduleExpression: "cron(0 14 1 * ? *)",
+        ScheduleExpressionTimezone: "UTC",
+        StartWindowMinutes: 120,
+        CompletionWindowMinutes: 2880,
+        TargetBackupVault: vaultName,
+        Lifecycle: { DeleteAfterDays: 365 },
+      },
+    ],
+  });
+  const { BackupPlanId, BackupSelection } = resources[selectionId].Properties;
+  expect(BackupPlanId).toEqual({ "Fn::GetAtt": [planId, "BackupPlanId"] });
+  const bucket = "arn:aws:s3:::ArtifactsBucket-native";
+  expect(BackupSelection).toEqual({
+    SelectionName: "MARReviewFiles",
+    IamRoleArn: { "Fn::GetAtt": [roleId, "Arn"] },
+    Resources: [
+      {
+        "Fn::Join": [
+          "",
+          [
+            "arn:",
+            { Ref: "AWS::Partition" },
+            ":s3:::",
+            { Ref: "ArtifactsBucket" },
+          ],
+        ],
+      },
+    ],
+  });
+  const role = resources[roleId].Properties;
+  expect(role.Path ?? "/").toBe("/");
+  expect(role.AssumeRolePolicyDocument.Statement).toEqual([
+    {
+      Action: "sts:AssumeRole",
+      Effect: "Allow",
+      Principal: { Service: "backup.amazonaws.com" },
+    },
+  ]);
+  expect(role.ManagedPolicyArns).toBeUndefined();
+  expect(role.Policies).toHaveLength(1);
+  const statements = role.Policies[0].PolicyDocument.Statement;
+  expect(
+    statements.map((s: any) => ({
+      ...s,
+      Action: actions(s).sort(),
+      Resource: literal(s.Resource),
+    })),
+  ).toEqual([
+    {
+      Action: [
+        "s3:GetBucketAcl",
+        "s3:GetBucketLocation",
+        "s3:GetBucketNotification",
+        "s3:GetBucketTagging",
+        "s3:GetBucketVersioning",
+        "s3:GetInventoryConfiguration",
+        "s3:ListBucket",
+        "s3:ListBucketVersions",
+        "s3:PutBucketNotification",
+        "s3:PutInventoryConfiguration",
+      ],
+      Resource: bucket,
+      Effect: "Allow",
+    },
+    {
+      Action: ["s3:ListTagsForResource"],
+      Resource: bucket,
+      Effect: "Allow",
+      Condition: {
+        StringEquals: { "aws:PrincipalAccount": "${aws:ResourceAccount}" },
+      },
+    },
+    {
+      Action: [
+        "s3:GetObject",
+        "s3:GetObjectAcl",
+        "s3:GetObjectTagging",
+        "s3:GetObjectVersion",
+        "s3:GetObjectVersionAcl",
+        "s3:GetObjectVersionTagging",
+      ],
+      Resource: `${bucket}/*`,
+      Effect: "Allow",
+    },
+    {
+      Action: [
+        "events:DeleteRule",
+        "events:DescribeRule",
+        "events:DisableRule",
+        "events:EnableRule",
+        "events:ListTargetsByRule",
+        "events:PutRule",
+        "events:PutTargets",
+        "events:RemoveTargets",
+      ],
+      Resource: `arn:aws:events:${backupRegionAccount}:rule/AwsBackupManagedRule*`,
+      Effect: "Allow",
+    },
+    {
+      Action: [
+        "cloudwatch:GetMetricData",
+        "events:ListRules",
+        "s3:ListAllMyBuckets",
+      ],
+      Resource: "*",
+      Effect: "Allow",
+    },
+    {
+      Action: ["backup:TagResource"],
+      Resource: `arn:aws:backup:${backupRegionAccount}:recovery-point:*`,
+      Effect: "Allow",
+    },
+  ]);
+});
+
 test("the deployment role can read every setting CloudFormation reads when it updates the login table", () => {
   // The read permissions CloudFormation publishes for AWS::DynamoDB::Table.
   const deployment = deploymentStatements();
@@ -2318,15 +2650,20 @@ test("settings have point-in-time recovery and saved CLI credentials are backed 
   const plans = Object.values(resources).filter(
     (r: any) => r.Type === "AWS::Backup::BackupPlan",
   ) as any[];
-  expect(plans).toHaveLength(1);
-  const rules = plans[0].Properties.BackupPlan.BackupPlanRule;
+  expect(plans).toHaveLength(2);
+  const credentialPlan = plans.find(
+    (r) => r.Properties.BackupPlan.BackupPlanName !== "MARReviewFiles",
+  );
+  const rules = credentialPlan.Properties.BackupPlan.BackupPlanRule;
   expect(rules).toHaveLength(1);
   expect(rules[0].Lifecycle).toEqual({ DeleteAfterDays: 30 });
   expect(rules[0].ScheduleExpression).toBe("cron(0 5 * * ? *)");
   const vault = resources[rules[0].TargetBackupVault["Fn::GetAtt"][0]];
   expect(vault.DeletionPolicy).toBe("Retain");
   const selection = Object.values(resources).find(
-    (r: any) => r.Type === "AWS::Backup::BackupSelection",
+    (r: any) =>
+      r.Type === "AWS::Backup::BackupSelection" &&
+      r.Properties.BackupSelection.SelectionName !== "MARReviewFiles",
   ) as any;
   const fs = Object.keys(resources).find(
     (id) =>

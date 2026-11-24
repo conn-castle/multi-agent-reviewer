@@ -1,8 +1,10 @@
 import * as cdk from "aws-cdk-lib";
+import * as backup from "aws-cdk-lib/aws-backup";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as ecr from "aws-cdk-lib/aws-ecr";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { LifecycleStack } from "./lifecycle";
+import { reviewBackupVaultName } from "./review-backup";
 import { IMAGE_TARGETS, ImageTarget, ReviewerStack } from "./stack";
 
 export function releaseStacks(app: cdk.App): {
@@ -20,6 +22,18 @@ export function releaseStacks(app: cdk.App): {
     blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
     objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
     removalPolicy: cdk.RemovalPolicy.RETAIN,
+  });
+  const reviewBackupVault = new backup.BackupVault(
+    assets,
+    "ReviewFilesBackupVault",
+    {
+      backupVaultName: reviewBackupVaultName(bucket.bucketName),
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    },
+  );
+  cdk.Tags.of(reviewBackupVault).add("Purpose", "MAR review files");
+  new cdk.CfnOutput(assets, "ReviewBackupVaultName", {
+    value: reviewBackupVault.backupVaultName,
   });
   // The application owns the single bucket policy; no competing asset policy.
   const repository = new ecr.Repository(assets, "Images", {

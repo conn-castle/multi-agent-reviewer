@@ -11,12 +11,11 @@ const productionContext = JSON.parse(
 
 // Fingerprints of every non-recorder resource, synthesized with the release
 // packaging flags and parameters and sorted by logical ID. They were taken from
-// this repository after Lambda system logging moved to WARN and log retention
-// to 30 days; before that change they matched main 806b127. Regenerate them only
+// this repository with scheduled review-file backups. Regenerate them only
 // for an intended change outside the recorder.
 const baseline = {
-  default: "b1e2886236a23a36fa8c96fe721bfda314bf6f0433d2b61b790866c14cfa6036",
-  canary: "fe31e5e5f0f9bb4e94db8d5dfa7405727cc0f728cecb718448896f4c1c1ece5b",
+  default: "6097e3617093b133d2176ccac89f82977eae44c4164526e19b08006aea5bcb23",
+  canary: "952939f8812b393e0ac634ca770ceaff03561724e53fb3db62a4f037c10ecfeb",
 };
 
 function synth(canary: boolean) {
