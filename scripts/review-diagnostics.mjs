@@ -128,6 +128,128 @@ function executionEnd(path, generation, attempt, run, obj) {
       unavailable:unavailable(e.unavailable,['entered_at','exited_at'])})) : undefined,
     unavailable:unavailable(obj.unavailable,endFacts)};
 }
+
+const publishPath = /^publish\/(0|[1-9]\d*)-(0|[1-9]\d*)\/result\.json$/;
+const legacyPublishPath = /^(finalization\/timing\/[a-z0-9]{16})\//;
+const publishState = /^(ReviewMachine|FixtureMachine|ResumeCanaryMachine)(Publish|Finalize)(Retry[23])?$/;
+
+function stageTiming(path, obj) {
+  return {path,stage:identity(obj.stage),reviewer_id:identity(obj.reviewer_id),attempt:identity(obj.attempt_id),
+    name:identity(obj.name),phase:identity(obj.phase),time:timestamp(obj.time),elapsed_ms:number(obj.elapsed_ms),duration_ms:number(obj.duration_ms),outcome:identity(obj.outcome),
+    operation:identity(obj.operation),resource:identity(obj.resource),request_id:identity(obj.request_id),http_status:number(obj.http_status),
+    response_bytes:number(obj.response_bytes),response_sha256:sha256Digest(obj.response_sha256),error_code:identity(obj.error_code)};
+}
+
+function taskTiming(path, obj) {
+  return {path,task:identity(obj.TaskARN),family:identity(obj.Family),revision:identity(obj.Revision),
+    pull_started:timestamp(obj.PullStartedAt),pull_stopped:timestamp(obj.PullStoppedAt),
+    containers:(obj.Containers ?? []).map(c=>({created:timestamp(c.CreatedAt),started:timestamp(c.StartedAt),finished:timestamp(c.FinishedAt),
+      image:identity(c.Image),digest:identity(c.ImageID)}))};
+}
+
+function publishResult(path, match, run, obj) {
+  const generation=Number(match[1]), redrive=Number(match[2]), marker=`<!-- mar-review run="${run}" -->`;
+  if (!run || obj?.schema_version!=='publish-result.v1' || obj.run_id!==run || obj.generation!==generation ||
+      obj.redrive_count!==redrive || !Number.isSafeInteger(generation) || redrive>0x7fffffff ||
+      !identity(obj.classification) || (obj.fixture!==undefined && typeof obj.fixture!=='boolean') ||
+      (obj.marker!==undefined && obj.marker!==marker) ||
+      (obj.history_run_id!==undefined && obj.history_run_id!==run) ||
+      (obj.github_review_id!==undefined && (!Number.isSafeInteger(obj.github_review_id) || obj.github_review_id<1 || !obj.marker || obj.fixture))) return undefined;
+  if (obj.outcome==='published' ? !obj.github_review_id || !obj.history_run_id || obj.failure_phase!==undefined :
+      obj.outcome==='skipped' ? obj.github_review_id!==undefined || !obj.history_run_id || obj.failure_phase!==undefined :
+      obj.outcome!=='failed' || !identity(obj.failure_phase) || obj.history_run_id!==undefined) return undefined;
+  const counts=['source_findings','inline_comments','fidelity_warnings'];
+  if (counts.some(key=>obj[key]!==undefined && (!Number.isSafeInteger(obj[key]) || obj[key]<0))) return undefined;
+  const {events,task}=obj.measurements ?? {};
+  if (!Array.isArray(events) || !events.length ||
+      events.some((e,i)=>{
+        const final=e?.name==='stage' && e.phase==='completed' && e.duration_ms===undefined;
+        return e?.version!=='stage-timing.v1' || e.run_id!==run || e.stage!=='finalize' || !identity(e.name) ||
+          !timestamp(e.time) || number(e.elapsed_ms)===undefined || final!==(i===events.length-1) ||
+          (!final && !(e.phase==='started' && e.duration_ms===undefined || e.phase==='completed' && number(e.duration_ms)!==undefined));
+      }) || (task!==undefined && (task?.version!=='task-timing.v1' || !ecsTaskARN(task.TaskARN)))) return undefined;
+  const resources=obj.resources && Object.fromEntries([
+    'duration_seconds','sample_count','cpu_sample_count','sampled_seconds','sample_error_count','allocated_vcpu','allocated_memory_mib',
+    'memory_peak_bytes','memory_peak_fraction','memory_working_set_peak_bytes','memory_working_set_peak_fraction',
+    'memory_working_set_sample_count','cpu_average_fraction','cpu_p95_fraction','cpu_peak_fraction',
+  ].filter(key=>number(obj.resources[key])!==undefined).map(key=>[key,obj.resources[key]]));
+  return {path,generation,redrive_count:redrive,outcome:obj.outcome,classification:obj.classification,
+    failure_phase:obj.failure_phase,fixture:obj.fixture===true,github_review_id:obj.github_review_id,marker:obj.marker,
+    history_run_id:obj.history_run_id,...Object.fromEntries(counts.map(key=>[key,obj[key]])),
+    resources,task:task ? taskTiming(path,task) : undefined,events:events.map(event=>stageTiming(path,event))};
+}
+
+function projectPublish(report, published, seen, rejectedLegacy) {
+  const attempts=new Map(), launches=new Map();
+  for (const end of report.execution_ends) {
+    const submissions=new Map((end.tasks ?? []).map(task=>[task.submitted_event_id,task]));
+    const ancestry=new Map();
+    let redrive=0;
+    for (const event of end.history) {
+      if (event.type==='ExecutionRedriven') redrive++;
+      const launch=event.type==='TaskStateEntered'
+        ? (publishState.test(event.state ?? '') ? {generation:end.generation,redrive_count:redrive} : undefined)
+        : ancestry.get(event.previous);
+      if (!launch) continue;
+      ancestry.set(event.id,launch);
+      const path=`publish/${launch.generation}-${launch.redrive_count}/result.json`;
+      if (event.type==='TaskScheduled') launch.scheduled=event.id;
+      const task=submissions.get(event.id);
+      if (task?.task_arn && publishState.test(task.state ?? '')) {
+        attempts.set(task.task_arn,path);
+      }
+      if (event.type==='TaskSucceeded') launch.completed=true;
+      if (launch.scheduled && launch.scheduled>=(launches.get(path)?.scheduled ?? 0)) launches.set(path,launch);
+    }
+  }
+  const legacyTasks=new Map();
+  for (const task of report.tasks) {
+    if (legacyPublishPath.test(task.path)) legacyTasks.set(dirname(task.path),task);
+  }
+  const legacyARNs=new Set([...legacyTasks.values()].map(task=>task.task));
+  const legacyGenerations=new Set();
+  let unattributedLegacy=[...rejectedLegacy].some(invocation=>!attempts.has(legacyTasks.get(invocation)?.task));
+  for (const timing of [...report.tasks,...report.stages]) {
+    if (!legacyPublishPath.test(timing.path)) continue;
+    const path=attempts.get(legacyTasks.get(dirname(timing.path))?.task);
+    const launch=launches.get(path);
+    if (launch) {
+      legacyGenerations.add(launch.generation);
+      timing.generation=launch.generation;
+      timing.redrive_count=launch.redrive_count;
+    } else {
+      unattributedLegacy=true;
+      timing.attribution='unattributed';
+    }
+  }
+
+  const resultGenerations=new Set();
+  for (const {events,task,...result} of published) {
+    const recorded=attempts.get(task?.task);
+    if (recorded && recorded!==result.path) {
+      report.gaps.push({path:result.path,reason:'publish task identity does not match the execution attempt'});
+      continue;
+    }
+    if (task && legacyARNs.has(task.task)) {
+      report.gaps.push({path:result.path,reason:'publish result and legacy timing describe the same task'});
+      continue;
+    }
+    resultGenerations.add(result.generation);
+    report.publish_results.push(result);
+    report.stages.push(...events);
+    if (task) report.tasks.push(task);
+  }
+  // A valid result establishes the layout for its generation. A legacy trace
+  // from that generation, or any unattributed legacy timing, leaves absence inconclusive.
+  if (!unattributedLegacy) {
+    for (const [path,launch] of launches) {
+      if (launch.completed && resultGenerations.has(launch.generation) && !legacyGenerations.has(launch.generation) && !seen.has(path)) {
+        report.gaps.push({path,reason:'publish result missing'});
+      }
+    }
+  }
+  report.publish_results.sort((a,b)=>a.generation-b.generation || a.redrive_count-b.redrive_count);
+}
 const reconciliationFailureSchemas = ['provider-reconciliation-failure.v2'];
 const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagnostic-\d+|muse-(?:trace|session)-\d+|finding-artifact|group-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
 
@@ -186,7 +308,9 @@ function nativeUsageSummary(index, provider) {
 export function inspectRun(directory) {
   const root = resolve(directory);
   if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) throw Error('Run root must be a real directory');
-  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], launches: [], reconciliations: [], stages: [], tasks: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in task.json.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
+  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], launches: [], reconciliations: [], stages: [], tasks: [], publish_results: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in task metadata.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
+  const published=[], seenPublish=new Set();
+  const rejectedLegacy=new Set();
   let workflow;
   function read(file, limit, base = root) {
     const p = resolve(file), rel = relative(base, p);
@@ -334,11 +458,52 @@ export function inspectRun(directory) {
       if(traversalStopped) return;
       const file=join(dir,entry.name), path=stopPrefix ? join(stopPrefix,entry.name) : relative(root,file);
       const canonicalPath=path.split(sep).join('/');
-      if(entry.isSymbolicLink()) { report.gaps.push({path,reason:'symlink refused'});continue; }
-      if(entry.isDirectory()) {if(!stopPrefix) visit(file, depth + 1);continue;}
+      const legacyTiming=!stopPrefix && canonicalPath.startsWith('finalization/timing/');
+      if(entry.isSymbolicLink()) {
+        if(legacyTiming || !stopPrefix && ['finalization','finalization/timing'].includes(canonicalPath)) {
+          rejectedLegacy.add(legacyPublishPath.exec(canonicalPath)?.[1]);
+        }
+        report.gaps.push({path,reason:'symlink refused'});
+        continue;
+      }
+      if(entry.isDirectory() && !(legacyTiming && entry.name.endsWith('.json'))) {
+        if(!stopPrefix) visit(file, depth + 1);
+        continue;
+      }
       if(stopPrefix && !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
       if (outputStep(canonicalPath) !== undefined) {
         outputPaths.push(canonicalPath);
+        continue;
+      }
+      if (!stopPrefix && canonicalPath.startsWith('publish/')) {
+        const match=publishPath.exec(canonicalPath);
+        let result;
+        if (match) {
+          seenPublish.add(canonicalPath);
+          try { result=publishResult(canonicalPath,match,endRun,JSON.parse(read(file,1024*1024))); }
+          catch { /* Report malformed or unreadable results with the same gap. */ }
+        }
+        if (result) published.push(result);
+        else report.gaps.push({path,reason:'publish result identity or schema invalid'});
+        continue;
+      }
+      if (legacyTiming) {
+        try {
+          if (!/^finalization\/timing\/[a-z0-9]{16}\/(task\.json|0*[1-9]\d*\.json)$/.test(canonicalPath)) throw Error();
+          const obj=JSON.parse(read(file,1024*1024));
+          if (entry.name==='task.json') {
+            if (obj?.version!=='task-timing.v1' || !ecsTaskARN(obj.TaskARN)) throw Error();
+            report.tasks.push(taskTiming(path,obj));
+          } else {
+            const run=endRun ?? runIdentity;
+            if (obj?.version!=='stage-timing.v1' || run && obj.run_id!==run || obj.stage!=='finalize' ||
+                !timestamp(obj.time) || !['started','completed'].includes(obj.phase)) throw Error();
+            report.stages.push(stageTiming(path,obj));
+          }
+        } catch {
+          rejectedLegacy.add(legacyPublishPath.exec(canonicalPath)?.[1]);
+          report.gaps.push({path,reason:'legacy publish timing invalid'});
+        }
         continue;
       }
       const reconciliationFile=/^providers\/(codex|claude|antigravity|grok|muse)\/review\/[a-z0-9]{16}\/evidence\/reconciliation-failures\/[^/]+\.json$/.test(canonicalPath);
@@ -478,14 +643,15 @@ export function inspectRun(directory) {
             referencedIndex(c.execution_evidence, path);
           }
         } else if(obj.version==='stage-timing.v1') {
-          report.stages.push({path,stage:identity(obj.stage),reviewer_id:identity(obj.reviewer_id),attempt:identity(obj.attempt_id),name:identity(obj.name),phase:identity(obj.phase),time:timestamp(obj.time),duration_ms:number(obj.duration_ms),outcome:identity(obj.outcome)});
+          report.stages.push(stageTiming(path,obj));
         } else if(entry.name==='task.json') {
-          report.tasks.push({path,task:identity(obj.TaskARN),family:identity(obj.Family),revision:identity(obj.Revision),pull_started:timestamp(obj.PullStartedAt),pull_stopped:timestamp(obj.PullStoppedAt),containers:(obj.Containers ?? []).map(c=>({created:timestamp(c.CreatedAt),started:timestamp(c.StartedAt),finished:timestamp(c.FinishedAt),image:identity(c.Image),digest:identity(c.ImageID)}))});
+          report.tasks.push(taskTiming(path,obj));
         }
       } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity',...Object.values(codexUsageErrors),...Object.values(codexUsageErrors).map(value=>value.replace('Codex','Muse'))].includes(error.message) ? error.message : inspectionFailure(error)});}
     }
   }
   visit(root, 0);
+  projectPublish(report,published,seenPublish,rejectedLegacy);
   // Stop evidence is keyed by task ARN at the bucket root.
   if(pathRun && !lstatSync(dirname(root)).isSymbolicLink()) {
     const download=dirname(dirname(root));

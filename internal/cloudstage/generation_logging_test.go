@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -106,7 +108,11 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 							store := &memStore{objects: map[string][]byte{key: body}}
 							host := host
 							host.Store = store
-							if fallback {
+							var publishStore *publishResultStore
+							if tc.name == "finalize" {
+								publishStore = &publishResultStore{memStore: store, refuse: fallback}
+								host.Store = publishStore
+							} else if fallback {
 								host.Store = loseStageCompletionTiming{store}
 							}
 							records := captureStageLogs(t)
@@ -120,6 +126,22 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 								if line["msg"] == "stage_timing" {
 									t.Fatalf("unexpected timing log: %v", line)
 								}
+							}
+							if publishStore != nil {
+								wantGeneration := max(int64(0), generation)
+								key := fmt.Sprintf("runs/%s/publish/%d-0/result.json", fixtureRunID, wantGeneration)
+								if !slices.Equal(publishStore.writes, []string{key}) {
+									t.Fatalf("publish writes=%v", publishStore.writes)
+								}
+								if fallback {
+									lost := onlyRecord(t, lines, "publish_result_storage_failed")
+									if lost["generation"] != float64(wantGeneration) || lost["key"] != key || !out.DiagnosticsIncomplete {
+										t.Fatalf("result storage failure=%v outcome=%+v", lost, out)
+									}
+								} else {
+									requirePublishResult(t, store, fixtureRunID, wantGeneration, 0)
+								}
+								return
 							}
 							stored := 0
 							for timingKey, data := range store.objects {

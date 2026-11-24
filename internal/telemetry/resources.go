@@ -26,16 +26,22 @@ import (
 // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-examples.html
 // https://docs.docker.com/reference/api/engine/version/v1.51.yaml
 func StartTaskResources(ctx context.Context, attrs ...any) func() {
+	stop := MeasureTaskResources(ctx, attrs...)
+	return func() { stop() }
+}
+
+// MeasureTaskResources also returns the final logged measurements for a result.
+func MeasureTaskResources(ctx context.Context, attrs ...any) func() map[string]any {
 	logger := slog.Default().With("task_type", logctx.Token(os.Getenv("MAR_TASK_TYPE")), "stage_agent", logctx.Token(os.Getenv("MAR_STAGE_AGENT")))
 	logger = logger.With(attrs...)
 	endpoint, err := taskMetadataEndpoint()
 	if err != nil {
 		logger.Debug("task_resource_usage_unavailable", "reason", "metadata_endpoint_invalid")
-		return func() {}
+		return func() map[string]any { return nil }
 	}
 	if endpoint == "" {
 		logger.Debug("task_resource_usage_unavailable", "reason", "metadata_endpoint_unavailable")
-		return func() {}
+		return func() map[string]any { return nil }
 	}
 	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, ctx)
 }
@@ -134,7 +140,7 @@ func (u *resourceUsage) add(s resourceStats) error {
 	return nil
 }
 
-func (u *resourceUsage) emitFinal(logger *slog.Logger, started time.Time) {
+func (u *resourceUsage) summary(started time.Time) []any {
 	attrs := []any{"summary_type", "final", "duration_seconds", time.Since(started).Seconds(), "sample_count", u.samples,
 		"cpu_sample_count", len(u.cpu), "sampled_seconds", u.observed.Seconds(), "sample_error_count", u.errors}
 	// The process logger may already carry a screened ARN from startup.
@@ -159,7 +165,7 @@ func (u *resourceUsage) emitFinal(logger *slog.Logger, started time.Time) {
 		attrs = append(attrs, "cpu_average_fraction", u.cpuNanos/float64(u.observed)/u.task.Limits.CPU,
 			"cpu_p95_fraction", values[int(math.Ceil(0.95*float64(len(values))))-1], "cpu_peak_fraction", values[len(values)-1])
 	}
-	logger.Info("task_resource_usage", attrs...)
+	return attrs
 }
 
 type memoryPressure struct {
@@ -197,7 +203,7 @@ func (p *memoryPressure) observe(ctx context.Context, logger *slog.Logger, progr
 
 // One goroutine owns the accumulator. The returned function is safe to defer on
 // success, classified failure, cancellation and panic, and safe to call twice.
-func startTaskResources(endpoint string, client *http.Client, logger *slog.Logger, interval time.Duration, work context.Context) func() {
+func startTaskResources(endpoint string, client *http.Client, logger *slog.Logger, interval time.Duration, work context.Context) func() map[string]any {
 	if work == nil {
 		work = context.Background()
 	}
@@ -205,6 +211,7 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	started := time.Now()
+	var summary map[string]any
 	go func() {
 		defer close(done)
 		defer client.CloseIdleConnections()
@@ -218,7 +225,14 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 				warned = true
 			}
 		}
-		defer usage.emitFinal(logger, started)
+		defer func() {
+			attrs := usage.summary(started)
+			logger.Info("task_resource_usage", attrs...)
+			summary = make(map[string]any, len(attrs)/2)
+			for i := 0; i < len(attrs); i += 2 {
+				summary[attrs[i].(string)] = attrs[i+1]
+			}
+		}()
 		sample := func(readCtx context.Context) {
 			if usage.task.Family == "" {
 				var task resourceTask
@@ -274,7 +288,10 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 		}
 	}()
 	var once sync.Once
-	return func() { once.Do(func() { cancel(); <-done }) }
+	return func() map[string]any {
+		once.Do(func() { cancel(); <-done })
+		return summary
+	}
 }
 
 func resourceRead(ctx context.Context, client *http.Client, endpoint string, out any) error {

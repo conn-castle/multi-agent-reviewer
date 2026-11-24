@@ -23,6 +23,7 @@ import (
 )
 
 type key struct{}
+type phaseLogKey struct{}
 type Trace struct {
 	mu                              sync.Mutex
 	store                           artifacts.Store
@@ -34,8 +35,35 @@ type Trace struct {
 	invocationID                    string
 	provider, reviewerID, attemptID string
 	// ctx retains the original stage deadline for the bounded diagnostic tail.
-	ctx context.Context
+	ctx          context.Context
+	measurements *Measurements
 }
+
+// Measurements holds the timing evidence for a stage that commits one result.
+type Measurements struct {
+	Events []Event     `json:"events"`
+	Task   *TaskTiming `json:"task,omitempty"`
+}
+
+// Collect starts an in-memory trace. It does no artifact I/O.
+func Collect(ctx context.Context, stage, runID string) (context.Context, *Trace) {
+	ctx = Local(ctx, stage, runID)
+	t := ctx.Value(key{}).(*Trace)
+	t.measurements = &Measurements{}
+	return ctx, t
+}
+
+// CaptureTask reads the startup metadata before the stage does its work.
+func (t *Trace) CaptureTask(ctx context.Context) error {
+	return t.captureTask(ctx)
+}
+
+// Measurements closes an in-memory trace and returns its measurements.
+func (t *Trace) Measurements(ctx context.Context) Measurements {
+	t.record(ctx, Event{Name: "stage", Phase: "completed"})
+	return *t.measurements
+}
+
 type Event struct {
 	Version          string    `json:"version"`
 	Name             string    `json:"name"`
@@ -97,7 +125,7 @@ func Reviewer(ctx context.Context, provider, reviewerID, attemptID string) conte
 	return logctx.With(ctx, logctx.Provider, provider, logctx.ReviewerID, reviewerID, logctx.ProviderAttemptID, attemptID)
 }
 
-// With creates a unique stage attempt so Publish retries cannot overwrite
+// With creates a unique stage attempt so retries cannot overwrite
 // previous timing evidence. The prefix carries run/provider/attempt identity.
 func With(ctx context.Context, store artifacts.Store, bucket, prefix string) (context.Context, *Trace, error) {
 	id, err := artifacts.NewID()
@@ -121,6 +149,50 @@ func With(ctx context.Context, store artifacts.Store, bucket, prefix string) (co
 func Start(ctx context.Context, name string) func(error) {
 	finish := StartRequest(ctx, Event{Name: name})
 	return func(err error) { finish(Event{}, err) }
+}
+
+// StartPhase logs a phase that can block and collects its timing.
+func StartPhase(ctx context.Context, name string) func(error) {
+	logDone := LogPhase(ctx, name)
+	finish := Start(ctx, name)
+	return func(err error) {
+		finish(err)
+		logDone(err)
+	}
+}
+
+// StartStagePhase also names the phase in the stage heartbeat.
+func StartStagePhase(ctx context.Context, name string) func(error) {
+	logDone := LogPhase(ctx, name)
+	finish := StartStage(ctx, name)
+	return func(err error) {
+		finish(err)
+		logDone(err)
+	}
+}
+
+// WithPhaseLogging opts into INFO records for authored phases. Request spans
+// still go only to the trace.
+func WithPhaseLogging(ctx context.Context, message string) context.Context {
+	return context.WithValue(ctx, phaseLogKey{}, message)
+}
+
+// LogPhase brackets work that has no timing span, such as saving the trace.
+func LogPhase(ctx context.Context, name string) func(error) {
+	message, _ := ctx.Value(phaseLogKey{}).(string)
+	if message == "" {
+		return func(error) {}
+	}
+	start := time.Now()
+	slog.InfoContext(ctx, message, "operation", name, "phase", "started")
+	return func(err error) {
+		outcome := "success"
+		if err != nil {
+			outcome = "failed"
+		}
+		slog.InfoContext(ctx, message, "operation", name, "phase", "completed", "outcome", outcome,
+			"duration_ms", time.Since(start).Milliseconds())
+	}
 }
 
 // StartStage observes an existing, stage-authored top-level timing span.
@@ -154,7 +226,7 @@ func MarkPart(ctx context.Context, name string) func() {
 // on both timing events; completion may add response metadata.
 func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	t, _ := ctx.Value(key{}).(*Trace)
-	if t == nil || t.store == nil {
+	if t == nil || t.store == nil && t.measurements == nil {
 		return func(Event, error) {}
 	}
 	start := time.Now()
@@ -222,6 +294,10 @@ func (t *Trace) record(ctx context.Context, event Event) {
 	}
 	if event.AttemptID == "" {
 		event.AttemptID = t.attemptID
+	}
+	if t.measurements != nil {
+		t.measurements.Events = append(t.measurements.Events, event)
+		return
 	}
 	body, err := json.Marshal(event)
 	if err != nil {

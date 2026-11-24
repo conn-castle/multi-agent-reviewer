@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { inspectRun } from './review-diagnostics.mjs';
@@ -43,6 +43,152 @@ test('offline diagnostics shows the review description bound to the original man
     assert.equal(report.review_description,undefined);
     assert.ok(report.gaps.some(g=>g.path===path));
   }
+});
+
+test('Publish diagnostics reads the result and keeps historical timing',()=>{
+  const {root}=fixture(true);
+  const run='abcdefghijklmnop', path='publish/2-1/result.json', time='2026-11-22T12:00:00Z';
+  const taskARN='arn:aws:ecs:us-east-1:123456789012:task/cluster/publish';
+  const oldARN='arn:aws:ecs:us-east-1:123456789012:task/cluster/older';
+  const event={version:'stage-timing.v1',stage:'finalize',run_id:run,phase:'completed',time,elapsed_ms:12};
+  const body={schema_version:'publish-result.v1',run_id:run,generation:2,redrive_count:1,outcome:'published',classification:'success',
+    github_review_id:451,marker:`<!-- mar-review run="${run}" -->`,history_run_id:run,inline_comments:0,
+    measurements:{task:{version:'task-timing.v1',TaskARN:taskARN,PullStartedAt:time},
+      events:[{...event,name:'github_query',request_id:'test-request',duration_ms:12},{...event,name:'stage'}]},
+    resources:{sample_count:3}};
+  put(root,path,body);
+  const old='finalization/timing/abcdefghijklmnop';
+  put(root,old+'/task.json',{version:'task-timing.v1',TaskARN:oldARN});
+  put(root,old+'/0001.json',{...event,name:'database_history_write',duration_ms:10});
+  let report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.deepEqual(report.publish_results.map(r=>[r.path,r.outcome,r.github_review_id,r.history_run_id,r.inline_comments,r.resources.sample_count]),
+    [[path,'published',451,run,0,3]]);
+  assert.deepEqual(report.stages.filter(s=>s.duration_ms!==undefined).map(s=>[s.name,s.duration_ms,s.request_id]),
+    [['database_history_write',10,undefined],['github_query',12,'test-request']]);
+  assert.deepEqual(report.tasks.map(t=>[t.task,t.pull_started]),[[oldARN,undefined],[taskARN,time]]);
+  put(root,old+'/task.json',{version:'task-timing.v1',TaskARN:taskARN});
+  report=inspectRun(root);
+  assert.deepEqual(report.publish_results,[]);
+  assert.deepEqual(report.stages.map(s=>s.path),[old+'/0001.json']);
+  assert.deepEqual(report.gaps,[{path,reason:'publish result and legacy timing describe the same task'}]);
+  put(root,path,{...body,redrive_count:0});
+  report=inspectRun(root);
+  assert.deepEqual(report.publish_results,[]);
+  assert.deepEqual(report.gaps,[{path,reason:'publish result identity or schema invalid'}]);
+});
+
+test('Publish diagnostics leaves historical timing unattributed when history lacks a task ARN',()=>{
+  const {root}=fixture(true);
+  const run='abcdefghijklmnop', time='2026-11-22T12:00:00Z';
+  const history=[
+    {id:1,previous:0,type:'ExecutionStarted'},
+    {id:2,previous:1,type:'TaskStateEntered',state:'ReviewMachineFinalize'},
+    {id:3,previous:2,type:'TaskScheduled'},
+    {id:4,previous:3,type:'TaskSubmitted'},
+    {id:5,previous:4,type:'TaskSucceeded'},
+    {id:6,previous:5,type:'ExecutionSucceeded'},
+  ];
+  const end={schema_version:'execution-end.v1',run_id:run,generation:0,redrive_count:0,status:'SUCCEEDED',
+    execution_arn:`arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:${run}`,history,
+    tasks:[{submitted_event_id:4,state:'ReviewMachineFinalize',unavailable:{task_arn:'not_reported'}}]};
+  put(root,'execution-end/0-0.json',end);
+  let report=inspectRun(root);
+  assert.equal(report.execution_ends.length,1);
+  assert.deepEqual(report.gaps,[]);
+  const path='finalization/timing/abcdefghijklmnop/0001.json';
+  put(root,path,{version:'stage-timing.v1',stage:'finalize',run_id:run,name:'stage',phase:'completed',time,elapsed_ms:12});
+  report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.deepEqual(report.stages.map(s=>[s.path,s.attribution]),[[path,'unattributed']]);
+
+  const expected='arn:aws:ecs:us-east-1:123456789012:task/cluster/publish';
+  put(root,'execution-end/0-0.json',{...end,tasks:[{submitted_event_id:4,state:'ReviewMachineFinalize',task_arn:expected}]});
+  const resultPath='publish/0-0/result.json';
+  put(root,resultPath,{schema_version:'publish-result.v1',run_id:run,generation:0,redrive_count:0,outcome:'skipped',
+    classification:'no_publishable_review',history_run_id:run,measurements:{
+      task:{version:'task-timing.v1',TaskARN:expected+'2'},
+      events:[{version:'stage-timing.v1',stage:'finalize',run_id:run,name:'stage',phase:'completed',time,elapsed_ms:12}],
+    }});
+  report=inspectRun(root);
+  assert.deepEqual(report.publish_results.map(r=>r.path),[resultPath]);
+  assert.deepEqual(report.gaps,[]);
+});
+
+test('legacy Publish does not hide a missing Resume result and any launch of an attempt can own its result',()=>{
+  const {root,download}=fixture(true);
+  const run='abcdefghijklmnop';
+  const arn=id=>'arn:aws:ecs:us-east-1:123456789012:task/cluster/'+id;
+  const launch=(state,type)=>[
+    {type:'TaskStateEntered',state:'ReviewMachine'+state}, {type:'TaskScheduled'},
+    {type:'TaskSubmitted'}, {type},
+  ];
+  const end=(generation,redrive,status,events,tasks)=>put(root,`execution-end/${generation}-${redrive}.json`,{
+    schema_version:'execution-end.v1',run_id:run,generation,redrive_count:redrive,status,
+    execution_arn:`arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:${generation ? 'resume-'+run+'-'+generation : run}`,
+    history:events.map((event,i)=>({id:i+1,previous:i,...event})),tasks,
+  });
+  const submitted=(id,state,task)=>({submitted_event_id:id,state:'ReviewMachine'+state,task_arn:arn(task)});
+  const initial={type:'ExecutionStarted'}, succeeded={type:'ExecutionSucceeded'};
+  end(0,0,'SUCCEEDED',[initial,...launch('Finalize','TaskSucceeded'),succeeded],[submitted(4,'Finalize','legacy')]);
+  const legacy='finalization/timing/abcdefghijklmnop/task.json';
+  put(root,legacy,{version:'task-timing.v1',TaskARN:arn('legacy')});
+  const resume=[initial,...launch('Finalize','TaskFailed'),...launch('FinalizeRetry2','TaskFailed'),{type:'ExecutionFailed'}];
+  end(1,0,'FAILED',resume,[submitted(4,'Finalize','earlier'),submitted(8,'FinalizeRetry2','later')]);
+  end(1,1,'SUCCEEDED',[...resume,{type:'ExecutionRedriven'},...launch('Finalize','TaskFailed'),...launch('FinalizeRetry2','TaskSucceeded'),succeeded],
+    [submitted(14,'Finalize','redrive'),{submitted_event_id:18,state:'ReviewMachineFinalizeRetry2',unavailable:{task_arn:'execution_data_truncated'}}]);
+
+  const result={schema_version:'publish-result.v1',run_id:run,generation:1,redrive_count:0,
+    outcome:'failed',classification:'finalizer_failed',failure_phase:'github',measurements:{
+      task:{version:'task-timing.v1',TaskARN:arn('earlier')},
+      events:[{version:'stage-timing.v1',stage:'finalize',run_id:run,name:'stage',phase:'completed',time:'2026-11-22T12:00:00Z',elapsed_ms:12}],
+    }};
+  const present='publish/1-0/result.json', absent='publish/1-1/result.json';
+  const rejectedWithinTrace='finalization/timing/abcdefghijklmnop/0001.json';
+  put(root,rejectedWithinTrace,{version:'invalid'});
+  const rejectedGap={path:rejectedWithinTrace,reason:'legacy publish timing invalid'};
+  put(root,present,result);
+  let report=inspectRun(root);
+  assert.deepEqual(report.publish_results.map(r=>r.path),[present]);
+  assert.equal(report.tasks.find(t=>t.path===legacy)?.generation,0);
+  assert.deepEqual(report.gaps,[rejectedGap,{path:absent,reason:'publish result missing'}]);
+
+  const rejected='finalization/timing/task.json';
+  put(root,rejected,{version:'task-timing.v1',TaskARN:'invalid'});
+  assert.deepEqual(inspectRun(root).gaps.sort((a,b)=>a.path.localeCompare(b.path)),
+    [rejectedGap,{path:rejected,reason:'legacy publish timing invalid'}]);
+  rmSync(join(root,rejected));
+  rmSync(join(root,rejectedWithinTrace));
+
+  const unattributed='finalization/timing/bcdefghijklmnopq/0001.json';
+  put(root,unattributed,result.measurements.events[0]);
+  report=inspectRun(root);
+  assert.equal(report.stages.find(s=>s.path===unattributed)?.attribution,'unattributed');
+  assert.deepEqual(report.gaps,[]);
+  rmSync(join(root,unattributed));
+
+  // The collector cannot tell which generation an inaccessible legacy tree describes.
+  for (const path of ['finalization/timing','finalization']) {
+    const link=join(root,path), saved=join(download,'saved-legacy');
+    renameSync(link,saved);
+    symlinkSync(resolve(saved),link);
+    assert.deepEqual(inspectRun(root).gaps,[{path,reason:'symlink refused'}]);
+    rmSync(link);
+    renameSync(saved,link);
+  }
+
+  put(root,absent,{...result,redrive_count:1,outcome:'published',classification:'success',failure_phase:undefined,
+    github_review_id:451,history_run_id:run,marker:`<!-- mar-review run="${run}" -->`,
+    measurements:{...result.measurements,task:{version:'task-timing.v1',TaskARN:arn('unreportedRetry')}}});
+  report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.deepEqual(report.publish_results.map(r=>[r.path,r.github_review_id,r.history_run_id]),
+    [[present,undefined,undefined],[absent,451,run]]);
+
+  put(root,absent,{...result,redrive_count:1});
+  report=inspectRun(root);
+  assert.deepEqual(report.publish_results.map(r=>r.path),[present]);
+  assert.deepEqual(report.gaps,[{path:absent,reason:'publish task identity does not match the execution attempt'}]);
 });
 
 test('superseded attempt manifest schemas are explicit gaps, never decoded attempts',()=>{

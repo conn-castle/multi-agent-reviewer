@@ -53,7 +53,7 @@ func (d Deps) defaults() Deps {
 	return d
 }
 
-// Result is one successful publication of a review run.
+// Result holds the facts available when a publication attempt returns.
 type Result struct {
 	RunID          string
 	Outcome        string
@@ -63,8 +63,10 @@ type Result struct {
 	// Created reports that GitHub accepted this run's review POST. On a
 	// failed run it stays true when the response could not be verified;
 	// Publication then holds only the fields that could be read.
-	Created  bool
-	Rendered *ReviewRequest
+	Created                        bool
+	Rendered                       *ReviewRequest
+	SourceFindings, InlineComments *int
+	HistoryRunID                   string
 	// FidelityWarnings counts verified advisory warnings. They never change
 	// the outcome or the published review.
 	FidelityWarnings int
@@ -115,13 +117,19 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	if !publicationReserveOK() {
 		return Result{}, fail("render", "publication marker reserve is insufficient")
 	}
+	phase := telemetry.StartPhase(ctx, "database_publication_lock")
 	unlock, err := deps.DB.LockPublication(ctx, req.RunID)
+	phase(err)
 	if err != nil {
 		return Result{}, failCause("database", "publication lock failed", err)
 	}
-	defer unlock()
+	defer func() {
+		released := telemetry.LogPhase(ctx, "release_publication_lock")
+		unlock()
+		released(nil)
+	}()
 	logctx.Phase(ctx, "verify_finalization_artifacts")
-	phase := telemetry.Start(ctx, "verify_artifacts")
+	phase = telemetry.StartPhase(ctx, "verify_artifacts")
 	verified, err := verify(ctx, req, deps.Store)
 	phase(err)
 	if err != nil {
@@ -132,11 +140,16 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		Outcome:          terminalOutcome(verified),
 		Classification:   terminalClassification(verified),
 		FidelityWarnings: len(verified.Warnings),
+		SourceFindings:   verified.SourceFindings,
+	}
+	if verified.Review != nil {
+		count := len(verified.Review.InlineComments)
+		result.InlineComments = &count
 	}
 	var publication *postgres.Publication
 	if verified.Publishable {
 		if deps.Publisher == nil || verified.Review == nil {
-			return Result{}, fail("request", "publisher is required for a successful review")
+			return result, fail("request", "publisher is required for a successful review")
 		}
 		receipt := func(outcome string, publication *postgres.Publication) {
 			if !deps.FixturePublication && publication != nil {
@@ -150,24 +163,24 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		if !deps.FixturePublication {
 			logctx.Phase(ctx, "publish_github_review")
 		}
-		phase = telemetry.Start(ctx, "github_publisher_identity")
+		phase = telemetry.StartPhase(ctx, "github_publisher_identity")
 		login, err := deps.Publisher.Identity(ctx)
 		phase(err)
 		if err != nil {
-			return Result{}, err
+			return result, err
 		}
 		phase = telemetry.Start(ctx, "render_publication")
 		rendered, err := RenderAttempt(req.RunID, verified.Run.HeadCommit, verified.Attribution, *verified.Review, verified.Run)
 		phase(err)
 		if err != nil {
-			return Result{}, err
+			return result, err
 		}
 		result.Rendered = &rendered
-		phase = telemetry.Start(ctx, "database_publication_lookup")
+		phase = telemetry.StartPhase(ctx, "database_publication_lookup")
 		existing, err := deps.DB.ExistingPublication(ctx, req.RunID)
 		phase(err)
 		if err != nil {
-			return Result{}, failCause("database", "stored publication lookup failed", err)
+			return result, failCause("database", "stored publication lookup failed", err)
 		}
 		if existing != nil {
 			if err := requirePublication(existing, verified.Run.HeadCommit, login); err != nil {
@@ -178,11 +191,11 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 			result.Reused = true
 			receipt("reused", existing)
 		} else {
-			phase = telemetry.Start(ctx, "github_marker_lookup")
+			phase = telemetry.StartPhase(ctx, "github_marker_lookup")
 			found, err := deps.Publisher.FindMarker(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, MarkerLine(req.RunID))
 			phase(err)
 			if err != nil {
-				return Result{}, err
+				return result, err
 			}
 			if found != nil {
 				if err := requirePublication(found, verified.Run.HeadCommit, login); err != nil {
@@ -193,14 +206,15 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 				result.Reused = true
 				receipt("reused", found)
 			} else {
-				phase = telemetry.Start(ctx, "github_publication")
+				phase = telemetry.StartPhase(ctx, "github_publication")
 				check, refused, recordCheck := writeCheck(deps)
 				created, err := deps.Publisher.Create(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, rendered, check)
 				recordCheck()
-				phase(err)
 				if *refused != nil {
+					phase(*refused)
 					return result, *refused
 				}
+				phase(err)
 				if created != nil {
 					receipt("created", created)
 					// GitHub accepted the review even when its response then
@@ -231,7 +245,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	if err != nil {
 		return result, err
 	}
-	phase = telemetry.Start(ctx, "database_history_write")
+	phase = telemetry.StartPhase(ctx, "database_history_write")
 	if ctx.Err() != nil {
 		phase(context.Cause(ctx))
 		return result, context.Cause(ctx)
@@ -242,14 +256,16 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	logctx.Phase(ctx, "commit_review_history")
 	err = deps.DB.Record(ctx, rec, check)
 	recordCheck()
-	phase(err)
 	if *refused != nil {
+		phase(*refused)
 		return result, *refused
 	}
+	phase(err)
 	if err != nil {
 		return result, failCause("database", "history write failed", err)
 	}
 	historyRecorded = true
+	result.HistoryRunID = rec.Run.RunID
 	return result, nil
 }
 
@@ -428,10 +444,8 @@ func validPublicationURL(url string) bool {
 // writeCheck returns check, which refuses a write whose review may no longer
 // write (its registration is finished or the writer gate is closed for an
 // update) and keeps that refusal in refused. The caller runs check as the last
-// step before the protected write and calls record once that write has
-// returned: recording the check's timing uploads it to S3, and no I/O may run
-// between a passed check and the write it allows. The recorded duration
-// therefore runs until the guarded write returns.
+// step before the protected write and calls record once that write returns.
+// The recorded duration includes the guarded write.
 func writeCheck(deps Deps) (check func(context.Context) error, refused *error, record func()) {
 	refused = new(error)
 	var finish func(error)

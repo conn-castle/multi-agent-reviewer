@@ -24,8 +24,9 @@ type verified struct {
 	Review        *findings.Review
 	// Attribution is what verification holds about the consolidation
 	// attempt: its ID and, when normalization was verified, its findings.
-	Attribution findings.Attribution
-	Publishable bool
+	Attribution    findings.Attribution
+	SourceFindings *int
+	Publishable    bool
 	// Warnings are advisory fidelity judgments linked to verified findings.
 	// They never block publication.
 	Warnings []manifests.FidelityWarningRecord
@@ -121,6 +122,10 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 		reviewerByFinding, err = verifyNormalizations(ctx, store, req, run, providers, natives, norm)
 		if err != nil {
 			return verified{}, err
+		}
+		if reviewerByFinding != nil {
+			count := len(reviewerByFinding)
+			out.SourceFindings = &count
 		}
 	}
 	if norm.Outcome != "success" {

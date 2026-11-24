@@ -701,7 +701,9 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 	}
 	taskARN, taskErr := attachTaskIdentity(heartbeatBase, identity)
 	ctx = logctx.With(ctx, logctx.TaskARN, logctx.LogTaskARN(taskARN))
-	defer telemetry.StartTaskResources(ctx, stageAttrs...)()
+	if args[0] != "finalize" {
+		defer telemetry.StartTaskResources(ctx, stageAttrs...)()
+	}
 	if recognized {
 		ticks, stopTicks := newHeartbeatTicker()
 		defer stopTicks()

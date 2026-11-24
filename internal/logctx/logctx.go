@@ -207,7 +207,17 @@ func (h *handler) Handle(ctx context.Context, r slog.Record) error {
 	})
 	builtins := []slog.Attr{slog.Bool(slog.TimeKey, true), slog.Bool(slog.LevelKey, true), slog.Bool(slog.MessageKey, true)}
 	top := merge(builtins, h.top, content, correlation)[len(builtins):]
-	if r.Level == slog.LevelInfo && r.Message == PhaseMessage && derivableExecution(top) {
+	if r.Level == slog.LevelInfo && r.Message == PublishPhaseMessage {
+		// The ECS log stream already identifies the task. Keep the run ID
+		// so operators can find that stream without repeating the task ARN.
+		top = slices.DeleteFunc(top, func(a slog.Attr) bool {
+			switch a.Key {
+			case Component, RunID, "operation", "phase", "duration_ms", "outcome":
+				return false
+			}
+			return true
+		})
+	} else if r.Level == slog.LevelInfo && r.Message == PhaseMessage && derivableExecution(top) {
 		top = slices.DeleteFunc(top, func(a slog.Attr) bool { return a.Key == "execution_arn" })
 	}
 	out := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)

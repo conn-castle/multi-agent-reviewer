@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -25,7 +26,7 @@ func TestPublicationRetryProbeBindsFrozenRequestBeforePublication(t *testing.T) 
 				name   string
 				change func(map[string]any, map[string]any, *PublicationRetryProbe)
 			}{
-				{"proven pre-start pull", nil},
+				{"proven pre-start pull leaves no Publish result", nil},
 				{"normalize-only agent rejected", func(_, req map[string]any, _ *PublicationRetryProbe) { req["agent"] = "codex" }},
 				{"missing native failure", func(task, _ map[string]any, _ *PublicationRetryProbe) { delete(task, "StopCode") }},
 				{"application failure", func(task, _ map[string]any, _ *PublicationRetryProbe) { task["StopCode"] = "EssentialContainerExited" }},
@@ -146,8 +147,8 @@ func TestPublicationRetryProbeBindsFrozenRequestBeforePublication(t *testing.T) 
 						t.Fatal("probe contacted GitHub or exposed private cause")
 					}
 					for key := range h.store.objects {
-						if !strings.Contains(key, "/status/timing/") {
-							t.Fatalf("probe committed a terminal artifact: %s", key)
+						if strings.HasPrefix(key, artifacts.RunPrefix(runID)+"/publish/") {
+							t.Fatalf("retry probe wrote a Publish result: %s", key)
 						}
 					}
 				})

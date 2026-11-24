@@ -18,7 +18,7 @@ import (
 // Fargate metadata is read by the trusted host, not supplied to native agents.
 // Only timestamps and task identity survive this allowlist projection.
 // https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-response.html
-type taskTiming struct {
+type TaskTiming struct {
 	Version       string `json:"version"`
 	TaskARN       string
 	Family        string
@@ -61,13 +61,9 @@ func TaskARN(ctx context.Context) (string, error) {
 }
 
 func readTaskARN(ctx context.Context, client *http.Client, endpoint string) (string, error) {
-	body, err := readTaskTiming(ctx, client, endpoint)
+	timing, err := readTaskTiming(ctx, client, endpoint)
 	if err != nil {
 		return "", err
-	}
-	var timing taskTiming
-	if err := json.Unmarshal(body, &timing); err != nil {
-		return "", failure.Wrap("task timing metadata identity could not be decoded", err)
 	}
 	return timing.TaskARN, nil
 }
@@ -104,7 +100,7 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 	}
 	const reserveBegan = "task timing metadata could not be retained: host completion reserve began during startup"
 	readCtx, stopRead := context.WithDeadline(ctx, readDeadline)
-	body, err := readTaskTiming(readCtx, client, endpoint)
+	timing, err := readTaskTiming(readCtx, client, endpoint)
 	stopRead()
 	if err != nil {
 		if bounded && ctx.Err() == nil && !time.Now().Before(host) && errors.Is(err, context.DeadlineExceeded) {
@@ -113,6 +109,14 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 		}
 		// readTaskTiming authors the specific reason at its root.
 		return err
+	}
+	if t.measurements != nil {
+		t.measurements.Task = timing
+		return nil
+	}
+	body, err := json.Marshal(timing)
+	if err != nil {
+		return failure.Wrap("task timing metadata could not be encoded", err)
 	}
 	if err := t.putTiming(ctx, t.prefix+"/task.json", body); err != nil {
 		if errors.Is(err, errDiagnosticBudgetExhausted) {
@@ -125,7 +129,7 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 
 // readTaskTiming returns MAR-authored failures that name which check failed;
 // the metadata response body and transport text never reach the message.
-func readTaskTiming(ctx context.Context, client *http.Client, endpoint string) ([]byte, error) {
+func readTaskTiming(ctx context.Context, client *http.Client, endpoint string) (*TaskTiming, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, failure.Wrap("task timing metadata request could not be built", err)
@@ -145,7 +149,7 @@ func readTaskTiming(ctx context.Context, client *http.Client, endpoint string) (
 	if len(raw) > 1<<20 {
 		return nil, failure.New("task timing metadata exceeds 1 MiB")
 	}
-	var timing taskTiming
+	var timing TaskTiming
 	if err := json.Unmarshal(raw, &timing); err != nil {
 		return nil, failure.Wrap("task timing metadata is not valid JSON", err)
 	}
@@ -153,9 +157,5 @@ func readTaskTiming(ctx context.Context, client *http.Client, endpoint string) (
 		return nil, failure.New("task timing metadata does not identify an ECS task")
 	}
 	timing.Version = "task-timing.v1"
-	body, err := json.Marshal(timing)
-	if err != nil {
-		return nil, failure.Wrap("task timing metadata could not be encoded", err)
-	}
-	return body, nil
+	return &timing, nil
 }

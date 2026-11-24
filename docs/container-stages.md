@@ -220,6 +220,11 @@ bounded to two minutes and the original execution deadline. Publish tasks use
 public IPv4 subnets for GitHub access and their own security group for private
 Aurora access. No NAT gateway or IPv6 egress route is needed.
 
+On orderly exit Publish saves `publish/<generation>-<redrive>/result.json`
+under the run prefix. The workflow supplies the Step Functions redrive count,
+and the stored Resume input reference supplies the generation. A second task
+for the same key verifies the first result after a conditional create conflict.
+
 Preparation's Lambda invocation carries `execution_deadline` derived from the
 original Execution.StartTime plus one hour and uses the shared `ExecutionContext`
 validation. The legacy `execution_started_at` field is rejected. Captured stage

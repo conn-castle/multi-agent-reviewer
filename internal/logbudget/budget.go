@@ -97,7 +97,7 @@ var allocations = map[Unit]Allocation{
 	NormalizeFailed:   {Target: 3_760, Observed: 3_412},
 	Consolidate:       {Target: 1_600, Observed: 1_452},
 	ConsolidateFailed: {Target: 2_920, Observed: 2_646},
-	PublishStage:      {Target: 2_480, Observed: 2_249},
+	PublishStage:      {Target: 11_750, Observed: 10_650},
 	PublishRun:        {Target: 1_680, Observed: 1_524},
 	TaskCommand:       {Target: 570, Observed: 510},
 	ResourceSample:    {Target: 1_260, Observed: 1_137},

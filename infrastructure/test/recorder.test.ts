@@ -11,11 +11,11 @@ const productionContext = JSON.parse(
 
 // Fingerprints of every non-recorder resource, synthesized with the release
 // packaging flags and parameters and sorted by logical ID. They were taken from
-// this repository with scheduled review-file backups. Regenerate them only
+// this repository with the Publish result layout. Regenerate them only
 // for an intended change outside the recorder.
 const baseline = {
-  default: "6097e3617093b133d2176ccac89f82977eae44c4164526e19b08006aea5bcb23",
-  canary: "952939f8812b393e0ac634ca770ceaff03561724e53fb3db62a4f037c10ecfeb",
+  default: "22f280caa8e94baa401bc2350eb9b0c479677ea12fa426c6e34c24a2dfe612ab",
+  canary: "f974fedb0356d1215514cba3205dc72fa88b603c91164541ed362b006ffbb438",
 };
 
 function synth(canary: boolean) {

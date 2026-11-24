@@ -32,6 +32,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
@@ -231,7 +232,6 @@ func keys(out io.Writer) error {
 	relative := map[string]string{
 		"preparation_timing":         "preparation/timing/" + attempt + "/0001.json",
 		"status_timing":              "status/timing/" + attempt + "/0001.json",
-		"finalization_timing":        "finalization/timing/" + attempt + "/0001.json",
 		"provider_timing":            strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "timing/" + attempt + "/0001.json",
 		"extraction_timing":          manifests.NormalizationPath(reviewerKey, norm, "timing/"+attempt+"/0001.json"),
 		"normalization_timing":       strings.TrimSuffix(manifests.ConsolidationAttemptPath(norm), "manifest.json") + "timing/" + attempt + "/0001.json",
@@ -269,6 +269,7 @@ func keys(out io.Writer) error {
 	if err != nil || manifestKey != result["run_manifest"] {
 		return fmt.Errorf("run manifest key differs from artifacts.ManifestKey")
 	}
+	result["publish_result"] = publish.TaskResultKey(run, 3, 2)
 	result["stopped_evidence"] = taskproof.Key("arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef")
 	result["deployment"], err = deployment.Key(manifests.FixedObjectIdentity{SizeBytes: 1, SHA256: strings.Repeat("a", 64)})
 	if err != nil {

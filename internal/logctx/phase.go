@@ -16,6 +16,7 @@ import (
 )
 
 const PhaseMessage = "work_phase"
+const PublishPhaseMessage = "publish_phase"
 
 // Phase records entry into a consequential operation before work can block.
 // operation is a fixed label. Attributes are validated correlation fields.

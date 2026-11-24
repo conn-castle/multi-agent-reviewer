@@ -2957,6 +2957,7 @@ test("Finalize retries only proven pre-start pulls and preserves publication rou
           providers: fixture ? execution.providers : null,
           fixture,
           skip_github: skipGitHub,
+          redrive_count: 0,
         });
         expect(launch.args.TaskDefinition).toBe(
           launches[0].args.TaskDefinition,
@@ -4310,10 +4311,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         ],
       ],
     ],
-    [
-      /^(Fixture)?FinalizeTask/,
-      [finalizeProbes, ["runs/*/finalization/timing/*"]],
-    ],
+    [/^(Fixture)?FinalizeTask/, [finalizeProbes]],
     [
       /^(Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask/,
       [extractionProbes, extractionOwn, ["runs/*/extraction/*/*/timing/*"]],
@@ -4478,19 +4476,13 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(reads).not.toContain("checkout.tar.gz");
       expect(secretNames).toEqual([]);
     }
-    // Both finalizers write only durable timing. The live finalizer also
-    // holds the GitHub key and database secret, so an extra grant must fail.
     if (isFinalize || isFixtureFinalize) {
       expect(objectPatterns(statements, "s3:PutObject")).toEqual([
-        "runs/*/finalization/timing/*",
+        "runs/*/publish/*-*/result.json",
       ]);
-      expect(objectPatterns(statements, "s3:AbortMultipartUpload")).toEqual([
-        "runs/*/finalization/timing/*",
-      ]);
+      expect(objectPatterns(statements, "s3:AbortMultipartUpload")).toEqual([]);
       expect(objectPatterns(statements, "s3:GetObject")).toEqual(
-        isFinalize
-          ? ["deployments/*.json", "runs/*", "runs/*/finalization/timing/*"]
-          : ["runs/*", "runs/*/finalization/timing/*"],
+        isFinalize ? ["deployments/*.json", "runs/*"] : ["runs/*"],
       );
     }
     if (isFixtureFinalize) {
@@ -4615,8 +4607,10 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "run_manifest",
         "stored_input",
         "deployment",
+        "recovery_input",
         "provider_manifest",
         "normalization_manifest",
+        "publish_result",
       ],
       probes: ["provider_manifest", "normalization_manifest"],
     },
@@ -4626,6 +4620,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "stored_input",
         "provider_manifest",
         "normalization_manifest",
+        "publish_result",
       ],
       probes: ["provider_manifest", "normalization_manifest"],
     },
@@ -4745,7 +4740,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       /^(?:Fixture|Claude|Antigravity|Grok|Muse)?NormalizeTask$/,
       "normalization_timing",
     ],
-    [/^(?:Fixture)?FinalizeTask$/, "finalization_timing"],
     [/^(ReviewStatus|ExtractionStatus)$/, "status_timing"],
   ];
   for (const [name, role] of Object.entries(roles)) {
@@ -6375,6 +6369,7 @@ test("resume canary injects its usage limit into the original attempt only", asy
   expect(await finalizeRequest(machines.live)).toMatchObject({
     fixture: false,
     skip_github: false,
+    redrive_count: 0,
   });
 });
 
@@ -6453,6 +6448,15 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
             (v: any) => v.Name === "MAR_CLOUD_REQUEST",
           ).Value;
           expect(request).not.toContain("execution_deadline");
+          if (/(Publish|Finalize)(Retry[23])?$/.test(name)) {
+            const evaluated = JSON.parse(
+              (await evaluateField(request, {
+                input: malicious,
+                context,
+              })) as string,
+            );
+            expect(evaluated.redrive_count).toBe(1);
+          }
           if (task.Catch)
             expect(JSON.stringify(task.Catch)).toContain("States.ALL");
         }

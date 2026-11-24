@@ -266,6 +266,10 @@ var plainName = regexp.MustCompile(`^[a-z0-9_.-]+$`)
 // member win, so only such a record lets the exact-name raw lookups and the
 // typed decode read the same member.
 func plainRecord(body []byte) bool {
+	return recordWithNames(body, plainName.MatchString)
+}
+
+func recordWithNames(body []byte, validName func(string) bool) bool {
 	type object struct {
 		names   map[string]bool
 		wantKey bool
@@ -289,10 +293,11 @@ func plainRecord(body []byte) bool {
 		}
 		if n := len(stack); n > 0 && stack[n-1] != nil && stack[n-1].wantKey && t != json.Delim('}') {
 			name, _ := t.(string)
-			if !plainName.MatchString(name) || stack[n-1].names[name] {
+			folded := strings.ToLower(name)
+			if !validName(name) || stack[n-1].names[folded] {
 				return false
 			}
-			stack[n-1].names[name], stack[n-1].wantKey = true, false
+			stack[n-1].names[folded], stack[n-1].wantKey = true, false
 			continue
 		}
 		switch t {
@@ -676,10 +681,16 @@ func generationNumber(raw string) (int64, bool) {
 }
 
 func endNumbers(rel string) (int64, int32, bool) {
-	left, right, ok := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(rel, "execution-end/"), ".json"), "-")
+	numbers, suffix := strings.CutSuffix(strings.TrimPrefix(rel, "execution-end/"), ".json")
+	g, r, ok := attemptNumbers(numbers)
+	return g, r, ok && suffix
+}
+
+func attemptNumbers(numbers string) (int64, int32, bool) {
+	left, right, ok := strings.Cut(numbers, "-")
 	g, gok := generationNumber(left)
 	r, rok := generationNumber(right)
-	return g, int32(r), ok && gok && rok && r <= 1<<31-1 && strings.HasSuffix(rel, ".json")
+	return g, int32(r), ok && gok && rok && r <= 1<<31-1
 }
 
 func attemptKind(rel string) string {
@@ -721,6 +732,7 @@ func fileKey(key string) bool {
 	switch {
 	case rel == "run-manifest.json", rel == reviewrecord.DescriptionPath, rel == cloudstage.StoredInputPath, rel == "admission.json", auxiliaryFiles[rel],
 		attemptKind(rel) != "", strings.HasPrefix(rel, "execution-end/"),
+		publishSource(rel) && strings.HasSuffix(rel, ".json"),
 		statusRecord(rel) != "",
 		strings.HasPrefix(rel, "recovery/") && path.Base(rel) == cloudstage.StoredInputPath:
 		return true
@@ -802,6 +814,8 @@ func (p *projection) collect(keys []string) map[string]string {
 		case malformedAttemptKey(rel):
 			p.objects[key] = object{reason: invalid}
 			p.issue(key, invalid)
+		case publishSource(rel):
+			// Publish sources are projected together with their workflow identity.
 		case auxiliary(rel):
 			if p.source.unsafe[key] {
 				p.objects[key] = object{reason: invalid}

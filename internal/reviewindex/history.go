@@ -27,6 +27,7 @@ type launch struct {
 	work                       cloudstage.ProviderWork
 	task, taskReason           string
 	execution                  string
+	redrive                    int32
 	event, submitted, terminal recorder.ExecutionHistoryEvent
 	endKeys                    []string
 	launchKey                  string
@@ -183,7 +184,7 @@ func (p *projection) collectHistory(g int64, x *execution) map[slot][]*launch {
 						p.issue(end.key, invalid)
 						current = nil
 					} else {
-						current = &launch{slot: id, kind: kind, work: work, event: event, execution: e.ExecutionARN, endKeys: []string{end.key}}
+						current = &launch{slot: id, kind: kind, work: work, event: event, execution: e.ExecutionARN, redrive: segment, endKeys: []string{end.key}}
 						historyLaunches[event.ID] = current
 					}
 				}

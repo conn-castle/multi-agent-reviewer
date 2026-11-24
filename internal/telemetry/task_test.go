@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -20,7 +21,11 @@ func TestTaskTimingRetainsTimestampsNotOtherMetadata(t *testing.T) {
 		w.Write([]byte(`{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task","PullStartedAt":"2026-09-09T00:00:00Z","PullStoppedAt":"2026-09-09T00:00:12Z","Labels":{"credential":"secret"},"Containers":[{"StartedAt":"2026-09-09T00:00:14Z","Environment":{"TOKEN":"secret"}}]}`))
 	}))
 	defer server.Close()
-	body, err := readTaskTiming(context.Background(), server.Client(), server.URL)
+	timing, err := readTaskTiming(context.Background(), server.Client(), server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(timing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,6 +35,16 @@ func TestTaskTimingRetainsTimestampsNotOtherMetadata(t *testing.T) {
 	arn, err := readTaskARN(context.Background(), server.Client(), server.URL)
 	if err != nil || arn != "arn:aws:ecs:us-east-1:123456789012:task/cluster/task" {
 		t.Fatalf("task ARN=%q err=%v", arn, err)
+	}
+	ctx, trace := Collect(t.Context(), "finalize", "abcdefghijklmnop")
+	if err := trace.captureTaskTiming(ctx, server.Client(), server.URL); err != nil {
+		t.Fatal(err)
+	}
+	Start(ctx, "publish")(nil)
+	got := trace.Measurements(ctx)
+	if got.Task == nil || got.Task.TaskARN != arn || got.Task.PullStoppedAt == nil || !got.Task.PullStoppedAt.Equal(*timing.PullStoppedAt) ||
+		len(got.Events) != 3 || got.Events[1].DurationMS == nil || got.Events[2].Name != "stage" {
+		t.Fatalf("buffered measurements=%+v", got)
 	}
 }
 

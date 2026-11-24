@@ -23,6 +23,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -251,6 +253,76 @@ func TestOnlyARefusalIsReportedAsARefusal(t *testing.T) {
 			var stage *Error
 			if pub.Creates != 0 || len(db.Runs) != 0 || !errors.As(err, &stage) || stage.Phase != "lifecycle" || !errors.Is(err, c.check) || !strings.Contains(err.Error(), c.shown) {
 				t.Fatalf("creates=%d runs=%d err=%v, want %q", pub.Creates, len(db.Runs), err, c.shown)
+			}
+		})
+	}
+}
+
+type refusalIgnoringPublisher struct{ *FakePublisher }
+
+func (refusalIgnoringPublisher) Create(ctx context.Context, _, _ string, _ int, _ ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
+	_ = authorize(ctx)
+	return nil, nil
+}
+
+type refusalIgnoringDB struct{ *MemoryDB }
+
+func (refusalIgnoringDB) Record(ctx context.Context, _ postgres.Record, beforeCommit func(context.Context) error) error {
+	_ = beforeCommit(ctx)
+	return nil
+}
+
+func TestPublishLogsRefusedWriteAsFailed(t *testing.T) {
+	for _, tc := range []struct {
+		operation    string
+		publishFirst bool
+	}{
+		{operation: "github_publication"},
+		{operation: "database_history_write", publishFirst: true},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			logs := logbudgettest.Capture(t, "finalize")
+			fx := newFixture(t)
+			req := fx.request(true)
+			ctx, trace := telemetry.Collect(t.Context(), "finalize", req.RunID)
+			ctx = telemetry.WithPhaseLogging(ctx, logctx.PublishPhaseMessage)
+			db := NewMemoryDB()
+			pub := &FakePublisher{Login: "publisher"}
+			deps := Deps{Store: fx.store, DB: db, Publisher: refusalIgnoringPublisher{pub}}
+			if tc.publishFirst {
+				deps.DB = refusalIgnoringDB{db}
+				deps.Publisher = pub
+			}
+			checks := 0
+			deps.AuthorizeWrite = func(context.Context) error {
+				checks++
+				if tc.publishFirst && checks == 1 {
+					return nil
+				}
+				return maintenance.ErrRefused
+			}
+			result, err := Run(ctx, req, deps)
+			if !errors.Is(err, maintenance.ErrRefused) || (result.Publication != nil) != tc.publishFirst ||
+				result.HistoryRunID != "" || len(db.Runs) != 0 {
+				t.Fatalf("publication=%+v history=%q runs=%v err=%v", result.Publication, result.HistoryRunID, db.Runs, err)
+			}
+			var timings, completions []string
+			for _, event := range trace.Measurements(ctx).Events {
+				if event.Name == tc.operation && event.Phase == "completed" {
+					timings = append(timings, event.Outcome)
+				}
+			}
+			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+				var record struct{ Msg, Operation, Phase, Outcome string }
+				if err := json.Unmarshal(line, &record); err != nil {
+					t.Fatal(err)
+				}
+				if record.Msg == logctx.PublishPhaseMessage && record.Operation == tc.operation && record.Phase == "completed" {
+					completions = append(completions, record.Outcome)
+				}
+			}
+			if len(timings) != 1 || timings[0] != "failed" || len(completions) != 1 || completions[0] != "failed" {
+				t.Fatalf("refused write timing outcomes=%v log outcomes=%v", timings, completions)
 			}
 		})
 	}

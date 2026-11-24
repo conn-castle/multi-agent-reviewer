@@ -417,8 +417,31 @@ Consolidate's protected warning artifact can be empty; reasons stay private whil
 warning identities are visible. Advisory fidelity warnings do not block otherwise
 valid publication.
 
-S3 holds numbered stage timing events and separate task metadata with available
-image-pull and container lifecycle timestamps. Authentication has its own
+Publish stores its outcome, phase and request timings, ECS task identity and
+startup timings, resource summary, and known review, marker, finding counts
+and history-row identity in `runs/<run-id>/publish/<generation>-<redrive>/result.json`.
+A retry checks the existing result's identity and publication facts and
+retains the original measurements. Search for `publish_result_storage_failed`
+in CloudWatch when the result is missing. The review index
+(`mar_index.publish_results`) and diagnostics collector also read historical
+`finalization/timing/<invocation>/` events and their sibling `task.json`.
+
+`published` means a GitHub review was created or verified and history was
+recorded. `skipped` retains the review classification when available, or
+`no_publishable_review`. Fixture success is `skipped` with `fixture: true`.
+`failed` has classification `finalizer_failed` and a `failure_phase`. It keeps
+the GitHub review ID and marker when GitHub accepted the review before
+history failed. Failures decoding the request or opening the store appear in
+logs because they occur before Publish can save a result.
+
+For a hung or killed Publish task, look for INFO `publish_phase` records in
+CloudWatch. Filter by run ID and follow the ECS task's log stream. The last
+start without a completion identifies the in-flight phase, including lock
+release, database or sampler cleanup, and the result write. A hard kill can
+leave the result and its in-memory measurements unwritten.
+
+Other stages store numbered timing events and separate task metadata with
+available image-pull and container lifecycle timestamps. Authentication has its own
 scoped timing. Device and browser approval remain a separate human interval.
 Canonical timing and capture sources are
 [telemetry](../internal/telemetry/), [process diagnostics](../internal/reviewer/process_diagnostics.go),

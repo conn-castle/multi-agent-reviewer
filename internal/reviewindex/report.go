@@ -23,7 +23,7 @@ const (
 
 var cohorts = []string{real, fixtures, unclassified, allRuns}
 var cohortNames = map[string]string{real: "Real", fixtures: "Fixture/canary", unclassified: "Unclassified", allRuns: "All"}
-var coverageTables = []string{"reviews", "pull_requests", "executions", "steps", "timing", "token_use", "findings", "warnings", "schema_version", "load_state"}
+var coverageTables = []string{"reviews", "pull_requests", "executions", "steps", "timing", "token_use", "findings", "warnings", "publish_results", "schema_version", "load_state"}
 
 type RunCounts struct {
 	Found     int `json:"found"`

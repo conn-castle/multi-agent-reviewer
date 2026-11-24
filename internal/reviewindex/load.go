@@ -23,7 +23,7 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 // projectionVersion is bumped whenever a merged change can alter rows for
 // unchanged sources, so every run is projected again on the next load.
@@ -150,6 +150,7 @@ func project(ctx context.Context, source directory, run string, keys []string) *
 		p.expectEnd(g, x)
 	}
 	p.readLegacyExecutions(generations, attempts)
+	p.projectPublish(keys, slots)
 	used := map[string]bool{}
 	for _, g := range generations {
 		x := p.generations[g]
@@ -317,7 +318,7 @@ func setup(ctx context.Context, c *pgx.Conn, rebuild bool) error {
 	return nil
 }
 
-var childTables = []string{"executions", "steps", "timing", "token_use", "findings", "warnings"}
+var childTables = []string{"executions", "steps", "timing", "token_use", "findings", "warnings", "publish_results"}
 
 // rollback ends a transaction. A transaction that a failed commit already
 // ended needs no rollback.

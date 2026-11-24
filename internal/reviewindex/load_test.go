@@ -559,7 +559,7 @@ func TestCompleteReviewAndRebuild(t *testing.T) {
 	s := fixtureStore{t.TempDir()}
 	i := completeRun(t, s)
 	r := runLoad(t, url, s, false)
-	want := map[string]int{"reviews": 1, "pull_requests": 1, "executions": 1, "steps": 5, "timing": 23, "token_use": 3, "findings": 4, "warnings": 1, "load_state": 1, "schema_version": 1}
+	want := map[string]int{"reviews": 1, "pull_requests": 1, "executions": 1, "steps": 5, "timing": 23, "token_use": 3, "findings": 4, "warnings": 1, "publish_results": 0, "load_state": 1, "schema_version": 1}
 	if !reflect.DeepEqual(r.Rows["all"], want) {
 		t.Fatalf("rows=%v, issues=%+v", r.Rows["all"], r.Issues)
 	}
@@ -592,6 +592,165 @@ func TestCompleteReviewAndRebuild(t *testing.T) {
 	if !reflect.DeepEqual(old, r.Rows["all"]) || r.Runs["all"].Loaded != 1 {
 		t.Fatalf("rebuild: %+v", r.Runs)
 	}
+}
+
+func TestLoadProjectsPublishResultAndHistoricalTiming(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	current := start(t, s, "real", reviewer.Codex)
+	old := start(t, s, "real", reviewer.Grok)
+	w := workflow{machine: "ReviewMachine", run: old.RunID}
+	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
+	scheduled, done := w.task("Finalize", first, taskARN(71), "", "", "")
+	w.events[scheduled].TaskSubmittedEventDetails.Output = aws.String("{}")
+	w.end(t, s, old, types.ExecutionStatusSucceeded, done)
+	event := func(run, name string) map[string]any {
+		return map[string]any{"version": "stage-timing.v1", "run_id": run, "stage": "finalize", "name": name,
+			"phase": "completed", "time": origin, "elapsed_ms": 14}
+	}
+	putJSON := func(run, name string, value any) {
+		t.Helper()
+		body, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(t, s, runKey(run, name), body)
+	}
+	const newKey = "publish/1-2/result.json"
+	req := event(current.RunID, "github_query")
+	req["duration_ms"], req["request_id"] = 8, "test-request"
+	putJSON(current.RunID, newKey, map[string]any{
+		"schema_version": "publish-result.v1", "run_id": current.RunID, "generation": 1, "redrive_count": 2,
+		"outcome": "published", "classification": "success", "github_review_id": 451, "history_run_id": current.RunID,
+		"marker": fmt.Sprintf(`<!-- mar-review run="%s" -->`, current.RunID), "inline_comments": 0, "source_findings": 2,
+		"measurements": map[string]any{"events": []any{req, event(current.RunID, "stage")},
+			"task": map[string]any{"version": "task-timing.v1", "TaskARN": taskARN(70), "PullStartedAt": origin}},
+		"resources": map[string]any{"sample_count": 3},
+	})
+	const oldTiming = "finalization/timing/abcdefghijklmnop"
+	oldPhase := event(old.RunID, "database_history_write")
+	oldPhase["duration_ms"] = 13
+	putJSON(old.RunID, oldTiming+"/0001.json", oldPhase)
+	putJSON(old.RunID, oldTiming+"/0002.json", event(old.RunID, "stage"))
+	putJSON(old.RunID, oldTiming+"/task.json", map[string]any{
+		"version": "task-timing.v1", "TaskARN": taskARN(71), "PullStartedAt": origin,
+	})
+	r := runLoad(t, url, s, false)
+	if r.Rows["all"]["publish_results"] != 2 {
+		t.Fatalf("publish coverage: %+v", r)
+	}
+	get(t, c, true, `SELECT generation=1 AND redrive_count=2 AND outcome='published' AND classification='success' AND github_review_id=451
+		AND history_run_id=run_id AND inline_comments=0 AND source_findings=2 AND task->>'TaskARN'=$2
+		AND resources->>'sample_count'='3' AND events->0->>'request_id'='test-request'
+		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$3`, current.RunID, taskARN(70), newKey)
+	get(t, c, true, `SELECT outcome IS NULL AND github_review_id IS NULL AND task->>'TaskARN'=$2
+		AND events->0->>'duration_ms'='13' AND events->1->>'name'='stage'
+		AND generation IS NULL AND redrive_count IS NULL AND unavailable->>'generation'='unattributed'
+		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$3`, old.RunID, taskARN(71), oldTiming)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND kind='finalization' AND task_arn IS NULL`, old.RunID)
+	if slices.ContainsFunc(r.Issues, func(i reviewindex.Issue) bool {
+		return i.RunID == old.RunID && strings.HasPrefix(i.Key, runKey(old.RunID, "publish/"))
+	}) {
+		t.Fatalf("pre-release Publish was reported as missing a result: %+v", r.Issues)
+	}
+
+	// Legacy timing from a distinct invocation is allowed on the same run.
+	putJSON(current.RunID, oldTiming+"/task.json", map[string]any{"version": "task-timing.v1", "TaskARN": taskARN(71)})
+	r = runLoad(t, url, s, false)
+	if r.Rows["all"]["publish_results"] != 3 {
+		t.Fatalf("mixed layout coverage: %+v", r)
+	}
+	// A second layout for the same ECS task cannot silently shadow it.
+	const conflict = "finalization/timing/bcdefghijklmnopq"
+	putJSON(current.RunID, conflict+"/task.json", map[string]any{"version": "task-timing.v1", "TaskARN": taskARN(70)})
+	r = runLoad(t, url, s, false)
+	hasIssue(t, r, runKey(current.RunID, newKey), "ambiguous_attempt")
+	get(t, c, 0, `SELECT count(*) FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$2`, current.RunID, newKey)
+}
+
+func TestLoadPublishMatchesEarlierLaunchAndChecksMissingResumeResult(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := start(t, s, "real", reviewer.Codex)
+	original := workflow{machine: "ReviewMachine", run: i.RunID}
+	_, done := original.task("Finalize", original.event(types.HistoryEventTypeExecutionStarted, 0).Id, taskARN(73), "", "", "")
+	original.end(t, s, i, types.ExecutionStatusSucceeded, done)
+	const legacy = "finalization/timing/abcdefghijklmnop"
+	put(t, s, runKey(i.RunID, legacy+"/task.json"), encode(t, map[string]any{
+		"version": "task-timing.v1", "TaskARN": taskARN(73),
+	}))
+
+	input := encode(t, i)
+	size, sum := artifacts.HashBytes(input)
+	i.StoredInputPath = cloudstage.RecoveryInputPath(1)
+	i.ConsolidationAttemptID = "newnormalization"
+	i.Recovery = &cloudstage.RecoveryReference{RequestedBy: 21, Generation: 1,
+		OriginalInput: manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum},
+		PreviousInput: manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: size, SHA256: sum}}
+	put(t, s, runKey(i.RunID, i.StoredInputPath), encode(t, i))
+
+	resume := workflow{machine: "ReviewMachine", run: i.RunID, generation: 1}
+	// Include two observed launches in redrive zero. Task identity can only
+	// be checked against the attempt, since sequence alone does not bind it.
+	_, done = resume.task("Finalize", resume.event(types.HistoryEventTypeExecutionStarted, 0).Id, taskARN(74), "", "", "States.TaskFailed")
+	_, done = resume.task("FinalizeRetry2", done, taskARN(75), "", "", "States.TaskFailed")
+	resume.end(t, s, i, types.ExecutionStatusFailed, done)
+	redrive := resume.event(types.HistoryEventTypeExecutionRedriven, int64(len(resume.events))).Id
+	_, done = resume.task("Finalize", redrive, taskARN(76), "", "", "States.TaskFailed")
+	scheduled, done := resume.task("FinalizeRetry2", done, taskARN(77), "", "", "")
+	resume.events[scheduled].TaskSubmittedEventDetails.Output = aws.String("{}")
+	resume.end(t, s, i, types.ExecutionStatusSucceeded, done)
+
+	result := map[string]any{
+		"schema_version": "publish-result.v1", "run_id": i.RunID, "generation": 1, "redrive_count": 0,
+		"outcome": "failed", "classification": "finalizer_failed", "failure_phase": "github",
+		"measurements": map[string]any{
+			"task": map[string]any{"version": "task-timing.v1", "TaskARN": taskARN(74)},
+			"events": []any{map[string]any{"version": "stage-timing.v1", "run_id": i.RunID, "stage": "finalize",
+				"name": "stage", "phase": "completed", "time": origin, "elapsed_ms": 14}},
+		},
+	}
+	const present = "publish/1-0/result.json"
+	const absent = "publish/1-1/result.json"
+	const rejectedWithinTrace = legacy + "/0001.json"
+	put(t, s, runKey(i.RunID, rejectedWithinTrace), []byte(`{"version":"invalid"}`))
+	put(t, s, runKey(i.RunID, present), encode(t, result))
+	r := runLoad(t, url, s, false)
+	hasIssue(t, r, runKey(i.RunID, rejectedWithinTrace), "invalid_record")
+	hasIssue(t, r, runKey(i.RunID, absent), "missing_object")
+	get(t, c, true, `SELECT generation=1 AND redrive_count=0 AND task->>'TaskARN'=$3
+		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$2`, i.RunID, present, taskARN(74))
+	get(t, c, true, `SELECT generation=0 AND redrive_count=0 FROM mar_index.publish_results
+		WHERE run_id=$1 AND result_key=$2`, i.RunID, legacy)
+
+	const rejected = "finalization/timing/bcdefghijklmnopq/task.json"
+	put(t, s, runKey(i.RunID, rejected), []byte(`{"version":"task-timing.v1","TaskARN":"invalid"}`))
+	r = runLoad(t, url, s, false)
+	hasIssue(t, r, runKey(i.RunID, rejected), "invalid_record")
+	if slices.ContainsFunc(r.Issues, func(issue reviewindex.Issue) bool {
+		return issue.Key == runKey(i.RunID, absent)
+	}) {
+		t.Fatalf("rejected legacy evidence produced a Publish result gap: %+v", r.Issues)
+	}
+
+	result["redrive_count"] = 1
+	result["outcome"], result["classification"] = "published", "success"
+	result["github_review_id"], result["history_run_id"] = 451, i.RunID
+	result["marker"] = fmt.Sprintf(`<!-- mar-review run="%s" -->`, i.RunID)
+	delete(result, "failure_phase")
+	task := result["measurements"].(map[string]any)["task"].(map[string]any)
+	task["TaskARN"] = taskARN(77)
+	put(t, s, runKey(i.RunID, absent), encode(t, result))
+	_ = runLoad(t, url, s, false)
+	get(t, c, true, `SELECT task->>'TaskARN'=$3 AND github_review_id=451 AND history_run_id=run_id
+		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$2`, i.RunID, absent, taskARN(77))
+
+	task["TaskARN"] = taskARN(74)
+	if err := os.WriteFile(s.path(runKey(i.RunID, absent)), encode(t, result), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r = runLoad(t, url, s, false)
+	hasIssue(t, r, runKey(i.RunID, absent), "hash_mismatch")
 }
 
 func TestGenerationsFixtureAndRedrive(t *testing.T) {
@@ -866,7 +1025,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	execSQL(t, c, `CREATE TABLE public.index_sentinel (value integer); INSERT INTO public.index_sentinel VALUES (17);
 		CREATE SCHEMA independent; CREATE TABLE independent.index_sentinel(value integer); INSERT INTO independent.index_sentinel VALUES (27);
 		UPDATE mar_index.schema_version SET version=1`)
-	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 2, use --rebuild" {
+	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 3, use --rebuild" {
 		t.Fatalf("expected version error, got %v", err)
 	}
 	execSQL(t, c, `CREATE VIEW independent.outside AS SELECT run_id FROM mar_index.reviews`)
@@ -906,7 +1065,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	// Rebuild does not compare definitions: what is attached to the loader's
 	// own tables is dropped with them.
 	runLoad(t, url, s, true)
-	get(t, c, 2, `SELECT version FROM mar_index.schema_version`)
+	get(t, c, 3, `SELECT version FROM mar_index.schema_version`)
 	get(t, c, 0, `SELECT count(*) FROM pg_attribute WHERE attrelid='mar_index.reviews'::regclass AND attname='operator_column'`)
 	get(t, c, 0, `SELECT count(*) FROM pg_statistic_ext WHERE stxname='inside_statistics'`)
 

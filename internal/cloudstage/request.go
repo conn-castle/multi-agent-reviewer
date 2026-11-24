@@ -101,6 +101,7 @@ type ConsolidateRequest struct {
 }
 
 type PublishRequest struct {
+	RedriveCount           int32                          `json:"redrive_count,omitempty"`
 	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
 	Recovery               *RecoveryReference             `json:"recovery,omitempty"`
 	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
@@ -398,6 +399,12 @@ func validateConsolidate(req ConsolidateRequest) error {
 }
 
 func validatePublish(req PublishRequest) error {
+	if req.RedriveCount < 0 {
+		return failure.New("redrive count is invalid")
+	}
+	if _, err := req.generation(); err != nil {
+		return err
+	}
 	if req.StoredInput != nil {
 		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0)
 	}

@@ -7,6 +7,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"log/slog"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -22,7 +25,38 @@ import (
 func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer func() { describeStage(ctx, "finalize", raw, &outcome, &retErr) }()
 	host = host.defaults()
-	ctx = telemetry.Local(ctx, "finalize", StageRunID(raw))
+	ctx, trace := telemetry.Collect(ctx, "finalize", StageRunID(raw))
+	ctx = telemetry.WithPhaseLogging(ctx, logctx.PublishPhaseMessage)
+	var cancel context.CancelFunc
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
+	stopResources := telemetry.MeasureTaskResources(ctx, StageLogAttrs(raw)...)
+	var db *postgres.DB
+	var writeResult func(map[string]any)
+	defer func() {
+		cleaned := telemetry.LogPhase(ctx, "cleanup_publish")
+		if db != nil {
+			db.Close()
+		}
+		resources := stopResources()
+		cleaned(nil)
+		if writeResult != nil && outcome.Status != "" {
+			writeResult(resources)
+		}
+	}()
+	inputReady := telemetry.LogPhase(ctx, "load_publish_input")
+	defer func() {
+		if inputReady != nil {
+			err := retErr
+			if err == nil {
+				err = failure.New("Publish input preparation was interrupted")
+			}
+			inputReady(err)
+		}
+	}()
 	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodePublish(raw)
 	phase(err)
@@ -33,14 +67,56 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if req.SkipGitHub {
 		defer func() { outcome.Publication = "skipped_fixture" }()
 	}
-	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, publish.DefaultTimeout)
-	defer cancel()
 	phase = telemetry.StartStage(ctx, "open_store")
 	store, err := host.loadStore(ctx)
 	phase(err)
 	if err != nil {
 		return publisherFailed("open_store", err)
+	}
+	generation, _ := req.generation() // Checked by DecodePublish, before any I/O.
+	record := publish.TaskResult{
+		SchemaVersion: publish.TaskResultSchema,
+		RunID:         req.RunID, Generation: generation, RedriveCount: req.RedriveCount,
+		TaskFacts: publish.TaskFacts{Fixture: req.SkipGitHub},
+	}
+	writeResult = func(resources map[string]any) {
+		record.Measurements = trace.Measurements(ctx)
+		record.Resources = resources
+		record.Classification = outcome.Classification
+		switch {
+		case retErr != nil:
+			record.Outcome = "failed"
+			record.FailurePhase = withFailureDetail(outcome, retErr).Phase
+		case record.GitHubReviewID > 0:
+			record.Outcome = "published"
+		default:
+			record.Outcome = "skipped"
+			if record.Classification == "" {
+				record.Classification = "no_publishable_review"
+			}
+		}
+		writeCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer stop()
+		writeCtx = artifacts.WithExpectedFailureLevel(writeCtx, slog.LevelDebug)
+		finished := telemetry.LogPhase(writeCtx, "write_publish_result")
+		err := publish.WriteTaskResult(writeCtx, store, req.Bucket, record)
+		finished(err)
+		if err != nil {
+			outcome.DiagnosticsIncomplete = true
+			slog.ErrorContext(writeCtx, "publish_result_storage_failed", "run_id", req.RunID,
+				"key", publish.TaskResultKey(req.RunID, generation, req.RedriveCount),
+				"generation", generation, "redrive_count", req.RedriveCount, "outcome", record.Outcome,
+				"github_review_id", record.GitHubReviewID, "history_run_id", record.HistoryRunID, logctx.CauseOf(err).Attr())
+		}
+	}
+	phase = telemetry.StartStage(ctx, "capture_task_metadata")
+	err = trace.CaptureTask(ctx)
+	phase(err)
+	if err != nil {
+		out, failed := publisherFailed("capture_task_metadata", err)
+		out.DiagnosticsIncomplete = true
+		return out, failed
 	}
 	logctx.Phase(ctx, "hydrate_finalization_input")
 	phase = telemetry.StartStage(ctx, "hydrate_input")
@@ -49,17 +125,10 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return publisherFailed("hydrate_input", err)
 	}
+	inputReady(nil)
+	inputReady = nil
 	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
-	phase = telemetry.StartStage(ctx, "initialize_durable_timing")
-	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/finalization/timing")
-	phase(err)
-	if err != nil {
-		out, failed := publisherFailed("initialize_durable_timing", err)
-		out.DiagnosticsIncomplete = true
-		return out, failed
-	}
-	defer finishStageTrace(ctx, &outcome, &retErr, trace)
-	phase = telemetry.StartStage(ctx, "resolve_finalization_artifacts")
+	phase = telemetry.StartStagePhase(ctx, "resolve_finalization_artifacts")
 	finalReq, err := RequestFromExactKeys(ctx, store, req)
 	phase(err)
 	if err != nil {
@@ -76,17 +145,26 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		}
 		dbURL = secretURL
 	}
-	phase = telemetry.StartStage(ctx, "database_connect_resume")
-	db, err := postgres.OpenWithResume(ctx, dbURL, slog.Default())
+	phase = telemetry.StartStagePhase(ctx, "database_connect_resume")
+	db, err = postgres.OpenWithResume(ctx, dbURL, slog.Default())
 	phase(err)
 	if err != nil {
 		return publisherFailed("database_connect_resume", err)
 	}
-	defer db.Close()
 	var publisher publish.Publisher
 	if req.SkipGitHub {
 		publisher = skipPublisher{runID: req.RunID}
 	} else {
+		publisherReady := telemetry.LogPhase(ctx, "prepare_publisher")
+		defer func() {
+			if publisherReady != nil {
+				err := retErr
+				if err == nil {
+					err = failure.New("publisher preparation was interrupted")
+				}
+				publisherReady(err)
+			}
+		}()
 		phase = telemetry.StartStage(ctx, "read_run_manifest")
 		run, runErr := readRunManifest(ctx, store, req.Bucket, finalReq)
 		phase(runErr)
@@ -100,8 +178,10 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		if mintErr != nil {
 			return publisherFailed("prepare_publisher", mintErr)
 		}
+		publisherReady(nil)
+		publisherReady = nil
 	}
-	phase = telemetry.StartStage(ctx, "lifecycle_write_check_client")
+	phase = telemetry.StartStagePhase(ctx, "lifecycle_write_check_client")
 	authorize, err := host.writeCheck(ctx)
 	phase(err)
 	if err != nil {
@@ -111,7 +191,34 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		defer telemetry.MarkPart(ctx, "finalize")()
 		return publish.Run(ctx, finalReq, publish.Deps{Store: store, DB: db, Publisher: publisher, FixturePublication: req.SkipGitHub, Now: host.Now, AuthorizeWrite: authorize})
 	}()
+	if result.Publication != nil && !req.SkipGitHub {
+		record.GitHubReviewID = max(result.Publication.ReviewID, 0)
+	}
+	if result.Rendered != nil {
+		record.Marker = publish.MarkerLine(req.RunID)
+	}
+	record.SourceFindings = result.SourceFindings
+	record.InlineComments = result.InlineComments
+	if result.RunID != "" {
+		record.FidelityWarnings = &result.FidelityWarnings
+	}
+	record.HistoryRunID = result.HistoryRunID
 	return publicationOutcome(result, err)
+}
+
+// The Resume execution points at recovery/<generation>/execution-input.json.
+// Read the number before hydration so a failed input read can also be recorded.
+// Hydration verifies the path against the immutable input's Recovery reference.
+func (req PublishRequest) generation() (int64, error) {
+	if req.StoredInput != nil && req.StoredInputPath != "" && req.StoredInputPath != StoredInputPath {
+		number := strings.TrimSuffix(strings.TrimPrefix(req.StoredInputPath, "recovery/"), "/execution-input.json")
+		generation, err := strconv.ParseInt(number, 10, 64)
+		if err != nil || generation < 1 || req.StoredInputPath != RecoveryInputPath(generation) {
+			return 0, failure.New("publish recovery input path is invalid")
+		}
+		return generation, nil
+	}
+	return 0, nil
 }
 
 // readRunManifest re-reads the run manifest by the identity resolved earlier,

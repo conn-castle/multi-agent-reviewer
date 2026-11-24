@@ -29,7 +29,8 @@ Repeated configurations of one provider are separate reviewer instances, not
 additional provider types.
 
 Existing runs use `extraction/` for Normalize artifacts, `normalization/`
-for Consolidate artifacts, and `finalization/timing/` for Publish timing.
+for Consolidate artifacts. Publish writes
+`publish/<generation>-<redrive>/result.json` under the run prefix.
 Their recorded Step Functions task names are `Extract`, `Normalize`, and
 `Finalize`, respectively.
 
@@ -133,6 +134,12 @@ marker identifies the intended publication. A Publish retry uses the same
 request and reuses a verified publication. Ambiguous or failed readback is an
 error, not proof of success. This is an effectively-once workflow across GitHub
 and the database, not a distributed exactly-once transaction.
+
+At orderly exit the hosted task conditionally saves one result per Resume
+generation and Step Functions redrive. It contains the outcome, phase and
+request timings, ECS startup and resource measurements when available, and
+the publication and history identities the task already holds. A storage
+failure is logged while the publication and history outcome is preserved.
 
 MAR submits a `COMMENT` review against the pinned reviewed head. Admitted work
 continues if the PR changes, merges, or closes; rejection by GitHub is reported

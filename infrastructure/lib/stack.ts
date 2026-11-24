@@ -134,7 +134,7 @@ const PUBLISH_EXACT_OBJECTS = [
   "runs/*/providers/*/review/*/manifest.json",
   "runs/*/normalization/*/manifest.json",
 ];
-
+const PUBLISH_RESULT = "runs/*/publish/*-*/result.json";
 // Every object the Check reporter reads. Its ListBucket is conditioned
 // to the same keys: an exact-key list probe distinguishes an absent object
 // from denied access without enumerating unrelated keys.
@@ -779,7 +779,6 @@ export class ReviewerStack extends cdk.Stack {
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
       s3ReadPatterns: ["runs/*"],
-      s3VerifiedWrites: ["runs/*/finalization/timing/*"],
       databaseSecret: aurora.secret,
     });
     const fixturePublishTask = trustedStage(this, "FixtureFinalizeTask", {
@@ -790,10 +789,15 @@ export class ReviewerStack extends cdk.Stack {
       securityGroup: publishSg,
       bucket,
       s3ReadPatterns: ["runs/*"],
-      s3VerifiedWrites: ["runs/*/finalization/timing/*"],
       databaseSecret: aurora.secret,
     });
     for (const task of [publishTask, fixturePublishTask]) {
+      task.definition.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["s3:PutObject"],
+          resources: [bucket.arnForObjects(PUBLISH_RESULT)],
+        }),
+      );
       task.expectedImage = repository.repositoryUriForDigest(
         props.imageDigests.trusted,
       );
@@ -4745,7 +4749,11 @@ function aggregateRequest(
 ): string {
   return `{% $string({
     "run_id": $states.input.run_id,
-    ${consolidate ? `"agent": ${stageAgentExpression("combination")},` : ""}
+    ${
+      consolidate
+        ? `"agent": ${stageAgentExpression("combination")},`
+        : '"redrive_count": $exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0,'
+    }
     "repository": $states.input.repository,
     "pull_number": $states.input.pull_number,
     "bucket": $states.input.bucket,
