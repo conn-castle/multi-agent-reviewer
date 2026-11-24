@@ -483,7 +483,6 @@ func (h Handler) saveEdits(ctx context.Context, w http.ResponseWriter, r *http.R
 			}
 		}
 		if err = h.Settings.Save(ctx, *doc, revision); err == nil {
-			slog.InfoContext(ctx, "review_settings_saved", "repository_id", v.Repository.ID, "revision", revision+1)
 			http.Redirect(w, r, savedSettingsLocation(id), http.StatusSeeOther)
 			return 0, "", nil, true
 		}

@@ -96,7 +96,7 @@ func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, 
 			}
 			fallthrough
 		case types.ExecutionStatusRunning:
-			slog.InfoContext(ctx, "browser_setup_workflow_started", "phase", phase, "execution_arn", saved.ID, "reused", true, "workflow_status", string(execution.Status))
+			slog.DebugContext(ctx, "browser_setup_workflow_started", "phase", phase, "execution_arn", saved.ID, "reused", true, "workflow_status", string(execution.Status))
 			return nil
 		case types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
 		default:

@@ -33,38 +33,28 @@ func (c Client) InstallationCheck(p Parameters, appID, installationID int64) fun
 		status, err := installationCheck(ctx, c, p, appID, installationID)
 		if err != nil {
 			attrs := []any{"app_id", appID, "installation_id", installationID}
-			slog.Log(ctx, readinessLevel(err), "github_readiness_failed", append(attrs, errorAttrs(err)...)...)
+			level := slog.LevelError
+			var state *Error
+			if errors.As(err, &state) {
+				level = state.ReadinessLevel()
+			}
+			slog.Log(ctx, level, "github_readiness_failed", append(attrs, errorAttrs(err)...)...)
 		}
 		return status, err
 	}
 }
 
-// readinessLevel is the level of err's readiness state; a failure the
-// readiness check did not author is ERROR.
-func readinessLevel(err error) slog.Level {
-	var typed *Error
-	if !errors.As(err, &typed) {
-		return slog.LevelError
-	}
-	return typed.ReadinessLevel()
-}
-
 // ReadinessReason is the readiness failure's stable category.
 func (e *Error) ReadinessReason() string { return e.Reason }
 
-// ReadinessLevel grades a readiness failure by who must act. An unconnected
-// installation is the expected state before browser GitHub setup (INFO).
-// Installation choices the GitHub owner makes in GitHub (suspension, scope,
-// unapproved permissions), a list that changed mid-read, and waits on an
-// external service (GitHub unavailable or rate-limiting, Parameter Store
-// throttled or unavailable) are WARN. Every other failure (denied, missing or
-// invalid credentials, and rejected or invalid GitHub calls) blocks reviews
-// until an operator acts (ERROR).
+// ReadinessLevel grades failures by their effect on the installation.
 func (e *Error) ReadinessLevel() slog.Level {
 	switch e.Reason {
 	case "setup_incomplete":
+		return slog.LevelDebug
+	case "installation_scope_invalid":
 		return slog.LevelInfo
-	case "installation_unavailable", "installation_scope_invalid", "installation_permissions", "installation_permissions_extra", "repository_list_changed", "github_unavailable", "github_rate_limited":
+	case "repository_list_changed", "github_unavailable", "github_rate_limited":
 		return slog.LevelWarn
 	case "credentials_unreadable":
 		if awsOutage(e) {

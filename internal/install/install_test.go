@@ -620,7 +620,8 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "install"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, "install")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logs
 }
@@ -675,7 +676,7 @@ func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 				t.Fatal("asset stack not tagged with the release identity")
 			}
 			statuses := logRecords(t, logs, "stack_status")
-			if len(statuses) != 1 || statuses[0]["level"] != "INFO" || statuses[0]["stack"] != "MarAssets" || statuses[0]["status"] != "CREATE_COMPLETE" || statuses[0]["stack_id"] != "arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/1" || statuses[0]["release_id"] != b.ID() {
+			if len(statuses) != 1 || statuses[0]["level"] != "DEBUG" || statuses[0]["stack"] != "MarAssets" || statuses[0]["status"] != "CREATE_COMPLETE" || statuses[0]["stack_id"] != "arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/1" || statuses[0]["release_id"] != b.ID() {
 				t.Fatalf("stack transition record: %v", statuses)
 			}
 		})

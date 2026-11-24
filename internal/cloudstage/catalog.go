@@ -73,7 +73,8 @@ func refreshCatalog(ctx context.Context, job modelcatalog.Job, store catalogStor
 		return Outcome{Stage: "catalog", Status: "catalog_failed", Provider: job.Provider}, err
 	}
 	var choices modelcatalog.Choices
-	if modelcatalog.ConnectionHash(connection) != job.Connection {
+	obsolete := modelcatalog.ConnectionHash(connection) != job.Connection
+	if obsolete {
 		err = errors.New("model catalog connection changed before discovery")
 	} else {
 		logctx.Phase(ctx, "discover_models")
@@ -88,15 +89,38 @@ func refreshCatalog(ctx context.Context, job modelcatalog.Job, store catalogStor
 		result = &choices
 	} else {
 		reason = "discovery_failed"
-		slog.ErrorContext(ctx, "model_catalog_discovery_failed", "classification", string(reviewer.Classify(err)))
 	}
 	// Completion survives cancellation long enough to retain a visible failure.
 	completionCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer stop()
 	logctx.Phase(completionCtx, "commit_catalog_result")
 	completed := store.Complete(completionCtx, job, result, reason, time.Now())
-	if errors.Is(completed, modelcatalog.ErrConflict) {
-		slog.InfoContext(ctx, "model_catalog_refresh_superseded")
+	conflict := errors.Is(completed, modelcatalog.ErrConflict)
+	if err != nil {
+		level, cause := slog.LevelError, err
+		var attrs []any
+		switch {
+		case obsolete && completed != nil && !conflict:
+			cause = completed
+			attrs = append(attrs, "operation", "retire_obsolete_refresh")
+		case obsolete:
+			level = slog.LevelDebug
+			attrs = append(attrs, "reason", "connection_changed")
+		case conflict:
+			level = slog.LevelDebug
+		case completed == nil && len(current.Choices.Models) != 0:
+			level = slog.LevelWarn
+		}
+		slog.Log(ctx, level, "model_catalog_discovery_failed", append(attrs, "classification", string(reviewer.Classify(cause)), logctx.CauseOf(cause).Attr())...)
+	}
+	// Retiring an obsolete job is reported above; any other failed commit
+	// leaves the refresh unrecorded.
+	if completed != nil && !conflict && !obsolete {
+		slog.ErrorContext(ctx, "model_catalog_commit_failed", "operation", "commit_catalog_result", "discovered", err == nil,
+			"classification", string(reviewer.Classify(completed)), logctx.CauseOf(completed).Attr())
+	}
+	if conflict {
+		slog.DebugContext(ctx, "model_catalog_refresh_superseded")
 		return Outcome{Stage: "catalog", Status: StatusRecorded, Provider: job.Provider}, nil
 	}
 	if completed != nil {

@@ -80,35 +80,13 @@ func assertCommittedStageTimingFallback(t *testing.T, records []map[string]any, 
 	if loss["level"] != "ERROR" || loss["stage"] != nil || loss["run_id"] != fixtureRunID || loss["sequence"] != float64(1) {
 		t.Fatalf("timing loss record=%v", loss)
 	}
-	var afterLoss []map[string]any
-	failedWrite := false
 	for _, line := range records {
-		switch line["msg"] {
-		case "stage_failure":
-			t.Fatalf("committed %s logged stage_failure: %v", stage, line)
-		case "stage_timing_storage_failed":
-			failedWrite = true
-		case "stage_timing":
-			if failedWrite {
-				afterLoss = append(afterLoss, line)
-			} else if line["prefix"] == loss["prefix"] {
-				t.Fatalf("fallback preceded storage failure: %v", line)
-			}
+		if line["msg"] == "stage_timing" {
+			t.Fatalf("unexpected timing log: %v", line)
 		}
 	}
-	if len(afterLoss) < 2 {
-		t.Fatalf("missing fallback events: %v", afterLoss)
-	}
-	for _, line := range afterLoss {
-		event, _ := line["event"].(map[string]any)
-		if line["level"] != "INFO" || line["prefix"] != loss["prefix"] || event["run_id"] != fixtureRunID || event["stage"] != stage {
-			t.Fatalf("wrong fallback correlation: %v", line)
-		}
-	}
-	start, _ := afterLoss[0]["event"].(map[string]any)
-	finish, _ := afterLoss[len(afterLoss)-1]["event"].(map[string]any)
-	if start["phase"] != "started" || finish["name"] != "stage" || finish["phase"] != "completed" {
-		t.Fatalf("wrong first or last fallback event: %v, %v", start, finish)
+	if loss["operation"] == nil {
+		t.Fatalf("missing timing storage operation: %v", loss)
 	}
 }
 
@@ -132,7 +110,7 @@ func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
 }
 
 // extraction_completion and extraction_skipped are the per-branch extraction
-// records: INFO for a recorded or skipped branch, ERROR for a failure.
+// records: INFO for a skip, WARN for a recorded failure, ERROR for missing evidence.
 func TestExtractionCompletionAndSkipRecords(t *testing.T) {
 	useTaskWorkRoot(t)
 	identity := func(record map[string]any, p ProviderWork) {
@@ -150,13 +128,12 @@ func TestExtractionCompletionAndSkipRecords(t *testing.T) {
 		if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusRecorded {
 			t.Fatalf("outcome=%+v err=%v", out, err)
 		}
-		record := onlyRecord(t, records(), "extraction_completion")
-		identity(record, providers[0])
-		for key, want := range map[string]any{"level": "INFO", "committed": true, "status": string(manifests.ExtractionRecorded), "classification": "success", "evidence_status": "complete", "diagnostic": ""} {
-			if record[key] != want {
-				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+		for _, record := range records() {
+			if record["msg"] == "extraction_completion" {
+				t.Fatalf("healthy extraction summary: %v", record)
 			}
 		}
+
 	})
 	t.Run("failed", func(t *testing.T) {
 		store, providers := fixtureRun(t, "codex")
@@ -168,7 +145,7 @@ func TestExtractionCompletionAndSkipRecords(t *testing.T) {
 		}
 		record := onlyRecord(t, records(), "extraction_completion")
 		identity(record, providers[0])
-		if record["level"] != "ERROR" || record["committed"] != true || record["status"] != string(manifests.ExtractionFailed) || record["phase"] == "" || !strings.Contains(record["diagnostic"].(string), "run manifest could not be verified") {
+		if record["level"] != "WARN" || record["committed"] != true || record["status"] != string(manifests.ExtractionFailed) || record["phase"] == "" || !strings.Contains(record["diagnostic"].(string), "run manifest could not be verified") {
 			t.Fatalf("record=%v", record)
 		}
 	})
@@ -311,11 +288,15 @@ func TestEvidenceGapRecordsCarryTheStageBranchIdentity(t *testing.T) {
 // Timing recovery must not restart the extraction or duplicate a model call.
 type timingReplyLossStore struct {
 	*memStore
-	timingKey string
-	readbacks int
+	timingKey    string
+	readbacks    int
+	manifestPuts int
 }
 
 func (s *timingReplyLossStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
+	if strings.HasSuffix(key, "/"+manifests.ExtractionAttemptPath("codex", fixtureNorm)) {
+		s.manifestPuts++
+	}
 	if err := s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType); err != nil {
 		return err
 	}
@@ -342,9 +323,16 @@ func TestTimingRecoveryDoesNotReplayExtraction(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || recovering.readbacks != 1 {
 		t.Fatalf("outcome=%+v readbacks=%d err=%v", out, recovering.readbacks, err)
 	}
-	completion := onlyRecord(t, records(), "extraction_completion")
-	if completion["call_count"] != float64(1) || completion["committed"] != true {
-		t.Fatalf("extraction repeated or failed: %v", completion)
+	// One committed extraction whose stored call log holds one model call.
+	var calls []json.RawMessage
+	callLog := store.objects["runs/"+fixtureRunID+"/"+manifests.ExtractionPath("codex", fixtureNorm, manifests.ExtractionCallLogName)]
+	if recovering.manifestPuts != 1 || json.Unmarshal(callLog, &calls) != nil || len(calls) != 1 {
+		t.Fatalf("extraction repeated: manifest puts=%d call log=%s", recovering.manifestPuts, callLog)
+	}
+	for _, row := range records() {
+		if row["msg"] == "extraction_completion" {
+			t.Fatalf("successful acknowledgement recovery logged a summary: %v", row)
+		}
 	}
 	for _, record := range records() {
 		if record["level"] == "ERROR" {

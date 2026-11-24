@@ -893,7 +893,7 @@ func UpdateConnection(ctx context.Context, c CloudFormation, stack *cfntypes.Sta
 		}
 		status := stackStatusLabel(current.Stacks[0].StackStatus)
 		if status != last {
-			slog.InfoContext(ctx, "stack_status", "stack", "MultiAgentReviewer", "stack_id", aws.ToString(current.Stacks[0].StackId), "status", status, "operation", "github_connection_update")
+			slog.DebugContext(ctx, "stack_status", "stack", "MultiAgentReviewer", "stack_id", aws.ToString(current.Stacks[0].StackId), "status", status, "operation", "github_connection_update")
 			last = status
 		}
 		switch current.Stacks[0].StackStatus {

@@ -19,7 +19,8 @@ func captureRecords(t *testing.T) func() []map[string]any {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&buf, "branding"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&buf, "branding")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return func() []map[string]any {
 		var records []map[string]any
@@ -46,7 +47,7 @@ func TestRejectedMethodIsLoggedWithRequestCorrelation(t *testing.T) {
 		t.Fatalf("status %d", w.Code)
 	}
 	got := records()
-	if len(got) != 1 || got[0]["level"] != "WARN" || got[0]["msg"] != "brand_request_rejected" || got[0]["reason"] != "method_not_allowed" || got[0]["response_status"] != float64(405) || got[0]["path"] != "/favicon.ico" || got[0]["http_request_id"] != "req-1" {
+	if len(got) != 1 || got[0]["level"] != "DEBUG" || got[0]["msg"] != "brand_request_rejected" || got[0]["reason"] != "method_not_allowed" || got[0]["response_status"] != float64(405) || got[0]["path"] != "/favicon.ico" || got[0]["http_request_id"] != "req-1" {
 		t.Fatalf("rejection record: %v", got)
 	}
 }

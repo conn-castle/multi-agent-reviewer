@@ -217,7 +217,7 @@ func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context
 
 // logEndedDeadline records which bound ended model work, if any: the stage
 // deadline, or cancellation by the task runtime (orchestration timeout/stop).
-func logEndedDeadline(ctx context.Context, attrs ...any) {
+func logEndedDeadline(ctx context.Context, level slog.Level, attrs ...any) {
 	if ctx.Err() == nil {
 		return
 	}
@@ -229,7 +229,7 @@ func logEndedDeadline(ctx context.Context, attrs ...any) {
 	} else if errors.Is(context.Cause(ctx), ErrLocalExecutionCeiling) {
 		ended = "local_execution_ceiling"
 	}
-	slog.ErrorContext(ctx, "stage_deadline_ended_work", append([]any{"deadline", ended}, attrs...)...)
+	slog.Log(ctx, level, "stage_deadline_ended_work", append([]any{"deadline", ended}, attrs...)...)
 }
 
 func loadNormalizationSchemas() (normalize.OperationSchemas, error) {

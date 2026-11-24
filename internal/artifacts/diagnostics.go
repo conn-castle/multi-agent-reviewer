@@ -18,7 +18,7 @@ import (
 // messages (which can echo credentials or payloads). Log at the boundary so a
 // later stage wrapper or the failing evidence store cannot erase the diagnosis.
 // The structured service_failure record carries only the allowlisted metadata;
-// an authoritative not-found is WARN (often an expected absence), every other
+// an authoritative not-found is DEBUG (often an expected absence), every other
 // service failure is ERROR unless the caller set WithExpectedFailure.
 func storageFailure(ctx context.Context, operation, key string, err error) error {
 	return ServiceFailure(ctx, "S3", operation, key, err)
@@ -42,7 +42,7 @@ type expectedFailure struct {
 // ERROR. A nil match accepts every failure. The hint adds to any hint ctx
 // already carries, never replacing it: a failure is lowered to the lowest
 // level among the hints that match it. The hint never raises a level (an
-// authoritative not-found stays at most WARN), and a lowered record carries
+// authoritative not-found stays at most DEBUG), and a lowered record carries
 // expected_failure=true. Callers set it only for attempts they will retry, so
 // a final failure stays ERROR.
 func WithExpectedFailure(ctx context.Context, level slog.Level, match func(error) bool) context.Context {
@@ -75,7 +75,7 @@ func expectedLevel(ctx context.Context, failure error, level slog.Level) (slog.L
 // retried runs an S3 operation under retry.DoAttempts. A service failure of
 // an attempt Do will repeat (a non-final attempt whose failure transient
 // matches while ctx is live) is expected, so its service_failure record is
-// WARN with expected_failure=true instead of an ERROR for an operation that
+// DEBUG with expected_failure=true instead of an ERROR for an operation that
 // may still succeed. The final attempt runs under the caller's ctx
 // unchanged, so it keeps any hint the caller set and otherwise stays ERROR.
 // A valid object key is added as "key" to retry's own records
@@ -89,7 +89,7 @@ func retried(ctx context.Context, operation, key string, run func(context.Contex
 		if final {
 			return run(ctx)
 		}
-		return run(WithExpectedFailure(ctx, slog.LevelWarn, func(err error) bool {
+		return run(WithExpectedFailure(ctx, slog.LevelDebug, func(err error) bool {
 			return ctx.Err() == nil && transient(err)
 		}))
 	}, transient)
@@ -112,7 +112,7 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 	d := failure.diagnostic
 	level := slog.LevelError
 	if IsNotFound(err) {
-		level = slog.LevelWarn
+		level = slog.LevelDebug
 	}
 	attrs := []any{"key", key, d.LogAttr(), "error_types", failure.causes}
 	attrs = append(attrs, transportAttrs(ctx)...)

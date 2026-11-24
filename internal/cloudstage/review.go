@@ -39,6 +39,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	store, err := host.loadStore(ctx)
 	phase(err)
 	if err != nil {
+		ctx = logctx.With(ctx, "operation", "load_artifact_store", slog.Attr{Key: "dependency_cause", Value: logctx.CauseOf(err).Attr().Value})
 		return uncommittedReview(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
 	started := host.Now()
@@ -223,13 +224,24 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 			capture = "incomplete"
 		}
 	}
-	level := slog.LevelInfo
-	if !stage.ManifestCommitted(committed) || committed.Manifest.Outcome == "failed" || capture == "incomplete" {
+	if stage.ManifestCommitted(committed) && committed.Manifest.Outcome == "success" && capture != "incomplete" {
+		return withFailureDetail(Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: committed.Manifest.Classification}, runErr), nil
+	}
+	level := slog.LevelWarn
+	if !stage.ManifestCommitted(committed) || capture == "incomplete" {
 		level = slog.LevelError
 	}
 	attrs := []any{"run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), logctx.ProviderAttemptID, req.ProviderAttemptID, "committed", stage.ManifestCommitted(committed), "classification", committed.Manifest.Classification, "phase", detail.Phase, "diagnostic", reviewer.FailureMessage(committed.Err), "exit_code", exitCode, "signal", detail.Signal, "evidence_status", capture, "evidence_gap", gap}
+	// A replaced or unreadable shared credential needs a person whether it is
+	// the primary failure or joined behind another one.
+	authStorage := func(e *reviewer.Error) bool {
+		return e.Phase == "auth-source" && e.Classification == reviewer.LaunchFailed
+	}
 	var primary *reviewer.Error
 	if errors.As(committed.Err, &primary) {
+		if authStorage(primary) {
+			level = slog.LevelError
+		}
 		if primary.Reason != "" {
 			attrs = append(attrs, "reason", primary.Reason)
 		}
@@ -248,6 +260,9 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 	if secondaries := reviewer.SecondaryFailures(committed.Err); len(secondaries) > 0 {
 		list := make([]map[string]any, 0, len(secondaries))
 		for _, s := range secondaries {
+			if authStorage(s) {
+				level = slog.LevelError
+			}
 			item := map[string]any{"classification": string(s.Classification), "phase": s.Phase, "message": reviewer.FailureMessage(s)}
 			if s.Reason != "" {
 				item["reason"] = s.Reason

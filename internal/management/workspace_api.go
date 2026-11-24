@@ -365,7 +365,6 @@ func (h Handler) workspaceSave(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	slog.InfoContext(r.Context(), "workspace_settings_saved", "revision", revision+1, "repository_id", id)
 	workspaceJSON(r.Context(), w, 200, struct {
 		Revision int64           `json:"revision"`
 		Config   workspaceConfig `json:"config"`

@@ -142,9 +142,10 @@ func TestHostedReviewCommitsVerifiedNativeOutput(t *testing.T) {
 	if size == 0 || size != m.NativeOutput.SizeBytes || sum != m.NativeOutput.SHA256 {
 		t.Fatalf("native output %d/%s does not match its manifest identity", size, sum)
 	}
-	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "review_completion")
-	if record["level"] != "INFO" || record["committed"] != true || record["classification"] != "success" || record["evidence_status"] != "complete" {
-		t.Fatalf("review_completion=%v", record)
+	for _, record := range decodeLogRecords(t, logs.Bytes()) {
+		if record["msg"] == "review_completion" || record["msg"] == "stage_timing" {
+			t.Fatalf("healthy review summary: %v", record)
+		}
 	}
 	logbudgettest.Check(t, logbudget.Review, logs.Bytes())
 }
@@ -180,7 +181,7 @@ func TestHostedReviewRejectsCheckoutMutation(t *testing.T) {
 		t.Fatalf("manifest=%+v err=%v", m, err)
 	}
 	record := onlyRecord(t, records(), "review_completion")
-	if record["level"] != "ERROR" || record["classification"] != "invalid_output" || record["phase"] != "checkout" {
+	if record["level"] != "WARN" || record["classification"] != "invalid_output" || record["phase"] != "checkout" {
 		t.Fatalf("review_completion=%v", record)
 	}
 }

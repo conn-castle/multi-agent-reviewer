@@ -893,23 +893,9 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	c.index.Complete = c.err == nil
 	if c.muse != nil {
 		c.index.MuseReviewUsage = c.muse.report(c.index.Complete, result, runErr)
-		if usage := c.index.MuseReviewUsage; usage.Status != "complete" {
-			level := slog.LevelWarn
-			if usage.Status == "invalid" {
-				level = slog.LevelError
-			}
-			slog.Log(c.ctx, level, "native_review_usage_incomplete", append(c.cfg.correlation(), "provider", Muse, "status", usage.Status, "reasons", usage.Reasons)...)
-		}
 	}
 	if c.codex != nil {
 		c.index.CodexReviewUsage = c.codex.report(c.index.Complete, result, runErr)
-		if usage := c.index.CodexReviewUsage; usage.Status != "complete" {
-			level := slog.LevelWarn
-			if usage.Status == "invalid" {
-				level = slog.LevelError
-			}
-			slog.Log(c.ctx, level, "native_review_usage_incomplete", append(c.cfg.correlation(), "provider", Codex, "status", usage.Status, "reasons", usage.Reasons)...)
-		}
 	}
 	c.index.Outcome = string(Classify(runErr))
 	body, _ := json.MarshalIndent(c.index, "", "  ")

@@ -95,9 +95,38 @@ func decodeLogRecords(t *testing.T, logs []byte) []map[string]any {
 		if err := json.Unmarshal(line, &record); err != nil {
 			t.Fatalf("log line is not JSON: %q", line)
 		}
+		if key := duplicateKey(line); key != "" {
+			t.Fatalf("log line repeats key %q: %s", key, line)
+		}
 		out = append(out, record)
 	}
 	return out
+}
+
+// duplicateKey returns a top-level key that a JSON object line writes twice;
+// json.Unmarshal would silently keep only the last value.
+func duplicateKey(line []byte) string {
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return ""
+	}
+	seen := map[string]bool{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return ""
+		}
+		if seen[key] {
+			return key
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 // onlyRecord returns the single record with msg, failing on zero or several.

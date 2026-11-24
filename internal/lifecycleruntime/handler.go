@@ -126,8 +126,10 @@ func wake(ctx context.Context, t failureTarget, event events.CloudWatchEvent, ev
 	switch {
 	case e != nil:
 		slog.ErrorContext(ctx, "lifecycle_event_unrecorded", "delay_seconds", delay, logctx.CauseOf(e).Attr())
-	case released || every:
+	case released:
 		slog.InfoContext(ctx, "lifecycle_wake", "delay_seconds", delay, "released", released)
+	case every:
+		slog.DebugContext(ctx, "lifecycle_wake", "delay_seconds", delay, "released", released)
 	}
 	return e
 }
@@ -156,25 +158,50 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 		return logctx.CloudFormation(a.SchemaProvision), nil
 	case "lifecycle-http":
 		adapter := management.FunctionURL(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Each 503 below is a dependency the page cannot work without; the
+			// response itself is logged only at Debug.
+			unavailable := func(operation, reason string, cause error, message string) {
+				attrs := []any{"operation", operation, "reason", reason}
+				if cause != nil {
+					attrs = append(attrs, logctx.CauseOf(cause).Attr())
+				}
+				slog.ErrorContext(r.Context(), "lifecycle_http_unavailable", attrs...)
+				http.Error(w, message, 503)
+			}
 			st, e := a.Store.Read(r.Context())
-			if e != nil {
+			if errors.Is(e, lifecycle.ErrMissing) {
+				// Expected until installation binds the page, so not an Error;
+				// a record lost later shows as the same refusal.
+				slog.InfoContext(r.Context(), "lifecycle_http_unavailable", "operation", "read_installation_binding", "reason", "binding_missing")
 				http.Error(w, "Lifecycle installation binding is not ready. Return to installation progress.", 503)
+				return
+			}
+			if e != nil {
+				unavailable("read_installation_binding", "read_failed", e, "Lifecycle installation binding is not ready. Return to installation progress.")
 				return
 			}
 			out, e := a.SSM.GetParameter(r.Context(), &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/lifecycle/oauth"), WithDecryption: aws.Bool(true)})
 			var oauth OAuth
 			if e != nil || out == nil || out.Parameter == nil || json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &oauth) != nil || oauth.Config.Owner.ID != st.Binding.OwnerID || strings.TrimRight(oauth.Origin, "/") != st.Binding.Origin {
-				http.Error(w, "Independent GitHub sign-in configuration could not be verified.", 503)
+				reason := "read_failed"
+				if e == nil {
+					reason = "invalid_or_mismatched"
+				}
+				unavailable("read_sign_in_configuration", reason, e, "Independent GitHub sign-in configuration could not be verified.")
 				return
 			}
 			if oauth.ConfigParameter != "" {
 				if oauth.ConfigParameter != management.ConfigParameter {
-					http.Error(w, "Independent GitHub configuration reference is invalid.", 503)
+					unavailable("read_sign_in_configuration", "reference_invalid", nil, "Independent GitHub configuration reference is invalid.")
 					return
 				}
 				current, read := a.SSM.GetParameter(r.Context(), &ssm.GetParameterInput{Name: aws.String(oauth.ConfigParameter), WithDecryption: aws.Bool(true)})
 				if read != nil || current == nil || current.Parameter == nil || json.Unmarshal([]byte(aws.ToString(current.Parameter.Value)), &oauth.Config) != nil || oauth.Config.Owner.ID != st.Binding.OwnerID {
-					http.Error(w, "Current independent GitHub sign-in configuration is unavailable.", 503)
+					reason := "read_failed"
+					if read == nil {
+						reason = "invalid_or_mismatched"
+					}
+					unavailable("read_current_sign_in_configuration", reason, read, "Current independent GitHub sign-in configuration is unavailable.")
 					return
 				}
 				oauth.Generation = oauth.Config.Generation

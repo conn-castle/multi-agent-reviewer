@@ -481,7 +481,7 @@ func TestUpdateConnectionFailureStatesAreNotSuccess(t *testing.T) {
 			}
 			if test.script != nil {
 				statuses := logRecords(t, logs, "stack_status")
-				if len(statuses) != len(test.script) || statuses[len(statuses)-1]["status"] != string(test.script[len(test.script)-1]) || statuses[0]["stack_id"] != "stack-id" || statuses[0]["level"] != "INFO" {
+				if len(statuses) != len(test.script) || statuses[len(statuses)-1]["status"] != string(test.script[len(test.script)-1]) || statuses[0]["stack_id"] != "stack-id" || statuses[0]["level"] != "DEBUG" {
 					t.Fatalf("stack transitions: %v", statuses)
 				}
 			}

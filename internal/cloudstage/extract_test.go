@@ -158,8 +158,10 @@ func TestFixtureBranchExtractsBeforeSiblingReviewsAndGroupingPublishesOnce(t *te
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) {
 		t.Fatalf("normalize: %+v %v", out, err)
 	}
-	if record := onlyRecord(t, records(), "normalization_completion"); record["level"] != "INFO" || record["committed"] != true || record["outcome"] != "success" {
-		t.Fatalf("normalization_completion=%v", record)
+	for _, record := range records() {
+		if record["msg"] == "normalization_completion" || record["msg"] == "stage_timing" {
+			t.Fatalf("healthy grouping summary: %v", record)
+		}
 	}
 	norm := normalizationManifest(t, store)
 	if norm.Outcome != "success" || norm.Model != "synthesis-model" || norm.NormalizedOutput == nil {
@@ -183,6 +185,33 @@ func TestFixtureBranchExtractsBeforeSiblingReviewsAndGroupingPublishesOnce(t *te
 	}
 	if strings.Contains(string(body), "no other issues were found") {
 		t.Fatalf("context passage was published as a finding: %s", body)
+	}
+}
+
+func TestRecordedReviewerFailureWarnsAndSiblingGroups(t *testing.T) {
+	store, providers := fixtureRun(t, "codex", "claude")
+	records := captureStageLogs(t)
+	reviewBranch(t, store, providers[0], "")
+	reviewBranch(t, store, providers[1], "native_failed")
+	warning := onlyRecord(t, records(), "review_completion")
+	if warning["level"] != "WARN" || warning["reviewer_id"] != providers[1].ReviewerID ||
+		warning["provider_attempt_id"] != providers[1].ProviderAttemptID || warning["run_id"] != fixtureRunID ||
+		!strings.Contains(warning["diagnostic"].(string), "fixture native failure") {
+		t.Fatalf("reviewer failure: %v", warning)
+	}
+	if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusRecorded {
+		t.Fatalf("sibling extraction: %+v %v", out, err)
+	}
+	const bucket = "mar-dev-bucket"
+	if out, err := runStage(t, Normalize, store, NormalizeRequest{
+		RunID: fixtureRunID, Bucket: bucket, NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true,
+	}); err != nil || out.Classification != string(reviewer.Success) {
+		t.Fatalf("grouping: %+v %v", out, err)
+	}
+	for _, row := range records() {
+		if row["level"] == "ERROR" || row["msg"] == "finalization_completed" || row["msg"] == "stage_timing" {
+			t.Fatalf("unexpected record after isolated reviewer failure: %v", row)
+		}
 	}
 }
 
@@ -366,7 +395,7 @@ func TestStageDeadlineIsDistinguishedFromTaskCancellation(t *testing.T) {
 	ctx, cancel := withStageTimeout(context.Background(), time.Nanosecond)
 	defer cancel()
 	<-ctx.Done()
-	logEndedDeadline(ctx)
+	logEndedDeadline(ctx, slog.LevelError)
 	if !strings.Contains(logs.String(), `"deadline":"stage_deadline"`) {
 		t.Fatalf("stage deadline was not identified: %s", logs.String())
 	}

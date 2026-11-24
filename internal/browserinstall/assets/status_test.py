@@ -32,6 +32,7 @@ class Status(unittest.TestCase):
         self.env = patch.dict(os.environ, {"MAR_STATUS_RULE": "MultiAgentReviewerInstallationStatus"})
         self.env.start()
         self.addCleanup(self.env.stop)
+        self.real_vendor = self.mod.vendor
         self.vendor = patch.object(self.mod, "vendor", return_value=(200, {"accepted": True}, {})).start()
         self.addCleanup(patch.stopall)
 
@@ -42,7 +43,7 @@ class Status(unittest.TestCase):
     def assert_delivery_failures(self, output, status, count=1):
         self.assertEqual(start_test.diagnostics(output.getvalue()), [{
             "event": "installation_status_reporter_failed",
-            "level": "ERROR",
+            "level": "WARNING" if status == 429 or status >= 500 else "ERROR",
             "error_type": "RuntimeError",
             "action": "Inspect the status reporter and retained progress; the next scheduled run retries delivery. Installation work is independent.",
             "service_http_status": status,
@@ -106,6 +107,45 @@ class Status(unittest.TestCase):
         self.assertEqual(self.vendor.call_args_list, [self.vendor.call_args_list[0]] * 6)
         self.assertIsNone(self.mod.read("status-delivery"))
         self.assertEqual(self.disabled, [])
+
+    def test_broken_http_response_is_a_temporary_delivery_failure(self):
+        # A malformed status line is the same transport failure vendor already
+        # reports as a temporary 503 for a connection error; it fails this
+        # delivery for the next scheduled run exactly as before.
+        self.state("installing", 7)
+        self.vendor.side_effect = self.mod.http.client.BadStatusLine("PRIVATE_STATUS_LINE")
+        output = io.StringIO()
+        with self.assertRaises(RuntimeError) as exc, patch.object(self.mod.app_log.handlers[0], "stream", output):
+            self.mod.handler({}, None)
+        self.assertEqual(str(exc.exception), "Installation status could not be delivered; inspect the reporter logs. Existing installation work is retained.")
+        self.assert_delivery_failures(output, 503)
+        self.assertNotIn("PRIVATE_STATUS_LINE", output.getvalue())
+        self.assertIsNone(self.mod.read("status-delivery"))
+
+    def test_invalid_response_body_is_an_error_without_an_unsent_status(self):
+        # Through the real vendor decoder: a 200 whose body is not a JSON
+        # object breaks the contract and will not recover on retry.
+        self.state("installing", 7)
+        self.vendor.side_effect = self.real_vendor
+        class Response:
+            code = 200
+            headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, limit): return b"PRIVATE not json"
+        opener = types.SimpleNamespace(open=lambda request, timeout: Response())
+        output = io.StringIO()
+        with patch.object(self.mod.urllib.request, "build_opener", return_value=opener), \
+                self.assertRaises(RuntimeError), patch.object(self.mod.app_log.handlers[0], "stream", output):
+            self.mod.handler({}, None)
+        self.assertEqual(start_test.diagnostics(output.getvalue()), [{
+            "event": "installation_status_reporter_failed",
+            "level": "ERROR",
+            "error_type": "RuntimeError",
+            "action": "Inspect the status reporter and retained progress; the next scheduled run retries delivery. Installation work is independent.",
+            "reason": "response_invalid",
+        }])
+        self.assertIsNone(self.mod.read("status-delivery"))
 
     def test_native_preparation_reports_only_approved_messages(self):
         for message in ("Preparing review tools", "Download interrupted. Retrying automatically."):

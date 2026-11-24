@@ -460,8 +460,8 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if !claudeLogged {
 		t.Fatalf("no claude provider record: %s", logs.String())
 	}
-	if record := logRecord(t, logs, "review_pr_completed"); record["level"] != "INFO" || record["failed"] != false || record["run_id"] != "abcdefghijklmnop" {
-		t.Fatalf("completion record=%v", record)
+	if strings.Contains(logs.String(), `"msg":"review_pr_completed"`) {
+		t.Fatalf("published review wrote an aggregate summary: %s", logs)
 	}
 	if codex.ExtractionStatus != manifests.ExtractionRecorded || claude.ExtractionStatus != manifests.ExtractionSkippedNativeFailure {
 		t.Fatalf("extraction codex=%s claude=%s", codex.ExtractionStatus, claude.ExtractionStatus)

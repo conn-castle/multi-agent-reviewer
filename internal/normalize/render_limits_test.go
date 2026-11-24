@@ -145,14 +145,16 @@ func TestPipelineRecordsCarryRunAndNormalizationAttempt(t *testing.T) {
 		}
 		msg, _ := record["msg"].(string)
 		switch msg {
-		case "normalization_extract_completed", "normalization_group_completed", "normalization_fidelity_warning":
+		case "normalization_extract_completed", "normalization_group_completed":
+			t.Fatalf("redundant pipeline log: %v", record)
+		case "normalization_fidelity_warning":
 			seen[msg] = true
 			if record["run_id"] != "abcdefghijklmnop" || record["normalization_attempt_id"] != "normalattempt001" {
 				t.Fatalf("uncorrelated %s: %v", msg, record)
 			}
 		}
 	}
-	if len(seen) != 3 {
+	if len(seen) != 1 {
 		t.Fatalf("missing pipeline records: %v in %s", seen, logs.String())
 	}
 }

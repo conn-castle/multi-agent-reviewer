@@ -123,11 +123,11 @@ func TestEveryWebhookExitRecordsOneCorrelatedDecision(t *testing.T) {
 
 func TestWebhookIdentityRejectionsHaveDistinctStableCodes(t *testing.T) {
 	for _, tc := range []struct {
-		name, code string
-		mutate     func(*Handler, *events.LambdaFunctionURLRequest)
+		name, code, level string
+		mutate            func(*Handler, *events.LambdaFunctionURLRequest)
 	}{
-		{"installation", "installation_not_configured", func(h *Handler, _ *events.LambdaFunctionURLRequest) { h.InstallationID = 999 }},
-		{"delivery", "delivery_identity_invalid", func(_ *Handler, r *events.LambdaFunctionURLRequest) { delete(r.Headers, "x-github-delivery") }},
+		{"installation", "installation_not_configured", "WARN", func(h *Handler, _ *events.LambdaFunctionURLRequest) { h.InstallationID = 999 }},
+		{"delivery", "delivery_identity_invalid", "INFO", func(_ *Handler, r *events.LambdaFunctionURLRequest) { delete(r.Headers, "x-github-delivery") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -139,14 +139,14 @@ func TestWebhookIdentityRejectionsHaveDistinctStableCodes(t *testing.T) {
 				t.Fatal(err)
 			}
 			decision := lastRecord(t, &logs, "webhook_decision")
-			if decision["code"] != tc.code || decision["decision"] != "rejected" {
+			if decision["code"] != tc.code || decision["decision"] != "rejected" || decision["level"] != tc.level {
 				t.Fatalf("decision = %v", decision)
 			}
 		})
 	}
 }
 
-func TestAcceptedWebhookLogsEveryDependency(t *testing.T) {
+func TestAcceptedWebhookLogsSelectedPhasesAndDecision(t *testing.T) {
 	var logs bytes.Buffer
 	h := testHandler(&fakeStarter{})
 	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
@@ -174,10 +174,13 @@ func TestAcceptedWebhookLogsEveryDependency(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"load_webhook_secret", "reuse_execution_input", "load_settings", "store_execution_input", "start_workflow"} {
-		if starts[name] != 1 || completions[name] != 1 {
-			t.Fatalf("operation %s: starts=%v completions=%v", name, starts, completions)
+	for _, name := range []string{"load_webhook_secret", "store_execution_input", "start_workflow"} {
+		if starts[name] != 1 {
+			t.Fatalf("missing %s phase: %v", name, starts)
 		}
+	}
+	if len(completions) != 0 || len(starts) != 3 || !strings.Contains(logs.String(), `"msg":"webhook_decision"`) {
+		t.Fatalf("unexpected healthy webhook log: %s", &logs)
 	}
 }
 
@@ -271,7 +274,7 @@ func TestInputFailuresNameTheCauseAndDistinguishStorageFromRejection(t *testing.
 					decision = record
 				}
 			}
-			if completion == nil || completion["level"] != "ERROR" || completion["success"] != false || completion["detail"] != tc.detail {
+			if completion != nil {
 				t.Fatalf("operation completion = %v", completion)
 			}
 			if decision == nil || decision["level"] != "ERROR" || decision["decision"] != "failed" || decision["operation"] != tc.operation || decision["detail"] != tc.detail || decision["reason"] != tc.body {
@@ -477,17 +480,17 @@ func TestRejectionDecisionsNameTheFailedCheck(t *testing.T) {
 	}
 	valid := event("open", 79, 42)
 	for _, tc := range []struct {
-		name, code, reason, state string
-		status                    int
-		request                   events.LambdaFunctionURLRequest
+		name, code, reason, state, level string
+		status                           int
+		request                          events.LambdaFunctionURLRequest
 	}{
-		{"missing signature", "signature_missing", "invalid signature", "", 401, signedBody(valid, "")},
-		{"missing prefix", "signature_prefix_missing", "invalid signature", "", 401, signedBody(valid, strings.TrimPrefix(signature(valid), "sha256="))},
-		{"not hex", "signature_not_hex", "invalid signature", "", 401, signedBody(valid, "sha256=zz")},
-		{"mismatch", "signature_mismatch", "invalid signature", "", 401, signedBody(valid, signature(valid+" "))},
-		{"not open", "pull_request_not_open", "invalid pull request", "merged", 400, signedBody(event("merged", 79, 42), signature(event("merged", 79, 42)))},
-		{"pull number", "pull_number_invalid", "invalid pull request", "", 400, signedBody(event("open", 0, 42), signature(event("open", 0, 42)))},
-		{"repository id", "repository_id_invalid", "invalid pull request", "", 400, signedBody(event("open", 79, 0), signature(event("open", 79, 0)))},
+		{"missing signature", "signature_missing", "invalid signature", "", "WARN", 401, signedBody(valid, "")},
+		{"missing prefix", "signature_prefix_missing", "invalid signature", "", "WARN", 401, signedBody(valid, strings.TrimPrefix(signature(valid), "sha256="))},
+		{"not hex", "signature_not_hex", "invalid signature", "", "WARN", 401, signedBody(valid, "sha256=zz")},
+		{"mismatch", "signature_mismatch", "invalid signature", "", "WARN", 401, signedBody(valid, signature(valid+" "))},
+		{"not open", "pull_request_not_open", "invalid pull request", "merged", "INFO", 400, signedBody(event("merged", 79, 42), signature(event("merged", 79, 42)))},
+		{"pull number", "pull_number_invalid", "invalid pull request", "", "INFO", 400, signedBody(event("open", 0, 42), signature(event("open", 0, 42)))},
+		{"repository id", "repository_id_invalid", "invalid pull request", "", "INFO", 400, signedBody(event("open", 79, 0), signature(event("open", 79, 0)))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -498,7 +501,7 @@ func TestRejectionDecisionsNameTheFailedCheck(t *testing.T) {
 				t.Fatalf("response=%+v err=%v", out, err)
 			}
 			decision := lastRecord(t, &logs, "webhook_decision")
-			if decision["level"] != "WARN" || decision["decision"] != "rejected" || decision["reason"] != tc.reason || decision["code"] != tc.code {
+			if decision["level"] != tc.level || decision["decision"] != "rejected" || decision["reason"] != tc.reason || decision["code"] != tc.code {
 				t.Fatalf("decision = %v", decision)
 			}
 			if state, ok := decision["pull_request_state"]; (tc.state != "") != ok || (ok && state != tc.state) {
@@ -585,7 +588,11 @@ func TestUnscreenedServiceErrorCodeIsNotLogged(t *testing.T) {
 	var logs bytes.Buffer
 	starter := &fakeStarter{err: &smithy.GenericAPIError{Code: "bad code\n<x>", Message: "raw-service-text"}}
 	h := testHandler(starter)
-	h.Logger = logctx.New(&logs, "webhook")
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	old := slog.Default()
+	logctx.Start(&logs, "webhook")
+	t.Cleanup(func() { slog.SetDefault(old) })
+	h.Logger = slog.Default()
 	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
 	if err != nil || out.StatusCode != 503 {
 		t.Fatalf("response=%+v err=%v", out, err)
@@ -776,9 +783,8 @@ func TestDecisionLogsExecutionARNIncludingRedelivery(t *testing.T) {
 			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision["execution_arn"] != "arn:execution" {
 				t.Fatalf("decision = %v", decision)
 			}
-			completion := lastRecord(t, logs, "webhook_operation_completed")
-			if completion["operation"] != "start_workflow" || completion["success"] != (tc.status != 503) {
-				t.Fatalf("start completion = %v", completion)
+			if strings.Contains(logs.String(), `"msg":"webhook_operation_completed"`) {
+				t.Fatalf("default stream repeated the decision: %s", logs)
 			}
 		})
 	}

@@ -217,7 +217,6 @@ func run(ctx context.Context, opts Options, buildImages func(context.Context, st
 func logRunCompleted(ctx context.Context, agg Result, failedProviders []string, comparisonWritten bool, firstErr error) {
 	attrs := []any{"run_dir", agg.RunDir, "failed", agg.Failed, "failed_providers", failedProviders, "comparison_written", comparisonWritten}
 	if !agg.Failed {
-		slog.InfoContext(ctx, "demo_native_completed", attrs...)
 		return
 	}
 	attrs = append(attrs, "detail", reviewer.FailureMessage(firstErr))
@@ -409,13 +408,12 @@ func logProviderCompleted(ctx context.Context, result providerResult, class revi
 		attrs = append(attrs, "expected_timeout", true)
 	}
 	if result.Err == nil {
-		slog.InfoContext(ctx, "demo_native_provider_completed", attrs...)
 		return
 	}
 	attrs = append(attrs, "phase", result.Manifest.FailurePhase, "detail", reviewer.FailureMessage(result.Err))
 	level := slog.LevelWarn
 	if expectTimeout && (class == reviewer.TimedOut || class == reviewer.Cancelled) {
-		level = slog.LevelInfo
+		level = slog.LevelDebug
 	}
 	if result.Manifest.NativeExitCode != nil {
 		attrs = append(attrs, "exit_code", *result.Manifest.NativeExitCode)

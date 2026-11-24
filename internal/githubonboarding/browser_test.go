@@ -249,7 +249,8 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			old := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "githubonboarding"))
+			t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+			logctx.Start(&logs, "githubonboarding")
 			defer slog.SetDefault(old)
 			// Saving credentials isn't finished: the status page reports it.
 			if w := icon("GET", true); !toStatus(w) {
@@ -344,7 +345,8 @@ func TestBrowserSetupClaimUsesOneExpirationSnapshot(t *testing.T) {
 func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	var logs bytes.Buffer
 	old := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "githubonboarding"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, "githubonboarding")
 	defer slog.SetDefault(old)
 	now := time.Now()
 	token := strings.Repeat("s", 43)
@@ -501,11 +503,11 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	expiredLogged := false
 	for _, record := range logRecords(t, &logs, "browser_setup_failed") {
 		if record["reason"] == "request_expired" {
-			expiredLogged = record["level"] == "ERROR"
+			expiredLogged = record["level"] == "INFO"
 		}
 	}
 	if !expiredLogged {
-		t.Fatal("An expired GitHub setup request was not logged as an error")
+		t.Fatal("An expired GitHub setup request was not logged as a decision")
 	}
 	p.values[path(state, "request")] = string(raw)
 	// App creation already in progress may still finish, so it keeps checking,

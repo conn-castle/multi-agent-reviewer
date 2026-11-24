@@ -102,12 +102,8 @@ func TestExpiredDiagnosticBudgetSkipsCompletionUpload(t *testing.T) {
 		t.Fatalf("expired runtime still attempted storage: writes=%d err=%v", store.completed, err)
 	}
 	lines := logctxtest.Lines(t, logs.Bytes())
-	if len(lines) != 2 || lines[0]["msg"] != "stage_timing_storage_failed" || lines[0]["reason"] != "diagnostic_budget_exhausted" || lines[0]["error_type"] != "telemetry.diagnosticBudgetExhausted" {
+	if len(lines) != 1 || lines[0]["msg"] != "stage_timing_storage_failed" || lines[0]["reason"] != "diagnostic_budget_exhausted" || lines[0]["error_type"] != "telemetry.diagnosticBudgetExhausted" {
 		t.Fatalf("exhausted host budget was not named: %s", logs.String())
-	}
-	event, _ := lines[1]["event"].(map[string]any)
-	if lines[1]["msg"] != "stage_timing" || lines[1]["level"] != "INFO" || lines[1]["prefix"] != lines[0]["prefix"] || event["name"] != "stage" || event["phase"] != "completed" {
-		t.Fatalf("missing completion fallback: %s", logs.String())
 	}
 }
 

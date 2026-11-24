@@ -90,11 +90,7 @@ func TestLimitWithoutCheckpointSaysNoneExists(t *testing.T) {
 
 func checkLimitCompletion(t *testing.T, logs *bytes.Buffer, run string) {
 	t.Helper()
-	line := oneRecord(t, logs, "review_report_completed")
-	if line["level"] != "INFO" || line["run_id"] != run || line["status"] != "completed" || line["conclusion"] != "skipped" ||
-		line["reason"] != "review_limit_reached" || strings.Contains(logs.String(), `"msg":"review_limit_reported"`) {
-		t.Fatalf("capped report completion=%v", line)
-	}
+	oneRecord(t, logs, "github_check_receipt")
 }
 
 // Missing or corrupt cap evidence fails the report instead of guessing a head

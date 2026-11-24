@@ -18,7 +18,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type snapshotDeniedStore struct{ *memStore }
@@ -107,7 +106,7 @@ func TestReviewCompletionLogsRecordedFailureAndIncompleteEvidence(t *testing.T) 
 				if err := json.Unmarshal(logctxtest.Without(t, logs.Bytes(), "work_phase"), &record); err != nil {
 					t.Fatalf("missing single structured completion: %v %s", err, logs.String())
 				}
-				for key, want := range map[string]string{"msg": "review_completion", "run_id": req.RunID, "provider": provider, "reviewer_id": req.ReviewerID, "provider_attempt_id": req.ProviderAttemptID, "classification": wantClass, "evidence_status": wantEvidence, "level": "ERROR"} {
+				for key, want := range map[string]string{"msg": "review_completion", "run_id": req.RunID, "provider": provider, "reviewer_id": req.ReviewerID, "provider_attempt_id": req.ProviderAttemptID, "classification": wantClass, "evidence_status": wantEvidence, "level": map[string]string{"incomplete": "ERROR", "not_started": "WARN", "complete": "WARN"}[wantEvidence]} {
 					if record[key] != want {
 						t.Fatalf("%s=%v want %s", key, record[key], want)
 					}
@@ -126,7 +125,7 @@ func TestReviewCompletionLogsRecordedFailureAndIncompleteEvidence(t *testing.T) 
 	}
 }
 
-func TestReviewStartupFailureHasCorrelatedTiming(t *testing.T) {
+func TestReviewStartupFailureHasCorrelatedCause(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
@@ -136,21 +135,6 @@ func TestReviewStartupFailureHasCorrelatedTiming(t *testing.T) {
 	out, err := Review(context.Background(), raw, Host{Store: &memStore{objects: map[string][]byte{}}})
 	if err == nil || !out.DiagnosticsIncomplete {
 		t.Fatalf("lost startup failure: %+v %v", out, err)
-	}
-	var found bool
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var record struct {
-			Event telemetry.Event `json:"event"`
-		}
-		if json.Unmarshal(line, &record) == nil && record.Event.Name == "initialize_durable_timing" && record.Event.Phase == "completed" {
-			if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != "review" || record.Event.Outcome != "failed" || record.Event.Provider != "codex" || record.Event.ReviewerID != "reviewer-one" || record.Event.AttemptID != "providerattempt1" {
-				t.Fatalf("uncorrelated timing: %+v", record.Event)
-			}
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("missing startup phase: %s", logs.String())
 	}
 	// The uncommitted startup failure names its branch and the specific cause.
 	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "stage_failure")
@@ -222,6 +206,25 @@ func (r credentialLossRunner) Run(_ context.Context, spec reviewer.ProcessSpec) 
 	return reviewer.ProcessResult{ExitCode: 2}, nil
 }
 
+// A successful native process that replaced its shared credential link fails
+// the attempt at auth-source. The attempt is committed, but authentication
+// storage needs a person, so review_completion is an Error.
+func TestReviewCompletionPrimaryCredentialFailureIsAnError(t *testing.T) {
+	records := captureStageLogs(t)
+	req := ReviewRequest{RunID: "abcdefghijklmnop", Bucket: "test-bucket", Provider: reviewer.Codex, ProviderAttemptID: "providerattempt1"}
+	start := time.Now().UTC()
+	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
+	runErr := &reviewer.Error{Provider: req.Provider, Phase: "auth-source", Classification: reviewer.LaunchFailed, Message: "native credential writer replaced the shared credential link; authentication storage requires attention"}
+	store := &memStore{objects: map[string][]byte{}}
+	if out, err := commitReview(context.Background(), Host{}.defaults(), store, req, start, &manifest, runErr, nil); err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.LaunchFailed) {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	record := onlyRecord(t, records(), "review_completion")
+	if record["level"] != "ERROR" || record["committed"] != true || record["classification"] != "launch_failed" || record["phase"] != "auth-source" {
+		t.Fatalf("record=%v", record)
+	}
+}
+
 // A shared-credential failure joined behind a native failure reaches both the
 // committed manifest and review_completion; the native failure stays primary.
 func TestReviewCompletionKeepsCredentialFailureBehindNativeFailure(t *testing.T) {
@@ -289,7 +292,7 @@ func TestReviewCompletionLogsFailureReasonAndInvocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := onlyRecord(t, records(), "review_completion")
-	for key, want := range map[string]any{"level": "ERROR", "reason": "renderer_stall", "invocation": float64(2), "signal": "SIGKILL", "phase": "print"} {
+	for key, want := range map[string]any{"level": "WARN", "reason": "renderer_stall", "invocation": float64(2), "signal": "SIGKILL", "phase": "print"} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 		}

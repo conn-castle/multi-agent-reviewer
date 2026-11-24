@@ -507,7 +507,7 @@ func captureAuthLogs(t *testing.T) func() []map[string]any {
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "cloudstage"))
+	logctx.Start(&logs, "cloudstage")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return func() []map[string]any {
 		var records []map[string]any

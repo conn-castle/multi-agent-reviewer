@@ -382,7 +382,8 @@ esac
 
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "demo"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, "demo")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	result, err := run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),
@@ -499,7 +500,8 @@ esac
 
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "demo"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, "demo")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	result, err := run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),
@@ -524,12 +526,10 @@ esac
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// The expected timeout of the short-timeout provider is not a run failure,
-	// and its own record is not a warning either.
-	if record := demoRecord(t, &logs, "demo_native_completed"); record["level"] != "INFO" || record["run_id"] != result.RunID || record["failed"] != false || fmt.Sprint(record["failed_providers"]) != "[]" {
-		t.Fatalf("record=%v", record)
+	if strings.Contains(logs.String(), `"msg":"demo_native_completed"`) {
+		t.Fatalf("successful demo wrote a completion summary: %s", &logs)
 	}
-	if record := demoRecord(t, &logs, "demo_native_provider_completed"); record["level"] != "INFO" || record["provider"] != reviewer.Codex ||
+	if record := demoRecord(t, &logs, "demo_native_provider_completed"); record["level"] != "DEBUG" || record["provider"] != reviewer.Codex ||
 		record["expected_timeout"] != true || record["classification"] != string(reviewer.Cancelled) {
 		t.Fatalf("provider record=%v", record)
 	}

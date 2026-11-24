@@ -65,7 +65,7 @@ func (r Reporter) normalizationRetry(ctx context.Context, req cloudstage.Prepare
 		retry = retry && aggregateInputMatches(req, request.StoredInputPath, request.StoredInput, request.Providers, probe.Fixture)
 	}
 	if retry {
-		slog.WarnContext(ctx, "normalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
+		slog.DebugContext(ctx, "normalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
 	}
 	*result = Result{RunID: req.RunID, NormalizationRetry: &retry}
 	return nil
@@ -84,7 +84,7 @@ func (r Reporter) finalizationRetry(ctx context.Context, req cloudstage.PrepareR
 		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.NormalizationAttemptID == req.NormalizationAttemptID && request.Fixture == probe.Fixture && request.SkipGitHub == probe.SkipGitHub && request.Recovery == nil && aggregateInputMatches(req, request.StoredInputPath, request.StoredInput, request.Providers, probe.Fixture)
 	}
 	if retry {
-		slog.WarnContext(ctx, "finalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
+		slog.DebugContext(ctx, "finalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
 	}
 	*result = Result{RunID: req.RunID, FinalizationRetry: &retry}
 	return nil
@@ -196,7 +196,7 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 			ClusterARN: probe.ClusterARN, TaskDefinitionARN: probe.TaskDefinitionARN, Image: probe.Image,
 		})
 		if retry {
-			slog.WarnContext(ctx, "extraction_prestart_pull_retry", "run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider, "provider_attempt_id", branch.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(report.TaskFailure.Cause))
+			slog.DebugContext(ctx, "extraction_prestart_pull_retry", "run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider, "provider_attempt_id", branch.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(report.TaskFailure.Cause))
 		}
 		*result = Result{RunID: req.RunID, ExtractionRetry: &retry}
 		return nil
@@ -242,9 +242,15 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 		slog.ErrorContext(ctx, "review_extraction_branch", attrs...)
 		return recordErr
 	}
-	level := slog.LevelInfo
-	if state.status == manifests.ExtractionFailed {
-		level = slog.LevelError
+	level := slog.LevelDebug
+	switch state.status {
+	case manifests.ExtractionFailed:
+		level = slog.LevelWarn
+	case manifests.ExtractionSkippedNativeFailure:
+		level = slog.LevelInfo
+	}
+	if state.manifest != nil && state.manifest.Failure != "" {
+		attrs = append(attrs, "failure", state.manifest.Failure)
 	}
 	slog.Log(ctx, level, "review_extraction_branch", attrs...)
 	*result = Result{RunID: req.RunID, Branch: &BranchResult{ReviewerID: report.ReviewerID, Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID, Reconciliation: ReconciliationRecorded, Extraction: state.status}}

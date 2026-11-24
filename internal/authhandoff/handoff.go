@@ -83,7 +83,12 @@ func (h *Handoff) Progress(ctx context.Context, event string, attrs ...any) {
 	base := []any{"provider", h.binding.Provider,
 		"attempt_id", h.binding.AttemptID, "event", event,
 		"time_unix_ms", time.Now().UnixMilli(), "elapsed_ms", time.Since(h.started).Milliseconds()}
-	slog.InfoContext(ctx, "provider_auth_progress", append(base, attrs...)...)
+	level := slog.LevelInfo
+	switch event {
+	case "native_started", "native_exited", "native_wait_timed_out_or_cancelled", "native_credentials_observed", "native_result_rejected", "native_success_observed", "native_code_prompt_observed", "native_success_heading_observed", "native_token_prefix_observed", "native_error_screen_observed":
+		level = slog.LevelDebug
+	}
+	slog.Log(ctx, level, "provider_auth_progress", append(base, attrs...)...)
 }
 
 // PublishConnected follows native success and durable credential persistence.

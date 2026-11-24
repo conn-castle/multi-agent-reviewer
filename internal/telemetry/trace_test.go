@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -26,17 +25,6 @@ type sqlFailure struct{}
 
 func (sqlFailure) Error() string    { return "PRIVATE_DATABASE_DETAIL" }
 func (sqlFailure) SQLState() string { return "23505" }
-func TestDatabaseTimingRetainsCodeNotServerDetail(t *testing.T) {
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(prior)
-	Start(Local(context.Background(), "finalize", "run"), "database_history_write")(sqlFailure{})
-	if !strings.Contains(logs.String(), `"error_code":"23505"`) || strings.Contains(logs.String(), "PRIVATE_DATABASE_DETAIL") {
-		t.Fatal("missing SQLSTATE or unsafe detail")
-	}
-}
-
 func TestStartupAndStorageFailureRemainObservable(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	var logs bytes.Buffer
@@ -60,56 +48,11 @@ func TestStartupAndStorageFailureRemainObservable(t *testing.T) {
 	if strings.Contains(got, "PRIVATE_TOKEN") || strings.Contains(got, "secret-bearing") {
 		t.Fatal("unsafe logs")
 	}
-	completed := map[string]Event{}
-	var messages, boundaries []string
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var record struct {
-			Message  string `json:"msg"`
-			Event    Event  `json:"event"`
-			Prefix   string `json:"prefix"`
-			Sequence *int   `json:"sequence"`
-		}
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatal(err)
-		}
-		if record.Message != "stage_timing" {
-			if record.Message == "stage_timing_storage_failed" {
-				messages = append(messages, record.Message)
-			}
-			continue
-		}
-		messages = append(messages, record.Message)
-		boundaries = append(boundaries, record.Event.Name+"/"+record.Event.Phase)
-		if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != "prepare" {
-			t.Fatalf("missing identity: %s", line)
-		}
-		if record.Event.Name == "decode_request" {
-			if record.Sequence != nil {
-				t.Fatalf("local timing line carries a durable sequence: %s", line)
-			}
-		} else if record.Prefix != trace.prefix || record.Sequence == nil || *record.Sequence != len(boundaries)-2 {
-			t.Fatalf("wrong fallback prefix or sequence: %s", line)
-		}
-		if record.Event.Phase == "completed" {
-			completed[record.Event.Name] = record.Event
-		}
-	}
-	if got := strings.Join(messages, ","); got != "stage_timing,stage_timing,stage_timing_storage_failed,stage_timing,stage_timing,stage_timing,stage_timing,stage_timing" {
-		t.Fatalf("wrong storage Error and timing log order: %s", got)
-	}
-	if got := strings.Join(boundaries, ","); got != "decode_request/started,decode_request/completed,acquire_github_credentials/started,acquire_github_credentials/completed,load_execution_input/started,load_execution_input/completed,stage/completed" {
-		t.Fatalf("wrong local and fallback boundaries: %s", got)
-	}
-	for name, outcome := range map[string]string{"decode_request": "success", "acquire_github_credentials": "failed", "load_execution_input": "success"} {
-		if e, ok := completed[name]; !ok || e.Outcome != outcome || e.DurationMS == nil {
-			t.Fatalf("missing %s evidence: %+v", name, completed)
-		}
-	}
-	if e := completed["acquire_github_credentials"]; e.ErrorType != "*errors.errorString" || e.Message != "" {
-		t.Fatalf("wrong fallback cause: %+v", e)
-	}
-	if len(store.puts) != 1 || store.puts[0].key != trace.prefix+"/0001.json" || len(store.reads) != 0 {
-		t.Fatalf("unexpected storage calls: %+v, %v", store.puts, store.reads)
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 1 || lines[0]["msg"] != "stage_timing_storage_failed" ||
+		lines[0]["level"] != "ERROR" || lines[0]["operation"] != "acquire_github_credentials" ||
+		lines[0]["run_id"] != "abcdefghijklmnop" || lines[0]["sequence"] != float64(1) {
+		t.Fatalf("timing storage diagnostics: %s", &logs)
 	}
 }
 
@@ -296,28 +239,11 @@ func TestDurableTimingLogsOnlyUnstoredBoundaries(t *testing.T) {
 				}
 				return
 			}
-			if len(timing) != 3 || timing[0]["msg"] != "stage_timing_storage_failed" || timing[0]["level"] != "ERROR" || timing[0]["sequence"] != float64(2) || timing[0]["prefix"] != trace.prefix || timing[0]["run_id"] != "abcdefghijklmnop" {
+			if len(timing) != 1 || timing[0]["msg"] != "stage_timing_storage_failed" || timing[0]["level"] != "ERROR" || timing[0]["sequence"] != float64(2) || timing[0]["prefix"] != trace.prefix || timing[0]["run_id"] != "abcdefghijklmnop" {
 				t.Fatalf("want the completion storage Error first: %v", timing)
 			}
-			for i, line := range timing[1:] {
-				if line["msg"] != "stage_timing" || line["level"] != "INFO" || line["prefix"] != trace.prefix || line["run_id"] != "abcdefghijklmnop" || line["sequence"] != float64(i+2) {
-					t.Fatalf("wrong fallback envelope: %v", line)
-				}
-			}
-			// The fallback for the failed upload names the object key it attempted.
-			if seq, _ := timing[1]["sequence"].(float64); fmt.Sprintf("%s/%04d.json", timing[1]["prefix"], int(seq)) != store.puts[1].key {
-				t.Fatalf("fallback cannot be matched to its attempted object: %v vs %s", timing[1], store.puts[1].key)
-			}
-			var attempted map[string]any
-			if err := json.Unmarshal(store.puts[1].body, &attempted); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(timing[1]["event"], attempted) {
-				t.Fatalf("fallback changed the attempted event: %v vs %v", timing[1]["event"], attempted)
-			}
-			finish, _ := timing[2]["event"].(map[string]any)
-			if finish["name"] != "stage" || finish["phase"] != "completed" || strings.Contains(logs.String(), "PRIVATE_STORAGE_DETAIL") {
-				t.Fatalf("missing or unsafe fallback: %s", logs.String())
+			if timing[0]["operation"] != "dependency" || strings.Contains(logs.String(), "PRIVATE_STORAGE_DETAIL") {
+				t.Fatalf("missing or unsafe storage failure: %s", logs.String())
 			}
 		})
 	}
@@ -344,30 +270,29 @@ func TestTraceMeasuresOperationAndDoesNotStoreErrorPayload(t *testing.T) {
 }
 
 func TestFailureTimingRetainsAuthoredMessageOnly(t *testing.T) {
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(prior)
-	ctx := Local(context.Background(), "prepare", "abcdefghijklmnop")
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	store := &observedTimingStore{}
+	ctx, _, err := With(Local(t.Context(), "prepare", "abcdefghijklmnop"), store, "bucket", "run/preparation")
+	if err != nil {
+		t.Fatal(err)
+	}
 	Start(ctx, "prepare_snapshot")(failure.Wrap("git submodules are not supported", errors.New("PRIVATE_GIT_OUTPUT")))
 	Start(ctx, "upload_snapshot")(errors.New("PRIVATE_UNAUTHORED_DETAIL"))
 	messages := map[string]string{}
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var record struct {
-			Event Event `json:"event"`
-		}
-		if err := json.Unmarshal(line, &record); err != nil {
+	for _, put := range store.puts {
+		var event Event
+		if err := json.Unmarshal(put.body, &event); err != nil {
 			t.Fatal(err)
 		}
-		if record.Event.Phase == "completed" {
-			messages[record.Event.Name] = record.Event.Message
+		if event.Phase == "completed" {
+			messages[event.Name] = event.Message
+		}
+		if bytes.Contains(put.body, []byte("PRIVATE_")) {
+			t.Fatalf("retained unauthored text: %s", put.body)
 		}
 	}
-	if messages["prepare_snapshot"] != "git submodules are not supported" || messages["upload_snapshot"] != "" {
+	if len(messages) != 2 || messages["prepare_snapshot"] != "git submodules are not supported" || messages["upload_snapshot"] != "" {
 		t.Fatalf("messages=%v", messages)
-	}
-	if strings.Contains(logs.String(), "PRIVATE_") {
-		t.Fatalf("retained unauthored text: %s", logs.String())
 	}
 }
 
@@ -448,8 +373,8 @@ func TestTimingStorageFailuresCarryStageCorrelation(t *testing.T) {
 			}
 		}
 	}
-	// Only the first failure is uploaded and reported; later events log only.
-	if counts["service_failure"] != 1 || counts["stage_timing_storage_failed"] != 1 {
+	// Only the first storage failure is reported.
+	if counts["service_failure"] != 0 || counts["stage_timing_storage_failed"] != 1 {
 		t.Fatalf("records = %v: %s", counts, logs.String())
 	}
 }

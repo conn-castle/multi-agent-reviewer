@@ -434,6 +434,43 @@ func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 	}
 }
 
+func TestExtractionFailureLogNamesBranchAndTask(t *testing.T) {
+	logs := captureLogs(t)
+	objects := &queuedReportStore{objectStub{bodies: map[string][]byte{}}}
+	input := strings.Replace(reportInput(t), `"provider":"codex"`, `"reviewer_id":"codex-security","provider":"codex"`, 1)
+	handler, err := testOperationHandler("extraction", env(map[string]string{
+		"MAR_BUCKET": testBucket, "MAR_EXECUTION_PREFIX": githubEnv["MAR_EXECUTION_PREFIX"],
+	}), awsClients{S3: objects, SFN: executionStub{input: input}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := handler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))
+	arn := githubEnv["MAR_EXECUTION_PREFIX"] + "run"
+	event := reviewstatus.Event{ExecutionARN: arn, Extraction: &reviewstatus.ExtractionReport{
+		ReviewerID: "codex-security", Provider: "codex", ProviderAttemptID: "codexattempt0001",
+		TaskFailure: &reviewstatus.TaskFailure{Error: "States.TaskFailed", Cause: fmt.Sprintf(`{"TaskArn":%q,"Detail":"PRIVATE_CAUSE_TEXT"}`, logbudget.TaskARN)},
+	}}
+	if _, err := logctxtest.Invoke(t, context.Background(), invocation("extraction", report, aws.Config{}, ""), event); err == nil {
+		t.Fatal("extraction status unexpectedly succeeded")
+	}
+	var got []map[string]any
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
+		if record["level"] == "ERROR" {
+			got = append(got, record)
+		}
+	}
+	branch := records(t, logs, "review_extraction_branch")
+	update := records(t, logs, "review_status_update_failed")
+	if len(got) != 2 || len(branch) != 1 || len(update) != 1 || branch[0]["level"] != "ERROR" || branch[0]["derivation_failed"] != true ||
+		branch[0]["run_id"] != "testrun000000001" || branch[0]["reviewer_id"] != "codex-security" || branch[0]["provider"] != "codex" ||
+		branch[0]["provider_attempt_id"] != "codexattempt0001" || branch[0]["task_arn"] != logbudget.TaskARN ||
+		branch[0]["task_failure"] != true || branch[0]["failure_recorded"] == nil ||
+		update[0]["execution_arn"] != arn || update[0]["failure"] != "extraction s3-download: artifact_transfer_failed: run manifest could not be verified" ||
+		strings.Contains(logs.String(), "PRIVATE_CAUSE_TEXT") {
+		t.Fatalf("unusable extraction failure records: %s", logs)
+	}
+}
+
 func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
 	logs := captureLogs(t)
 	err := githubcli.HTTPFailure("POST", "repos/acme/widget/check-runs", 503,
@@ -628,7 +665,7 @@ func TestJoinedReportFailureNamesOnePrimaryFailure(t *testing.T) {
 	if len(got) != 1 || got[0]["classification"] != "invalid_output" || got[0]["failure"] != primary {
 		t.Fatalf("records = %v", got)
 	}
-	if completed := records(t, logs, "review_report_completed"); len(completed) != 1 || completed[0]["failure"] != primary {
+	if completed := records(t, logs, "review_report_completed"); len(completed) != 0 {
 		t.Fatalf("completion records = %v", completed)
 	}
 	secondary, _ := got[0]["secondary_failures"].([]any)
@@ -978,7 +1015,7 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	for delivery, c := range []struct {
 		unit logbudget.Unit
 		want []string
-	}{{logbudget.TaskKilled, []string{"task_killed"}}, {logbudget.KillReplay, []string{"artifact_upload_reconciled", "task_killed"}}} {
+	}{{logbudget.TaskKilled, []string{"task_killed"}}, {logbudget.KillReplay, []string{"task_killed"}}} {
 		logs.Reset()
 		response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
 		if err != nil || string(response) != "null" || store.key != taskproof.Key(detail["taskArn"].(string)) || store.body == "" || store.conflicts != delivery {

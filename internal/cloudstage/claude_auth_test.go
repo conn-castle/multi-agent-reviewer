@@ -39,7 +39,8 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			previous := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "auth").With(logctx.TaskARN, logbudget.TaskARN))
+			t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+			logctx.Start(&logs, "auth", logctx.TaskARN, logbudget.TaskARN)
 			defer slog.SetDefault(previous)
 			root := t.TempDir()
 			path := filepath.Join(root, "claude")

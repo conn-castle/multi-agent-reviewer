@@ -191,7 +191,7 @@ func catalogStatus(provider string, cached modelcatalog.Catalog, now time.Time) 
 func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalogView, error) {
 	images, err := c.Images(ctx)
 	if err != nil {
-		slog.ErrorContext(ctx, "model_catalog_request_failed", "reason", "catalog_unavailable", logctx.CauseOf(err).Attr())
+		slog.WarnContext(ctx, "model_catalog_request_failed", "reason", "catalog_unavailable", logctx.CauseOf(err).Attr())
 		var views []catalogView
 		for _, p := range reviewsettings.Providers {
 			cached, readErr := c.Store.Load(ctx, p)

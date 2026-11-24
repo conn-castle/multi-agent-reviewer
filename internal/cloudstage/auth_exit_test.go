@@ -62,7 +62,7 @@ func assertNativeExit(t *testing.T, records func() []map[string]any, provider st
 		t.Fatalf("exit_code=%v signal=%q", classified.ExitCode, classified.Signal)
 	}
 	exited := authEvent(records(), "native_exited")
-	if exited == nil || exited["level"] != "INFO" || exited["provider"] != provider {
+	if exited == nil || exited["level"] != "DEBUG" || exited["provider"] != provider {
 		t.Fatalf("native_exited=%v", exited)
 	}
 	if signal != "" && exited["signal"] != signal {
@@ -85,6 +85,7 @@ func assertNativeExit(t *testing.T, records func() []map[string]any, provider st
 }
 
 func TestDeviceLoginExitKeepsExitCodeOrSignal(t *testing.T) {
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, provider := range []string{reviewer.Codex, reviewer.Grok} {
 		for _, tc := range nativeExitCases {
 			t.Run(provider+" "+tc.name, func(t *testing.T) {
@@ -99,6 +100,7 @@ func TestDeviceLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 }
 
 func TestAntigravityLoginExitKeepsExitCodeOrSignal(t *testing.T) {
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, tc := range nativeExitCases {
 		t.Run(tc.name, func(t *testing.T) {
 			records := captureAuthLogs(t)
@@ -112,6 +114,7 @@ func TestAntigravityLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 }
 
 func TestClaudeLoginExitKeepsExitCodeOrSignal(t *testing.T) {
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, tc := range nativeExitCases {
 		t.Run(tc.name, func(t *testing.T) {
 			records := captureAuthLogs(t)
@@ -130,6 +133,7 @@ func TestClaudeLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 // A sign-in that exits cleanly before any code was submitted is its own
 // failure, distinct from a crash or a rejected code.
 func TestClaudeLoginCleanExitBeforeSubmissionIsNamed(t *testing.T) {
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	records := captureAuthLogs(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

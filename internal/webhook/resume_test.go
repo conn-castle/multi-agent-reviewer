@@ -54,17 +54,17 @@ func TestSignedCheckActionsNeverStartFreshReview(t *testing.T) {
 func TestCheckActionExitsHaveNoReviewSideEffects(t *testing.T) {
 	valid := `{"action":"requested_action","requested_action":{"identifier":"resume_review"},"sender":{"id":77},"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"check_run":{"id":88,"external_id":"` + reviewstatus.CheckExternalID("abcdefghijklmnop", 2) + `","head_sha":"` + strings.Repeat("a", 40) + `","app":{"id":9}}}`
 	for _, tc := range []struct {
-		name, body, decision, reason string
-		status, resumes              int
-		installation                 int64
-		noResume                     bool
-		resumeErr                    error
+		name, body, decision, reason, level string
+		status, resumes                     int
+		installation                        int64
+		noResume                            bool
+		resumeErr                           error
 	}{
-		{"invalid JSON", "{", "rejected", "invalid Check action", 400, 0, 123, false, nil},
-		{"ignored action", strings.Replace(valid, `"action":"requested_action"`, `"action":"completed"`, 1), "ignored", "Check action ignored", 200, 0, 123, false, nil},
-		{"installation mismatch", valid, "rejected", "installation not configured", 403, 0, 321, false, nil},
-		{"no resume queue", valid, "failed", "review recovery is unavailable", 503, 0, 123, true, nil},
-		{"resume failure", valid, "failed", "resume request could not be queued; redeliver from GitHub", 503, 1, 123, false, errors.New("queue unavailable")},
+		{"invalid JSON", "{", "rejected", "invalid Check action", "INFO", 400, 0, 123, false, nil},
+		{"ignored action", strings.Replace(valid, `"action":"requested_action"`, `"action":"completed"`, 1), "ignored", "Check action ignored", "INFO", 200, 0, 123, false, nil},
+		{"installation mismatch", valid, "rejected", "installation not configured", "WARN", 403, 0, 321, false, nil},
+		{"no resume queue", valid, "failed", "review recovery is unavailable", "ERROR", 503, 0, 123, true, nil},
+		{"resume failure", valid, "failed", "resume request could not be queued; redeliver from GitHub", "ERROR", 503, 1, 123, false, errors.New("queue unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := productionLogs(t)
@@ -83,8 +83,11 @@ func TestCheckActionExitsHaveNoReviewSideEffects(t *testing.T) {
 				t.Fatalf("response=%+v err=%v resumes=%d starts=%d puts=%d objects=%d", out, err, resumes, len(starter.calls), store.puts, len(store.objects))
 			}
 			decision := lastRecord(t, logs, "webhook_decision")
-			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision["event"] != "check_run" || decision["authenticated"] != true {
+			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision["event"] != "check_run" || decision["authenticated"] != true || decision["level"] != tc.level {
 				t.Fatalf("decision = %v", decision)
+			}
+			if tc.level == "WARN" && decision["code"] != "installation_not_configured" {
+				t.Fatalf("installation refusal code = %v", decision)
 			}
 			if tc.resumeErr != nil && decision["error_type"] != fmt.Sprintf("%T", tc.resumeErr) {
 				t.Fatalf("resume failure cause omitted: %v", decision)

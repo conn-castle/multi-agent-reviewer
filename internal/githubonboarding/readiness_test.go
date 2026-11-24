@@ -191,7 +191,7 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 		params                               Parameters
 		appID                                int64
 	}{
-		{name: "setup incomplete", reason: "setup_incomplete", level: "INFO", message: "GitHub App setup is incomplete", action: "browser installation page", params: &memoryParameters{values: map[string]string{}}},
+		{name: "setup incomplete", reason: "setup_incomplete", level: "DEBUG", message: "GitHub App setup is incomplete", action: "browser installation page", params: &memoryParameters{values: map[string]string{}}},
 		{name: "key missing", reason: "credentials_missing", level: "ERROR", message: "private key is missing from Parameter Store", action: "GitHub connection recovery", params: &memoryParameters{values: map[string]string{}}, appID: 1},
 		{name: "key read throttled", reason: "credentials_unreadable", level: "WARN", message: "could not be read (ThrottlingException)", action: "Retry shortly", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "ThrottlingException"}, appID: 1},
 		{name: "key read denied", reason: "credentials_unreadable", level: "ERROR", message: "could not be read (AccessDeniedException)", action: "access to the GitHub App parameters", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "AccessDeniedException"}, appID: 1},
@@ -240,11 +240,11 @@ func TestEveryReadinessStateHasItsLevelAndAction(t *testing.T) {
 		level  slog.Level
 		action string
 	}{
-		{&Error{Reason: "setup_incomplete"}, slog.LevelInfo, "browser installation page"},
-		{&Error{Reason: "installation_unavailable"}, slog.LevelWarn, "Unsuspend or reinstall"},
-		{&Error{Reason: "installation_scope_invalid"}, slog.LevelWarn, "Only select repositories"},
-		{&Error{Reason: "installation_permissions"}, slog.LevelWarn, "approve any pending permission request; the App must have exactly checks:write, contents:read, pull_requests:write (plus metadata:read)"},
-		{&Error{Reason: "installation_permissions_extra"}, slog.LevelWarn, "Permissions & events, set the unexpected permissions to No access"},
+		{&Error{Reason: "setup_incomplete"}, slog.LevelDebug, "browser installation page"},
+		{&Error{Reason: "installation_unavailable"}, slog.LevelError, "Unsuspend or reinstall"},
+		{&Error{Reason: "installation_scope_invalid"}, slog.LevelInfo, "Only select repositories"},
+		{&Error{Reason: "installation_permissions"}, slog.LevelError, "approve any pending permission request; the App must have exactly checks:write, contents:read, pull_requests:write (plus metadata:read)"},
+		{&Error{Reason: "installation_permissions_extra"}, slog.LevelError, "Permissions & events, set the unexpected permissions to No access"},
 		{&Error{Reason: "repository_list_changed"}, slog.LevelWarn, "Reload this page"},
 		{&Error{Reason: "credentials_missing"}, slog.LevelError, "GitHub connection recovery"},
 		{&Error{Reason: "credentials_invalid"}, slog.LevelError, "GitHub connection recovery"},
@@ -349,7 +349,7 @@ func TestInstallationCheckLogsGitHubWaitsAsWarnings(t *testing.T) {
 	}
 }
 
-func TestInstallationCheckLogsOwnerChoicesAsWarnings(t *testing.T) {
+func TestInstallationCheckLogsActionRequiredOwnerChoices(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -392,7 +392,7 @@ func TestInstallationCheckLogsOwnerChoicesAsWarnings(t *testing.T) {
 				t.Fatalf("settings link: %q", status.SettingsURL)
 			}
 			records := logRecords(t, logs, "github_readiness_failed")
-			if len(records) != 1 || records[0]["level"] != "WARN" || records[0]["reason"] != test.reason {
+			if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != test.reason {
 				t.Fatalf("readiness record: %v", records)
 			}
 		})

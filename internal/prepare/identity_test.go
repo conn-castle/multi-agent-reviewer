@@ -3,7 +3,6 @@ package prepare
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -42,24 +41,8 @@ func TestResolveAdmissionIdentityHTTPBoundary(t *testing.T) {
 			} else if err == nil || strings.Contains(err.Error(), "secret-server-response") {
 				t.Fatal(err)
 			}
-			var found bool
-			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-				var r struct {
-					Event telemetry.Event `json:"event"`
-				}
-				if err := json.Unmarshal(line, &r); err != nil {
-					t.Fatal(err)
-				}
-				if r.Event.Phase != "completed" {
-					continue
-				}
-				found = true
-				if r.Event.HTTPStatus != code || r.Event.RequestID != "github-request-one" || r.Event.Resource != "/repos/acme/widget/pulls/3" {
-					t.Fatalf("lost GitHub diagnostic: %+v", r.Event)
-				}
-			}
-			if !found || strings.Contains(logs.String(), "secret-server-response") || strings.Contains(logs.String(), "synthetic") {
-				t.Fatal("missing or unsafe HTTP telemetry")
+			if logs.Len() != 0 {
+				t.Fatalf("admission identity call emitted redundant logs: %s", &logs)
 			}
 		})
 	}

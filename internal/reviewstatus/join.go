@@ -79,7 +79,13 @@ func logUnretainedJoin(ctx context.Context, arn string, observation *JoinObserva
 	if observation == nil {
 		return
 	}
-	attrs := []any{"execution_arn", arn, "decision", normalizedDecision(observation.Decision), "received_count", len(observation.Results), "reason", reason}
+	attrs := []any{"execution_arn", logctx.ExecutionARN(arn), "decision", normalizedDecision(observation.Decision), "received_count", len(observation.Results), "reason", reason}
+	// An out-of-scope request and a rejected canary target are refusals, not
+	// lost evidence.
+	if reason == "outside_workflow" || reason == "canary_target_rejected" {
+		slog.InfoContext(ctx, "review_join_unretained", attrs...)
+		return
+	}
 	slog.ErrorContext(ctx, "review_join_unretained", attrs...)
 }
 
@@ -144,14 +150,18 @@ func (r Reporter) retainJoin(ctx context.Context, execution string, req cloudsta
 		return &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "join evidence could not be encoded", Cause: err}
 	}
 	level := slog.LevelInfo
-	if degraded {
+	if decision != "passed" {
 		level = slog.LevelError
+	} else if degraded {
+		level = slog.LevelWarn
 	}
 	// Each join writes one review_join. Before an upload it is a slim line, so
 	// a reporter that ends during the upload still leaves the decision; a
 	// failed upload's own line then carries the document. With no upload,
 	// review_join carries the document itself.
-	logFull := func() { slog.Log(ctx, level, "review_join", "event", json.RawMessage(body)) }
+	logFull := func() {
+		slog.Log(ctx, level, "review_join", "event", json.RawMessage(body))
+	}
 	if r.Evidence == nil {
 		logFull()
 		return nil

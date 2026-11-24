@@ -299,7 +299,7 @@ func serviceFailureLevels(t *testing.T, logs string) []string {
 	return got
 }
 
-// A service failure on an attempt the retry loop repeats logs WARN, so an
+// A service failure on an attempt the retry loop repeats logs DEBUG, so an
 // operation that later recovers raises no ERROR; the final attempt keeps the
 // caller's hint (or ERROR without one), and a caller's own predicate still
 // applies on the attempts the loop adds its hint to.
@@ -313,11 +313,11 @@ func TestRetriedAttemptsLogServiceFailuresAtTheirRetryLevel(t *testing.T) {
 		hint       func(context.Context) context.Context
 		want       []string
 	}{
-		{name: "recovered upload", mode: "transient", want: []string{"WARN expected"}},
-		{name: "exhausted upload", mode: "exhausted", want: []string{"WARN expected", "WARN expected", "ERROR"}},
+		{name: "recovered upload", mode: "transient", want: []string{"DEBUG expected"}},
+		{name: "exhausted upload", mode: "exhausted", want: []string{"DEBUG expected", "DEBUG expected", "ERROR"}},
 		{name: "caller hint kept on the final attempt", mode: "exhausted",
 			hint: func(ctx context.Context) context.Context { return WithExpectedFailureLevel(ctx, slog.LevelWarn) },
-			want: []string{"WARN expected", "WARN expected", "WARN expected"}},
+			want: []string{"DEBUG expected", "DEBUG expected", "WARN expected"}},
 		{name: "deterministic denial", mode: "denied", want: []string{"ERROR"}},
 		{name: "caller predicate kept on a retryable attempt", mode: "denied",
 			hint: func(ctx context.Context) context.Context { return WithExpectedFailure(ctx, slog.LevelWarn, denials) },
@@ -340,7 +340,7 @@ func TestRetriedAttemptsLogServiceFailuresAtTheirRetryLevel(t *testing.T) {
 	}
 }
 
-func TestRecoveredReadsLogInterruptedAttemptsAtWarn(t *testing.T) {
+func TestRecoveredReadsLogInterruptedAttemptsAtDebug(t *testing.T) {
 	logs := captureLogs(t)
 	key := "runs/abcdefghijklmnop/run-manifest.json"
 	body := []byte(`{"hello":"world"}`)
@@ -348,7 +348,7 @@ func TestRecoveredReadsLogInterruptedAttemptsAtWarn(t *testing.T) {
 	if _, _, err := (&S3{Client: c}).GetExact(context.Background(), "mar-test", key, io.Discard, 1024); err != nil {
 		t.Fatal(err)
 	}
-	if got := serviceFailureLevels(t, logs()); len(got) != 1 || got[0] != "WARN expected" {
+	if got := serviceFailureLevels(t, logs()); len(got) != 1 || got[0] != "DEBUG expected" {
 		t.Fatalf("GetExact service_failure levels = %v\n%s", got, logs())
 	}
 
@@ -363,7 +363,7 @@ func TestRecoveredReadsLogInterruptedAttemptsAtWarn(t *testing.T) {
 	if err := ReadVerified(context.Background(), &S3{Client: c}, "mar-test", key, file, size, sum); err == nil {
 		t.Fatal("interrupted download reported success")
 	}
-	if got := serviceFailureLevels(t, logs()); strings.Join(got, ",") != "WARN expected,WARN expected,ERROR" {
+	if got := serviceFailureLevels(t, logs()); strings.Join(got, ",") != "DEBUG expected,DEBUG expected,ERROR" {
 		t.Fatalf("ReadVerified service_failure levels = %v\n%s", got, logs())
 	}
 }

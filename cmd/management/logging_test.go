@@ -55,7 +55,8 @@ func TestLifecycleHTTPInvocationLogsCarryLambdaAndHTTPIdentities(t *testing.T) {
 
 	var logs bytes.Buffer
 	old := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "lifecycle-http"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, "lifecycle-http")
 	defer slog.SetDefault(old)
 	handler, err := invocation("lifecycle-http")
 	if err != nil {

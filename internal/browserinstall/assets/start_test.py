@@ -135,11 +135,12 @@ class Controls(unittest.TestCase):
                 phases = [record for record in map(json.loads, output.getvalue().splitlines()) if record.get("event") == "work_phase"]
                 self.assertEqual([record["operation"] for record in phases],
                                  [] if level in ["WARN", "ERROR"] else ["invocation_start", "record_build_failure"])
-                if level in ["WARN", "ERROR"]:
+                if level == "ERROR":
                     self.assertEqual(output.getvalue(), "")
                 else:
                     self.assertEqual(diagnostics(output.getvalue())[0], {
                         "event": "installer_bootstrap_failure_preserved_later_progress",
+                        "level": "WARNING",
                         "error_code": "BuildStartFailed",
                     })
                 with patch.object(self.aws, "get_parameter", side_effect=ClientError("AccessDenied")):

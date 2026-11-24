@@ -19,7 +19,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const admissionPath = "admission.json"
@@ -65,9 +64,7 @@ func admissionInputHash(req PrepareRequest) string {
 
 // Admit runs in Lambda for both webhook and manual live workflow starts.
 func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, retErr error) {
-	started := time.Now()
 	validatedRunID := StageRunID(raw)
-	ctx = telemetry.Local(ctx, "admission", validatedRunID)
 	ctx = logctx.With(ctx, logctx.RunID, validatedRunID)
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
@@ -75,12 +72,6 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		defer cancel()
 	}
 	operation := "decode_input"
-	phase := telemetry.Start(ctx, operation)
-	step := func(name string) {
-		phase(nil)
-		operation = name
-		phase = telemetry.Start(ctx, operation)
-	}
 	var identity prepare.PullIdentity
 	var a reviewprogress.Admission
 	req, err := DecodeExecutionInput(raw)
@@ -95,59 +86,51 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		if stageDeadline {
 			retErr = failure.Wrap("admission did not finish before its deadline", retErr)
 		}
-		phase(retErr)
-		decision := result.Decision
-		if retErr != nil {
-			decision = "failed"
+		if retErr == nil {
+			return
 		}
-		level := slog.LevelInfo
-		if retErr != nil {
-			level = slog.LevelError
-		}
-		attrs := []any{"run_id", req.RunID, "repository", req.Repository, "repository_id", identity.RepositoryID, "pull_number", req.PullNumber, "automatic", req.Automatic, "decision", decision, "operation", operation, "resolved_head", identity.Head, "resolved_base", identity.Base, "admitted_head", a.Head, "admitted_base", a.Base, "ordinal", a.Ordinal, "followups", a.Followups, "duration_ms", time.Since(started).Milliseconds()}
+		attrs := []any{"run_id", req.RunID, "repository", req.Repository, "repository_id", identity.RepositoryID, "pull_number", req.PullNumber, "automatic", req.Automatic, "decision", "failed", "operation", operation, "resolved_head", identity.Head, "resolved_base", identity.Base, "admitted_head", a.Head, "admitted_base", a.Base, "ordinal", a.Ordinal, "followups", a.Followups}
 		if result.Handoff.SHA256 != "" {
 			attrs = append(attrs, "handoff_sha256", result.Handoff.SHA256, "handoff_bytes", result.Handoff.SizeBytes)
 		}
-		if retErr != nil {
-			attrs = append(attrs, "reason", operation+"_failed", "detail", reviewer.FailureMessage(retErr), "error_type", fmt.Sprintf("%T", retErr), "error_types", artifacts.CauseTypes(retErr),
-				"deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
-			if stageDeadline {
-				attrs = append(attrs, "deadline", "stage_deadline")
-			}
-			if detail, ok := artifacts.ServiceMessage(retErr); ok {
-				attrs = append(attrs, "service_failure", detail)
-			}
-			var request *githubcli.RequestError
-			if errors.As(retErr, &request) {
-				attrs = append(attrs, "github_failure", request.Error())
-			}
+		cause := logctx.CauseOf(retErr)
+		cause.Detail = reviewer.FailureMessage(retErr)
+		attrs = append(attrs, "reason", operation+"_failed", "error_type", fmt.Sprintf("%T", retErr), cause.Attr(),
+			"deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
+		if stageDeadline {
+			attrs = append(attrs, "deadline", "stage_deadline")
 		}
-		slog.Log(ctx, level, "admission_decision", attrs...)
-		if retErr != nil {
-			retErr = &AdmissionFailure{Reason: operation + "_failed", Cause: retErr}
+		if detail, ok := artifacts.ServiceMessage(retErr); ok {
+			attrs = append(attrs, "service_failure", detail)
 		}
+		var request *githubcli.RequestError
+		if errors.As(retErr, &request) {
+			attrs = append(attrs, "github_failure", request.Error())
+		}
+		slog.ErrorContext(ctx, "admission_decision", attrs...)
+		retErr = &AdmissionFailure{Reason: operation + "_failed", Cause: retErr}
 	}()
 	if err != nil {
 		return result, err
 	}
 	host = host.defaults()
-	step("load_store")
+	operation = "load_store"
 	store, err := host.loadStore(ctx)
 	if err != nil {
 		return result, err
 	}
 	logctx.Phase(ctx, "hydrate_pinned_input")
-	step("hydrate_input")
+	operation = "hydrate_input"
 	if err := req.hydrate(ctx, store); err != nil {
 		return result, err
 	}
-	step("validate_repository")
+	operation = "validate_repository"
 	owner, name, err := prepare.ParseRepository(req.Repository)
 	if err != nil {
 		return result, err
 	}
 	logctx.Phase(ctx, "mint_github_token")
-	step("mint_github_token")
+	operation = "mint_github_token"
 	token, err := host.mintToken(ctx, owner, name, false)
 	if err != nil {
 		return result, err
@@ -158,12 +141,13 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			return prepare.ResolveIdentity(ctx, nil, "", token, repository, number)
 		}
 	}
-	step("resolve_pull_request")
+	logctx.Phase(ctx, "resolve_pull_request")
+	operation = "resolve_pull_request"
 	identity, err = resolve(ctx, token, req.Repository, req.PullNumber)
 	if err != nil {
 		return result, err
 	}
-	step("validate_settings")
+	operation = "validate_settings"
 	if req.Settings != nil && req.Settings.RepositoryID != 0 && req.Settings.RepositoryID != identity.RepositoryID {
 		return result, failure.New("admission repository differs from settings")
 	}
@@ -171,7 +155,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if req.Settings != nil {
 		settings = req.Settings.Settings
 	}
-	step("load_progress")
+	operation = "load_progress"
 	progress, err := host.loadProgress(ctx)
 	if err != nil {
 		return result, err
@@ -183,7 +167,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		}
 	}
 	logctx.Phase(ctx, "claim_admission")
-	step("claim_admission")
+	operation = "claim_admission"
 	a, err = progress.Admit(ctx, reviewprogress.Request{LifecycleEpoch: req.LifecycleEpoch, RepositoryID: identity.RepositoryID, PullNumber: req.PullNumber, RunID: req.RunID, Head: identity.Head, Base: identity.Base, Automatic: req.Automatic, Limit: settings.FollowupLimit(), NoChanges: func(ctx context.Context, previous, head string) (bool, error) {
 		return compare(ctx, token, req.Repository, previous, head)
 	}})
@@ -198,7 +182,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	case err != nil:
 		return result, err
 	}
-	step("validate_handoff")
+	operation = "validate_handoff"
 	handoff := AdmissionHandoff{Schema: "admission.v1", InputSHA256: admissionInputHash(req), RepositoryID: identity.RepositoryID, Admission: a}
 	if err := validateHandoff(handoff, req, false); err != nil {
 		return result, err
@@ -207,11 +191,11 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		return result, failure.New("stored admission decision is inconsistent")
 	}
 	logctx.Phase(ctx, "commit_admission_handoff")
-	step("write_reporting_head")
+	operation = "write_reporting_head"
 	if err := writeReportingHead(ctx, store, req.Bucket, req.RunID, a.Head); err != nil {
 		return result, err
 	}
-	step("encode_handoff")
+	operation = "encode_handoff"
 	body, err := json.Marshal(handoff)
 	if err != nil {
 		return result, failure.Wrap("admission handoff could not be encoded", err)
@@ -221,12 +205,10 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		return result, failure.New("admission handoff exceeds artifact limit")
 	}
 	key := artifacts.RunPrefix(req.RunID) + "/" + admissionPath
-	step("write_handoff")
+	operation = "write_handoff"
 	err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
 	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
-		phase(err)
 		operation = "verify_existing_handoff"
-		phase = telemetry.Start(ctx, operation)
 		var existing bytes.Buffer
 		if err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum); err != nil {
 			return result, existingObjectFailure("existing admission handoff", err)
@@ -240,7 +222,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	// silent; a capped head gets a skipped Check naming the shared checkpoint
 	// this decision saw, which is the reporter's only source for it.
 	if result.Decision != "accepted" {
-		step("write_policy_result")
+		operation = "write_policy_result"
 		body = []byte(fmt.Sprintf(`{"duplicate_head":%t,"review_limit_reached":%t}`, result.Decision == "duplicate_head", result.Decision == "review_limit_reached"))
 		if result.Decision == "no_changes" {
 			body = []byte(`{"duplicate_head":false,"review_limit_reached":false,"no_changes":true}`)
@@ -259,9 +241,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		key = artifacts.RunPrefix(req.RunID) + "/preparation.json"
 		err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
 		if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
-			phase(err)
 			operation = "verify_existing_policy_result"
-			phase = telemetry.Start(ctx, operation)
 			var existing bytes.Buffer
 			if err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum); err != nil {
 				return result, existingObjectFailure("existing policy result", err)
@@ -271,7 +251,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			return result, err
 		}
 	}
-	step("complete")
+	operation = "complete"
 	return result, nil
 }
 

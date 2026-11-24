@@ -30,6 +30,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -218,11 +219,11 @@ func TestFinalizationArtifactFailureRetainsServiceCauseAndIdentity(t *testing.T)
 			if !errors.Is(err, cause) {
 				t.Fatalf("lost service cause: %v", err)
 			}
-			for _, text := range []string{key, "AccessDenied", "request-456", "download_manifest"} {
-				if !strings.Contains(logs.String(), text) {
-					t.Fatalf("missing diagnostic %s: %s", text, logs.String())
-				}
+			detail, ok := artifacts.ServiceMessage(err)
+			if !ok || !strings.Contains(detail, "AccessDenied") || !strings.Contains(detail, "request-456") || !strings.Contains(detail, key) {
+				t.Fatalf("missing diagnostic: %v (%s)", err, detail)
 			}
+
 		})
 	}
 }
@@ -796,13 +797,10 @@ func TestFinalizeRecordsHistoryForAllFailedRun(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.NativeFailed) || out.Publication != "not_published" || out.History != "recorded" || out.DiagnosticsIncomplete {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
+	requireFailedProviderHistory(t, runID)
 	records := decodeLogRecords(t, logs.Bytes())
-	summary := onlyRecord(t, records, "finalization_completed")
-	if summary["level"] != "INFO" || summary["run_id"] != runID || summary["stage"] != nil || summary["history_recorded"] != true || summary["failed"] != false {
-		t.Fatalf("summary=%v", summary)
-	}
 	for _, record := range records {
-		if record["msg"] == "stage_failure" {
+		if record["msg"] == "stage_failure" || record["msg"] == "finalization_completed" {
 			t.Fatalf("successful finalization logged %v", record)
 		}
 		// Every provider failed, so no publication token is minted.
@@ -847,8 +845,42 @@ func TestFinalizeTimingLossAfterCommitKeepsRecordedOutcome(t *testing.T) {
 	if lost["level"] != "ERROR" || lost["run_id"] != runID || lost["stage"] != nil {
 		t.Fatalf("timing loss record=%v", lost)
 	}
-	if summary := onlyRecord(t, records, "finalization_completed"); summary["history_recorded"] != true {
-		t.Fatalf("summary=%v", summary)
+	for _, record := range records {
+		if record["msg"] == "finalization_completed" || record["msg"] == "stage_failure" {
+			t.Fatalf("recorded finalization logged %v", record)
+		}
+	}
+	requireFailedProviderHistory(t, runID)
+}
+
+// requireFailedProviderHistory reads the committed history of a
+// uniqueFailedProviderRun: one finalized, unpublished run and its one failed
+// provider attempt.
+func requireFailedProviderHistory(t *testing.T, runID string) {
+	t.Helper()
+	conn, err := pgx.Connect(context.Background(), postgres.URLFromEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	rows, err := conn.Query(context.Background(), `
+SELECT r.finalized_at IS NOT NULL, r.github_review_id IS NULL, a.stage, a.attempt_id, a.outcome, a.classification
+  FROM review_runs r JOIN stage_attempts a USING (run_id)
+ WHERE r.run_id = $1`, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		finalized, unpublished                  bool
+		stage, attempt, outcome, classification string
+	}
+	got, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
+		var x row
+		return x, r.Scan(&x.finalized, &x.unpublished, &x.stage, &x.attempt, &x.outcome, &x.classification)
+	})
+	want := []row{{true, true, "provider", "codexattempt0001", "failed", string(reviewer.NativeFailed)}}
+	if err != nil || len(got) != 1 || got[0] != want[0] {
+		t.Fatalf("stored history=%+v err=%v, want %+v", got, err, want)
 	}
 }
 
@@ -899,13 +931,8 @@ func TestFinalizeRecordsPublishedFixtureReview(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) || out.Publication != "skipped_fixture" || out.History != "recorded" || out.DiagnosticsIncomplete {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	summary := onlyRecord(t, records(), "finalization_completed")
-	if summary["level"] != "INFO" || summary["run_id"] != runID || summary["stage"] != nil || summary["failed"] != false ||
-		summary["publication_created"] != true || summary["review_id"] != float64(fixtureReviewID(runID)) || summary["history_recorded"] != true {
-		t.Fatalf("summary=%v", summary)
-	}
 	for _, record := range records() {
-		if record["msg"] == "stage_failure" {
+		if record["msg"] == "stage_failure" || record["msg"] == "finalization_completed" {
 			t.Fatalf("successful finalization logged %v", record)
 		}
 	}

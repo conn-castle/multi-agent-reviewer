@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -155,7 +154,6 @@ func RunExtraction(ctx context.Context, n Normalizer, work PipelineWork, source 
 	if err := validateSources([]ProviderSource{source}); err != nil {
 		return result, err
 	}
-	started := time.Now()
 	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "extract_source", Resource: "extract", Provider: source.Provider, ReviewerID: source.ReviewerKey(), AttemptID: source.Attempt})
 	defer func() {
 		if len(result.Log) > 0 {
@@ -173,15 +171,6 @@ func RunExtraction(ctx context.Context, n Normalizer, work PipelineWork, source 
 			retErr = errors.Join(retErr, err)
 		}
 		finish(telemetry.Event{}, retErr)
-		level := slog.LevelInfo
-		if retErr != nil {
-			level = slog.LevelError
-		}
-		slog.Log(ctx, level, "normalization_extract_completed", append(work.correlation(), "work_dir", work.WorkDir,
-			"reviewer_id", source.ReviewerKey(), "provider", source.Provider, "attempt", source.Attempt,
-			"source_sha256", sha256Hex(source.Body), "source_bytes", len(source.Body),
-			"classification", reviewer.Classify(retErr), "failure", reviewer.FailureMessage(retErr),
-			"duration_ms", time.Since(started).Milliseconds(), "call_count", len(result.Log), "finding_count", len(result.Findings))...)
 	}()
 	if err := validateSource(source.Body); err != nil {
 		return result, err
@@ -225,7 +214,6 @@ func RunGrouping(ctx context.Context, n Normalizer, work PipelineWork, sources [
 	for i := range result.Findings {
 		resolveFinding(&result.Findings[i], work.Diff, membership)
 	}
-	started := time.Now()
 	finish := telemetry.Start(ctx, "group_findings")
 	defer func() {
 		// Native exit success is not success of host validation/rendering.
@@ -241,14 +229,6 @@ func RunGrouping(ctx context.Context, n Normalizer, work PipelineWork, sources [
 			retErr = errors.Join(retErr, err)
 		}
 		finish(retErr)
-		level := slog.LevelInfo
-		if retErr != nil {
-			level = slog.LevelError
-		}
-		slog.Log(ctx, level, "normalization_group_completed", append(work.correlation(), "work_dir", work.WorkDir,
-			"finding_count", len(result.Findings), "group_count", len(result.Groups), "warning_count", len(result.Warnings),
-			"model_called", len(result.Log) > 0, "rendered", result.Final != nil,
-			"classification", reviewer.Classify(retErr), "failure", reviewer.FailureMessage(retErr), "duration_ms", time.Since(started).Milliseconds())...)
 	}()
 	grouping := Grouping{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}
 	if len(result.Findings) > 0 {

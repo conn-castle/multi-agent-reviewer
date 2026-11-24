@@ -111,10 +111,8 @@ func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, operation := range []string{"git_fetch", "git_checkout", "git_diff"} {
-		if !strings.Contains(logs.String(), `"name":"`+operation+`","phase":"started"`) || !strings.Contains(logs.String(), `"name":"`+operation+`","phase":"completed"`) {
-			t.Fatalf("missing operation timing %s", operation)
-		}
+	if strings.Contains(logs.String(), `"msg":"stage_timing"`) {
+		t.Fatal(logs.String())
 	}
 	if result.BaseCommit != base || result.HeadCommit != head || result.MergeBase != base {
 		t.Fatalf("identity %+v", result)

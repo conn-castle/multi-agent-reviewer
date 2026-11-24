@@ -179,7 +179,7 @@ func (u Updater) Step(ctx context.Context, in StepInput) (StepOutput, error) {
 	if u.Signals != nil {
 		var e error
 		if seq, e = u.Signals.Look(ctx); e != nil {
-			slog.ErrorContext(ctx, "lifecycle_look_failed", "operation", in.Operation, "step", in.Step, "reason", "could not read the update's events: "+SafeDiagnostic(e))
+			slog.WarnContext(ctx, "lifecycle_look_failed", "operation", in.Operation, "step", in.Step, "reason", "could not read the update's events: "+SafeDiagnostic(e))
 			seq = 0
 		}
 	}
@@ -271,7 +271,7 @@ func (u Updater) step(ctx context.Context, in StepInput) (StepOutput, error) {
 			// Back up's branch may be waiting for the images. If it cannot be
 			// woken, its wait's safety re-check finds Prepared saved.
 			if w := u.Wake(ctx); w != nil {
-				slog.ErrorContext(ctx, "lifecycle_wake_failed", "operation", o.ID, "reason", SafeDiagnostic(w))
+				slog.WarnContext(ctx, "lifecycle_wake_failed", "operation", o.ID, "reason", SafeDiagnostic(w))
 			}
 		}
 		out.Done = e == nil
@@ -782,7 +782,7 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 		// fail it. The workflow's 4-hour deadline bounds the re-checks.
 		first := recorded && !slices.ContainsFunc(o.Changes[:i], func(c StackChange) bool { return c.State == "updated" })
 		again := func(e error) (StepOutput, error) {
-			slog.WarnContext(ctx, "lifecycle_apply_read_retry", "operation", o.ID, "stack", c.Stack, "reason", SafeDiagnostic(e))
+			slog.DebugContext(ctx, "lifecycle_apply_read_retry", "operation", o.ID, "stack", c.Stack, "reason", SafeDiagnostic(e))
 			if changed {
 				if _, e := u.save(ctx, st, next); e != nil {
 					return StepOutput{}, e
@@ -1199,7 +1199,7 @@ func (u Updater) fail(ctx context.Context, st, next State, message string, workf
 						return StepOutput{}, e
 					}
 				}
-				slog.InfoContext(ctx, "lifecycle_change_sets_unsettled", "operation", o.ID, "change_set", changeSetName(o), "reason", why)
+				slog.DebugContext(ctx, "lifecycle_change_sets_unsettled", "operation", o.ID, "change_set", changeSetName(o), "reason", why)
 				if workflow {
 					return later(planRecheck), nil
 				}
@@ -1685,7 +1685,7 @@ func RunPrepare(ctx context.Context, cfg aws.Config, getenv func(string) string)
 	}
 	logctx.Phase(ctx, "prepare_update_images")
 	return install.PrepareImages(ctx, cfg, bundle, getenv("MAR_REPOSITORY"), func(message string) error {
-		slog.InfoContext(ctx, "lifecycle_prepare_progress", "message", message)
+		slog.DebugContext(ctx, "lifecycle_prepare_progress", "message", message)
 		return nil
 	})
 }

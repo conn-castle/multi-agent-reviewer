@@ -116,12 +116,9 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 							}
 							lines := records()
 							checkGeneration(onlyRecord(t, lines, "stage_failure"))
-							logged := 0
 							for _, line := range lines {
-								event, _ := line["event"].(map[string]any)
-								if line["msg"] == "stage_timing" && event["name"] == "stage" && event["phase"] == "completed" {
-									checkGeneration(line)
-									logged++
+								if line["msg"] == "stage_timing" {
+									t.Fatalf("unexpected timing log: %v", line)
 								}
 							}
 							stored := 0
@@ -141,12 +138,12 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 								}
 							}
 							if fallback {
-								if logged != 1 || stored != 0 {
-									t.Fatalf("completion logs=%d objects=%d", logged, stored)
+								if stored != 0 {
+									t.Fatalf("completion objects=%d", stored)
 								}
 								checkGeneration(onlyRecord(t, lines, "stage_timing_storage_failed"))
-							} else if logged != 0 || stored != 1 {
-								t.Fatalf("completion logs=%d objects=%d", logged, stored)
+							} else if stored != 1 {
+								t.Fatalf("completion objects=%d", stored)
 							}
 						})
 					}

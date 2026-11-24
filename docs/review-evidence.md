@@ -425,45 +425,13 @@ Canonical timing and capture sources are
 and the [collector](../scripts/review-diagnostics.mjs).
 
 Look under the stage attempt's timing prefix or the report invocation's timing
-prefix for stored events. A sibling `task.json`, when present, identifies the
-container task for those events. Local events write INFO `stage_timing` lines,
-including both boundaries of a span started before the durable trace opens.
-For each event on a durable trace, MAR writes a fallback `stage_timing` line
-only if it cannot confirm the numbered object. If the upload fails, MAR first
-logs ERROR `stage_timing_storage_failed` and then the fallback. Later events on
-that trace go straight to the log. An event for failed work still goes to S3
-alone if the upload succeeds. A start and its completion can end up in
-different sources.
-
-A fallback line on a durable trace carries `prefix` and `sequence`, the event's
-number on that trace. The numbered object for that event is
-`<prefix>/<sequence>.json`, with the sequence padded to four digits
-(`0003.json` for sequence 3). At most one object on a trace can match a
-fallback line: the one for the first fallback line, whose storage Error names
-the same `sequence`. That object exists only if an upload reached S3 before it
-failed, so the event can appear in both sources; match the line to the object
-by this key and count it once. `reason=diagnostic_budget_exhausted` on the
-storage Error confirms that MAR skipped the upload and no object exists. Later
-fallback lines on that trace were never uploaded, so they have no storage
-Error and no object. Local lines carry no `sequence`.
-
-Order timing events by `event.time`, not by the log record's timestamp. The
-fallback line for an event whose upload was attempted is written after the
-attempt ends, which can be up to the 20-second upload budget after
-`event.time`, so it can sort after records written later.
-
-If a task or Lambda invocation is killed during an upload, the event being
-uploaded can be missing from both S3 and the log. The process can die before
-S3 receives the object and before MAR can log the fallback. MAR accepts this
-loss rather than logging every event before its upload, which would repeat
-most stored events in the log. A kill is diagnosed from other lines. In
-container stages, the heartbeat's `part` names the work in progress when the
-heartbeat was sent, which is a top-level span except for the parts listed
-under the heartbeat's description below; heartbeats come from a timer that
-does not wait for that work. A span's completion upload can still be in
-progress after its part has cleared.
-See [stop requests and killed tasks](#stop-requests-and-killed-tasks) for
-`task_killed` coverage and severity.
+prefix for numbered JSON events. A sibling `task.json`, when present, identifies
+the ECS task. Order events by their `time` field. At Error,
+`stage_timing_storage_failed` names the first failed write's operation, cause,
+prefix and sequence. Sequence 3 corresponds to `<prefix>/0003.json`. A write may
+have reached S3 before losing its acknowledgement. The reason
+`diagnostic_budget_exhausted` means no upload was attempted. Search for the last
+Info `work_phase` and the stop or kill records when a task ends abruptly.
 
 Timing uploads use immutable conditional writes with verified recovery: at most
 three attempts, five seconds per PUT or reconciliation, and a shared 20-second
@@ -475,11 +443,11 @@ five-second tail. Host-provided diagnostic deadlines preserve mandatory
 post-stage work: preparation's final liveness check, the ECS completion callback
 and process-exit time. Reporting leaves one second before its hard stage deadline
 to return the typed result. These caps apply to all timing uploads, including
-both tails, without shortening native work deadlines. An event reached after
-the host's diagnostic deadline goes straight to the log. MAR skips its PUT,
-sets `reason=diagnostic_budget_exhausted` on the storage Error if it is the
-first timing write failure, and reports `diagnostics_incomplete` for the
-stage. A normal upload makes one PUT. Recovery probes the exact
+both tails, without shortening native work deadlines. For an event reached
+after the host's diagnostic deadline, MAR skips the upload, so the event is not
+retained, and reports the storage failure: it sets
+`reason=diagnostic_budget_exhausted` on the storage Error if it is the first
+timing write failure, and reports `diagnostics_incomplete` for the stage. A normal upload makes one PUT. Recovery probes the exact
 key and verifies size and SHA-256 before accepting an ambiguous upload. Denied
 access or different bytes fail explicitly; ownership/claim writes do not use
 this replay policy. Startup task metadata remains mandatory, so a stage that
@@ -563,16 +531,12 @@ later read succeeds. When the lifecycle gate is configured
 the sign-in stage and ECS completion read the ARN again while no read has
 succeeded; sign-in warns with `auth_task_identity_unavailable` if its read also
 fails. Once a read succeeds, the container keeps the ARN. Later lines carry
-it when it has the canonical cluster-qualified ECS task ARN shape. The resource
-sampler's lines (`task_resource_usage` and
-`task_resource_usage_unavailable`) use the logger captured at startup and
-carry the ARN when the startup read supplies one that passes screening.
-`task_resource_usage` and `heartbeat` can also use a screened ARN from the
-sampler's own metadata read. An ARN that fails screening is omitted. Lambda
+it when it has the canonical cluster-qualified ECS task ARN shape. The Debug
+heartbeat can also use the ARN from the sampler's own metadata read. Lambda
 startup records and messages bridged from the Lambda runtime library may carry
 only the common fields.
 
-Recognized container stages write an INFO `heartbeat` at startup, after the task
+Recognized container stages write a Debug `heartbeat` at startup, after the task
 identity and request reads, then every 60 seconds while the command is alive.
 This includes time spent in cleanup and trusted completion. `sequence` starts
 at 1 for each task and advances per scheduled attempt. Join with other task
@@ -608,25 +572,19 @@ before it was opened, a capture gap, output past an evidence limit, or a worker
 still writing after a failed turn. A count that has stopped growing means
 either the agent is quiet or MAR cannot see its output.
 
-Preparation writes INFO `preparation_completion` with `status=recorded` after
-its verified result-marker write succeeds in Lambda or in the ECS fallback.
-It adds `review_range=full` or `incremental` when that scope is present in the
-manifest. Fixture preparation writes the event after its run snapshot is
-committed and omits the range. The event marks that preparation committed its
-result. A later liveness check in Lambda or completion delivery in ECS can
-still fail the invocation; that failure writes its own `invocation_failed` or
-`stage_completion_failed` line. Failed commits and replays emit no completion
-line. A replay can repair a missing marker, but the verified write can also
-succeed by reconciling an existing identical marker. Join the event by `run_id`
-and use `lambda_request_id` or `task_arn` to locate the invocation.
+Search by run ID for Info `work_phase` operations such as `checkout_snapshot`
+and `commit_snapshot`. Verify preparation and its review range in
+`preparation.json` and `run-manifest.json`. Check writes and consequential skips
+emit Info `github_check_receipt`. The Check shows the current status, and the
+attempt manifests and workflow history hold the underlying outcomes.
 
-In the task log groups, use the task ARN to find the last heartbeat and any
-resource summaries or stage failure for an interrupted task.
+In task log groups, use the task ARN to find the last phase, failures, memory
+pressure and stop evidence. Include `heartbeat` when Debug logging was enabled.
 
 ```sql
-fields @timestamp, msg, sequence, part, memory_bytes, cpu_percent, agent_output_bytes, reason
+fields @timestamp, level, msg, operation, reason, part, memory_bytes, cpu_percent
 | filter task_arn = "<task-arn>"
-| filter msg in ["heartbeat", "task_resource_usage", "stage_failure"]
+| filter msg in ["work_phase", "stage_failure", "task_memory_pressure", "stop_requested", "task_killed", "task_kill_unexplained", "heartbeat"]
 | sort @timestamp desc
 ```
 
@@ -634,17 +592,21 @@ Older records use top-level `stage` and provider `attempt_id` until they
 expire. Older request records use `request_id` where current records use
 `http_request_id`, `github_request_id`, or `service_request_id`. The
 top-level `request_id` name is reserved for a future review request ID.
-On `review_report_outcome`, `label` names the part of the review being
-reported. Older records called it `component`. Local and fallback
-`stage_timing` lines use the stored timing schema's field names in `event`.
 
-Key event families include `stage_failure`, `review_completion`,
-`extraction_completion`, `normalization_completion`,
-`provider_reconciliation_failure`, `review_status_update_failed`, and
-`service_failure`. These records can include MAR-authored context, allowlisted
-AWS or GitHub service codes, HTTP status, and upstream request IDs.
+Search for Error `stage_failure` when a stage could not finish, and Error
+`normalization_completion` when grouping could not produce a review.
+A committed reviewer or extraction failure can appear at Warning in
+`review_completion` or `extraction_completion`. These messages retain Error
+when required work or evidence could not be retained, and `review_completion`
+is Error when shared credential storage failed (`phase=auth-source`,
+`classification=launch_failed`), as the primary or a secondary failure. Error
+`provider_reconciliation_failure` identifies a launch that could not be
+reconciled. The Warning `provider_launch_reconciliation` identifies a failure
+recorded for one branch. Search for Error `service_failure` for an unhandled
+AWS operation and for Debug `service_failure` when tracing expected absence or
+retryable attempts.
 
-An extraction task that finds its branch's native review failed writes an INFO
+An extraction task that finds its branch's native review failed writes an Info
 `extraction_completion` with `status=skipped` and
 `skip_reason=skipped_native_failure`. It has no `committed` field, so
 `committed=false` still means only a failed commit. It writes no extraction
@@ -656,25 +618,35 @@ On the 64th distinct `execution_evidence_gap`, the Error includes
 `gap_count=64` and `limit_reached=true`. This count describes the retained
 gaps.
 
-`review_report_completed` carries the observed execution ARN, execution
-status, and whether the invocation was a failure notification when the report
-reaches normal reporting. A superseded report records the superseded and
-observed latest execution ARNs. A report that successfully settles an automatic
-review limit records `status=completed`, `conclusion=skipped`, and
-`reason=review_limit_reached`. The resolved head is in `head.json`, and the
-admission checkpoint snapshot is in `preparation.json`.
+Search for Error `review_status_update_failed` for the cause of a failed status
+update. When the report made after the execution ends finds a stored record that
+exists but fails verification, and that failure is not already returned as
+`review_status_update_failed`, Error `review_evidence_unavailable` names the
+`evidence` (`review`, `extraction`, `normalization` or `fidelity_warnings`),
+the `reviewer_id` where it applies and `classification=invalid_manifest`. The
+same Error, with `evidence=fidelity_warnings` and
+`classification=missing_outcome`, names a fidelity-warnings record that
+successful grouping referenced but that is missing. The workflow's own report
+step, which runs before the execution ends, does not write it; a retry of the
+later report writes it again. No other missing record is logged: the Check shows
+it, and a step that an interrupted, failed or timed-out execution cut short has
+that execution's own failure records. When an extraction branch's status cannot be derived, or its launch
+failure cannot be recorded, Error `review_extraction_branch` names the
+reviewer, provider attempt and ECS `task_arn` when available, and states with
+`failure_recorded` and `record_failure` whether the branch's failure evidence
+was saved. Search the Info Check receipt for the observed write or a superseded skip. A skipped
+automatic review's resolved head is in `head.json`, and the admission checkpoint
+snapshot is in `preparation.json`.
 
-The completed `read_status_artifact` timing event, stored under the report
-invocation's timing prefix or written as a fallback `stage_timing` line, records
-the run, object key as `resource`, and read outcome (`failed` when the read
-fails). A successful read of a present object includes
-`response_sha256`, including for an empty object. Fidelity warning counts
-come from the verified warnings artifact.
+The completed `read_status_artifact` event under the report invocation's timing
+prefix records the run, object key as `resource`, outcome and the digest of
+present objects, including empty objects. Fidelity warning counts come from
+the verified warnings artifact.
 
-Each join that reaches retention writes one `review_join`, at Error when the
-join is degraded. A join whose report stops earlier, for example because the
+Each join that reaches retention writes one `review_join` at Info for a normal
+join, Warning for degraded inputs on a passed join, or Error for a blocked join. A join whose report stops earlier, for example because the
 execution could not be described, writes `review_join_unretained` at Error
-instead, with the decision, received count and `reason`. Before a join
+with the decision, received count and `reason`. An out-of-scope request or a rejected resume-canary target is Info. Before a join
 observation is uploaded, the line records its run, execution, invocation
 when available, decision, expected and received counts, and `key`, the object
 the document is being written to. A confirmed write adds nothing. If the write
@@ -750,16 +722,9 @@ Each HTTP status a record carries is named for whose status it is:
 | `service_http_status` | Status a dependency returned, such as AWS or the MAR account service |
 | `github_status`       | Status GitHub returned                                               |
 
-No log record covered here writes `http_status` as its own field. A stored
-record embedded in a log record keeps its stored names: the `event` field of a
-local or fallback `stage_timing` record uses the `stage-timing.v1` schema,
-so it can still carry `http_status`, and a stored service diagnosis
-also names its status `http_status`. The embedded event is screened by the
-stored record's own rule (a GitHub request ID is kept when it has no whitespace
-or credential and is at most 128 bytes), not by the stricter screen applied to
-log fields. An authored explanation in `detail` can contain the text
-`http_status=`. This reference does not cover the website's
-logs. Older records use these names for the same facts:
+No log record covered here writes `http_status` as its own field. Stored
+timing events and stored service diagnoses use `http_status`. An authored
+explanation can also include HTTP status in `detail`.
 
 | Older name             | Records                                                                                                                        | Current name          |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------- |
@@ -778,7 +743,7 @@ one of them never mixes meanings. A query on an older name must also select the
 record, because older `http_status` meant a different status on different
 records.
 
-The retry warning `operation_failed` uses the cause fields alongside the
+The Debug retry record `operation_failed` uses the cause fields alongside the
 operation and attempt; for an S3 object operation, it and `operation_recovered`
 also carry the object `key`. A database connection attempt that schedules a
 retry uses `operation_failed` with `operation=database_connect` and `retry=true`.
@@ -810,7 +775,7 @@ A code or request identifier from a remote party, such as GitHub, AWS or the
 MAR account service, is written to a log field only when it is
 identifier-shaped (at most 128 letters, digits and `_.:/+-`) and not
 credential-shaped; otherwise the field is absent. Container startup, resource
-summaries, heartbeats, `target_task_arn`, and `task_killed` use the canonical
+heartbeats, `target_task_arn`, and `task_killed` use the canonical
 cluster-qualified ECS task ARN screen, whatever the ARN's length.
 
 Where a service failure still supplies an explanation only as text, the
@@ -881,6 +846,32 @@ throttles appear in Step Functions history because the handler could not log.
 Browser setup and update workers emit structured records with authored failure
 categories, stack/change-set identities and service metadata. CloudFormation
 also retains its reasons in the owning account's private stack events.
+
+Search for Warning `webhook_decision` with a failed signature check
+(`code=signature_missing`, `signature_prefix_missing`, `signature_not_hex` or
+`signature_mismatch`) or `code=installation_not_configured` when deliveries are
+being refused. Ordinary
+4xx refusals appear on the same record at Info. For a suspended GitHub App
+installation or invalid installed permissions, search for Error
+`github_readiness_failed`. The management page's corresponding
+`management_readiness_not_ready` record appears at Info. A review-list request
+that times out verifying findings counts returns 503 and writes Error
+`management_operation_failed` with `reason=review_findings_count_timed_out`.
+
+Search for Debug `model_catalog_discovery_failed` with
+`reason=connection_changed` for a catalog refresh made obsolete by a changed
+connection. A failure to retire that refresh is an Error on the same record
+with `operation=retire_obsolete_refresh`. When any other refresh result cannot
+be saved, Error `model_catalog_commit_failed` carries
+`operation=commit_catalog_result` and the cause.
+
+HTTP response lines are Debug. When the update page answers 503 because it
+cannot read its installation binding or sign-in configuration, Error
+`lifecycle_http_unavailable` names the `operation` and `reason`, with the cause
+and `http_request_id`. A binding that installation has not written yet also
+answers 503; that refusal is Info `lifecycle_http_unavailable` with
+`reason=binding_missing`. The same record appears if the binding is lost after
+installation.
 
 Status reporting runs separately from the review. Failed reporting can leave a
 stale/missing Check while the underlying work succeeds. Inspect reporting logs
@@ -1098,106 +1089,25 @@ confirm a stop. Resume can still use independent trusted stop proof.
 
 ## Fargate CPU and memory usage
 
-Select the stack's task log groups in CloudWatch Logs Insights (PrepareTask,
-provider ReviewTask/ExtractTask/NormalizeTask, FinalizeTask, and optionally auth,
-catalog and lifecycle helpers). Each workload container, including its native
-child processes, samples ECS metadata v4 `/stats` every 10 seconds, starting
-one second after sampler startup, plus a best-effort exit sample. MAR's task
-definitions have one workload container; these measurements exclude Fargate's
-internal infrastructure. Preparation normally runs in Lambda; the Fargate
-preparation fallback is measured here. Lambda usage is outside this dataset.
+At Info, search for `task_resource_usage` with `summary_type="final"` by
+`task_arn` or `run_id`. Tasks with a valid ECS metadata endpoint write one
+summary when the sampler shuts down. The summary reports sample and error
+counts, CPU average, p95 and peak as fractions of allocated CPU, and peak
+memory usage. The working-set peak excludes reclaimable file cache when that
+counter is available. A missing measurement indicates insufficient usable
+samples. An abrupt kill can prevent the final line.
 
-`task_resource_usage` is a cumulative structured log record every five minutes
-and at normal, failed or gracefully cancelled exit (`summary_type="final"`).
-Startup reads run asynchronously, HTTP reads are capped at 500ms, and exit cancels an in-flight
-read before allowing at most 100ms for the last read. The sampler cannot fail a
-stage. `task_resource_usage_unavailable` is logged once (INFO for absent/local
-metadata, WARN for read/format failures); unavailable measurements are omitted,
-never replaced by zero. `sample_error_count` counts failed reads. Repeated cached
-samples are ignored; CPU counter resets establish a new baseline.
+With `LogLevel` set to `DEBUG`, search for `heartbeat` by `task_arn`. Its
+`memory_bytes` is the latest accepted raw container memory sample, including
+file cache. Its `cpu_percent` is the latest measured interval's percentage of
+allocated CPU. A start, stale sample or CPU counter reset may leave fields
+absent. `task_resource_usage_unavailable` at Debug gives the reason when a
+metadata endpoint or sample is unavailable. The stage can continue.
 
-A heartbeat's `memory_bytes` is raw `memory_stats.usage` from the latest
-accepted sample, including cache. `cpu_percent` is the latest interval's
-percentage of allocated CPU, rounded to one decimal. The heartbeat reads
-cached observations without polling metadata. The startup line normally has
-neither field. CPU needs a valid interval and is absent after a counter reset
-until a new interval completes. Repeated timestamps and invalid reads do not
-refresh the cached sample. Both fields are omitted when the task's clock shows
-the sampler accepted the sample more than 20 seconds earlier. Measured zero
-appears as zero.
-
-CPU fractions use the difference in cumulative Linux `cpu_usage.total_usage`
-(nanoseconds) divided by successive metadata `read` timestamps and allocated
-vCPU from `/task` `Limits.CPU`. Thus 1.0 means all allocated CPU, including for
-0.25/0.5-vCPU tasks. The average is weighted by elapsed time; p95 is the nearest
-rank of observed interval fractions, and peak is the maximum interval fraction.
-These are interval measurements, so sub-interval CPU bursts are smoothed. Memory
-is the largest raw `memory_stats.usage` or `max_usage` observed, in bytes, including
-cache (no Docker CLI cache subtraction); `memory_peak_fraction` divides this by
-the task memory allocation. When `max_usage` is absent (cgroup v2), memory peak
-covers sampled usage only. Raw usage includes reclaimable cache and can therefore
-exaggerate the memory needed after downsizing. `memory_working_set_peak_bytes`
-and `memory_working_set_peak_fraction` additionally record the sampled peak after
-subtracting `total_inactive_file` (cgroup v1) or `inactive_file` (v2), as in the
-[current Docker CLI](https://docs.docker.com/reference/cli/docker/container/stats/).
-These working-set fields are absent when cache counters are unavailable;
-`memory_working_set_sample_count` identifies their coverage. Assess both raw and
-working-set peaks, allowing headroom for unsampled bursts. See [AWS's v4 endpoint contract](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate.html),
-[task limits](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-response.html),
-[example stats](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-fargate-examples.html)
-and [Docker's CPU/time and memory definitions](https://docs.docker.com/reference/api/engine/version/v1.51.yaml).
-
-Records carry `task_type`, `component`, `stage_agent` for extraction/grouping,
-`run_id`, `provider`, `reviewer_id`, `provider_attempt_id`,
-and `normalization_attempt_id` when applicable,
-plus task ARN, definition family/revision, allocated vCPU/MiB, `sample_count`,
-`cpu_sample_count`, `sampled_seconds` (valid CPU intervals), and
-`duration_seconds` (sampler lifetime). `provider` on extraction identifies the
-review being extracted; `stage_agent` identifies the executing agent.
-Very short tasks may have no valid CPU interval; a missing field means unknown.
-OOM/SIGKILL and the completion broker's hard-deadline `os.Exit` cannot run exit
-hooks: inspect the latest non-final cumulative record for that task ARN separately, without mixing it into complete-task aggregates.
-The first five minutes and the final sampling gap can be lost on a hard kill.
-
-Across reviews, summarize complete tasks without double counting intermediate
-records (CPU and memory outputs below are percentages):
-
-```sql
-filter msg = "task_resource_usage" and summary_type = "final"
-| stats count(*) as tasks,
-    count(cpu_average_fraction) as tasks_with_cpu,
-    count(memory_peak_bytes) as tasks_with_memory,
-    avg(cpu_average_fraction * 100) as mean_task_cpu_pct,
-    pct(cpu_p95_fraction * 100, 95) as p95_task_cpu_p95_pct,
-    max(cpu_peak_fraction * 100) as peak_cpu_pct,
-    pct(memory_peak_fraction * 100, 95) as p95_task_memory_peak_pct,
-    max(memory_peak_bytes / 1048576) as peak_memory_mib,
-    max(memory_working_set_peak_bytes / 1048576) as peak_working_set_mib,
-    sum(sample_count) as samples,
-    sum(cpu_sample_count) as cpu_intervals,
-    sum(sampled_seconds) as sampled_seconds,
-    sum(sample_error_count) as sample_errors
-  by task_type, allocated_vcpu, allocated_memory_mib
-| sort task_type asc
-```
-
-Add `filter run_id = "<run-id>"` for one review, or inspect records with
-`fields @timestamp, task_arn, run_id, component, provider, provider_attempt_id,
-normalization_attempt_id, task_definition_family, task_definition_revision`.
-The cross-task mean weights each task equally; the p95 column is the percentile
-of task p95s, not a pooled percentile of all underlying samples. Task counts
-include attempts with unavailable measurements; the `tasks_with_cpu`/
-`tasks_with_memory` columns show measured coverage. Check sample
-counts, durations and errors before deciding on sizing.
-
-No S3 objects, custom metrics, Container Insights, new AWS resources or task size
-changes are introduced. At 1,000 reviews/month × six tasks × seven records per
-30-minute task × a conservative 2 KiB/record, ingestion is about 0.086 GB/month.
-At the [current CloudWatch Logs example rate](https://aws.amazon.com/cloudwatch/pricing/)
-of $0.50/GB (US East, checked 2026-11-16), this is about $0.043/month before free
-tier, with negligible storage for 30 days of retention. Even doubling this
-volume stays well under $0.25/month. Metadata polling stays inside the task; there are
-no metric API calls. Query scan costs depend on the selected groups/time range.
+At the default level, search for Warning `task_memory_pressure` by task ARN or
+run ID. The line names the phase, working-set usage and task limit. A short
+spike can occur between samples. Use the retained ECS stop report and
+`task_killed` or `task_kill_unexplained` to investigate termination.
 
 ## Antigravity stalls
 

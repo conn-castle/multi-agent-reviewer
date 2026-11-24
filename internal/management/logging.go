@@ -155,16 +155,18 @@ func safeToken(s string) string {
 // operationFailed logs a dependency failure that needs operator attention.
 func operationFailed(ctx context.Context, status int, fallback string, err error, attrs ...any) {
 	attrs = append(append(attrs, "response_status", status), failureAttrs(fallback, err)...)
-	slog.ErrorContext(ctx, "management_operation_failed", attrs...)
+	level := slog.LevelError
+	switch fallback {
+	case "review_execution_unreadable", "review_findings_count_unverified", "review_pull_metadata_unavailable":
+		level = slog.LevelWarn
+	}
+	slog.Log(ctx, level, "management_operation_failed", attrs...)
 }
 
-// readinessFailed logs a GitHub readiness failure at the level of its state,
-// as graded by the readiness check (ReadinessFailure): an unconnected
-// installation is INFO and a choice the GitHub owner must change in GitHub is
-// WARN, both as management_readiness_not_ready; a broken state that needs
-// operator action stays ERROR management_operation_failed. The record adds
-// readiness_reason, the readiness check's own category. A failure without a
-// readiness state (for example an unconfigured check) is ERROR.
+// readinessFailed logs the page's readiness state and its reason. The check
+// has already written each state as github_readiness_failed at its level, so
+// a state that needs an operator stays one Error and this record, at Info,
+// only ties it to the page.
 func readinessFailed(ctx context.Context, status int, fallback string, err error, attrs ...any) {
 	var state ReadinessFailure
 	if !errors.As(err, &state) {
@@ -174,11 +176,10 @@ func readinessFailed(ctx context.Context, status int, fallback string, err error
 	attrs = append(append(attrs, "response_status", status), failureAttrs(fallback, err)...)
 	attrs = append(attrs, "readiness_reason", state.ReadinessReason())
 	level := state.ReadinessLevel()
-	msg := "management_readiness_not_ready"
 	if level >= slog.LevelError {
-		level, msg = slog.LevelError, "management_operation_failed"
+		level = slog.LevelInfo
 	}
-	slog.Log(ctx, level, msg, attrs...)
+	slog.Log(ctx, level, "management_readiness_not_ready", attrs...)
 }
 
 // A transient provider-status read degrades a 200 workspace response; it is
@@ -214,7 +215,14 @@ func transientProviderStatus(err error) bool {
 // rejected logs a client or security outcome. Callers pass only MAR-derived
 // identifiers, never submitted values.
 func rejected(ctx context.Context, status int, reason string, attrs ...any) {
-	slog.WarnContext(ctx, "management_request_rejected", append([]any{"reason", reason, "response_status", status}, attrs...)...)
+	level := slog.LevelInfo
+	switch reason {
+	case "request_too_large", "request_path_invalid", "request_body_invalid", "request_invalid", "page_not_found", "method_not_allowed", "form_invalid", "sign_in_required":
+		level = slog.LevelDebug
+	case "origin_mismatch", "sign_in_state_mismatch", "login_rate_limited":
+		level = slog.LevelWarn
+	}
+	slog.Log(ctx, level, "management_request_rejected", append([]any{"reason", reason, "response_status", status}, attrs...)...)
 }
 
 // rejectedFailure logs a client outcome caused by err, adding err's

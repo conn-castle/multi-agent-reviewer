@@ -108,7 +108,7 @@ func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLR
 		// Fixed route categories only: setup tokens, OAuth codes and onboarding
 		// state are carried in URLs and must never enter request logs.
 		if route != "other" && route != "health" {
-			slog.InfoContext(ctx, "management_http_response", "route", route, "method", r.Method, "response_status", w.status, "duration_ms", time.Since(started).Milliseconds(), "redirected", w.header.Get("Location") != "")
+			slog.DebugContext(ctx, "management_http_response", "route", route, "method", r.Method, "response_status", w.status, "duration_ms", time.Since(started).Milliseconds(), "redirected", w.header.Get("Location") != "")
 		}
 		out := events.LambdaFunctionURLResponse{StatusCode: w.status, Body: w.body.String(), Headers: map[string]string{}, Cookies: w.header.Values("Set-Cookie")}
 		if !utf8.Valid(w.body.Bytes()) {

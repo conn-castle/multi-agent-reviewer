@@ -97,38 +97,13 @@ func TestFinalizationDiagnosticsDistinguishPublicationAndHistory(t *testing.T) {
 			Failed   bool   `json:"failed"`
 			ReviewID int64  `json:"review_id"`
 		}
-		phases := map[string]telemetry.Event{}
-		for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-			var item struct {
-				Message string          `json:"msg"`
-				Event   telemetry.Event `json:"event"`
-			}
-			if json.Unmarshal(line, &item) != nil {
-				t.Fatal("invalid structured log")
-			}
-			if item.Message == "finalization_completed" {
-				if json.Unmarshal(line, &summary) != nil {
-					t.Fatal("bad summary")
-				}
-			}
-			if item.Message == "stage_timing" && item.Event.Phase == "completed" {
-				phases[item.Event.Name] = item.Event
-			}
-		}
-		if summary.Message == "" || summary.Created == recovery || summary.Reused != recovery || summary.History != recovery || summary.Failed == recovery || summary.ReviewID < 1 {
-			t.Fatalf("wrong partial/recovery diagnostics: %+v", summary)
-		}
-		for _, name := range []string{"verify_artifacts", "github_publisher_identity", "render_publication", "database_publication_lookup", "github_marker_lookup", "build_history_record", "database_history_write"} {
-			if _, ok := phases[name]; !ok {
-				t.Fatalf("missing phase %s", name)
-			}
-		}
-		expected := "failed"
+		decodeCompletion(t, &logs, &summary)
 		if recovery {
-			expected = "success"
-		}
-		if phases["database_history_write"].Outcome != expected {
-			t.Fatal("incorrect database outcome")
+			if summary.Message != "" || !strings.Contains(logs.String(), `"operation":"commit_review_history"`) {
+				t.Fatalf("recovery should emit the history phase without a completion summary: %s", &logs)
+			}
+		} else if summary.Message == "" || !summary.Created || summary.Reused || summary.History || !summary.Failed || summary.ReviewID < 1 {
+			t.Fatalf("wrong partial publication diagnostics: %+v", summary)
 		}
 		if strings.Contains(logs.String(), "Looks good.") {
 			t.Fatal("review body in operational logs")
@@ -329,7 +304,7 @@ func TestHistoryConflictReasonReachesFinalizationSummary(t *testing.T) {
 	}
 }
 
-func TestHistoryTimingCompletesWhenBoundaryRejectsWrite(t *testing.T) {
+func TestHistoryFailureIsVisibleWhenBoundaryRejectsWrite(t *testing.T) {
 	fx := newFixture(t)
 	ctx, cancel := context.WithCancel(telemetry.Local(context.Background(), "finalize", fx.runID))
 	defer cancel()
@@ -341,16 +316,13 @@ func TestHistoryTimingCompletesWhenBoundaryRejectsWrite(t *testing.T) {
 	if _, err := Run(ctx, fx.request(true), deps); err == nil {
 		t.Fatal("rejected history write succeeded")
 	}
-	completed := 0
-	for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
-		var record struct {
-			Event telemetry.Event `json:"event"`
-		}
-		if json.Unmarshal(line, &record) == nil && record.Event.Name == "database_history_write" && record.Event.Phase == "completed" && record.Event.Outcome == "failed" {
-			completed++
-		}
+	var failed struct {
+		Msg     string `json:"msg"`
+		Phase   string `json:"phase"`
+		Failure string `json:"failure"`
 	}
-	if completed != 1 {
-		t.Fatalf("history rejection has %d terminal timing events", completed)
+	decodeCompletion(t, &logs, &failed)
+	if failed.Msg != "finalization_completed" || failed.Failure == "" {
+		t.Fatalf("missing history write failure: %s", &logs)
 	}
 }

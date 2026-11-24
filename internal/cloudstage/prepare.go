@@ -44,7 +44,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	defer func() {
 		if retErr != nil {
 			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
-				logEndedDeadline(ctx, "run_id", StageRunID(raw), "phase", outcome.Phase)
+				logEndedDeadline(ctx, slog.LevelError, "run_id", StageRunID(raw), "phase", outcome.Phase)
 			}
 		}
 	}()
@@ -159,23 +159,9 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("write_preparation_result", err)
 	}
-	logPreparationCompletion(ctx, prepared.Manifest.ReviewRange)
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	prepare.CaptureDescription(ctx, prepared)
 	return out, nil
-}
-
-func logPreparationCompletion(ctx context.Context, reviewRange *prepare.ReviewRange) {
-	attrs := []any{"status", StatusRecorded}
-	if reviewRange != nil {
-		switch reviewRange.Scope {
-		case "full":
-			attrs = append(attrs, "review_range", "full")
-		case "incremental":
-			attrs = append(attrs, "review_range", "incremental")
-		}
-	}
-	slog.InfoContext(ctx, "preparation_completion", attrs...)
 }
 
 // writeReportingHead retains the admitted head for reporting. A retained head

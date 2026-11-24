@@ -513,7 +513,6 @@ func logProviderCompleted(runID string, attempt ProviderAttempt) {
 		slog.Warn("review_pr_provider_completed", attrs...)
 		return
 	}
-	slog.Info("review_pr_provider_completed", attrs...)
 }
 
 // logRunCompleted records the aggregate result and the first failure: which
@@ -525,7 +524,6 @@ func logRunCompleted(agg Result, reason string, firstErr error) {
 		attrs = append(attrs, "normalization_attempt_id", agg.Normalization.AttemptID)
 	}
 	if !agg.Failed {
-		slog.Info("review_pr_completed", attrs...)
 		return
 	}
 	if class, ok := failureClassification(firstErr); ok {

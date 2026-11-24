@@ -679,7 +679,7 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 		t.Fatal("report failure was hidden or broke licensing", view.AccountMessage)
 	}
 	record := logs.find("installation_details_report_failed", "")
-	assertFields(t, record, map[string]any{"level": "ERROR", "service_http_status": 503, "service_code": "licensing_unavailable",
+	assertFields(t, record, map[string]any{"level": "WARN", "service_http_status": 503, "service_code": "licensing_unavailable",
 		"service_request_id": "meta-request"})
 	if record["error_types"] == nil {
 		t.Fatalf("installation report lost the error type: %v", record)

@@ -33,6 +33,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	store, err := host.loadStore(ctx)
 	storePhase(err)
 	if err != nil {
+		ctx = logctx.With(ctx, "operation", "open_store", slog.Attr{Key: "dependency_cause", Value: logctx.CauseOf(err).Attr().Value})
 		return uncommittedNormalize(req.Agent, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
 	logctx.Phase(ctx, "hydrate_grouping_input")
@@ -90,7 +91,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		WorkDir:                workDir,
 	})
 	phase(result.Err)
-	logEndedDeadline(ctx, "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID)
+	logEndedDeadline(ctx, slog.LevelError, "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID)
 	logNormalizationCompletion(ctx, req, result)
 	if result.Skipped {
 		return Outcome{Status: StatusNoop, Classification: string(reviewer.NativeFailed)}, nil
@@ -118,7 +119,8 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 // logNormalizationCompletion records the grouping result as one structured
 // record, like review_completion and extraction_completion. A committed FAILED
 // aggregate (for example a missing extraction or an upload failure outside the
-// model call) and an uncommitted attempt are ERROR.
+// model call), an uncommitted attempt, and a run where no native reviewer
+// succeeded are ERROR: each means the review as a whole failed.
 func logNormalizationCompletion(ctx context.Context, req NormalizeRequest, result stage.NormalizationResult) {
 	committed := stage.ManifestCommittedNormalization(result)
 	outcome, classification := result.Manifest.Outcome, result.Manifest.Classification
@@ -128,12 +130,14 @@ func logNormalizationCompletion(ctx context.Context, req NormalizeRequest, resul
 	case !committed && classification == "":
 		classification = string(reviewer.Classify(result.Err))
 	}
-	level := slog.LevelInfo
-	if !result.Skipped && (!committed || outcome != "success") {
-		level = slog.LevelError
+	if committed && outcome == "success" {
+		return
 	}
 	detail := withFailureDetail(Outcome{}, result.Err)
-	slog.Log(ctx, level, "normalization_completion", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID,
+	if result.Skipped {
+		detail.Message = "no native reviewer completed successfully"
+	}
+	slog.ErrorContext(ctx, "normalization_completion", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID,
 		"committed", committed, "outcome", outcome, "classification", classification, "phase", detail.Phase, "diagnostic", detail.Message,
 		"provider_count", len(req.Providers), "warning_count", len(result.Warnings))
 }

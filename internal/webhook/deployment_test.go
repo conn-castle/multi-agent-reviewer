@@ -66,7 +66,7 @@ func TestDeploymentRetentionFailureStartsNothing(t *testing.T) {
 	if err != nil || response.StatusCode != 503 || len(starter.calls) != 0 || store.puts != 1 || len(store.objects) != 0 {
 		t.Fatalf("retention failure hidden: response=%+v starts=%d puts=%d err=%v", response, len(starter.calls), store.puts, err)
 	}
-	if !strings.Contains(logs.String(), `"operation":"retain_deployment"`) || !strings.Contains(logs.String(), `"operation":"load_deployment","duration_ms":`) {
+	if !strings.Contains(logs.String(), `"operation":"retain_deployment"`) || !strings.Contains(logs.String(), `"msg":"webhook_decision"`) {
 		t.Fatalf("cannot distinguish snapshot loading from retention: %s", logs.String())
 	}
 }

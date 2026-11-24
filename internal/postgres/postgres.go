@@ -91,7 +91,7 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 		pending = nil
 		if err == nil {
 			if attempts > 1 {
-				log.InfoContext(ctx, "database_connect_recovered", "attempt", attempts, "elapsed_ms", time.Since(started).Milliseconds())
+				log.DebugContext(ctx, "database_connect_recovered", "attempt", attempts, "elapsed_ms", time.Since(started).Milliseconds())
 			}
 			return db, nil
 		}
@@ -110,7 +110,7 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 			giveUp(attrs)
 			break
 		}
-		log.WarnContext(ctx, "operation_failed", append(attrs, "operation", "database_connect", "retry", true, "resume_elapsed_ms", time.Since(started).Milliseconds())...)
+		log.DebugContext(ctx, "operation_failed", append(attrs, "operation", "database_connect", "retry", true, "resume_elapsed_ms", time.Since(started).Milliseconds())...)
 		pending = attrs
 		timer := time.NewTimer(resumeRetry)
 		select {

@@ -212,7 +212,7 @@ func TestBoundedVerifiedUploadHTTPFaults(t *testing.T) {
 				if phases["first_response_byte"] != nil || record["deadline_cause"] != "attempt_deadline" || record["upload_attempt"] != float64(1) {
 					t.Fatalf("incorrect stalled reply diagnosis: %v", record)
 				}
-				if tc.mode == "committed" && record["level"] != "WARN" {
+				if tc.mode == "committed" && record["level"] != "DEBUG" {
 					t.Fatalf("recoverable timeout was not expected: %v", record)
 				}
 			}

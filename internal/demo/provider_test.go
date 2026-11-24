@@ -163,12 +163,9 @@ func TestRunProviderRecordsStatusFailureDetailAndProcessMetadata(t *testing.T) {
 
 func TestRunProviderRecordsClaudeReviewIntensity(t *testing.T) {
 	statusDocker(t, `{"classification":"success"}`, "0", true)
-	result, manifest, output := providerRun(t, reviewer.Claude)
+	result, manifest, _ := providerRun(t, reviewer.Claude)
 	if result.Err != nil || manifest.Outcome != "success" {
 		t.Fatalf("err=%v manifest=%+v", result.Err, manifest)
-	}
-	if record := output.record(t, "demo_native_provider_completed"); record["level"] != "INFO" || record["run_id"] != "provider-test" || record["classification"] != "success" || record["detail"] != nil {
-		t.Fatalf("record=%v", record)
 	}
 	if manifest.ReviewIntensity == "" || manifest.ReviewIntensity != result.Manifest.ReviewIntensity {
 		t.Fatalf("review intensity=%q", manifest.ReviewIntensity)

@@ -368,27 +368,17 @@ On an authorized disposable installation, use a normal review, a slow review
 with a detached extraction, a retry or failure, and a full-hour case to verify
 the deployed log delivery and volume.
 
-- In CloudWatch, check that the container writes its first INFO `heartbeat`
-  promptly after startup and attempts another once a minute while the command
-  lives. Record each task's lifetime and compare the last heartbeat sequence
-  with the task's observed exit. Record startup omissions and delivery gaps.
-- Compare live `memory_bytes` and `cpu_percent` with ECS metadata observations
-  and the existing cumulative `task_resource_usage` summaries. Confirm that
-  `part` follows the stage's top-level timing records, or names `finalize` and
-  normalization's `initialize_durable_timing` where those have none, and that
-  the agent-output count grows during native review and detached extraction.
-  Check that evidence retention and stdout outcomes still match the stage's
-  existing contract.
-- Verify successful normal Lambda preparation, ECS fallback, and fixture
-  preparation emit INFO `preparation_completion` after their respective
-  commits. Check the reported scope against the manifest, and exercise failed
-  commits and replay. Use the run and invocation or task IDs to correlate the
-  log with the stored result.
-- Record the count and ingested bytes of both added event types. For planning,
-  10 starts and 17 task-minutes estimate 27 heartbeats and one Lambda
-  preparation line, about 15.35 KB in total at 550 bytes per heartbeat and
-  500 bytes per Lambda line. An ECS preparation line uses 650 bytes in that
-  estimate. Measure billed volume on the installation.
+- At the default level, correlate Info `work_phase` records and Info Check
+  receipts by run, execution and task ID. Inspect the preparation result and
+  run manifest for the committed scope. Exercise failed commits and replay.
+- At Info, verify one `task_resource_usage` record with `summary_type="final"`
+  for each task whose resource sampler shuts down normally. Compare its sample
+  counts and CPU and memory summary with ECS metadata.
+- Enable Debug when checking heartbeats. Compare the last sequence with the
+  observed exit and live CPU and memory samples with ECS metadata. Check
+  evidence retention and the stage stdout outcome.
+- Measure billed ingestion with CloudWatch `IncomingBytes` for each
+  default-level run. Record delivery counts and any AWS platform failure reports.
 
 ## Stop logging on a disposable installation
 
@@ -441,13 +431,19 @@ run remains failed. This contains the native rendering defect; it does not fix i
 Rule 10 caps ingestion and storage at $1 per 10,000 reviews. The working
 ceiling is **169,000 bytes per review** at the plan's first-tier ingestion
 and storage prices, using a conservative 90-day storage allowance. Run the
-offline composition with `go test -v ./internal/logbudget`. Its totals multiply caps
-on real boundary-test output by scenario counts and include an offline reserve
-of 1,500 bytes per Lambda invocation for AWS platform records, which the
-installed measurement replaces. At Lambda system level `WARN` a successful
-invocation writes no AWS system line. An interim overage means the cost gate still
-needs evidence. Offline stage and function tests cover selected workloads and
-fake external services. They lack live orchestration, provider and publication
+offline composition with `go test -v ./internal/logbudget`. It reports the
+measured application bytes and allocations for each workload. Its budget gate fails only
+when a healthy review's application allocations, with one reviewer or four,
+exceed the 136,000-byte application target, which leaves at least 33 KB of
+the ceiling for platform records and workload variance. The slow, retrying,
+failing and preparation-fallback workloads are reported, not enforced. The
+figures include stage outcome stdout, final task resource
+summaries, and a 26-byte reserve per event. The separate platform stress
+estimate adds an offline reserve of 1,500 bytes per Lambda invocation for AWS
+platform records, which the installed measurement replaces. At Lambda system
+level `WARN` a successful invocation writes no AWS system line. Offline stage and function
+tests cover selected workloads and fake external services. They lack live
+orchestration, provider and publication
 traffic, exact delivery counts, platform logs and log-driver behavior. The
 default tests use fixture preparation in the Lambda wrapper and measure the
 live preparation stage through its snapshot upload and capacity-failure
@@ -471,7 +467,7 @@ of those windows, including other reviews and operator polling.
 | Case            | Workload and completion evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Normal          | Send a signed delivery, ignored deliveries and a redelivery with the original delivery ID. Verify one admitted run, four committed native results and extractions, a passed join, successful grouping and terminal publication or equivalent canary evidence.                                                                                                                                                                                                                                                                                                          |
-| Slow, full hour | Use a controlled fixture that delays work at real stage boundaries. Use one clock with roughly 10 minutes for admission and preparation, four parallel 28-minute reviewers, four parallel 17-minute extractions and grouping to minute 60. Include orchestration in those windows. Observe the original execution timeout, task stop evidence, whether grouping wrote its own outcome and final resource summary before it was stopped, and whether finalization ran. Record actual timing and any capacity fallback. A short run cannot establish the one-hour total. |
+| Slow, full hour | Use a controlled fixture that delays work at real stage boundaries. Use one clock with roughly 10 minutes for admission and preparation, four parallel 28-minute reviewers, four parallel 17-minute extractions and grouping to minute 60. Include orchestration in those windows. Observe the original execution timeout, task stop evidence, whether grouping wrote its own outcome before it was stopped, and whether finalization ran. Record actual timing and any capacity fallback. A short run cannot establish the one-hour total. |
 | Retrying        | Inject a transient first reviewer launch failure and extraction image-pull failure in the fixture, retry dependency calls and redeliver a status operation. Verify a subsequent launch starts, a sibling succeeds and the final result arrives. Count each attempt and verify the redelivery reuses its retained result.                                                                                                                                                                                                                                               |
 | Failing         | In an owned development task induce a reviewer memory kill and a terminal extraction, grouping, storage or reporting failure. Verify the ECS reason, sibling outcomes, retained artifacts and the actual terminal join/publication result. Include repeated STOPPED delivery if exercised.                                                                                                                                                                                                                                                                             |
 
@@ -492,8 +488,7 @@ retry, reporting and log-delivery settings for each measured case.
    completions, extraction status calls, reconciliation, retries, queue
    messages and worker invocations, the join and terminal reports. Include
    review-caused lifecycle calls such as ECS, execution and database events.
-   Record each task start and lifetime, actual heartbeat and resource
-   snapshot counts, and whether any stream lost records near a kill.
+   Record task starts, lifetimes and any missing log delivery near a kill.
 2. Retrieve every event in the corresponding CloudWatch Logs streams and
    window. Join MAR records by correlation fields and ECS stream. Join
    runtime records by Lambda request ID, using the invocation's stream and
@@ -577,7 +572,7 @@ signed-in GitHub account that is the MAR owner or a management administrator.
    ID. It checks retained artifacts only, not GitHub.
 2. On the pull request, confirm the **Multi-Agent Review** Check for that run
    shows "Review incomplete — action required" with **Resume review**. If it
-   does not, investigate the run's `review_report_completed` and
+   does not, investigate the run's `review_status_update_failed` and
    `review_resume_unavailable` records; the run is not ready. Otherwise choose
    **Resume review** and confirm a `webhook_decision` record with
    `response_status` `202`

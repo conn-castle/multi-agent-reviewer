@@ -28,6 +28,9 @@ func statsJSON(second int, cpu uint64, memory uint64, peak string) string {
 func resourceRecords(t *testing.T, buf *bytes.Buffer) []map[string]any {
 	t.Helper()
 	var records []map[string]any
+	if buf.Len() == 0 {
+		return records
+	}
 	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
 		var record map[string]any
 		if err := json.Unmarshal([]byte(line), &record); err != nil {
@@ -93,7 +96,7 @@ func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 				logger = logger.With(logctx.TaskARN, canonical)
 			}
 			logger = logger.With("task_type", "CodexReviewTask", "run_id", "abcdefghijklmnop", "provider", "codex", "provider_attempt_id", "codexattempt0001")
-			stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, time.Hour, nil)
+			stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, nil)
 			defer stop()
 			for range 3 {
 				awaitResourceRequest(t, ready)
@@ -111,7 +114,7 @@ func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 				t.Fatalf("unexpected task ARN in resource summary: %v", r)
 			}
 			for key, want := range map[string]any{
-				"msg": "task_resource_usage", "summary_type": "final", "component": "review", "task_type": "CodexReviewTask",
+				"msg": "task_resource_usage", "level": "INFO", "summary_type": "final", "component": "review", "task_type": "CodexReviewTask",
 				"run_id": "abcdefghijklmnop", "provider": "codex", "provider_attempt_id": "codexattempt0001",
 				"task_definition_family": "mar-codex", "task_definition_revision": "42",
 				"allocated_vcpu": 0.5, "allocated_memory_mib": float64(512),
@@ -134,94 +137,6 @@ func TestTaskResourceSummaryFromSuccessiveStats(t *testing.T) {
 				t.Fatalf("summary exceeds cost estimate: %d bytes", logs.Len())
 			}
 		})
-	}
-}
-
-func TestTaskResourceStatsUnavailable(t *testing.T) {
-	for _, body := range []string{"http-error", `not-json`, `{}`, `{"read":"2026-11-16T00:00:00Z","cpu_stats":{"cpu_usage":{"total_usage":0}}}`} {
-		t.Run(body, func(t *testing.T) {
-			ready := make(chan struct{}, 10)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/task" {
-					fmt.Fprint(w, resourceMetadata)
-					return
-				}
-				if body == "http-error" {
-					w.WriteHeader(503)
-				} else {
-					fmt.Fprint(w, body)
-				}
-				select {
-				case ready <- struct{}{}:
-				default:
-				}
-			}))
-			defer server.Close()
-			var logs bytes.Buffer
-			stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), 5*time.Millisecond, time.Hour, nil)
-			defer stop()
-			for range 3 {
-				awaitResourceRequest(t, ready)
-			}
-			stop()
-			warnings := 0
-			for _, r := range resourceRecords(t, &logs) {
-				if r["msg"] == "task_resource_usage_unavailable" {
-					warnings++
-					continue
-				}
-				if r["sample_count"] != float64(0) {
-					t.Error(r)
-				}
-				for _, key := range []string{"cpu_average_fraction", "cpu_p95_fraction", "cpu_peak_fraction", "memory_peak_bytes", "memory_peak_fraction"} {
-					if _, ok := r[key]; ok {
-						t.Errorf("fabricated %s: %v", key, r)
-					}
-				}
-			}
-			if warnings != 1 {
-				t.Fatalf("warnings=%d: %s", warnings, &logs)
-			}
-		})
-	}
-}
-
-func TestTaskResourceMissingEndpoint(t *testing.T) {
-	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
-	old := slog.Default()
-	defer slog.SetDefault(old)
-	var logs bytes.Buffer
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	StartTaskResources(t.Context())()
-	r := resourceRecords(t, &logs)
-	if len(r) != 1 || r[0]["msg"] != "task_resource_usage_unavailable" || r[0]["level"] != "INFO" {
-		t.Fatal(r)
-	}
-}
-
-func TestTaskResourceShutdownCancelsBlockedEndpoint(t *testing.T) {
-	ready := make(chan struct{}, 10)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/task" {
-			fmt.Fprint(w, resourceMetadata)
-			return
-		}
-		ready <- struct{}{}
-		<-r.Context().Done()
-	}))
-	defer server.Close()
-	var logs bytes.Buffer
-	stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), time.Hour, time.Hour, nil)
-	defer stop()
-	awaitResourceRequest(t, ready)
-	started := time.Now()
-	stop()
-	if elapsed := time.Since(started); elapsed > 300*time.Millisecond {
-		t.Fatalf("shutdown blocked for %s", elapsed)
-	}
-	r := resourceRecords(t, &logs)
-	if r[len(r)-1]["sample_count"] != float64(0) {
-		t.Fatal(r)
 	}
 }
 
@@ -248,7 +163,7 @@ func TestTaskResourceCounterResetAndCachedSamples(t *testing.T) {
 	}))
 	defer server.Close()
 	var logs bytes.Buffer
-	stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), 5*time.Millisecond, time.Hour, nil)
+	stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), 5*time.Millisecond, nil)
 	defer stop()
 	for range 4 {
 		awaitResourceRequest(t, ready)
@@ -278,7 +193,7 @@ func TestTaskResourceP95DiffersFromPeak(t *testing.T) {
 	}))
 	defer server.Close()
 	var logs bytes.Buffer
-	stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), time.Millisecond, time.Hour, nil)
+	stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), time.Millisecond, nil)
 	defer stop()
 	for range 21 {
 		awaitResourceRequest(t, ready)
@@ -287,73 +202,6 @@ func TestTaskResourceP95DiffersFromPeak(t *testing.T) {
 	r := resourceRecords(t, &logs)[0]
 	if r["cpu_p95_fraction"] != float64(19) || r["cpu_peak_fraction"] != float64(20) || r["cpu_average_fraction"] != 10.5 {
 		t.Fatal(r)
-	}
-}
-
-type resourceNotifyWriter func([]byte) (int, error)
-
-func (w resourceNotifyWriter) Write(p []byte) (int, error) { return w(p) }
-
-func TestTaskResourceMetadataRetryPeriodicAndFinalRead(t *testing.T) {
-	for _, failure := range []string{"http-error", `{"Family":"mar-codex","Revision":"42"}`} {
-		t.Run(failure, func(t *testing.T) {
-			var metadataCalls atomic.Int32
-			var finishing atomic.Bool
-			sampled := make(chan struct{}, 10)
-			periodic := make(chan struct{}, 10)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/task" {
-					if metadataCalls.Add(1) == 1 {
-						if failure == "http-error" {
-							w.WriteHeader(503)
-						} else {
-							fmt.Fprint(w, failure)
-						}
-					} else {
-						fmt.Fprint(w, resourceMetadata)
-					}
-					return
-				}
-				if finishing.Load() {
-					fmt.Fprint(w, statsJSON(10, 3_500_000_000, 256<<20, ""))
-				} else {
-					fmt.Fprint(w, statsJSON(0, 1_000_000_000, 64<<20, ""))
-				}
-				select {
-				case sampled <- struct{}{}:
-				default:
-				}
-			}))
-			defer server.Close()
-			var logs bytes.Buffer
-			writer := resourceNotifyWriter(func(p []byte) (int, error) {
-				n, err := logs.Write(p)
-				if bytes.Contains(p, []byte(`"summary_type":"periodic"`)) {
-					select {
-					case periodic <- struct{}{}:
-					default:
-					}
-				}
-				return n, err
-			})
-			stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(writer, nil)), 5*time.Millisecond, 15*time.Millisecond, nil)
-			defer stop()
-			awaitResourceRequest(t, sampled)
-			awaitResourceRequest(t, periodic)
-			finishing.Store(true)
-			stop()
-			records := resourceRecords(t, &logs)
-			warnings := 0
-			for _, r := range records {
-				if r["msg"] == "task_resource_usage_unavailable" {
-					warnings++
-				}
-			}
-			final := records[len(records)-1]
-			if warnings != 1 || final["summary_type"] != "final" || final["memory_peak_bytes"] != float64(256<<20) || final["cpu_average_fraction"] != 0.5 || final["sample_error_count"] != float64(1) {
-				t.Fatal(records)
-			}
-		})
 	}
 }
 
@@ -382,13 +230,139 @@ func TestTaskResourceWorkingSetCacheFormats(t *testing.T) {
 			}))
 			defer server.Close()
 			var logs bytes.Buffer
-			stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), 5*time.Millisecond, time.Hour, nil)
+			stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), 5*time.Millisecond, nil)
 			defer stop()
 			awaitResourceRequest(t, ready)
 			stop()
 			r := resourceRecords(t, &logs)[0]
 			if r["memory_working_set_peak_bytes"] != tc.want {
 				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestTaskResourceStatsUnavailable(t *testing.T) {
+	for _, body := range []string{"http-error", `not-json`, `{}`, `{"read":"2026-11-16T00:00:00Z","cpu_stats":{"cpu_usage":{"total_usage":0}}}`} {
+		t.Run(body, func(t *testing.T) {
+			ready := make(chan struct{}, 10)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/task" {
+					fmt.Fprint(w, resourceMetadata)
+					return
+				}
+				if body == "http-error" {
+					w.WriteHeader(503)
+				} else {
+					fmt.Fprint(w, body)
+				}
+				select {
+				case ready <- struct{}{}:
+				default:
+				}
+			}))
+			defer server.Close()
+			var logs bytes.Buffer
+			stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), 5*time.Millisecond, nil)
+			defer stop()
+			for range 3 {
+				awaitResourceRequest(t, ready)
+			}
+			stop()
+			records := resourceRecords(t, &logs)
+			if len(records) != 1 || records[0]["msg"] != "task_resource_usage" ||
+				records[0]["summary_type"] != "final" || records[0]["level"] != "INFO" ||
+				records[0]["sample_count"] != float64(0) || records[0]["sample_error_count"] == float64(0) ||
+				records[0]["sample_error_count"] == nil ||
+				records[0]["cpu_average_fraction"] != nil || records[0]["memory_peak_bytes"] != nil {
+				t.Fatalf("unexpected default-level resource records: %s", &logs)
+			}
+		})
+	}
+}
+
+func TestTaskResourceMissingEndpoint(t *testing.T) {
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	old := slog.Default()
+	defer slog.SetDefault(old)
+	var logs bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	StartTaskResources(t.Context())()
+	r := resourceRecords(t, &logs)
+	if len(r) != 1 || r[0]["msg"] != "task_resource_usage_unavailable" || r[0]["level"] != "DEBUG" {
+		t.Fatal(r)
+	}
+}
+
+func TestTaskResourceShutdownCancelsBlockedEndpoint(t *testing.T) {
+	ready := make(chan struct{}, 10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/task" {
+			fmt.Fprint(w, resourceMetadata)
+			return
+		}
+		ready <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	var logs bytes.Buffer
+	stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, nil)), time.Hour, nil)
+	defer stop()
+	awaitResourceRequest(t, ready)
+	started := time.Now()
+	stop()
+	if elapsed := time.Since(started); elapsed > 300*time.Millisecond {
+		t.Fatalf("shutdown blocked for %s", elapsed)
+	}
+	r := resourceRecords(t, &logs)
+	if len(r) != 1 || r[0]["msg"] != "task_resource_usage" || r[0]["sample_count"] != float64(0) {
+		t.Fatal(r)
+	}
+}
+
+func TestTaskResourceMetadataRetryAndFinalRead(t *testing.T) {
+	for _, failure := range []string{"http-error", `{"Family":"mar-codex","Revision":"42"}`} {
+		t.Run(failure, func(t *testing.T) {
+			var metadataCalls atomic.Int32
+			var finishing atomic.Bool
+			var finalReads atomic.Int32
+			sampled := make(chan struct{}, 10)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/task" {
+					if metadataCalls.Add(1) == 1 {
+						if failure == "http-error" {
+							w.WriteHeader(503)
+						} else {
+							fmt.Fprint(w, failure)
+						}
+					} else {
+						fmt.Fprint(w, resourceMetadata)
+					}
+					return
+				}
+				if finishing.Load() {
+					finalReads.Add(1)
+					fmt.Fprint(w, statsJSON(10, 3_500_000_000, 256<<20, ""))
+				} else {
+					fmt.Fprint(w, statsJSON(0, 1_000_000_000, 64<<20, ""))
+				}
+				select {
+				case sampled <- struct{}{}:
+				default:
+				}
+			}))
+			defer server.Close()
+			var logs bytes.Buffer
+			stop := startTaskResources(server.URL+"/task", server.Client(), slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})), 5*time.Millisecond, nil)
+			defer stop()
+			awaitResourceRequest(t, sampled)
+			finishing.Store(true)
+			stop()
+			records := resourceRecords(t, &logs)
+			if len(records) != 2 || records[0]["msg"] != "task_resource_usage_unavailable" || records[0]["level"] != "DEBUG" ||
+				records[1]["msg"] != "task_resource_usage" || records[1]["summary_type"] != "final" || records[1]["sample_error_count"] != float64(1) ||
+				finalReads.Load() == 0 || metadataCalls.Load() != 2 {
+				t.Fatal(records)
 			}
 		})
 	}
@@ -439,9 +413,10 @@ func TestHeartbeatUsesSamplesWithoutWaitingForMetadata(t *testing.T) {
 	var heartbeat syncLog
 	var summary bytes.Buffer
 	old := slog.Default()
-	slog.SetDefault(logctx.New(&heartbeat, "review"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&heartbeat, "review")
 	defer slog.SetDefault(old)
-	stop := startTaskResources(server.URL+"/task", server.Client(), logctx.New(&summary, "review"), 25*time.Millisecond, time.Hour, ctx)
+	stop := startTaskResources(server.URL+"/task", server.Client(), logctx.New(&summary, "review"), 25*time.Millisecond, ctx)
 	defer stop()
 	next := func() request {
 		t.Helper()
@@ -459,7 +434,7 @@ func TestHeartbeatUsesSamplesWithoutWaitingForMetadata(t *testing.T) {
 		line := heartbeat.record(t, sequence)
 		logctxtest.RequireCommon(t, []map[string]any{line}, "review")
 		for key, want := range map[string]any{"memory_bytes": memory, "cpu_percent": cpu, "sequence": float64(sequence),
-			"msg": "heartbeat", "level": "INFO", "task_arn": "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef"} {
+			"msg": "heartbeat", "level": "DEBUG", "task_arn": "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef0123456789abcdef"} {
 			if value, exists := line[key]; value != want || exists != (want != nil) {
 				t.Fatalf("%s=%v, want %v: %v", key, value, want, line)
 			}
@@ -489,10 +464,10 @@ func TestHeartbeatUsesSamplesWithoutWaitingForMetadata(t *testing.T) {
 		t.Fatalf("reads = %d /task and %d /stats, want 1 and 7", taskReads.Load(), statsReads.Load())
 	}
 	r := resourceRecords(t, &summary)
-	if len(r) != 2 || r[0]["msg"] != "task_resource_usage_unavailable" || r[0]["reason"] != "stats_fields_missing" ||
-		r[1]["msg"] != "task_resource_usage" || r[1]["summary_type"] != "final" || r[1]["sample_count"] != float64(4) ||
-		r[1]["sample_error_count"] != float64(1) || r[1]["cpu_sample_count"] != float64(2) || r[1]["memory_peak_bytes"] != float64(210) {
-		t.Fatalf("resource summary changed: %v", r)
+	if len(r) != 1 || r[0]["msg"] != "task_resource_usage" || r[0]["summary_type"] != "final" ||
+		r[0]["sample_count"] != float64(4) || r[0]["sample_error_count"] != float64(1) ||
+		r[0]["cpu_sample_count"] != float64(2) || r[0]["memory_peak_bytes"] != float64(210) {
+		t.Fatalf("unexpected final resource summary: %v", r)
 	}
 	log(7, float64(42), float64(0)) // A measured zero is retained.
 	observed.Resources.Store(&stageprogress.ResourceSample{Accepted: time.Now().Add(-21 * time.Second), MemoryBytes: 500})
@@ -502,7 +477,8 @@ func TestHeartbeatUsesSamplesWithoutWaitingForMetadata(t *testing.T) {
 func TestMarkPartNamesOnlyTheHeartbeatPart(t *testing.T) {
 	var logs syncLog
 	old := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "finalize"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, "finalize")
 	defer slog.SetDefault(old)
 	ctx, progress := stageprogress.With(t.Context(), false)
 	ctx = Local(ctx, "finalize", "abcdefghijklmnop")
@@ -518,7 +494,7 @@ func TestMarkPartNamesOnlyTheHeartbeatPart(t *testing.T) {
 	if part, ok := after["part"]; ok {
 		t.Fatalf("part %v remained after the marked work", part)
 	}
-	// A timing span would write stage_timing lines.
+	// MarkPart must leave telemetry output alone.
 	for _, r := range logs.records(t) {
 		if r["msg"] != "heartbeat" {
 			t.Fatalf("marked part wrote another record: %v", r)
@@ -604,7 +580,7 @@ func TestHeldMemoryPressureWarnsOnceInCurrentPhase(t *testing.T) {
 			ctx := logctx.ReviewExecution(t.Context(), execution)
 			ctx, _ = stageprogress.With(ctx, true)
 			logctx.Phase(ctx, "launch_provider")
-			stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, time.Hour, ctx)
+			stop := startTaskResources(server.URL+"/task", server.Client(), logger, 5*time.Millisecond, ctx)
 			defer stop()
 			for range 4 {
 				awaitResourceRequest(t, observed)

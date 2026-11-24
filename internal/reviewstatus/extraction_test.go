@@ -92,7 +92,7 @@ func TestBranchExtractionResultIsDerivedFromArtifacts(t *testing.T) {
 			if string(h.objects[manifests.ProviderAttemptPath("codex", "codexattempt0001")]) != providerBefore {
 				t.Fatal("extraction reporting changed the native outcome")
 			}
-			if strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") || !strings.Contains(logs.String(), `"msg":"review_extraction_branch"`) {
+			if strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") || (tc.want != manifests.ExtractionRecorded) != strings.Contains(logs.String(), `"msg":"review_extraction_branch"`) {
 				t.Fatalf("unsafe or missing branch log: %s", logs.String())
 			}
 			raw, recorded := h.store.objects[extractionKey("codex")]
@@ -179,7 +179,7 @@ func TestBranchExtractionRetriesOnlyProvenPrestartPull(t *testing.T) {
 func invokeBudgetedBranch(t *testing.T, h *harness, event Event) Result {
 	t.Helper()
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
-	raw, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), event)
+	raw, err := logctxtest.Invoke(t, ctx, logctx.LambdaWithStart(h.r.ReportResult), event)
 	var result Result
 	if err != nil || json.Unmarshal(raw, &result) != nil {
 		t.Fatalf("branch response = %s, %v", raw, err)
@@ -220,6 +220,26 @@ func TestBranchExtractionReportFailsClosed(t *testing.T) {
 				t.Fatal("branch reporting must not update GitHub")
 			}
 		})
+	}
+}
+
+// A launch failure that could not be recorded leaves no durable branch
+// evidence; its Error says so, with the branch identity and recording cause.
+func TestUnrecordedLaunchFailureIsABranchError(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "success")
+	h.store.fail = true
+	logs := captureLogs(t)
+	cause := `{"TaskArn":"` + logbudget.TaskARN + `","Detail":"PRIVATE_CAUSE_DETAIL"}`
+	if _, err := h.r.ReportResult(context.Background(), branchEvent("codex", "codexattempt0001", &TaskFailure{Error: "States.TaskFailed", Cause: cause})); err == nil {
+		t.Fatal("unrecorded launch failure reported success")
+	}
+	record := oneRecord(t, logs, "review_extraction_branch")
+	if record["level"] != "ERROR" || record["task_failure"] != true || record["failure_recorded"] != false ||
+		record["record_failure"] == nil || record["record_failure"] == "" || record["task_arn"] != logbudget.TaskARN ||
+		record["workflow_error"] != "States.TaskFailed" || record["derivation_failed"] != nil || strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") {
+		t.Fatalf("branch record = %v", record)
 	}
 }
 
@@ -340,6 +360,10 @@ func TestRetainedCredentialSourceReportsInvalidExtraction(t *testing.T) {
 			check := h.report(t)
 			if check.Conclusion != "failure" || !strings.Contains(check.Output.Summary, "**codex extraction:** invalid completion record") || strings.Contains(check.Output.Summary, "artifact transfer failed") {
 				t.Fatalf("invalid source misreported in Check: %+v", check)
+			}
+			if record := oneRecord(t, logs, "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "extraction" ||
+				record["classification"] != "invalid_manifest" || record["reviewer_id"] != id.ReviewerKey() {
+				t.Fatalf("evidence record = %v", record)
 			}
 			if strings.Contains(logs.String(), "hunter2") || strings.Contains(check.Output.Summary, "hunter2") {
 				t.Fatal("credential in operational status prose")
@@ -471,7 +495,8 @@ func TestExtractionStorageFailureIsARetryableReportingError(t *testing.T) {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
 		record := oneRecord(t, logs, "review_extraction_branch")
-		if record["level"] != "ERROR" || record["derivation_failed"] != true || record["extraction"] != "" {
+		if record["level"] != "ERROR" || record["derivation_failed"] != true || record["extraction"] != "" ||
+			record["reviewer_id"] != "codex" || record["provider_attempt_id"] != "codexattempt0001" || record["task_failure"] != false {
 			t.Fatalf("branch record = %v", record)
 		}
 		if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
@@ -617,9 +642,28 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 			} else {
 				h.objects[manifests.NormalizationWarningsPath(normID)] = bytes.Replace(h.objects[manifests.NormalizationWarningsPath(normID)], []byte("codex-entry-1"), []byte("codex-entry-9"), 1)
 			}
+			logs := captureLogs(t)
+			// The workflow's own final report, after Finalize succeeded but
+			// while the execution still runs, shows the record but does not
+			// log it; the report after the execution ends logs it once.
+			h.execution.description.Status = types.ExecutionStatusRunning
+			h.report(t)
+			if strings.Contains(logs.String(), "review_evidence_unavailable") {
+				t.Fatalf("running execution logged lost evidence: %s", logs)
+			}
+			logs.Reset()
+			h.execution.description.Status = types.ExecutionStatusSucceeded
 			c := h.report(t)
 			if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**Fidelity warnings record:**") || strings.Contains(c.Output.Summary, "PRIVATE_REASON") {
 				t.Fatalf("check = %+v", c)
+			}
+			// Committed grouping referenced the record, so a missing one is
+			// lost evidence like a corrupt one.
+			want := map[string]string{"corrupt": "invalid_manifest", "missing": "missing_outcome"}[damage]
+			record := oneRecord(t, logs, "review_evidence_unavailable")
+			if record["level"] != "ERROR" || record["evidence"] != "fidelity_warnings" || record["classification"] != want || record["run_id"] == nil ||
+				strings.Contains(logs.String(), "PRIVATE_REASON") {
+				t.Fatalf("evidence record = %v", record)
 			}
 		})
 	}
@@ -763,7 +807,7 @@ func TestProviderReportReturnsVerifiedNativeOutcome(t *testing.T) {
 			// The reporter verified a failure; the workflow, not the reporter,
 			// decides whether extraction is skipped.
 			verified := strings.Count(logs.String(), `"msg":"native_outcome_verified"`)
-			if strings.Contains(logs.String(), `"msg":"work_skipped"`) || verified != map[string]int{"failed": 1, "success": 0}[tc.want] {
+			if strings.Contains(logs.String(), `"msg":"work_skipped"`) || verified != 0 {
 				t.Fatalf("native outcome logs: %s", logs)
 			}
 		})

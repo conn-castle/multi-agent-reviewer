@@ -183,8 +183,7 @@ func TestFixturePrepareFailuresAreStructuredPreparationFailures(t *testing.T) {
 			}
 			timed := false
 			for _, r := range records() {
-				event, _ := r["event"].(map[string]any)
-				if r["msg"] == "stage_timing" && event["name"] == tc.phase && event["outcome"] == "failed" && event["stage"] == "fixture-prepare" && event["run_id"] == "abcdefghijklmnop" {
+				if r["msg"] == "stage_failure" && r["phase"] == tc.phase && r["level"] == "ERROR" && r["run_id"] == "abcdefghijklmnop" {
 					timed = true
 				}
 			}

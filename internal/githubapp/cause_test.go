@@ -27,7 +27,12 @@ func TestReportingMintFailureLogsGitHubDiagnosis(t *testing.T) {
 	slog.SetDefault(logctx.New(&logs, "test"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	client := Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, APIURL: server.URL}
-	if _, err := client.MintReporting(context.Background(), "repo", testKey(t, false)); err == nil {
+	key := testKey(t, false)
+	_, err := logctxtest.Invoke(t, t.Context(), logctx.Lambda(func(ctx context.Context) error {
+		_, err := client.MintReporting(ctx, "repo", key)
+		return err
+	}), nil)
+	if err == nil {
 		t.Fatal("a rejected mint succeeded")
 	}
 	lines := logctxtest.Lines(t, logs.Bytes())
@@ -35,7 +40,7 @@ func TestReportingMintFailureLogsGitHubDiagnosis(t *testing.T) {
 		t.Fatalf("missing record or leaked GitHub text: %s", &logs)
 	}
 	detail, _ := lines[len(lines)-1]["detail"].(string)
-	if lines[len(lines)-1]["msg"] != "operation_failed" || !strings.HasPrefix(detail, ErrMintStatus.Error()+"; GitHub POST ") ||
+	if lines[len(lines)-1]["msg"] != "invocation_failed" || !strings.HasPrefix(detail, ErrMintStatus.Error()+"; GitHub POST ") ||
 		!strings.Contains(detail, "http_status=403") || !strings.Contains(detail, "request_id=ABCD:1234") {
 		t.Fatalf("mint failure lost GitHub's diagnosis: %s", &logs)
 	}

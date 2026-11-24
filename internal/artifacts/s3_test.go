@@ -234,7 +234,8 @@ func captureLogs(t *testing.T) func() string {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&buf, "artifacts"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&buf, "artifacts")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return buf.String
 }
@@ -245,7 +246,7 @@ func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
 		status            int
 	}{
 		{name: "denied", code: "AccessDenied", status: 403, level: "ERROR"},
-		{name: "missing", code: "NoSuchKey", status: 404, level: "WARN"},
+		{name: "missing", code: "NoSuchKey", status: 404, level: "DEBUG"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
@@ -341,7 +342,7 @@ func TestExpectedFailureOnlyLowersMatchingServiceFailures(t *testing.T) {
 		expected          bool
 	}{
 		{name: "retrying caller lowers throttling to warn", code: "SlowDown", status: 503, hint: slog.LevelWarn, level: "WARN", expected: true},
-		{name: "hint never raises not-found", code: "NoSuchKey", status: 404, hint: slog.LevelError, level: "WARN"},
+		{name: "hint never raises not-found", code: "NoSuchKey", status: 404, hint: slog.LevelError, level: "DEBUG"},
 		{name: "matching failure is lowered", code: "InternalError", status: 500, hint: slog.LevelWarn, match: serverSide, level: "WARN", expected: true},
 		{name: "unmatched denial stays error", code: "AccessDenied", status: 403, hint: slog.LevelWarn, match: serverSide, level: "ERROR"},
 	} {

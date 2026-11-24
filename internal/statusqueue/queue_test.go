@@ -139,7 +139,7 @@ func setup() (Worker, *memory, *callbacks, *int) {
 func deliver(t *testing.T, w Worker, raw json.RawMessage) error {
 	t.Helper()
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
-	_, err := logctxtest.Invoke(t, ctx, logctx.Lambda(maintenance.WrapWriter(w.Handle, aws.Config{}, "")), raw)
+	_, err := logctxtest.Invoke(t, ctx, logctx.LambdaWithStart(maintenance.WrapWriter(w.Handle, aws.Config{}, "")), raw)
 	return err
 }
 

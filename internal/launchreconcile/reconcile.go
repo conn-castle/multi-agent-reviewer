@@ -595,12 +595,12 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 	return Result{Status: "recorded", LaunchAttempt: event.LaunchAttempt, EvidencePath: evidencePath, ManifestSHA256: manifestSHA}, done, nil
 }
 
-// logOutcome records why a validated invocation retried or recorded. A newly
-// committed launch_failed outcome is a terminal provider failure and logs ERROR.
+// logOutcome records completed launch reconciliation. A retained launch
+// failure is a Warning because the review can continue with other providers.
 func logOutcome(ctx context.Context, event Event, result Result, done outcome) {
-	level := slog.LevelInfo
+	level := slog.LevelDebug
 	if result.Status == "recorded" && done.reason != "existing_completion" {
-		level = slog.LevelError
+		level = slog.LevelWarn
 	}
 	attrs := []any{"status", result.Status, "reason", done.reason, "run_id", event.RunID,
 		"reviewer_id", manifests.ReviewerKey(event.Provider, event.ReviewerID), "provider", event.Provider,

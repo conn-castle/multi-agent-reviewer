@@ -105,7 +105,7 @@ func (s fixturePreparationLogStore) PutImmutable(ctx context.Context, bucket, ke
 	return s.memoryStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 }
 
-func TestFixturePreparationCompletionInLambda(t *testing.T) {
+func TestFixturePreparationPhasesInLambda(t *testing.T) {
 	for _, failCommit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fail commit %v", failCommit), func(t *testing.T) {
 			t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
@@ -125,7 +125,7 @@ func TestFixturePreparationCompletionInLambda(t *testing.T) {
 			}}
 			ctx := lambdacontext.NewContext(runtimeContext(t), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 			scratch := t.TempDir()
-			handler := logctx.Lambda(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
+			handler := logctx.LambdaWithStart(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
 				return handlePreparation(ctx, input, "fixture-prepare", scratch, store,
 					func(context.Context) error { return nil }, func(root string) cloudstage.Host { return cloudstage.Host{PrepareRoot: root} })
 			})
@@ -149,24 +149,21 @@ func TestFixturePreparationCompletionInLambda(t *testing.T) {
 			}
 			lines := logctxtest.Lines(t, logs.Bytes())
 			logctxtest.RequireCommon(t, lines, "fixture-prepare")
-			completions := 0
+			var starts, phases int
 			for _, line := range lines {
 				switch line["msg"] {
-				case "heartbeat":
-					t.Fatalf("Lambda ran a container heartbeat: %v", line)
-				case "preparation_completion":
-					completions++
-					if line["level"] != "INFO" || line["lambda_request_id"] != logbudget.RequestID ||
-						line["run_id"] != "abcdefghijklmnop" || line["status"] != "recorded" {
-						t.Fatalf("fixture completion = %v", line)
-					}
-					if _, ok := line["review_range"]; ok {
-						t.Fatalf("fixture completion included a review range: %v", line)
+				case "heartbeat", "preparation_completion", "stage_timing":
+					t.Fatalf("redundant preparation log: %v", line)
+				case "work_phase":
+					if line["operation"] == "verify_workflow_liveness" {
+						starts++
+					} else if line["operation"] == "commit_snapshot" {
+						phases++
 					}
 				}
 			}
-			if completions != 1 {
-				t.Fatalf("fixture commit and replay wrote %d completion lines", completions)
+			if starts != 2 || phases != 1 {
+				t.Fatalf("fixture liveness phases=%d commit phases=%d: %v", starts, phases, lines)
 			}
 			logbudgettest.Check(t, logbudget.PrepareLambda, firstLogs)
 		})

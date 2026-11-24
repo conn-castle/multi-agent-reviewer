@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,10 +29,14 @@ type historyFixture struct {
 	records   []postgres.Record
 	queries   []postgres.HistoryQuery
 	err       error
+	afterList func()
 }
 
 func (s *historyFixture) List(_ context.Context, q postgres.HistoryQuery) ([]postgres.Record, error) {
 	s.queries = append(s.queries, q)
+	if s.afterList != nil {
+		s.afterList()
+	}
 	return s.records, s.err
 }
 
@@ -167,6 +172,26 @@ func TestWorkspaceReviewPagesUseCurrentRepositoryScopeAndBoundCursorsToFilters(t
 	if response = f.request("GET", "/api/workspace/reviews?period=all", nil, cookie); response.Code != 503 || !strings.Contains(response.Body.String(), "Retry shortly") {
 		t.Fatalf("history outage presented as empty success: %d %s", response.Code, response.Body)
 	}
+}
+
+func TestWorkspaceFindingsCountTimeoutLogsAnError(t *testing.T) {
+	f, history, _, _, cookie, _ := reviewsFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	history.records = []postgres.Record{{Run: postgres.RunRow{
+		RunID: "0000000000000001", RepositoryOwner: "acme", RepositoryName: "widget", RepositoryID: 42, PullRequest: 7, PreparedAt: f.now,
+	}}}
+	history.afterList = cancel
+	req := httptest.NewRequestWithContext(ctx, "GET", f.config.Origin+"/api/workspace/reviews?period=all", nil)
+	req.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	logs := captureLogs(t)
+	f.h.ServeHTTP(response, req)
+	const reason = "review_findings_count_timed_out"
+	if response.Code != 503 || !strings.Contains(response.Body.String(), reason) {
+		t.Fatalf("response = %d %s", response.Code, response.Body)
+	}
+	assertFields(t, logs.find("management_operation_failed", reason), map[string]any{"level": "ERROR", "response_status": 503, "transport": "cancelled"})
 }
 
 func TestWorkspaceHistoryDistinguishesResumeFromOtherReadFailures(t *testing.T) {

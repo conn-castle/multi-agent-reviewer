@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,7 +40,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	defer func() {
 		if retErr != nil {
 			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
-				logEndedDeadline(ctx, "run_id", StageRunID(raw), "phase", outcome.Phase)
+				logEndedDeadline(ctx, slog.LevelError, "run_id", StageRunID(raw), "phase", outcome.Phase)
 			}
 		}
 	}()
@@ -129,7 +130,6 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("upload_run", err)
 	}
-	logPreparationCompletion(ctx, nil)
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	return out, nil
 }

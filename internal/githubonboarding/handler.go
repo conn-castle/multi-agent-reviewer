@@ -113,7 +113,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := knownRoute(r.URL.Path)
 	unavailable := page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."}
 	if r.Method != http.MethodGet {
-		h.reject(w, r, slog.LevelWarn, http.StatusMethodNotAllowed, route, "", fail("method_not_allowed", "onboarding route received a non-GET request", nil), page{Title: "Unable to continue", Message: "This address accepts GET requests only."})
+		h.reject(w, r, slog.LevelDebug, http.StatusMethodNotAllowed, route, "", fail("method_not_allowed", "onboarding route received a non-GET request", nil), page{Title: "Unable to continue", Message: "This address accepts GET requests only."})
 		return
 	}
 	if route == "/github/install/callback" {
@@ -133,7 +133,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	state := r.URL.Query().Get("state")
 	if !statePattern.MatchString(state) {
-		h.reject(w, r, slog.LevelWarn, http.StatusBadRequest, route, "", fail("state_invalid", "onboarding state is malformed", nil), page{Title: "Unable to continue", Message: "This setup link is invalid."})
+		h.reject(w, r, slog.LevelDebug, http.StatusBadRequest, route, "", fail("state_invalid", "onboarding state is malformed", nil), page{Title: "Unable to continue", Message: "This setup link is invalid."})
 		return
 	}
 	req, err := h.loadRequest(r.Context(), state)
@@ -152,13 +152,13 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if route == "/github/setup" {
 			// The installation status resumes a cleaned-up, expired or
 			// replaced request from canonical setup state.
-			slog.WarnContext(r.Context(), "github_onboarding_redirected", append([]any{"route", route}, append(requestAttrs(state), errorAttrs(err)...)...)...)
+			slog.InfoContext(r.Context(), "github_onboarding_redirected", append([]any{"route", route}, append(requestAttrs(state), errorAttrs(err)...)...)...)
 			http.Redirect(w, r, "/setup", http.StatusSeeOther)
 			return
 		}
 		// GitHub's one-time credentials cannot be saved without the request.
 		gone := page{Title: "GitHub App not saved", Message: "This GitHub setup request is no longer active, so MAR can’t save credentials from this page. Open your installation status: if it shows your GitHub App as saved or connected, nothing else is needed. If GitHub just created an App that isn’t saved, don’t create another one yet; delete that unused App in your GitHub settings, then resume GitHub setup."}
-		h.reject(w, r, slog.LevelWarn, http.StatusGone, route, state, err, gone)
+		h.reject(w, r, slog.LevelInfo, http.StatusGone, route, state, err, gone)
 		return
 	}
 	switch route {
@@ -190,7 +190,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// finished outcome belong to the authorized installation status,
 			// which never depends on this setup request.
 			level := slog.LevelInfo
-			if offerErr != nil {
+			if offerErr != nil && status != http.StatusGone {
 				level = slog.LevelWarn
 			}
 			attrs := append([]any{"route", route, "response_status", status}, requestAttrs(state)...)
@@ -210,7 +210,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/github/manifest/callback":
 		h.callback(w, r, req)
 	default:
-		h.reject(w, r, slog.LevelWarn, http.StatusNotFound, route, state, fail("not_found", "unknown onboarding route", nil), page{Title: "Not found", Message: "This page does not exist."})
+		h.reject(w, r, slog.LevelDebug, http.StatusNotFound, route, state, fail("not_found", "unknown onboarding route", nil), page{Title: "Not found", Message: "This page does not exist."})
 	}
 }
 
@@ -334,7 +334,7 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 	}
 	code := r.URL.Query().Get("code")
 	if code == "" || len(code) > 256 || strings.ContainsAny(code, "\r\n\x00") {
-		h.reject(w, r, slog.LevelWarn, http.StatusBadRequest, route, req.State, fail("code_invalid", "GitHub creation code is missing or malformed", nil), page{Title: "Unable to continue", Message: "GitHub did not return a valid creation code."})
+		h.reject(w, r, slog.LevelDebug, http.StatusBadRequest, route, req.State, fail("code_invalid", "GitHub creation code is missing or malformed", nil), page{Title: "Unable to continue", Message: "GitHub did not return a valid creation code."})
 		return
 	}
 	// Bind this attempt to one manifest code before consuming it. A retry of
@@ -351,7 +351,7 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 			return
 		}
 		if prior != claim {
-			h.reject(w, r, slog.LevelWarn, 409, route, req.State, fail("conversion_conflict", "another manifest conversion already belongs to this setup attempt", nil), page{Title: "Continue the existing GitHub App", Message: "Another App creation is already associated with this setup. Refresh the original callback or recover the existing App from AWS; do not create another App."})
+			h.reject(w, r, slog.LevelInfo, 409, route, req.State, fail("conversion_conflict", "another manifest conversion already belongs to this setup attempt", nil), page{Title: "Continue the existing GitHub App", Message: "Another App creation is already associated with this setup. Refresh the original callback or recover the existing App from AWS; do not create another App."})
 			return
 		}
 	} else if claimErr != nil {
@@ -418,7 +418,7 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 		return
 	}
 	if markerErr := h.markComplete(r.Context(), req.State, result.Slug); markerErr != nil {
-		h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, markerErr, page{Title: "App created; setup confirmation delayed", Message: "The credentials are safe. Open your installation status to resume setup."})
+		h.reject(w, r, slog.LevelWarn, http.StatusServiceUnavailable, route, req.State, markerErr, page{Title: "App created; setup confirmation delayed", Message: "The credentials are safe. Open your installation status to resume setup."})
 		return
 	}
 	http.Redirect(w, r, setupURL(req.State), http.StatusSeeOther)

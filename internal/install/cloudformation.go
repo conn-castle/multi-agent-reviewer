@@ -126,7 +126,7 @@ func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *clou
 		}
 		name := stackLabel(aws.ToString(input.StackName))
 		if stack.StackStatus != previous {
-			slog.InfoContext(ctx, "stack_status", "stack", name, "stack_id", aws.ToString(stack.StackId), "status", statusLabel(stack.StackStatus), "release_id", releaseID(stack), "change_set", aws.ToString(stack.ChangeSetId))
+			slog.DebugContext(ctx, "stack_status", "stack", name, "stack_id", aws.ToString(stack.StackId), "status", statusLabel(stack.StackStatus), "release_id", releaseID(stack), "change_set", aws.ToString(stack.ChangeSetId))
 			previous = stack.StackStatus
 		}
 		err = checkStack(stack, bundleID)

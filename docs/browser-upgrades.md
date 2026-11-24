@@ -184,11 +184,13 @@ wait parks or while an event ends it, MAR logs the error and the wait ends at
 its safety re-check instead of failing the update; the step itself, including
 the failure step, still runs.
 
-The Failure function writes `lifecycle_wake` at Info for every CloudFormation
-stack and AWS Backup job event it records; ordinary reviews do not cause them.
-For RDS events, which the review history database also sends as it resumes and
-pauses around ordinary reviews, and for ended review tasks and workflows, it
-writes the line only when the event ended a parked wait. The line includes
+The Failure function writes `lifecycle_wake` at Info when an event ended a
+parked wait. For every other CloudFormation stack and AWS Backup job event it
+records, including one that arrives before a wait parks, it writes the line
+with `released` false at Debug, so it is absent at the default level. For RDS
+events, which the review history database also sends as it resumes and pauses
+around ordinary reviews, and for ended review tasks and workflows, it writes
+the line only when the event ended a parked wait. The line includes
 `source`, `detail_type`, `event_time`, `delay_seconds` (sampled before the wake
 attempt) and `released`. `released` is true when Step Functions accepted the
 callback that ends the parked wait, and false when no wait was parked, the wait
@@ -206,7 +208,7 @@ event again. For an ended review task or workflow, a failure to settle its
 registration writes `lifecycle_receipt_failed` at Error with the event's
 `source`, `detail_type` and `event_time` and the failure's cause; the wake is
 still attempted, and the function fails and runs again. When ending the wait
-fails, `lifecycle_wake_failed` at Error carries the event's `source`,
+fails, `lifecycle_wake_failed` at Warning carries the event's `source`,
 `detail_type` and `event_time`. On all of these lines `detail_type` is AWS's
 text and is left out when it fails MAR's screen for names, as the Step
 Functions event type does; `source` then identifies the event.

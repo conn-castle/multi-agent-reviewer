@@ -178,7 +178,6 @@ func (p ReaderProvisioner) Provision(ctx context.Context, password string) error
 	for attempt := 1; ; attempt++ {
 		err := p.attempt(ctx, role, verifier)
 		if err == nil {
-			slog.InfoContext(ctx, "history_reader_provisioned", "attempt", attempt)
 			return nil
 		}
 		err.Attempts = attempt
@@ -186,7 +185,9 @@ func (p ReaderProvisioner) Provision(ctx context.Context, password string) error
 		// error; that is the same stop as ending during the wait below.
 		retryable := retryableProvision(err) || ctx.Err() != nil && errors.Is(err, ctx.Err())
 		retry := retryable && ctx.Err() == nil
-		slog.WarnContext(ctx, "history_reader_provision_attempt_failed", "attempt", attempt, "step", err.Step, "code", err.Code, "retry", retry)
+		if retry {
+			slog.DebugContext(ctx, "history_reader_provision_attempt_failed", "attempt", attempt, "step", err.Step, "code", err.Code, "retry", true)
+		}
 		if !retryable {
 			return err
 		}

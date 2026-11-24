@@ -122,36 +122,18 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 					t.Fatalf("INFO reached the WARN stream: %v", record)
 				}
 			}
-			found := false
-			for _, line := range bytes.Split(stderr.Bytes(), []byte("\n")) {
-				var record struct {
-					Message string `json:"msg"`
-					Event   struct {
-						RunID   string `json:"run_id"`
-						Stage   string `json:"stage"`
-						Name    string `json:"name"`
-						Outcome string `json:"outcome"`
-					} `json:"event"`
-				}
-				if json.Unmarshal(line, &record) == nil && record.Message == "stage_timing" && record.Event.Name == "decode_request" && record.Event.Outcome == "failed" {
-					if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != stage {
-						t.Fatal("lost log correlation")
-					}
-					found = true
-				}
-			}
-			if !found {
-				t.Fatalf("production stderr lacks structured timing: %s", stderr.String())
-			}
 			lines := logctxtest.Lines(t, stderr.Bytes())
 			logctxtest.RequireCommon(t, lines, stage)
-			heartbeat := findRecord(t, lines, "heartbeat")
-			if heartbeat["level"] != "INFO" || heartbeat["sequence"] != float64(1) || heartbeat["run_id"] != "abcdefghijklmnop" {
-				t.Fatalf("startup heartbeat: %v", heartbeat)
+			start := findRecord(t, lines, "work_phase")
+			failure := findRecord(t, lines, "stage_failure")
+			if start["operation"] != "task_start" || start["run_id"] != "abcdefghijklmnop" ||
+				failure["message"] == "" || failure["run_id"] != "abcdefghijklmnop" || failure["level"] != "ERROR" {
+				t.Fatalf("startup and failure evidence: %v", lines)
 			}
-			for _, field := range []string{"part", "memory_bytes", "cpu_percent", "agent_output_bytes"} {
-				if _, ok := heartbeat[field]; ok {
-					t.Errorf("startup heartbeat has %s: %v", field, heartbeat)
+			for _, line := range lines {
+				switch line["msg"] {
+				case "stage_timing", "heartbeat", "task_resource_usage", "task_resource_usage_unavailable":
+					t.Fatalf("removed default log: %v", line)
 				}
 			}
 			warnings := 0
@@ -234,7 +216,7 @@ func TestStageLogLevelKeepsOutcomeStdout(t *testing.T) {
 				t.Fatalf("stage protocol changed: %v, stdout=%q stderr=%q", err, &stdout, &stderr)
 			}
 			expected := map[string]string{
-				"fixture_debug": "DEBUG", "heartbeat": "INFO",
+				"fixture_debug": "DEBUG", "heartbeat": "DEBUG",
 				"task_identity_unavailable": "WARN", "fixture_error": "ERROR",
 			}
 			for _, record := range records {
@@ -1020,7 +1002,7 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 	for _, stage := range []string{"prepare", "review", "extract", "normalize", "finalize", "fixture-prepare"} {
 		cmd := exec.Command(bin, "cloud-stage", stage)
 		// Even a fresh/extended caller field cannot replace the host-only bound.
-		cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`, "MAR_EXECUTION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "MAR_ECS_COMPLETION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "MAR_ECS_COMPLETION_TOKEN=PRIVATE_SYNTHETIC_TOKEN", "MAR_ECS_COMPLETION_BROKER=broker", "AWS_EC2_METADATA_DISABLED=true", "ECS_CONTAINER_METADATA_URI_V4=")
+		cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`, "MAR_EXECUTION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "MAR_ECS_COMPLETION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "MAR_ECS_COMPLETION_TOKEN=PRIVATE_SYNTHETIC_TOKEN", "MAR_ECS_COMPLETION_BROKER=broker", "AWS_EC2_METADATA_DISABLED=true", "ECS_CONTAINER_METADATA_URI_V4=", "MAR_LOG_LEVEL=INFO")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		if err := cmd.Run(); err == nil {
@@ -1034,11 +1016,13 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 		// token mint, database, or publication path ran; only boundary diagnostics.
 		for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
 			var record map[string]any
-			if json.Unmarshal(line, &record) == nil && (record["msg"] == "work_phase" || record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" ||
-				record["msg"] == "heartbeat" && record["sequence"] == float64(1) && record["level"] == "INFO") {
+			if json.Unmarshal(line, &record) != nil {
+				t.Fatalf("%s invalid log: %s", stage, line)
+			}
+			if record["msg"] == "work_phase" {
 				continue
 			}
-			if json.Unmarshal(line, &record) != nil || record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
+			if record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
 				t.Fatalf("%s unexpected effect/log: %s", stage, line)
 			}
 		}
@@ -1055,7 +1039,7 @@ func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 		} {
 			cmd := exec.Command(bin, "cloud-stage", stage)
 			cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`,
-				"MAR_EXECUTION_DEADLINE="+value, "AWS_EC2_METADATA_DISABLED=true", "ECS_CONTAINER_METADATA_URI_V4=")
+				"MAR_EXECUTION_DEADLINE="+value, "AWS_EC2_METADATA_DISABLED=true", "ECS_CONTAINER_METADATA_URI_V4=", "MAR_LOG_LEVEL=INFO")
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			if err := cmd.Run(); err == nil {
@@ -1067,11 +1051,13 @@ func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 			}
 			for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
 				var record map[string]any
-				if json.Unmarshal(line, &record) == nil && (record["msg"] == "work_phase" || record["msg"] == "task_resource_usage_unavailable" && record["reason"] == "metadata_endpoint_unavailable" && record["level"] == "INFO" ||
-					record["msg"] == "heartbeat" && record["sequence"] == float64(1) && record["level"] == "INFO") {
+				if json.Unmarshal(line, &record) != nil {
+					t.Fatalf("%s invalid log: %s", stage, line)
+				}
+				if record["msg"] == "work_phase" {
 					continue
 				}
-				if json.Unmarshal(line, &record) != nil || record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
+				if record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
 					t.Fatalf("%s unexpected effect/log: %s", stage, line)
 				}
 			}

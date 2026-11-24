@@ -202,12 +202,10 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 			t.Fatalf("snapshot object %s was not uploaded", name)
 		}
 	}
-	completion := onlyRecord(t, records(), "preparation_completion")
-	if completion["level"] != "INFO" || completion["run_id"] != "abcdefghijklmnop" || completion["status"] != "recorded" {
-		t.Fatalf("preparation completion = %v", completion)
-	}
-	if _, ok := completion["review_range"]; ok {
-		t.Fatalf("absent scope was logged: %v", completion)
+	for _, line := range records() {
+		if line["msg"] == "preparation_completion" || line["msg"] == "stage_timing" {
+			t.Fatalf("redundant preparation log: %v", line)
+		}
 	}
 	if got := string(store.objects["runs/abcdefghijklmnop/preparation.json"]); got != `{"duplicate_head":false,"review_limit_reached":false}` {
 		t.Fatalf("preparation result=%q", got)
@@ -336,7 +334,7 @@ func (s preparationMarkerStore) PutImmutable(ctx context.Context, bucket, key st
 	return s.admissionStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 }
 
-func TestPreparationCompletionAfterMarkerWithKnownScope(t *testing.T) {
+func TestPreparationRetainsReviewRangeWithoutSummary(t *testing.T) {
 	for _, scope := range []string{"full", "incremental", "private unknown scope"} {
 		t.Run(scope, func(t *testing.T) {
 			usePrepareWorkRoot(t)
@@ -377,15 +375,10 @@ func TestPreparationCompletionAfterMarkerWithKnownScope(t *testing.T) {
 				!bytes.Equal(objects["runs/abcdefghijklmnop/run-manifest.json"], manifestBytes) {
 				t.Fatalf("outcome=%+v error=%v marker=%q", out, err, objects[markerKey])
 			}
-			line := onlyRecord(t, records(), "preparation_completion")
-			if line["lambda_request_id"] != "preparation-test-invocation" || line["level"] != "INFO" || line["status"] != "recorded" || line["run_id"] != "abcdefghijklmnop" {
-				t.Fatalf("preparation completion = %v", line)
-			}
-			if value, exists := line["review_range"]; scope == "private unknown scope" && exists || scope != "private unknown scope" && value != scope {
-				t.Fatalf("review_range = %v for scope %q: %v", value, scope, line)
-			}
-			if strings.Contains(fmt.Sprint(line), "PRIVATE_SCOPE_REASON") {
-				t.Fatalf("manifest reason appeared in completion: %v", line)
+			for _, line := range records() {
+				if line["msg"] == "preparation_completion" || strings.Contains(fmt.Sprint(line), "PRIVATE_SCOPE_REASON") {
+					t.Fatalf("stored preparation facts leaked: %v", line)
+				}
 			}
 
 			if scope == "full" {
@@ -400,7 +393,11 @@ func TestPreparationCompletionAfterMarkerWithKnownScope(t *testing.T) {
 					if ok, err := ReplayPreparation(ctx, raw, Host{Store: replay}); err != nil || !ok || string(replayObjects[markerKey]) != expectedMarker {
 						t.Fatalf("replay (existing marker %v): matched=%t error=%v marker=%q", hasMarker, ok, err, replayObjects[markerKey])
 					}
-					onlyRecord(t, records(), "preparation_completion")
+					for _, row := range records() {
+						if row["msg"] == "preparation_completion" {
+							t.Fatal(row)
+						}
+					}
 				}
 			}
 		})

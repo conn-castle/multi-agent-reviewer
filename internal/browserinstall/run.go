@@ -135,8 +135,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 	cfn := cloudformation.NewFromConfig(cfg)
 	storage := s3.NewFromConfig(cfg)
 	progress := func(phase, message string) error {
-		slog.InfoContext(ctx, "browser_install_progress", "phase", phase, "release_id", opts.ReleaseID, "execution_arn", os.Getenv("MAR_INSTALL_EXECUTION"))
-		return githubonboarding.WriteSetup(ctx, p, "progress", githubonboarding.BrowserProgress{Execution: os.Getenv("MAR_INSTALL_EXECUTION"), Phase: phase, Message: message, Release: opts.ReleaseID, Updated: time.Now().UTC()}, true)
+		return writeProgress(ctx, p, opts.ReleaseID, phase, message)
 	}
 	defer func() {
 		if result != nil && owned {
@@ -556,6 +555,24 @@ func Run(ctx context.Context, opts Options) (result error) {
 	}
 	return progress("complete", "AWS resources are ready, GitHub is connected, and your MAR account is linked. Continue to your workspace to connect the required review providers.")
 }
+
+// writeProgress saves the phase the wizard shows. Phases that start automatic
+// AWS work are logged at Info before the work; completion is logged once saved.
+func writeProgress(ctx context.Context, p githubonboarding.Parameters, release, phase, message string) error {
+	log := func() {
+		slog.InfoContext(ctx, "browser_install_progress", "phase", phase, "release_id", release, "execution_arn", os.Getenv("MAR_INSTALL_EXECUTION"))
+	}
+	switch phase {
+	case "verifying_administrator", "downloading", "connecting_github", "verifying_github_repositories", "linking_account":
+		log()
+	}
+	err := githubonboarding.WriteSetup(ctx, p, "progress", githubonboarding.BrowserProgress{Execution: os.Getenv("MAR_INSTALL_EXECUTION"), Phase: phase, Message: message, Release: release, Updated: time.Now().UTC()}, true)
+	if err == nil && phase == "complete" {
+		log()
+	}
+	return err
+}
+
 func output(result *cloudformation.DescribeStacksOutput, key string) string {
 	if result == nil || len(result.Stacks) != 1 {
 		return ""

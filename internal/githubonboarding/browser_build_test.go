@@ -155,7 +155,7 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 		t.Fatalf("want two reuse records, got %v", records)
 	}
 	for i, status := range []string{"RUNNING", "SUCCEEDED"} {
-		if r := records[i]; r["level"] != "INFO" || r["phase"] != "github" || r["execution_arn"] != accepted || r["reused"] != true || r["workflow_status"] != status {
+		if r := records[i]; r["level"] != "DEBUG" || r["phase"] != "github" || r["execution_arn"] != accepted || r["reused"] != true || r["workflow_status"] != status {
 			t.Fatalf("wrong reuse record: %v", r)
 		}
 	}

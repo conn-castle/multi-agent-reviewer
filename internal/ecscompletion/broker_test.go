@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
@@ -177,8 +178,13 @@ func TestBrokerPublicBoundary(t *testing.T) {
 				api.sendErr = errors.New("TaskTimedOut PRIVATE_SYNTHETIC_TOKEN")
 			}
 			logs := logbudgettest.Capture(t, "ecs-completion")
-			result, err := b.Handle(context.Background(), r)
 			if name == "valid" {
+				ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+				raw, err := logctxtest.Invoke(t, ctx, logctx.LambdaWithStart(b.Handle), r)
+				var result Result
+				if err == nil {
+					err = json.Unmarshal(raw, &result)
+				}
 				if err != nil || result.TaskARN != r.TaskARN || result.ResultSHA256 != r.ResultSHA256 || api.calls != 1 {
 					t.Fatalf("result=%+v error=%v calls=%d", result, err, api.calls)
 				}
@@ -190,6 +196,7 @@ func TestBrokerPublicBoundary(t *testing.T) {
 					t.Fatal("duplicate callback accepted")
 				}
 			} else {
+				_, err := b.Handle(context.Background(), r)
 				if err == nil {
 					t.Fatal("invalid callback accepted")
 				}
@@ -470,9 +477,16 @@ func TestStoppedWriterLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 				t.Fatalf("immutable receipt changed: %s", got)
 			}
 			var killed []map[string]any
-			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
-				if line["msg"] == "task_killed" {
-					killed = append(killed, line)
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if line == "" {
+					continue
+				}
+				var record map[string]any
+				if err := json.Unmarshal([]byte(line), &record); err != nil {
+					t.Fatal(err)
+				}
+				if record["msg"] == "task_killed" {
+					killed = append(killed, record)
 				}
 			}
 			if strings.Contains(logs.String(), secret) || strings.Contains(logs.String(), "MAR: workflow") {

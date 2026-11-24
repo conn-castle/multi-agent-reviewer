@@ -44,30 +44,14 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			if (err == nil) != (kind == "review failure" || kind == "history retention failure") {
 				t.Fatalf("unexpected reporting error %v", err)
 			}
-			for _, text := range []string{"review_report_completed", "report-request", runID} {
-				if !strings.Contains(logs.String(), text) {
-					t.Fatalf("missing diagnostic %s", text)
+			for _, row := range logctxtest.Lines(t, logs.Bytes()) {
+				switch row["msg"] {
+				case "review_report_completed", "review_report_outcome", "stage_timing", "review_report_artifact":
+					t.Fatalf("redundant diagnostic: %v", row)
 				}
 			}
-			// A read that returns no bytes has no artifact line; its outcome is
-			// on the read_status_artifact timing event checked below.
-			if strings.Contains(logs.String(), `"msg":"review_report_artifact"`) {
-				t.Fatalf("redundant artifact line: %s", logs.String())
-			}
-			if kind != "artifact failure" {
-				outcomeFound := false
-				for _, record := range logctxtest.Lines(t, logs.Bytes()) {
-					if record["msg"] != "review_report_outcome" {
-						continue
-					}
-					outcomeFound = true
-					if label, ok := record["label"].(string); !ok || label == "" || record["component"] != "report" {
-						t.Fatalf("report outcome lost its label or process component: %v", record)
-					}
-				}
-				if !outcomeFound || result.Conclusion != "failure" {
-					t.Fatalf("wrong failure projection %+v", result)
-				}
+			if kind != "artifact failure" && result.Conclusion != "failure" {
+				t.Fatalf("wrong failure projection %+v", result)
 			}
 			if strings.Contains(logs.String(), "PRIVATE_RESPONSE") || strings.Contains(logs.String(), "backend secret payload") {
 				t.Fatal("unsafe logging")
@@ -77,42 +61,11 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 					t.Fatalf("unsafe stored evidence %s: %s", key, body)
 				}
 			}
-			local := map[string]int{}
+			if store.fail {
+				oneRecord(t, &logs, "stage_timing_storage_failed")
+				return
+			}
 			var postOpen []telemetry.Event
-			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-				var row struct {
-					Msg   string          `json:"msg"`
-					Level string          `json:"level"`
-					Event telemetry.Event `json:"event"`
-				}
-				if err := json.Unmarshal(line, &row); err != nil {
-					t.Fatal(err)
-				}
-				if row.Msg != "stage_timing" {
-					continue
-				}
-				if row.Level != "INFO" {
-					t.Fatalf("wrong timing log level: %s", line)
-				}
-				e := row.Event
-				switch e.Name {
-				case "report_invocation", "describe_execution":
-					local[e.Name+"/"+e.Phase]++
-					if e.Name == "report_invocation" && e.Phase == "completed" && (e.RunID != runID || e.InvocationID != "report-request") {
-						t.Fatalf("uncorrelated invocation: %+v", e)
-					}
-				default:
-					if !store.fail {
-						t.Fatalf("duplicated durable reporter timing in log: %s", line)
-					}
-					postOpen = append(postOpen, e)
-				}
-			}
-			for _, key := range []string{"report_invocation/started", "report_invocation/completed", "describe_execution/started", "describe_execution/completed"} {
-				if local[key] != 1 {
-					t.Fatalf("wrong local timing counts: %v", local)
-				}
-			}
 			for key, body := range store.objects {
 				if !strings.HasPrefix(key, "runs/"+runID+"/status/timing/") {
 					continue

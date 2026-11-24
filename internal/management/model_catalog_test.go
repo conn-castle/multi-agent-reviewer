@@ -232,7 +232,7 @@ func TestCatalogResponseWriteFailureUsesWorkspaceLog(t *testing.T) {
 			logs.none("model_catalog_response_failed")
 			if tc.imagesErr != nil {
 				record := logs.find("model_catalog_request_failed", "")
-				assertFields(t, record, map[string]any{"level": "ERROR", "reason": "catalog_unavailable", "http_request_id": testRequestID})
+				assertFields(t, record, map[string]any{"level": "WARN", "reason": "catalog_unavailable", "http_request_id": testRequestID})
 				if got := fmt.Sprint(record["error_types"]); got != "[*errors.errorString]" {
 					t.Fatalf("images cause = %s", got)
 				}
@@ -462,12 +462,12 @@ func TestCatalogFailuresAreEachLoggedOnceForEveryCaller(t *testing.T) {
 			}
 			var records []map[string]any
 			for _, record := range logs.all() {
-				if record["level"] == "ERROR" {
+				if record["msg"] == "model_catalog_request_failed" {
 					records = append(records, record)
 				}
 			}
 			if len(records) != 2 {
-				t.Fatalf("want two ERROR records, got %v", records)
+				t.Fatalf("want two catalog failure records, got %v", records)
 			}
 			for i, want := range []map[string]any{
 				{"msg": "model_catalog_request_failed", "reason": "catalog_unavailable", "error_code": "ImagesUnavailable"},

@@ -305,7 +305,7 @@ func TestAWaitThatCannotParkOrBeEndedEndsAtItsReCheck(t *testing.T) {
 						continue
 					}
 					found = true
-					if line["level"] != "ERROR" || line["aws_service"] != "SFN" || line["aws_operation"] != "SendTaskSuccess" ||
+					if line["level"] != "WARN" || line["aws_service"] != "SFN" || line["aws_operation"] != "SendTaskSuccess" ||
 						line["error_code"] != "ThrottlingException" || line["detail"] != "could not continue the update workflow" ||
 						line["reason"] != "could not continue the update workflow: AWS ThrottlingException" {
 						t.Fatalf("wait release failure lost its cause: %v", line)

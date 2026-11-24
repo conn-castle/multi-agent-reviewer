@@ -80,25 +80,27 @@ func TestReportingFailuresAreClassifiedAndAuthored(t *testing.T) {
 		provider := decodeAttempt(t, h, 0)
 		provider.Input.RunManifestSHA256 = strings.Repeat("f", 64)
 		h.put(manifests.ProviderAttemptPath("codex", provider.ProviderAttemptID), provider)
+		h.execution.description.Status = types.ExecutionStatusFailed
+		logs := captureLogs(t)
 		_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
 		assertClassified(t, err, reviewer.InvalidOutput, "report", "reviewer codex completion does not match the run: successful reviewer input does not match run manifest")
+		// The returned failure is review_status_update_failed's; it is not logged twice.
+		if strings.Contains(logs.String(), "review_evidence_unavailable") {
+			t.Fatalf("returned failure also logged as invalid evidence: %s", logs)
+		}
 	})
 }
 
 // Losing the report's own timing evidence after its work finished never
 // fails the report: the Check update and a recorded extraction stand, the
-// storage failure is an ERROR record, and the completion record says the
-// diagnostics are incomplete. A failed report keeps its primary failure.
+// storage failure is an ERROR record. A failed report keeps its primary failure.
 func TestReportTimingLossDoesNotFailCommittedReports(t *testing.T) {
-	assertIncomplete := func(t *testing.T, logs *bytes.Buffer, failed bool) {
+	assertIncomplete := func(t *testing.T, logs *bytes.Buffer) {
 		t.Helper()
 		if record := oneRecord(t, logs, "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != nil {
 			t.Fatalf("timing storage failure record = %v", record)
 		}
-		completed := oneRecord(t, logs, "review_report_completed")
-		if completed["diagnostics_incomplete"] != true || completed["reporting_failed"] != failed {
-			t.Fatalf("completion record = %v", completed)
-		}
+
 		if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
 			t.Fatalf("timing failure text leaked: %s", logs)
 		}
@@ -114,7 +116,7 @@ func TestReportTimingLossDoesNotFailCommittedReports(t *testing.T) {
 		if len(h.checks) != 1 {
 			t.Fatalf("checks = %d", len(h.checks))
 		}
-		assertIncomplete(t, logs, false)
+		assertIncomplete(t, logs)
 	})
 	t.Run("recorded extraction", func(t *testing.T) {
 		h := newHarness(t)
@@ -127,7 +129,7 @@ func TestReportTimingLossDoesNotFailCommittedReports(t *testing.T) {
 		if err != nil || result.Branch == nil || result.Branch.Extraction != manifests.ExtractionRecorded {
 			t.Fatalf("timing loss changed the branch result: %+v %v", result.Branch, err)
 		}
-		assertIncomplete(t, logs, false)
+		assertIncomplete(t, logs)
 	})
 	t.Run("failed report keeps its failure", func(t *testing.T) {
 		h := newHarness(t)
@@ -139,17 +141,16 @@ func TestReportTimingLossDoesNotFailCommittedReports(t *testing.T) {
 		logs := captureLogs(t)
 		_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
 		assertClassified(t, err, reviewer.ArtifactTransfer, "checkpoint", "reviewed commit checkpoint could not be recorded: review progress could not be read")
-		assertIncomplete(t, logs, true)
+		assertIncomplete(t, logs)
 	})
 }
 
 // Losing the workflow's control history after the Check was upserted follows
 // the same rule as timing evidence: the Check says diagnostics are incomplete,
 // one ERROR record names the loss with a stable reason and MAR-authored
-// detail, the completion record carries diagnostics_incomplete, and the
-// report neither fails nor loses a primary failure of its own.
+// detail. The report preserves its primary failure.
 func TestControlHistoryLossDoesNotFailCommittedReports(t *testing.T) {
-	assertLost := func(t *testing.T, h *harness, logs *bytes.Buffer, failed bool) {
+	assertLost := func(t *testing.T, h *harness, logs *bytes.Buffer) {
 		t.Helper()
 		if len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "Diagnostics incomplete: workflow timing evidence could not be retained.") {
 			t.Fatalf("checks = %+v", h.checks)
@@ -161,10 +162,7 @@ func TestControlHistoryLossDoesNotFailCommittedReports(t *testing.T) {
 				t.Fatalf("%s = %v, want %v in %v", key, record[key], want, record)
 			}
 		}
-		completed := oneRecord(t, logs, "review_report_completed")
-		if completed["diagnostics_incomplete"] != true || completed["reporting_failed"] != failed {
-			t.Fatalf("completion record = %v", completed)
-		}
+
 		if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
 			t.Fatalf("storage failure text leaked: %s", logs)
 		}
@@ -177,7 +175,7 @@ func TestControlHistoryLossDoesNotFailCommittedReports(t *testing.T) {
 		if _, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
 			t.Fatalf("control history loss failed the report: %v", err)
 		}
-		assertLost(t, h, logs, false)
+		assertLost(t, h, logs)
 	})
 	t.Run("failed report keeps its failure", func(t *testing.T) {
 		h := newHarness(t)
@@ -192,7 +190,7 @@ func TestControlHistoryLossDoesNotFailCommittedReports(t *testing.T) {
 		if len(reviewer.SecondaryFailures(err)) != 0 {
 			t.Fatalf("control history loss joined the report failure: %v", err)
 		}
-		assertLost(t, h, logs, true)
+		assertLost(t, h, logs)
 	})
 }
 

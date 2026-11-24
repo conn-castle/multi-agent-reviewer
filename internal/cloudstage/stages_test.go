@@ -27,7 +27,7 @@ func TestLocalCeilingLogDoesNotClaimOriginalHour(t *testing.T) {
 	records := captureStageLogs(t)
 	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), ErrLocalExecutionCeiling)
 	defer cancel()
-	logEndedDeadline(ctx)
+	logEndedDeadline(ctx, slog.LevelError)
 	record := onlyRecord(t, records(), "stage_deadline_ended_work")
 	if record["deadline"] != "local_execution_ceiling" || record["level"] != "ERROR" {
 		t.Fatalf("local safety cap mislabeled: %v", record)
@@ -190,15 +190,12 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			if tc.badMetadata && out.Message != "task timing metadata endpoint is invalid" {
 				t.Fatalf("timing initialization failure is not specific: %+v", out)
 			}
-			found := false
-			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-				var record struct {
-					Event telemetry.Event `json:"event"`
-				}
-				if json.Unmarshal(line, &record) == nil && record.Event.Name == tc.phase && record.Event.Phase == "completed" && record.Event.Outcome == "failed" && record.Event.RunID == "abcdefghijklmnop" {
-					found = true
-				}
+			lines := decodeLogRecords(t, logs.Bytes())
+			record := onlyRecord(t, lines, "stage_failure")
+			if record["level"] != "ERROR" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != tc.phase || record["message"] == "" {
+				t.Fatalf("uncorrelated stage failure: %v", record)
 			}
+			found := tc.corruptInput || tc.badMetadata || tc.failedStorage
 			for key, body := range mem.objects {
 				if !strings.Contains(key, "/preparation/timing/") {
 					continue
@@ -384,8 +381,10 @@ func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
 	if err != nil || out.Status != StatusNoop {
 		t.Fatalf("outcome=%+v err=%v objects=%d", out, err, len(store.objects))
 	}
-	// Every native review failing is a normal skip, not an operator error.
-	if record := onlyRecord(t, records(), "normalization_completion"); record["level"] != "INFO" || record["outcome"] != "skipped" || record["committed"] != false || record["run_id"] != "abcdefghijklmnop" {
+	// Each reviewer's own failure is a Warning because its siblings can still
+	// group. When none succeeded the review failed as a whole: this is the one
+	// Error that says so. The skip decision itself is the Info work_skipped.
+	if record := onlyRecord(t, records(), "normalization_completion"); record["level"] != "ERROR" || record["outcome"] != "skipped" || record["committed"] != false || record["run_id"] != "abcdefghijklmnop" {
 		t.Fatalf("normalization_completion=%v", record)
 	}
 	for key := range store.objects {
@@ -407,10 +406,8 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 	if err == nil || out.Status != "normalize_failed" || out.Stage != "normalize" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	for _, phase := range []string{"open_store", "hydrate_input"} {
-		if !strings.Contains(logs.String(), `"name":"`+phase+`"`) {
-			t.Fatalf("missing diagnostic phase %s", phase)
-		}
+	if !strings.Contains(logs.String(), `"operation":"hydrate_grouping_input"`) || strings.Contains(logs.String(), `"msg":"stage_timing"`) {
+		t.Fatalf("wrong grouping phases: %s", &logs)
 	}
 	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "normalization_completion")
 	if record["level"] != "ERROR" || record["committed"] != false || record["normalization_attempt_id"] != "aggregatenorm000" || record["classification"] == "" {

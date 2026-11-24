@@ -486,7 +486,7 @@ func (h Handler) connection(w http.ResponseWriter, r *http.Request, config Confi
 	w.Header().Set("Referrer-Policy", "same-origin")
 	// Correlate what the browser was sent with the native task's approval_ready
 	// record. Approval URLs, codes and account metadata stay out of logs.
-	slog.InfoContext(ctx, "connection_status_rendered", "provider", provider, "attempt_id", v.Attempt,
+	slog.DebugContext(ctx, "connection_status_rendered", "provider", provider, "attempt_id", v.Attempt,
 		"state", v.State, "approval_available", v.URL != "", "connected", v.Connected, "polling", v.Refresh && !v.Response)
 	render(ctx, w, 200, page{Title: "Connect " + v.Name, User: session.User, Owner: config.Owner, CSRF: session.CSRF, Connection: &v})
 }

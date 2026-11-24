@@ -114,7 +114,7 @@ func putVerified(ctx context.Context, store Store, bucket, key string, body io.R
 			}
 			readErr := store.GetVerified(ctx, bucket, key, io.Discard, size, sum)
 			if readErr == nil {
-				slog.InfoContext(ctx, "artifact_upload_reconciled", "key", key, "size_bytes", size, "sha256", sum)
+				slog.DebugContext(ctx, "artifact_upload_reconciled", "key", key, "size_bytes", size, "sha256", sum)
 				return nil
 			}
 			absent, probeErr := Absent(ctx, store, bucket, key, readErr)

@@ -39,6 +39,7 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	store, err := host.loadStore(ctx)
 	phase(err)
 	if err != nil {
+		ctx = logctx.With(ctx, "operation", "open_store", slog.Attr{Key: "dependency_cause", Value: logctx.CauseOf(err).Attr().Value})
 		return uncommittedExtract(req, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
 	prefix, err := artifacts.ExtractionPrefix(req.RunID, id.ReviewerKey(), req.NormalizationAttemptID)
@@ -91,9 +92,17 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		WorkDir: workDir, RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID,
 	}, work.Source)
 	phase(runErr)
-	logEndedDeadline(ctx, "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
+	ended := ctx.Err() != nil
 	stopWork()
-	return commitExtract(ctx, host, store, req, work, started, result, runErr)
+	out, err := commitExtract(ctx, host, store, req, work, started, result, runErr)
+	if ended {
+		level := slog.LevelWarn
+		if err != nil {
+			level = slog.LevelError
+		}
+		logEndedDeadline(ctx, level, "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
+	}
+	return out, err
 }
 
 func commitExtract(ctx context.Context, host Host, store artifacts.Store, req ExtractRequest, work stage.ExtractionWork, started time.Time, result normalize.PipelineResult, runErr error) (Outcome, error) {
@@ -116,15 +125,16 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 			capture = "incomplete"
 		}
 	}
-	level := slog.LevelInfo
-	failurePhase := ""
 	if committed.Status != manifests.ExtractionRecorded || capture == "incomplete" {
-		level = slog.LevelError
-		failurePhase = withFailureDetail(Outcome{Phase: "commit_extraction"}, committed.Err).Phase
+		level := slog.LevelWarn
+		if !stage.ExtractionCommitted(committed) || capture == "incomplete" {
+			level = slog.LevelError
+		}
+		failurePhase := withFailureDetail(Outcome{Phase: "commit_extraction"}, committed.Err).Phase
+		slog.Log(ctx, level, "extraction_completion", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerID, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID,
+			"committed", stage.ExtractionCommitted(committed), "status", committed.Status, "classification", manifest.Classification, "phase", failurePhase, "diagnostic", reviewer.FailureMessage(committed.Err),
+			"call_count", len(result.Log), "finding_count", len(committed.Findings), "evidence_status", capture, "evidence_gap", gap)
 	}
-	slog.Log(ctx, level, "extraction_completion", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerID, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID,
-		"committed", stage.ExtractionCommitted(committed), "status", committed.Status, "classification", manifest.Classification, "phase", failurePhase, "diagnostic", reviewer.FailureMessage(committed.Err),
-		"call_count", len(result.Log), "finding_count", len(committed.Findings), "evidence_status", capture, "evidence_gap", gap)
 	if !stage.ExtractionCommitted(committed) {
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: manifest.Classification}
 		if committed.Err != nil {

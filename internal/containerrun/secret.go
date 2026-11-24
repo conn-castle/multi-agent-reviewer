@@ -25,8 +25,8 @@ type SecretProjection struct {
 	exitCode int
 }
 
-// LogUnavailable records why no secret was projected as a WARN
-// antigravity_secret_not_projected, with the caller's correlation attributes
+// LogUnavailable records optional absence at Debug and failed projection at
+// Warning, with the caller's correlation attributes
 // (run_id, attempt_id or container) so the reason can be tied to its run. It
 // does nothing when a secret was projected.
 func (p SecretProjection) LogUnavailable(correlation ...any) {
@@ -37,7 +37,11 @@ func (p SecretProjection) LogUnavailable(correlation ...any) {
 	if p.Unavailable == "projection_failed" && p.exitCode >= 0 {
 		attrs = append(attrs, "exit_code", p.exitCode)
 	}
-	slog.Warn("antigravity_secret_not_projected", attrs...)
+	level := slog.LevelWarn
+	if p.Unavailable == "empty_secret" {
+		level = slog.LevelDebug
+	}
+	slog.Log(context.Background(), level, "antigravity_secret_not_projected", attrs...)
 }
 
 // ExplainAuthFailure adds the projection reason as a secondary diagnostic when

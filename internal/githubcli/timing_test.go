@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -20,7 +22,7 @@ func TestReadDiagnosticsIdentifyRequestWithoutPayload(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx := telemetry.Local(context.Background(), "prepare", "abcdefghijklmnop")
+	ctx, storage := captureQueryTimings(t, "prepare")
 	body := "PRIVATE_RESPONSE malformed JSON"
 	calls := 0
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
@@ -33,15 +35,9 @@ func TestReadDiagnosticsIdentifyRequestWithoutPayload(t *testing.T) {
 		t.Fatalf("missing malformed-response evidence: calls=%d err=%v", calls, err)
 	}
 	seen := map[string]telemetry.Event{}
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var record struct {
-			Event telemetry.Event `json:"event"`
-		}
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatal(err)
-		}
-		if record.Event.Phase == "completed" {
-			seen[record.Event.Operation] = record.Event
+	for _, event := range storage.events {
+		if event.Phase == "completed" {
+			seen[event.Operation] = event
 		}
 	}
 	if e := seen["GET"]; e.Resource != "repos/acme/widget/pulls/3" || e.Outcome != "failed" || e.RequestID != "test-request" || e.HTTPStatus != 200 || e.ResponseSHA256 == "" {
@@ -57,7 +53,7 @@ func TestWriteAndIdentityRequestsEmitQueryEvents(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx := telemetry.Local(context.Background(), "finalize", "abcdefghijklmnop")
+	ctx, storage := captureQueryTimings(t, "finalize")
 	c := Client{Run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
 		for _, arg := range args {
 			if arg == "graphql" {
@@ -74,17 +70,9 @@ func TestWriteAndIdentityRequestsEmitQueryEvents(t *testing.T) {
 		t.Fatal("rejected POST succeeded")
 	}
 	seen := map[string]telemetry.Event{}
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var record struct {
-			Level string          `json:"level"`
-			Msg   string          `json:"msg"`
-			Event telemetry.Event `json:"event"`
-		}
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatal(err)
-		}
-		if record.Msg == "stage_timing" && record.Event.Name == "github_query" && record.Event.Phase == "completed" {
-			seen[record.Event.Operation] = record.Event
+	for _, event := range storage.events {
+		if event.Name == "github_query" && event.Phase == "completed" {
+			seen[event.Operation] = event
 		}
 	}
 	if e := seen["POST/viewer"]; e.Resource != "graphql" || e.Outcome != "success" || e.RequestID != "gql-7" || e.HTTPStatus != 200 || e.RunID != "abcdefghijklmnop" {
@@ -105,7 +93,7 @@ func TestGitHubValuesAreScreenedOnlyInLogFields(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(logctx.New(&logs, "finalize"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx := telemetry.Local(context.Background(), "finalize", "abcdefghijklmnop")
+	ctx, storage := captureQueryTimings(t, "finalize")
 	raw := []byte("HTTP/2.0 422 Unprocessable Entity\r\nX-Github-Request-Id: PRIVATE<id>\r\n\r\n" +
 		`{"message":"Validation Failed","errors":[{"resource":"PRIVATE<resource>","field":"comments[0].line","code":"PRIVATE code"}]}`)
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
@@ -121,7 +109,7 @@ func TestGitHubValuesAreScreenedOnlyInLogFields(t *testing.T) {
 		t.Fatalf("stored projection changed: %+v", failure)
 	}
 	slog.ErrorContext(ctx, "stage_failure", logctx.CauseOf(err).Attr())
-	var timed, failed bool
+	var failed bool
 	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
 		var record struct {
 			Msg    string          `json:"msg"`
@@ -131,7 +119,6 @@ func TestGitHubValuesAreScreenedOnlyInLogFields(t *testing.T) {
 		if err := json.Unmarshal(line, &record); err != nil {
 			t.Fatal(err)
 		}
-		timed = timed || record.Msg == "stage_timing" && record.Event.Phase == "completed" && record.Event.HTTPStatus == 422 && record.Event.RequestID == "PRIVATE<id>"
 		if record.Msg == "stage_failure" {
 			// comments[0].line is not identifier-shaped, so the log detail
 			// falls back to the HTTP status.
@@ -139,7 +126,32 @@ func TestGitHubValuesAreScreenedOnlyInLogFields(t *testing.T) {
 				strings.Contains(record.Detail, "request_id=unavailable") && !strings.Contains(record.Detail, "PRIVATE")
 		}
 	}
-	if !timed || !failed {
+	if e := storage.events[len(storage.events)-1]; e.Phase != "completed" || e.HTTPStatus != 422 || e.RequestID != "PRIVATE<id>" || !failed {
 		t.Fatalf("stored event or log detail wrong: %s", logs.String())
 	}
+}
+
+type queryTimingStore struct {
+	artifacts.Store
+	events []telemetry.Event
+}
+
+func (s *queryTimingStore) PutImmutable(_ context.Context, _, _ string, body io.Reader, _ int64, _, _ string) error {
+	var event telemetry.Event
+	if err := json.NewDecoder(body).Decode(&event); err != nil {
+		return err
+	}
+	s.events = append(s.events, event)
+	return nil
+}
+
+func captureQueryTimings(t *testing.T, stage string) (context.Context, *queryTimingStore) {
+	t.Helper()
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	storage := &queryTimingStore{}
+	ctx, _, err := telemetry.With(telemetry.Local(t.Context(), stage, "abcdefghijklmnop"), storage, "bucket", "prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, storage
 }

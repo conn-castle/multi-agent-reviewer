@@ -16,6 +16,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -23,7 +24,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type admissionStore struct {
@@ -90,8 +90,6 @@ func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
 	if err != nil || retry != first {
 		t.Fatalf("retry changed original handoff: %+v %v", retry, err)
 	}
-	assertAdmissionPhase(t, logs.Bytes(), "write_handoff", "failed")
-	assertAdmissionPhase(t, logs.Bytes(), "verify_existing_handoff", "success")
 	req.Admission = &first.Handoff
 	handoff, err := loadAdmission(ctx, store, req)
 	if err != nil || handoff.Admission.Head != strings.Repeat("a", 40) {
@@ -108,8 +106,6 @@ func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
 	if _, err := Admit(ctx, raw, host); err == nil {
 		t.Fatal("conditional conflict accepted different handoff bytes")
 	}
-	assertAdmissionPhase(t, logs.Bytes(), "write_handoff", "failed")
-	assertAdmissionPhase(t, logs.Bytes(), "verify_existing_handoff", "failed")
 	store.objects[key] = original
 	for _, mutate := range []func(*PrepareRequest){func(r *PrepareRequest) { r.PullNumber++ }, func(r *PrepareRequest) { r.Automatic = false }, func(r *PrepareRequest) { r.Repository = "acme/other" }, func(r *PrepareRequest) { r.Admission = nil }} {
 		changed := req
@@ -150,8 +146,6 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 					t.Fatal(result, err)
 				}
 				if i == 1 {
-					assertAdmissionPhase(t, logs.Bytes(), "write_policy_result", "failed")
-					assertAdmissionPhase(t, logs.Bytes(), "verify_existing_policy_result", "success")
 				}
 				req.Admission = &result.Handoff
 				if _, err := loadAdmission(context.Background(), s, req); err == nil || !strings.Contains(err.Error(), "admission handoff does not match preparation") {
@@ -167,28 +161,6 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 				t.Fatalf("policy=%s", policy)
 			}
 		})
-	}
-}
-
-func assertAdmissionPhase(t *testing.T, logs []byte, name, outcome string) {
-	t.Helper()
-	var events []telemetry.Event
-	for _, line := range bytes.Split(logs, []byte("\n")) {
-		if len(line) == 0 {
-			continue
-		}
-		var record struct {
-			Event telemetry.Event `json:"event"`
-		}
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatal(err)
-		}
-		if record.Event.Name == name && record.Event.Phase == "completed" {
-			events = append(events, record.Event)
-		}
-	}
-	if len(events) != 1 || events[0].Outcome != outcome {
-		t.Fatalf("%s completion: got %+v, want one %s event", name, events, outcome)
 	}
 }
 
@@ -242,7 +214,7 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 			t.Cleanup(func() { slog.SetDefault(previous) })
 			raw, _ := json.Marshal(admissionRequest())
 			host := Host{Store: &admissionStore{}, Progress: &admissionProgress{}, Mint: func(context.Context, string, string, bool) (string, error) {
-				if !strings.Contains(logs.String(), `"name":"mint_github_token","phase":"started"`) || strings.Contains(logs.String(), `"msg":"admission_decision"`) {
+				if !strings.Contains(logs.String(), `"operation":"mint_github_token"`) || strings.Contains(logs.String(), `"msg":"admission_decision"`) {
 					t.Fatalf("blocked dependency not visible: %s", logs.String())
 				}
 				if fail {
@@ -250,11 +222,15 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 				}
 				return "SENSITIVE_TOKEN", nil
 			}, ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
+				// A lookup that never returns must still leave its phase.
+				if !strings.Contains(logs.String(), `"operation":"resolve_pull_request"`) {
+					t.Fatalf("pull request lookup not visible: %s", logs.String())
+				}
 				return prepare.PullIdentity{RepositoryID: 42, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}, nil
 			}}
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "invocation-one"})
 			var out AdmissionResult
-			_, err := logctx.Lambda(func(ctx context.Context, event json.RawMessage) error {
+			_, err := logctx.LambdaWithStart(func(ctx context.Context, event json.RawMessage) error {
 				var err error
 				out, err = Admit(ctx, event, host)
 				return err
@@ -265,52 +241,51 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 			if strings.Contains(logs.String(), "SENSITIVE_TOKEN") {
 				t.Fatal("leaked token")
 			}
-			var found, decodeStarted bool
-			var decisions int
-			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-				var r struct {
-					Event      telemetry.Event `json:"event"`
-					Message    string          `json:"msg"`
-					Invocation string          `json:"lambda_request_id"`
-					RunID      string          `json:"run_id"`
-					Decision   string          `json:"decision"`
-					Level      string          `json:"level"`
-					Hash       string          `json:"handoff_sha256"`
-				}
-				if err := json.Unmarshal(line, &r); err != nil {
-					t.Fatal(err)
-				}
-				if r.Message == "admission_received" {
-					t.Fatalf("duplicate admission receipt: %s", line)
-				}
-				if r.Event.Name == "decode_input" && r.Event.Phase == "started" {
-					decodeStarted = true
-					if r.Event.RunID != "abcdefghijklmnop" {
-						t.Fatalf("startup timing has no run identity: %s", line)
+			var starts, decisions int
+			for _, line := range decodeLogRecords(t, logs.Bytes()) {
+				switch line["msg"] {
+				case "stage_timing", "admission_received":
+					t.Fatalf("redundant admission record: %v", line)
+				case "work_phase":
+					if line["operation"] == "invocation_start" {
+						starts++
 					}
-				}
-				if r.Event.Name == "mint_github_token" && r.Event.Phase == "completed" {
-					found = true
-					if r.Event.InvocationID != "invocation-one" || r.Event.RunID != "abcdefghijklmnop" || r.Event.DurationMS == nil || r.Event.DeadlineExceeded != fail {
-						t.Fatalf("lost timing/diagnosis: %+v", r.Event)
-					}
-				}
-				if r.Message == "admission_decision" {
+				case "admission_decision":
 					decisions++
-					wantDecision, wantLevel := string(out.Decision), "INFO"
-					if fail {
-						wantDecision, wantLevel = "failed", "ERROR"
-					}
-					if r.Invocation != "invocation-one" || r.RunID != "abcdefghijklmnop" || r.Decision != wantDecision ||
-						r.Level != wantLevel || !fail && r.Hash != out.Handoff.SHA256 {
-						t.Fatalf("lost decision correlation or handoff: %s", line)
+					if line["lambda_request_id"] != "invocation-one" || line["run_id"] != "abcdefghijklmnop" ||
+						line["decision"] != "failed" || line["level"] != "ERROR" || line["deadline_exceeded"] != true {
+						t.Fatalf("lost failure correlation: %v", line)
 					}
 				}
 			}
-			if !found || !decodeStarted || decisions != 1 {
-				t.Fatal("missing startup, dependency completion, or unique decision")
+			if starts != 1 || fail && decisions != 1 || !fail && decisions != 0 {
+				t.Fatalf("starts=%d decisions=%d: %s", starts, decisions, &logs)
 			}
 		})
+	}
+}
+
+// A GitHub failure carries an authored detail of its own; the decision still
+// writes each key once (decodeLogRecords rejects a repeated key).
+func TestAdmissionGitHubFailureWritesEachKeyOnce(t *testing.T) {
+	// The standard JSON handler writes every key it is given; the production
+	// handler would hide a repeated key by keeping the first value.
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	records := func() []map[string]any { return decodeLogRecords(t, logs.Bytes()) }
+	raw, _ := json.Marshal(admissionRequest())
+	host := admissionHost(&admissionStore{}, &admissionProgress{})
+	host.ResolveIdentity = func(context.Context, string, string, int) (prepare.PullIdentity, error) {
+		return prepare.PullIdentity{}, githubcli.HTTPFailure("GET", "repos/acme/widget/pulls/7", 502, nil, []byte(`{"message":"Server Error"}`), nil)
+	}
+	if _, err := Admit(context.Background(), raw, host); err == nil {
+		t.Fatal("GitHub failure admitted the review")
+	}
+	record := onlyRecord(t, records(), "admission_decision")
+	if record["operation"] != "resolve_pull_request" || record["detail"] == nil || record["detail"] == "" || record["github_failure"] == nil {
+		t.Fatalf("admission failure record = %v", record)
 	}
 }
 
@@ -470,7 +445,7 @@ func TestAdmissionLogBudget(t *testing.T) {
 			return prepare.PullIdentity{RepositoryID: 42, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}, nil
 		},
 	}
-	response, err := logctxtest.Invoke(t, ctx, logctx.Lambda(func(ctx context.Context, raw json.RawMessage) (AdmissionResult, error) {
+	response, err := logctxtest.Invoke(t, ctx, logctx.LambdaWithStart(func(ctx context.Context, raw json.RawMessage) (AdmissionResult, error) {
 		return Admit(ctx, raw, host)
 	}), req)
 	var result AdmissionResult

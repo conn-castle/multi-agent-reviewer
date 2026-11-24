@@ -109,7 +109,7 @@ func TestReviewerListOverRosterLimitIsRejectedWithTheLimit(t *testing.T) {
 			// A roster refusal is told apart from other invalid settings, as
 			// the webhook and hosted start log it.
 			r := logs.find("management_request_rejected", "too_many_reviewers")
-			assertFields(t, r, map[string]any{"level": "WARN", "response_status": 400, "max_enabled_reviewers": reviewsettings.MaxEnabledReviewers, "detail": reviewsettings.ErrTooManyReviewers.Error()})
+			assertFields(t, r, map[string]any{"level": "INFO", "response_status": 400, "max_enabled_reviewers": reviewsettings.MaxEnabledReviewers, "detail": reviewsettings.ErrTooManyReviewers.Error()})
 			logs.none("management_operation_failed")
 			if table.puts != 0 {
 				t.Fatal("a roster over the limit was written")

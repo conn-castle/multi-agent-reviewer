@@ -63,10 +63,7 @@ type Event struct {
 	Cancelled        bool      `json:"cancelled,omitempty"`
 }
 
-// Local starts structured log evidence before storage is available. Production
-// container logs are retained by CloudWatch; no S3 availability is assumed.
-// The context carries run_id for logs. Stage and invocation identity are also
-// retained for the stored timing event.
+// Local captures the clock and identity used when a private trace opens.
 func Local(ctx context.Context, stage, runID string) context.Context {
 	t := &Trace{start: time.Now(), stage: stage, runID: runID}
 	if invocation, ok := lambdacontext.FromContext(ctx); ok {
@@ -157,7 +154,7 @@ func MarkPart(ctx context.Context, name string) func() {
 // on both timing events; completion may add response metadata.
 func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	t, _ := ctx.Value(key{}).(*Trace)
-	if t == nil {
+	if t == nil || t.store == nil {
 		return func(Event, error) {}
 	}
 	start := time.Now()
@@ -202,12 +199,15 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	}
 }
 
-// record logs events without confirmed storage, even after cancellation.
+// record writes private timing evidence and reports its first storage failure.
 // Ordinary uploads respect the stage deadline. Completion events and
 // already-ended work have diagnostic tails.
 func (t *Trace) record(ctx context.Context, event Event) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.err != nil {
+		return
+	}
 	t.seq++
 	event.Version = "stage-timing.v1"
 	event.Time = time.Now().UTC()
@@ -233,7 +233,7 @@ func (t *Trace) record(ctx context.Context, event Event) {
 	}
 	ctx = logctx.With(ctx, logctx.RunID, t.runID,
 		logctx.Provider, t.provider, logctx.ReviewerID, t.reviewerID, logctx.ProviderAttemptID, t.attemptID)
-	if t.store != nil && t.err == nil {
+	if t.store != nil {
 		// Completion is diagnostic work after the operation has returned. Keep its
 		// separate bounded tail even when the caller's deadline expires mid-upload;
 		// never detach a live operation's started event or its retries. A live
@@ -250,12 +250,12 @@ func (t *Trace) record(ctx context.Context, event Event) {
 			defer cancel()
 			ctx = tailCtx
 		}
-		err := t.putTiming(ctx, fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), body)
+		err := t.putTiming(artifacts.WithExpectedFailureLevel(ctx, slog.LevelDebug), fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), body)
 		if err == nil {
 			return
 		}
 		t.err = failure.Wrap("stage timing evidence could not be retained", err)
-		attrs := []any{logctx.RunID, t.runID, "prefix", t.prefix, "sequence", t.seq, "error_type", fmt.Sprintf("%T", err)}
+		attrs := []any{"prefix", t.prefix, "sequence", t.seq, "operation", event.Name, "error_type", fmt.Sprintf("%T", err), logctx.CauseOf(err).Attr()}
 		if errors.Is(err, errDiagnosticBudgetExhausted) {
 			attrs = append(attrs, "reason", "diagnostic_budget_exhausted")
 		}
@@ -264,16 +264,6 @@ func (t *Trace) record(ctx context.Context, event Event) {
 		}
 		slog.ErrorContext(context.WithoutCancel(ctx), "stage_timing_storage_failed", attrs...)
 	}
-	// Keep the event visible when it has no durable copy confirmed by this trace.
-	// On a durable trace, sequence is the event's number in its object key
-	// <prefix>/<sequence>.json. Only an event whose PUT just reached S3
-	// unconfirmed can have left that object: an event past the diagnostic
-	// budget, and every later event on the trace, is not uploaded.
-	attrs := []any{"event", json.RawMessage(body), "prefix", t.prefix}
-	if t.store != nil {
-		attrs = append(attrs, "sequence", t.seq)
-	}
-	slog.InfoContext(context.WithoutCancel(ctx), "stage_timing", attrs...)
 }
 
 // All attempts, readback and backoff share this budget. Each network phase gets
@@ -325,7 +315,7 @@ func safeIdentifier(s string) bool {
 	return true
 }
 
-// Finish uses the stage's current context so a fallback log carries
+// Finish uses the stage's current context so a storage failure carries
 // correlation discovered after the trace was created.
 func (t *Trace) Finish(ctx context.Context) error {
 	t.record(ctx, Event{Name: "stage", Phase: "completed"})

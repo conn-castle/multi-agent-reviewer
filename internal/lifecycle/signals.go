@@ -124,7 +124,7 @@ func (u Updater) WakeWithConfirmation(ctx context.Context) (bool, error) {
 	}
 	released, e := u.release(ctx, token)
 	if e != nil {
-		slog.ErrorContext(ctx, "lifecycle_wake_failed", awsFailure(e))
+		slog.WarnContext(ctx, "lifecycle_wake_failed", awsFailure(e))
 	}
 	return released, nil
 }
@@ -149,10 +149,10 @@ func (u Updater) wait(ctx context.Context, in StepInput) error {
 	parked, e := u.Signals.Park(ctx, in.Token, in.Seq)
 	switch {
 	case e != nil:
-		slog.ErrorContext(ctx, "lifecycle_wait_unparked", "operation", in.Operation, awsFailure(failure.Wrap("could not wait for AWS", e)))
+		slog.WarnContext(ctx, "lifecycle_wait_unparked", "operation", in.Operation, awsFailure(failure.Wrap("could not wait for AWS", e)))
 	case !parked:
 		if _, e = u.release(ctx, in.Token); e != nil {
-			slog.ErrorContext(ctx, "lifecycle_wait_unreleased", "operation", in.Operation, awsFailure(e))
+			slog.WarnContext(ctx, "lifecycle_wait_unreleased", "operation", in.Operation, awsFailure(e))
 		}
 	}
 	return nil

@@ -205,7 +205,7 @@ func githubFailed(ctx context.Context, w http.ResponseWriter, operation, message
 			operationFailed(ctx, 400, g.Reason, err, attrs...)
 		} else {
 			attrs = append(append(attrs, "response_status", 400), failureAttrs(g.Reason, err)...)
-			slog.WarnContext(ctx, "management_request_rejected", attrs...)
+			slog.InfoContext(ctx, "management_request_rejected", attrs...)
 		}
 		failurePage(ctx, w, 400, message)
 		return

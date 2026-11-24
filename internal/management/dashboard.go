@@ -20,7 +20,7 @@ func (h Handler) dashboardNext(ctx context.Context, p *page) {
 		switch {
 		case errors.Is(err, ErrMissing):
 		case err != nil || saved.License == nil:
-			slog.ErrorContext(ctx, "management_account_summary_failed", "reason", "connection_state_unavailable")
+			slog.WarnContext(ctx, "management_account_summary_failed", "reason", "connection_state_unavailable")
 			p.AccountConnection = "MAR account connection could not be checked. Open its connection page to retry."
 		case saved.License.Connection == "connected":
 			linked = true
@@ -65,7 +65,7 @@ func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 		summary, err := summaryReader(bounded)
 		cancel()
 		if err != nil {
-			slog.ErrorContext(ctx, "installation_update_summary_failed", "error_type", fmt.Sprintf("%T", err))
+			slog.WarnContext(ctx, "installation_update_summary_failed", "error_type", fmt.Sprintf("%T", err))
 			summary.Blocker = "Update status could not be read. Open the independent update page to retry."
 			if summary.URL == "" {
 				summary.URL = h.LifecycleURL
@@ -95,7 +95,11 @@ func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 				}
 			}
 		}
-		slog.ErrorContext(ctx, "installation_details_report_failed", attrs...)
+		level := slog.LevelWarn
+		if remote != nil && (remote.Code == "installation_scope_required" || remote.Status == 401 || remote.Status == 403) {
+			level = slog.LevelError
+		}
+		slog.Log(ctx, level, "installation_details_report_failed", attrs...)
 		p.AccountConnection = "Connected to your MAR account. Installation account details and dashboard link could not be updated. Reload this workspace to retry."
 		if remote != nil && remote.Code == "installation_scope_required" {
 			if p.User.ID == p.Owner.ID {

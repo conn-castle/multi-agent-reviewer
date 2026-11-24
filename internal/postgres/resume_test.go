@@ -159,7 +159,7 @@ func TestOpenWithResumeEndsAnnouncedRetryWithTerminalLine(t *testing.T) {
 			t.Cleanup(func() { resumeRetry = previous })
 			logs := &retryAnnouncedWriter{}
 			ctx, ended := tc.setup(logs)
-			_, err := OpenWithResume(ctx, fmt.Sprintf("postgres://mar:mar@%s/db?sslmode=disable", rejectingServer(t)), logctx.New(logs, "finalize").With("run_id", "abcdefghijklmnop"))
+			_, err := OpenWithResume(ctx, fmt.Sprintf("postgres://mar:mar@%s/db?sslmode=disable", rejectingServer(t)), slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})).With("run_id", "abcdefghijklmnop"))
 			if !errors.Is(err, ended) {
 				t.Fatalf("resume end was not classified: %v", err)
 			}
@@ -174,7 +174,7 @@ func TestOpenWithResumeEndsAnnouncedRetryWithTerminalLine(t *testing.T) {
 			}
 			for i, want := range []string{"operation_failed", "database_connect_attempt_failed"} {
 				r := records[i]
-				if r.Msg != want || r.Level != "WARN" || r.Attempt != 1 || r.Retry != (i == 0) || r.Reason != "server_unavailable" ||
+				if r.Msg != want || r.Level != map[bool]string{true: "DEBUG", false: "WARN"}[i == 0] || r.Attempt != 1 || r.Retry != (i == 0) || r.Reason != "server_unavailable" ||
 					r.SQLState != "57P03" || r.RunID != "abcdefghijklmnop" || len(r.ErrorTypes) == 0 || !resumeTimeOnly(r) {
 					t.Fatalf("record %d: %+v", i, r)
 				}
@@ -188,7 +188,7 @@ func TestOpenWithResumeLogsEachAttemptAndKeepsLastCause(t *testing.T) {
 	resumeRetry = 20 * time.Millisecond
 	t.Cleanup(func() { resumeRetry = previous })
 	var logs bytes.Buffer
-	log := logctx.New(&logs, "finalize").With("run_id", "abcdefghijklmnop")
+	log := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})).With("run_id", "abcdefghijklmnop")
 	// Two retryable startup rejections followed by an authentication failure
 	// make the final attempt deterministic, regardless of scheduling speed.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -243,7 +243,7 @@ func TestOpenWithResumeLogsEachAttemptAndKeepsLastCause(t *testing.T) {
 			reason, code = "authentication_failed", "28P01"
 			message, operation = "database_connect_attempt_failed", ""
 		}
-		if record.Level != "WARN" || record.Attempt != i+1 || record.Reason != reason || record.SQLState != code || record.Retry != (i < 2) ||
+		if record.Level != map[bool]string{true: "DEBUG", false: "WARN"}[i < 2] || record.Attempt != i+1 || record.Reason != reason || record.SQLState != code || record.Retry != (i < 2) ||
 			record.Msg != message || record.Operation != operation || !resumeTimeOnly(record) ||
 			record.RunID != "abcdefghijklmnop" || len(record.ErrorTypes) == 0 || record.Detail != "database connection failed ("+reason+", SQLSTATE "+code+")" {
 			t.Fatalf("attempt record %d: %+v", i, record)
@@ -282,7 +282,7 @@ func TestOpenWithResumeDeadlineKeepsAttemptCause(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 
-	_, err = OpenWithResume(ctx, fmt.Sprintf("postgres://mar:mar@%s/db?sslmode=disable", listener.Addr()), slog.New(slog.NewJSONHandler(&logs, nil)))
+	_, err = OpenWithResume(ctx, fmt.Sprintf("postgres://mar:mar@%s/db?sslmode=disable", listener.Addr()), slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("deadline classification lost: %v", err)
 	}
@@ -410,13 +410,13 @@ func TestOpenWithResumeLogsRecoveryAfterRetryableRejection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	db, err := OpenWithResume(ctx, parsed.String(), logctx.New(&logs, "finalize").With("run_id", "abcdefghijklmnop"))
+	db, err := OpenWithResume(ctx, parsed.String(), slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})).With("run_id", "abcdefghijklmnop"))
 	if err != nil {
 		t.Fatalf("resume did not recover: %v", err)
 	}
 	db.Close()
 	records := connectRecords(t, &logs)
-	if len(records) != 1 || records[0].Level != "WARN" || records[0].Attempt != 1 || !records[0].Retry ||
+	if len(records) != 1 || records[0].Level != "DEBUG" || records[0].Attempt != 1 || !records[0].Retry ||
 		records[0].Msg != "operation_failed" || records[0].Operation != "database_connect" || !resumeTimeOnly(records[0]) ||
 		records[0].Reason != "server_unavailable" || records[0].SQLState != "57P03" || records[0].RunID != "abcdefghijklmnop" {
 		t.Fatalf("failed attempt records=%+v", records)
@@ -434,7 +434,7 @@ func TestOpenWithResumeLogsRecoveryAfterRetryableRejection(t *testing.T) {
 			}
 		}
 	}
-	if recovered.Level != "INFO" || recovered.Attempt != 2 || recovered.RunID != "abcdefghijklmnop" {
+	if recovered.Level != "DEBUG" || recovered.Attempt != 2 || recovered.RunID != "abcdefghijklmnop" {
 		t.Fatalf("recovery record=%+v logs=%s", recovered, logs.String())
 	}
 	if strings.Contains(logs.String(), "starting up") {

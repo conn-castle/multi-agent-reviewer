@@ -72,12 +72,10 @@ type Result struct {
 
 // Run verifies S3 evidence, publishes one review, and records history.
 func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr error) {
-	started := time.Now()
 	historyRecorded := false
 	defer func() {
-		level := slog.LevelInfo
-		if retErr != nil {
-			level = slog.LevelError
+		if retErr == nil {
+			return
 		}
 		var reviewID int64
 		if result.Publication != nil {
@@ -99,9 +97,9 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 			"review_classification", result.Classification, "failed", retErr != nil, "phase", phase, "failure", reviewer.FailureMessage(retErr),
 			"publication_created", result.Created, "publication_reused", result.Reused, "review_id", reviewID,
 			"fidelity_warnings", result.FidelityWarnings,
-			"history_recorded", historyRecorded, "duration_ms", time.Since(started).Milliseconds(), "deadline", deadline}
+			"history_recorded", historyRecorded, "deadline", deadline}
 		attrs = append(attrs, failureCategories(retErr)...)
-		slog.Log(ctx, level, "finalization_completed", attrs...)
+		slog.ErrorContext(ctx, "finalization_completed", attrs...)
 	}()
 	deps = deps.defaults()
 	if err := ValidateRequest(req); err != nil {

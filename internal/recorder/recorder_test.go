@@ -26,6 +26,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
@@ -445,6 +447,7 @@ func TestRecorderRetriesConditionalPut(t *testing.T) {
 				t.Fatalf("unexpected compare read-back: %v", f.operations)
 			}
 			assertLog(t, logs, "")
+			logbudgettest.Check(t, logbudget.Recorder, logs.Bytes())
 		})
 	}
 }
@@ -742,6 +745,7 @@ func TestRecorderLogsWriteAndCleanupFailures(t *testing.T) {
 		t.Fatalf("wanted a bounded recorder Error and cleanup Error, got %s", logs)
 	}
 	assertDeliveryLog(t, bytes.NewBuffer(lines[0]), "put_record", false)
+	logbudgettest.Check(t, logbudget.RecorderError, logs.Bytes())
 	finish := lines[1]
 	var entry map[string]any
 	if err := json.Unmarshal(finish, &entry); err != nil || entry["level"] != "ERROR" ||

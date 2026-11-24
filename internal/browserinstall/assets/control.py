@@ -15,8 +15,6 @@ from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError
 from botocore.config import Config
 
-progress_log = _app_logger(sys.stderr)
-
 PREFIX = "/multi-agent-reviewer/setup/"
 VENDOR = "https://multiagentreviewer.com"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
@@ -83,7 +81,6 @@ def stamp():
 def progress(phase, message, release, **extra):
     updated = stamp()
     write("progress", dict(phase=phase, message=message, release=release, updated=updated, **extra), True)
-    progress_log.info(json.dumps({"event": "installer_progress_updated", "phase": phase, "updated": updated}))
 
 
 def validate_control(value):

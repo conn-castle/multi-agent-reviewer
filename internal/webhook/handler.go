@@ -91,13 +91,13 @@ func SetupIncomplete(ctx context.Context, req events.LambdaFunctionURLRequest) (
 // The ctx is held rather than passed because run correlation is added
 // mid-request and every later record and dependency call must carry it.
 type delivery struct {
-	ctx     context.Context
-	logger  *slog.Logger
-	started time.Time
-	fields  []any
-	cause   error
-	// operatorAction marks a client-status decision only the owner can
-	// resolve, so it is logged at ERROR rather than WARN.
+	ctx           context.Context
+	logger        *slog.Logger
+	started       time.Time
+	fields        []any
+	cause         error
+	warnRejection bool
+	// operatorAction marks a client-status decision that requires operator action.
 	operatorAction bool
 }
 
@@ -132,18 +132,21 @@ func newDelivery(ctx context.Context, logger *slog.Logger, req events.LambdaFunc
 func (d *delivery) operation(name string) func(error) {
 	begin := time.Now()
 	attrs := append(append([]any{}, d.fields...), "operation", name)
-	d.logger.InfoContext(d.ctx, "webhook_operation_started", attrs...)
+	level := slog.LevelDebug
+	switch name {
+	case "load_webhook_secret", "store_execution_input", "start_workflow":
+		level = slog.LevelInfo
+	}
+	d.logger.Log(d.ctx, level, "webhook_operation_started", attrs...)
 	return func(err error) {
 		attrs = append(attrs, "duration_ms", time.Since(begin).Milliseconds(), "success", err == nil)
-		level := slog.LevelInfo
 		if err != nil {
-			level = slog.LevelError
 			attrs = append(attrs, "error_code", safeErrorCode(err), "error_type", fmt.Sprintf("%T", err))
 			if detail, ok := failureDetail(err); ok {
 				attrs = append(attrs, "detail", detail)
 			}
 		}
-		d.logger.Log(d.ctx, level, "webhook_operation_completed", attrs...)
+		d.logger.DebugContext(d.ctx, "webhook_operation_completed", attrs...)
 	}
 }
 
@@ -154,7 +157,10 @@ func (d *delivery) reply(code int, message string) events.LambdaFunctionURLRespo
 	case code >= 500:
 		decision, level = "failed", slog.LevelError
 	case code >= 400:
-		decision, level = "rejected", slog.LevelWarn
+		decision = "rejected"
+		if d.warnRejection {
+			level = slog.LevelWarn
+		}
 	case code == 202:
 		decision = "accepted"
 	case message == "delivery already accepted":
@@ -237,23 +243,26 @@ func (h Handler) authenticate(d *delivery, req events.LambdaFunctionURLRequest) 
 	}
 	// The response stays "invalid signature"; the stable code names which
 	// check failed so a misconfigured sender is told apart from a forgery.
-	signature := headers["x-hub-signature-256"]
-	if signature == "" {
-		d.fields = append(d.fields, "code", "signature_missing")
+	// Any failed check is a Warning: a sender without the secret stops every
+	// review.
+	rejectSignature := func(code string) ([]byte, map[string]string, events.LambdaFunctionURLResponse, bool) {
+		d.fields = append(d.fields, "code", code)
+		d.warnRejection = true
 		return nil, nil, d.reply(401, "invalid signature"), false
 	}
+	signature := headers["x-hub-signature-256"]
+	if signature == "" {
+		return rejectSignature("signature_missing")
+	}
 	if !strings.HasPrefix(signature, "sha256=") {
-		d.fields = append(d.fields, "code", "signature_prefix_missing")
-		return nil, nil, d.reply(401, "invalid signature"), false
+		return rejectSignature("signature_prefix_missing")
 	}
 	got, err := hex.DecodeString(strings.TrimPrefix(signature, "sha256="))
 	if err != nil {
-		d.fields = append(d.fields, "code", "signature_not_hex")
-		return nil, nil, d.reply(401, "invalid signature"), false
+		return rejectSignature("signature_not_hex")
 	}
 	if !hmac.Equal(got, want.Sum(nil)) {
-		d.fields = append(d.fields, "code", "signature_mismatch")
-		return nil, nil, d.reply(401, "invalid signature"), false
+		return rejectSignature("signature_mismatch")
 	}
 	d.fields = append(d.fields, "authenticated", true)
 	bodyHash := sha256.Sum256(body)
@@ -270,6 +279,9 @@ func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) eve
 		return d.reply(200, "Check action ignored")
 	}
 	if a.InstallationID != h.InstallationID || h.InstallationID <= 0 {
+		// As for pull request deliveries, this refusal stops every review.
+		d.fields = append(d.fields, "code", "installation_not_configured")
+		d.warnRejection = true
 		return d.reply(403, "installation not configured")
 	}
 	if h.Lifecycle != nil {
@@ -363,6 +375,7 @@ func (h Handler) admitPullRequest(d *delivery, body []byte, deliveryID string) (
 	}
 	if event.Installation.ID != h.InstallationID || h.InstallationID <= 0 {
 		d.fields = append(d.fields, "code", "installation_not_configured")
+		d.warnRejection = true
 		return event, d.reply(403, "installation not configured"), false
 	}
 	switch event.Action {
@@ -422,7 +435,7 @@ func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) 
 		if h.KickReplay != nil {
 			logctx.Phase(d.ctx, "wake_review_replay")
 			if err := h.KickReplay(d.ctx); err != nil {
-				d.logger.ErrorContext(d.ctx, "waiting_request_kick_failed", "error_type", fmt.Sprintf("%T", err))
+				d.logger.WarnContext(d.ctx, "waiting_request_kick_failed", logctx.CauseOf(err).Attr())
 			}
 		}
 		return d.reply(202, "review request durably saved; latest eligible revision will be processed automatically")

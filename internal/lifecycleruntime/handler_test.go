@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +18,8 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
@@ -169,7 +173,8 @@ func captureFailureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "lifecycle"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, "lifecycle")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logs
 }
@@ -187,7 +192,7 @@ func assertWakeLog(t *testing.T, raw []byte, event events.CloudWatchEvent, relea
 	if detail == "" {
 		fields, detail = 8, nil
 	}
-	if len(line) != fields || line["msg"] != "lifecycle_wake" || line["level"] != "INFO" ||
+	if len(line) != fields || line["msg"] != "lifecycle_wake" || line["level"] != map[bool]string{true: "INFO", false: "DEBUG"}[released] ||
 		line["released"] != released ||
 		line["component"] != "lifecycle" || line["time"] == nil ||
 		line["source"] != event.Source || line["detail_type"] != detail ||
@@ -261,7 +266,7 @@ func TestAFailedWakeNamesItsEvent(t *testing.T) {
 			if event.Source == "aws.states" {
 				detailType = nil
 			}
-			if line["level"] != "ERROR" || line["error_code"] != "ThrottlingException" ||
+			if line["level"] != "WARN" || line["error_code"] != "ThrottlingException" ||
 				line["reason"] != "could not continue the update workflow: AWS ThrottlingException" ||
 				line["source"] != event.Source || line["detail_type"] != detailType ||
 				line["event_time"] != event.Time.Format(time.RFC3339Nano) {
@@ -432,6 +437,79 @@ func TestWakeLogVolume(t *testing.T) {
 				logbudgettest.Shared(t, "wake with no update waiting", 1, 1, logs.Bytes()) // illustrative stack/backup event per day
 			} else {
 				logbudgettest.Check(t, logbudget.Wake, logs.Bytes())
+			}
+		})
+	}
+}
+
+// A lifecycle page that cannot read its installation binding or sign-in
+// configuration answers 503. With the response itself at Debug, one Error per
+// failed dependency carries the operation, cause and HTTP request. A binding
+// that installation has not written yet is one Info refusal.
+func TestLifecycleHTTPDependencyFailureIsAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name, operation string
+		binding, empty  bool
+	}{
+		{"binding", "read_installation_binding", false, false},
+		{"binding not yet written", "read_installation_binding", false, true},
+		{"sign-in configuration", "read_sign_in_configuration", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			aws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				target := r.Header.Get("X-Amz-Target")
+				if target == "DynamoDB_20120810.GetItem" && tc.empty {
+					w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+					fmt.Fprint(w, `{}`)
+					return
+				}
+				if target == "DynamoDB_20120810.GetItem" && tc.binding {
+					w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+					fmt.Fprint(w, `{"Item":{"data":{"S":"{\"binding\":{\"owner_id\":7,\"origin\":\"https://controller.example\"}}"}}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"__type":"ResourceNotFoundException","message":"PRIVATE_SERVICE_TEXT %s"}`, target)
+			}))
+			defer aws.Close()
+			cfg := awssdk.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("id", "secret", ""),
+				BaseEndpoint: awssdk.String(aws.URL), RetryMaxAttempts: 1, HTTPClient: aws.Client()}
+			handler, err := Handler("lifecycle-http", cfg, func(name string) string {
+				return map[string]string{"MAR_LIFECYCLE_TABLE": "lifecycle"}[name]
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			prior := slog.Default()
+			slog.SetDefault(logctx.New(&logs, "lifecycle"))
+			t.Cleanup(func() { slog.SetDefault(prior) })
+			serve := handler.(func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error))
+			response, err := serve(context.Background(), events.LambdaFunctionURLRequest{RawPath: "/", RequestContext: events.LambdaFunctionURLRequestContext{
+				RequestID: "http-one", DomainName: "controller.example", HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: http.MethodGet},
+			}})
+			if err != nil || response.StatusCode != 503 {
+				t.Fatalf("response=%+v err=%v", response, err)
+			}
+			lines := logctxtest.Lines(t, logs.Bytes())
+			if tc.empty {
+				if len(lines) != 1 || lines[0]["level"] != "INFO" || lines[0]["msg"] != "lifecycle_http_unavailable" ||
+					lines[0]["operation"] != "read_installation_binding" || lines[0]["reason"] != "binding_missing" || lines[0]["http_request_id"] != "http-one" {
+					t.Fatalf("missing binding records: %s", &logs)
+				}
+				return
+			}
+			var errors []map[string]any
+			for _, line := range lines {
+				if line["level"] == "ERROR" {
+					errors = append(errors, line)
+				}
+			}
+			if len(errors) != 1 || errors[0]["msg"] != "lifecycle_http_unavailable" || errors[0]["operation"] != tc.operation ||
+				errors[0]["reason"] != "read_failed" || errors[0]["http_request_id"] != "http-one" || errors[0]["error_code"] != "ResourceNotFoundException" ||
+				strings.Contains(logs.String(), "PRIVATE_SERVICE_TEXT") {
+				t.Fatalf("dependency failure records: %s", &logs)
 			}
 		})
 	}

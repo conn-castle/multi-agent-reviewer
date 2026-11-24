@@ -756,7 +756,7 @@ func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 		t.Helper()
 		logs := captureReconcileLogs(t)
 		raw, _ := json.Marshal(event)
-		if _, err := logctx.Lambda(r.HandleRaw).Invoke(ctx, raw); err != nil {
+		if _, err := logctx.LambdaWithStart(r.HandleRaw).Invoke(ctx, raw); err != nil {
 			t.Fatal(err)
 		}
 		record := logs.one(t, "provider_launch_reconciliation")
@@ -774,18 +774,18 @@ func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 		store, event := fixture(t)
 		r := Reconciler{Store: store, ECR: fakeECR{}}
 		record := invoke(t, r, event)
-		assertFields(t, record, map[string]any{"level": "INFO", "status": "retry", "reason": "pull_failure_retryable", "next_launch_attempt": float64(1), "evidence_path": "providers/antigravity/review/" + event.ProviderAttemptID + "/evidence/launch/0.json"})
+		assertFields(t, record, map[string]any{"level": "DEBUG", "status": "retry", "reason": "pull_failure_retryable", "next_launch_attempt": float64(1), "evidence_path": "providers/antigravity/review/" + event.ProviderAttemptID + "/evidence/launch/0.json"})
 		if probeStatus(record) != "found" {
 			t.Fatalf("probe result missing: %v", record)
 		}
 		event.LaunchAttempt = maxLaunchTry
-		assertFields(t, invoke(t, r, event), map[string]any{"level": "ERROR", "status": "recorded", "reason": "final_attempt"})
-		assertFields(t, invoke(t, r, event), map[string]any{"level": "INFO", "status": "recorded", "reason": "existing_completion"})
+		assertFields(t, invoke(t, r, event), map[string]any{"level": "WARN", "status": "recorded", "reason": "final_attempt"})
+		assertFields(t, invoke(t, r, event), map[string]any{"level": "DEBUG", "status": "recorded", "reason": "existing_completion"})
 	})
 	t.Run("deterministic absence records", func(t *testing.T) {
 		store, event := fixture(t)
 		record := invoke(t, Reconciler{Store: store, ECR: fakeECR{notFound: true}}, event)
-		assertFields(t, record, map[string]any{"level": "ERROR", "status": "recorded", "reason": "not_retryable"})
+		assertFields(t, record, map[string]any{"level": "WARN", "status": "recorded", "reason": "not_retryable"})
 		if probeStatus(record) != "not_found" || record["manifest_sha256"] == "" {
 			t.Fatalf("recorded outcome is not explained: %v", record)
 		}
@@ -793,13 +793,13 @@ func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 	t.Run("placement failure retries", func(t *testing.T) {
 		store, event := fixture(t)
 		event.Error, event.Cause = "AmazonECS.Unknown", `{"Failures":[{"reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
-		assertFields(t, invoke(t, Reconciler{Store: store, ECR: fakeECR{}}, event), map[string]any{"level": "INFO", "status": "retry", "reason": "placement_failure_retryable"})
+		assertFields(t, invoke(t, Reconciler{Store: store, ECR: fakeECR{}}, event), map[string]any{"level": "DEBUG", "status": "retry", "reason": "placement_failure_retryable"})
 	})
 	t.Run("bare API error retries without evidence", func(t *testing.T) {
 		store, event := fixture(t)
 		event.Error, event.Cause = "ECS.ServerException", "An error occurred (ServerException) when calling the RunTask operation"
 		record := invoke(t, Reconciler{Store: store, ECR: fakeECR{}}, event)
-		assertFields(t, record, map[string]any{"level": "INFO", "status": "retry", "reason": "bare_ecs_api_error", "next_launch_attempt": float64(1)})
+		assertFields(t, record, map[string]any{"level": "DEBUG", "status": "retry", "reason": "bare_ecs_api_error", "next_launch_attempt": float64(1)})
 		if _, ok := record["ecr_probe"]; ok {
 			t.Fatalf("bare API retry claimed a probe: %v", record)
 		}
@@ -859,7 +859,8 @@ func captureReconcileLogs(t *testing.T) capturedLogs {
 	t.Helper()
 	var buf bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&buf, "launchreconcile"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&buf, "launchreconcile")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return capturedLogs{&buf}
 }

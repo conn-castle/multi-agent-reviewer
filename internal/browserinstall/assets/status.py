@@ -23,6 +23,7 @@ ACTIVE = {"starting", "verifying_administrator", "downloading", "installing", "c
 
 def deliver(context, begin):
     delivery_status = None
+    invalid_response = False
     try:
         # The schedule may fire before the private starter creates its records.
         if read("control") is None:
@@ -76,9 +77,18 @@ def deliver(context, begin):
                 handoff = True
             if new_snapshot:
                 begin(state.get("execution"))
-            status, response, _headers = vendor("status", report, key)
+            try:
+                status, response, _headers = vendor("status", report, key)
+            except http.client.HTTPException:
+                # vendor returns a connection failure (OSError) as a temporary
+                # 503; a broken HTTP response is the same transport failure.
+                status, response = 503, {"error": "github_unavailable"}
             if status != 200 or not isinstance(response.get("accepted"), bool):
-                delivery_status = status
+                # vendor reports a body it cannot decode as a 503 that MAR
+                # never sent; that is a contract failure, not an outage.
+                invalid_response = response.get("error") == "github_response_invalid"
+                if not invalid_response:
+                    delivery_status = status
                 raise RuntimeError("Limited status delivery failed; automatic retry is scheduled")
             if response["accepted"] is not True:
                 # MAR already holds a newer sequence (an overlapping invocation
@@ -107,11 +117,15 @@ def deliver(context, begin):
         fast = state["phase"] in ACTIVE or awaiting_link
         return {"status": "complete" if state["phase"] == "complete" else "delivered", "fast": fast}
     except Exception as error:
-        record = {"event": "installation_status_reporter_failed", "level": "ERROR", "error_type": type(error).__name__, "action": "Inspect the status reporter and retained progress; the next scheduled run retries delivery. Installation work is independent."}
+        # A 200 whose body breaks the contract will not fix itself on retry.
+        temporary = delivery_status is not None and (delivery_status == 429 or delivery_status >= 500)
+        record = {"event": "installation_status_reporter_failed", "level": "WARNING" if temporary else "ERROR", "error_type": type(error).__name__, "action": "Inspect the status reporter and retained progress; the next scheduled run retries delivery. Installation work is independent."}
+        if invalid_response:
+            record["reason"] = "response_invalid"
         if delivery_status is not None:
             record["service_http_status"] = delivery_status
             record["delivery_action"] = "Automatic retry is scheduled. If authorization remains rejected, renew download access through ContinueSetup; installation work is retained."
-        app_log.error(json.dumps(record))
+        app_log.log(logging.WARNING if temporary else logging.ERROR, json.dumps(record))
         raise RuntimeError("Installation status could not be delivered; inspect the reporter logs. Existing installation work is retained.") from None
 
 

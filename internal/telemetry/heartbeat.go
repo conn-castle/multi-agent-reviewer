@@ -32,5 +32,5 @@ func LogHeartbeat(ctx context.Context, progress *stageprogress.Progress, sequenc
 	if arn := progress.TaskARN.Load(); arn != nil {
 		attrs = append(attrs, slog.String(logctx.TaskARN, *arn))
 	}
-	slog.LogAttrs(ctx, slog.LevelInfo, "heartbeat", attrs...)
+	slog.LogAttrs(ctx, slog.LevelDebug, "heartbeat", attrs...)
 }

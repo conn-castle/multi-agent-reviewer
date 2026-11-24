@@ -155,6 +155,9 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			wantLevel := "INFO"
 			if tc.errorLevel {
 				wantLevel = "ERROR"
+				if tc.decision == "passed" {
+					wantLevel = "WARN"
+				}
 			}
 			for field, want := range map[string]any{"level": wantLevel, "run_id": runID, "execution_arn": executionARN,
 				"lambda_request_id": "join-request", "decision": tc.decision, "expected_count": float64(2),
@@ -398,7 +401,7 @@ func TestJoinDecisionLoggedWhenReportingStopsBeforeRetention(t *testing.T) {
 				t.Fatal("reporting unexpectedly succeeded")
 			}
 			record := oneRecord(t, logs, "review_join_unretained")
-			if record["level"] != "ERROR" || record["reason"] != tc.reason || record["decision"] != "passed" || record["received_count"] != float64(2) ||
+			if record["level"] != map[bool]string{true: "INFO", false: "ERROR"}[tc.reason == "outside_workflow"] || record["reason"] != tc.reason || record["decision"] != "passed" || record["received_count"] != float64(2) ||
 				record["execution_arn"] != event.ExecutionARN || record["lambda_request_id"] != "join-request" {
 				t.Fatalf("unretained join record is incomplete: %v", record)
 			}

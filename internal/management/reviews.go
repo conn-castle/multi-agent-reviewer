@@ -548,8 +548,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 	unverified, unattributed := h.Reviews.countFindings(r.Context(), rows, completed)
 	if r.Context().Err() != nil {
 		// Counts not computed before the deadline are not presented as data.
-		operationFailed(r.Context(), 503, "review_findings_count_timed_out", r.Context().Err())
-		workspaceError(r, w, 503, "review_findings_count_timed_out", "Review findings could not be verified in time. Retry shortly.")
+		workspaceError(r, w, 503, "review_findings_count_timed_out", "Review findings could not be verified in time. Retry shortly.", r.Context().Err())
 		return
 	}
 	if unverified > 0 || unattributed > 0 {

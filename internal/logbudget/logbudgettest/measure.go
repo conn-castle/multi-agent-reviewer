@@ -32,7 +32,7 @@ func Capture(t *testing.T, component string, attrs ...any) *bytes.Buffer {
 func Check(t *testing.T, unit logbudget.Unit, streams ...[]byte) {
 	t.Helper()
 	m := measure(t, streams)
-	allowance := logbudget.Allowance(unit).Cap()
+	allowance := logbudget.Allowance(unit).Target
 	delta := m.cost() - allowance
 	t.Logf("%s: %d raw bytes, %d lines, %d bytes with event reserve (allowance %d, delta %+d). Largest contributors: %s",
 		unit, m.raw, m.lines, m.cost(), allowance, delta, m.largest())

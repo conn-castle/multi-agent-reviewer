@@ -136,7 +136,7 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 		// recorded here.
 		var changed bool
 		if changed, unknown = h.Controller.Launched(r.Context(), st); unknown != nil {
-			slog.ErrorContext(r.Context(), "lifecycle_execution_unreadable", "execution", st.Operation.Execution, "reason", SafeDiagnostic(unknown))
+			slog.WarnContext(r.Context(), "lifecycle_execution_unreadable", "execution", st.Operation.Execution, "reason", SafeDiagnostic(unknown))
 		} else if changed {
 			st, e = h.Controller.Store.Read(r.Context())
 		}

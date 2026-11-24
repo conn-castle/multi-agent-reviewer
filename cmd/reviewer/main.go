@@ -903,7 +903,7 @@ func startResumeCanary(ctx context.Context, clients hosted.Clients, outputs host
 func resumeCanaryVerdict(ctx context.Context, api hosted.SFNAPI, verify func(context.Context, hosted.WaitResult) error, started hosted.Started, repository string, pull int, out io.Writer) int {
 	status := fixtureVerdict(ctx, api, verify, started, false, out)
 	if status == 0 {
-		fmt.Fprintf(out, "injected usage-limit artifacts verified for run %s. Next, confirm on GitHub that %s#%d has a Multi-Agent Review Check for this run with \"Review incomplete — action required\" and Resume review. If it is missing, investigate the run's review_report_completed and review_resume_unavailable records; do not treat this run as ready.\n", started.RunID, repository, pull)
+		fmt.Fprintf(out, "injected usage-limit artifacts verified for run %s. Next, confirm on GitHub that %s#%d has a Multi-Agent Review Check for this run with \"Review incomplete — action required\" and Resume review. If it is missing, investigate the run's review_status_update_failed and review_resume_unavailable records; do not treat this run as ready.\n", started.RunID, repository, pull)
 	}
 	return status
 }

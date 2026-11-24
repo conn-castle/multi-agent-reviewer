@@ -5,6 +5,4 @@ package telemetry
 var (
 	StartTaskResourcesWith = startTaskResources
 	TaskResourceInterval   = taskResourceInterval
-	// The log budget counts one periodic summary per this period of task time.
-	TaskResourceSummaryInterval = taskResourceSummaryInterval
 )

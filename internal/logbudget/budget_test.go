@@ -27,7 +27,7 @@ func TestReviewLogBudget(t *testing.T) {
 		Group: normalize.DefaultTimeout, GroupFailed: normalize.DefaultTimeout, FinalizeStage: finalize.DefaultTimeout,
 	}
 	for unit, a := range allocations {
-		if a.Target <= 0 || (a.Reason != "") != (a.Observed > a.Target) || a.Observed > 0 && a.Observed <= a.Target {
+		if a.Target <= 0 || a.Observed > a.Target {
 			t.Errorf("invalid allocation for %s: %+v", unit, a)
 		}
 	}
@@ -61,7 +61,7 @@ func TestReviewLogBudget(t *testing.T) {
 			}
 
 			counts := workload.Counts()
-			var total, target, calls int
+			var observed, target, calls int
 			type contributor struct {
 				name  string
 				bytes int
@@ -73,16 +73,13 @@ func TestReviewLogBudget(t *testing.T) {
 					t.Fatalf("%s has negative count %d", unit, n)
 				}
 				target += n * a.Target
-				total += n * a.Cap()
+				observed += n * a.Observed
 				if a.Lambda {
 					calls += n
 				}
-				contributors = append(contributors, contributor{fmt.Sprintf("%s (%d)", unit, n), n * a.Cap()})
+				contributors = append(contributors, contributor{fmt.Sprintf("%s (%d)", unit, n), n * a.Target})
 			}
 			platform := calls * PlatformBytes
-			total += platform
-			target += platform
-			contributors = append(contributors, contributor{fmt.Sprintf("unconfirmed Lambda reserve (%d)", calls), platform})
 			slices.SortFunc(contributors, func(a, b contributor) int {
 				if a.bytes == b.bytes {
 					return strings.Compare(a.name, b.name)
@@ -93,15 +90,30 @@ func TestReviewLogBudget(t *testing.T) {
 			for _, c := range contributors[:min(5, len(contributors))] {
 				largest = append(largest, fmt.Sprintf("%s: %d", c.name, c.bytes))
 			}
-			t.Logf("%s wall, %s task time, %d heartbeats: %d bytes at current caps (%+d vs limit %d), %d at target allocations. Largest contributors: %s",
-				workload.Elapsed, taskTime, counts[Heartbeat], total, total-Limit, Limit, target, strings.Join(largest, ", "))
-			recorder := counts[Recorder]*Allowance(Recorder).Target + counts[RecorderError]*(PlatformBytes+Allowance(RecorderError).Target)
-			t.Logf("existing allocations: %d bytes. Recorder adds %d bytes (%d successful deliveries, %d failures)", target-recorder, recorder, counts[Recorder], counts[RecorderError])
-			if target > Limit {
-				t.Fatalf("target allocations exceed the limit by %d bytes", target-Limit)
+			t.Logf("%s wall, %s task time: %d observed application bytes, %d allocated, %d with the unconfirmed platform reserve (%d invocations). Largest allocations: %s",
+				workload.Elapsed, taskTime, observed, target, observed+platform, calls, strings.Join(largest, ", "))
+			if workload.Name == "normal" && target > ApplicationTarget {
+				t.Fatalf("healthy-review application allocations exceed the target by %d bytes", target-ApplicationTarget)
 			}
-			if total > Limit {
-				t.Logf("interim overage: %d bytes above the limit with retained diagnostics. The installation cost gate is unproven", total-Limit)
+		})
+	}
+}
+
+func TestHealthyReviewApplicationBudget(t *testing.T) {
+	for _, reviewers := range []int{1, 4} {
+		t.Run(fmt.Sprint(reviewers), func(t *testing.T) {
+			var observed, target, invocations int
+			for unit, count := range Workloads(reviewers)[0].Counts() {
+				allocation := Allowance(unit)
+				observed += count * allocation.Observed
+				target += count * allocation.Target
+				if allocation.Lambda {
+					invocations += count
+				}
+			}
+			t.Logf("%d observed application bytes including stage stdout and event reserve, %d allocated, %d Lambda invocations", observed, target, invocations)
+			if target > ApplicationTarget || observed > target {
+				t.Fatalf("healthy review exceeds application budget %d", ApplicationTarget)
 			}
 		})
 	}

@@ -30,20 +30,17 @@ func StartTaskResources(ctx context.Context, attrs ...any) func() {
 	logger = logger.With(attrs...)
 	endpoint, err := taskMetadataEndpoint()
 	if err != nil {
-		logger.Warn("task_resource_usage_unavailable", "reason", "metadata_endpoint_invalid")
+		logger.Debug("task_resource_usage_unavailable", "reason", "metadata_endpoint_invalid")
 		return func() {}
 	}
 	if endpoint == "" {
-		logger.Info("task_resource_usage_unavailable", "reason", "metadata_endpoint_unavailable")
+		logger.Debug("task_resource_usage_unavailable", "reason", "metadata_endpoint_unavailable")
 		return func() {}
 	}
-	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, taskResourceSummaryInterval, ctx)
+	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, ctx)
 }
 
 const taskResourceInterval = 10 * time.Second
-
-// taskResourceSummaryInterval is the period of periodic task_resource_usage summaries.
-const taskResourceSummaryInterval = 5 * time.Minute
 
 // taskResourceFreshness bounds the age of a usable heartbeat observation.
 const taskResourceFreshness = 2 * taskResourceInterval
@@ -137,12 +134,8 @@ func (u *resourceUsage) add(s resourceStats) error {
 	return nil
 }
 
-func (u *resourceUsage) emit(logger *slog.Logger, started time.Time, final bool) {
-	summaryType := "periodic"
-	if final {
-		summaryType = "final"
-	}
-	attrs := []any{"summary_type", summaryType, "duration_seconds", time.Since(started).Seconds(), "sample_count", u.samples,
+func (u *resourceUsage) emitFinal(logger *slog.Logger, started time.Time) {
+	attrs := []any{"summary_type", "final", "duration_seconds", time.Since(started).Seconds(), "sample_count", u.samples,
 		"cpu_sample_count", len(u.cpu), "sampled_seconds", u.observed.Seconds(), "sample_error_count", u.errors}
 	// The process logger may already carry a screened ARN from startup.
 	if arn := logctx.ECSTaskARN(u.task.TaskARN); arn != "" {
@@ -204,7 +197,7 @@ func (p *memoryPressure) observe(ctx context.Context, logger *slog.Logger, progr
 
 // One goroutine owns the accumulator. The returned function is safe to defer on
 // success, classified failure, cancellation and panic, and safe to call twice.
-func startTaskResources(endpoint string, client *http.Client, logger *slog.Logger, interval, reportInterval time.Duration, work context.Context) func() {
+func startTaskResources(endpoint string, client *http.Client, logger *slog.Logger, interval time.Duration, work context.Context) func() {
 	if work == nil {
 		work = context.Background()
 	}
@@ -221,11 +214,11 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 		unavailable := func(reason string) {
 			usage.errors++
 			if !warned {
-				logger.Warn("task_resource_usage_unavailable", "reason", reason)
+				logger.Debug("task_resource_usage_unavailable", "reason", reason)
 				warned = true
 			}
 		}
-		defer func() { usage.emit(logger, started, true) }()
+		defer usage.emitFinal(logger, started)
 		sample := func(readCtx context.Context) {
 			if usage.task.Family == "" {
 				var task resourceTask
@@ -262,8 +255,6 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		report := time.NewTicker(reportInterval)
-		defer report.Stop()
 		// AWS documents no stats during the first second. Delay the initial
 		// sample; failed metadata reads retry on later ticks.
 		startup := time.NewTimer(time.Second)
@@ -279,8 +270,6 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 				sample(ctx)
 			case <-ticker.C:
 				sample(ctx)
-			case <-report.C:
-				usage.emit(logger, started, false)
 			}
 		}
 	}()

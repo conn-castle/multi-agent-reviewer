@@ -425,7 +425,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Every setup response, including redirects and the icon page, is logged
 	// with the same fields.
 	logResponse := func(status int, githubAction string) {
-		slog.InfoContext(r.Context(), "browser_setup_response", "method", r.Method, "route", r.URL.Path, "response_status", status, "authorized", p.Authorized, "selected", p.Selected, "phase", p.Progress.Phase, "workflow_status", p.WorkflowStatus, "workflow_active", p.Active, "github_link_ready", p.Onboarding != "", "github_action", githubAction, "workspace_ready", p.WorkspaceReady, "finish_requested", p.FinishRequested)
+		slog.DebugContext(r.Context(), "browser_setup_response", "method", r.Method, "route", r.URL.Path, "response_status", status, "authorized", p.Authorized, "selected", p.Selected, "phase", p.Progress.Phase, "workflow_status", p.WorkflowStatus, "workflow_active", p.Active, "github_link_ready", p.Onboarding != "", "github_action", githubAction, "workspace_ready", p.WorkspaceReady, "finish_requested", p.FinishRequested)
 	}
 	render := func(status int) {
 		p.Installation = branding.InstallationFrom(r.Context())
@@ -768,12 +768,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// expired request, a failed App or stopped work); a creation
 				// already in progress keeps checking.
 				if err != nil {
-					level := slog.LevelWarn
-					if status == http.StatusGone {
-						// An expired request has always been an error here.
-						level = slog.LevelError
-					}
-					slog.Log(r.Context(), level, "browser_setup_failed", errorAttrs(err)...)
+					slog.InfoContext(r.Context(), "browser_setup_failed", errorAttrs(err)...)
 					p.Definitive = true
 				}
 				p.Message = p.GitHub.Message

@@ -549,7 +549,7 @@ func TestSettingsSaveOverStorageLimitIsARejectedClientOutcome(t *testing.T) {
 		t.Fatalf("status %d:\n%s", w.Code, body)
 	}
 	r := logs.find("management_request_rejected", "settings_too_large")
-	assertFields(t, r, map[string]any{"level": "WARN", "response_status": 400, "repository_id": 42, "actor_id": 10, "detail": reviewsettings.ErrTooLarge.Error()})
+	assertFields(t, r, map[string]any{"level": "INFO", "response_status": 400, "repository_id": 42, "actor_id": 10, "detail": reviewsettings.ErrTooLarge.Error()})
 	logs.none("management_operation_failed")
 	if table.puts != 0 {
 		t.Fatal("an oversized document was written")
@@ -571,7 +571,7 @@ func TestSettingsSaveValidationFailureIsARejectedClientOutcome(t *testing.T) {
 	if w.Code != 400 || !strings.Contains(html.UnescapeString(w.Body.String()), "Settings were not saved: automatic follow-ups must be a non-negative whole number. Check the values below and save again.") {
 		t.Fatalf("status %d:\n%s", w.Code, w.Body.String())
 	}
-	assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "WARN", "response_status": 400, "repository_id": 42, "field": "document", "detail": reviewsettings.ErrInvalid.Error()})
+	assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "INFO", "response_status": 400, "repository_id": 42, "field": "document", "detail": reviewsettings.ErrInvalid.Error()})
 	logs.none("management_operation_failed")
 }
 
@@ -610,17 +610,17 @@ func TestSettingsRefusalsLeaveStoredSettingsUnchanged(t *testing.T) {
 		fields     map[string]any
 	}{
 		{name: "duplicate field", edit: func(f url.Values) { f.Add("revision", "0") },
-			status: 400, message: "Settings form contains duplicate fields.", logMessage: "management_request_rejected", reason: "form_invalid", level: "WARN"},
+			status: 400, message: "Settings form contains duplicate fields.", logMessage: "management_request_rejected", reason: "form_invalid", level: "DEBUG"},
 		{name: "unversioned form", edit: func(f url.Values) { f.Del("reviewer_list_version") },
-			status: 409, message: "Submit the settings form from this page.", logMessage: "management_request_rejected", reason: "settings_form_outdated", level: "WARN"},
+			status: 409, message: "Submit the settings form from this page.", logMessage: "management_request_rejected", reason: "settings_form_outdated", level: "INFO"},
 		{name: "older form version", edit: func(f url.Values) { f.Set("reviewer_list_version", "3") },
-			status: 409, message: "Submit the settings form from this page.", logMessage: "management_request_rejected", reason: "settings_form_outdated", level: "WARN"},
+			status: 409, message: "Submit the settings form from this page.", logMessage: "management_request_rejected", reason: "settings_form_outdated", level: "INFO"},
 		{name: "remove all flag not a checkbox", doc: withOverride, edit: func(f url.Values) { f.Set("remove_all", "yes") },
-			status: 400, message: "Invalid settings action.", logMessage: "management_request_rejected", reason: "form_invalid", level: "WARN"},
+			status: 400, message: "Invalid settings action.", logMessage: "management_request_rejected", reason: "form_invalid", level: "DEBUG"},
 		{name: "reset list flag not a checkbox", doc: withOverride, edit: func(f url.Values) { f.Del("reviewers_inherit"); f.Set("reset_list", "1") },
-			status: 400, message: "Invalid settings action.", logMessage: "management_request_rejected", reason: "form_invalid", level: "WARN"},
+			status: 400, message: "Invalid settings action.", logMessage: "management_request_rejected", reason: "form_invalid", level: "DEBUG"},
 		{name: "remove all without repository", doc: withOverride, edit: func(f url.Values) { f.Del("repository"); f.Set("remove_all", "on") },
-			status: 400, message: "Select a repository before removing its overrides.", logMessage: "management_request_rejected", reason: "repository_required", level: "WARN"},
+			status: 400, message: "Select a repository before removing its overrides.", logMessage: "management_request_rejected", reason: "repository_required", level: "INFO"},
 		{name: "settings storage unconfigured", unconfigured: true, method: "GET", path: "/settings",
 			status: 503, message: "Review settings are not configured for this installation.", logMessage: "management_operation_failed", reason: "settings_unconfigured", level: "ERROR"},
 		{name: "settings load failure", loadErr: errors.New("raw settings storage failure"), method: "GET", path: "/settings",
@@ -632,12 +632,12 @@ func TestSettingsRefusalsLeaveStoredSettingsUnchanged(t *testing.T) {
 			f.Set("automatic_followups", "1")
 			f.Del("followups_inherit")
 		},
-			status: 409, message: reviewsettings.ErrConflict.Error(), logMessage: "management_request_rejected", reason: "settings_revision_conflict", level: "WARN", fields: map[string]any{"repository_id": 42, "detail": reviewsettings.ErrConflict.Error()}},
+			status: 409, message: reviewsettings.ErrConflict.Error(), logMessage: "management_request_rejected", reason: "settings_revision_conflict", level: "INFO", fields: map[string]any{"repository_id": 42, "detail": reviewsettings.ErrConflict.Error()}},
 		{name: "concurrent save conflict", saveErr: reviewsettings.ErrConflict, edit: func(f url.Values) { f.Set("automatic_followups", "1"); f.Del("followups_inherit") },
-			status: 409, message: reviewsettings.ErrConflict.Error(), logMessage: "management_request_rejected", reason: "settings_revision_conflict", level: "WARN", fields: map[string]any{"repository_id": 42}},
+			status: 409, message: reviewsettings.ErrConflict.Error(), logMessage: "management_request_rejected", reason: "settings_revision_conflict", level: "INFO", fields: map[string]any{"repository_id": 42}},
 		{name: "removal refused by validation", doc: withOverride, saveErr: invalidSave, edit: func(f url.Values) { f.Set("remove_all", "on") },
 			status: 400, message: "Repository overrides were not removed: automatic follow-ups must be a non-negative whole number. No settings were changed. Fix this error in the identified saved scope.",
-			logMessage: "management_request_rejected", reason: "settings_invalid", level: "WARN", fields: map[string]any{"repository_id": "42", "field": "document", "detail": reviewsettings.ErrInvalid.Error()}},
+			logMessage: "management_request_rejected", reason: "settings_invalid", level: "INFO", fields: map[string]any{"repository_id": "42", "field": "document", "detail": reviewsettings.ErrInvalid.Error()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -728,7 +728,7 @@ func TestSettingsMalformedBlocksAreNotSaved(t *testing.T) {
 			if w.Code != 400 || !strings.Contains(html.UnescapeString(w.Body.String()), tc.message) || store.saves != 0 {
 				t.Fatalf("status %d saves %d, want 400 with %q:\n%s", w.Code, store.saves, tc.message, w.Body.String())
 			}
-			assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "WARN", "response_status": 400, "repository_id": 0, "field": tc.field})
+			assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "INFO", "response_status": 400, "repository_id": 0, "field": tc.field})
 		})
 	}
 }
@@ -776,7 +776,7 @@ func TestSettingsModelChoicesFollowTheCatalog(t *testing.T) {
 			case tc.images != nil:
 				record := logs.find("model_catalog_request_failed", "")
 				assertFields(t, record, correlated())
-				assertFields(t, record, map[string]any{"level": "ERROR", "reason": "catalog_unavailable", "actor_id": 10, "error_code": "ImagesUnavailable"})
+				assertFields(t, record, map[string]any{"level": "WARN", "reason": "catalog_unavailable", "actor_id": 10, "error_code": "ImagesUnavailable"})
 				if _, ok := record["provider"]; ok {
 					t.Fatalf("deployment-wide failure named a provider: %v", record)
 				}

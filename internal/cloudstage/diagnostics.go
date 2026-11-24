@@ -77,17 +77,18 @@ func describeStage(ctx context.Context, stage string, raw []byte, out *Outcome, 
 	if out.ExitCode != nil {
 		exitCode = *out.ExitCode
 	}
+	// One cause group: the primary failure's fields, with the types of every
+	// joined failure, so no key is written twice.
+	cause := logctx.CauseOf(primary)
+	cause.ErrorTypes = artifacts.CauseTypes(*runErr)
 	attrs := []any{"run_id", out.RunID, "status", out.Status, "committed_status", out.CommittedStatus,
 		"reason", stageFailureReason(*out, primary), "classification", out.Classification, "provider", out.Provider, "phase", out.Phase, "message", out.Message,
 		"exit_code", exitCode, "signal", out.Signal, "diagnostics_incomplete", out.DiagnosticsIncomplete,
-		"publication", out.Publication, "history", out.History, "error_types", artifacts.CauseTypes(*runErr),
+		"publication", out.Publication, "history", out.History, cause.Attr(),
 		"deadline_exceeded", errors.Is(primary, context.DeadlineExceeded), "cancelled", errors.Is(primary, context.Canceled)}
 	var githubFailure *githubcli.RequestError
 	if errors.As(primary, &githubFailure) {
 		attrs = append(attrs, "github_reason", githubFailure.Diagnostic.Reason, "github_status", githubFailure.Diagnostic.Status, "github_code", logctx.Token(githubFailure.Diagnostic.Code))
-	}
-	if service, ok := artifacts.ServiceDetails(primary); ok {
-		attrs = append(attrs, service.LogAttr())
 	}
 	for _, id := range [][2]string{{"reviewer_id", identity.ReviewerKey}, {logctx.ProviderAttemptID, identity.ProviderAttemptID}, {"normalization_attempt_id", identity.NormalizationAttemptID}} {
 		if id[1] != "" {

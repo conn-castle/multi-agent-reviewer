@@ -13,8 +13,8 @@ import (
 // Attempts is the most attempts Do makes.
 const Attempts = 3
 
-// Do makes at most Attempts attempts with one- and two-second delays. Failures are
-// logged as typed causes.
+// Do makes at most Attempts attempts with one- and two-second delays.
+// The caller owns reporting a terminal failure.
 func Do(ctx context.Context, operation string, run func() error, transient func(error) bool) error {
 	return DoAttempts(ctx, operation, func(bool) error { return run() }, transient)
 }
@@ -32,19 +32,16 @@ func DoAttempts(ctx context.Context, operation string, run func(final bool) erro
 		err := run(attempt == Attempts)
 		if err == nil {
 			if attempt > 1 {
-				slog.InfoContext(ctx, "operation_recovered", "operation", operation, "attempt", attempt)
+				slog.DebugContext(ctx, "operation_recovered", "operation", operation, "attempt", attempt)
 			}
 			return nil
 		}
 		again := attempt < Attempts && ctx.Err() == nil && transient(err)
-		delay := time.Duration(0)
-		if again {
-			delay = time.Duration(attempt) * time.Second
-		}
-		slog.WarnContext(ctx, "operation_failed", "operation", operation, "attempt", attempt, "elapsed_ms", time.Since(started).Milliseconds(), "retry", again, "retry_delay_ms", delay.Milliseconds(), logctx.CauseOf(err).Attr())
 		if !again {
 			return err
 		}
+		delay := time.Duration(attempt) * time.Second
+		slog.DebugContext(ctx, "operation_failed", "operation", operation, "attempt", attempt, "elapsed_ms", time.Since(started).Milliseconds(), "retry", true, "retry_delay_ms", delay.Milliseconds(), logctx.CauseOf(err).Attr())
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

@@ -230,7 +230,7 @@ func (a *AWS) Summary(ctx context.Context) (Summary, error) {
 		next.Version = ""
 	} else if read != nil {
 		next.Blocker = SafeDiagnostic(read)
-		slog.ErrorContext(ctx, "lifecycle_availability_refresh_failed", "error_type", fmt.Sprintf("%T", read))
+		slog.WarnContext(ctx, "lifecycle_availability_refresh_failed", "error_type", fmt.Sprintf("%T", read))
 		// The HTTP edge can end its observation before a background caller's
 		// five-second catalog budget. Preserve known state without writing a
 		// pretend cache refresh through an expired request context.

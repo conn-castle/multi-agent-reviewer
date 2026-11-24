@@ -406,7 +406,8 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "githubonboarding"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, "githubonboarding")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logs
 }
@@ -548,7 +549,7 @@ func TestHandlerStillRejectsExpiredRequestWithStoredResult(t *testing.T) {
 		t.Fatalf("expired request did not return to authorized setup: %d", w.Code)
 	}
 	record := onlyRecord(t, logs, "github_onboarding_redirected", state)
-	if record["level"] != "WARN" || record["reason"] != "request_expired" {
+	if record["level"] != "INFO" || record["reason"] != "request_expired" {
 		t.Fatalf("expiry record: %v", record)
 	}
 }
@@ -577,7 +578,7 @@ func TestInvalidStateIsLoggedWithoutState(t *testing.T) {
 		t.Fatalf("invalid state: %d", w.Code)
 	}
 	record := onlyRecord(t, logs, "github_onboarding_failed", "short-secret")
-	if record["level"] != "WARN" || record["reason"] != "state_invalid" || record["state_digest"] != nil {
+	if record["level"] != "DEBUG" || record["reason"] != "state_invalid" || record["state_digest"] != nil {
 		t.Fatalf("invalid state record: %v", record)
 	}
 }

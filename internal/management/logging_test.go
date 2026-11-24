@@ -45,7 +45,8 @@ func captureLogs(t *testing.T) *logRecords {
 	t.Helper()
 	buf := &bytes.Buffer{}
 	previous := slog.Default()
-	slog.SetDefault(logctx.New(buf, "management"))
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(buf, "management")
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &logRecords{t: t, buf: buf}
 }
@@ -179,7 +180,7 @@ func TestSecurityRejectionsAreLoggedWithoutSubmittedValues(t *testing.T) {
 	}
 	r := logs.find("management_request_rejected", "csrf_mismatch")
 	assertFields(t, r, correlated())
-	assertFields(t, r, map[string]any{"level": "WARN", "actor_id": 10, "response_status": 403})
+	assertFields(t, r, map[string]any{"level": "INFO", "actor_id": 10, "response_status": 403})
 
 	cross := f.invoke(t, "POST", "/auth/login", nil)
 	if cross.StatusCode != 303 {
@@ -231,7 +232,7 @@ func TestFunctionURLRejectionIsLogged(t *testing.T) {
 	if out, _ := FunctionURL(f.h)(context.Background(), e); out.StatusCode != 400 {
 		t.Fatalf("status=%d", out.StatusCode)
 	}
-	assertFields(t, logs.find("management_request_rejected", "request_body_invalid"), map[string]any{"level": "WARN", "http_request_id": testRequestID})
+	assertFields(t, logs.find("management_request_rejected", "request_body_invalid"), map[string]any{"level": "DEBUG", "http_request_id": testRequestID})
 }
 
 func TestRejectedOAuthCodeIsClientErrorAndCreatesNoSession(t *testing.T) {
@@ -250,7 +251,7 @@ func TestRejectedOAuthCodeIsClientErrorAndCreatesNoSession(t *testing.T) {
 	}
 	r := logs.find("management_request_rejected", "oauth_exchange_rejected")
 	assertFields(t, r, correlated())
-	assertFields(t, r, map[string]any{"level": "WARN", "operation": "sign_in", "github_error": "bad_verification_code", "response_status": 400})
+	assertFields(t, r, map[string]any{"level": "INFO", "operation": "sign_in", "github_error": "bad_verification_code", "response_status": 400})
 	logs.excludes(state, flow.Value, "secret-code-value", "raw github description", f.config.ClientSecret)
 }
 
@@ -291,10 +292,10 @@ func TestAccessLookupFailuresUseStatusClassAndGrantNothing(t *testing.T) {
 		}, 502, "ERROR", "github_rate_limited"},
 		{"secondary rate limit", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(403) }, 502, "ERROR", "github_forbidden"},
 		{"invalid response", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "not-json") }, 502, "ERROR", "github_invalid_response"},
-		{"unknown user", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) }, 400, "WARN", "github_rejected"},
+		{"unknown user", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) }, 400, "INFO", "github_rejected"},
 		{"not a user", func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(User{ID: 20, Login: "alice", Type: "Organization"})
-		}, 400, "WARN", "account_not_user"},
+		}, 400, "INFO", "account_not_user"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -428,7 +429,7 @@ func TestConnectionOutcomesAreClassifiedAndCorrelated(t *testing.T) {
 		t.Fatalf("stale status=%d", out.StatusCode)
 	}
 	r := logs.find("management_request_rejected", "connection_attempt_stale")
-	assertFields(t, r, map[string]any{"level": "WARN", "provider": "codex", "action": "respond", "response_status": 409, "detail": "approval attempt expired"})
+	assertFields(t, r, map[string]any{"level": "INFO", "provider": "codex", "action": "respond", "response_status": 409, "detail": "approval attempt expired"})
 	if _, ok := r["attempt_id"]; ok {
 		t.Fatal("unvalidated submitted attempt logged")
 	}
@@ -437,7 +438,7 @@ func TestConnectionOutcomesAreClassifiedAndCorrelated(t *testing.T) {
 	if out := f.invoke(t, "POST", "/connections/codex", pasted, cookie); out.StatusCode != 400 {
 		t.Fatalf("device response status=%d", out.StatusCode)
 	}
-	assertFields(t, logs.find("management_request_rejected", "connection_response_invalid"), map[string]any{"level": "WARN", "attempt_id": a.ID, "action": "respond"})
+	assertFields(t, logs.find("management_request_rejected", "connection_response_invalid"), map[string]any{"level": "INFO", "attempt_id": a.ID, "action": "respond"})
 
 	cloud.states[a.arn()] = sfntypes.ExecutionStatusFailed
 	cloud.failStart = true
@@ -494,7 +495,7 @@ func TestMuseApprovalStatusIsVisibleAndLoggedWithoutSecrets(t *testing.T) {
 		}
 		entry := logs.find("connection_status_rendered", "")
 		assertFields(t, entry, correlated())
-		assertFields(t, entry, map[string]any{"level": "INFO", "provider": "muse", "attempt_id": a.ID, "state": "Approve in your browser", "approval_available": true, "connected": false, "polling": true})
+		assertFields(t, entry, map[string]any{"level": "DEBUG", "provider": "muse", "attempt_id": a.ID, "state": "Approve in your browser", "approval_available": true, "connected": false, "polling": true})
 		logs.excludes(checkpoint.URL, checkpoint.Code, a.HandoffID)
 		logs.buf.Reset()
 	}
@@ -689,11 +690,11 @@ func TestSignInRejectionsAreDistinguishedWithoutSecrets(t *testing.T) {
 	if out := f.invoke(t, "GET", "/auth/callback?error=access_denied&state="+state, nil, flow); out.StatusCode != 400 {
 		t.Fatalf("cancelled status=%d", out.StatusCode)
 	}
-	assertFields(t, logs.find("management_request_rejected", "sign_in_cancelled"), map[string]any{"level": "WARN", "github_error": "access_denied"})
+	assertFields(t, logs.find("management_request_rejected", "sign_in_cancelled"), map[string]any{"level": "INFO", "github_error": "access_denied"})
 	if out := f.invoke(t, "GET", "/auth/callback?code=secret-code-value&state="+state, nil, flow); out.StatusCode != 400 {
 		t.Fatalf("replayed status=%d", out.StatusCode)
 	}
-	assertFields(t, logs.find("management_request_rejected", "sign_in_flow_missing"), map[string]any{"level": "WARN"})
+	assertFields(t, logs.find("management_request_rejected", "sign_in_flow_missing"), map[string]any{"level": "INFO"})
 
 	state, flow = f.start(t)
 	f.now = f.now.Add(6 * time.Minute)
@@ -707,7 +708,7 @@ func TestSignInRejectionsAreDistinguishedWithoutSecrets(t *testing.T) {
 	if out := f.invoke(t, "GET", "/auth/callback?code=secret-code-value&state="+state, nil, flow); out.StatusCode != 403 {
 		t.Fatalf("ungranted status=%d", out.StatusCode)
 	}
-	assertFields(t, logs.find("management_request_rejected", "access_not_granted"), map[string]any{"level": "WARN", "user_id": 20, "response_status": 403})
+	assertFields(t, logs.find("management_request_rejected", "access_not_granted"), map[string]any{"level": "INFO", "user_id": 20, "response_status": 403})
 	if f.recordCount("session:") != 0 {
 		t.Fatal("rejected sign-in created a session")
 	}
@@ -722,7 +723,7 @@ func TestGrantConflictsAreLoggedWithSubject(t *testing.T) {
 	if w := f.request("POST", "/access/add", url.Values{"csrf": {token}, "username": {"alice"}, "id": {"99"}}, owner); w.Code != 409 {
 		t.Fatalf("changed account status=%d", w.Code)
 	}
-	assertFields(t, logs.find("management_request_rejected", "account_changed"), map[string]any{"level": "WARN", "actor_id": 10, "subject_id": 20})
+	assertFields(t, logs.find("management_request_rejected", "account_changed"), map[string]any{"level": "INFO", "actor_id": 10, "subject_id": 20})
 	add := url.Values{"csrf": {token}, "username": {"alice"}, "id": {"20"}}
 	if w := f.request("POST", "/access/add", add, owner); w.Code != 303 {
 		t.Fatalf("grant status=%d", w.Code)
@@ -731,7 +732,7 @@ func TestGrantConflictsAreLoggedWithSubject(t *testing.T) {
 	if w := f.request("POST", "/access/add", add, owner); w.Code != 409 {
 		t.Fatalf("duplicate grant status=%d", w.Code)
 	}
-	assertFields(t, logs.find("management_request_rejected", "grant_exists"), map[string]any{"level": "WARN", "subject_id": 20})
+	assertFields(t, logs.find("management_request_rejected", "grant_exists"), map[string]any{"level": "INFO", "subject_id": 20})
 	logs.excludes(token, owner.Value)
 }
 
@@ -871,11 +872,11 @@ func TestClientOutcomesAreLoggedAsRejections(t *testing.T) {
 	if w := f.request("PUT", "/", nil); w.Code != 405 {
 		t.Fatalf("method status=%d", w.Code)
 	}
-	assertFields(t, logs.find("management_request_rejected", "method_not_allowed"), map[string]any{"level": "WARN", "response_status": 405})
+	assertFields(t, logs.find("management_request_rejected", "method_not_allowed"), map[string]any{"level": "DEBUG", "response_status": 405})
 	if w := f.request("GET", "/access", nil); w.Code != 401 {
 		t.Fatalf("anonymous status=%d", w.Code)
 	}
-	assertFields(t, logs.find("management_request_rejected", "sign_in_required"), map[string]any{"level": "WARN", "response_status": 401})
+	assertFields(t, logs.find("management_request_rejected", "sign_in_required"), map[string]any{"level": "DEBUG", "response_status": 401})
 	owner := f.login(t)
 	token := csrf(t, f.request("GET", "/", nil, owner))
 	logs.excludes("not-a-number", token)
@@ -897,7 +898,11 @@ func TestClientOutcomesAreLoggedAsRejections(t *testing.T) {
 			t.Fatalf("%s %s status=%d, want %d", tc.method, tc.path, w.Code, tc.status)
 		}
 		r := logs.find("management_request_rejected", tc.reason)
-		assertFields(t, r, map[string]any{"level": "WARN", "actor_id": 10, "response_status": tc.status})
+		level := "INFO"
+		if tc.reason == "page_not_found" || tc.reason == "form_invalid" {
+			level = "DEBUG"
+		}
+		assertFields(t, r, map[string]any{"level": level, "actor_id": 10, "response_status": tc.status})
 		assertFields(t, r, tc.fields)
 		logs.excludes("not-a-number", token)
 	}
@@ -932,7 +937,11 @@ func TestSettingsClientOutcomesAreLoggedAsRejections(t *testing.T) {
 			t.Fatalf("%s %v status=%d, want %d", tc.path, tc.form, w.Code, tc.status)
 		}
 		r := logs.find("management_request_rejected", tc.reason)
-		assertFields(t, r, map[string]any{"level": "WARN", "actor_id": 10, "response_status": tc.status})
+		level := "INFO"
+		if tc.reason == "page_not_found" || tc.reason == "form_invalid" {
+			level = "DEBUG"
+		}
+		assertFields(t, r, map[string]any{"level": level, "actor_id": 10, "response_status": tc.status})
 		assertFields(t, r, tc.fields)
 	}
 	if store.saves != 0 {
@@ -983,8 +992,9 @@ func (e *readinessState) ReadinessLevel() slog.Level { return e.level }
 func (e *readinessState) ReadinessAction() string    { return e.action }
 
 // Each GitHub readiness state is logged at its own level with its readiness
-// reason and request correlation, and every page that shows it names the
-// state and the step that unblocks it, never unauthored error text.
+// reason and request correlation; a state that needs an operator is already
+// the check's Error, so the page's record is Info. Every page that shows a
+// state names it and the step that unblocks it, never unauthored error text.
 func TestReadinessStatesUseTheirLevelAndShowTheirAction(t *testing.T) {
 	const installationSettings = "https://github.com/organizations/acme/settings/installations/2"
 	for _, tc := range []struct {
@@ -995,15 +1005,24 @@ func TestReadinessStatesUseTheirLevelAndShowTheirAction(t *testing.T) {
 			err: &readinessState{reason: "setup_incomplete", message: "GitHub App setup is incomplete", action: "Ask your AWS operator to open the browser installation page.", level: slog.LevelInfo}},
 		{name: "permissions awaiting approval", level: "WARN", msg: "management_readiness_not_ready", readinessReason: "installation_permissions", detail: "GitHub App installation is missing checks:write approval", action: "approve any pending permission request", link: installationSettings,
 			err: &readinessState{reason: "installation_permissions", message: "GitHub App installation is missing checks:write approval", action: "In the App's GitHub installation settings, approve any pending permission request.", level: slog.LevelWarn}},
-		{name: "credentials unreadable", level: "ERROR", msg: "management_operation_failed", readinessReason: "credentials_unreadable", detail: "GitHub App credentials could not be read (ThrottlingException)", action: "check the management function's access",
+		{name: "credentials unreadable", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "credentials_unreadable", detail: "GitHub App credentials could not be read (ThrottlingException)", action: "check the management function's access",
 			err: &readinessState{reason: "credentials_unreadable", message: "GitHub App credentials could not be read (ThrottlingException)", action: "Retry shortly; if it persists, ask your AWS operator to check the management function's access.", level: slog.LevelError}},
+		{name: "suspended installation", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "installation_unavailable", detail: "The GitHub App installation is suspended", action: "Unsuspend the App",
+			err: &readinessState{reason: "installation_unavailable", message: "The GitHub App installation is suspended", action: "Unsuspend the App in GitHub.", level: slog.LevelError}},
 		{name: "unauthored failure", level: "ERROR", msg: "management_operation_failed", action: "Retry shortly; if it persists, ask your AWS operator to inspect the management logs",
 			err: errors.New("raw readiness text")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _ := connectionFixture(t)
 			f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
-			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+			// Like the production check, the fake writes an operator-level
+			// state as its own Error before returning it.
+			var state *readinessState
+			operatorState := errors.As(tc.err, &state) && state.level >= slog.LevelError
+			f.h.Readiness = func(ctx context.Context) (InstallationStatus, error) {
+				if operatorState {
+					slog.ErrorContext(ctx, "github_readiness_failed", "reason", tc.readinessReason)
+				}
 				return InstallationStatus{SettingsURL: tc.link}, tc.err
 			}
 			cookie := f.login(t)
@@ -1021,11 +1040,17 @@ func TestReadinessStatesUseTheirLevelAndShowTheirAction(t *testing.T) {
 				if tc.link != "" && !strings.Contains(body, `href="`+tc.link+`"`) {
 					t.Fatalf("%s page lacks the installation settings link", page.path)
 				}
-				var matched []map[string]any
+				var matched, failures []map[string]any
 				for _, r := range logs.all() {
+					if r["level"] == "ERROR" {
+						failures = append(failures, r)
+					}
 					if r["reason"] == page.reason {
 						matched = append(matched, r)
 					}
+				}
+				if operatorState && (len(failures) != 1 || failures[0]["msg"] != "github_readiness_failed") {
+					t.Fatalf("%s: want one readiness Error: %v", page.path, failures)
 				}
 				if len(matched) != 1 {
 					t.Fatalf("%s: want one %s record:\n%s", page.path, page.reason, logs.buf.String())
@@ -1076,7 +1101,7 @@ func TestLockedPageLogsSetupIncomplete(t *testing.T) {
 			if path == "/" {
 				r := logs.find("management_http_response", "")
 				assertFields(t, r, correlated())
-				assertFields(t, r, map[string]any{"level": "INFO", "route": "workspace", "method": "GET", "response_status": 503, "redirected": false})
+				assertFields(t, r, map[string]any{"level": "DEBUG", "route": "workspace", "method": "GET", "response_status": 503, "redirected": false})
 			} else {
 				logs.none("management_http_response")
 			}

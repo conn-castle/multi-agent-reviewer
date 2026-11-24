@@ -114,54 +114,14 @@ type Result struct {
 // service failure; its Lambda error type is ReportFailed.service.
 const ServiceFailureClass = "service"
 
-// reportCompletion carries observations for logging only.
-type reportCompletion struct {
-	previousExecutionARN             string
-	executionARN, latestExecutionARN string
-	executionStatus                  types.ExecutionStatus
-	failureNotification              *bool
-	reason                           string
-	diagnosticsIncomplete            bool
-}
-
 func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error) {
 	ctx = telemetry.Local(ctx, "report", "")
-	started := time.Now()
-	finish := telemetry.Start(ctx, "report_invocation")
 	result := Result{Status: "unknown"}
-	var completion reportCompletion
-	err := r.report(ctx, event, &result, &completion)
-	finish(err)
-	level := slog.LevelInfo
-	if err != nil {
-		level = slog.LevelError
-	}
-	attrs := []any{"run_id", result.RunID, "status", result.Status,
-		"conclusion", result.Conclusion, "reporting_failed", err != nil, "failure", reviewer.FailureMessage(PrimaryFailure(err)),
-		"diagnostics_incomplete", completion.diagnosticsIncomplete, "duration_ms", time.Since(started).Milliseconds()}
-	if completion.executionARN != "" {
-		attrs = append(attrs, "execution_arn", completion.executionARN)
-	}
-	if completion.executionStatus != "" {
-		attrs = append(attrs, "execution_status", completion.executionStatus)
-	}
-	if completion.failureNotification != nil {
-		attrs = append(attrs, "failure_notification", *completion.failureNotification)
-	}
-	if completion.latestExecutionARN != "" {
-		attrs = append(attrs, "latest_execution_arn", completion.latestExecutionARN)
-	}
-	if completion.reason != "" {
-		attrs = append(attrs, "reason", completion.reason)
-	}
-	slog.Log(ctx, level, "review_report_completed", attrs...)
+	err := r.report(ctx, event, &result)
 	return result, err
 }
 
-// report sets diagnosticsIncomplete when the report's own timing evidence
-// could not be retained after its work finished, or the workflow's control
-// history could not be retained; neither fails the report.
-func (r Reporter) report(ctx context.Context, event Event, result *Result, completion *reportCompletion) (retErr error) {
+func (r Reporter) report(ctx context.Context, event Event, result *Result) (retErr error) {
 	arn := event.ExecutionARN
 	if arn == "" {
 		arn = event.Detail.ExecutionARN
@@ -173,9 +133,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 	}
 	// Records logged by shared code (service_failure) join this execution.
 	ctx = logctx.ReviewExecution(ctx, arn)
-	phase := telemetry.StartRequest(ctx, telemetry.Event{Name: "describe_execution", Resource: arn})
 	execution, err := r.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
-	phase(telemetry.Event{}, err)
 	if err != nil {
 		logUnretainedJoin(ctx, arn, event.Join, "describe_failed")
 		return artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)
@@ -188,7 +146,10 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 	// Status ignored is this skip; leaving the initial unknown status would
 	// look like a report that did not finish.
 	if aws.ToString(execution.Error) == "resume_canary_target_rejected" {
-		slog.InfoContext(ctx, "review_report_canary_target_rejected", "execution_arn", arn)
+		// A carried join's record names the rejection; one line per event.
+		if event.Join == nil {
+			slog.InfoContext(ctx, "review_report_canary_target_rejected", "execution_arn", arn)
+		}
 		logUnretainedJoin(ctx, arn, event.Join, "canary_target_rejected")
 		result.Status = "ignored"
 		return nil
@@ -219,7 +180,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 				if result.Native != nil && result.Native.Outcome == "failed" {
 					// The workflow decides the extraction skip after this callback;
 					// this records only the failure the reporter verified.
-					slog.InfoContext(ctx, "native_outcome_verified", "operation", "report_native_outcome", "outcome", "failed",
+					slog.DebugContext(ctx, "native_outcome_verified", "operation", "report_native_outcome", "outcome", "failed",
 						logctx.Provider, branch.Provider, logctx.ReviewerID, logctx.Token(branch.ReviewerKey()), logctx.ProviderAttemptID, branch.ProviderAttemptID)
 				}
 			}
@@ -228,9 +189,10 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 	// Extraction/join evidence stays with its own generation. Superseded
 	// executions cannot create Checks or overwrite the latest attempt.
 	knownCheckID := int64(0)
+	var previousExecutionARN string
 	if event.Extraction == nil && event.Normalization == nil && event.Finalization == nil && r.Recovery != nil {
 		var superseded bool
-		knownCheckID, superseded, err = r.latestAttempt(ctx, arn, req, event.Join, result, completion)
+		knownCheckID, previousExecutionARN, superseded, err = r.latestAttempt(ctx, arn, req, event.Join, result)
 		if superseded || err != nil {
 			return err
 		}
@@ -245,9 +207,6 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 	if event.FixtureJoin {
 		return r.recordFixtureJoin(ctx, arn, req, event, result)
 	}
-	completion.executionARN = arn
-	completion.executionStatus = execution.Status
-	completion.failureNotification = &event.Failed
 	if event.Extraction != nil && (event.Join != nil || event.Failed) {
 		logUnretainedJoin(ctx, arn, event.Join, "combined_with_extraction")
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "extraction report cannot be combined with a Check update"}
@@ -270,11 +229,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 			// failed report keeps its primary failure. Failing a committed
 			// result (a recorded extraction, an updated Check) would
 			// misreport it.
-			defer func() {
-				if trace.Finish(ctx) != nil {
-					completion.diagnosticsIncomplete = true
-				}
-			}()
+			defer trace.Finish(ctx)
 		}
 	}
 	switch {
@@ -287,19 +242,19 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, compl
 	}
 	owner, name, _ := prepare.ParseRepository(req.Repository) // DecodePrepare validated it.
 	req.Repository = owner + "/" + name
-	return r.reportCheck(ctx, arn, execution, event.Failed, req, knownCheckID, result, completion)
+	return r.reportCheck(ctx, arn, execution, event.Failed, req, knownCheckID, previousExecutionARN, result)
 }
 
 // latestAttempt returns this generation's known Check ID, or settles a superseded report.
-func (r Reporter) latestAttempt(ctx context.Context, arn string, req cloudstage.PrepareRequest, join *JoinObservation, result *Result, completion *reportCompletion) (knownCheckID int64, superseded bool, err error) {
+func (r Reporter) latestAttempt(ctx context.Context, arn string, req cloudstage.PrepareRequest, join *JoinObservation, result *Result) (knownCheckID int64, previousExecutionARN string, superseded bool, err error) {
 	latest, err := r.Recovery(ctx, req.RunID)
 	if err != nil {
-		return 0, false, err
+		return 0, "", false, err
 	}
 	if latest.Execution != "" && latest.Execution != arn {
 		if join != nil {
 			if err := r.retainJoin(ctx, arn, req, *join); err != nil {
-				return 0, true, err
+				return 0, "", true, err
 			}
 		}
 		stale := logctx.With(ctx, "latest_execution_arn", logctx.ExecutionARN(latest.Execution))
@@ -308,20 +263,19 @@ func (r Reporter) latestAttempt(ctx context.Context, arn string, req cloudstage.
 			id = latest.CheckID
 		}
 		checkReceipt(stale, "skipped", CheckIdentity{ID: id}, "execution_superseded")
-		completion.executionARN, completion.latestExecutionARN = arn, latest.Execution
 		*result = Result{RunID: req.RunID, Status: "superseded"}
-		return 0, true, nil
+		return 0, "", true, nil
 	}
 	if req.Recovery != nil && latest.Generation == req.Recovery.Generation {
-		completion.previousExecutionARN = logctx.ExecutionARN(latest.OriginalExecution)
+		previousExecutionARN = logctx.ExecutionARN(latest.OriginalExecution)
 		if latest.Generation > 1 {
 			if colon := strings.LastIndexByte(arn, ':'); colon >= 0 {
-				completion.previousExecutionARN = logctx.ExecutionARN(fmt.Sprintf("%s:resume-%s-%d", arn[:colon], req.RunID, latest.Generation-1))
+				previousExecutionARN = logctx.ExecutionARN(fmt.Sprintf("%s:resume-%s-%d", arn[:colon], req.RunID, latest.Generation-1))
 			}
 		}
-		return latest.LatestCheckID, false, nil
+		return latest.LatestCheckID, previousExecutionARN, false, nil
 	}
-	return 0, false, nil
+	return 0, "", false, nil
 }
 
 func logWorkflowFailure(ctx context.Context, failure WorkflowFailure, failed bool) error {
@@ -353,11 +307,11 @@ func (r Reporter) recordFixtureJoin(ctx context.Context, arn string, req cloudst
 
 // reportCheck reports a Check-path execution. Along the way it retains history, records the
 // review checkpoint and offers Resume; it returns early, without a Check, when there is none to publish yet.
-func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.DescribeExecutionOutput, failed bool, req cloudstage.PrepareRequest, knownCheckID int64, result *Result, completion *reportCompletion) (retErr error) {
+func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.DescribeExecutionOutput, failed bool, req cloudstage.PrepareRequest, knownCheckID int64, previousExecutionARN string, result *Result) (retErr error) {
 	if aws.ToString(execution.Output) == `"duplicate_head"` {
 		return nil
 	}
-	prepared, settled, err := r.preparationPolicy(ctx, req, result, completion)
+	prepared, settled, err := r.preparationPolicy(ctx, req, result)
 	if settled || err != nil {
 		return err
 	}
@@ -379,10 +333,8 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	if retentionErr != nil {
 		// Workflow timing evidence is diagnostics: losing it never fails or
 		// replaces the report's result. The Check says diagnostics are
-		// incomplete, retainHistory's ERROR record names the loss, and the
-		// completion record carries diagnostics_incomplete; failing a report
+		// incomplete, retainHistory's ERROR record names the loss, and failing a report
 		// whose Check was already updated would misreport it.
-		completion.diagnosticsIncomplete = true
 	}
 	terminal := execution.Status != types.ExecutionStatusRunning || failed
 	finished := terminal || states["Finalize"] == "success"
@@ -410,15 +362,15 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	if execution.StartDate != nil {
 		check.StartedAt = execution.StartDate.UTC().Format(time.RFC3339)
 	}
-	s := &checkSummary{runID: req.RunID}
+	s := &checkSummary{ended: execution.Status != types.ExecutionStatusRunning}
 	s.writeHeader(req, run, runRaw != nil, check.StartedAt, check.Head)
 	switch {
 	case runRaw != nil:
-		s.add(ctx, "Preparation", "success")
+		s.add("Preparation", "success")
 	case terminal:
-		s.add(ctx, "Preparation", "failed")
+		s.add("Preparation", "failed")
 	default:
-		s.add(ctx, "Preparation", "running")
+		s.add("Preparation", "running")
 	}
 	// Decode the verified aggregate record before extraction accounting.
 	normPresent, norm, err := r.normalizationRecord(ctx, req)
@@ -434,21 +386,21 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 		normSuccess, normErr = r.normalizationOutcome(ctx, s, req, run, norm)
 		evidenceErr = joinFailures(evidenceErr, normErr)
 	} else if successes > 0 || !finished {
-		s.add(ctx, "Normalization", missingOutcome(states["Normalize"], finished))
+		s.add("Normalization", missingOutcome(states["Normalize"], finished))
 	} else {
-		s.add(ctx, "Normalization", "not_started")
+		s.add("Normalization", "not_started")
 	}
 	if states["Finalize"] == "success" {
 		if normSuccess {
-			s.add(ctx, "Publication and history", "success")
+			s.add("Publication and history", "success")
 		} else {
 			s.WriteString("- **Publication:** no review published because normalization did not succeed.\n- **History:** recorded.\n")
 		}
 	} else {
-		s.add(ctx, "Publication and history", missingOutcome(states["Finalize"], finished))
+		s.add("Publication and history", missingOutcome(states["Finalize"], finished))
 	}
 	if checkpointErr != nil {
-		s.add(ctx, "Reviewed-commit checkpoint", "failed")
+		s.add("Reviewed-commit checkpoint", "failed")
 		s.WriteString("  The reviewed commit could not be safely recorded. The operator should inspect the reporting error for this run.\n")
 	}
 	if finished {
@@ -478,7 +430,7 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	if retentionErr != nil {
 		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the review_control_history_retention_failed log record for this run.\n"
 	}
-	return r.publishCheck(ctx, req, check, knownCheckID, generation, runRaw != nil, completion.previousExecutionARN, result)
+	return r.publishCheck(ctx, req, check, knownCheckID, generation, runRaw != nil, previousExecutionARN, result)
 }
 
 // readRunArtifact reads runs/<runID>/<path>; a missing object is nil, not an error.
@@ -495,7 +447,7 @@ func (r Reporter) readRunArtifact(ctx context.Context, runID, path string) ([]by
 	// for an empty object). Only a reader returning bytes with an error needs
 	// a separate record: that span has no digest.
 	if body != nil && err != nil {
-		slog.InfoContext(ctx, "review_report_artifact", "run_id", runID, "key", key, "present", true, "read_failed", true)
+		slog.WarnContext(ctx, "review_report_artifact", "run_id", runID, "key", key, "present", true, "read_failed", true, logctx.CauseOf(err).Attr())
 	}
 	if err != nil {
 		if detail := failure.Message(err); detail != "" {
@@ -507,7 +459,7 @@ func (r Reporter) readRunArtifact(ctx context.Context, runID, path string) ([]by
 }
 
 // preparationPolicy reports whether preparation is recorded and whether its policy settled the report.
-func (r Reporter) preparationPolicy(ctx context.Context, req cloudstage.PrepareRequest, result *Result, completion *reportCompletion) (prepared, settled bool, err error) {
+func (r Reporter) preparationPolicy(ctx context.Context, req cloudstage.PrepareRequest, result *Result) (prepared, settled bool, err error) {
 	preparation, err := r.readRunArtifact(ctx, req.RunID, "preparation.json")
 	if err != nil || preparation == nil {
 		return false, false, err
@@ -529,9 +481,6 @@ func (r Reporter) preparationPolicy(ctx context.Context, req cloudstage.PrepareR
 		return true, true, nil
 	case policy.Limit:
 		err := r.reportLimit(ctx, req, policy.Checkpoint, result)
-		if err == nil {
-			completion.reason = "review_limit_reached"
-		}
 		return true, true, err
 	}
 	return true, false, nil
@@ -628,10 +577,12 @@ func (r Reporter) normalizationRecord(ctx context.Context, req cloudstage.Prepar
 // checkSummary builds a Check summary and tallies the outcomes behind its conclusion.
 type checkSummary struct {
 	strings.Builder
-	runID    string
 	failures int
 	action   bool
 	blocked  map[string]bool // providers whose account needs action
+	// ended is set when the execution is no longer running: that report,
+	// not the workflow's own report step, logs lost evidence.
+	ended bool
 }
 
 func (s *checkSummary) block(provider string) {
@@ -641,13 +592,8 @@ func (s *checkSummary) block(provider string) {
 	s.blocked[provider] = true
 }
 
-func (s *checkSummary) addText(ctx context.Context, label, class, text string) {
+func (s *checkSummary) addText(label, class, text string) {
 	failed := class != "success" && class != "pending" && class != "running" && class != "not_started"
-	level := slog.LevelInfo
-	if failed {
-		level = slog.LevelError
-	}
-	slog.Log(ctx, level, "review_report_outcome", "run_id", s.runID, "label", label, "classification", class)
 	fmt.Fprintf(s, "- **%s:** %s\n", label, text)
 	if failed {
 		s.failures++
@@ -657,8 +603,24 @@ func (s *checkSummary) addText(ctx context.Context, label, class, text string) {
 	}
 }
 
-func (s *checkSummary) add(ctx context.Context, label, class string) {
-	s.addText(ctx, label, class, reviewer.OutcomeText(class))
+// lostEvidence names, on the report made after the execution ended, a stored
+// record that failed verification or a fidelity-warnings record that committed
+// grouping referenced but is missing. Other missing records are not logged: a
+// step that a stopped, failed or timed-out execution cut short has its own
+// failure lines. A returned error is reported by review_status_update_failed.
+func (s *checkSummary) lostEvidence(ctx context.Context, runID, evidence, reviewerID, class string) {
+	if !s.ended {
+		return
+	}
+	attrs := []any{"run_id", runID, "evidence", evidence, "classification", class}
+	if reviewerID != "" {
+		attrs = append(attrs, logctx.ReviewerID, logctx.Token(reviewerID))
+	}
+	slog.ErrorContext(ctx, "review_evidence_unavailable", attrs...)
+}
+
+func (s *checkSummary) add(label, class string) {
+	s.addText(label, class, reviewer.OutcomeText(class))
 }
 
 func (s *checkSummary) writeHeader(req cloudstage.PrepareRequest, run prepare.Manifest, prepared bool, startedAt, head string) {
@@ -706,7 +668,7 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 	for _, provider := range req.Providers {
 		raw, err := r.readRunArtifact(ctx, req.RunID, manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID))
 		class := missingOutcome(states[provider.ReviewerKey()], finished)
-		incomplete, nativeSuccess := "", false
+		incomplete, nativeSuccess, returned := "", false, false
 		detail := ""
 		if err != nil {
 			evidenceErr = joinFailures(evidenceErr, evidenceFailure("reviewer "+provider.ReviewerKey()+" completion record could not be read", err))
@@ -716,6 +678,7 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 			if err == nil && runRaw != nil && m.Outcome == "success" {
 				err = validateSuccessfulReviewer(run, runRaw, m)
 				if err != nil {
+					returned = true
 					evidenceErr = joinFailures(evidenceErr, &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report",
 						Message: "reviewer " + provider.ReviewerKey() + " completion does not match the run: " + failure.Message(err), Cause: err})
 				}
@@ -739,7 +702,10 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 		if class == "usage_limit" || class == "authentication_required" {
 			s.block(provider.Provider)
 		}
-		s.add(ctx, label, class)
+		if class == "invalid_manifest" && !returned {
+			s.lostEvidence(ctx, req.RunID, "review", provider.ReviewerKey(), class)
+		}
+		s.add(label, class)
 		if detail != "" {
 			fmt.Fprintf(s, "  Diagnostic: %s\n", normalize.LiteralMarkdown(detail))
 		}
@@ -779,7 +745,10 @@ func (r Reporter) extractionOutcome(ctx context.Context, s *checkSummary, req cl
 	if class == "usage_limit" || class == "authentication_required" {
 		s.block(stage.NormalizationSelection(loadedRun.Manifest).Agent)
 	}
-	s.addText(ctx, label+" extraction", class, text)
+	if class == "invalid_manifest" {
+		s.lostEvidence(ctx, req.RunID, "extraction", provider.ReviewerKey(), class)
+	}
+	s.addText(label+" extraction", class, text)
 	if m := state.manifest; m != nil {
 		if m.Failure != "" {
 			fmt.Fprintf(s, "  Diagnostic: %s\n", normalize.LiteralMarkdown(m.Failure))
@@ -822,7 +791,8 @@ func (r Reporter) recordCheckpoint(ctx context.Context, successes int, run prepa
 // normalizationOutcome adds a present aggregate record's outcome; a nil norm means it is invalid.
 func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req cloudstage.PrepareRequest, run prepare.Manifest, norm *manifests.NormalizationAttempt) (normSuccess bool, evidenceErr error) {
 	if norm == nil {
-		s.add(ctx, "Normalization", "invalid_manifest")
+		s.lostEvidence(ctx, req.RunID, "normalization", "", "invalid_manifest")
+		s.add("Normalization", "invalid_manifest")
 		return false, nil
 	}
 	m := *norm
@@ -830,7 +800,7 @@ func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req
 	if m.Classification == "usage_limit" || m.Classification == "authentication_required" {
 		s.block(m.Agent)
 	}
-	s.add(ctx, "Normalization", m.Classification)
+	s.add("Normalization", m.Classification)
 	if m.Failure != "" {
 		fmt.Fprintf(s, "  Diagnostic: %s\n", normalize.LiteralMarkdown(m.Failure))
 	}
@@ -839,8 +809,12 @@ func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req
 		if err != nil {
 			evidenceErr = evidenceFailure("fidelity warnings record could not be read", err)
 		}
+		// Committed grouping referenced this record, so a missing one is lost.
+		if class == "invalid_manifest" || class == "missing_outcome" {
+			s.lostEvidence(ctx, req.RunID, "fidelity_warnings", "", class)
+		}
 		if class != "success" {
-			s.add(ctx, "Fidelity warnings record", class)
+			s.add("Fidelity warnings record", class)
 		} else {
 			writeWarnings(&s.Builder, run, req.RunID, warnings)
 		}
@@ -884,7 +858,7 @@ func (r Reporter) offerResume(ctx context.Context, s *checkSummary, check *Check
 	eligible, err := r.OfferResume(ctx, req, arn)
 	if err != nil {
 		evidenceErr = evidenceFailure("recovery eligibility could not be established", err)
-		slog.ErrorContext(ctx, "review_resume_unavailable", "run_id", req.RunID, "execution_arn", arn, "detail", reviewer.FailureMessage(err), "error_type", fmt.Sprintf("%T", err))
+		slog.WarnContext(ctx, "review_resume_unavailable", "run_id", req.RunID, "execution_arn", arn, "detail", reviewer.FailureMessage(err), "error_type", fmt.Sprintf("%T", err))
 		fmt.Fprintf(s, "\nResume unavailable: %s\n", reviewer.FailureMessage(err))
 	}
 	if eligible {
@@ -948,6 +922,9 @@ func (r Reporter) publishCheck(ctx context.Context, req cloudstage.PrepareReques
 		finish := telemetry.Start(ctx, "github_trigger_reaction")
 		reactionErr = github.Eyes(ctx, req.Repository, req.PullNumber)
 		finish(reactionErr)
+		if checkErr != nil && reactionErr != nil {
+			slog.WarnContext(ctx, "review_trigger_reaction_failed", "operation", "github_trigger_reaction", logctx.CauseOf(reactionErr).Attr())
+		}
 	}
 	if checkErr != nil {
 		return checkErr
