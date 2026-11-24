@@ -1,8 +1,10 @@
 package prepare
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -22,7 +25,35 @@ type PullIdentity struct {
 	Base         string `json:"base"`
 }
 
-func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, repository string, number int) (_ PullIdentity, retErr error) {
+// identityReadLimit bounds the whole read, attempts and waits together, so
+// repeating the read adds no time to admission.
+const identityReadLimit = 10 * time.Second
+
+// ResolveIdentity reads the pull request, repeating the read when GitHub
+// returns a transient server error.
+func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, repository string, number int) (PullIdentity, error) {
+	ctx, cancel := context.WithTimeout(ctx, identityReadLimit)
+	defer cancel()
+	var identity PullIdentity
+	var lastResponse error
+	err := retry.Do(ctx, "github_pull_identity", func() error {
+		var err error
+		identity, err = resolveIdentityOnce(ctx, client, apiURL, token, repository, number)
+		var request *githubcli.RequestError
+		if errors.As(err, &request) && request.Diagnostic.Status > 0 {
+			lastResponse = err
+		}
+		return err
+	}, githubcli.TransientHTTPFailure)
+	if err != nil && err != lastResponse && lastResponse != nil && ctx.Err() != nil {
+		// The read was cut short after GitHub had answered: report its last
+		// answer with what ended the read.
+		err = errors.Join(lastResponse, err)
+	}
+	return identity, err
+}
+
+func resolveIdentityOnce(ctx context.Context, client *http.Client, apiURL, token, repository string, number int) (_ PullIdentity, retErr error) {
 	owner, name, err := ParseRepository(repository)
 	if err != nil || number < 1 {
 		return PullIdentity{}, failure.New("invalid pull request identity")
@@ -45,7 +76,6 @@ func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, re
 	if client != nil {
 		c = *client
 	}
-	c.Timeout = 10 * time.Second
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.Do(req)
 	if err != nil {
@@ -57,8 +87,13 @@ func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, re
 	diagnostic := githubcli.HTTPFailure("GET", path, resp.StatusCode, resp.Header, nil, nil).(*githubcli.RequestError)
 	response.RequestID = diagnostic.RequestID
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return PullIdentity{}, githubcli.HTTPFailure("GET", path, resp.StatusCode, resp.Header, body, nil)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return PullIdentity{}, githubcli.HTTPFailure("GET", path, resp.StatusCode, resp.Header, body, err)
+	}
+	// A body that cannot be read is a failed request, not an invalid answer.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return PullIdentity{}, githubcli.HTTPFailure("GET", path, resp.StatusCode, resp.Header, nil, err)
 	}
 	var pull struct {
 		Number int `json:"number"`
@@ -73,7 +108,7 @@ func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, re
 			SHA string `json:"sha"`
 		} `json:"head"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&pull); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&pull); err != nil {
 		return PullIdentity{}, failure.New("invalid GitHub pull request response")
 	}
 	if pull.Number != number || pull.Base.Repo.ID < 1 || !strings.EqualFold(pull.Base.Repo.FullName, owner+"/"+name) || !validCommit(pull.Head.SHA) || !validCommit(pull.Base.SHA) || pull.Head.SHA == pull.Base.SHA {
