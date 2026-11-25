@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
@@ -449,6 +450,7 @@ func runReview(args []string) int {
 	model := fs.String("model", "", "native model")
 	reasoning := fs.String("reasoning", "", "native reasoning")
 	reviewIntensity := fs.String("review-intensity", "", "Claude review intensity: low, medium (default), high; independent of reasoning")
+	invocation := fs.String("capture-invocation", "", "local Review capture invocation identity")
 	if err := parseFlags(fs, args); err != nil {
 		return commandInvalid("review", err)
 	}
@@ -479,7 +481,18 @@ func runReview(args []string) int {
 		}
 		cfg.ClaudeOAuthToken = token
 	}
-	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *provider, Model: *model, Reasoning: *reasoning, ReviewIntensity: *reviewIntensity, Operation: "review"})
+	if *invocation == "" {
+		id, err := artifacts.NewID()
+		if err != nil {
+			return commandInvalid("review", errors.New("local capture invocation identity could not be created"))
+		}
+		*invocation = id
+	}
+	if !artifacts.ValidID(*invocation) {
+		return commandInvalid("review", errors.New("invalid local capture invocation identity"))
+	}
+	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "output", Provider: *provider, Model: *model, Reasoning: *reasoning, ReviewIntensity: *reviewIntensity, Operation: "review",
+		Sealed: &reviewer.SealedCaptureConfig{Identity: agentoutput.Invocation{Local: *invocation}}})
 	if err != nil {
 		return reviewFailed(statusPath, *provider, err)
 	}
@@ -487,6 +500,14 @@ func runReview(args []string) int {
 	if err != nil {
 		return reviewFailed(statusPath, *provider, err)
 	}
+	ctx, progress := stageprogress.With(ctx, true)
+	logctx.Phase(ctx, "launch_provider")
+	ticks, stopTicks := newHeartbeatTicker()
+	defer stopTicks()
+	done := make(chan struct{})
+	defer close(done)
+	telemetry.LogHeartbeat(ctx, progress, 1)
+	go runHeartbeat(ctx, progress, ticks, done)
 	if err := adapter.Review(ctx, req); err != nil {
 		return reviewFailed(statusPath, *provider, err)
 	}

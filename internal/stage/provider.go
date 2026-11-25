@@ -11,6 +11,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 // ProviderCommit is one provider-attempt completion write.
@@ -22,6 +23,7 @@ type ProviderCommit struct {
 	Started   time.Time
 	Inspected *reviewer.InspectedOutput
 	RunErr    error
+	Capture   *reviewer.SealedEvidence
 }
 
 // ProviderResult is the committed attempt identity or an uncommitted failure.
@@ -93,17 +95,8 @@ func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
 		runErr = Classified(req.Manifest.Provider, class, "output", req.Inspected.Message)
 		manifest.DiscardedNativeOutput = &DiscardedObject{SHA256: req.Inspected.Meta.SHA256, Reason: string(class)}
 	} else if req.Inspected != nil && req.Inspected.Classification == reviewer.Success && req.Inspected.Body != nil && runErr == nil {
-		manifest.NativeOutput = &RetainedObject{Path: "native-output", SizeBytes: req.Inspected.Meta.Size, SHA256: req.Inspected.Meta.SHA256}
-		key, err := artifacts.AttemptKey(req.Manifest.RunID, req.Manifest.Provider, req.Manifest.ProviderAttemptID, "native-output")
-		if err != nil {
-			class = ClassificationArtifactTransfer
-			runErr = Classified(req.Manifest.Provider, class, "s3-upload", "native output could not be uploaded")
-			manifest.NativeOutput = nil
-		} else if err := req.Store.PutImmutable(uploadCtx, req.Bucket, key, bytes.NewReader(req.Inspected.Body), req.Inspected.Meta.Size, req.Inspected.Meta.SHA256, "text/plain; charset=utf-8"); err != nil {
-			class = ClassificationArtifactTransfer
-			runErr = Classified(req.Manifest.Provider, class, "s3-upload", "native output could not be uploaded")
-			manifest.NativeOutput = nil
-		}
+		manifest.NativeOutput = &RetainedObject{SizeBytes: req.Inspected.Meta.Size, SHA256: req.Inspected.Meta.SHA256}
+
 	} else if runErr == nil {
 		class = reviewer.InvalidOutput
 		runErr = Classified(req.Manifest.Provider, class, "output", "native output is missing")
@@ -124,34 +117,36 @@ func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
 	if manifest.CheckoutIntegrity == "" {
 		manifest.CheckoutIntegrity = "unknown"
 	}
-	return writeProviderManifest(uploadCtx, req, ProviderResult{Err: runErr}, manifest)
+	return writeProviderResult(uploadCtx, req, ProviderResult{Err: runErr}, manifest)
 }
 
-func writeProviderManifest(ctx context.Context, req ProviderCommit, result ProviderResult, manifest AttemptManifest) ProviderResult {
-	raw, err := EncodeAttempt(manifest)
-	if err != nil {
-		manifest = markAttemptUncommitted(manifest)
-		result.Err = Classified(req.Manifest.Provider, ClassificationArtifactTransfer, "manifest", err.Error())
-		result.Manifest = manifest
-		return result
+func writeProviderResult(ctx context.Context, req ProviderCommit, result ProviderResult, manifest AttemptManifest) ProviderResult {
+	path := manifests.ReviewResultPath(manifest.Provider, manifest.ReviewerKey(), manifest.ProviderAttemptID)
+	key, err := artifacts.RunKey(manifest.RunID, path)
+	measurements := telemetry.FinishMeasurements(ctx)
+
+	var native []byte
+	if manifest.NativeOutput != nil {
+		native = req.Inspected.Body
 	}
-	key, err := artifacts.AttemptKey(req.Manifest.RunID, req.Manifest.Provider, req.Manifest.ProviderAttemptID, "manifest.json")
-	if err != nil {
-		manifest = markAttemptUncommitted(manifest)
-		result.Err = Classified(req.Manifest.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
-		result.Manifest = manifest
-		return result
+	review := manifests.ReviewResult{Manifest: manifest, NativeOutput: native, Capture: req.Capture, Measurements: measurements}
+	if err == nil {
+		var raw []byte
+		raw, err = review.EncodeCommit(ctx)
+		manifest.ExecutionEvidence = review.Manifest.ExecutionEvidence
+		if err == nil {
+			size, sum := artifacts.HashBytes(raw)
+			err = req.Store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(raw), size, sum, "application/gzip")
+			if err == nil {
+				result.Manifest, result.ManifestSHA256, result.ManifestSize = manifest, sum, size
+				return result
+			}
+			err = fmt.Errorf("review result could not be uploaded: %w", err)
+		}
 	}
-	size, sum := artifacts.HashBytes(raw)
-	if err := req.Store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(raw), size, sum, "application/json"); err != nil {
-		manifest = markAttemptUncommitted(manifest)
-		result.Err = Classified(req.Manifest.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
-		result.Manifest = manifest
-		return result
-	}
-	result.Manifest = manifest
-	result.ManifestSHA256 = sum
-	result.ManifestSize = size
+	result.Err = &reviewer.Error{Provider: req.Manifest.Provider, Classification: ClassificationArtifactTransfer, Phase: "result",
+		Message: "review result could not be committed", Cause: err}
+	result.Manifest = markAttemptUncommitted(manifest)
 	return result
 }
 

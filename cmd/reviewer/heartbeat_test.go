@@ -77,7 +77,11 @@ func heartbeatRecord(t *testing.T, raw []byte, component string, sequence int, p
 	lines := logctxtest.Lines(t, raw)
 	logctxtest.RequireCommon(t, lines, component)
 	r := lines[0]
-	if len(lines) != 1 || r["msg"] != "heartbeat" || r["level"] != "DEBUG" || r["sequence"] != float64(sequence) || r["run_id"] != "abcdefghijklmnop" {
+	level := "DEBUG"
+	if component == "review" {
+		level = "INFO"
+	}
+	if len(lines) != 1 || r["msg"] != "heartbeat" || r["level"] != level || r["sequence"] != float64(sequence) || r["run_id"] != "abcdefghijklmnop" {
 		t.Fatalf("heartbeat %d = %s", sequence, raw)
 	}
 	got, present := r["part"]
@@ -130,7 +134,7 @@ func TestCloudStageHeartbeatTracksLiveReviewAndStops(t *testing.T) {
 		result <- runCloudStage([]string{"review"}, &taskIdentity{read: func(context.Context) (string, error) { return taskARN, nil }})
 	}()
 	r := heartbeatRecord(t, awaitHeartbeatTest(t, lines), "review", 1, "")
-	if r["task_arn"] != taskARN || r["agent_output_bytes"] != nil || r["memory_bytes"] != nil || r["cpu_percent"] != nil {
+	if r["task_arn"] != taskARN || r["agent_output_bytes"] != float64(0) || r["phase"] != "task_start" || r["elapsed_ms"] == nil || r["memory_bytes"] != nil || r["cpu_percent"] != nil {
 		t.Fatalf("startup observations: %v", r)
 	}
 	var longest []byte
@@ -202,7 +206,7 @@ func TestReviewStartupHeartbeatCarriesReviewerIdentity(t *testing.T) {
 			}
 			lines := logctxtest.Lines(t, logs.Bytes())
 			heartbeat := findRecord(t, lines, "heartbeat")
-			if heartbeat["sequence"] != float64(1) || heartbeat["level"] != "DEBUG" {
+			if heartbeat["sequence"] != float64(1) || heartbeat["level"] != "INFO" {
 				t.Fatalf("startup heartbeat=%v", heartbeat)
 			}
 			for _, line := range lines {

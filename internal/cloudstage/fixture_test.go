@@ -197,7 +197,7 @@ func TestFixturePrepareFailuresAreStructuredPreparationFailures(t *testing.T) {
 	}
 }
 
-func TestFixtureReviewWritesReviewTiming(t *testing.T) {
+func TestFixtureReviewCommitsOneResultWithTiming(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	store, raw := useFixtureStorage(t)
 	if _, err := FixturePrepare(context.Background(), raw, Host{Store: store, TokenRunner: diagnosticGitRunner(t)}); err != nil {
@@ -207,16 +207,35 @@ func TestFixtureReviewWritesReviewTiming(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	prefix := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/timing/"
-	timing := 0
-	for key, body := range store.objects {
-		if strings.HasPrefix(key, prefix) && strings.Contains(string(body), `"stage":"review"`) {
-			timing++
+	const prefix = "runs/abcdefghijklmnop/review/"
+	const key = prefix + "codex/codex/codexattempt0001/result.json.gz"
+	var keys []string
+	for k := range store.objects {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
 		}
 	}
-	if timing == 0 {
-		t.Fatal("fixture review wrote no durable review timing")
+	if len(keys) != 1 || keys[0] != key {
+		t.Fatalf("Review objects = %q, want only %s", keys, key)
 	}
+	result := storedReviewResult(t, store, "abcdefghijklmnop", reviewer.Codex, "codexattempt0001")
+	for _, name := range []string{"decode_request", "load_artifact_store", "download_run_manifest", "resolve_settings"} {
+		var started, completed bool
+		for _, event := range result.Measurements.Events {
+			if event.Name != name {
+				continue
+			}
+			started = started || event.Phase == "started"
+			completed = completed || (event.Phase == "completed" && event.DurationMS != nil && *event.DurationMS >= 0 && event.Outcome == "success")
+		}
+		if !started || !completed {
+			t.Errorf("Review result is missing the %s start or completion with duration", name)
+		}
+	}
+	if result.Manifest.NativeOutput == nil || result.Manifest.NativeOutput.Path != "" {
+		t.Fatalf("inline native output has a separate path: %+v", result.Manifest.NativeOutput)
+	}
+	t.Logf("one-reviewer fixture wrote %d object under %s: %s", len(keys), prefix, key)
 }
 
 type deadlineStore struct {

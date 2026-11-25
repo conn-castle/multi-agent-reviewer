@@ -112,21 +112,11 @@ func verifyFixtureProvider(ctx context.Context, store artifacts.Store, started S
 	if !ok {
 		return failure.New("fixture provider outcome is not verifiable: " + name)
 	}
-	key, err := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID))
-	if err != nil {
-		return failure.Wrap("fixture provider identity is invalid: "+name, err)
-	}
-	raw, err := readManifest(ctx, store, started.Bucket, key)
+	loaded, err := loadReviewAttempt(ctx, store, started, work)
 	if err != nil {
 		return manifestReadFailure("fixture provider manifest", name, err)
 	}
-	manifest, err := manifests.DecodeProviderAttempt(raw)
-	if err != nil {
-		return failure.Wrap("fixture provider manifest is invalid: "+name, err)
-	}
-	if manifest.RunID != started.RunID || manifest.Provider != work.Provider || manifest.ProviderAttemptID != work.ProviderAttemptID || manifest.ReviewerKey() != name {
-		return failure.New("fixture provider manifest identity mismatch: " + name)
-	}
+	manifest := loaded.Manifest
 	// A launch failure proves the pre-start path only when the reconciler,
 	// not the review container, recorded it.
 	if manifest.Outcome != outcome || manifest.Classification != string(class) || (class == reviewer.LaunchFailed) != (manifest.RecordedBy == "orchestration") {
@@ -157,23 +147,12 @@ func verifyFixtureProvider(ctx context.Context, store artifacts.Store, started S
 // failed checks are failures, never absence.
 func verifyFixtureUncommitted(ctx context.Context, store artifacts.Store, started Started, work cloudstage.ProviderWork) error {
 	name := manifests.ReviewerKey(work.Provider, work.ReviewerID)
-	key, err := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID))
-	if err != nil {
-		return failure.Wrap("fixture provider identity is invalid: "+name, err)
-	}
-	found, probed, err := artifacts.ProbeExists(ctx, store, started.Bucket, key)
-	if err != nil {
-		return failure.Wrap("fixture uncommitted provider manifest could not be checked: "+name, err)
-	}
-	if !probed {
-		_, err := readManifest(ctx, store, started.Bucket, key)
-		if err != nil && !artifacts.IsNotFound(err) {
-			return failure.Wrap("fixture uncommitted provider manifest could not be checked: "+name, err)
-		}
-		found = err == nil
-	}
-	if found {
+	_, err := loadReviewAttempt(ctx, store, started, work)
+	if err == nil {
 		return failure.New("fixture uncommitted provider committed a manifest: " + name)
+	}
+	if !errors.Is(err, stage.ErrMissing) {
+		return failure.Wrap("fixture uncommitted provider manifest could not be checked: "+name, err)
 	}
 	return nil
 }
@@ -225,7 +204,10 @@ func manifestReadFailure(object, name string, err error) error {
 	if name != "" {
 		suffix = ": " + name
 	}
-	if artifacts.IsNotFound(err) {
+	if errors.Is(err, stage.ErrInvalidProviderCommit) {
+		return failure.Wrap(fmt.Sprintf("%s is invalid%s", object, suffix), err)
+	}
+	if artifacts.IsNotFound(err) || errors.Is(err, stage.ErrMissing) {
 		return failure.Wrap(fmt.Sprintf("%s is missing%s", object, suffix), err)
 	}
 	return failure.Wrap(fmt.Sprintf("%s could not be read%s", object, suffix), err)
@@ -255,21 +237,11 @@ func VerifyReview(ctx context.Context, store artifacts.Store, started Started) (
 	succeeded := false
 	for _, work := range started.Providers {
 		name := manifests.ReviewerKey(work.Provider, work.ReviewerID)
-		key, err := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID))
-		if err != nil {
-			return outcomes, failure.Wrap("reviewer identity is invalid: "+name, err)
-		}
-		raw, err := readManifest(ctx, store, started.Bucket, key)
+		loaded, err := loadReviewAttempt(ctx, store, started, work)
 		if err != nil {
 			return outcomes, manifestReadFailure("reviewer manifest", name, err)
 		}
-		manifest, err := manifests.DecodeProviderAttempt(raw)
-		if err != nil {
-			return outcomes, failure.Wrap("reviewer manifest is invalid: "+name, err)
-		}
-		if manifest.RunID != started.RunID || manifest.Provider != work.Provider || manifest.ProviderAttemptID != work.ProviderAttemptID || manifest.ReviewerKey() != name {
-			return outcomes, failure.New("reviewer manifest identity mismatch: " + name)
-		}
+		manifest := loaded.Manifest
 		succeeded = succeeded || manifest.Outcome == "success"
 		outcomes = append(outcomes, ReviewOutcome{Component: name, Classification: manifest.Classification, Failure: manifest.Failure})
 	}
@@ -292,4 +264,9 @@ func VerifyReview(ctx context.Context, store artifacts.Store, started Started) (
 		return outcomes, failure.New("consolidation manifest identity mismatch")
 	}
 	return append(outcomes, ReviewOutcome{Component: "normalization", Classification: manifest.Classification, Failure: manifest.Failure}), nil
+}
+
+func loadReviewAttempt(ctx context.Context, store artifacts.Store, started Started, work cloudstage.ProviderWork) (stage.LoadedProviderAttempt, error) {
+	return stage.LoadProviderAttempt(ctx, store, started.Bucket, started.RunID,
+		stage.ProviderAttemptIdentity{Provider: work.Provider, ReviewerID: work.ReviewerID, AttemptID: work.ProviderAttemptID})
 }

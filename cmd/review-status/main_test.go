@@ -411,12 +411,14 @@ func invokeError(t *testing.T, err error) messages.InvokeResponse_Error {
 // workflow retains, so it names a stable class and never raw error text.
 func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 	event := reviewstatus.Event{ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:other:run"}
+	objects := &objectStub{getErr: &apiError{code: "NoSuchKey", status: 404}}
 	for _, tc := range []struct {
 		name, typ, message string
 		report             func(context.Context, reviewstatus.Event) (reviewstatus.Result, error)
 	}{
 		{"out-of-prefix execution", "ReportFailed.invalid_request", "reviewer report: invalid_request: reporting execution is outside the configured workflow",
-			reviewstatus.Reporter{ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"]}.ReportResult},
+			reviewstatus.Reporter{ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"],
+				ReadProviderManifest: providerManifestReader(&artifacts.S3{Client: objects}, testBucket)}.ReportResult},
 		{"unauthored failure", "ReportFailed.unclassified", "execution failed; inspect correlated stage diagnostics",
 			func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
 				return reviewstatus.Result{}, fmt.Errorf("record reviewed commit: %w", errors.New("PRIVATE_SDK_TEXT"))
@@ -426,6 +428,9 @@ func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 			logs := captureLogs(t)
 			_, err := reportHandler{report: tc.report}.handle(context.Background(), event)
 			lambdaErr := invokeError(t, err)
+			if objects.gets != 0 || objects.lists != 0 {
+				t.Fatal("a rejected report read artifacts")
+			}
 			if lambdaErr.Type != tc.typ || lambdaErr.Message != tc.message || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") || strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
 				t.Fatalf("err = %#v", lambdaErr)
 			}
@@ -497,7 +502,8 @@ func TestReportServiceFailuresAreFinal(t *testing.T) {
 	stub := &objectStub{listed: []string{key}, getErr: apiError{"SlowDown", 503}}
 	event := reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request-2"})
-	reporter := reviewstatus.Reporter{SFN: executionStub{input: reportInput(t)}, ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"], Bucket: testBucket, Read: statusReader(stub, testBucket)}
+	reporter := reviewstatus.Reporter{SFN: executionStub{input: reportInput(t)}, ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"], Bucket: testBucket, Read: statusReader(stub, testBucket),
+		ReadProviderManifest: providerManifestReader(&artifacts.S3{Client: stub}, testBucket)}
 	r := reportHandler{report: reporter.ReportResult}
 	if _, err := logctxtest.Invoke(t, ctx, invocation("", r.handle, aws.Config{}, ""), event); err == nil {
 		t.Fatal("storage failure succeeded")

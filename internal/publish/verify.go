@@ -15,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 type verified struct {
@@ -52,25 +53,31 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	natives := make([][]byte, 0, len(req.ProviderAttempts))
 	anySuccess := false
 	for _, ref := range req.ProviderAttempts {
-		providerRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, ref.Attempt, maxManifestBytes)
-		if err != nil {
-			return verified{}, s3OrVerify(err, "provider completion manifest could not be verified")
+		attemptID, _ := manifests.ReviewAttemptID(ref.Attempt.Path, ref.Provider, ref.ReviewerKey())
+		attempt, err := stage.LoadProviderAttempt(ctx, store, req.Bucket, req.RunID, stage.ProviderAttemptIdentity{
+			Provider: ref.Provider, ReviewerID: ref.ReviewerID, AttemptID: attemptID,
+		})
+		if errors.Is(err, stage.ErrInvalidProviderCommit) {
+			return verified{}, failCause("verify", err.Error(), err)
 		}
-		provider, err := manifests.DecodeProviderAttempt(providerRaw)
 		if err != nil {
-			return verified{}, fail("verify", err.Error())
+			return verified{}, s3OrVerify(&objectFailure{path: ref.Attempt.Path, cause: err}, "provider completion manifest could not be verified")
 		}
+		if ref.Attempt.Path != attempt.ManifestPath || ref.Attempt.SizeBytes != attempt.ManifestSize || ref.Attempt.SHA256 != attempt.ManifestSHA256 {
+			return verified{}, s3OrVerify(&objectFailure{path: ref.Attempt.Path, cause: artifacts.ErrIntegrity}, "provider completion manifest could not be verified")
+		}
+		provider, native := attempt.Manifest, attempt.NativeBody
 		if err := linkProvider(req, run, ref, provider); err != nil {
 			return verified{}, err
 		}
-		native, err := retainedBytes(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID), findings.NativeBodyLimitBytes)
-		if err != nil {
-			return verified{}, err
+		if provider.NativeOutput != nil && native == nil {
+			native, err = retainedBytes(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID), findings.NativeBodyLimitBytes)
+			if err != nil {
+				return verified{}, err
+			}
 		}
 		if provider.RecordedBy == "orchestration" {
-			launchRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
-				Path: provider.LaunchEvidence.Path, SizeBytes: provider.LaunchEvidence.SizeBytes, SHA256: provider.LaunchEvidence.SHA256,
-			}, maxManifestBytes)
+			launchRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity(*provider.LaunchEvidence), maxManifestBytes)
 			if err != nil {
 				return verified{}, s3OrVerify(err, "provider launch evidence could not be verified")
 			}
@@ -273,8 +280,8 @@ func linkProvider(req Request, run prepare.Manifest, ref ProviderAttemptRef, pro
 	if provider.RunID != req.RunID || provider.Provider != ref.Provider || provider.ReviewerKey() != ref.ReviewerKey() {
 		return fail("verify", "provider attempt does not match the publication request")
 	}
-	wantPath := manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID)
-	if ref.Attempt.Path != wantPath {
+	id, ok := manifests.ReviewAttemptID(ref.Attempt.Path, ref.Provider, ref.ReviewerKey())
+	if !ok || id != provider.ProviderAttemptID {
 		return fail("verify", "provider attempt path does not match the attempt identity")
 	}
 	if !provider.UnverifiedInput() && (provider.Input.RunManifestPath != "run-manifest.json" ||
@@ -343,7 +350,7 @@ func linkConsolidation(req Request, run prepare.Manifest, providers []manifests.
 		if item.NativeOutput == nil {
 			return fail("verify", "consolidation attempt is missing native output identity")
 		}
-		wantNative := manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID)
+		wantNative := manifests.NativeSourcePath(ref.Attempt.Path, provider.Provider, provider.ProviderAttemptID)
 		if item.NativeOutput.Path != wantNative ||
 			item.NativeOutput.SHA256 != provider.NativeOutput.SHA256 ||
 			item.NativeOutput.SizeBytes != provider.NativeOutput.SizeBytes {

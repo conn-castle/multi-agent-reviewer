@@ -3,9 +3,11 @@ package reviewindex
 import (
 	"encoding/json"
 	"maps"
+	"path"
 	"slices"
 	"strings"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -110,34 +112,65 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 		r.set("capture_gaps", gaps)
 	}
 	key := p.key(ref.Path)
-	if !strings.HasSuffix(ref.Path, "/index.json") {
-		// The manifest's gap remains a recorded fact for an unindexed capture.
-		p.issue(key, layout)
-		return
-	}
-	if ref.SHA256 == "" || ref.SizeBytes < 1 {
-		_, reason := p.read(key, 8<<20)
-		reason = firstText(reason, layout)
-		p.issue(key, reason)
-		agentReason(reason)
-		return
-	}
-	body, reason := p.linkedRecord(key, ref.SizeBytes, ref.SHA256, 8<<20)
-	if reason == "" {
-		reason = version(body, "version", "execution-evidence.v1")
-		if reason != "" {
-			p.issue(key, reason)
-		}
-	}
-	if reason != "" {
-		r.mark(reason, "native_version")
-		agentReason(reason)
-		for _, column := range []string{"capture_complete", "capture_gaps", "requested_model", "reasoning", "review_intensity"} {
-			if _, known := r.values[column]; !known {
-				r.mark(reason, column)
+	var body []byte
+	var partsReason string
+	var lastRecord int
+	if a.review != nil && a.review.Capture != nil {
+		body, _ = json.Marshal(a.review.Capture.Metadata)
+		for _, part := range a.review.Capture.Parts {
+			partKey := p.key(path.Dir(a.rel) + "/output/" + agentoutput.PartName(part.Sequence))
+			decoded, reason := p.checkLinkedSealedPart(partKey, part, a.review.Capture.Identity)
+			if reason == "" {
+				if partsReason == "" && decoded.Records[0].Sequence != lastRecord+1 {
+					reason = p.reject(partKey, invalid)
+				} else {
+					lastRecord = decoded.Records[len(decoded.Records)-1].Sequence
+				}
+			}
+			if reason != "" {
+				partsReason = firstText(partsReason, reason)
+			} else {
+				p.sourceFor(r, partKey)
 			}
 		}
-		return
+		if final := a.review.Capture.FinalPart; partsReason == "" && a.review.Capture.Metadata.Complete && len(final) != 0 {
+			decoded, _, err := agentoutput.DecodeSealedPart(final)
+			if err != nil || len(decoded.Records) > 0 && decoded.Records[0].Sequence != lastRecord+1 {
+				partsReason = invalid
+				p.issue(key, invalid)
+			}
+		}
+	} else {
+		if !strings.HasSuffix(ref.Path, "/index.json") {
+			// The manifest's gap remains a recorded fact for an unindexed capture.
+			p.issue(key, layout)
+			return
+		}
+		if ref.SHA256 == "" || ref.SizeBytes < 1 {
+			_, reason := p.read(key, 8<<20)
+			reason = firstText(reason, layout)
+			p.issue(key, reason)
+			agentReason(reason)
+			return
+		}
+		var reason string
+		body, reason = p.linkedRecord(key, ref.SizeBytes, ref.SHA256, 8<<20)
+		if reason == "" {
+			reason = version(body, "version", "execution-evidence.v1")
+			if reason != "" {
+				p.issue(key, reason)
+			}
+		}
+		if reason != "" {
+			r.mark(reason, "native_version")
+			agentReason(reason)
+			for _, column := range []string{"capture_complete", "capture_gaps", "requested_model", "reasoning", "review_intensity"} {
+				if _, known := r.values[column]; !known {
+					r.mark(reason, column)
+				}
+			}
+			return
+		}
 	}
 	c, err := reviewer.DecodeEvidenceIndex(body)
 	wire := fields(body)
@@ -177,6 +210,9 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	}
 	// A rejected entry leaves the list unknown, not shorter, and the capture's
 	// completeness unknown with it.
+	if partsReason != "" {
+		r.mark(partsReason, "capture_complete")
+	}
 	if rejected {
 		r.mark(invalid, "capture_complete capture_gaps")
 	} else if len(gaps) > 0 {
@@ -328,9 +364,16 @@ func (p *projection) findingDocument(a *attempt, all map[string]*attempt) (findi
 	folder := strings.TrimSuffix(a.rel, "/manifest.json")
 	in := m.Input.Source
 	key := p.key(in.Path)
-	native, reason := p.linked(key, in.SizeBytes, in.SHA256, findings.NativeBodyLimitBytes)
-	if reason != "" {
-		return findings.FindingDocument{}, nil, false
+	var native []byte
+	var reason string
+	provider := all[m.Input.ProviderAttempt.Path]
+	if provider.review != nil {
+		native = provider.review.NativeOutput
+	} else {
+		native, reason = p.linked(key, in.SizeBytes, in.SHA256, findings.NativeBodyLimitBytes)
+		if reason != "" {
+			return findings.FindingDocument{}, nil, false
+		}
 	}
 	inst := m.Instruction
 	instructionKey := p.key(folder + "/" + inst.Path)
@@ -349,7 +392,7 @@ func (p *projection) findingDocument(a *attempt, all map[string]*attempt) (findi
 	if reason != "" {
 		return findings.FindingDocument{}, nil, false
 	}
-	matched := all[m.Input.ProviderAttempt.Path].provider
+	matched := provider.provider
 	source := findings.ProviderSource{Body: native, Provider: matched.Provider, ReviewerID: matched.ReviewerID, Model: matched.Model, Attempt: matched.ProviderAttemptID}
 	doc, err := validateFindingDocument(source, body, inst.Version)
 	if err != nil {
@@ -469,7 +512,7 @@ func (p *projection) probeAttemptFiles(a *attempt) {
 		}
 	}
 	folder := strings.TrimSuffix(a.rel, "/manifest.json") + "/"
-	if a.provider != nil && a.provider.NativeOutput != nil {
+	if a.review == nil && a.provider != nil && a.provider.NativeOutput != nil {
 		file := a.provider.NativeOutput
 		probe(folder+file.Path, file.SizeBytes, file.SHA256, findings.NativeBodyLimitBytes)
 	}

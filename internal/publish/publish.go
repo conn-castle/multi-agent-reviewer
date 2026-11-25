@@ -333,7 +333,12 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 		// History names the configured selection for an attempt that failed
 		// before resolving its settings (see prepare.Manifest.AttemptSelection).
 		model, reasoning, _ := v.Run.AttemptSelection(provider)
-		providerAttempt, err := attemptRow(req.RunID, provider.Provider, provider.ReviewerKey(), "provider", provider.ProviderAttemptID, provider.Outcome, provider.Classification, model, reasoning, provider.StartedAt, provider.CompletedAt, provider.ElapsedMS, req.ProviderAttempts[i].Attempt, retainedMeta(provider.NativeOutput), discardedMeta(provider.DiscardedNativeOutput))
+		commit := req.ProviderAttempts[i].Attempt
+		native := retainedMeta(provider.NativeOutput)
+		if native.Size != nil && native.Path == "" {
+			native.Path = commit.Path
+		}
+		providerAttempt, err := attemptRow(req.RunID, provider.Provider, provider.ReviewerKey(), "provider", provider.ProviderAttemptID, provider.Outcome, provider.Classification, model, reasoning, provider.StartedAt, provider.CompletedAt, provider.ElapsedMS, commit, native, discardedMeta(provider.DiscardedNativeOutput))
 		if err != nil {
 			return postgres.Record{}, err
 		}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -133,7 +134,8 @@ func TestHermeticReviewPipeline(t *testing.T) {
 				},
 				RunContainer: func(ctx context.Context, job containerrun.Job) ([]int, error) {
 					cfg := reviewer.Config{Binary: binary, AuthSource: job.Auth, Runtime: filepath.Join(job.OutputDir, "runtime")}
-					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: job.Provider, Model: job.Model, Reasoning: job.Reasoning, Operation: "review"}); err != nil {
+					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: job.Provider, Model: job.Model, Reasoning: job.Reasoning, Operation: "review",
+						Sealed: &reviewer.SealedCaptureConfig{Identity: agentoutput.Invocation{Local: job.CaptureInvocation}}}); err != nil {
 						return nil, err
 					}
 					return nil, (reviewer.GrokReviewer{Config: cfg}).Review(ctx, reviewer.ReviewRequest{CheckoutPath: job.Checkout, BaseCommit: job.Base, HeadCommit: job.Head, OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
@@ -205,32 +207,34 @@ func TestHermeticReviewPipeline(t *testing.T) {
 			if a.Manifest.ExecutionEvidence == nil || !a.Manifest.ExecutionEvidence.Complete {
 				t.Fatalf("missing provider diagnostic evidence: %+v", a.Manifest.ExecutionEvidence)
 			}
-			ref := a.Manifest.ExecutionEvidence
-			indexKey, err := artifacts.RunKey(result.RunID, ref.Path)
+			path := manifests.ReviewResultPath(a.Provider, a.Provider, a.AttemptID)
+			key, err := artifacts.RunKey(result.RunID, path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var indexBody bytes.Buffer
-			if err := store.GetVerified(ctx, bucket, indexKey, &indexBody, ref.SizeBytes, ref.SHA256); err != nil {
+			var zipped bytes.Buffer
+			if err := store.GetVerified(ctx, bucket, key, &zipped, a.ManifestSize, a.ManifestSHA256); err != nil {
 				t.Fatal(err)
 			}
-			var index reviewer.EvidenceIndex
-			if err := json.Unmarshal(indexBody.Bytes(), &index); err != nil {
-				t.Fatal(err)
+			stored, err := manifests.DecodeReviewResult(zipped.Bytes())
+			if err != nil || stored.Capture == nil {
+				t.Fatalf("could not verify Review result: %v", err)
 			}
-			if !index.Complete || index.NativeStarted == nil || index.NativeFinished == nil || index.NativeElapsedMS == nil || len(index.Chunks) == 0 {
-				t.Fatal("missing retained timing or native evidence")
+			index := stored.Capture.Metadata
+			final, _, err := agentoutput.DecodeSealedPart(stored.Capture.FinalPart)
+			if err != nil || !index.Complete || index.NativeStarted == nil || index.NativeFinished == nil || index.NativeElapsedMS == nil || len(final.Records) == 0 {
+				t.Fatalf("missing retained timing or native evidence: %v", err)
 			}
-			for _, chunk := range index.Chunks {
-				var body bytes.Buffer
-				key := strings.TrimSuffix(indexKey, "index.json") + filepath.Base(chunk.Key)
-				if err := store.GetVerified(ctx, bucket, key, &body, int64(chunk.Bytes), chunk.SHA256); err != nil {
-					t.Fatal(err)
-				}
-				if !reviewer.SafeDiagnostic(body.Bytes()) || bytes.Contains(body.Bytes(), []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")) {
+			for _, record := range final.Records {
+				if !reviewer.SafeDiagnostic(record.Data) || bytes.Contains(record.Data, []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")) {
 					t.Fatal("unsafe evidence reached S3")
 				}
 			}
+			keys, err := store.ListKeys(ctx, bucket, artifacts.RunPrefix(result.RunID)+"/review/")
+			if err != nil || !slices.Equal(keys, []string{key}) {
+				t.Fatalf("unexpected Review objects: %q %v", keys, err)
+			}
+			t.Logf("one-reviewer local pipeline retained %q", keys)
 			providerFailed := scenario == "malformed-provider" || scenario == "credential-payload"
 			if providerFailed {
 				want := "invalid_output"
@@ -244,15 +248,8 @@ func TestHermeticReviewPipeline(t *testing.T) {
 				if a.Manifest.Outcome != "success" || a.Manifest.NativeOutput == nil {
 					t.Fatalf("provider failed: %v / %v", runErr, a.Err)
 				}
-				var retained bytes.Buffer
-				obj := a.Manifest.NativeOutput
-				prefix, err := artifacts.AttemptPrefix(result.RunID, a.Provider, a.AttemptID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				key := prefix + "/" + obj.Path
-				if err := store.GetVerified(ctx, bucket, key, &retained, obj.SizeBytes, obj.SHA256); err != nil || !bytes.Equal(retained.Bytes(), prose) {
-					t.Fatalf("native prose not retained exactly: %v", err)
+				if !bytes.Equal(stored.NativeOutput, prose) {
+					t.Fatal("native prose not retained exactly inside Review result")
 				}
 			}
 			if scenario == "malformed-normalizer" {

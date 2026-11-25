@@ -25,6 +25,7 @@ import (
 
 // Job is one provider container invocation.
 type Job struct {
+	CaptureInvocation    string
 	ClaudeSetupTokenFile string
 	Provider             string
 	Name                 string
@@ -60,6 +61,9 @@ type FindingsAgentJob struct {
 }
 
 const (
+	defaultStopGrace = 2 * time.Second
+	// Let Review finish the private capture handoff before removing its container.
+	reviewStopGrace       = reviewer.SealedCaptureDrainTimeout + reviewer.CapturePartPutMax + 10*time.Second
 	providerImagePlatform = "linux/amd64"
 	// CleanupTimeout bounds Docker stop/remove after a provider job ends.
 	CleanupTimeout = 5 * time.Second
@@ -183,18 +187,22 @@ func dockerExitText(err error) string {
 
 // Run starts and waits for one provider container.
 func Run(ctx context.Context, job Job) ([]int, error) {
+	grace := defaultStopGrace
+	if job.CaptureInvocation != "" {
+		grace = reviewStopGrace
+	}
 	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
 		if err := ValidateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
 			return nil, err
 		}
-		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "provider container could not start", RunArgs(job))
+		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "provider container could not start", RunArgs(job), grace)
 	}
 	shared, err := sharedJobAuth(job.Provider, job.Auth)
 	if err != nil {
 		return nil, err
 	}
 	job.Auth = shared
-	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "provider container could not start", RunArgs(job))
+	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "provider container could not start", RunArgs(job), grace)
 }
 
 // RunNormalize starts and waits for one normalizer container.
@@ -203,14 +211,14 @@ func RunFindingsAgent(ctx context.Context, job FindingsAgentJob) ([]int, error) 
 		if err := ValidateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
 			return nil, err
 		}
-		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", FindingsAgentArgs(job))
+		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", FindingsAgentArgs(job), defaultStopGrace)
 	}
 	shared, err := sharedJobAuth(job.Provider, job.Auth)
 	if err != nil {
 		return nil, err
 	}
 	job.Auth = shared
-	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", FindingsAgentArgs(job))
+	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", FindingsAgentArgs(job), defaultStopGrace)
 }
 
 // ValidateClaudeSetupTokenFile checks the credential-file boundary before a
@@ -301,7 +309,7 @@ func agentLayerTmp() (string, error) {
 // outputDir (outside the container's mounts) before the container is removed.
 // Every record is logged with ctx, so it carries the caller's logctx
 // correlation (run_id, attempt_id or normalization_attempt_id).
-func runNamedContainer(ctx context.Context, name, provider, outputDir, launchMessage string, args []string) ([]int, error) {
+func runNamedContainer(ctx context.Context, name, provider, outputDir, launchMessage string, args []string, stopGrace time.Duration) ([]int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -309,7 +317,7 @@ func runNamedContainer(ctx context.Context, name, provider, outputDir, launchMes
 	out, err := start.CombinedOutput()
 	if err != nil {
 		cleanupCtx, cancelCleanup := cleanupContext(ctx)
-		cleanupErr := cleanupContainer(cleanupCtx, name, provider)
+		cleanupErr := cleanupContainer(cleanupCtx, name, provider, defaultStopGrace)
 		cancelCleanup()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -344,14 +352,26 @@ func runNamedContainer(ctx context.Context, name, provider, outputDir, launchMes
 		waitDone <- nil
 	}()
 
+	stop := func(wait bool) []int {
+		budget := CleanupTimeout + stopGrace - defaultStopGrace
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+		defer cancel()
+		observe, stopObserve := context.WithTimeout(cleanupCtx, 2*time.Second)
+		pids := ContainerHostPIDs(observe, name)
+		stopObserve()
+		_ = cleanupContainer(cleanupCtx, name, provider, stopGrace)
+		if wait {
+			select {
+			case <-waitDone:
+			case <-cleanupCtx.Done():
+			}
+		}
+		return pids
+	}
 	select {
 	case err := <-waitDone:
 		if ctx.Err() != nil {
-			cleanupCtx, cancelCleanup := cleanupContext(ctx)
-			defer cancelCleanup()
-			pids := ContainerHostPIDs(cleanupCtx, name)
-			_ = cleanupContainer(cleanupCtx, name, provider)
-			return pids, ctx.Err()
+			return stop(false), ctx.Err()
 		}
 		var exit *ExitError
 		if errors.As(err, &exit) {
@@ -359,17 +379,9 @@ func runNamedContainer(ctx context.Context, name, provider, outputDir, launchMes
 		}
 		cleanupCtx, cancelCleanup := cleanupContext(ctx)
 		defer cancelCleanup()
-		return nil, withCleanup(err, cleanupContainer(cleanupCtx, name, provider))
+		return nil, withCleanup(err, cleanupContainer(cleanupCtx, name, provider, defaultStopGrace))
 	case <-ctx.Done():
-		cleanupCtx, cancelCleanup := cleanupContext(ctx)
-		defer cancelCleanup()
-		pids := ContainerHostPIDs(cleanupCtx, name)
-		_ = cleanupContainer(cleanupCtx, name, provider)
-		select {
-		case <-waitDone:
-		case <-cleanupCtx.Done():
-		}
-		return pids, ctx.Err()
+		return stop(true), ctx.Err()
 	}
 }
 
@@ -394,8 +406,8 @@ func launchReason(out []byte, err error) string {
 
 // cleanupContainer removes a job container and reports an unconfirmed removal
 // as a classified, logged failure.
-func cleanupContainer(ctx context.Context, name, provider string) error {
-	err := StopAndRemove(ctx, name)
+func cleanupContainer(ctx context.Context, name, provider string, grace time.Duration) error {
+	err := stopAndRemove(ctx, name, grace)
 	var cleanup *CleanupError
 	if !errors.As(err, &cleanup) {
 		return nil
@@ -479,7 +491,11 @@ func writeNewPrivateFile(path string, body []byte) error {
 // to confirm it is gone. A nil error means Docker confirmed its absence; a
 // *CleanupError names why it was not confirmed.
 func StopAndRemove(ctx context.Context, name string) error {
-	_ = dockerCommand(ctx, "stop", "-t", "2", name).Run()
+	return stopAndRemove(ctx, name, defaultStopGrace)
+}
+
+func stopAndRemove(ctx context.Context, name string, grace time.Duration) error {
+	_ = dockerCommand(ctx, "stop", "-t", strconv.Itoa(int(grace/time.Second)), name).Run()
 	_ = dockerCommand(ctx, "kill", name).Run()
 	_ = dockerCommand(ctx, "rm", "-f", name).Run()
 	absent, err := ContainerAbsent(ctx, name)
@@ -673,6 +689,9 @@ func RunArgs(job Job) []string {
 		"--model", job.Model,
 		"--reasoning", job.Reasoning,
 	)
+	if job.CaptureInvocation != "" {
+		args = append(args, "--capture-invocation", job.CaptureInvocation)
+	}
 	if job.Provider == reviewer.Claude && job.ReviewIntensity != "" {
 		args = append(args, "--review-intensity", job.ReviewIntensity)
 	}

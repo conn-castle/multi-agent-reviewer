@@ -30,10 +30,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
@@ -121,7 +123,16 @@ func consolidation(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	reporter := reviewstatus.Reporter{SFN: consolidationExecution{input: string(raw)}, Bucket: input.Execution.Bucket, ExecutionPrefix: input.Event.ExecutionARN[:strings.LastIndex(input.Event.ExecutionARN, ":")+1]}
+	reporter, err := reviewstatus.NewReporter(reviewstatus.Reporter{
+		SFN: consolidationExecution{input: string(raw)}, Bucket: input.Execution.Bucket,
+		ExecutionPrefix: input.Event.ExecutionARN[:strings.LastIndex(input.Event.ExecutionARN, ":")+1],
+		ReadProviderManifest: func(context.Context, string, stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
+			return stage.LoadedProviderAttempt{}, failure.New("provider manifest reader is not configured for this contract")
+		},
+	})
+	if err != nil {
+		return err
+	}
 	result, err := reporter.ReportResult(context.Background(), input.Event)
 	if err != nil {
 		return err
@@ -231,6 +242,10 @@ func keys(out io.Writer) error {
 	}
 	relative := map[string]string{
 		"preparation_timing":         "preparation/timing/" + attempt + "/0001.json",
+		"status_timing":              "status/timing/" + attempt + "/0001.json",
+		"finalization_timing":        "finalization/timing/" + attempt + "/0001.json",
+		"review_result":              manifests.ReviewResultPath(provider, reviewerKey, attempt),
+		"review_launch_evidence":     manifests.ReviewPrefix(provider, reviewerKey, attempt) + "/evidence/launch/0.json",
 		"provider_timing":            strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "timing/" + attempt + "/0001.json",
 		"extraction_timing":          manifests.NormalizationPath(reviewerKey, norm, "timing/"+attempt+"/0001.json"),
 		"normalization_timing":       strings.TrimSuffix(manifests.ConsolidationAttemptPath(norm), "manifest.json") + "timing/" + attempt + "/0001.json",

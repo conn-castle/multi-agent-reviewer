@@ -20,6 +20,7 @@ type attempt struct {
 	kind, rel, reason                               string
 	raw                                             map[string]json.RawMessage
 	provider                                        *manifests.ProviderAttempt
+	review                                          *manifests.ReviewResult
 	normalization                                   *manifests.NormalizationAttempt
 	consolidate                                     *manifests.ConsolidationAttempt
 	sources                                         []string
@@ -37,6 +38,13 @@ func (p *projection) loadAttempts(candidates map[string]string) map[string]*atte
 			}
 			a := &attempt{kind: kind, rel: rel, sources: []string{p.key(rel)}}
 			a.reason = p.readAttempt(a, result)
+			if a.provider != nil {
+				old := manifests.ProviderAttemptPath(a.provider.Provider, a.provider.ProviderAttemptID)
+				next := manifests.ReviewResultPath(a.provider.Provider, a.provider.ReviewerKey(), a.provider.ProviderAttemptID)
+				if candidates[old] != "" && candidates[next] != "" {
+					a.reason = ambiguous
+				}
+			}
 			if a.reason != "" {
 				p.issue(p.key(rel), a.reason)
 			}
@@ -48,18 +56,38 @@ func (p *projection) loadAttempts(candidates map[string]string) map[string]*atte
 
 func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 	key := p.key(a.rel)
-	body, reason := p.record(key, artifacts.MaxManifestBytes)
+	var body []byte
+	var reason string
+	sealed := a.kind == "review" && path.Base(a.rel) == manifests.ReviewResultFile
+	if sealed {
+		body, reason = p.read(key, manifests.MaxReviewResultBytes)
+	} else {
+		body, reason = p.record(key, artifacts.MaxManifestBytes)
+	}
 	if reason != "" {
 		return reason
 	}
 	a.raw = fields(body)
 	switch a.kind {
 	case "review":
-		m, reason := decodeProviderAttempt(body, a.raw)
+		var m manifests.ProviderAttempt
+		if sealed {
+			result, err := manifests.DecodeReviewResult(body)
+			if err != nil {
+				return p.reject(key, invalid)
+			}
+			a.review = &result
+			m = result.Manifest
+			manifestBody, _ := json.Marshal(m)
+			a.raw = fields(manifestBody)
+		} else {
+			m, reason = decodeProviderAttempt(body, a.raw)
+		}
 		if reason != "" {
 			return reason
 		}
-		if m.RunID != p.run || a.rel != manifests.ProviderAttemptPath(m.Provider, m.ProviderAttemptID) ||
+		id, ok := manifests.ReviewAttemptID(a.rel, m.Provider, m.ReviewerKey())
+		if m.RunID != p.run || !ok || id != m.ProviderAttemptID ||
 			containsNUL(m.Model, m.Reasoning, m.ReviewIntensity, m.NativeSignal) {
 			return invalid
 		}
@@ -120,7 +148,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 				return reason
 			}
 			if provider.ReviewerID != m.ReviewerID || provider.Provider != m.Provider || provider.ProviderAttemptID != m.ProviderAttemptID ||
-				!nativeLink(provider, in.Source) {
+				!nativeLink(provider, in.ProviderAttempt.Path, in.Source) {
 				return invalid
 			}
 		}
@@ -180,7 +208,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 					return reason
 				}
 				if provider.Provider != item.Provider || provider.ReviewerID != item.ReviewerID || provider.ProviderAttemptID != item.ProviderAttemptID ||
-					(item.NativeOutput == nil) != (provider.NativeOutput == nil) || item.NativeOutput != nil && !nativeLink(provider, *item.NativeOutput) {
+					(item.NativeOutput == nil) != (provider.NativeOutput == nil) || item.NativeOutput != nil && !nativeLink(provider, item.AttemptManifest.Path, *item.NativeOutput) {
 					return invalid
 				}
 				if item.Normalization == nil {
@@ -286,8 +314,8 @@ func (p *projection) providerLink(a *attempt, ref manifests.LinkedObject, all ma
 	return m, ""
 }
 
-func nativeLink(m *manifests.ProviderAttempt, ref manifests.LinkedObject) bool {
-	return m.NativeOutput != nil && ref.Path == manifests.ProviderOutputPath(m.Provider, m.ProviderAttemptID) &&
+func nativeLink(m *manifests.ProviderAttempt, commitPath string, ref manifests.LinkedObject) bool {
+	return m.NativeOutput != nil && ref.Path == manifests.NativeSourcePath(commitPath, m.Provider, m.ProviderAttemptID) &&
 		ref.SizeBytes == m.NativeOutput.SizeBytes && ref.SHA256 == m.NativeOutput.SHA256
 }
 
@@ -327,6 +355,20 @@ func (a *attempt) matches(x *execution, l *launch) bool {
 	return false
 }
 
+func reviewAttempt(all map[string]*attempt, work cloudstage.ProviderWork) *attempt {
+	if a := all[manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)]; a != nil {
+		return a
+	}
+	return all[manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)]
+}
+
+func launchAttempt(all map[string]*attempt, l *launch) *attempt {
+	if l.kind == "review" {
+		return reviewAttempt(all, l.work)
+	}
+	return all[l.folder+"/manifest.json"]
+}
+
 func (p *projection) callback(x *execution, l *launch, a *attempt, all map[string]*attempt) (bool, []string) {
 	if l.terminal.ResultSHA256 == "" {
 		return false, nil
@@ -337,12 +379,11 @@ func (p *projection) callback(x *execution, l *launch, a *attempt, all map[strin
 	refs := []manifests.ObjectIdentity{p.identity("run-manifest.json")}
 	sources := []string{p.key("run-manifest.json")}
 	addProvider := func(work cloudstage.ProviderWork) (*manifests.ProviderAttempt, bool) {
-		rel := manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)
-		stored := all[rel]
+		stored := reviewAttempt(all, work)
 		if stored == nil || stored.reason != "" || stored.provider == nil || stored.provider.ReviewerKey() != work.ReviewerKey() {
 			return nil, false
 		}
-		refs = append(refs, p.identity(rel))
+		refs = append(refs, p.identity(stored.rel))
 		sources = append(sources, stored.sources...)
 		return stored.provider, true
 	}
@@ -416,7 +457,7 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 			continue
 		}
 		rel := manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)
-		a := all[rel]
+		a := reviewAttempt(all, work)
 		if a == nil || a.reason != "" || a.ordinal == nil || !endName(a.executionARN, p.run, g) {
 			continue
 		}
@@ -463,11 +504,11 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 	unverified := map[string]bool{}
 	for _, group := range slots {
 		for _, l := range group {
-			rel := l.folder + "/manifest.json"
-			a := all[rel]
+			a := launchAttempt(all, l)
 			if a == nil || a.reason != "" || !a.matches(x, l) {
 				continue
 			}
+			rel := a.rel
 			if len(group) > 1 {
 				used[rel] = true
 				continue
@@ -567,7 +608,10 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 			}
 		} else if l.kind == "review" || l.kind == "extract" || l.kind == "normalize" {
 			rel := id.folder + "/manifest.json"
-			known := all[rel]
+			known := launchAttempt(all, l)
+			if known != nil {
+				rel = known.rel
+			}
 			reason := layout
 			if known != nil {
 				reason = firstText(known.reason, ambiguous)

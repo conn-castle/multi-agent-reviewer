@@ -19,6 +19,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -80,7 +81,7 @@ func (m *memStore) GetExact(_ context.Context, _, key string, dest io.Writer, ma
 	data, ok := m.objects[key]
 	m.mu.Unlock()
 	if !ok {
-		return 0, "", fmt.Errorf("S3 object %s is missing or unreadable", key)
+		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey", Message: "object is missing"}
 	}
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		return 0, "", fmt.Errorf("S3 object %s exceeded the download limit", key)
@@ -191,7 +192,7 @@ func TestRequestFromExactKeysRequiresCommittedConsolidationWhenAProviderSucceede
 	if err == nil {
 		t.Fatal("missing normalization completion succeeded")
 	}
-	if got := err.Error(); !strings.Contains(got, "consolidation completion manifest could not be read") || errors.Unwrap(err) == nil {
+	if got := err.Error(); !strings.Contains(got, "consolidation completion manifest was not committed") {
 		t.Fatalf("err=%v", err)
 	}
 }

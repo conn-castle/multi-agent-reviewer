@@ -12,6 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 type checkpointStore struct {
@@ -59,14 +60,14 @@ func TestReporterRecordsAnySuccessWithoutConsolidationOrGitHub(t *testing.T) {
 			if scenario == "all_failed" || scenario == "success_with_failed_sibling" {
 				h.provider(1, "native_failed")
 			}
-			read := h.r.Read
+			read := h.r.ReadProviderManifest
 			reads := map[string]int{}
-			h.r.Read = func(ctx context.Context, key string) ([]byte, error) {
-				reads[key]++
-				if scenario == "success_with_unreadable_sibling" && strings.Contains(key, "/providers/claude/") {
-					return nil, errors.New("sibling storage unavailable")
+			h.r.ReadProviderManifest = func(ctx context.Context, run string, id stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
+				reads["runs/"+run+"/"+manifests.ProviderAttemptPath(id.Provider, id.AttemptID)]++
+				if scenario == "success_with_unreadable_sibling" && id.Provider == "claude" {
+					return stage.LoadedProviderAttempt{}, errors.New("sibling storage unavailable")
 				}
-				return read(ctx, key)
+				return read(ctx, run, id)
 			}
 			progress := &checkpointStore{}
 			if scenario == "checkpoint_failure" {

@@ -257,7 +257,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 		"Overrides":  map[string]any{"ContainerOverrides": []map[string]any{{"Name": "host", "Environment": []map[string]string{{"Name": "MAR_CLOUD_REQUEST", "Value": string(failedReviewRequest)}}}}},
 	})
 	reconciler := launchreconcile.Reconciler{Store: store, ECR: qualificationECR{}}
-	failedManifestKey, _ := artifacts.AttemptKey(runID, reviewer.Antigravity, ids[reviewer.Antigravity], "manifest.json")
+	failedManifestKey, _ := artifacts.RunKey(runID, manifests.ReviewResultPath(reviewer.Antigravity, reviewer.Antigravity, ids[reviewer.Antigravity]))
 	// A prefix sibling must not satisfy the reconciler's exact canonical
 	// existence check at the real SDK/local S3 boundary.
 	putQualificationObject(t, ctx, store, bucket, failedManifestKey+".stale", []byte("not the canonical manifest"))
@@ -301,9 +301,27 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 				item, _ := run.Settings.Settings.FindInstance(reviewerID)
 				manifest.Model, manifest.Reasoning, manifest.ReviewIntensity = item.Model, item.Reasoning, item.ReviewIntensity
 			}
-			raw, _ := json.Marshal(manifest)
-			putQualificationObject(t, ctx, store, bucket, key, append(raw, '\n'))
-			putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/"+manifests.ProviderOutputPath(provider, ids[reviewerID]), body)
+			if reviewerID == reviewer.Codex {
+				// Run the real commit boundary against LocalStack, alongside
+				// legacy successful attempts in the same execution.
+				started, _ := time.Parse(time.RFC3339, manifest.StartedAt)
+				native := reviewer.InspectNativeBytes(provider, body)
+				result := stage.CommitProvider(ctx, stage.ProviderCommit{Store: store, Bucket: bucket, Manifest: manifest,
+					Started: started, Now: func() time.Time { return started.Add(time.Minute) }, Inspected: &native})
+				if result.Err != nil || !stage.ManifestCommitted(result) {
+					t.Fatalf("Review result was not committed: %v", result.Err)
+				}
+				prefix := artifacts.RunPrefix(runID) + "/" + manifests.ReviewPrefix(reviewerID, reviewerID, ids[reviewerID]) + "/"
+				keys, err := store.ListKeys(ctx, bucket, prefix)
+				if err != nil || len(keys) != 1 || keys[0] != prefix+manifests.ReviewResultFile {
+					t.Fatalf("local S3 Review objects: %q %v", keys, err)
+				}
+				t.Logf("local S3 successful Review objects: %q", keys)
+			} else {
+				raw, _ := json.Marshal(manifest)
+				putQualificationObject(t, ctx, store, bucket, key, append(raw, '\n'))
+				putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/"+manifests.ProviderOutputPath(provider, ids[reviewerID]), body)
+			}
 		}
 		selectedID := ""
 		if duplicates > 0 {
@@ -342,13 +360,12 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	}
 	refs := make([]ProviderAttemptRef, 0, len(selected))
 	for _, item := range selected {
-		path := manifests.ProviderAttemptPath(item.Provider, item.AttemptID)
-		var raw bytes.Buffer
-		size, sum, err := store.GetExact(ctx, bucket, "runs/"+runID+"/"+path, &raw, artifacts.MaxManifestBytes)
+		attempt, err := stage.LoadProviderAttempt(ctx, store, bucket, runID, item)
 		if err != nil {
 			t.Fatal(err)
 		}
-		refs = append(refs, ProviderAttemptRef{Provider: item.Provider, ReviewerID: item.ReviewerID, Attempt: manifests.ObjectIdentity{Path: path, SizeBytes: size, SHA256: sum}})
+		refs = append(refs, ProviderAttemptRef{ReviewerID: item.ReviewerID, Provider: item.Provider,
+			Attempt: manifests.ObjectIdentity{Path: attempt.ManifestPath, SizeBytes: attempt.ManifestSize, SHA256: attempt.ManifestSHA256}})
 	}
 	normPath := manifests.ConsolidationAttemptPath(normID)
 	req := Request{Bucket: bucket, RunID: runID, RunManifest: manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: runSize, SHA256: runSHA}, ProviderAttempts: refs, ConsolidationAttempt: &manifests.ObjectIdentity{Path: normPath, SizeBytes: committed.ManifestSize, SHA256: committed.ManifestSHA256}}

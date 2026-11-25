@@ -20,7 +20,7 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 		for _, tc := range []struct {
 			name, path, phase, diagnostic string
 		}{
-			{"provider", "providers/codex/review/codex00000000001/manifest.json", "download_provider_results", "provider completion manifest could not be verified"},
+			{"provider", "review/codex/codex/codex00000000001/result.json.gz", "download_provider_results", "provider completion manifest could not be verified"},
 			{"run", "run-manifest.json", "download_run_manifest", "run manifest could not be verified"},
 		} {
 			t.Run(agent+"/"+tc.name, func(t *testing.T) {

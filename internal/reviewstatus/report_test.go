@@ -224,6 +224,9 @@ func newHarness(t *testing.T) *harness {
 		Read: func(_ context.Context, key string) ([]byte, error) {
 			return h.objects[strings.TrimPrefix(key, "runs/"+runID+"/")], nil
 		},
+		ReadProviderManifest: func(ctx context.Context, run string, id stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
+			return stage.LoadProviderManifest(ctx, h.store, h.input.Bucket, run, id)
+		},
 		GitHub: func(context.Context, string) (GitHub, error) {
 			return GitHub{URL: server.URL, Token: "test-token", AppID: 17}, nil
 		},
@@ -678,8 +681,10 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 			if !stage.ManifestCommitted(committed) {
 				t.Fatalf("completion not committed: %v", committed.Err)
 			}
+			path = manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
 			h.objects[path] = h.store.objects["runs/"+runID+"/"+path]
-			m, err = manifests.DecodeProviderAttempt(h.objects[path])
+			result, err := manifests.DecodeReviewResult(h.objects[path])
+			m = result.Manifest
 			if err != nil || !strings.Contains(m.Failure, tc.detail) {
 				t.Fatalf("completion lost native cause: %+v %v", m, err)
 			}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 // Fargate metadata is read by the trusted host, not supplied to native agents.
@@ -129,6 +130,8 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 
 // readTaskTiming returns MAR-authored failures that name which check failed;
 // the metadata response body and transport text never reach the message.
+var errTaskTimingIdentity = failure.New("task timing metadata does not identify an ECS task")
+
 func readTaskTiming(ctx context.Context, client *http.Client, endpoint string) (*TaskTiming, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -153,8 +156,8 @@ func readTaskTiming(ctx context.Context, client *http.Client, endpoint string) (
 	if err := json.Unmarshal(raw, &timing); err != nil {
 		return nil, failure.Wrap("task timing metadata is not valid JSON", err)
 	}
-	if !strings.HasPrefix(timing.TaskARN, "arn:aws:ecs:") || !strings.Contains(timing.TaskARN, ":task/") {
-		return nil, failure.New("task timing metadata does not identify an ECS task")
+	if logctx.ECSTaskARN(timing.TaskARN) == "" {
+		return nil, errTaskTimingIdentity
 	}
 	timing.Version = "task-timing.v1"
 	return &timing, nil

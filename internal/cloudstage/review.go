@@ -6,9 +6,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -21,6 +21,7 @@ import (
 func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer func() { describeStage(ctx, "review", raw, &outcome, &retErr) }()
 	ctx = telemetry.Local(ctx, "review", StageRunID(raw))
+	telemetry.RecordMeasurements(ctx)
 	host = host.defaults()
 	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodeReview(raw)
@@ -43,21 +44,11 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		return uncommittedReview(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
 	started := host.Now()
-	prefix, err := artifacts.AttemptPrefix(req.RunID, req.Provider, req.ProviderAttemptID)
+	prefix, err := artifacts.RunKey(req.RunID, manifests.ReviewPrefix(req.Provider, req.ReviewerKey(), req.ProviderAttemptID))
 	if err != nil {
 		return uncommittedReview(req, host, reviewer.InvalidRequest, "invalid attempt identity")
 	}
-	phase = telemetry.StartStage(ctx, "initialize_durable_timing")
-	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
-	phase(err)
-	if err != nil {
-		out, failure := uncommittedReview(req, host, reviewer.LaunchFailed, reviewer.FailureMessage(err))
-		out.DiagnosticsIncomplete = true
-		return out, failure
-	}
-	defer finishStageTrace(ctx, &outcome, &retErr, trace)
-	// Fixture reviews share the request and durable timing above, so the
-	// fixture proves the review timing write path that live reviews use.
+	telemetry.RecordTaskMetadata(ctx)
 	if req.Fixture {
 		return fixtureReview(ctx, req, host, store, started)
 	}
@@ -68,26 +59,26 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	err = os.MkdirAll(outputDir, 0o700)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "output", "private output directory could not be created"), nil)
+		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "output", "private output directory could not be created"), nil, nil)
 	}
 	phase = telemetry.StartStage(ctx, "prepare_native_runtime")
 	err = host.PrepareRuntime()
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, err, nil)
+		return commitReview(ctx, host, store, req, started, nil, err, nil, nil)
 	}
 	logctx.Phase(ctx, "hydrate_snapshot")
 	phase = telemetry.StartStage(ctx, "download_snapshot")
 	loaded, err := stage.ConsumeRun(ctx, store, req.Bucket, inputDir, req.RunID)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: stage.ClassificationArtifactTransfer, Phase: "s3-download", Reason: "snapshot_consumption_failed", Message: "verified S3 input could not be consumed", Cause: err}, nil)
+		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: stage.ClassificationArtifactTransfer, Phase: "s3-download", Reason: "snapshot_consumption_failed", Message: "verified S3 input could not be consumed", Cause: err}, nil, nil)
 	}
 	phase = telemetry.StartStage(ctx, "resolve_settings")
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: reviewer.LaunchFailed, Phase: "settings", Reason: "settings_resolution_failed", Message: "verified run settings could not be resolved", Cause: err}, nil)
+		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: reviewer.LaunchFailed, Phase: "settings", Reason: "settings_resolution_failed", Message: "verified run settings could not be resolved", Cause: err}, nil, nil)
 	}
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selection.Model, selection.Reasoning, loaded.SHA256, loaded.Size, started)
 	manifest.ReviewIntensity = selection.ReviewIntensity
@@ -99,34 +90,41 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	err = stage.ExtractAndVerifyCheckout(ctx, req.Provider, filepath.Join(inputDir, "checkout.tar.gz"), checkoutDir, loaded.Manifest.HeadCommit)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
+		return commitReview(ctx, host, store, req, started, &manifest, err, nil, nil)
 	}
 	phase = telemetry.StartStage(ctx, "handoff_checkout")
 	err = HandOffReadableTree(checkoutDir)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
+		return commitReview(ctx, host, store, req, started, &manifest, err, nil, nil)
 	}
 	phase = telemetry.StartStage(ctx, "configure_reviewer")
 	cfg, err := host.ReviewerConfig(req.Provider)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
+		return commitReview(ctx, host, store, req, started, &manifest, err, nil, nil)
 	}
 	// Runs after commitReview has terminated the native review processes.
 	defer releaseStageCredentials(ctx, req.Provider, cfg)
-	evidence := &reviewer.EvidenceReference{}
+	capture := new(reviewer.SealedEvidence)
+	identity := agentoutput.Invocation{ECS: telemetry.MeasurementTaskARN(ctx)}
+	if identity.ECS == "" {
+		identity.Local, err = artifacts.NewID()
+		if err != nil {
+			return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.LaunchFailed, "evidence", "capture invocation identity could not be created"), nil, nil)
+		}
+	}
 	phase = telemetry.StartStage(ctx, "configure_evidence")
-	err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Result: evidence, Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence/native", Provider: req.Provider, Model: selection.Model, Reasoning: selection.Reasoning, ReviewIntensity: selection.ReviewIntensity, Operation: "review", RunID: req.RunID, ReviewerID: req.ReviewerKey(), AttemptID: req.ProviderAttemptID})
+	err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Sealed: &reviewer.SealedCaptureConfig{Identity: identity, Result: capture}, Store: store, Bucket: req.Bucket, Prefix: prefix + "/output", Provider: req.Provider, Model: selection.Model, Reasoning: selection.Reasoning, ReviewIntensity: selection.ReviewIntensity, Operation: "review", RunID: req.RunID, ReviewerID: req.ReviewerKey(), AttemptID: req.ProviderAttemptID})
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
+		return commitReview(ctx, host, store, req, started, &manifest, err, nil, nil)
 	}
 	phase = telemetry.StartStage(ctx, "select_adapter")
 	adapter, err := reviewer.Lookup(req.Provider, cfg)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
+		return commitReview(ctx, host, store, req, started, &manifest, err, nil, nil)
 	}
 	outputPath := filepath.Join(outputDir, "native-output")
 	logctx.Phase(ctx, "launch_provider")
@@ -153,18 +151,17 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	}
 	stopWork()
 	phase(reviewErr)
-	if evidence.Path != "" {
-		evidence.Path = strings.TrimPrefix(evidence.Path, artifacts.RunPrefix(req.RunID)+"/")
-		manifest.ExecutionEvidence = evidence
+	if capture.Metadata.Version == "" {
+		capture = nil
 	}
 	phase = telemetry.StartStage(ctx, "inspect_native_output")
 	inspected, inspectErr := reviewer.InspectNativeFile(req.Provider, outputPath)
 	phase(inspectErr)
 	if reviewErr != nil {
-		return commitReview(ctx, host, store, req, started, &manifest, reviewErr, &inspected)
+		return commitReview(ctx, host, store, req, started, &manifest, reviewErr, &inspected, capture)
 	}
 	if inspectErr != nil {
-		return commitReview(ctx, host, store, req, started, &manifest, inspectErr, &inspected)
+		return commitReview(ctx, host, store, req, started, &manifest, inspectErr, &inspected, capture)
 	}
 	checkCtx := ctx
 	if ctx.Err() != nil {
@@ -177,13 +174,13 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if manifest.CheckoutIntegrity != "clean" {
 		phase(reviewerClass(req.Provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"))
 		_ = os.Remove(outputPath)
-		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"), &inspected)
+		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"), &inspected, capture)
 	}
 	phase(nil)
-	return commitReview(ctx, host, store, req, started, &manifest, nil, &inspected)
+	return commitReview(ctx, host, store, req, started, &manifest, nil, &inspected, capture)
 }
 
-func commitReview(ctx context.Context, host Host, store artifacts.Store, req ReviewRequest, started time.Time, manifest *stage.AttemptManifest, runErr error, inspected *reviewer.InspectedOutput) (Outcome, error) {
+func commitReview(ctx context.Context, host Host, store artifacts.Store, req ReviewRequest, started time.Time, manifest *stage.AttemptManifest, runErr error, inspected *reviewer.InspectedOutput, capture *reviewer.SealedEvidence) (Outcome, error) {
 	if err := reviewer.TerminateContainerNative(); err != nil {
 		return Outcome{Status: StatusStageFailed}, err
 	}
@@ -197,7 +194,8 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 	}
 	manifest.ReviewerID = req.ReviewerID
 	logctx.Phase(ctx, "commit_review_evidence")
-	phase := telemetry.StartStage(ctx, "commit_review")
+	phase := telemetry.MarkPart(ctx, "commit_review")
+	defer phase()
 	committed := stage.CommitProvider(ctx, stage.ProviderCommit{
 		Store:     store,
 		Now:       host.Now,
@@ -206,32 +204,28 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 		Started:   started,
 		Inspected: inspected,
 		RunErr:    runErr,
+		Capture:   capture,
 	})
-	var commitErr error
-	if !stage.ManifestCommitted(committed) {
-		commitErr = committed.Err
-	}
-	phase(commitErr)
 	detail := withFailureDetail(Outcome{}, committed.Err)
 	var exitCode any
 	if detail.ExitCode != nil {
 		exitCode = *detail.ExitCode
 	}
-	capture, gap := "not_started", ""
+	captureStatus, gap := "not_started", ""
 	if e := committed.Manifest.ExecutionEvidence; e != nil {
-		capture, gap = "complete", e.Gap
+		captureStatus, gap = "complete", e.Gap
 		if !e.Complete {
-			capture = "incomplete"
+			captureStatus = "incomplete"
 		}
 	}
-	if stage.ManifestCommitted(committed) && committed.Manifest.Outcome == "success" && capture != "incomplete" {
+	if stage.ManifestCommitted(committed) && committed.Manifest.Outcome == "success" && captureStatus != "incomplete" {
 		return withFailureDetail(Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: committed.Manifest.Classification}, runErr), nil
 	}
 	level := slog.LevelWarn
-	if !stage.ManifestCommitted(committed) || capture == "incomplete" {
+	if !stage.ManifestCommitted(committed) || captureStatus == "incomplete" {
 		level = slog.LevelError
 	}
-	attrs := []any{"run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), logctx.ProviderAttemptID, req.ProviderAttemptID, "committed", stage.ManifestCommitted(committed), "classification", committed.Manifest.Classification, "phase", detail.Phase, "diagnostic", reviewer.FailureMessage(committed.Err), "exit_code", exitCode, "signal", detail.Signal, "evidence_status", capture, "evidence_gap", gap}
+	attrs := []any{"run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), logctx.ProviderAttemptID, req.ProviderAttemptID, "committed", stage.ManifestCommitted(committed), "classification", committed.Manifest.Classification, "phase", detail.Phase, "diagnostic", reviewer.FailureMessage(committed.Err), "exit_code", exitCode, "signal", detail.Signal, "evidence_status", captureStatus, "evidence_gap", gap}
 	// A replaced or unreadable shared credential needs a person whether it is
 	// the primary failure or joined behind another one.
 	authStorage := func(e *reviewer.Error) bool {

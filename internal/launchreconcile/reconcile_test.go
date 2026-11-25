@@ -252,8 +252,9 @@ func TestReconcileAbsentManifestRetriesThenCommitsFailedOutcome(t *testing.T) {
 			}
 		}
 	}
-	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
-	m, err := manifests.DecodeProviderAttempt(store.objects[manifestKey])
+	manifestKey, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID))
+	result, err := manifests.DecodeReviewResult(store.objects[manifestKey])
+	m := result.Manifest
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +288,7 @@ func TestReconcileSanitizedLiveTaskFailedToStart(t *testing.T) {
 	}
 	event.Cause = string(raw)
 	r := Reconciler{Store: store, ECR: fakeECR{}}
-	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+	manifestKey, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID))
 	for attempt := 0; attempt < maxLaunchTry; attempt++ {
 		event.LaunchAttempt = attempt
 		got, err := r.Handle(context.Background(), event)
@@ -304,7 +305,8 @@ func TestReconcileSanitizedLiveTaskFailedToStart(t *testing.T) {
 	if err != nil || got.Status != "recorded" || got.EvidencePath == "" {
 		t.Fatalf("live pre-start cause did not produce a failed outcome: %+v %v", got, err)
 	}
-	manifest, err := manifests.DecodeProviderAttempt(store.objects[manifestKey])
+	result, err := manifests.DecodeReviewResult(store.objects[manifestKey])
+	manifest := result.Manifest
 	if err != nil || manifest.RecordedBy != "orchestration" || manifest.Classification != "launch_failed" || manifest.StartedAt != "2026-09-12T03:45:59.913Z" || manifest.CompletedAt != "2026-09-12T03:47:04.142Z" {
 		t.Fatalf("live pre-start cause produced wrong manifest: %+v %v", manifest, err)
 	}
@@ -331,7 +333,7 @@ func TestReconcileExistingOrchestrationManifestRequiresVerifiedEvidence(t *testi
 			t.Fatal(err)
 		}
 	}
-	delete(store.objects, "runs/"+event.RunID+"/providers/"+event.Provider+"/review/"+event.ProviderAttemptID+"/evidence/launch/2.json")
+	delete(store.objects, "runs/"+event.RunID+"/"+manifests.ReviewPrefix(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID)+"/evidence/launch/2.json")
 	_, err := r.Handle(context.Background(), event)
 	var classified *reconciliationFailure
 	if !errors.As(err, &classified) || classified.Phase != "launch_evidence_verification" || classified.Code != "verify_failed" || classified.Detail != "provider launch evidence could not be verified" {
@@ -517,7 +519,7 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 			})
 		}},
 		{name: "invalid existing evidence", phase: "launch_evidence_validation", code: "invalid_existing_evidence", detail: "existing launch evidence is invalid", mutate: func(store *memoryStore, event *Event) {
-			key, _ := artifacts.RunKey(event.RunID, "providers/antigravity/review/"+event.ProviderAttemptID+"/evidence/launch/0.json")
+			key, _ := artifacts.RunKey(event.RunID, "review/antigravity/antigravity/"+event.ProviderAttemptID+"/evidence/launch/0.json")
 			store.objects[key] = []byte("not-json")
 		}},
 		{name: "run manifest for another run", phase: "canonical_run", code: "run_manifest_invalid", detail: "run manifest identity is invalid", mutate: func(store *memoryStore, event *Event) {
@@ -774,7 +776,7 @@ func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 		store, event := fixture(t)
 		r := Reconciler{Store: store, ECR: fakeECR{}}
 		record := invoke(t, r, event)
-		assertFields(t, record, map[string]any{"level": "DEBUG", "status": "retry", "reason": "pull_failure_retryable", "next_launch_attempt": float64(1), "evidence_path": "providers/antigravity/review/" + event.ProviderAttemptID + "/evidence/launch/0.json"})
+		assertFields(t, record, map[string]any{"level": "DEBUG", "status": "retry", "reason": "pull_failure_retryable", "next_launch_attempt": float64(1), "evidence_path": "review/antigravity/antigravity/" + event.ProviderAttemptID + "/evidence/launch/0.json"})
 		if probeStatus(record) != "found" {
 			t.Fatalf("probe result missing: %v", record)
 		}

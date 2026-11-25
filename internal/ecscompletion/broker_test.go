@@ -162,7 +162,7 @@ func TestBrokerPublicBoundary(t *testing.T) {
 			case "attempt mismatch":
 				api.ex.Input = aws.String(strings.ReplaceAll(aws.ToString(api.ex.Input), "codexattempt0001", "codexattempt0002"))
 			case "missing result":
-				delete(store.objects, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json")
+				delete(store.objects, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz")
 			case "different result":
 				r.ResultSHA256 = strings.Repeat("0", 64)
 			case "late":

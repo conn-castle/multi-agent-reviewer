@@ -12,8 +12,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -87,11 +85,7 @@ func recordedReviews(t *testing.T, provider string) func(bound func(context.Cont
 		}
 		completion := onlyRecord(t, records(), "review_completion")
 		r.Reason, r.Diagnostic = completion["reason"], completion["diagnostic"]
-		key, _ := artifacts.AttemptKey("abcdefghijklmnop", provider, attempt, "manifest.json")
-		manifest, err := manifests.DecodeProviderAttempt(store.objects[key])
-		if err != nil {
-			t.Fatal(err)
-		}
+		manifest := storedReviewResult(t, store, "abcdefghijklmnop", provider, attempt).Manifest
 		return r, completion, manifest.Failure
 	}
 }

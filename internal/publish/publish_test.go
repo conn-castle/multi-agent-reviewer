@@ -922,11 +922,11 @@ type providerReadFailureStore struct {
 	err error
 }
 
-func (s *providerReadFailureStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha string) error {
+func (s *providerReadFailureStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
 	if strings.Contains(key, "/providers/") && strings.HasSuffix(key, "/manifest.json") {
-		return s.err
+		return 0, "", s.err
 	}
-	return s.memStore.GetVerified(ctx, bucket, key, dest, size, sha)
+	return s.memStore.GetExact(ctx, bucket, key, dest, max)
 }
 
 func (m *memStore) HeadBucket(context.Context, string) error { return nil }
@@ -960,7 +960,7 @@ func (m *memStore) GetVerified(_ context.Context, _, key string, dest io.Writer,
 func (m *memStore) GetExact(_ context.Context, _, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
 	data, ok := m.objects[key]
 	if !ok {
-		return 0, "", io.ErrUnexpectedEOF
+		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey"}
 	}
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		return 0, "", io.ErrUnexpectedEOF

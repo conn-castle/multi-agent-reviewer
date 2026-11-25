@@ -91,13 +91,13 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 				t.Fatal("denied launch evidence upload reported success")
 			}
 		}},
-		{name: "native output", level: "ERROR", commit: func(ctx context.Context) {
-			commit := contractCommit(reviewer.Grok, putFailureStore{memStore: newMemStore(), suffix: "native-output"})
+		{name: "review result", level: "ERROR", commit: func(ctx context.Context) {
+			commit := contractCommit(reviewer.Grok, putFailureStore{memStore: newMemStore(), suffix: manifests.ReviewResultFile})
 			body := []byte("native review")
 			size, sum := artifacts.HashBytes(body)
 			commit.Inspected = &reviewer.InspectedOutput{Classification: reviewer.Success, Body: body, Meta: reviewer.OutputMeta{Size: size, SHA256: sum}}
 			if result := CommitProvider(ctx, commit); result.Manifest.Classification != string(ClassificationArtifactTransfer) {
-				t.Fatalf("denied native output upload: %+v", result.Manifest)
+				t.Fatalf("denied result upload: %+v", result.Manifest)
 			}
 		}},
 		{name: "consolidation manifest", level: "ERROR", commit: func(ctx context.Context) {

@@ -260,6 +260,11 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		}
 	}()
 	waitErr := cmd.Wait()
+	if capture != nil && errors.Is(waitErr, exec.ErrWaitDelay) {
+		capture.mu.Lock()
+		capture.gap("native output pipe did not drain before its wait deadline")
+		capture.mu.Unlock()
+	}
 	var terminationErr error
 	if !spec.ManagedSession || ctx.Err() != nil {
 		terminate := terminateNative

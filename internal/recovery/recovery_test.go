@@ -323,16 +323,24 @@ func (f *fixture) nativeReview(t *testing.T, p cloudstage.ProviderWork, outcome 
 	if _, e := cloudstage.Review(context.Background(), encoded(r), cloudstage.Host{Store: f.s}); e != nil {
 		t.Fatal(e)
 	}
-	if f.capture != "" && outcome == "success" {
-		path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
-		key := "runs/" + runID + "/" + path
-		var manifest manifests.ProviderAttempt
-		if err := json.Unmarshal(f.s.objects[key], &manifest); err != nil {
+	if f.capture == "legacy" {
+		// Materialize the historical layout once in the synthetic fixture.
+		// The rerun uses the production Review result writer and reuses these.
+		resultKey := "runs/" + runID + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+		result, err := manifests.DecodeReviewResult(f.s.objects[resultKey])
+		if err != nil {
 			t.Fatal(err)
 		}
-		manifest.ExecutionEvidence = f.captureReference(t, strings.TrimSuffix(path, "/manifest.json"), "evidence/native/index.json")
-		manifest.ExecutionEvidence.Path = strings.TrimPrefix(manifest.ExecutionEvidence.Path, "runs/"+runID+"/")
-		f.s.objects[key] = encoded(manifest)
+		m := result.Manifest
+		path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
+		if outcome == "success" {
+			m.NativeOutput.Path = "native-output"
+			m.ExecutionEvidence = f.captureReference(t, strings.TrimSuffix(path, "/manifest.json"), "evidence/native/index.json")
+			m.ExecutionEvidence.Path = strings.TrimPrefix(m.ExecutionEvidence.Path, "runs/"+runID+"/")
+			put(t, f.s, manifests.ProviderOutputPath(p.Provider, p.ProviderAttemptID), result.NativeOutput)
+		}
+		put(t, f.s, path, encoded(m))
+		delete(f.s.objects, resultKey)
 	}
 }
 
@@ -485,7 +493,7 @@ func TestOfferIneligibleWhileRunningOrTerminalNonSuccess(t *testing.T) {
 func TestOfferTreatsMissingEvidenceAsIneligible(t *testing.T) {
 	f := newFixture(t)
 	for k := range f.s.objects {
-		if strings.Contains(k, "/providers/") && strings.HasSuffix(k, "/manifest.json") {
+		if strings.Contains(k, "/review/") && strings.HasSuffix(k, "/"+manifests.ReviewResultFile) {
 			delete(f.s.objects, k)
 			break
 		}
@@ -530,7 +538,7 @@ func TestOfferRetriesUntilOriginalCheckExists(t *testing.T) {
 }
 
 func TestResumePR31Corpus(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { testResumePR31Corpus(t, "") })
+	t.Run("new Review results", func(t *testing.T) { testResumePR31Corpus(t, "") })
 	t.Run("legacy reviewer reused with new stages", func(t *testing.T) { testResumePR31Corpus(t, "legacy") })
 }
 
@@ -703,7 +711,7 @@ func TestRecoveryAuthorizationAndInvalidEvidence(t *testing.T) {
 			case "unauthorized":
 				f.controller.Authorize = func(context.Context, int64) (bool, error) { return false, nil }
 			case "corrupt":
-				k := "runs/" + runID + "/" + manifests.ProviderOutputPath(f.request.Providers[0].Provider, f.request.Providers[0].ProviderAttemptID)
+				k := "runs/" + runID + "/" + manifests.ReviewResultPath(f.request.Providers[0].Provider, f.request.Providers[0].ReviewerKey(), f.request.Providers[0].ProviderAttemptID)
 				f.s.objects[k] = []byte("corrupt")
 			case "active-task":
 				f.tasks.active = true
@@ -765,8 +773,17 @@ func TestRerunOfCappedHeadIsIgnored(t *testing.T) {
 func TestIneligibleRerunDoesNotFailReporter(t *testing.T) {
 	t.Run("authentication required", func(t *testing.T) {
 		f := newFixture(t)
-		k := "runs/" + runID + "/" + manifests.ProviderAttemptPath("codex", f.request.Providers[5].ProviderAttemptID)
-		f.s.objects[k] = bytes.ReplaceAll(f.s.objects[k], []byte("usage_limit"), []byte("authentication_required"))
+		p := f.request.Providers[5]
+		k := "runs/" + runID + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+		result, err := manifests.DecodeReviewResult(f.s.objects[k])
+		if err != nil {
+			t.Fatal(err)
+		}
+		result.Manifest.Classification = string(reviewer.AuthenticationRequired)
+		f.s.objects[k], err = manifests.EncodeReviewResult(result)
+		if err != nil {
+			t.Fatal(err)
+		}
 		a := f.action
 		a.Action = "rerequested"
 		arn, err := f.controller.Handle(context.Background(), a)

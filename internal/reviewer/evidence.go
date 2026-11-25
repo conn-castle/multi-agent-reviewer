@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -33,6 +34,7 @@ type EvidenceConfig struct {
 	ReviewIntensity                       string
 	Secrets                               []string
 	Result                                *EvidenceReference
+	Sealed                                *SealedCaptureConfig
 	// Correlation identities, MAR-validated by the stage host, that name the
 	// run and branch on evidence records. Empty identities are omitted.
 	RunID, ReviewerID, AttemptID, ConsolidationAttemptID string
@@ -140,11 +142,13 @@ type evidenceStream struct {
 	jsonPEM    map[string]bool
 	discard    bool
 	safe       []byte
+	lastSafe   []byte
 	redacted   bool
 	offset     int64
 }
 
 type evidenceCapture struct {
+	sealed            *sealedCapture
 	codex             *codexReviewCapture
 	muse              *museReviewCapture
 	diagnosticBytes   int64
@@ -193,8 +197,13 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 	c := &evidenceCapture{cfg: *cfg, started: now, stop: make(chan struct{}), done: make(chan struct{})}
 	c.ctx = logctx.With(context.WithoutCancel(ctx), append(cfg.correlation(), "provider", cfg.Provider)...)
 	c.uploadCtx, c.uploadCancel = context.WithCancel(c.ctx)
-	c.uploads, c.uploadDone = make(chan evidenceUpload, 1024), make(chan struct{})
-	go c.upload()
+	c.uploadDone = make(chan struct{})
+	if cfg.Sealed != nil {
+		c.startSealed()
+	} else {
+		c.uploads = make(chan evidenceUpload, 1024)
+		go c.upload()
+	}
 	c.index = EvidenceIndex{Version: "execution-evidence.v1", Provider: cfg.Provider, Model: cfg.Model, Reasoning: cfg.Reasoning, Operation: cfg.Operation, Started: now.UTC(), Chunks: []EvidenceChunk{}}
 	if cfg.Provider == Claude && cfg.Operation == "review" {
 		c.index.ReviewIntensity = cfg.ReviewIntensity
@@ -333,18 +342,36 @@ func (s *evidenceStream) flush() {
 		s.block = !bytes.Contains(raw[at[0]:], []byte("-----END "))
 		raw = append(append([]byte{}, raw[:at[0]]...), []byte("[REDACTED PRIVATE KEY]\n")...)
 	}
-	safe, changed := redactEvidence(raw, s.c.cfg.Secrets)
+	// A native stream can repeat progress records many thousands of times.
+	// Reuse only an identical, already screened record, after the stateful
+	// PEM checks above. Never cache raw bytes that needed redaction.
+	safe, changed := raw, false
+	if !bytes.Equal(raw, s.lastSafe) {
+		safe, changed = redactEvidence(raw, s.c.cfg.Secrets)
+		if !changed && !pemRedacted && len(safe) <= evidenceChunkBytes {
+			s.lastSafe = append(s.lastSafe[:0], safe...)
+		}
+	}
 	if s.c.codex != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "diagnostic-")) {
 		s.c.codex.observe(s.name, safe, changed || pemRedacted)
 	}
 	if s.c.muse != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "muse-session-")) {
 		s.c.muse.observe(s.name, safe, changed || pemRedacted)
 	}
+	if s.c.sealed != nil && s.c.storageFailed {
+		s.c.sealed.result.StorageDiscardedBytes += int64(len(safe))
+		zero(safe)
+		return
+	}
 	s.safe = append(s.safe, safe...)
+	if s.c.sealed != nil {
+		s.c.sealed.pending += len(safe)
+	}
 	s.redacted = s.redacted || changed || pemRedacted
 	if len(s.safe) >= evidenceChunkBytes {
 		s.commit()
 	}
+	s.c.sealPending()
 	zero(safe)
 }
 
@@ -352,6 +379,9 @@ func (s *evidenceStream) commit() {
 	if len(s.safe) == 0 {
 		s.redacted = false
 		return
+	}
+	if s.c.sealed != nil {
+		s.c.sealed.pending -= len(s.safe)
 	}
 	s.c.putInvocation(s.name, s.safe, s.redacted, s.invocation)
 	zero(s.safe)
@@ -453,12 +483,17 @@ func SafeDiagnostic(body []byte) bool {
 		return false
 	}
 	if bytes.IndexByte(body, '\n') >= 0 && !json.Valid(body) {
+		var previous []byte
 		for _, line := range bytes.Split(body, []byte("\n")) {
+			if bytes.Equal(line, previous) {
+				continue
+			}
 			safe, changed := redactEvidence(line, nil)
 			zero(safe)
 			if changed {
 				return false
 			}
+			previous = line
 		}
 		return true
 	}
@@ -763,10 +798,23 @@ func (c *evidenceCapture) input(raw []byte) {
 
 func (c *evidenceCapture) put(stream string, body []byte, redacted bool) {
 	c.putInvocation(stream, body, redacted, c.invocation)
+	c.sealPending()
 }
 
 func (c *evidenceCapture) putInvocation(stream string, body []byte, redacted bool, invocation int) {
-	if c.storageFailed || c.closed || len(body) == 0 {
+	if c.closed || len(body) == 0 {
+		return
+	}
+	if c.sealed != nil {
+		if c.storageFailed {
+			c.sealed.result.StorageDiscardedBytes += int64(len(body))
+			return
+		}
+		c.sealed.spool.Add(agentoutput.ScreenedRecord{Stream: stream, Call: c.cfg.Sealed.Call, Invocation: invocation,
+			Redacted: redacted, Time: time.Now().UTC(), ElapsedMS: time.Since(c.started).Milliseconds(), Data: body})
+		return
+	}
+	if c.storageFailed {
 		return
 	}
 	sum := sha256.Sum256(body)
@@ -867,14 +915,20 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	for _, s := range c.streams {
 		s.flush()
 		s.commit()
+		zero(s.lastSafe)
+		s.lastSafe = nil
 		if s.block {
 			c.streamGap("unterminated private-key block withheld", s)
 		}
 	}
 	c.closed = true
 	c.mu.Unlock()
-	close(c.uploads)
-	drain := time.AfterFunc(45*time.Second, c.uploadCancel)
+	if c.sealed == nil {
+		close(c.uploads)
+	} else {
+		close(c.sealed.parts)
+	}
+	drain := time.AfterFunc(SealedCaptureDrainTimeout, c.uploadCancel)
 	<-c.uploadDone
 	drain.Stop()
 	defer c.uploadCancel()
@@ -890,6 +944,9 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	}
 	c.index.ExitCode = result.ExitCode
 	c.index.Signal = result.Signal
+	if c.sealed != nil {
+		c.finishSealed()
+	}
 	c.index.Complete = c.err == nil
 	if c.muse != nil {
 		c.index.MuseReviewUsage = c.muse.report(c.index.Complete, result, runErr)
@@ -898,17 +955,21 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 		c.index.CodexReviewUsage = c.codex.report(c.index.Complete, result, runErr)
 	}
 	c.index.Outcome = string(Classify(runErr))
-	body, _ := json.MarshalIndent(c.index, "", "  ")
-	sum := sha256.Sum256(body)
-	err := c.writeContext(c.ctx, strings.TrimSuffix(c.cfg.Prefix, "/")+"/index.json", body, hex.EncodeToString(sum[:]))
-	if err != nil {
-		c.gap("execution evidence index storage failed")
-	}
-	if c.cfg.Result != nil {
-		*c.cfg.Result = EvidenceReference{Path: strings.TrimSuffix(c.cfg.Prefix, "/") + "/index.json", Complete: c.err == nil, Gap: c.index.Gap}
-		if err == nil {
-			c.cfg.Result.SHA256 = hex.EncodeToString(sum[:])
-			c.cfg.Result.SizeBytes = int64(len(body))
+	if c.sealed != nil {
+		c.retainSealed()
+	} else {
+		body, _ := json.MarshalIndent(c.index, "", "  ")
+		sum := sha256.Sum256(body)
+		err := c.writeContext(c.ctx, strings.TrimSuffix(c.cfg.Prefix, "/")+"/index.json", body, hex.EncodeToString(sum[:]))
+		if err != nil {
+			c.gap("execution evidence index storage failed")
+		}
+		if c.cfg.Result != nil {
+			*c.cfg.Result = EvidenceReference{Path: strings.TrimSuffix(c.cfg.Prefix, "/") + "/index.json", Complete: c.err == nil, Gap: c.index.Gap}
+			if err == nil {
+				c.cfg.Result.SHA256 = hex.EncodeToString(sum[:])
+				c.cfg.Result.SizeBytes = int64(len(body))
+			}
 		}
 	}
 	if c.err != nil {

@@ -252,7 +252,7 @@ shapes, counts and normalization statuses, and evaluate the success/error handof
 This executes the decision expressions, not the AWS Step Functions scheduler.
 JSONata is a development-only test dependency, not a new deployed service.
 The service suite begins one partial-review case with a genuinely absent
-provider completion manifest, runs the trusted pre-start reconciler through the
+Review completion result, runs the trusted pre-start reconciler through the
 real local S3 SDK/service boundary, extracts and groups the three successful
 siblings through the real stage functions, then verifies they are published
 once with the flagged comment unchanged, the failed provider remains visible,
@@ -374,7 +374,7 @@ the deployed log delivery and volume.
 - At Info, verify one `task_resource_usage` record with `summary_type="final"`
   for each task whose resource sampler shuts down normally. Compare its sample
   counts and CPU and memory summary with ECS metadata.
-- Enable Debug when checking heartbeats. Compare the last sequence with the
+- Review heartbeats are visible at INFO. Compare the last sequence with the
   observed exit and live CPU and memory samples with ECS metadata. Check
   evidence retention and the stage stdout outcome.
 - Measure billed ingestion with CloudWatch `IncomingBytes` for each

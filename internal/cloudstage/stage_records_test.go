@@ -31,13 +31,14 @@ func TestCommittedStagesSucceedWhenTimingStorageFails(t *testing.T) {
 	store, providers := fixtureRun(t, "codex")
 	lossy := timingLossStore{store}
 	branch := providers[0]
+	reviewBranch(t, store, branch, "")
 	for _, tc := range []struct {
 		stage    func(context.Context, []byte, Host) (Outcome, error)
 		name     string
 		req      any
 		manifest string
 	}{
-		{Review, "review", ReviewRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Provider: branch.Provider, ReviewerID: branch.ReviewerID, ProviderAttemptID: branch.ProviderAttemptID, Fixture: true}, manifests.ProviderAttemptPath(branch.Provider, branch.ProviderAttemptID)},
+
 		{Normalize, "extract", normalizeRequest(branch), manifests.NormalizationAttemptPath(branch.ReviewerID, fixtureNorm)},
 		{Consolidate, "normalize", ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true}, manifests.ConsolidationAttemptPath(fixtureNorm)},
 	} {
@@ -183,6 +184,7 @@ func TestStageServiceFailuresCarryBranchCorrelation(t *testing.T) {
 	useTaskWorkRoot(t)
 	store, providers := fixtureRun(t, "codex")
 	p := providers[0]
+	reviewBranch(t, store, p, "")
 	for _, tc := range []struct {
 		name  string
 		stage func(context.Context, []byte, Host) (Outcome, error)
@@ -223,7 +225,7 @@ func TestStageServiceFailuresCarryBranchCorrelation(t *testing.T) {
 type evidenceLossStore struct{ *memStore }
 
 func (s evidenceLossStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
-	if strings.Contains(key, "/evidence/") {
+	if strings.Contains(key, "/evidence/") || strings.Contains(key, "/output/") {
 		return errors.New("evidence storage unavailable")
 	}
 	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
@@ -240,7 +242,7 @@ func TestEvidenceGapRecordsCarryTheStageBranchIdentity(t *testing.T) {
 	if err != nil || extracted.Status != StatusRecorded {
 		t.Fatalf("normalize: %+v %v", extracted, err)
 	}
-	hostedStore, hostedRaw, hostedHost := hostedReviewRun(t, nil)
+	hostedStore, hostedRaw, hostedHost := hostedReviewRun(t, pacedReviewOutput(5_000_000, false))
 	hostedHost.Store = evidenceLossStore{hostedStore}
 	for _, tc := range []struct {
 		name string

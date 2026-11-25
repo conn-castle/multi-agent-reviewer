@@ -772,15 +772,16 @@ func TestConsolidationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nativeKey := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/native-output"
-	if string(inner.objects[nativeKey]) != "useful review\n" {
-		t.Fatalf("native output changed: %q", inner.objects[nativeKey])
+	const reviewPath = "review/codex/codex/codexattempt0001/result.json.gz"
+	reviewKey := "runs/abcdefghijklmnop/" + reviewPath
+	review := decodeStored(t, inner, reviewKey, manifests.DecodeReviewResult)
+	if string(review.NativeOutput) != "useful review\n" {
+		t.Fatalf("native output changed: %q", review.NativeOutput)
 	}
 	extPrefix := "runs/abcdefghijklmnop/extraction/codex/aggregatenorm000/"
 	normPrefix := "runs/abcdefghijklmnop/normalization/aggregatenorm000/"
 	order := []string{
-		nativeKey,
-		"runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json",
+		reviewKey,
 		extPrefix + "extraction-output",
 		extPrefix + "manifest.json",
 		normPrefix + "normalized-output",
@@ -811,7 +812,7 @@ func TestConsolidationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 		}
 	}
 	ext := decodeStored(t, inner, extPrefix+"manifest.json", manifests.DecodeNormalizationAttempt)
-	if ext.Input == nil || ext.Input.Source.Path != "providers/codex/review/codexattempt0001/native-output" || ext.Input.ProviderAttempt.Path != "providers/codex/review/codexattempt0001/manifest.json" {
+	if ext.Input == nil || ext.Input.Source.Path != reviewPath || ext.Input.ProviderAttempt.Path != reviewPath {
 		t.Fatalf("Normalize input linkage=%+v", ext.Input)
 	}
 	extInstruction, extVersion, err := findings.InstructionFor(findings.OpNormalize)

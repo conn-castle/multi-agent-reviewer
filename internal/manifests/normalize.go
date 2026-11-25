@@ -141,10 +141,11 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		if validateLinked(in.RunManifest) != nil || in.RunManifest.Path != "run-manifest.json" || in.RunManifest.SizeBytes < 1 {
 			return fmt.Errorf("normalization run manifest identity is invalid")
 		}
-		if validateLinked(in.ProviderAttempt) != nil || in.ProviderAttempt.Path != ProviderAttemptPath(m.Provider, m.ProviderAttemptID) || in.ProviderAttempt.SizeBytes < 1 {
+		id, ok := ReviewAttemptID(in.ProviderAttempt.Path, m.Provider, m.ReviewerKey())
+		if validateLinked(in.ProviderAttempt) != nil || !ok || id != m.ProviderAttemptID || in.ProviderAttempt.SizeBytes < 1 {
 			return fmt.Errorf("normalization provider attempt identity is invalid")
 		}
-		if validateLinked(in.Source) != nil || in.Source.Path != ProviderOutputPath(m.Provider, m.ProviderAttemptID) || in.Source.SizeBytes < 1 {
+		if validateLinked(in.Source) != nil || in.Source.Path != NativeSourcePath(in.ProviderAttempt.Path, m.Provider, m.ProviderAttemptID) || in.Source.SizeBytes < 1 {
 			return fmt.Errorf("normalization source identity is invalid")
 		}
 	}

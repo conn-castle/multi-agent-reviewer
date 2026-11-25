@@ -11,6 +11,7 @@ type contextKey struct{}
 
 type Progress struct {
 	nativeReview bool
+	Started      time.Time
 
 	Phase      atomic.Pointer[string]
 	Part       atomic.Pointer[string]
@@ -19,6 +20,7 @@ type Progress struct {
 	AgentOutputBytes atomic.Uint64
 	TaskARN          atomic.Pointer[string]
 	Resources        atomic.Pointer[ResourceSample]
+	Summary          atomic.Pointer[ResourceSummary]
 }
 
 type ResourceSample struct {
@@ -29,7 +31,7 @@ type ResourceSample struct {
 }
 
 func With(ctx context.Context, nativeReview bool) (context.Context, *Progress) {
-	progress := &Progress{nativeReview: nativeReview}
+	progress := &Progress{nativeReview: nativeReview, Started: time.Now()}
 	return context.WithValue(ctx, contextKey{}, progress), progress
 }
 
@@ -45,4 +47,15 @@ func NativeReview(ctx context.Context) *Progress {
 		return progress
 	}
 	return nil
+}
+
+type ResourceSummary struct {
+	Samples                 int      `json:"samples"`
+	CPUSamples              int      `json:"cpu_samples"`
+	SampleErrors            int      `json:"sample_errors"`
+	PeakMemoryBytes         *uint64  `json:"peak_memory_bytes,omitempty"`
+	AggregateCPUNanoseconds *float64 `json:"aggregate_cpu_nanoseconds,omitempty"`
+	SampledSeconds          float64  `json:"sampled_seconds"`
+	Unavailable             string   `json:"unavailable,omitempty"`
+	CPUUnavailable          string   `json:"cpu_unavailable,omitempty"`
 }

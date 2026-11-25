@@ -2,10 +2,13 @@ package stage
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,11 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 // Only the external services are fixtures: native processes run for real and
@@ -100,8 +106,9 @@ func TestFourProvidersShareRequestAndCompletionContract(t *testing.T) {
 				if !ManifestCommitted(result) {
 					t.Fatalf("not committed: %v", result.Err)
 				}
-				key, _ := artifacts.AttemptKey(commit.Manifest.RunID, provider, commit.Manifest.ProviderAttemptID, "manifest.json")
-				manifest, err := manifests.DecodeProviderAttempt(store.objects[key])
+				key, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(provider, provider, commit.Manifest.ProviderAttemptID))
+				stored, err := manifests.DecodeReviewResult(store.objects[key])
+				manifest := stored.Manifest
 				if err != nil {
 					t.Fatalf("invalid common manifest: %v", err)
 				}
@@ -113,11 +120,10 @@ func TestFourProvidersShareRequestAndCompletionContract(t *testing.T) {
 					if provider == reviewer.Codex {
 						want += "\n"
 					} // Native last-message fixture adds its own newline.
-					key, _ := artifacts.AttemptKey(commit.Manifest.RunID, provider, commit.Manifest.ProviderAttemptID, "native-output")
-					if string(store.objects[key]) != want {
-						t.Fatalf("native prose changed: %q", store.objects[key])
+					if string(stored.NativeOutput) != want {
+						t.Fatalf("native prose changed: %q", stored.NativeOutput)
 					}
-					if manifest.Outcome != "success" || len(store.objects) != 2 {
+					if manifest.Outcome != "success" || len(store.objects) != 1 {
 						t.Fatalf("success artifacts=%v", store.objects)
 					}
 				} else if manifest.Outcome != "failed" || manifest.NativeOutput != nil || len(store.objects) != 1 {
@@ -204,8 +210,8 @@ func TestCommitProviderDerivesOutputFromCurrentBytesAndFailure(t *testing.T) {
 			if !ManifestCommitted(result) || result.Manifest.Classification != string(tc.class) {
 				t.Fatalf("result=%+v", result)
 			}
-			key, _ := artifacts.AttemptKey(commit.Manifest.RunID, commit.Manifest.Provider, commit.Manifest.ProviderAttemptID, "manifest.json")
-			if _, err := manifests.DecodeProviderAttempt(store.objects[key]); err != nil {
+			key, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(commit.Manifest.Provider, commit.Manifest.Provider, commit.Manifest.ProviderAttemptID))
+			if _, err := manifests.DecodeReviewResult(store.objects[key]); err != nil {
 				t.Fatalf("invalid completion: %v", err)
 			}
 			if tc.class != reviewer.Success && len(store.objects) != 1 {
@@ -240,7 +246,7 @@ func TestCommitProviderRejectsMalformedCompletionBeforePublishingManifest(t *tes
 				t.Fatalf("malformed completion was reported committed: %+v", result)
 			}
 			for key := range store.objects {
-				if strings.HasSuffix(key, "/manifest.json") {
+				if strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
 					t.Fatalf("invalid completion published at %s", key)
 				}
 			}
@@ -284,8 +290,9 @@ func TestAntigravityDeclaredAPIErrorReachesProviderManifest(t *testing.T) {
 			if result := CommitProvider(context.Background(), commit); !ManifestCommitted(result) {
 				t.Fatalf("not committed: %v", result.Err)
 			}
-			key, _ := artifacts.AttemptKey(commit.Manifest.RunID, reviewer.Antigravity, commit.Manifest.ProviderAttemptID, "manifest.json")
-			manifest, err := manifests.DecodeProviderAttempt(store.objects[key])
+			key, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(reviewer.Antigravity, reviewer.Antigravity, commit.Manifest.ProviderAttemptID))
+			stored, err := manifests.DecodeReviewResult(store.objects[key])
+			manifest := stored.Manifest
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -381,8 +388,9 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 			if !ManifestCommitted(result) {
 				t.Fatalf("not committed: %v", result.Err)
 			}
-			key, _ := artifacts.AttemptKey(commit.Manifest.RunID, reviewer.Muse, commit.Manifest.ProviderAttemptID, "manifest.json")
-			m, err := manifests.DecodeProviderAttempt(store.objects[key])
+			key, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(reviewer.Muse, reviewer.Muse, commit.Manifest.ProviderAttemptID))
+			stored, err := manifests.DecodeReviewResult(store.objects[key])
+			m := stored.Manifest
 			if err != nil || m.Classification != string(tc.class) {
 				t.Fatalf("completion=%+v: %v", m, err)
 			}
@@ -414,6 +422,322 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 			}
 			if tc.class == reviewer.UsageLimit && (!strings.Contains(summary, "wait for the provider allowance to reset") || !strings.Contains(summary, "this review will not retry automatically")) {
 				t.Fatalf("quota summary lacks action guidance: %s", summary)
+			}
+		})
+	}
+}
+
+func TestLoadReviewResultRejectsCorruptionOversizeAndAmbiguousLayout(t *testing.T) {
+	store := newMemStore()
+	commit := contractCommit(reviewer.Codex, store)
+	commit.Inspected = &reviewer.InspectedOutput{Body: []byte("Review preserves the original café text.\n")}
+	result := CommitProvider(t.Context(), commit)
+	if !ManifestCommitted(result) {
+		t.Fatal(result.Err)
+	}
+	item := ProviderAttemptIdentity{Provider: commit.Manifest.Provider, AttemptID: commit.Manifest.ProviderAttemptID}
+	load := func() (LoadedProviderAttempt, error) {
+		return LoadProviderAttempt(t.Context(), store, commit.Bucket, commit.Manifest.RunID, item)
+	}
+	loaded, err := load()
+	if err != nil || string(loaded.NativeBody) != "Review preserves the original café text.\n" {
+		t.Fatalf("new reader: %v", err)
+	}
+	next, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(item.Provider, item.Provider, item.AttemptID))
+	old, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ProviderAttemptPath(item.Provider, item.AttemptID))
+	legacy := result.Manifest
+	native := *legacy.NativeOutput
+	native.Path = "native-output"
+	legacy.NativeOutput = &native
+	store.objects[old], err = EncodeAttempt(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := load(); !errors.Is(err, ErrInvalidProviderCommit) || !strings.Contains(err.Error(), "both review result layouts") {
+		t.Fatalf("ambiguous read: %v", err)
+	}
+	delete(store.objects, old)
+	store.objects[next] = []byte("not gzip")
+	if _, err := load(); !errors.Is(err, ErrInvalidProviderCommit) {
+		t.Fatalf("corrupt read: %v", err)
+	}
+	var zipped bytes.Buffer
+	writer := gzip.NewWriter(&zipped)
+	if _, err := writer.Write(bytes.Repeat([]byte(" "), manifests.MaxExpandedReviewResultBytes+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store.objects[next] = zipped.Bytes()
+	if _, err := load(); err == nil || !strings.Contains(err.Error(), "expanded object exceeds size limit") {
+		t.Fatalf("oversize read: %v", err)
+	}
+	delete(store.objects, next)
+	if _, err := load(); !errors.Is(err, ErrMissing) {
+		t.Fatalf("missing read: %v", err)
+	}
+}
+
+func TestLoadProviderManifestStopsBeforePayloadAndHashesTheObject(t *testing.T) {
+	store := newMemStore()
+	commit := contractCommit(reviewer.Codex, store)
+	commit.Inspected = &reviewer.InspectedOutput{Body: []byte("A validated review.\n")}
+	result := CommitProvider(t.Context(), commit)
+	if !ManifestCommitted(result) {
+		t.Fatal(result.Err)
+	}
+	id := ProviderAttemptIdentity{Provider: commit.Manifest.Provider, AttemptID: commit.Manifest.ProviderAttemptID}
+	path := manifests.ReviewResultPath(id.Provider, id.Provider, id.AttemptID)
+	key, _ := artifacts.RunKey(commit.Manifest.RunID, path)
+
+	manifest, err := json.Marshal(result.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj bytes.Buffer
+	writer := gzip.NewWriter(&obj)
+	// The manifest is valid, but both the ordering and representation of the
+	// payload differ from a valid Review result.
+	if _, err := writer.Write([]byte(`{"schema_version":"review-result.v1","manifest":` + string(manifest) + `,"native_output":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store.objects[key] = obj.Bytes()
+	size, sum := artifacts.HashBytes(obj.Bytes())
+	summary, err := LoadProviderManifest(t.Context(), store, commit.Bucket, commit.Manifest.RunID, id)
+	if err != nil || summary.Manifest.Outcome != "success" || summary.ManifestPath != path ||
+		summary.ManifestSize != size || summary.ManifestSHA256 != sum || summary.NativeBody != nil {
+		t.Fatalf("manifest summary = %+v, error = %v", summary, err)
+	}
+	if _, err := LoadProviderAttempt(t.Context(), store, commit.Bucket, commit.Manifest.RunID, id); !errors.Is(err, ErrInvalidProviderCommit) {
+		t.Fatalf("full reader accepted the invalid payload: %v", err)
+	}
+}
+
+func TestReviewCommitsNativeOutputWhenDiagnosticsAreInvalid(t *testing.T) {
+	store := newMemStore()
+	req := contractCommit(reviewer.Codex, store)
+	native := []byte("A completed native review.\n")
+	req.Inspected = &reviewer.InspectedOutput{Body: bytes.Clone(native)}
+	req.Capture = &reviewer.SealedEvidence{
+		Identity:      agentoutput.Invocation{Local: req.Manifest.ProviderAttemptID},
+		Metadata:      reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: "review", Complete: true},
+		RetainedBytes: -1,
+	}
+	// Use the public trace API to deliver an event rejected by the Review
+	// measurements contract.
+	ctx := telemetry.Local(t.Context(), "wrong_stage", req.Manifest.RunID)
+	telemetry.RecordMeasurements(ctx)
+	telemetry.Start(ctx, "fixture")(nil)
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	got := CommitProvider(ctx, req)
+	if got.Err != nil || !ManifestCommitted(got) || got.Manifest.Outcome != "success" {
+		t.Fatalf("diagnostics blocked native completion: %+v", got)
+	}
+	path := manifests.ReviewResultPath(req.Manifest.Provider, req.Manifest.ReviewerKey(), req.Manifest.ProviderAttemptID)
+	key, err := artifacts.RunKey(req.Manifest.RunID, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := manifests.DecodeReviewResult(store.objects[key])
+	if err != nil || !bytes.Equal(result.NativeOutput, native) || result.Measurements.TaskUnavailable != "review_measurements_invalid" ||
+		result.Capture == nil || result.Capture.Metadata.Complete || result.Capture.Metadata.Gap != "review capture validation failed" {
+		t.Fatalf("invalid diagnostic fallback: %+v, err=%v", result, err)
+	}
+	for _, msg := range []string{"review_capture_incomplete", "review_measurements_incomplete"} {
+		timing := false
+		for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
+			var fields map[string]any
+			if json.Unmarshal(line, &fields) == nil && fields["level"] == "WARN" && fields["msg"] == msg {
+				timing = true
+			}
+		}
+		if !timing {
+			t.Errorf("missing WARN for %s", msg)
+		}
+	}
+}
+
+func TestReviewRetainsLocalCaptureWithECSTaskMeasurements(t *testing.T) {
+	req := contractCommit(reviewer.Codex, newMemStore())
+	result := manifests.ReviewResult{
+		Manifest: req.Manifest, Measurements: telemetry.UnstartedMeasurements(),
+		Capture: &reviewer.SealedEvidence{
+			Identity: agentoutput.Invocation{Local: req.Manifest.ProviderAttemptID},
+			Parts:    []agentoutput.PartInfo{},
+			Metadata: reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: "review",
+				Provider: req.Manifest.Provider, Model: req.Manifest.Model, Reasoning: req.Manifest.Reasoning, Gap: "local capture handoff is missing"},
+		},
+	}
+	result.Manifest.Outcome, result.Manifest.Classification = "failed", "native_failed"
+	result.Manifest.CompletedAt = result.Manifest.StartedAt
+	const task = "arn:aws:ecs:us-east-1:123456789012:task/cluster/task"
+	if err := json.Unmarshal([]byte(`{"task":{"version":"task-timing.v1","TaskARN":"`+task+`"},"task_unavailable":"","events":[]}`), &result.Measurements); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := manifests.EncodeReviewResult(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := manifests.DecodeReviewResult(raw)
+	if err != nil || loaded.Measurements.Task == nil || loaded.Measurements.Task.TaskARN != task ||
+		loaded.Capture == nil || loaded.Capture.Identity.Local != req.Manifest.ProviderAttemptID {
+		t.Fatalf("local capture or ECS host measurements lost: %+v, err=%v", loaded, err)
+	}
+	result.Capture.Identity = agentoutput.Invocation{ECS: "arn:aws:ecs:us-east-1:123456789012:task/cluster/another"}
+	if _, err := manifests.EncodeReviewResult(result); err == nil {
+		t.Fatal("mismatched ECS capture was accepted")
+	}
+	// The timing event is invalid independently of the authoritative ECS task.
+	result.Measurements.Events = []telemetry.Event{{Name: "invalid timing"}}
+	raw, err = result.EncodeCommit(t.Context())
+	if err != nil {
+		t.Fatalf("mismatched capture blocked commit: %v", err)
+	}
+	loaded, err = manifests.DecodeReviewResult(raw)
+	if err != nil || loaded.Capture == nil || loaded.Capture.Identity.ECS != task ||
+		loaded.Capture.Metadata.Gap != "review capture validation failed" || loaded.Measurements.TaskUnavailable != "review_measurements_invalid" {
+		t.Fatalf("mismatched capture fallback: %+v err=%v", loaded, err)
+	}
+}
+
+func TestReviewMeasurementOverflowPreservesValidCapture(t *testing.T) {
+	req := contractCommit(reviewer.Codex, newMemStore())
+	m := req.Manifest
+	m.Outcome, m.Classification, m.CompletedAt = "failed", "native_failed", m.StartedAt
+	id := agentoutput.Invocation{Local: m.ProviderAttemptID}
+	inventory := make([]agentoutput.PartInfo, 0, 1)
+	spool := agentoutput.NewSpool(id, func(p agentoutput.SealedPart) {
+		_, info, err := agentoutput.EncodeSealedPart(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inventory = append(inventory, info)
+	})
+	spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Data: bytes.Repeat([]byte{'x'}, agentoutput.SealBytes)})
+	final, retained, _ := spool.Finish()
+	finalBody, _, err := agentoutput.EncodeSealedPart(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := manifests.ReviewResult{
+		Manifest: m, Measurements: telemetry.UnstartedMeasurements(),
+		Capture: &reviewer.SealedEvidence{Identity: id, Parts: inventory, RetainedBytes: retained, FinalPart: finalBody,
+			Metadata: reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: "review",
+				Provider: m.Provider, Model: m.Model, Reasoning: m.Reasoning, Complete: true}},
+	}
+	result.Measurements.Events = []telemetry.Event{{Version: "stage-timing.v1", Stage: "review", Name: "fixture", Time: req.Started,
+		Resource: strings.Repeat("x", manifests.MaxExpandedReviewResultBytes)}}
+	raw, err := result.EncodeCommit(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := manifests.DecodeReviewResult(raw)
+	if err != nil || loaded.Measurements.TaskUnavailable != "review_diagnostic_encoding_failed" ||
+		loaded.Capture == nil || !loaded.Capture.Metadata.Complete || len(loaded.Capture.Parts) != 1 ||
+		loaded.Capture.Parts[0] != inventory[0] || !bytes.Equal(loaded.Capture.FinalPart, finalBody) {
+		t.Fatalf("measurement overflow lost valid capture inventory: %+v, err=%v", loaded.Manifest.ExecutionEvidence, err)
+	}
+}
+
+func TestReviewCaptureWithMalformedMeasurementTaskARN(t *testing.T) {
+	req := contractCommit(reviewer.Codex, newMemStore())
+	m := req.Manifest
+	m.Outcome, m.Classification, m.CompletedAt = "failed", "native_failed", m.StartedAt
+	const task = "arn:aws:ecs:us-east-1:123456789012:task/cluster/task"
+	for _, validCapture := range []bool{true, false} {
+		t.Run(map[bool]string{true: "keeps capture", false: "replacement links context task"}[validCapture], func(t *testing.T) {
+			capture := &reviewer.SealedEvidence{
+				Identity: agentoutput.Invocation{ECS: task}, Parts: []agentoutput.PartInfo{},
+				Metadata: reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: "review",
+					Provider: m.Provider, Model: m.Model, Reasoning: m.Reasoning, Complete: true},
+			}
+			tail := []byte("intact capture")
+			spool := agentoutput.NewSpool(capture.Identity, nil)
+			spool.Add(agentoutput.ScreenedRecord{Stream: "stderr", Data: tail})
+			final, _, _ := spool.Finish()
+			part, _, err := agentoutput.EncodeSealedPart(final)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if validCapture {
+				capture.FinalPart = part
+				capture.RetainedBytes = int64(len(tail))
+			} else {
+				capture.Identity = agentoutput.Invocation{ECS: "malformed"}
+			}
+			r := manifests.ReviewResult{Manifest: m, Capture: capture, Measurements: telemetry.Measurements{
+				Task: &telemetry.TaskTiming{Version: "task-timing.v1", TaskARN: "malformed"}, Events: []telemetry.Event{},
+			}}
+			raw, err := r.EncodeCommit(logctx.With(t.Context(), logctx.TaskARN, task))
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := manifests.DecodeReviewResult(raw)
+			if err != nil || loaded.Measurements.TaskUnavailable != "review_measurements_invalid" ||
+				loaded.Capture == nil || loaded.Capture.Identity.ECS != task {
+				t.Fatalf("measurement failure lost the ECS capture link: %+v, err=%v", loaded, err)
+			}
+			if validCapture && (!loaded.Capture.Metadata.Complete || !bytes.Equal(loaded.Capture.FinalPart, part)) {
+				t.Fatalf("valid capture was discarded: %+v", loaded.Capture.Metadata)
+			}
+			if !validCapture && (loaded.Capture.Metadata.Complete || loaded.Capture.Metadata.Gap == "") {
+				t.Fatalf("invalid capture lacks a gap: %+v", loaded.Capture.Metadata)
+			}
+		})
+	}
+}
+
+func TestReviewDiagnosticEncodingFailurePreservesReadableResult(t *testing.T) {
+	req := contractCommit(reviewer.Codex, newMemStore())
+	m := req.Manifest
+	native := []byte("Completed native review.\n")
+	size, sum := artifacts.HashBytes(native)
+	m.Outcome, m.Classification, m.CompletedAt = "success", "success", m.StartedAt
+	m.NativeOutput = &manifests.RetainedObject{SizeBytes: size, SHA256: sum}
+	for _, name := range []string{"oversized capture gap", "non-finite measurement", "oversized capture metadata"} {
+		t.Run(name, func(t *testing.T) {
+			c := &reviewer.SealedEvidence{
+				Identity: agentoutput.Invocation{Local: m.ProviderAttemptID}, Parts: []agentoutput.PartInfo{},
+				Metadata: reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: "review",
+					Provider: m.Provider, Model: m.Model, Reasoning: m.Reasoning, Gap: "fixture capture gap"},
+			}
+			r := manifests.ReviewResult{Manifest: m, NativeOutput: native, Capture: c, Measurements: telemetry.UnstartedMeasurements()}
+			switch name {
+			case "oversized capture gap":
+				c.Metadata.Gap = strings.Repeat("x", artifacts.MaxManifestBytes)
+			case "non-finite measurement":
+				r.Measurements.Resources.SampledSeconds = math.NaN()
+			case "oversized capture metadata":
+				c.Metadata.Gaps = []reviewer.EvidenceGap{{Reason: strings.Repeat("x", manifests.MaxExpandedReviewResultBytes)}}
+			}
+			raw, err := r.EncodeCommit(t.Context())
+			if err != nil {
+				t.Fatalf("unencodable diagnostics blocked commit: %v", err)
+			}
+			header, err := manifests.DecodeReviewManifest(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("committed manifest is unreadable: %v", err)
+			}
+			loaded, err := manifests.DecodeReviewResult(raw)
+			if err != nil || !bytes.Equal(loaded.NativeOutput, native) || header.ExecutionEvidence == nil ||
+				loaded.Capture == nil || loaded.Capture.Metadata.Complete || len(loaded.Capture.Metadata.Gap) > 128 {
+				t.Fatalf("output or gap lost: outcome=%s err=%v", loaded.Manifest.Outcome, err)
+			}
+			if name == "non-finite measurement" {
+				if loaded.Measurements.TaskUnavailable != "review_diagnostic_encoding_failed" || loaded.Capture.Metadata.Gap != "fixture capture gap" {
+					t.Fatal("invalid measurement did not degrade independently")
+				}
+			} else if loaded.Measurements.TaskUnavailable != "task_did_not_start" || loaded.Capture.Metadata.Gap != "review diagnostic encoding failed" ||
+				len(loaded.Capture.Metadata.Gaps) != 1 {
+				t.Fatal("oversized capture did not degrade independently")
 			}
 		})
 	}

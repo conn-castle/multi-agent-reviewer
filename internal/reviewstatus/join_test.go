@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -18,8 +20,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 // oneRecord decodes the production handler's JSON log lines and returns the
@@ -102,7 +104,7 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var instances []reviewrecord.JoinInstance
+			var instances []joinInstanceDiagnostic
 			if err := json.Unmarshal(raw, &instances); err != nil || len(instances) != len(tc.want) {
 				t.Fatalf("instances=%s err=%v", raw, err)
 			}
@@ -111,7 +113,9 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 				work := h.input.Providers[i]
 				if got.Reconciliation != want[0] || got.Normalization != want[1] || got.InvalidReason != want[2] ||
 					got.ReportError != want[3] || got.UnreconciledError != want[4] || got.ReviewerID != work.ReviewerKey() ||
-					got.Provider != work.Provider || got.AttemptID != work.ProviderAttemptID {
+					got.Provider != work.Provider || got.AttemptID != work.ProviderAttemptID ||
+					got.Manifest != artifacts.RunPrefix(runID)+"/"+manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID) ||
+					got.NormalizationManifest != artifacts.RunPrefix(runID)+"/"+manifests.NormalizationAttemptPath(work.ReviewerKey(), normID) {
 					t.Fatalf("instance %d=%+v", i, got)
 				}
 			}
@@ -263,5 +267,82 @@ func TestFourReviewerJoinLogBudget(t *testing.T) {
 			}
 			logbudgettest.Check(t, logbudget.Join, logs.Bytes())
 		})
+	}
+}
+
+func TestJoinRetainsInvalidReviewAndValidSibling(t *testing.T) {
+	h := newHarness(t)
+	first, second := h.input.Providers[0], h.input.Providers[1]
+	path := manifests.ReviewResultPath(first.Provider, first.ReviewerKey(), first.ProviderAttemptID)
+	h.objects[path] = []byte("invalid gzip")
+	h.provider(1, "success")
+	observation := JoinObservation{Decision: "passed", Results: []json.RawMessage{
+		json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
+		json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"recorded","extraction":"recorded"}`),
+	}}
+	logs := captureDebugLogs(t)
+	if err := h.r.logJoin(t.Context(), executionARN, h.input, observation); err != nil {
+		t.Fatal(err)
+	}
+	if record := oneRecord(t, logs, "review_join"); record["decision"] != "passed" || record["level"] != "WARN" {
+		t.Fatalf("decision changed: %v", record)
+	}
+	raw, err := json.Marshal(oneRecord(t, logs, "review_join_instances")["instances"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var instances []joinInstanceDiagnostic
+	if err := json.Unmarshal(raw, &instances); err != nil || len(instances) != 2 {
+		t.Fatalf("instances=%s err=%v", raw, err)
+	}
+	if instances[0].Reconciliation != "invalid" || instances[0].InvalidReason != "invalid_review_result" ||
+		instances[0].Manifest != "runs/"+runID+"/"+path || instances[1].Reconciliation != "recorded" ||
+		instances[1].Manifest != "runs/"+runID+"/"+manifests.ProviderAttemptPath(second.Provider, second.ProviderAttemptID) {
+		t.Fatalf("join outcomes changed: %s", raw)
+	}
+}
+
+func TestJoinEvidenceFailureRemainsVisible(t *testing.T) {
+	for _, decision := range []string{"passed", "blocked"} {
+		t.Run(decision, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			cause := artifacts.ServiceFailure(t.Context(), "S3", "GetObject", "join-key", &smithy.GenericAPIError{Code: "SlowDown", Message: "backend secret payload"})
+			h.r.ReadProviderManifest = func(context.Context, string, stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
+				return stage.LoadedProviderAttempt{}, cause
+			}
+			h.r.Evidence = nil
+			logs := captureDebugLogs(t)
+			observation := &JoinObservation{Decision: decision, Results: []json.RawMessage{
+				json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
+				json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"recorded","extraction":"recorded"}`),
+			}}
+			_, err := logctxtest.Invoke(t, t.Context(), logctx.Lambda(h.r.Report), Event{ExecutionARN: executionARN, Join: observation})
+			if reviewer.Classify(err) != reviewer.ArtifactTransfer || !errors.Is(err, cause) || strings.Contains(logs.String(), "backend secret payload") {
+				t.Fatalf("missing or unsafe read failure: %v %s", err, logs.String())
+			}
+			record := oneRecord(t, logs, "review_join")
+			failed := oneRecord(t, logs, "review_join_unretained")
+			instances := oneRecord(t, logs, "review_join_instances")["instances"].([]any)
+			wantLevel := map[string]string{"passed": "INFO", "blocked": "ERROR"}[decision]
+			if record["level"] != wantLevel || record["decision"] != decision || failed["reason"] != "review_result_unverified" ||
+				len(instances) != 2 || strings.Index(logs.String(), `"msg":"review_join"`) > strings.Index(logs.String(), `"msg":"review_join_unretained"`) {
+				t.Fatalf("join diagnostics missing or out of order: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestStatusRequiresManifestReader(t *testing.T) {
+	config := Reporter{Read: func(context.Context, string) ([]byte, error) {
+		t.Fatal("status tried the whole-object fallback")
+		return nil, nil
+	}}
+	if _, err := NewReporter(config); err == nil || !strings.Contains(err.Error(), "provider manifest reader is not configured") {
+		t.Fatalf("missing manifest reader construction error=%v", err)
+	}
+	// A literal Reporter must still fail before accessing any dependency.
+	if _, err := config.ReportResult(t.Context(), Event{}); err == nil || !strings.Contains(err.Error(), "provider manifest reader is not configured") {
+		t.Fatalf("missing manifest reader invocation error=%v", err)
 	}
 }

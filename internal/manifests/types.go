@@ -72,9 +72,9 @@ type InputIdentity struct {
 	RunManifestSizeBytes int64  `json:"run_manifest_size_bytes"`
 }
 
-// RetainedObject is a valid body stored next to an attempt manifest.
+// RetainedObject identifies the body. Inline bodies have no separate path.
 type RetainedObject struct {
-	Path      string `json:"path"`
+	Path      string `json:"path,omitempty"`
 	SizeBytes int64  `json:"size_bytes"`
 	SHA256    string `json:"sha256"`
 }

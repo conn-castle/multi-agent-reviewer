@@ -19,6 +19,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 )
 
 // fakeS3 is the SDK surface beneath the production artifacts.S3 store, so these
@@ -220,7 +221,7 @@ func TestHandleRawClassifiesUnsettledManifestRaces(t *testing.T) {
 			memory, event := fixture(t)
 			event.LaunchAttempt = maxLaunchTry
 			client := newFakeS3(memory.objects)
-			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID))
 			tc.setup(client, key)
 			r := Reconciler{Store: &artifacts.S3{Client: client}, ECR: fakeECR{notFound: true}}
 			logs := captureReconcileLogs(t)
@@ -254,7 +255,7 @@ func TestHandleRawFailuresRemainErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, event := fixture(t)
-			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID))
 			store.getErr[key] = tc.err
 			logs := captureReconcileLogs(t)
 			if _, err := invokeLambda(context.Background(), Reconciler{Store: store, ECR: fakeECR{}}, event); err == nil {
@@ -325,7 +326,7 @@ func TestHandleRawClassifiesLaunchEvidenceRaces(t *testing.T) {
 	if _, err := (Reconciler{Store: seed, ECR: fakeECR{}}).Handle(context.Background(), seedEvent); err != nil {
 		t.Fatal(err)
 	}
-	evidenceKey, _ := artifacts.RunKey(seedEvent.RunID, "providers/antigravity/review/"+seedEvent.ProviderAttemptID+"/evidence/launch/0.json")
+	evidenceKey, _ := artifacts.RunKey(seedEvent.RunID, "review/antigravity/antigravity/"+seedEvent.ProviderAttemptID+"/evidence/launch/0.json")
 	var evidence map[string]any
 	if err := json.Unmarshal(seed.objects[evidenceKey], &evidence); err != nil {
 		t.Fatal(err)
@@ -376,7 +377,7 @@ func TestHandleRawRejectsOversizedRequest(t *testing.T) {
 func TestServiceFailureRecordsCarryReconciliationCorrelation(t *testing.T) {
 	memory, event := fixture(t)
 	client := newFakeS3(memory.objects)
-	evidenceKey, _ := artifacts.RunKey(event.RunID, "providers/antigravity/review/"+event.ProviderAttemptID+"/evidence/launch/0.json")
+	evidenceKey, _ := artifacts.RunKey(event.RunID, "review/antigravity/antigravity/"+event.ProviderAttemptID+"/evidence/launch/0.json")
 	client.putErr[evidenceKey] = testAPIError{code: "AccessDenied", status: 403}
 	logs := captureReconcileLogs(t)
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-7"})

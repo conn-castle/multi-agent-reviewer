@@ -66,10 +66,7 @@ func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) 
 	if err != nil || out.Status != StatusRecorded {
 		t.Fatal(out, err)
 	}
-	var provider manifests.ProviderAttempt
-	if err = json.Unmarshal(store.objects["runs/"+run+"/providers/codex/review/"+attempt+"/manifest.json"], &provider); err != nil {
-		t.Fatal(err)
-	}
+	provider := storedReviewResult(t, store, run, "codex", attempt).Manifest
 	if provider.Model != "review-model" || provider.Reasoning != "high" {
 		t.Fatal(provider)
 	}

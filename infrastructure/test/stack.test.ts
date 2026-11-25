@@ -1474,6 +1474,8 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/providers/*/review/*/manifest.json",
       "runs/*/providers/*/review/*/native-output",
       "runs/*/providers/*/review/*/evidence/launch/*.json",
+      "runs/*/review/*/*/*/result.json.gz",
+      "runs/*/review/*/*/*/evidence/launch/*.json",
       "runs/*/extraction/*/*/manifest.json",
       "runs/*/extraction/*/*/instruction",
       "runs/*/extraction/*/*/extraction-output",
@@ -3553,6 +3555,8 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
     "runs/*/providers/*/review/*/evidence/launch/*.json",
     "runs/*/providers/*/review/*/manifest.json",
     "runs/*/providers/*/review/*/native-output",
+    "runs/*/review/*/*/*/result.json.gz",
+    "runs/*/review/*/*/*/evidence/launch/*.json",
   ];
   const extraction = [
     "runs/*/extraction/*/*/call-log",
@@ -3837,15 +3841,16 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
       .map((resource: string) => resource.slice(resource.indexOf("runs/")))
       .sort(),
   ).toEqual([
-    "runs/*/providers/*/review/*/evidence/launch/*.json",
-    "runs/*/providers/*/review/*/evidence/reconciliation-failures/*.json",
-    "runs/*/providers/*/review/*/manifest.json",
+    "runs/*/review/*/*/*/evidence/launch/*.json",
+    "runs/*/review/*/*/*/evidence/reconciliation-failures/*.json",
+    "runs/*/review/*/*/*/result.json.gz",
   ]);
   expect(listStatements[0].Condition).toEqual({
     StringLike: {
       "s3:prefix": [
         "runs/*/providers/*/review/*/manifest.json",
-        "runs/*/providers/*/review/*/evidence/launch/*.json",
+        "runs/*/review/*/*/*/result.json.gz",
+        "runs/*/review/*/*/*/evidence/launch/*.json",
       ],
     },
   });
@@ -4250,6 +4255,8 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     "runs/*/providers/*/review/*/manifest.json",
     "runs/*/providers/*/review/*/native-output",
     "runs/*/providers/*/review/*/evidence/launch/*.json",
+    "runs/*/review/*/*/*/result.json.gz",
+    "runs/*/review/*/*/*/evidence/launch/*.json",
   ];
   const extractionOwn = [
     "manifest.json",
@@ -4278,6 +4285,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   ].sort();
   const finalizeProbes = [
     "runs/*/providers/*/review/*/manifest.json",
+    "runs/*/review/*/*/*/result.json.gz",
     "runs/*/normalization/*/manifest.json",
   ].sort();
   const byText = (lists: string[][]) =>
@@ -4322,10 +4330,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         ["runs/*/normalization/*/timing/*"],
       ],
     ],
-    [
-      /^FixtureReviewTask/,
-      [[...native].sort(), ["runs/*/providers/*/review/*/timing/*"]],
-    ],
+    [/^FixtureReviewTask/, [[...native].sort()]],
     ...["codex", "claude", "antigravity", "grok", "muse"].map(
       (provider): [RegExp, string[][]] => [
         new RegExp(
@@ -4333,9 +4338,12 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         ),
         [
           native
-            .map((p) => p.replace("providers/*/", `providers/${provider}/`))
+            .map((p) =>
+              p
+                .replace("runs/*/providers/*/", `runs/*/providers/${provider}/`)
+                .replace("runs/*/review/*/", `runs/*/review/${provider}/`),
+            )
             .sort(),
-          [`runs/*/providers/${provider}/review/*/timing/*`],
         ],
       ],
     ),
@@ -4440,7 +4448,24 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
           `${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`,
         )
       ) {
-        expect(puts).toContain(`providers/${provider}/review/`);
+        expect(objectPatterns(statements, "s3:PutObject")).toEqual([
+          `runs/*/review/${provider}/*/*/output/*.gz`,
+          `runs/*/review/${provider}/*/*/result.json.gz`,
+        ]);
+        const scopedReviewReads = [
+          `runs/*/review/${provider}/*/*/evidence/launch/*.json`,
+          `runs/*/review/${provider}/*/*/result.json.gz`,
+        ];
+        expect(
+          objectPatterns(statements, "s3:GetObject").filter((path) =>
+            path.startsWith("runs/*/review/"),
+          ),
+        ).toEqual(scopedReviewReads);
+        expect(
+          listPrefixes(statements)
+            .flat()
+            .filter((path) => path.startsWith("runs/*/review/")),
+        ).toEqual(scopedReviewReads);
         expect(puts).not.toContain("normalization/");
         expect(reads).toContain("run-manifest.json");
         expect(reads).toContain("checkout.tar.gz");
@@ -4460,7 +4485,9 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(reads).not.toContain("context/");
     }
     if (id.startsWith("FixtureReviewTask")) {
-      expect(puts).toContain("providers/*/review/");
+      expect(objectPatterns(statements, "s3:PutObject")).toEqual([
+        "runs/*/review/*/*/*/result.json.gz",
+      ]);
       expect(reads).toContain("run-manifest.json");
       expect(reads).toContain("checkout.tar.gz");
       expect(reads).not.toContain("diff.patch");
@@ -4513,6 +4540,8 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     "provider_manifest",
     "native_output",
     "provider_launch_evidence",
+    "review_result",
+    "review_launch_evidence",
   ];
   const extraction = [
     "extraction_manifest",
@@ -4535,12 +4564,13 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "stored_input",
         "recovery_input",
         "provider_manifest",
+        "review_result",
         "normalization_manifest",
         "normalization_output",
         "normalization_call_log",
         "deployment",
       ],
-      probes: ["provider_manifest"],
+      probes: ["provider_manifest", "review_result"],
     },
     PrepareLambda: {
       reads: [
@@ -4607,20 +4637,22 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "deployment",
         "recovery_input",
         "provider_manifest",
+        "review_result",
         "normalization_manifest",
         "publish_result",
       ],
-      probes: ["provider_manifest", "normalization_manifest"],
+      probes: ["provider_manifest", "review_result", "normalization_manifest"],
     },
     FixtureFinalizeTask: {
       reads: [
         "run_manifest",
         "stored_input",
         "provider_manifest",
+        "review_result",
         "normalization_manifest",
         "publish_result",
       ],
-      probes: ["provider_manifest", "normalization_manifest"],
+      probes: ["provider_manifest", "review_result", "normalization_manifest"],
     },
     ReviewStatus: {
       reads: [
@@ -4654,8 +4686,14 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       probes: [...native, ...extraction],
     },
     LaunchReconciliation: {
-      reads: ["run_manifest", "provider_manifest", "provider_launch_evidence"],
-      probes: ["provider_manifest", "provider_launch_evidence"],
+      reads: [
+        "run_manifest",
+        "provider_manifest",
+        "provider_launch_evidence",
+        "review_result",
+        "review_launch_evidence",
+      ],
+      probes: ["provider_manifest", "review_result", "review_launch_evidence"],
     },
     ReviewAdmission: {
       reads: ["admission", "head", "preparation", "stored_input", "deployment"],
@@ -4705,10 +4743,9 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
     const own = native.map((key) => {
       const name = `${provider}_${key}`;
-      keys[name] = keys[key].replace(
-        "providers/codex/",
-        `providers/${provider}/`,
-      );
+      keys[name] = keys[key]
+        .replace("/providers/codex/", `/providers/${provider}/`)
+        .replace("/review/codex/codex/", `/review/${provider}/fast-reviewer/`);
       return name;
     });
     const role =
@@ -4722,10 +4759,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   roles.ReviewStatus.probes.push("queue_claim", "queue_result", "stop_report");
   const timingRoles: Array<[RegExp, string]> = [
     [/^(PrepareTask|PrepareLambda)$/, "preparation_timing"],
-    [
-      /^(?:Fixture|Codex|Claude|Antigravity|Grok|Muse)ReviewTask$/,
-      "provider_timing",
-    ],
     [
       /^(?:Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask$/,
       "extraction_timing",

@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 )
 
 func TestNativeRunnerPreservesRunResultWhenCleanupFails(t *testing.T) {
@@ -170,8 +172,12 @@ func TestNativeRunnerAppliesCredentialAndClosedEnvironment(t *testing.T) {
 func TestNativeRunnerTreatsWaitDelayAsSuccess(t *testing.T) {
 	bin := buildFakeCLI(t)
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	var evidence SealedEvidence
 	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{
 		Path: bin,
+		Evidence: &EvidenceConfig{Directory: t.TempDir(), Sealed: &SealedCaptureConfig{
+			Identity: agentoutput.Invocation{Local: "localinvocation1"}, Result: &evidence,
+		}},
 		ExtraEnv: []EnvAssignment{
 			{Name: "REVIEW_FAKE_BEHAVIOR", Value: "exit-holding-stdout"},
 			{Name: "REVIEW_FAKE_CHILD_PID", Value: pidFile},
@@ -190,6 +196,9 @@ func TestNativeRunnerTreatsWaitDelayAsSuccess(t *testing.T) {
 	}()
 	if err != nil {
 		t.Fatalf("wait delay classified as failure: %v", err)
+	}
+	if evidence.Metadata.Complete || evidence.Metadata.Gap != "native output pipe did not drain before its wait deadline" {
+		t.Fatalf("pipe wait cut off capture without a gap: %+v", evidence.Metadata)
 	}
 	if !strings.Contains(string(result.Stdout), "native review") {
 		t.Fatalf("stdout=%q", result.Stdout)

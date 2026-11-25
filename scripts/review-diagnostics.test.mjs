@@ -1401,3 +1401,240 @@ test('execution ends require a manifest or a matching downloaded run path',()=>{
   put(downloaded,'execution-end/0-1.json',{...body(run),redrive_count:0});
   assert.deepEqual(inspectRun(downloaded).execution_ends.map(e=>e.attempt),[0]);
 });
+
+test('Review result projects historical facts and discovers an orphaned full part',()=>{
+  const run='abcdefghijklmnop', reviewer='codex';
+  const oldDir='providers/codex/review/'+attempt, nextDir='review/codex/codex/'+attempt;
+  const old=fixture().root, next=fixture().root;
+  const hash=body=>createHash('sha256').update(body).digest('hex');
+  const time='2026-11-24T10:00:00Z';
+  const body=Buffer.from('Exact UTF-8 native text café.\n');
+  const chunk=Buffer.from('safe captured stdout\n');
+  const capt={version:'execution-evidence.v1',provider:reviewer,operation:'review',complete:true,
+    requested_model:'test-model',requested_reasoning:'high',native_version:'codex-test',
+    started:time,finished:time,native_outcome:'success',exit_code:0};
+  const m={schema_version:'provider-attempt-manifest.v3',run_id:run,provider:reviewer,
+    provider_attempt_id:attempt,model:'test-model',reasoning:'high',started_at:time,
+    completed_at:time,elapsed_ms:0,outcome:'success',classification:'success',
+    native_output:{path:'native-output',size_bytes:body.length,sha256:hash(body)}};
+  const legacyIndex=Buffer.from(JSON.stringify({...capt,chunks:[{key:'000001-stdout',stream:'stdout',
+    invocation:1,bytes:chunk.length,sha256:hash(chunk)}]}));
+  put(old,oldDir+'/native-output',body);
+  put(old,oldDir+'/evidence/native/000001-stdout',chunk);
+  put(old,oldDir+'/evidence/native/index.json',legacyIndex);
+  put(old,oldDir+'/manifest.json',{...m,execution_evidence:{path:oldDir+'/evidence/native/index.json',
+    complete:true,size_bytes:legacyIndex.length,sha256:hash(legacyIndex)}});
+  const identity={local_invocation_id:'localinvocation1'};
+  const part=(sequence,data)=>gzipSync(JSON.stringify({schema_version:'agent-output-part.v2',
+    identity,sequence,records:[{sequence:1,stream:'stdout',invocation:1,data:data.toString('base64')}]}));
+  const resultPath=nextDir+'/result.json.gz';
+  put(next,resultPath,gzipSync(JSON.stringify({schema_version:'review-result.v1',
+    manifest:{...m,native_output:{size_bytes:body.length,sha256:hash(body)},
+      execution_evidence:{path:resultPath,complete:true}},
+    measurements:{events:[],task_unavailable:'metadata_endpoint_unavailable'},
+    native_output:body.toString('base64'),
+    capture:{metadata:capt,identity,parts:[],final_part:part(1,chunk).toString('base64'),
+      retained_bytes:chunk.length,ceiling_discarded_bytes:0}})));
+  const facts=report=>({
+    attempts:report.attempts.map(({path,...facts})=>facts),
+    captures:report.captures.map(({path,ceiling_discarded_bytes,...facts})=>facts),
+  });
+  assert.deepEqual(facts(inspectRun(next)),facts(inspectRun(old)));
+  put(next,oldDir+'/manifest.json',m);
+  const conflicted=inspectRun(next);
+  assert.equal(conflicted.attempts.length,0);
+  assert.ok(conflicted.gaps.some(g=>g.reason==='Both review result layouts exist'));
+  rmSync(join(next,oldDir,'manifest.json'));
+  rmSync(join(next,resultPath));
+  put(next,nextDir+'/output/000001.gz',part(1,Buffer.alloc(4*1024*1024,0x41)));
+  const killed=inspectRun(next);
+  assert.deepEqual(killed.attempts,[]);
+  assert.equal(killed.captures[0].screened_bytes,4*1024*1024);
+  assert.equal(killed.captures[0].local_invocation,'localinvocation1');
+  assert.ok(killed.gaps.some(g=>g.reason==='sealed capture part has no committed result inventory'));
+});
+
+test('failed local Review result reports a missing handoff with an empty part inventory',()=>{
+  const {root}=fixture(), path='review/codex/codex/'+attempt+'/result.json.gz';
+  const gap='local capture handoff is missing', time='2026-11-24T10:00:00Z';
+  put(root,path,gzipSync(JSON.stringify({schema_version:'review-result.v1',
+    manifest:{schema_version:'provider-attempt-manifest.v3',run_id:'abcdefghijklmnop',provider:'codex',provider_attempt_id:attempt,
+      model:'test-model',reasoning:'high',started_at:time,completed_at:time,elapsed_ms:0,outcome:'failed',classification:'launch_failed',
+      execution_evidence:{path,complete:false,gap}},
+    measurements:{events:[],task_unavailable:'metadata_endpoint_unavailable'},
+    native_output:null,
+    capture:{metadata:{version:'execution-evidence.v1',provider:'codex',operation:'review',requested_model:'test-model',
+      requested_reasoning:'high',complete:false,gap,gaps:[{reason:gap}]},
+      identity:{local_invocation_id:'localinvocation1'},parts:[],retained_bytes:0,ceiling_discarded_bytes:0,final_part:null}})));
+  const report=inspectRun(root);
+  assert.deepEqual(report.attempts.map(a=>[a.path,a.outcome,a.classification]),[[path,'failed','launch_failed']]);
+  assert.deepEqual(report.captures.map(c=>[c.path,c.complete,c.integrity]),[[path,false,'verified']]);
+  assert.ok(report.gaps.some(g=>g.path===path && g.reason===gap));
+});
+
+test('offline Review retains the native outcome when a linked full part is absent or corrupt',()=>{
+  const {root}=fixture(), dir='review/codex/codex/'+attempt, path=dir+'/result.json.gz';
+  const key=dir+'/output/000001.gz', time='2026-11-24T10:00:00Z', native=Buffer.from('A completed native review.\n');
+  const identity={local_invocation_id:'localinvocation1'};
+  const part=gzipSync(JSON.stringify({schema_version:'agent-output-part.v2',identity,sequence:1,
+    records:[{sequence:1,stream:'stdout',data:Buffer.alloc(4*1024*1024,0x41).toString('base64')}]}));
+  const final=gzipSync(JSON.stringify({schema_version:'agent-output-part.v2',identity,sequence:2,records:[]}));
+  const hash=body=>createHash('sha256').update(body).digest('hex');
+  put(root,path,gzipSync(JSON.stringify({schema_version:'review-result.v1',
+    manifest:{schema_version:'provider-attempt-manifest.v3',run_id:'abcdefghijklmnop',provider:'codex',provider_attempt_id:attempt,
+      model:'test-model',reasoning:'high',started_at:time,completed_at:time,elapsed_ms:0,outcome:'success',classification:'success',
+      native_output:{size_bytes:native.length,sha256:hash(native)},execution_evidence:{path,complete:true}},
+    measurements:{events:[],task_unavailable:'metadata_endpoint_unavailable'},
+    native_output:native.toString('base64'),
+    capture:{metadata:{version:'execution-evidence.v1',provider:'codex',operation:'review',requested_model:'test-model',
+      requested_reasoning:'high',complete:true},identity,
+      parts:[{sequence:1,screened_bytes:4*1024*1024,size_bytes:part.length,sha256:hash(part)}],
+      retained_bytes:4*1024*1024,ceiling_discarded_bytes:0,final_part:final.toString('base64')}})));
+  const verify=(reason)=>{
+    const report=inspectRun(root);
+    assert.deepEqual(report.attempts.map(a=>[a.path,a.outcome,a.classification]),[[path,'success','success']]);
+    assert.deepEqual(report.captures.filter(c=>c.path===path).map(c=>[c.complete,c.integrity]),[[false,'not_verified']]);
+    assert.deepEqual(report.gaps.filter(g=>g.path===key),[{path:key,reason}]);
+    assert.ok(!report.captures.some(c=>c.path===key));
+  };
+  verify('sealed capture part is missing');
+  put(root,key,gzipSync(JSON.stringify({schema_version:'agent-output-part.v2',identity,sequence:1,
+    records:[{sequence:1,stream:'stdout',data:Buffer.alloc(4*1024*1024,0x42).toString('base64')}]})));
+  verify('Evidence size/hash mismatch');
+});
+
+function reviewCaptureFixture(provider='codex') {
+  const {root}=fixture(), dir='review/'+provider+'/'+provider+'/'+attempt, path=dir+'/result.json.gz';
+  const time='2026-11-24T10:00:00Z', native=Buffer.from('A completed native review.\n');
+  const identity={local_invocation_id:'localinvocation1'};
+  const hash=body=>createHash('sha256').update(body).digest('hex');
+  const encodedPart=(sequence,records)=>gzipSync(JSON.stringify({schema_version:'agent-output-part.v2',identity,sequence,
+    records:records.map(r=>({...r,data:r.data.toString('base64')}))}));
+  const capture={metadata:{version:'execution-evidence.v1',provider,operation:'review',requested_model:'test-model',
+    requested_reasoning:'high',complete:true},identity,parts:[],retained_bytes:0,ceiling_discarded_bytes:0};
+  const result={schema_version:'review-result.v1',
+    manifest:{schema_version:'provider-attempt-manifest.v3',run_id:'abcdefghijklmnop',provider,provider_attempt_id:attempt,
+      model:'test-model',reasoning:'high',started_at:time,completed_at:time,elapsed_ms:0,outcome:'success',classification:'success',
+      native_output:{size_bytes:native.length,sha256:hash(native)},execution_evidence:{path,complete:true}},
+    measurements:{events:[],task_unavailable:'metadata_endpoint_unavailable'},native_output:native.toString('base64'),capture};
+  return {root,dir,path,result,capture,encodedPart,hash,
+    write:()=>put(root,path,gzipSync(JSON.stringify(result)))};
+}
+
+test('offline Review resumes process sampling at a newline after a missing part',()=>{
+  const {root,dir,path,result,capture,encodedPart,hash,write}=reviewCaptureFixture();
+  const first=Buffer.from('{"event":"sample"}\n{"event":');
+  const last=Buffer.from('invalid suffix}\n{"event":"sample"}\n');
+  const size=4*1024*1024;
+  const p=encodedPart(1,[{sequence:1,stream:'stdout',data:Buffer.alloc(size-first.length,0x41)},
+    {sequence:2,stream:'process',invocation:1,data:first}]);
+  put(root,dir+'/output/000001.gz',p);
+  capture.parts=[{sequence:1,screened_bytes:size,size_bytes:p.length,sha256:hash(p)},
+    {sequence:2,screened_bytes:size,size_bytes:1,sha256:hash(Buffer.alloc(1))}];
+  capture.final_part=encodedPart(3,[{sequence:4,stream:'process',invocation:1,continued:true,data:last}]).toString('base64');
+  capture.retained_bytes=2*size+last.length;
+  write();
+
+  const report=inspectRun(root);
+  const retained=report.captures.find(c=>c.path===path);
+  assert.equal(retained.process_diagnostics.samples,2);
+  assert.equal(retained.complete,false);
+  assert.equal(retained.integrity,'not_verified');
+  assert.deepEqual(report.gaps.filter(g=>g.path===dir+'/output/000002.gz'),
+    [{path:dir+'/output/000002.gz',reason:'sealed capture part is missing'}]);
+
+  // A producer can also record the gap by omitting the lost part from its
+  // inventory and placing the terminal part later in the sequence.
+  result.manifest.execution_evidence.complete=capture.metadata.complete=false;
+  result.manifest.execution_evidence.gap=capture.metadata.gap='sealed capture part storage failed';
+  capture.parts.pop();
+  capture.retained_bytes=size+last.length;
+  write();
+  const incomplete=inspectRun(root).captures.find(c=>c.path===path);
+  assert.equal(incomplete.process_diagnostics.samples,2);
+  assert.equal(incomplete.complete,false);
+
+  // The first post-gap record can also start at a known record boundary.
+  const intact=Buffer.from('{"event":"sample"}\n');
+  for(const missing of [true,false]) {
+    capture.final_part=encodedPart(3,[{sequence:4,stream:'process',invocation:1,data:intact}]).toString('base64');
+    if(missing) capture.parts.push({sequence:2,screened_bytes:size,size_bytes:1,sha256:hash(Buffer.alloc(1))});
+    capture.retained_bytes=capture.parts.length*size+intact.length;
+    write();
+    const intactCapture=inspectRun(root).captures.find(c=>c.path===path);
+    assert.equal(intactCapture.process_diagnostics.samples,2);
+    if(missing) capture.parts.pop();
+  }
+});
+
+test('offline Review marks invalid final parts incomplete and names validation failures',()=>{
+  const {root,path,result,capture,encodedPart,write}=reviewCaptureFixture();
+  for(const [part,size,reason] of [
+    [Buffer.from('not gzip').toString('base64'),0,'Invalid final capture part'],
+    [encodedPart(1,[]).toString('base64'),1,'Invalid sealed capture size'],
+  ]) {
+    capture.final_part=part;
+    capture.retained_bytes=size;
+    write();
+    const report=inspectRun(root);
+    assert.deepEqual(report.attempts.map(a=>a.outcome),['success']);
+    assert.deepEqual(report.captures.map(c=>[c.complete,c.integrity]),[[false,'not_verified']]);
+    assert.ok(report.gaps.some(g=>g.path===path && g.reason===reason));
+  }
+  result.measurements={events:null};
+  write();
+  const report=inspectRun(root);
+  assert.deepEqual(report.attempts.map(a=>a.outcome),['success']);
+  assert.ok(report.gaps.some(g=>g.path===path && g.reason==='Review result measurements invalid'));
+});
+
+test('offline Review withholds certified usage when the final capture part fails',()=>{
+  for(const provider of ['codex','muse']) {
+    const {root,path,capture,encodedPart,write}=reviewCaptureFixture(provider);
+    const observed={input_tokens:10,cached_input_tokens:2,cache_write_input_tokens:0,
+      output_tokens:5,reasoning_output_tokens:0,total_tokens:15};
+    capture.metadata[provider+'_review_usage']={status:'complete',request_count:1,observed,total:observed};
+    if(provider==='muse') capture.metadata.muse_review_usage.models=[{model:'test-model',request_count:1,observed}];
+    capture.final_part=encodedPart(1,[]).toString('base64');
+    write();
+    assert.deepEqual(inspectRun(root).captures[0][provider+'_review_usage'].total,observed);
+    for(const final of [null,Buffer.from('invalid gzip').toString('base64')]) {
+      capture.final_part=final;
+      write();
+      const report=inspectRun(root);
+      const evidence=report.captures.find(c=>c.path===path);
+      assert.deepEqual(report.attempts.map(a=>a.outcome),['success']);
+      assert.equal(evidence.integrity,'not_verified');
+      assert.equal(evidence.complete,false);
+      assert.equal(evidence[provider+'_review_usage'].status,'partial');
+      assert.equal(evidence[provider+'_review_usage'].total,undefined);
+      assert.deepEqual(evidence[provider+'_review_usage'].observed,observed);
+    }
+  }
+});
+
+test('offline Review keeps intact samples when an incomplete capture ends mid-line',()=>{
+  const {root,dir,path,result,capture,encodedPart,hash,write}=reviewCaptureFixture();
+  const size=4*1024*1024, gap='capture interrupted';
+  result.manifest.execution_evidence={path,complete:false,gap};
+  Object.assign(capture.metadata,{complete:false,gap});
+  const intact=Buffer.from('{"event":"sample"}\n'), fragment=Buffer.from('{"event":');
+  for(const embedded of [false,true]) {
+    const full=encodedPart(1,[{sequence:1,stream:'stderr',data:Buffer.alloc(size-intact.length-(embedded?0:fragment.length),0x41)},
+      {sequence:2,stream:'process',invocation:1,data:intact},
+      ...(!embedded?[{sequence:3,stream:'process',invocation:1,data:fragment,continues:true}]:[])]);
+    put(root,dir+'/output/000001.gz',full);
+    capture.parts=[{sequence:1,screened_bytes:size,size_bytes:full.length,sha256:hash(full)}];
+    capture.final_part=embedded ? encodedPart(2,[{sequence:3,stream:'process',invocation:1,data:fragment}]).toString('base64') : null;
+    capture.retained_bytes=size+(embedded?fragment.length:0);
+    write();
+    const report=inspectRun(root);
+    assert.deepEqual(report.attempts.map(a=>a.outcome),['success']);
+    const evidence=report.captures.find(c=>c.path===path);
+    assert.equal(evidence.integrity,'verified');
+    assert.equal(evidence.complete,false);
+    assert.equal(evidence.process_diagnostics.samples,1);
+    assert.ok(report.gaps.some(g=>g.path===path && g.reason===gap));
+    assert.ok(!report.gaps.some(g=>g.path===path && g.reason==='evidence JSON invalid'));
+  }
+});

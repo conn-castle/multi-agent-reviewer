@@ -255,6 +255,15 @@ type exactFailureStore struct {
 func (s *exactFailureStore) GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error) {
 	return 0, "", s.err
 }
+func (s *exactFailureStore) ExactObjectExists(ctx context.Context, bucket, key string) (bool, error) {
+	if strings.Contains(key, "/providers/") {
+		if artifacts.IsNotFound(s.err) {
+			return false, nil
+		}
+		return false, s.err
+	}
+	return s.memStore.ExactObjectExists(ctx, bucket, key)
+}
 
 type existingObjectStore struct{ memStore }
 
@@ -436,7 +445,7 @@ func TestConsolidatePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testi
 		store artifacts.Store
 		want  string
 	}{
-		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "NoSuchKey", status: 404})}, want: "code=NoSuchKey http_status=404 request_id=request-456"},
+		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "NoSuchKey", status: 404})}, want: "provider completion manifest is missing"},
 		{name: "denied", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "AccessDenied", status: 403})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
 		{name: "corrupt", store: func() artifacts.Store {
 			s := &memStore{objects: map[string][]byte{}}

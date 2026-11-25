@@ -421,6 +421,27 @@ func TestGetExactAcceptsManifestSizedObject(t *testing.T) {
 	}
 }
 
+func TestReadExactReturnsIdentityAfterConsumerStops(t *testing.T) {
+	const key = "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
+	body := append([]byte("header"), bytes.Repeat([]byte("tail"), MaxManifestBytes)...)
+	fake := &memoryS3{t: t, objects: map[string][]byte{key: body}}
+	store := &S3{Client: fake}
+	readHeader := func(r io.Reader) {
+		read := make([]byte, len("header"))
+		if _, err := io.ReadFull(r, read); err != nil || string(read) != "header" {
+			t.Errorf("prefix %q: %v", read, err)
+		}
+	}
+	wantSize, wantSum := HashBytes(body)
+	size, sum, err := ReadExact(t.Context(), store, "mar-dev-bucket", key, wantSize, readHeader)
+	if err != nil || size != wantSize || sum != wantSum {
+		t.Fatalf("compressed object identity = %d %s, error = %v", size, sum, err)
+	}
+	if _, _, err := ReadExact(t.Context(), store, "mar-dev-bucket", key, wantSize-1, readHeader); !errors.Is(err, ErrSizeLimit) {
+		t.Fatalf("oversized tail: %v", err)
+	}
+}
+
 func TestExactObjectExistsUsesOneExactPrefixResult(t *testing.T) {
 	key := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
 	fake := &memoryS3{t: t, objects: map[string][]byte{key + ".old": []byte("stale")}}

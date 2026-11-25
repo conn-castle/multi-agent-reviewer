@@ -613,7 +613,8 @@ func TestStageRolesNeedOnlyTheirDeclaredObjects(t *testing.T) {
 	providerObject := func(key string) bool {
 		ok, _ := path.Match(runKey("providers/*/review/*/manifest.json"), key)
 		native, _ := path.Match(runKey("providers/*/review/*/native-output"), key)
-		return ok || native
+		result, _ := path.Match(runKey("review/*/*/*/result.json.gz"), key)
+		return ok || native || result
 	}
 	normalizationRead := func(key string) bool { return key == runKey("run-manifest.json") || providerObject(key) }
 	store := newMemStore()

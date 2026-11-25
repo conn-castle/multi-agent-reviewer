@@ -94,35 +94,29 @@ successful native text and requires predecessor termination proof. See
 
 ## Retention and security
 
-Hosted immutable chunks live below each provider attempt's `evidence/native/`
-or each Normalize and Consolidate attempt's `evidence/`. Local Docker writes them to
-a mounted output directory and the trusted host mirrors accepted chunks to S3;
-cloud credentials never enter that native container. Standalone review/
-normalization commands retain evidence beside their output.
+Each Review attempt conditionally creates one immutable
+`runs/<run_id>/review/<provider>/<reviewer>/<attempt>/result.json.gz`.
+The gzip JSON fields are ordered `schema_version`, `manifest`, `measurements`,
+`native_output`, and `capture`. Status readers decode through the manifest
+and hash the compressed object. The manifest binds the inline native text
+by byte count and SHA-256. A failed attempt records its classification
+and any applicable discard identity. The launch reconciler can create the
+same failed result after proving the task never started. Its launch and
+reconciliation-failure records stay under the attempt’s `evidence/` folder.
 
-The local host mirror admits Muse `muse-trace-N` and `muse-session-N` chunks,
-as well as normalization `finding-artifact` and consolidation `group-artifact` chunks.
-It verifies immutable bytes and screening before upload; the offline reader
-accepts the same surfaces and verifies index references and hashes.
+Review readers check for both canonical commit objects. Historical attempts
+use `providers/<provider>/review/<attempt>/manifest.json` and its separately
+verified native body and capture. An attempt with both commits, an invalid
+commit, or a required commit that is absent fails verification. Existing
+objects remain at their original keys. The index and diagnostics accept both
+layouts. For new reviews, Normalize and Consolidate source links name the
+Review result key. The source link size and SHA-256 identify its embedded
+native bytes.
 
-The terminal `index.json` records requested model/effort, pinned CLI version,
-operation/timestamps, exit/signal, native outcome, ordered chunk hashes/sizes,
-redactions, and completeness. Missing indexes are incomplete captures. Model
-selection may remain `unresolved` when failure happened before settings were
-consumed; use the verified run manifest for the intended reviewer label/selection,
-not a guessed default. Claude review intensity is separate from reasoning.
-
-Completion manifests bind the index/call log and native output. Every referenced
-object must be verified, including local-to-S3 mirrors. Historical formats remain
-readable under their original contracts. See [schemas](../schemas/) and
-[evidence capture](../internal/reviewer/evidence.go).
-
-Safe records flush periodically or by size. Abrupt task/host loss can lose bytes
-since the last flush; already committed chunks survive without a terminal index.
-Queue exhaustion, oversize/unprocessable records, redaction failure, upload/drain
-failure, and final-index loss are explicit gaps. Capture loss does not replace
-the underlying provider failure classification. Collector bounds are in source,
-not assumptions that missing data equals zero activity.
+Normalize and Consolidate still write screened pieces and a terminal
+`index.json` per capture. The index records the requested selection,
+native version, ordered chunks, usage and gaps. Use the run manifest for the
+intended selection when a failure happens before settings are resolved.
 
 MAR redacts known invocation credentials, high-confidence credential fields/
 token forms, and private-key blocks before durable writes, including split
@@ -134,11 +128,34 @@ no automatic artifact expiration/deletion policy.
 
 ## Agent output parts
 
-Readers accept the legacy capture and the part layout per attempt. A rollout
-can keep a legacy reviewer result and use parts for its resumed normalization
-and consolidation attempts. The current capture writer still writes the legacy
-layout. The later writer will use the same screened stream bytes and store
-one ordered sequence per launched task.
+Review commits screened records to its in-memory spool every five seconds
+and writes a gzip part whenever it accumulates 4 MiB of screened bytes.
+Full parts live at `review/<provider>/<reviewer>/<attempt>/output/<sequence>.gz`, with
+six-digit sequences starting at `000001`. The Review result carries the
+ordered part sizes and hashes, capture metadata, and the final gzip member.
+The final member contains the remaining records and can be empty. Each
+`agent-output-part.v2` document identifies its ECS task or local invocation
+and carries ordered records with stream, sequence, call and invocation,
+screened bytes in Base64, and redaction flags. Parts that split a record mark
+the adjoining fragments with `continues` and `continued`. The local host
+checks the joined record before uploading parts that contain it. Join
+screened bytes for the same stream and invocation in order. The 128 MiB ceiling counts screened
+bytes and the result records the bytes discarded beyond it. If part storage
+fails, capture releases the queued bytes and records subsequent screened
+bytes separately as `storage_discarded_bytes`.
+
+Orderly stop drains capture before committing the result. After an abrupt
+kill, sealed parts remain discoverable under `output/` even when the result
+is missing. Consult the INFO heartbeat and ECS stop report for the last known
+phase, resource readings and bytes observed. Local Docker writes the same
+capture format to its output mount for the host to verify and upload. For
+local `review-pr` runs, the process-wide resource summary covers the MAR host
+process, including concurrent work in that process.
+
+### Earlier part format
+
+The existing reader also recognizes historical or imported
+`agent-output.v1` part sequences.
 
 The key is
 `<step>/evidence/agent-output/<ordinal>/<task>/<number>-<sha256>.gz`. Here
@@ -226,7 +243,7 @@ within the same run. Parts references always stay within their own step.
 | Provider and normalization manifest readers      | Strict decoding keeps the existing fields and versions. Reference validation accepts either the legacy index path or a part reference within the exact owning attempt.                                                                                   |
 | Normalize and Consolidate                      | Normalization preparation reads the reviewer manifest and verified native result. Consolidation's shared normalization loader keeps its exact index check for legacy complete captures and verifies a referenced terminal part's digest, size and schema for parts. |
 | Publish                                       | Verifies the normalization reference and the existing product artifacts and call-log linkage. A compressed reference is verified and decoded as a terminal part. Full prefix discovery stays outside publication.                                           |
-| Status reporter and normalization status handler | Read provider capture completeness from the manifest and derive normalization status through the shared loader. The Check points to the evidence index or agent output parts when a recorded capture is incomplete.                                         |
+| Status reporter and normalization status handler | Read Review capture completeness and derive Normalize status through the shared loader. The Check identifies the private result or historical capture when evidence is incomplete.                                         |
 | Management                                    | Progress reads the provider manifest. Published finding attribution reads the verified consolidation call log, including its existing inline input/output, and has no capture-body dependency.                                                               |
 | Resume and recovery                           | Reuse verified native results independently of the capture format. Normalization outcomes use the shared loader and retained ECS stop proof accepts either stop report.                                                                                     |
 | Launch reconciler                             | Reads the existing attempt manifest and launch evidence where applicable. A capture reference does not replace launch or completion proof.                                                                                                               |
@@ -256,7 +273,7 @@ normal runtime reset or task scratch disposal. The mode-0700 auth projection
 links only the credential file to the shared credential store; session files
 are not copied there. There is no additional cleanup or expiration policy.
 
-The terminal index's `codex_review_usage` is derived from screened retained
+The Review capture metadata’s `codex_review_usage` is derived from screened retained
 records. It contains a request count and validated unique-response sums.
 Every counter must be explicit, non-negative, internally consistent and fit
 within the integer range; missing counters never mean zero. Response identity
@@ -441,6 +458,11 @@ start without a completion identifies the in-flight phase, including lock
 release, database or sampler cleanup, and the result write. A hard kill can
 leave the result and its in-memory measurements unwritten.
 
+The Review result embeds timings and ECS task metadata, including available
+image-pull and container startup timestamps. It records the MAR process peak
+memory and CPU, sampled task-resource summary, and reasons for unavailable
+measurements.
+
 Other stages store numbered timing events and separate task metadata with
 available image-pull and container lifecycle timestamps. Authentication has its own
 scoped timing. Device and browser approval remain a separate human interval.
@@ -448,8 +470,8 @@ Canonical timing and capture sources are
 [telemetry](../internal/telemetry/), [process diagnostics](../internal/reviewer/process_diagnostics.go),
 and the [collector](../scripts/review-diagnostics.mjs).
 
-Look under the stage attempt's timing prefix for numbered JSON events. Status
-worker timing appears as `stage_timing` logs at Debug. Older reviews may still
+Look under the stage or historical Review attempt's timing prefix for numbered
+JSON events. Status worker timing appears as `stage_timing` logs at Debug. Older reviews may still
 have numbered events under `status/timing/`. A sibling `task.json`, when
 present, identifies the ECS task. Order events by their `time` field. At Error,
 `stage_timing_storage_failed` names the first failed write's operation, cause,
@@ -556,13 +578,14 @@ later read succeeds. When the lifecycle gate is configured
 the sign-in stage and ECS completion read the ARN again while no read has
 succeeded; sign-in warns with `auth_task_identity_unavailable` if its read also
 fails. Once a read succeeds, the container keeps the ARN. Later lines carry
-it when it has the canonical cluster-qualified ECS task ARN shape. The Debug
+it when it has the canonical cluster-qualified ECS task ARN shape. The
 heartbeat can also use the ARN from the sampler's own metadata read. Lambda
 startup records and messages bridged from the Lambda runtime library may carry
 only the common fields.
 
-Recognized container stages write a Debug `heartbeat` at startup, after the task
-identity and request reads, then every 60 seconds while the command is alive.
+Review emits an INFO `heartbeat` at startup and every 60 seconds while the
+command is alive. It includes elapsed time and the active phase. Other stages
+emit their heartbeat at DEBUG.
 This includes time spent in cleanup and trusted completion. `sequence` starts
 at 1 for each task and advances per scheduled attempt. Join with other task
 records by `task_arn`, or find the run's heartbeats by `run_id` when available.
@@ -590,8 +613,7 @@ or lines. `part` is absent between these and for sign-in and catalog tasks.
 far in this step, and it only grows. Review counts the stdout and stderr MAR
 reads from the native process, including continuation output. Normalization and
 consolidation count the provider stdout and stderr that the existing follower
-reads from each turn's detached worker. The count is absent before any output
-has been read and for steps without an agent. For detached workers it is a
+reads from each turn's detached worker. Review starts the counter at zero. Other stages omit it until output is read. For detached workers it is a
 lower bound: output MAR could not read is not in it, such as a file removed
 before it was opened, a capture gap, output past an evidence limit, or a worker
 still writing after a failed turn. A count that has stopped growing means
@@ -604,7 +626,7 @@ emit Info `github_check_receipt`. The Check shows the current status, and the
 attempt manifests and workflow history hold the underlying outcomes.
 
 In task log groups, use the task ARN to find the last phase, failures, memory
-pressure and stop evidence. Include `heartbeat` when Debug logging was enabled.
+pressure and stop evidence. Include `heartbeat` for Review tasks at the default log level.
 
 ```sql
 fields @timestamp, level, msg, operation, reason, part, memory_bytes, cpu_percent
@@ -663,24 +685,20 @@ was saved. Search the Info Check receipt for the observed write or a superseded 
 automatic review's resolved head is in `head.json`, and the admission checkpoint
 snapshot is in `preparation.json`.
 
-The completed `read_status_artifact` event under the report invocation's timing
-prefix records the run, object key as `resource`, outcome and the digest of
-present objects, including empty objects. Fidelity warning counts come from
-the verified warnings artifact.
+The Debug `read_status_artifact` timing event records the run, object key as
+`resource`, outcome and digest of present objects, including empty objects.
+Fidelity warning counts come from the verified warnings artifact.
 
-Each join that reaches retention writes one `review_join` at Info for a normal
-join, Warning for degraded inputs on a passed join, or Error for a blocked join. A join whose report stops earlier, for example because the
-execution could not be described, writes `review_join_unretained` at Error
-with the decision, received count and `reason`. An out-of-scope request or a rejected resume-canary target is Info. Before a join
-observation is uploaded, the line records its run, execution, invocation
-when available, decision, expected and received counts, and `key`, the object
-the document is being written to. A confirmed write adds nothing. If the write
-fails, `review_join_storage_failed` at Error names the same `key` and carries
-the full observation in `event`, so the key holds the document unless that line
-follows. If the reporter ends during the upload, only `review_join` remains and
-the document may not exist. Without an evidence store, or when no document key
-can be made, `review_join` has no `key` and carries the full observation in
-`event` itself.
+The recorder retains join facts in the execution-end record. The Status worker
+logs `review_join` at Info for a normal join, Warning for degraded inputs on a
+passed join, or Error for a blocked join. The log includes the run, execution,
+invocation when available, decision, and expected and received counts. The
+Debug `review_join_instances` log includes Review and extraction artifact paths.
+The worker reads only the Review manifest to resolve the committed layout and
+identify invalid manifests. A join whose report stops early or could not verify
+the Review result path logs `review_join_unretained` with the decision, received
+count and reason. An out-of-scope request or a rejected resume-canary target is
+Info.
 
 | Cause field                        | Meaning                                                                                       |
 | ---------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -1120,7 +1138,7 @@ memory usage. The working-set peak excludes reclaimable file cache when that
 counter is available. A missing measurement indicates insufficient usable
 samples. An abrupt kill can prevent the final line.
 
-With `LogLevel` set to `DEBUG`, search for `heartbeat` by `task_arn`. Its
+For Review, search for `heartbeat` by `task_arn` at the default INFO level. Its
 `memory_bytes` is the latest accepted raw container memory sample, including
 file cache. Its `cpu_percent` is the latest measured interval's percentage of
 allocated CPU. A start, stale sample or CPU counter reset may leave fields

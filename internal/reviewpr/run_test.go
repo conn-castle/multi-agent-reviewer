@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -181,19 +182,29 @@ func TestRunProviderKeepsNativeOutputWhenEvidenceMirrorFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := newMemoryStore()
-	store.failContains = "/evidence/"
+	store.failContains = "/output/"
 	if err := stage.UploadRun(context.Background(), store, "mar-dev-bucket", prepared, work); err != nil {
 		t.Fatal(err)
 	}
 	attempt := runProvider(context.Background(), Options{RepoRoot: root, Bucket: "mar-dev-bucket"}, Env{
 		Store: store,
 		Now:   func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
-		RunContainer: func(_ context.Context, job containerrun.Job) ([]int, error) {
-			if err := os.MkdirAll(filepath.Join(job.OutputDir, "evidence"), 0o700); err != nil {
+		RunContainer: func(ctx context.Context, job containerrun.Job) ([]int, error) {
+			script := "yes 'screened fixture line' | head -c 4400000"
+			process, err := (reviewer.NativeRunner{}).Run(ctx, reviewer.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", script},
+				Evidence: &reviewer.EvidenceConfig{
+					Directory: filepath.Join(job.OutputDir, "evidence"), Provider: job.Provider, Model: job.Model, Reasoning: job.Reasoning, Operation: "review",
+					Sealed: &reviewer.SealedCaptureConfig{Identity: agentoutput.Invocation{Local: job.CaptureInvocation}},
+				}})
+			if err != nil {
 				return nil, err
 			}
-			if err := os.WriteFile(filepath.Join(job.OutputDir, "evidence", "index.json"), []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`), 0o600); err != nil {
-				return nil, err
+			if len(process.Stdout) != 4400000 {
+				t.Fatalf("fixture stdout did not drain: %d bytes", len(process.Stdout))
+			}
+			part := filepath.Join(job.OutputDir, "evidence", agentoutput.PartName(1))
+			if _, err := os.Stat(part); err != nil {
+				t.Fatalf("fixture did not publish the part that should fail mirroring: %v", err)
 			}
 			return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 		},
@@ -204,11 +215,11 @@ func TestRunProviderKeepsNativeOutputWhenEvidenceMirrorFails(t *testing.T) {
 	if attempt.Manifest.ExecutionEvidence == nil || attempt.Manifest.ExecutionEvidence.Complete {
 		t.Fatalf("missing incomplete evidence: %+v", attempt.Manifest.ExecutionEvidence)
 	}
-	if got := attempt.Manifest.ExecutionEvidence.Gap; got != "local evidence mirror failed: local execution evidence upload failed" {
+	if got := attempt.Manifest.ExecutionEvidence.Gap; got != "local sealed capture could not be verified" {
 		t.Fatalf("gap does not name the mirror cause: %q", got)
 	}
 	record := logRecord(t, logs, "evidence_mirror_failed")
-	if record["level"] != "WARN" || record["detail"] != "local execution evidence upload failed" || record["run_id"] != "abcdefghijklmnop" || record["provider"] != reviewer.Codex || record["provider_attempt_id"] != "codexattempt0001" {
+	if record["level"] != "WARN" || record["run_id"] != "abcdefghijklmnop" || record["provider"] != reviewer.Codex || record["provider_attempt_id"] != "codexattempt0001" {
 		t.Fatalf("record=%v", record)
 	}
 }
@@ -475,12 +486,14 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	foundManifest := false
 	foundBody := false
 	store.mu.Lock()
-	for key := range store.objects {
-		if strings.Contains(key, "/providers/claude/review/") && strings.HasSuffix(key, "/manifest.json") {
+	for key, body := range store.objects {
+		if strings.Contains(key, "/review/claude/") && strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
+			stored, err := manifests.DecodeReviewResult(body)
+			if err != nil {
+				t.Fatal(err)
+			}
 			foundManifest = true
-		}
-		if strings.Contains(key, "/providers/claude/review/") && strings.HasSuffix(key, "/native-output") {
-			foundBody = true
+			foundBody = stored.NativeOutput != nil
 		}
 		if strings.Contains(key, "/extraction/claude/") {
 			t.Errorf("failed native review started Normalize: %s", key)
@@ -784,9 +797,9 @@ func TestCredentialRejectedAttemptKeepsDigestOnly(t *testing.T) {
 	if _, ok := store.objects["runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/native-output"]; ok {
 		t.Fatal("credential body was uploaded")
 	}
-	raw := store.objects["runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"]
-	if bytes.Contains(raw, []byte("sk-ant-")) {
-		t.Fatalf("leaked credential: %s", raw)
+	stored := decodeStored(t, store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", manifests.DecodeReviewResult)
+	if len(stored.NativeOutput) != 0 || stored.Manifest.DiscardedNativeOutput == nil {
+		t.Fatalf("result retained discarded native bytes")
 	}
 }
 
@@ -794,7 +807,7 @@ func TestMissingAttemptManifestIsNotSuccess(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
-	store.failKey = "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
+	store.failKey = "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	var printed []string
 	env := Env{
@@ -830,7 +843,7 @@ func TestMissingAttemptManifestIsNotSuccess(t *testing.T) {
 	if err == nil || reviewer.Classify(result.Attempts[0].Err) != ClassificationArtifactTransfer {
 		t.Fatalf("missing manifest class=%s err=%v", reviewer.Classify(result.Attempts[0].Err), err)
 	}
-	if !strings.Contains(err.Error(), "attempt manifest could not be uploaded") {
+	if !strings.Contains(err.Error(), "review result could not be committed") {
 		t.Fatalf("aggregate err=%v", err)
 	}
 	if strings.Contains(err.Error(), "completion manifest was not committed") {

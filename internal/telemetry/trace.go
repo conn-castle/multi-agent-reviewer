@@ -26,6 +26,7 @@ type key struct{}
 type phaseLogKey struct{}
 type Trace struct {
 	mu                              sync.Mutex
+	measurements                    *Measurements
 	store                           artifacts.Store
 	logOnly                         bool
 	bucket, prefix                  string
@@ -36,12 +37,11 @@ type Trace struct {
 	invocationID                    string
 	provider, reviewerID, attemptID string
 	// ctx retains the original stage deadline for the bounded diagnostic tail.
-	ctx          context.Context
-	measurements *Measurements
+	ctx context.Context
 }
 
-// Measurements holds the timing evidence for a stage that commits one result.
-type Measurements struct {
+// TaskMeasurements holds the timing evidence for a stage that commits one result.
+type TaskMeasurements struct {
 	Events []Event     `json:"events"`
 	Task   *TaskTiming `json:"task,omitempty"`
 }
@@ -60,9 +60,11 @@ func (t *Trace) CaptureTask(ctx context.Context) error {
 }
 
 // Measurements closes an in-memory trace and returns its measurements.
-func (t *Trace) Measurements(ctx context.Context) Measurements {
+func (t *Trace) Measurements(ctx context.Context) TaskMeasurements {
 	t.record(ctx, Event{Name: "stage", Phase: "completed"})
-	return *t.measurements
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return TaskMeasurements{Events: append([]Event(nil), t.measurements.Events...), Task: t.measurements.Task}
 }
 
 type Event struct {
@@ -234,7 +236,13 @@ func MarkPart(ctx context.Context, name string) func() {
 // on both timing events; completion may add response metadata.
 func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	t, _ := ctx.Value(key{}).(*Trace)
-	if t == nil || t.store == nil && t.measurements == nil && (!t.logOnly || !slog.Default().Enabled(ctx, slog.LevelDebug)) {
+	if t == nil {
+		return func(Event, error) {}
+	}
+	t.mu.Lock()
+	recording := t.store != nil || t.measurements != nil || t.logOnly && slog.Default().Enabled(ctx, slog.LevelDebug)
+	t.mu.Unlock()
+	if !recording {
 		return func(Event, error) {}
 	}
 	start := time.Now()
@@ -304,7 +312,11 @@ func (t *Trace) record(ctx context.Context, event Event) {
 		event.AttemptID = t.attemptID
 	}
 	if t.measurements != nil {
-		t.measurements.Events = append(t.measurements.Events, event)
+		if t.stage != "review" || len(t.measurements.Events) < 2048 {
+			t.measurements.Events = append(t.measurements.Events, event)
+		} else {
+			t.measurements.OmittedEvents++
+		}
 		return
 	}
 	body, err := json.Marshal(event)

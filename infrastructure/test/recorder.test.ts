@@ -10,12 +10,12 @@ const productionContext = JSON.parse(
 ).context;
 
 // Fingerprints of every non-recorder resource, synthesized with the release
-// packaging flags and parameters and sorted by logical ID. They were taken from
-// the template with the Publish result layout and recorder IAM changes.
+// packaging flags and parameters and sorted by logical ID. They include
+// the Review and Publish result layouts and their IAM grants.
 // Regenerate them only for an intended change outside the recorder.
 const baseline = {
-  default: "d1efb7716530413270f8e9a2230e717e579fb008ddbaa1b983ea46ed8054180b",
-  canary: "dd88c7c4e203452be886ee5129dcacf3fcb3dc6cc45c198c9cee77707a8c25bd",
+  default: "3970dc1897dbc09ad7dc330d06b47f435aa18cb60e45252c6dbc2d52c352cb86",
+  canary: "8d9b36f11c53cb8fc3c8829810e74dbf288387e364f04a8321ce2192111d3bd0",
 };
 
 function synth(canary: boolean) {

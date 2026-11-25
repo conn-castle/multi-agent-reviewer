@@ -199,3 +199,36 @@ func TestLiveTimingUploadRespectsCallerDeadline(t *testing.T) {
 		t.Fatalf("caller deadline extended: calls=%d err=%v", store.calls, trace.err)
 	}
 }
+
+func TestReviewTaskMeasurementRejectsMalformedARN(t *testing.T) {
+	for _, tc := range []struct {
+		arn, unavailable string
+	}{
+		{"arn:aws:ecs:us-east-1:123456789012:task/not-cluster-qualified", "metadata_task_identity_invalid"},
+		{"arn:aws-cn:ecs:cn-north-1:123456789012:task/cluster/task", ""},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"TaskARN":"`+tc.arn+`"}`)
+		}))
+		task, reason := readMeasurementTask(t.Context(), server.Client(), server.URL)
+		server.Close()
+		if reason != tc.unavailable || (task == nil) != (tc.unavailable != "") || task != nil && task.TaskARN != tc.arn {
+			t.Fatalf("task=%+v reason=%q for %q", task, reason, tc.arn)
+		}
+	}
+}
+
+func TestReviewMeasurementsAreValidWithoutTaskProbe(t *testing.T) {
+	ctx := Local(t.Context(), "review", "abcdefghijklmnop")
+	RecordMeasurements(ctx)
+	got := FinishMeasurements(ctx)
+	if err := got.Validate(); err != nil || got.TaskUnavailable != "task_metadata_not_recorded" || got.Task != nil {
+		t.Fatalf("default task measurements=%+v err=%v", got, err)
+	}
+}
+
+func TestPeakRSSUsesPlatformUnits(t *testing.T) {
+	if linux, darwin := peakRSSBytes(4096, "linux"), peakRSSBytes(4096, "darwin"); linux != 4*1024*1024 || darwin != 4096 {
+		t.Fatalf("peak RSS in bytes linux=%d darwin=%d", linux, darwin)
+	}
+}

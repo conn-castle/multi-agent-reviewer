@@ -3,13 +3,18 @@ package cloudstage
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -122,6 +127,23 @@ func hostedReviewRun(t *testing.T, runner reviewer.Runner) (*memStore, []byte, H
 	return store, req, host
 }
 
+func storedReviewResult(t *testing.T, store *memStore, run, provider, attempt string, reviewerID ...string) manifests.ReviewResult {
+	t.Helper()
+	keyName := provider
+	if len(reviewerID) > 0 {
+		keyName = reviewerID[0]
+	}
+	key, err := artifacts.RunKey(run, manifests.ReviewResultPath(provider, keyName, attempt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := manifests.DecodeReviewResult(store.objects[key])
+	if err != nil {
+		t.Fatalf("%s: %v", key, err)
+	}
+	return result
+}
+
 func TestHostedReviewCommitsVerifiedNativeOutput(t *testing.T) {
 	store, raw, host := hostedReviewRun(t, nil)
 	logs := logbudgettest.Capture(t, "review", logctx.TaskARN, logbudget.TaskARN)
@@ -129,16 +151,12 @@ func TestHostedReviewCommitsVerifiedNativeOutput(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	key, _ := artifacts.AttemptKey("abcdefghijklmnop", reviewer.Codex, "codexattempt0001", "manifest.json")
-	m, err := manifests.DecodeProviderAttempt(store.objects[key])
-	if err != nil {
-		t.Fatal(err)
-	}
+	result := storedReviewResult(t, store, "abcdefghijklmnop", reviewer.Codex, "codexattempt0001")
+	m := result.Manifest
 	if m.Outcome != "success" || m.NativeOutput == nil || m.CheckoutIntegrity != "clean" || m.UnverifiedInput() || m.ExecutionEvidence == nil || !m.ExecutionEvidence.Complete {
 		t.Fatalf("manifest=%+v", m)
 	}
-	nativeKey, _ := artifacts.AttemptKey("abcdefghijklmnop", reviewer.Codex, "codexattempt0001", "native-output")
-	size, sum := artifacts.HashBytes(store.objects[nativeKey])
+	size, sum := artifacts.HashBytes(result.NativeOutput)
 	if size == 0 || size != m.NativeOutput.SizeBytes || sum != m.NativeOutput.SHA256 {
 		t.Fatalf("native output %d/%s does not match its manifest identity", size, sum)
 	}
@@ -171,17 +189,166 @@ func TestHostedReviewRejectsCheckoutMutation(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.InvalidOutput) || out.Phase != "checkout" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	nativeKey, _ := artifacts.AttemptKey("abcdefghijklmnop", reviewer.Codex, "codexattempt0001", "native-output")
-	if _, ok := store.objects[nativeKey]; ok {
-		t.Fatal("output of a checkout-mutating review was retained")
-	}
-	key, _ := artifacts.AttemptKey("abcdefghijklmnop", reviewer.Codex, "codexattempt0001", "manifest.json")
-	m, err := manifests.DecodeProviderAttempt(store.objects[key])
-	if err != nil || m.Outcome != "failed" || m.CheckoutIntegrity == "clean" || m.NativeOutput != nil {
-		t.Fatalf("manifest=%+v err=%v", m, err)
+	result := storedReviewResult(t, store, "abcdefghijklmnop", reviewer.Codex, "codexattempt0001")
+	m := result.Manifest
+	if m.Outcome != "failed" || m.CheckoutIntegrity == "clean" || m.NativeOutput != nil || len(result.NativeOutput) != 0 {
+		t.Fatalf("manifest=%+v", m)
 	}
 	record := onlyRecord(t, records(), "review_completion")
 	if record["level"] != "WARN" || record["classification"] != "invalid_output" || record["phase"] != "checkout" {
 		t.Fatalf("review_completion=%v", record)
+	}
+}
+
+// Add stderr before the real fixture CLI's final review without changing the
+// wrapper arguments or accepted native text.
+type largerReview struct {
+	bytes int
+	wait  bool
+}
+
+func pacedReviewOutput(bytes int, wait bool) largerReview {
+	return largerReview{bytes: bytes, wait: wait}
+}
+
+func (r largerReview) Run(ctx context.Context, s reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+	script := fmt.Sprintf("line=$(printf '%%16383s' 'screened fixture line'); yes \"$line\" | head -c %d >&2; ", r.bytes)
+	if r.wait {
+		script += "exec sleep 180"
+	} else {
+		script += "exec \"$@\""
+	}
+	s.Args = append([]string{"-c", script, "fixture", s.Path}, s.Args...)
+	s.Path = "/bin/sh"
+	return (reviewer.NativeRunner{}).Run(ctx, s)
+}
+
+func TestHostedReviewSealsOnlyFullPartsBesideResult(t *testing.T) {
+	store, raw, host := hostedReviewRun(t, pacedReviewOutput(9<<20, false))
+	out, err := Review(t.Context(), raw, host)
+	if err != nil || out.Status != StatusRecorded || out.Classification != "success" {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	const step = "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/"
+	if got := reviewObjectKeys(store); !slices.Equal(got, []string{
+		step + "output/000001.gz", step + "output/000002.gz", step + "result.json.gz",
+	}) {
+		t.Fatalf("Review keys=%v", got)
+	}
+	result := storedReviewResult(t, store, "abcdefghijklmnop", reviewer.Codex, "codexattempt0001")
+	if result.Capture == nil || !result.Capture.Metadata.Complete || result.Capture.DiscardedBytes != 0 || len(result.Capture.Parts) != 2 {
+		t.Fatalf("invalid capture inventory: %+v", result.Manifest.ExecutionEvidence)
+	}
+	var stderr int
+	for _, part := range result.Capture.Parts {
+		key := step + "output/" + agentoutput.PartName(part.Sequence)
+		decoded, info, err := agentoutput.DecodeSealedPart(store.objects[key])
+		if err != nil || info != part || info.Bytes != 4<<20 || decoded.Identity != result.Capture.Identity {
+			t.Fatalf("part %s: %+v %v", key, info, err)
+		}
+		for _, record := range decoded.Records {
+			if record.Stream == "stderr" {
+				stderr += len(record.Data)
+			}
+		}
+	}
+	final, info, err := agentoutput.DecodeSealedPart(result.Capture.FinalPart)
+	if err != nil || info.Sequence != 3 || info.Bytes >= 4<<20 {
+		t.Fatalf("final part %+v: %v", info, err)
+	}
+	for _, record := range final.Records {
+		if record.Stream == "stderr" {
+			stderr += len(record.Data)
+		}
+	}
+	if stderr != 9<<20 {
+		t.Fatalf("captured stderr=%d bytes", stderr)
+	}
+	t.Logf("large one-reviewer fixture wrote %d objects: %s", len(reviewObjectKeys(store)), strings.Join(reviewObjectKeys(store), ", "))
+}
+
+func reviewObjectKeys(store *memStore) []string {
+	var keys []string
+	for k := range store.objects {
+		if strings.HasPrefix(k, "runs/abcdefghijklmnop/review/") || strings.HasPrefix(k, "runs/abcdefghijklmnop/providers/") {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+type cancelOnReviewPart struct {
+	*memStore
+	stop    context.CancelFunc
+	stopped chan<- time.Time
+}
+
+func (s cancelOnReviewPart) PutImmutable(ctx context.Context, bucket, key string, data io.Reader, size int64, sum, typ string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := s.memStore.PutImmutable(ctx, bucket, key, data, size, sum, typ)
+	if err == nil && strings.HasSuffix(key, "/output/000001.gz") {
+		select {
+		case s.stopped <- time.Now():
+		default:
+		}
+		s.stop()
+	}
+	return err
+}
+
+func TestHostedReviewOrderlyStopDrainsAndCommits(t *testing.T) {
+	store, raw, host := hostedReviewRun(t, pacedReviewOutput(5<<20, true))
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer stop()
+	stopped := make(chan time.Time, 1)
+	host.Store = cancelOnReviewPart{store, stop, stopped}
+	out, err := Review(ctx, raw, host)
+	select {
+	case at := <-stopped:
+		if elapsed := time.Since(at); elapsed >= 120*time.Second {
+			t.Fatalf("stop took %s after the first sealed part", elapsed)
+		}
+	default:
+		t.Fatal("the first sealed part never triggered cancellation")
+	}
+	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Cancelled) || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("orderly stop: %+v %v, context=%v", out, err, ctx.Err())
+	}
+	result := storedReviewResult(t, store, "abcdefghijklmnop", reviewer.Codex, "codexattempt0001")
+	if result.Capture == nil || len(result.Capture.Parts) != 1 || len(result.Capture.FinalPart) == 0 || result.NativeOutput != nil {
+		t.Fatalf("capture did not drain: %+v", result.Manifest)
+	}
+	const step = "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/"
+	if got := reviewObjectKeys(store); !slices.Equal(got, []string{step + "output/000001.gz", step + "result.json.gz"}) {
+		t.Fatalf("Review keys=%v", got)
+	}
+}
+
+func TestCancelOnReviewPartAllowsRepeatedWrites(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan time.Time, 1)
+	store := cancelOnReviewPart{&memStore{objects: map[string][]byte{}}, cancel, stopped}
+	data := "part"
+	size, sum := artifacts.HashBytes([]byte(data))
+	write := func() error {
+		return store.PutImmutable(t.Context(), "test-bucket", "capture/output/000001.gz", strings.NewReader(data), size, sum, "application/gzip")
+	}
+	if err := write(); err != nil || ctx.Err() != context.Canceled {
+		t.Fatalf("initial upload error=%v cancellation=%v", err, ctx.Err())
+	}
+	defer func() { <-stopped }()
+	done := make(chan error, 1)
+	go func() { done <- write() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second upload blocked while the stop notification was unread")
 	}
 }

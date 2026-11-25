@@ -88,12 +88,28 @@ const WORKFLOW_RUNTIME = {
   platform_version: "LATEST",
 };
 
-// Objects the provider-attempt loader verifies: manifest, native source, and
-// orchestration launch evidence for a reconciled launch failure.
+const LEGACY_REVIEW_MANIFEST = "runs/*/providers/*/review/*/manifest.json";
+const LEGACY_REVIEW_LAUNCH =
+  "runs/*/providers/*/review/*/evidence/launch/*.json";
+const REVIEW_RESULT = "runs/*/review/*/*/*/result.json.gz";
+const REVIEW_LAUNCH = "runs/*/review/*/*/*/evidence/launch/*.json";
+const REVIEW_RECONCILIATION_FAILURE =
+  "runs/*/review/*/*/*/evidence/reconciliation-failures/*.json";
+function providerReviewPath(pattern: string, provider: string): string {
+  return pattern
+    .replace("runs/*/providers/*/", `runs/*/providers/${provider}/`)
+    .replace("runs/*/review/*/", `runs/*/review/${provider}/`);
+}
+
+const REVIEW_COMMITS = [LEGACY_REVIEW_MANIFEST, REVIEW_RESULT];
+const REVIEW_WRITES = [REVIEW_RESULT, "runs/*/review/*/*/*/output/*.gz"];
+
+// Review attempts can be reused from before the result layout shipped.
 const NATIVE_SOURCE_OBJECTS = [
-  "runs/*/providers/*/review/*/manifest.json",
+  ...REVIEW_COMMITS,
   "runs/*/providers/*/review/*/native-output",
-  "runs/*/providers/*/review/*/evidence/launch/*.json",
+  LEGACY_REVIEW_LAUNCH,
+  REVIEW_LAUNCH,
 ];
 
 // Objects the normalization reader verifies, including the legacy capture index
@@ -131,7 +147,7 @@ const PREPARED_RUN_OBJECTS = [
 // manifest is proven absent rather than read as a denied GET. The run
 // manifest must exist by then and is read without a probe.
 const PUBLISH_EXACT_OBJECTS = [
-  "runs/*/providers/*/review/*/manifest.json",
+  ...REVIEW_COMMITS,
   "runs/*/normalization/*/manifest.json",
 ];
 const PUBLISH_RESULT = "runs/*/publish/*-*/result.json";
@@ -576,8 +592,9 @@ export class ReviewerStack extends cdk.Stack {
             "runs/*/run-manifest.json",
             "runs/*/checkout.tar.gz",
           ],
-          s3WritePrefix: `runs/*/providers/${provider}/review/`,
-          s3VerifiedWrites: [`runs/*/providers/${provider}/review/*/timing/*`],
+          s3CreatePatterns: REVIEW_WRITES.map((path) =>
+            providerReviewPath(path, provider),
+          ),
           authFs,
           accessPoint:
             provider === "claude"
@@ -674,8 +691,7 @@ export class ReviewerStack extends cdk.Stack {
       securityGroup: modelSg,
       bucket,
       s3ReadPatterns: ["runs/*/run-manifest.json", "runs/*/checkout.tar.gz"],
-      s3WritePrefix: "runs/*/providers/*/review/",
-      s3VerifiedWrites: ["runs/*/providers/*/review/*/timing/*"],
+      s3CreatePatterns: [REVIEW_RESULT],
     });
     const fixtureReviewTasks = Object.fromEntries(
       ["codex", "claude", "antigravity", "grok", "muse"].map((provider) => [
@@ -985,15 +1001,15 @@ export class ReviewerStack extends cdk.Stack {
     });
     for (const { task, stage } of nativeStages) {
       task.completionBroker = completionBroker.functionArn;
+      const provider = Object.entries(reviewTasks).find(
+        ([, t]) => t === task,
+      )?.[0];
       const ownReads =
         stage === "review"
-          ? NATIVE_SOURCE_OBJECTS.map((p) =>
-              p.replace(
-                "providers/*/",
-                task === fixtureReviewTask
-                  ? "providers/*/"
-                  : `providers/${Object.entries(reviewTasks).find(([, t]) => t === task)![0]}/`,
-              ),
+          ? NATIVE_SOURCE_OBJECTS.map((path) =>
+              provider === undefined
+                ? path
+                : providerReviewPath(path, provider),
             )
           : stage === "extract"
             ? NORMALIZATION_OBJECTS
@@ -1180,36 +1196,19 @@ export class ReviewerStack extends cdk.Stack {
     );
     grantReadOnly(bucket, reconciliation.role!, [
       "runs/*/run-manifest.json",
-      "runs/*/providers/*/review/*/manifest.json",
-      "runs/*/providers/*/review/*/evidence/launch/*.json",
+      ...REVIEW_COMMITS,
+      LEGACY_REVIEW_LAUNCH,
+      REVIEW_LAUNCH,
     ]);
-    reconciliation.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:PutObject", "s3:AbortMultipartUpload"],
-        resources: [
-          "runs/*/providers/*/review/*/manifest.json",
-          "runs/*/providers/*/review/*/evidence/launch/*.json",
-          "runs/*/providers/*/review/*/evidence/reconciliation-failures/*.json",
-        ].map((pattern) => bucket.arnForObjects(pattern)),
-      }),
-    );
-    reconciliation.addToRolePolicy(
-      new iam.PolicyStatement({
-        // The reconciler issues ListObjectsV2 with the complete canonical key
-        // as Prefix and MaxKeys=1, then rejects non-exact prefix siblings. It
-        // probes only the objects it may create; the run manifest must exist.
-        actions: ["s3:ListBucket"],
-        resources: [bucket.bucketArn],
-        conditions: {
-          StringLike: {
-            "s3:prefix": [
-              "runs/*/providers/*/review/*/manifest.json",
-              "runs/*/providers/*/review/*/evidence/launch/*.json",
-            ],
-          },
-        },
-      }),
-    );
+    grantCreatePatterns(bucket, reconciliation.role!, [
+      REVIEW_RESULT,
+      REVIEW_LAUNCH,
+      REVIEW_RECONCILIATION_FAILURE,
+    ]);
+    grantExactListing(bucket, reconciliation.role!, [
+      ...REVIEW_COMMITS,
+      REVIEW_LAUNCH,
+    ]);
     reconciliation.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["ecr:DescribeImages"],
@@ -2185,15 +2184,13 @@ export class ReviewerStack extends cdk.Stack {
       "runs/*/run-manifest.json",
       "runs/*/execution-input.json",
       "runs/*/recovery/*/execution-input.json",
-      "runs/*/providers/*/review/*/manifest.json",
+      ...REVIEW_COMMITS,
       "runs/*/normalization/*/manifest.json",
       "runs/*/normalization/*/normalized-output",
       "runs/*/normalization/*/call-log",
       "deployments/*.json",
     ]);
-    grantExactListing(bucket, management.role!, [
-      "runs/*/providers/*/review/*/manifest.json",
-    ]);
+    grantExactListing(bucket, management.role!, REVIEW_COMMITS);
     grantCreateOnly(bucket, management.role!, "runs/*/execution-input.json");
     grantCreateOnly(bucket, management.role!, "deployments/");
     management.addToRolePolicy(
@@ -3192,6 +3189,7 @@ interface TrustedOpts {
   githubAppId?: number;
   githubInstallationId?: number;
   s3WritePrefix?: string;
+  s3CreatePatterns?: string[];
   // Exact keys written through artifacts.PutVerified: create, read back, and
   // list as an exact prefix to reconcile an ambiguous write.
   s3VerifiedWrites?: string[];
@@ -3210,6 +3208,7 @@ interface ProviderOpts {
   bucket?: s3.IBucket;
   s3ReadPatterns?: string[];
   s3WritePrefix?: string;
+  s3CreatePatterns?: string[];
   s3VerifiedWrites?: string[];
   authFs?: efs.FileSystem;
   accessPoint?: efs.AccessPoint;
@@ -3288,6 +3287,9 @@ function trustedStage(
   }
   if (opts.bucket && opts.s3WritePrefix) {
     grantCreateOnly(opts.bucket, task.taskRole, opts.s3WritePrefix);
+  }
+  if (opts.bucket && opts.s3CreatePatterns) {
+    grantCreatePatterns(opts.bucket, task.taskRole, opts.s3CreatePatterns);
   }
   if (opts.bucket && opts.s3VerifiedWrites) {
     grantVerifiedWrites(opts.bucket, task.taskRole, opts.s3VerifiedWrites);
@@ -3404,6 +3406,9 @@ function providerStage(
   if (opts.bucket && opts.s3WritePrefix) {
     grantCreateOnly(opts.bucket, task.taskRole, opts.s3WritePrefix);
   }
+  if (opts.bucket && opts.s3CreatePatterns) {
+    grantCreatePatterns(opts.bucket, task.taskRole, opts.s3CreatePatterns);
+  }
   if (opts.bucket && opts.s3VerifiedWrites) {
     grantVerifiedWrites(opts.bucket, task.taskRole, opts.s3VerifiedWrites);
   }
@@ -3468,15 +3473,10 @@ function grantCreateOnly(
   role: iam.IRole,
   prefix: string,
 ): void {
-  role.addToPrincipalPolicy(
-    new iam.PolicyStatement({
-      actions: ["s3:PutObject", "s3:AbortMultipartUpload"],
-      resources: [bucket.arnForObjects(prefix + "*")],
-    }),
-  );
+  grantCreatePatterns(bucket, role, [prefix + "*"]);
 }
 
-function grantVerifiedWrites(
+function grantCreatePatterns(
   bucket: s3.IBucket,
   role: iam.IRole,
   patterns: string[],
@@ -3487,6 +3487,14 @@ function grantVerifiedWrites(
       resources: patterns.map((pattern) => bucket.arnForObjects(pattern)),
     }),
   );
+}
+
+function grantVerifiedWrites(
+  bucket: s3.IBucket,
+  role: iam.IRole,
+  patterns: string[],
+): void {
+  grantCreatePatterns(bucket, role, patterns);
   grantReadOnly(bucket, role, patterns);
   grantExactListing(bucket, role, patterns);
 }

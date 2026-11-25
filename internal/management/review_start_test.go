@@ -85,7 +85,7 @@ func (m *memoryArtifacts) GetExact(_ context.Context, _, key string, out io.Writ
 	m.reads++
 	m.mu.Unlock()
 	if !ok {
-		return 0, "", errors.New("object is absent")
+		return 0, "", &memoryMissing{}
 	}
 	if int64(len(raw)) > bound {
 		return 0, "", artifacts.ErrSizeLimit
@@ -94,6 +94,11 @@ func (m *memoryArtifacts) GetExact(_ context.Context, _, key string, out io.Writ
 	n, sum := artifacts.HashBytes(raw)
 	return n, sum, err
 }
+
+type memoryMissing struct{}
+
+func (*memoryMissing) Error() string       { return "access denied" }
+func (*memoryMissing) HTTPStatusCode() int { return 403 }
 
 type deploymentParameter struct{ value string }
 

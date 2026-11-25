@@ -11,6 +11,10 @@ the completion broker in the existing review-status image.
 The broker independently reads canonical ECS overrides, checks the task,
 cluster, execution Group and request/attempt against the verified execution
 schedule, task definition and pinned image digest, and reloads the exact results.
+For Review it checks the canonical gzip result or the historical provider
+manifest and its native artifact. The 256 MiB completion Lambda streams the
+compressed Review result and verifies the native digest and gzip trailer.
+The callback digest binds the selected commit.
 Only then does it send `SendTaskSuccess`, with a small token-free task/result
 identity. Failure and skip are legitimate committed outcomes; missing results,
 a zero native exit, or artifact presence alone are not completion authority.

@@ -22,6 +22,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
 )
 
@@ -139,6 +140,9 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 	}
 	f.controller.GitHub = client
 	reporter := reviewstatus.Reporter{SFN: f.ex, Evidence: f.s, ExecutionPrefix: "arn:aws:states:us-east-1:123456789012:execution:", Bucket: bucket, GitHub: client,
+		ReadProviderManifest: func(ctx context.Context, run string, id stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
+			return stage.LoadProviderManifest(ctx, f.s, bucket, run, id)
+		},
 		Read: func(ctx context.Context, key string) ([]byte, error) {
 			f.s.mu.Lock()
 			defer f.s.mu.Unlock()

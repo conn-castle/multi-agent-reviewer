@@ -132,7 +132,11 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 			}
 			for _, line := range lines {
 				switch line["msg"] {
-				case "stage_timing", "heartbeat", "task_resource_usage", "task_resource_usage_unavailable":
+				case "heartbeat":
+					if stage != "review" || line["level"] != "INFO" {
+						t.Fatalf("unexpected default heartbeat: %v", line)
+					}
+				case "stage_timing", "task_resource_usage", "task_resource_usage_unavailable":
 					t.Fatalf("removed default log: %v", line)
 				}
 			}
@@ -1019,7 +1023,7 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 			if json.Unmarshal(line, &record) != nil {
 				t.Fatalf("%s invalid log: %s", stage, line)
 			}
-			if record["msg"] == "work_phase" {
+			if record["msg"] == "work_phase" || stage == "review" && record["msg"] == "heartbeat" {
 				continue
 			}
 			if record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
@@ -1054,7 +1058,7 @@ func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 				if json.Unmarshal(line, &record) != nil {
 					t.Fatalf("%s invalid log: %s", stage, line)
 				}
-				if record["msg"] == "work_phase" {
+				if record["msg"] == "work_phase" || stage == "review" && record["msg"] == "heartbeat" {
 					continue
 				}
 				if record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {

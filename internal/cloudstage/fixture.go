@@ -164,10 +164,10 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store arti
 	}
 	manifest.CheckoutIntegrity = "clean"
 	if req.ProductOutcome == "usage_limit" {
-		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.UsageLimit, "review", "fixture subscription usage limit"), nil)
+		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.UsageLimit, "review", "fixture subscription usage limit"), nil, nil)
 	}
 	if req.ProductOutcome == "native_failed" {
-		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.NativeFailed, "review", "fixture native failure"), nil)
+		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.NativeFailed, "review", "fixture native failure"), nil, nil)
 	}
 	body := []byte(fixtureNativeReview)
 	_, sum := artifacts.HashBytes(body)
@@ -176,7 +176,7 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store arti
 		Body:           body,
 		Meta:           reviewer.OutputMeta{Size: int64(len(body)), SHA256: sum},
 	}
-	return commitReview(ctx, host, store, req, started, &manifest, nil, &inspected)
+	return commitReview(ctx, host, store, req, started, &manifest, nil, &inspected, nil)
 }
 
 // fixtureNativeReview is deterministic native prose containing one concern

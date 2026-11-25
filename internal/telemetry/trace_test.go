@@ -89,6 +89,23 @@ func TestFailureTimingsRetainSafeCauseAndInvocationIdentity(t *testing.T) {
 	}
 }
 
+func TestRequestTimingWithoutArtifactStore(t *testing.T) {
+	ctx := Local(t.Context(), "review", "abcdefghijklmnop")
+	RecordMeasurements(ctx)
+	finish := StartRequest(ctx, Event{Name: "download", Operation: "GetObject", Resource: "fixture"})
+	finish(Event{RequestID: "request-one", HTTPStatus: 200, ResponseBytes: 42}, nil)
+	m := FinishMeasurements(ctx)
+	if len(m.Events) != 3 {
+		t.Fatalf("measured events: %+v", m.Events)
+	}
+	start, end := m.Events[0], m.Events[1]
+	if start.Name != "download" || start.Phase != "started" || end.Name != start.Name ||
+		end.Operation != start.Operation || end.Resource != start.Resource || end.Phase != "completed" ||
+		end.DurationMS == nil || end.RequestID != "request-one" || end.HTTPStatus != 200 || end.ResponseBytes != 42 {
+		t.Fatalf("request span: start=%+v end=%+v", start, end)
+	}
+}
+
 type testStore struct {
 	events []Event
 }

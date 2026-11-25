@@ -65,7 +65,7 @@
     },
     "path": {
       "type": "string",
-      "pattern": "^providers/(codex|claude|antigravity|grok|muse)/review/[a-z0-9]{16}/evidence/reconciliation-failures/[0-2]-[a-zA-Z0-9-]{1,128}\\.json$"
+      "pattern": "^(providers/(codex|claude|antigravity|grok|muse)/review|review/(codex|claude|antigravity|grok|muse)/[a-z][a-z0-9_-]{0,63})/[a-z0-9]{16}/evidence/reconciliation-failures/[0-2]-[a-zA-Z0-9-]{1,128}\\.json$"
     },
     "phase": {
       "type": "string",

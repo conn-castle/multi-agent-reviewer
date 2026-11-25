@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -289,19 +291,20 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 	}
 	anySuccess := false
 	for _, item := range req.Providers {
-		providerPath := manifests.ProviderAttemptPath(item.Provider, item.ProviderAttemptID)
-		providerKey, err := artifacts.RunKey(runID, providerPath)
+		loaded, err := stage.LoadProviderAttempt(ctx, store, req.Bucket, runID, stage.ProviderAttemptIdentity{
+			Provider: item.Provider, ReviewerID: item.ReviewerID, AttemptID: item.ProviderAttemptID,
+		})
 		if err != nil {
-			return publish.Request{}, err
+			switch {
+			case errors.Is(err, stage.ErrMissing):
+				return publish.Request{}, failure.Wrap("provider completion manifest was not committed", err)
+			case errors.Is(err, stage.ErrInvalidProviderCommit):
+				return publish.Request{}, failure.Wrap("provider completion manifest is invalid", err)
+			default:
+				return publish.Request{}, failure.Wrap("provider completion manifest could not be read", err)
+			}
 		}
-		providerRaw, providerSize, providerSHA, err := getCommittedBytes(ctx, store, req.Bucket, providerKey, "provider completion manifest")
-		if err != nil {
-			return publish.Request{}, err
-		}
-		provider, err := manifests.DecodeProviderAttempt(providerRaw)
-		if err != nil {
-			return publish.Request{}, failure.Wrap("provider completion manifest is invalid", err)
-		}
+		provider := loaded.Manifest
 		if provider.Outcome == "success" {
 			anySuccess = true
 		}
@@ -309,9 +312,9 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 			ReviewerID: item.ReviewerID,
 			Provider:   item.Provider,
 			Attempt: manifests.ObjectIdentity{
-				Path:      providerPath,
-				SizeBytes: providerSize,
-				SHA256:    providerSHA,
+				Path:      loaded.ManifestPath,
+				SizeBytes: loaded.ManifestSize,
+				SHA256:    loaded.ManifestSHA256,
 			},
 		})
 	}

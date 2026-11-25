@@ -1,6 +1,7 @@
 package artifacts
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -42,6 +43,23 @@ type Store interface {
 	PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error
 	GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error
 	GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (size int64, sha256hex string, err error)
+}
+
+// ReadExact lets the consumer inspect a prefix of a bounded object while
+// returning the size and digest of the entire object. The consumer may be
+// called again on retry and must replace any state from the previous call.
+func ReadExact(ctx context.Context, store Store, bucket, key string, maxBytes int64, consume func(io.Reader)) (int64, string, error) {
+	if stream, ok := store.(interface {
+		ReadExact(context.Context, string, string, int64, func(io.Reader)) (int64, string, error)
+	}); ok {
+		return stream.ReadExact(ctx, bucket, key, maxBytes, consume)
+	}
+	var buf bytes.Buffer
+	size, sum, err := store.GetExact(ctx, bucket, key, &buf, maxBytes)
+	if err == nil {
+		consume(&buf)
+	}
+	return size, sum, err
 }
 
 // ValidBucket reports whether name is a usable S3 bucket identifier.

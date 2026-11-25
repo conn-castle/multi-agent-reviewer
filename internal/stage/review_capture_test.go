@@ -1,0 +1,238 @@
+package stage
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+func TestMirrorReviewCaptureScreensSplitRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name, record, prefix                           string
+		fullTail, unsafe, missingPrefix, uploadFailure bool
+	}{
+		{name: "redaction across full and final parts", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`},
+		{name: "redaction across two full parts", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`, fullTail: true},
+		{name: "missing leading part preserves later records", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`, missingPrefix: true},
+		{name: "failed upload counts as storage loss", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`, fullTail: true, uploadFailure: true},
+		{name: "unredacted credential across parts", record: `{"access_token":"synthetic-unsafe"}`, prefix: `{"access_to`, unsafe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const output = "runs/abcdefghijklmnop/review/codex/codex/providerattempt1/output"
+			dir, store := t.TempDir(), newMemStore()
+			identity := agentoutput.Invocation{Local: "providerattempt1"}
+			capture := reviewer.SealedEvidence{
+				Identity: identity,
+				Parts:    []agentoutput.PartInfo{},
+				Metadata: reviewer.EvidenceIndex{
+					Version: "execution-evidence.v1", Operation: "review", Complete: true,
+					Chunks: []reviewer.EvidenceChunk{}, Unavailable: []string{},
+				},
+			}
+			var bodies [][]byte
+			spool := agentoutput.NewSpool(identity, func(part agentoutput.SealedPart) {
+				body, info, err := agentoutput.EncodeSealedPart(part)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bodies = append(bodies, body)
+				capture.Parts = append(capture.Parts, info)
+				writeCaptureFixture(t, dir, agentoutput.PartName(info.Sequence), body)
+			})
+			spool.Add(agentoutput.ScreenedRecord{Stream: "stderr", Data: bytes.Repeat([]byte{'x'}, agentoutput.SealBytes-len(tc.prefix))})
+			spool.Add(agentoutput.ScreenedRecord{Stream: "diagnostic-1", Call: 2, Invocation: 1, Redacted: !tc.unsafe, Data: []byte(tc.record)})
+			if tc.fullTail {
+				spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Data: bytes.Repeat([]byte{'x'}, agentoutput.SealBytes-(len(tc.record)-len(tc.prefix)))})
+			}
+			const intact = "safe following record\n"
+			if tc.missingPrefix {
+				spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Data: []byte(intact)})
+			}
+			final, retained, lost := spool.Finish()
+			body, _, err := agentoutput.EncodeSealedPart(final)
+			if err != nil {
+				t.Fatal(err)
+			}
+			capture.FinalPart, capture.RetainedBytes, capture.DiscardedBytes = body, retained, lost
+			handoff, err := json.Marshal(capture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeCaptureFixture(t, dir, reviewer.LocalCaptureFile, handoff)
+			first, _, err := agentoutput.DecodeSealedPart(bodies[0])
+			if err != nil || !bytes.Equal(first.Records[1].Data, []byte(tc.prefix)) {
+				t.Fatalf("fixture did not split the record at the expected boundary: %v", err)
+			}
+
+			if tc.missingPrefix {
+				if err := os.Remove(filepath.Join(dir, agentoutput.PartName(1))); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var sink artifacts.Store = store
+			if tc.uploadFailure {
+				sink = putFailureStore{store, agentoutput.PartName(1)}
+			}
+			finish := MirrorReviewCapture(t.Context(), sink, "test-bucket", output, dir, identity.Local)
+			mirrored, err := finish()
+			if tc.missingPrefix {
+				if err == nil || mirrored.Metadata.Complete || len(store.objects) != 0 ||
+					mirrored.RetainedBytes != int64(len(intact)) || mirrored.StorageDiscardedBytes != 0 {
+					t.Fatalf("missing-part capture accounting: %+v, err=%v", mirrored.Metadata, err)
+				}
+				part, _, err := agentoutput.DecodeSealedPart(mirrored.FinalPart)
+				if err != nil || len(part.Records) != 1 || string(part.Records[0].Data) != intact {
+					t.Fatalf("standalone final record was lost: %v", err)
+				}
+				return
+			}
+			if tc.uploadFailure {
+				if err == nil || mirrored.Metadata.Complete || len(store.objects) != 0 || mirrored.RetainedBytes != 0 ||
+					mirrored.StorageDiscardedBytes != retained {
+					t.Fatalf("failed upload accounting: retained=%d discarded=%d, err=%v", mirrored.RetainedBytes, mirrored.StorageDiscardedBytes, err)
+				}
+				return
+			}
+			if tc.unsafe {
+				if err == nil || mirrored.Metadata.Complete || len(store.objects) != 0 || len(mirrored.FinalPart) != 0 || mirrored.RetainedBytes != 0 || mirrored.StorageDiscardedBytes != 0 {
+					t.Fatalf("unsafe fragments were accepted: keys=%d complete=%t retained=%d err=%v", len(store.objects), mirrored.Metadata.Complete, mirrored.RetainedBytes, err)
+				}
+				return
+			}
+			if err != nil || !mirrored.Metadata.Complete || len(store.objects) != len(bodies) ||
+				!bytes.Equal(mirrored.FinalPart, body) || mirrored.RetainedBytes != retained {
+				t.Fatalf("screened capture was lost: keys=%d complete=%t retained=%d err=%v", len(store.objects), mirrored.Metadata.Complete, mirrored.RetainedBytes, err)
+			}
+			for n, want := range bodies {
+				if got := store.objects[output+"/"+agentoutput.PartName(n+1)]; !bytes.Equal(got, want) {
+					t.Errorf("part %d changed during mirroring", n+1)
+				}
+			}
+		})
+	}
+}
+
+func TestMissingLocalCaptureCommitsEmptyPartInventory(t *testing.T) {
+	store := newMemStore()
+	commit := contractCommit(reviewer.Codex, store)
+	m := commit.Manifest
+	dir := manifests.ReviewPrefix(m.Provider, m.ReviewerKey(), m.ProviderAttemptID)
+	prefix, err := artifacts.RunKey(m.RunID, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := MirrorReviewCapture(t.Context(), store, commit.Bucket, prefix+"/output", t.TempDir(), m.ProviderAttemptID)
+	commit.Capture, err = finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit.Capture.Metadata.Provider, commit.Capture.Metadata.Model, commit.Capture.Metadata.Reasoning = m.Provider, m.Model, m.Reasoning
+	commit.RunErr = Classified(m.Provider, reviewer.LaunchFailed, "launch", "test container did not start")
+	if result := CommitProvider(t.Context(), commit); !ManifestCommitted(result) {
+		t.Fatal(result.Err)
+	}
+	raw := store.objects[prefix+"/"+manifests.ReviewResultFile]
+	result, err := manifests.DecodeReviewResult(raw)
+	if err != nil || result.Manifest.Outcome != "failed" || result.Capture == nil || result.Capture.Metadata.Gap != "local capture handoff is missing" {
+		t.Fatalf("missing capture did not yield a failed result with a gap: %v", err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	var wire struct {
+		Capture struct {
+			Parts json.RawMessage
+		}
+	}
+	if err := json.NewDecoder(zr).Decode(&wire); err != nil {
+		t.Fatal(err)
+	}
+	if string(wire.Capture.Parts) != "[]" {
+		t.Fatalf("serialized part inventory = %s, want []", wire.Capture.Parts)
+	}
+}
+
+func writeCaptureFixture(t *testing.T, dir, name string, body []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type pacedMirrorStore struct {
+	*memStore
+}
+
+func (s pacedMirrorStore) PutImmutable(ctx context.Context, bucket, key string, src io.Reader, size int64, sum, content string) error {
+	if strings.Contains(key, "/output/") {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(60 * time.Millisecond):
+		}
+	}
+	return s.memStore.PutImmutable(ctx, bucket, key, src, size, sum, content)
+}
+
+func TestMirrorReviewCaptureGivesHeldPartsFreshDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		id := agentoutput.Invocation{Local: "providerattempt1"}
+		capture := reviewer.SealedEvidence{Identity: id, Metadata: reviewer.EvidenceIndex{
+			Version: "execution-evidence.v1", Complete: true, Chunks: []reviewer.EvidenceChunk{}, Unavailable: []string{},
+		}}
+		spool := agentoutput.NewSpool(id, func(part agentoutput.SealedPart) {
+			body, info, err := agentoutput.EncodeSealedPart(part)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeCaptureFixture(t, dir, agentoutput.PartName(info.Sequence), body)
+			capture.Parts = append(capture.Parts, info)
+		})
+		block := bytes.Repeat([]byte{'x'}, agentoutput.SealBytes)
+		spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Data: block})
+		spool.Add(agentoutput.ScreenedRecord{Stream: "stderr", Data: block[:len(block)-1]})
+		spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Data: []byte("tail")})
+		final, kept, _ := spool.Finish()
+		var err error
+		capture.FinalPart, _, err = agentoutput.EncodeSealedPart(final)
+		if err != nil {
+			t.Fatal(err)
+		}
+		capture.RetainedBytes = kept
+		blob, err := json.Marshal(capture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeCaptureFixture(t, dir, reviewer.LocalCaptureFile, blob)
+
+		store := pacedMirrorStore{newMemStore()}
+		done := mirrorReviewCapture(t.Context(), store, "test-bucket", "test/output", dir, id.Local, 90*time.Millisecond)
+		mirrored, err := done()
+		if err != nil || !mirrored.Metadata.Complete || len(store.objects) != 2 || mirrored.RetainedBytes != kept {
+			t.Fatalf("held part lost its upload budget: keys=%d retained=%d err=%v", len(store.objects), mirrored.RetainedBytes, err)
+		}
+	})
+}
+
+func TestMirrorPartPutTimeoutUsesSharedCap(t *testing.T) {
+	if got := mirrorPutTimeout(128 << 20); got != reviewer.CapturePartPutMax {
+		t.Fatalf("max mirror PUT timeout=%v, want %v", got, reviewer.CapturePartPutMax)
+	}
+}

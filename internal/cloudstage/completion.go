@@ -54,16 +54,16 @@ func (c Completion) Result(ctx context.Context, store artifacts.Store) (string, 
 	mode := c.mode
 	var refs []manifests.ObjectIdentity
 	var runID, bucket, norm string
-	var selected []stage.ProviderAttemptIdentity
+	var selected stage.ProviderAttemptIdentity
 	switch mode {
 	case "review":
 		r := c.review
 		runID, bucket = r.RunID, r.Bucket
-		selected = []stage.ProviderAttemptIdentity{{Provider: r.Provider, ReviewerID: r.ReviewerID, AttemptID: r.ProviderAttemptID}}
+		selected = stage.ProviderAttemptIdentity{Provider: r.Provider, ReviewerID: r.ReviewerID, AttemptID: r.ProviderAttemptID}
 	case "extract":
 		r := c.normalization
 		runID, bucket, norm = r.RunID, r.Bucket, r.ConsolidationAttemptID
-		selected = []stage.ProviderAttemptIdentity{{Provider: r.Provider, ReviewerID: r.ReviewerID, AttemptID: r.ProviderAttemptID}}
+		selected = stage.ProviderAttemptIdentity{Provider: r.Provider, ReviewerID: r.ReviewerID, AttemptID: r.ProviderAttemptID}
 	case "normalize":
 		r := c.consolidate
 		f, err := RequestFromExactKeys(ctx, store, PublishRequest{RunID: r.RunID, Bucket: r.Bucket, Providers: r.Providers, ConsolidationAttemptID: r.ConsolidationAttemptID})
@@ -88,7 +88,7 @@ func (c Completion) Result(ctx context.Context, store artifacts.Store) (string, 
 		if err != nil {
 			return "", err
 		}
-		providers, err := stage.LoadProviderAttempts(ctx, store, bucket, runID, selected)
+		providers, err := stage.LoadProviderAttempts(ctx, store, bucket, runID, []stage.ProviderAttemptIdentity{selected})
 		if err != nil {
 			return "", err
 		}
@@ -104,7 +104,7 @@ func (c Completion) Result(ctx context.Context, store artifacts.Store) (string, 
 			return "", errors.New("completion model differs from frozen selection")
 		}
 		refs = append(refs, manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: run.Size, SHA256: run.SHA256}, manifests.ObjectIdentity{Path: p.ManifestPath, SizeBytes: p.ManifestSize, SHA256: p.ManifestSHA256})
-		if mode == "extract" && !stage.AllProvidersFailed(providers) {
+		if mode == "extract" && p.Manifest.Outcome == "success" {
 			e, err := stage.LoadNormalizationCompletion(ctx, store, bucket, run, p, norm)
 			if err != nil {
 				return "", err

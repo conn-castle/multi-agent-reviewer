@@ -1,4 +1,4 @@
-// Package agentoutput reads screened output parts independently of stage records.
+// Package agentoutput seals and verifies screened output parts.
 package agentoutput
 
 import (

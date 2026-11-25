@@ -149,17 +149,17 @@ func (r Reporter) nativeOutcome(ctx context.Context, req cloudstage.PrepareReque
 	if r.Evidence == nil {
 		return nil
 	}
-	loaded, err := stage.LoadProviderAttempts(ctx, r.Evidence, req.Bucket, req.RunID, []stage.ProviderAttemptIdentity{{ReviewerID: branch.ReviewerID, Provider: branch.Provider, AttemptID: branch.ProviderAttemptID}})
+	id := stage.ProviderAttemptIdentity{ReviewerID: branch.ReviewerID, Provider: branch.Provider, AttemptID: branch.ProviderAttemptID}
+	loaded, err := stage.LoadProviderManifest(ctx, r.Evidence, req.Bucket, req.RunID, id)
+	if err == nil {
+		err = stage.VerifyProviderLaunch(ctx, r.Evidence, req.Bucket, req.RunID, loaded.Manifest)
+	}
 	if err != nil {
 		slog.WarnContext(ctx, "review_native_outcome_unverified", "run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider,
 			"provider_attempt_id", branch.ProviderAttemptID, "detail", reviewer.FailureMessage(err))
 		return nil
 	}
-	outcome := "success"
-	if stage.AllProvidersFailed(loaded) {
-		outcome = "failed"
-	}
-	return &NativeOutcome{BranchIdentity: BranchIdentity{ReviewerID: branch.ReviewerKey(), Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID}, Outcome: outcome}
+	return &NativeOutcome{BranchIdentity: BranchIdentity{ReviewerID: branch.ReviewerKey(), Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID}, Outcome: loaded.Manifest.Outcome}
 }
 
 // reportBranch derives the typed result from artifacts. The payload identity

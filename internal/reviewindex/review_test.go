@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -23,6 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewindex"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 func storedBytes(t *testing.T, s fixtureStore, key string) []byte {
@@ -710,4 +712,101 @@ func TestMergedEventDropsReasonForFilledField(t *testing.T) {
 	hasIssue(t, r, runKey(i.RunID, strings.TrimSuffix(manifests.ProviderAttemptPath(i.Providers[0].Provider, i.Providers[0].ProviderAttemptID), "/manifest.json")), "ambiguous_attempt")
 	get(t, c, true, `SELECT workflow_error='ECS.AmazonECSException' AND NOT unavailable ? 'workflow_error'
 		FROM mar_index.steps WHERE kind='review'`)
+}
+
+func TestReviewResultProjectsSameFactsAsHistoricalReview(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := start(t, s, "real", reviewer.Codex)
+	input := prepareRun(t, s, i, true)
+	work := i.Providers[0]
+	providerWith(t, s, i, work, input, true, true, nil)
+	w := workflow{machine: "ReviewMachine", run: i.RunID}
+	task := taskARN(63)
+	_, done := w.task("CodexReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), task, "", "review", "")
+	w.end(t, s, i, types.ExecutionStatusSucceeded, done)
+	fullStop(t, s, task, w.arn())
+	runLoad(t, url, s, false)
+	facts := func() [3]string {
+		var data [3]string
+		queries := []string{
+			"SELECT COALESCE(jsonb_agg(to_jsonb(s)-'sources')::text,'[]') FROM mar_index.steps s WHERE kind='review'",
+			"SELECT COALESCE(jsonb_agg(to_jsonb(s)-'sources' ORDER BY model_key)::text,'[]') FROM mar_index.token_use s",
+			"SELECT COALESCE(jsonb_agg(to_jsonb(s)-'sources'-'source_key' ORDER BY kind)::text,'[]') FROM mar_index.timing s WHERE kind IN ('native','manifest')",
+		}
+		for n, q := range queries {
+			if err := c.QueryRow(t.Context(), q).Scan(&data[n]); err != nil {
+				t.Fatal(err)
+			}
+			if data[n] == "[]" {
+				t.Fatalf("historical fixture projected no facts for %q", q)
+			}
+		}
+		return data
+	}
+	oldFacts := facts()
+	oldPath := manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)
+	oldKey := runKey(i.RunID, oldPath)
+	m := stored[manifests.ProviderAttempt](t, s, oldKey)
+	evidence := stored[reviewer.EvidenceIndex](t, s, runKey(i.RunID, m.ExecutionEvidence.Path))
+	native := storedBytes(t, s, runKey(i.RunID, manifests.ProviderOutputPath(work.Provider, work.ProviderAttemptID)))
+	identity := agentoutput.Invocation{ECS: task}
+	var sealed agentoutput.SealedPart
+	spool := agentoutput.NewSpool(identity, func(p agentoutput.SealedPart) { sealed = p })
+	noise := bytes.Repeat([]byte("a"), agentoutput.SealBytes)
+	spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Invocation: 1, Data: noise})
+	partBody, partInfo, err := agentoutput.EncodeSealedPart(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	final, kept, lost := spool.Finish()
+	finalBody, _, err := agentoutput.EncodeSealedPart(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partKey := runKey(i.RunID, manifests.ReviewPrefix(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)+"/output/000001.gz")
+	put(t, s, partKey, partBody)
+	for _, file := range []string{oldKey, runKey(i.RunID, m.ExecutionEvidence.Path), runKey(i.RunID, manifests.ProviderOutputPath(work.Provider, work.ProviderAttemptID))} {
+		if err := os.Remove(s.path(file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := runLoad(t, url, s, true)
+	hasIssue(t, r, partKey, "sealed_capture_without_result")
+	m.NativeOutput.Path = ""
+	result := manifests.ReviewResult{
+		Manifest: m, NativeOutput: native, Measurements: telemetry.UnstartedMeasurements(),
+		Capture: &reviewer.SealedEvidence{Metadata: evidence, Identity: identity, Parts: []agentoutput.PartInfo{partInfo}, FinalPart: finalBody, RetainedBytes: kept, DiscardedBytes: lost},
+	}
+	body, err := manifests.EncodeReviewResult(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultKey := runKey(i.RunID, manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID))
+	put(t, s, resultKey, body)
+	r = runLoad(t, url, s, true)
+	for _, issue := range r.Issues {
+		if strings.HasPrefix(issue.Key, resultKey+"/") {
+			t.Errorf("inline result was probed as a directory: %+v", issue)
+		}
+	}
+	if got := facts(); got != oldFacts {
+		t.Fatalf("new facts=%s\nold facts=%s", got, oldFacts)
+	}
+	extra := sealed
+	extra.Sequence = 2
+	extraBody, _, err := agentoutput.EncodeSealedPart(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraKey := runKey(i.RunID, manifests.ReviewPrefix(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)+"/output/000002.gz")
+	put(t, s, extraKey, extraBody)
+	r = runLoad(t, url, s, true)
+	hasIssue(t, r, extraKey, "sealed_capture_without_verified_inventory")
+	if err := os.WriteFile(s.path(resultKey), []byte("corrupt gzip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = runLoad(t, url, s, true)
+	hasIssue(t, r, partKey, "sealed_capture_without_verified_inventory")
+	hasIssue(t, r, extraKey, "sealed_capture_without_verified_inventory")
 }

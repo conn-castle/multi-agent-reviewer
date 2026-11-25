@@ -26,8 +26,8 @@ type TaskResult struct {
 	Generation    int64  `json:"generation"`
 	RedriveCount  int32  `json:"redrive_count"`
 	TaskFacts
-	Measurements telemetry.Measurements `json:"measurements"`
-	Resources    map[string]any         `json:"resources,omitempty"`
+	Measurements telemetry.TaskMeasurements `json:"measurements"`
+	Resources    map[string]any             `json:"resources,omitempty"`
 }
 
 // TaskFacts are product facts that can be compared across task retries.

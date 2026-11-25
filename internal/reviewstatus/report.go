@@ -48,6 +48,8 @@ type Reporter struct {
 	SFN                 Executions
 	ExecutionPrefix     string
 	Bucket              string
+	// ReadProviderManifest is required when reporting reviewer outcomes.
+	ReadProviderManifest func(context.Context, string, stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error)
 	// Read returns nil only for a missing object, never for an access/transport error.
 	Read   func(context.Context, string) ([]byte, error)
 	GitHub func(context.Context, string) (GitHub, error)
@@ -114,9 +116,27 @@ type Result struct {
 // service failure; its Lambda error type is ReportFailed.service.
 const ServiceFailureClass = "service"
 
+// NewReporter checks the required manifest reader when wiring the handler.
+func NewReporter(config Reporter) (Reporter, error) {
+	if err := config.validate(); err != nil {
+		return Reporter{}, err
+	}
+	return config, nil
+}
+
+func (r Reporter) validate() error {
+	if r.ReadProviderManifest == nil {
+		return failure.New("provider manifest reader is not configured")
+	}
+	return nil
+}
+
 func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error) {
 	ctx = telemetry.Logs(ctx, "report")
 	result := Result{Status: "unknown"}
+	if err := r.validate(); err != nil {
+		return result, err
+	}
 	err := r.report(ctx, event, &result)
 	return result, err
 }
@@ -212,7 +232,8 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "normalization report cannot be combined with a Check update"}
 	}
 	if event.Join != nil {
-		logJoin(ctx, arn, req, *event.Join)
+		joinErr := r.logJoin(ctx, arn, req, *event.Join)
+		defer func() { retErr = joinFailures(retErr, joinErr) }()
 	}
 
 	switch {
@@ -236,7 +257,9 @@ func (r Reporter) latestAttempt(ctx context.Context, arn string, req cloudstage.
 	}
 	if latest.Execution != "" && latest.Execution != arn {
 		if join != nil {
-			logJoin(ctx, arn, req, *join)
+			if err := r.logJoin(ctx, arn, req, *join); err != nil {
+				return 0, "", true, err
+			}
 		}
 		stale := logctx.With(ctx, "latest_execution_arn", logctx.ExecutionARN(latest.Execution))
 		var id int64
@@ -279,7 +302,9 @@ func (r Reporter) recordFixtureJoin(ctx context.Context, arn string, req cloudst
 	if !fixture || event.Join == nil || event.Normalization != nil {
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "join", Message: "fixture join request does not match a fixture execution"}
 	}
-	logJoin(ctx, arn, req, *event.Join)
+	if err := r.logJoin(ctx, arn, req, *event.Join); err != nil {
+		return err
+	}
 	result.Status = "recorded"
 	return nil
 }
@@ -609,20 +634,31 @@ func (s *checkSummary) writeReconnectLinks(managementURL string) {
 	}
 }
 
+func (r Reporter) readProviderResult(ctx context.Context, runID string, p cloudstage.ProviderWork) (stage.LoadedProviderAttempt, error) {
+	id := stage.ProviderAttemptIdentity{Provider: p.Provider, ReviewerID: p.ReviewerID, AttemptID: p.ProviderAttemptID}
+	key := artifacts.RunPrefix(runID) + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "read_status_artifact", Resource: key})
+	attempt, err := r.ReadProviderManifest(ctx, runID, id)
+	finish(telemetry.Event{ResponseSHA256: attempt.ManifestSHA256, ResponseBytes: attempt.ManifestSize}, err)
+	return attempt, err
+}
+
 // reviewerOutcomes adds each reviewer's outcome (and a native success's normalization) and counts successes.
 func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req cloudstage.PrepareRequest, run prepare.Manifest, runRaw []byte, states map[string]string, finished bool) (successes int, evidenceErr error) {
 	loadedRun := stage.LoadedRun{Manifest: run}
 	loadedRun.Size, loadedRun.SHA256 = artifacts.HashBytes(runRaw)
 	for _, provider := range req.Providers {
-		raw, err := r.readRunArtifact(ctx, req.RunID, manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID))
+		loaded, err := r.readProviderResult(ctx, req.RunID, provider)
 		class := missingOutcome(states[provider.ReviewerKey()], finished)
 		incomplete, nativeSuccess, returned := "", false, false
 		detail := ""
-		if err != nil {
+		if errors.Is(err, stage.ErrInvalidProviderCommit) {
+			class = "invalid_manifest"
+		} else if err != nil && !errors.Is(err, stage.ErrMissing) {
 			evidenceErr = joinFailures(evidenceErr, evidenceFailure("reviewer "+provider.ReviewerKey()+" completion record could not be read", err))
 			class = "artifact_transfer_failed"
-		} else if raw != nil {
-			m, err := manifests.DecodeProviderAttempt(raw)
+		} else if err == nil {
+			m := loaded.Manifest
 			if err == nil && runRaw != nil && m.Outcome == "success" {
 				err = validateSuccessfulReviewer(run, runRaw, m)
 				if err != nil {
@@ -714,6 +750,9 @@ func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req
 func incompleteCapture(ref *reviewer.EvidenceReference) string {
 	if ref == nil || ref.Complete {
 		return ""
+	}
+	if strings.HasSuffix(ref.Path, "/"+manifests.ReviewResultFile) {
+		return "Review result"
 	}
 	if strings.Contains(ref.Path, "/"+agentoutput.Folder) {
 		return "agent output parts"

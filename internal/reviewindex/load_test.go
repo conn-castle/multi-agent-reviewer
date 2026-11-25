@@ -168,6 +168,9 @@ func (s fixtureStore) PutImmutable(_ context.Context, _, key string, src io.Read
 }
 func (s fixtureStore) GetExact(_ context.Context, _, key string, dst io.Writer, max int64) (int64, string, error) {
 	b, err := os.ReadFile(s.path(key))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, "", fixtureNotFound{err}
+	}
 	if err != nil {
 		return 0, "", err
 	}
@@ -178,6 +181,12 @@ func (s fixtureStore) GetExact(_ context.Context, _, key string, dst io.Writer, 
 	_, err = dst.Write(b)
 	return n, h, err
 }
+
+type fixtureNotFound struct{ error }
+
+func (e fixtureNotFound) Unwrap() error     { return e.error }
+func (fixtureNotFound) HTTPStatusCode() int { return 404 }
+
 func (s fixtureStore) GetVerified(ctx context.Context, bucket, key string, dst io.Writer, size int64, sum string) error {
 	var b bytes.Buffer
 	n, h, err := s.GetExact(ctx, bucket, key, &b, size)
@@ -486,15 +495,19 @@ func providerWithCapture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, 
 		ref := put(t, s, runKey(i.RunID, rel), body)
 		a.ExecutionEvidence = &reviewer.EvidenceReference{Path: rel, SHA256: ref.SHA256, SizeBytes: ref.SizeBytes, Complete: c.Complete, Gap: c.Gap}
 	}
-	var inspected *reviewer.InspectedOutput
+	a.Outcome, a.Classification, a.CheckoutIntegrity = "failed", string(reviewer.InvalidOutput), "clean"
+	a.CompletedAt = origin.Format(time.RFC3339)
 	if succeed {
-		inspected = &reviewer.InspectedOutput{Body: []byte("README wording may surprise a maintainer in this fixture.\n\nThe remaining change looks consistent with the intended update.\n")}
+		native := []byte("README wording may surprise a maintainer in this fixture.\n\nThe remaining change looks consistent with the intended update.\n")
+		ref := put(t, s, runKey(i.RunID, manifests.ProviderOutputPath(p.Provider, pID)), native)
+		a.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: ref.SizeBytes, SHA256: ref.SHA256}
+		a.Outcome, a.Classification = "success", string(reviewer.Success)
 	}
-	result := stage.CommitProvider(t.Context(), stage.ProviderCommit{Store: s, Now: func() time.Time { return origin }, Bucket: testBucket,
-		Manifest: a, Started: origin, Inspected: inspected})
-	if succeed && result.Err != nil || result.ManifestSize == 0 {
-		t.Fatal(result.Err)
+	raw, err := stage.EncodeAttempt(a)
+	if err != nil {
+		t.Fatal(err)
 	}
+	put(t, s, runKey(i.RunID, manifests.ProviderAttemptPath(p.Provider, pID)), raw)
 }
 
 func normalizeFixture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork) cloudstage.NormalizeRequest {

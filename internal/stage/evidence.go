@@ -24,8 +24,8 @@ func mirrorPutTimeout(size int64) time.Duration {
 	if size > 0 {
 		timeout += time.Duration(size/(1<<20)) * time.Second
 	}
-	if timeout > 45*time.Second {
-		return 45 * time.Second
+	if timeout > reviewer.CapturePartPutMax {
+		return reviewer.CapturePartPutMax
 	}
 	return timeout
 }

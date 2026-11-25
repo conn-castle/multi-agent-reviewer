@@ -155,13 +155,16 @@ explicitly. It does not create approval or change-request verdicts.
 | Aurora PostgreSQL      | Terminal run/attempt history and publication index                                     |
 | EFS / SSM SecureString | Required native credentials and GitHub/management secrets                              |
 
-Artifacts are under `runs/<run_id>/`; provider, normalization, consolidation, and recovery
-attempts have separate identities. Completion manifests are written after their
-objects and bind those objects by size/hash. Missing or unreadable manifests
-are not successful empty results. Historical immutable formats are verified
-under their original contracts; current schema changes do not rewrite old runs.
-The detailed schemas are in [schemas](../schemas/) and the shared handoff is in
-[internal/stage](../internal/stage/).
+Artifacts are under `runs/<run_id>/`. Review commits
+`review/<provider>/<reviewer>/<attempt>/result.json.gz` once per attempt, binding the
+manifest, exact native text, measured work, and the capture inventory and final
+part. Full 4 MiB capture parts appear under `output/` alongside the result and
+survive a task kill. Review's INFO heartbeat carries the last sampled task
+state. Normalize, Consolidate, and Resume use verified native bytes from the
+result or the historical provider manifest and native file. Normalize and
+Consolidate still commit their manifests after the objects they bind.
+See [Review evidence](review-evidence.md) for the capture and verification
+contracts.
 
 ## Triggers, settings, and dashboard
 

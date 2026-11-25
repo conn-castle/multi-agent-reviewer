@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const (
@@ -500,21 +502,26 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 			return Result{}, outcome{}, failure("canonical_run", "provider_mismatch", "reviewer provider differs from frozen run settings", nil)
 		}
 	}
-	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
-	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, manifestKey); err != nil {
+	reviewerKey := manifests.ReviewerKey(event.Provider, event.ReviewerID)
+	step := manifests.ReviewPrefix(event.Provider, reviewerKey, event.ProviderAttemptID)
+	resultKey, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, reviewerKey, event.ProviderAttemptID))
+	id := stage.ProviderAttemptIdentity{Provider: event.Provider, ReviewerID: event.ReviewerID, AttemptID: event.ProviderAttemptID}
+	existing, err := stage.LoadProviderManifest(ctx, r.Store, event.Bucket, event.RunID, id)
+	if errors.Is(err, stage.ErrInvalidProviderCommit) {
+		return Result{}, outcome{}, failure("provider_manifest_validation", "invalid_existing_manifest", "existing provider completion manifest is invalid", nil)
+	}
+	if err != nil && !errors.Is(err, stage.ErrMissing) {
 		return Result{}, outcome{}, failure("provider_manifest_existence", "existence_check_failed", "provider completion existence check failed", err)
-	} else if found {
-		m, decodeErr := manifests.DecodeProviderAttempt(existing)
+	}
+	if err == nil {
+		m := existing.Manifest
 		model, reasoning, selectionErr := selection(loaded.Manifest, manifests.ReviewerKey(event.Provider, event.ReviewerID))
-		if decodeErr == nil && m.ReviewerKey() != manifests.ReviewerKey(event.Provider, event.ReviewerID) {
-			return Result{}, outcome{}, failure("provider_manifest_validation", "invalid_existing_manifest", "existing completion belongs to another reviewer instance", nil)
-		}
 		// Before consuming the snapshot, the host cannot assert its digest or
 		// frozen model selection. Such a failed completion is still canonical.
 		snapshotMatches := m.UnverifiedInput() || (m.Input.RunManifestPath == "run-manifest.json" &&
 			m.Input.RunManifestSHA256 == loaded.SHA256 && m.Input.RunManifestSizeBytes == loaded.Size &&
 			m.Model == model && m.Reasoning == reasoning)
-		if decodeErr != nil || selectionErr != nil || m.RunID != event.RunID || m.Provider != event.Provider || m.ProviderAttemptID != event.ProviderAttemptID || !snapshotMatches {
+		if selectionErr != nil || !snapshotMatches {
 			return Result{}, outcome{}, failure("provider_manifest_validation", "invalid_existing_manifest", "existing provider completion manifest is invalid", nil)
 		}
 		if m.RecordedBy == "orchestration" {
@@ -522,8 +529,7 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 				return Result{}, outcome{}, err
 			}
 		}
-		_, sum := artifacts.HashBytes(existing)
-		return Result{Status: "recorded", LaunchAttempt: event.LaunchAttempt, ManifestSHA256: sum}, outcome{reason: "existing_completion"}, nil
+		return Result{Status: "recorded", LaunchAttempt: event.LaunchAttempt, ManifestSHA256: existing.ManifestSHA256}, outcome{reason: "existing_completion"}, nil
 	}
 	// A committed native outcome is canonical even when its process exited
 	// unsuccessfully. Pre-start proof is required only to retry or create an
@@ -542,7 +548,7 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 	}
 	ctx = logctx.With(ctx, logctx.TaskARN, logctx.LogTaskARN(cause.TaskARN))
 	now := r.now()
-	evidencePath := "providers/" + event.Provider + "/review/" + event.ProviderAttemptID + "/evidence/launch/" + strconv.Itoa(event.LaunchAttempt) + ".json"
+	evidencePath := step + "/evidence/launch/" + strconv.Itoa(event.LaunchAttempt) + ".json"
 	evidenceKey, _ := artifacts.RunKey(event.RunID, evidencePath)
 	evidenceRaw, err := r.loadOrCreateEvidence(ctx, event, cause, failures, now, evidenceKey)
 	if err != nil {
@@ -583,12 +589,12 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 		item, _ := loaded.Manifest.Settings.Settings.FindInstance(manifests.ReviewerKey(event.Provider, event.ReviewerID))
 		manifest.ReviewerLabel, manifest.ReviewIntensity = item.Label, item.ReviewIntensity
 	}
-	manifestRaw, err := stage.EncodeAttempt(manifest)
+	manifestRaw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: manifest, Measurements: telemetry.UnstartedMeasurements()})
 	if err != nil {
 		return Result{}, outcome{}, failure("provider_manifest_encoding", "encoding_failed", "orchestration provider manifest could not be encoded", err)
 	}
 	logctx.Phase(ctx, "commit_launch_failure_manifest")
-	if err := putCanonical(ctx, r.Store, event.Bucket, manifestKey, manifestRaw, "application/json"); err != nil {
+	if err := putCanonical(ctx, r.Store, event.Bucket, resultKey, manifestRaw, "application/gzip"); err != nil {
 		return Result{}, outcome{}, err
 	}
 	_, manifestSHA := artifacts.HashBytes(manifestRaw)
@@ -658,8 +664,8 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 		LaunchAttempt: event.LaunchAttempt, ExecutionARN: safeExecution(event.ExecutionARN), CorrelationID: correlation,
 		ReviewerID: safeReviewer(event), Phase: phase, Code: code, Detail: detail, Service: service,
 	}
-	if record.RunID != "" && record.Provider != "" && record.ProviderAttemptID != "" && correlation != "unavailable" && record.LaunchAttempt >= 0 && record.LaunchAttempt <= maxLaunchTry {
-		record.Path = "providers/" + record.Provider + "/review/" + record.ProviderAttemptID + "/evidence/reconciliation-failures/" + strconv.Itoa(record.LaunchAttempt) + "-" + correlation + ".json"
+	if record.RunID != "" && record.ReviewerID != "" && record.ProviderAttemptID != "" && correlation != "unavailable" && record.LaunchAttempt >= 0 && record.LaunchAttempt <= maxLaunchTry {
+		record.Path = manifests.ReviewPrefix(record.Provider, record.ReviewerID, record.ProviderAttemptID) + "/evidence/reconciliation-failures/" + strconv.Itoa(record.LaunchAttempt) + "-" + correlation + ".json"
 	}
 	attrs := []any{"run_id", record.RunID, "reviewer_id", safeReviewer(event), "provider", record.Provider,
 		logctx.ProviderAttemptID, record.ProviderAttemptID,
@@ -739,7 +745,7 @@ func safeCorrelation(value string) bool {
 }
 
 func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause taskCause, failures []manifests.ProviderLaunchFailure, now time.Time, key string) ([]byte, error) {
-	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, key); err != nil {
+	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, key, artifacts.MaxManifestBytes); err != nil {
 		return nil, failure("launch_evidence_existence", "existence_check_failed", "launch evidence existence check failed", err)
 	} else if found {
 		if problem := existingEvidenceProblem(existing, event, cause, failures); problem != "" {
@@ -762,7 +768,7 @@ func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause
 	if !errors.Is(err, artifacts.ErrAlreadyExists) {
 		return nil, failure("launch_evidence_persistence", "evidence_write_failed", "launch evidence could not be retained", err)
 	}
-	existing, found, readErr := readExisting(ctx, r.Store, event.Bucket, key)
+	existing, found, readErr := readExisting(ctx, r.Store, event.Bucket, key, artifacts.MaxManifestBytes)
 	if readErr != nil || !found {
 		return nil, failure("launch_evidence_persistence", "conflict_verification_failed", "launch evidence conflict could not be verified", readErr)
 	}
@@ -1130,7 +1136,7 @@ func sameFailures(got, want []manifests.ProviderLaunchFailure) bool {
 	return true
 }
 
-func readExisting(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, bool, error) {
+func readExisting(ctx context.Context, store artifacts.Store, bucket, key string, limit int64) ([]byte, bool, error) {
 	existence, ok := store.(interface {
 		ExactObjectExists(context.Context, string, string) (bool, error)
 	})
@@ -1145,7 +1151,7 @@ func readExisting(ctx context.Context, store artifacts.Store, bucket, key string
 		return nil, false, nil
 	}
 	var buf bytes.Buffer
-	_, _, err = store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes)
+	_, _, err = store.GetExact(ctx, bucket, key, &buf, limit)
 	if err == nil {
 		return buf.Bytes(), true, nil
 	}
@@ -1165,12 +1171,11 @@ func putCanonical(ctx context.Context, store artifacts.Store, bucket, key string
 	if !errors.Is(err, artifacts.ErrAlreadyExists) {
 		return failure("provider_manifest_persistence", "manifest_write_failed", "provider launch outcome could not be committed", err)
 	}
-	var existing bytes.Buffer
-	existingSize, existingSHA, readErr := store.GetExact(ctx, bucket, key, &existing, artifacts.MaxManifestBytes)
+	existingSize, existingSHA, readErr := artifacts.ReadExact(ctx, store, bucket, key, manifests.MaxReviewResultBytes, func(io.Reader) {})
 	if readErr != nil {
 		return failure("provider_manifest_persistence", "conflict_verification_failed", "provider launch outcome conflict could not be verified", readErr)
 	}
-	if existingSize != size || existingSHA != sum || !bytes.Equal(existing.Bytes(), raw) {
+	if existingSize != size || existingSHA != sum {
 		return failure("provider_manifest_validation", "conflicting_existing_manifest", "existing provider completion conflicts with the orchestration outcome", nil)
 	}
 	return nil

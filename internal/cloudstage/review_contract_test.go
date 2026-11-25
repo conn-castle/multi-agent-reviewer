@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -55,12 +56,11 @@ func TestReviewFailureBeforeSnapshotProducesValidCompletion(t *testing.T) {
 			req := ReviewRequest{RunID: "abcdefghijklmnop", Bucket: "test-bucket", Provider: provider, ProviderAttemptID: "providerattempt1"}
 			started := time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC)
 			host := Host{Now: func() time.Time { return started.Add(time.Second) }}
-			out, err := commitReview(context.Background(), host, store, req, started, nil, stage.Classified(provider, stage.ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"), nil)
+			out, err := commitReview(context.Background(), host, store, req, started, nil, stage.Classified(provider, stage.ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"), nil, nil)
 			if err != nil || out.Status != StatusRecorded {
 				t.Fatalf("completion=%+v err=%v", out, err)
 			}
-			key, _ := artifacts.AttemptKey(req.RunID, provider, req.ProviderAttemptID, "manifest.json")
-			m, err := manifests.DecodeProviderAttempt(store.objects[key])
+			m := storedReviewResult(t, store, req.RunID, provider, req.ProviderAttemptID).Manifest
 			if err != nil {
 				t.Fatalf("pre-input failure produced unreadable completion: %v", err)
 			}
@@ -88,17 +88,20 @@ func TestReviewCompletionLogsRecordedFailureAndIncompleteEvidence(t *testing.T) 
 				manifest := stage.NewProviderManifest(req.RunID, provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
 				var runErr error
 				var inspected *reviewer.InspectedOutput
+				var capture *reviewer.SealedEvidence
 				wantClass, wantEvidence := "native_failed", "not_started"
 				if nativeFailed {
 					code := 2
 					runErr = &reviewer.Error{Provider: provider, Classification: reviewer.NativeFailed, Phase: "review", Message: "native process failed", ExitCode: &code}
 				} else {
 					wantClass, wantEvidence = "success", "incomplete"
-					manifest.ExecutionEvidence = &reviewer.EvidenceReference{Path: strings.TrimSuffix(manifests.ProviderAttemptPath(provider, req.ProviderAttemptID), "manifest.json") + "evidence/native/index.json", Complete: false, Gap: "execution evidence storage failed"}
+					capture = &reviewer.SealedEvidence{Identity: agentoutput.Invocation{Local: "localinvocation1"},
+						Metadata: reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: "review", Provider: provider,
+							Model: manifest.Model, Reasoning: manifest.Reasoning, Gap: "execution evidence storage failed"}}
 					body := reviewer.InspectNativeBytes(provider, []byte("Valid native review prose."))
 					inspected = &body
 				}
-				out, err := commitReview(context.Background(), Host{}.defaults(), &memStore{objects: map[string][]byte{}}, req, start, &manifest, runErr, inspected)
+				out, err := commitReview(context.Background(), Host{}.defaults(), &memStore{objects: map[string][]byte{}}, req, start, &manifest, runErr, inspected, capture)
 				if err != nil || out.Status != StatusRecorded || out.Classification != wantClass {
 					t.Fatalf("changed product result: %+v %v", out, err)
 				}
@@ -125,23 +128,17 @@ func TestReviewCompletionLogsRecordedFailureAndIncompleteEvidence(t *testing.T) 
 	}
 }
 
-func TestReviewStartupFailureHasCorrelatedCause(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+func TestReviewRetainsUnavailableTaskMetadataInResult(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "invalid")
-	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"test-bucket","provider":"codex","reviewer_id":"reviewer-one","provider_attempt_id":"providerattempt1"}`)
-	out, err := Review(context.Background(), raw, Host{Store: &memStore{objects: map[string][]byte{}}})
-	if err == nil || !out.DiagnosticsIncomplete {
-		t.Fatalf("lost startup failure: %+v %v", out, err)
+	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"test-bucket","provider":"codex","reviewer_id":"codex","provider_attempt_id":"providerattempt1","fixture":true}`)
+	store := hostedSnapshot(t)
+	out, err := Review(context.Background(), raw, Host{Store: store})
+	if err != nil || out.Status != StatusRecorded {
+		t.Fatalf("unexpected startup outcome: %+v %v", out, err)
 	}
-	// The uncommitted startup failure names its branch and the specific cause.
-	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "stage_failure")
-	for key, want := range map[string]any{"run_id": "abcdefghijklmnop", "reviewer_id": "reviewer-one", "provider_attempt_id": "providerattempt1", "message": "task timing metadata endpoint is invalid", "diagnostics_incomplete": true} {
-		if record[key] != want {
-			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
-		}
+	result := storedReviewResult(t, store, "abcdefghijklmnop", "codex", "providerattempt1")
+	if result.Measurements.TaskUnavailable != "metadata_endpoint_invalid" || result.Measurements.Task != nil {
+		t.Fatalf("task startup metadata: %+v", result.Measurements)
 	}
 }
 
@@ -153,7 +150,7 @@ func TestReviewCompletionTextLogsNumericExitAndSafeDiagnosis(t *testing.T) {
 	code := 2
 	secret := "sk-ant-api03-" + strings.Repeat("A", 40)
 	req := ReviewRequest{RunID: "abcdefghijklmnop", Bucket: "test-bucket", Provider: reviewer.Codex, ProviderAttemptID: "providerattempt1"}
-	_, err := commitReview(context.Background(), Host{}.defaults(), &memStore{objects: map[string][]byte{}}, req, time.Now(), nil, &reviewer.Error{Provider: reviewer.Codex, Classification: reviewer.NativeFailed, Phase: "review", Message: secret, ExitCode: &code}, nil)
+	_, err := commitReview(context.Background(), Host{}.defaults(), &memStore{objects: map[string][]byte{}}, req, time.Now(), nil, &reviewer.Error{Provider: reviewer.Codex, Classification: reviewer.NativeFailed, Phase: "review", Message: secret, ExitCode: &code}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,8 +167,7 @@ func TestHostedReviewEarlyFailureRecordsNoGuessedSelection(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || out.Classification == string(reviewer.Success) {
 		t.Fatalf("early failure was not committed as a failure: %+v %v", out, err)
 	}
-	key, _ := artifacts.AttemptKey("abcdefghijklmnop", reviewer.Claude, "providerattempt1", "manifest.json")
-	m, err := manifests.DecodeProviderAttempt(store.objects[key])
+	m := storedReviewResult(t, store, "abcdefghijklmnop", "claude", "providerattempt1", "claude-fast").Manifest
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +212,7 @@ func TestReviewCompletionPrimaryCredentialFailureIsAnError(t *testing.T) {
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
 	runErr := &reviewer.Error{Provider: req.Provider, Phase: "auth-source", Classification: reviewer.LaunchFailed, Message: "native credential writer replaced the shared credential link; authentication storage requires attention"}
 	store := &memStore{objects: map[string][]byte{}}
-	if out, err := commitReview(context.Background(), Host{}.defaults(), store, req, start, &manifest, runErr, nil); err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.LaunchFailed) {
+	if out, err := commitReview(context.Background(), Host{}.defaults(), store, req, start, &manifest, runErr, nil, nil); err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.LaunchFailed) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	record := onlyRecord(t, records(), "review_completion")
@@ -253,11 +249,10 @@ func TestReviewCompletionKeepsCredentialFailureBehindNativeFailure(t *testing.T)
 			start := time.Now().UTC()
 			manifest := stage.NewProviderManifest(req.RunID, provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
 			store := &memStore{objects: map[string][]byte{}}
-			if out, err := commitReview(context.Background(), Host{}.defaults(), store, req, start, &manifest, runErr, nil); err != nil || out.Classification != string(reviewer.NativeFailed) {
+			if out, err := commitReview(context.Background(), Host{}.defaults(), store, req, start, &manifest, runErr, nil, nil); err != nil || out.Classification != string(reviewer.NativeFailed) {
 				t.Fatalf("outcome=%+v err=%v", out, err)
 			}
-			key, _ := artifacts.AttemptKey(req.RunID, provider, req.ProviderAttemptID, "manifest.json")
-			committed, err := manifests.DecodeProviderAttempt(store.objects[key])
+			committed := storedReviewResult(t, store, req.RunID, provider, req.ProviderAttemptID).Manifest
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -288,7 +283,7 @@ func TestReviewCompletionLogsFailureReasonAndInvocation(t *testing.T) {
 	start := time.Now().UTC()
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
 	runErr := &reviewer.Error{Provider: reviewer.Antigravity, Classification: reviewer.NativeFailed, Phase: "print", Message: "native renderer stalled", Reason: "renderer_stall", Invocation: 2, Signal: "SIGKILL"}
-	if _, err := commitReview(context.Background(), Host{}.defaults(), &memStore{objects: map[string][]byte{}}, req, start, &manifest, runErr, nil); err != nil {
+	if _, err := commitReview(context.Background(), Host{}.defaults(), &memStore{objects: map[string][]byte{}}, req, start, &manifest, runErr, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	record := onlyRecord(t, records(), "review_completion")

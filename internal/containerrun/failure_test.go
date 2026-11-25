@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -429,5 +430,41 @@ func TestSecretProjectionExplainsOnlyAuthenticationFailures(t *testing.T) {
 	(SecretProjection{Path: "/secret"}).LogUnavailable("run_id", "abcdefghijklmnop")
 	if logs.Len() != 0 {
 		t.Fatalf("projected secret logged as unavailable: %s", logs.String())
+	}
+}
+
+func TestCancelledReviewContainerAllowsCaptureDrain(t *testing.T) {
+	job := codexJob(t)
+	job.CaptureInvocation = "codexattempt0001"
+	stopArgs := filepath.Join(t.TempDir(), "stop-args")
+	started := filepath.Join(t.TempDir(), "waiting")
+	fakeDocker(t, map[string]string{"inspect": absentAfterRemoval,
+		"wait": "touch '" + started + "'\nexec sleep 30",
+		"stop": "printf '%s\\n' \"$@\" > '" + stopArgs + "'",
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := Run(ctx, job); done <- err }()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+waitForDocker:
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("docker wait did not start")
+		case <-tick.C:
+			if _, err := os.Stat(started); err == nil {
+				break waitForDocker
+			}
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Docker run returned %v", err)
+	}
+	body, err := os.ReadFile(stopArgs)
+	if err != nil || string(body) != "-t\n100\n"+job.Name+"\n" {
+		t.Fatalf("docker stop args=%q err=%v", body, err)
 	}
 }

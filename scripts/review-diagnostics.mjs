@@ -6,9 +6,45 @@
 import { readFileSync, opendirSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, relative, dirname, basename, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { outputStep, inspectOutput, checkOutputReference } from './review-agent-output.mjs';
 
+const MiB = 1024 * 1024;
+const reviewIdentity = '(codex|claude|antigravity|grok|muse)/([a-z][a-z0-9_-]{0,63})/([a-z0-9]{16})';
+const resultKey = new RegExp('^review/' + reviewIdentity + '/result\\.json\\.gz$');
+const sealedKey = new RegExp('^review/' + reviewIdentity + '/output/(\\d{6})\\.gz$');
+const legacyReviewKey = /^providers\/(codex|claude|antigravity|grok|muse)\/review\/([a-z0-9]{16})\/manifest\.json$/;
+const reconciliationKey = new RegExp('^(?:providers/(codex|claude|antigravity|grok|muse)/review/([a-z0-9]{16})|review/' + reviewIdentity + ')/evidence/reconciliation-failures/([0-2])-([a-zA-Z0-9-]{1,128})\\.json$');
+function gzipJSON(body, limit) {
+  return JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(gunzipSync(body, {maxOutputLength:limit})));
+}
+function base64(value) {
+  if(typeof value!=='string') throw Error('Invalid sealed capture encoding');
+  const body=Buffer.from(value,'base64');
+  if(body.toString('base64')!==value) throw Error('Invalid sealed capture encoding');
+  return body;
+}
+function sealedPart(body, sequence, bytes, owner) {
+  const part=gzipJSON(body,16*MiB);
+  const id=part.identity ?? {};
+  if(part.schema_version!=='agent-output-part.v2' || (sequence!==undefined && part.sequence!==sequence) ||
+    !(ecsTaskARN(id.ecs_task_arn) && id.local_invocation_id===undefined ||
+      id.ecs_task_arn===undefined && /^[a-z0-9]{16}$/.test(id.local_invocation_id ?? '')) ||
+    owner && (id.ecs_task_arn!==owner.ecs_task_arn || id.local_invocation_id!==owner.local_invocation_id) ||
+    !Array.isArray(part.records) && part.records!==null) throw Error('Invalid sealed capture identity');
+  let total=0, prior=0;
+  const records=(part.records ?? []).map(r=>{
+    const data=base64(r.data);
+    if(!Number.isSafeInteger(r.sequence) || r.sequence<1 || prior && r.sequence!==prior+1 ||
+      !/^[a-z][a-z0-9.-]{0,63}$/.test(r.stream ?? '') || data.length===0) throw Error('Invalid sealed capture record');
+    prior=r.sequence;
+    total+=data.length;
+    return {...r,data};
+  });
+  if(total>4*MiB || bytes!==undefined && total!==bytes) throw Error('Invalid sealed capture size');
+  return {identity:id,sequence:part.sequence,records,total};
+}
 const digest = body => createHash('sha256').update(body).digest('hex');
 const identity = value => typeof value === 'string' && /^[a-zA-Z0-9_./:+@ -]{1,250}$/.test(value) ? value : undefined;
 const timestamp = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT[\d:.+-]+Z?$/.test(value) ? value : undefined;
@@ -288,6 +324,13 @@ function inspectionFailure(error) {
   return 'evidence inspection failed: ' + safeErrorCode({name:error?.name});
 }
 
+const reviewDiagnosticErrors = new Set([
+  'Review result capture identity invalid', 'Review result measurements invalid',
+  'Invalid sealed capture inventory', 'Invalid sealed capture sequence', 'Invalid sealed capture size',
+  'Invalid sealed capture identity', 'Invalid sealed capture record', 'Invalid sealed capture encoding',
+  'Invalid final capture part', 'Final capture part missing',
+]);
+
 const codexUsageErrors = {
   invalidStatus: 'Invalid Codex usage status',
   invalidCounters: 'Invalid Codex usage counters',
@@ -296,7 +339,7 @@ const codexUsageErrors = {
 };
 
 // Counter availability is separate from native outcome and capture integrity.
-function nativeUsageSummary(index, provider) {
+function nativeUsageSummary(index, provider, captureComplete) {
   const errors=provider==='codex' ? codexUsageErrors : Object.fromEntries(Object.entries(codexUsageErrors).map(([key,value])=>[key,value.replace('Codex','Muse')]));
   const usage=index[provider+'_review_usage'];
   if(!usage) return {status:'unavailable',reasons:['session_accounting_not_captured']};
@@ -328,14 +371,14 @@ function nativeUsageSummary(index, provider) {
     }
     if(!Number.isSafeInteger(requestCount) || requestCount<0 || requests!==requestCount || (observed && JSON.stringify(sum)!==JSON.stringify(observed))) throw Error(errors.invalidCounters);
   }
-  const status=usage.status==='complete' && index.complete!==true ? 'partial' : usage.status;
+  const status=usage.status==='complete' && !captureComplete ? 'partial' : usage.status;
   return {status,reasons:(usage.reasons ?? []).map(identity).filter(Boolean),requests:requestCount,observed,total:status==='complete' ? total : undefined,...(models ? {models} : {})};
 }
 
 export function inspectRun(directory) {
   const root = resolve(directory);
   if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) throw Error('Run root must be a real directory');
-  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], launches: [], reconciliations: [], stages: [], tasks: [], publish_results: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in task metadata.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
+  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], review_measurements: [], publish_results: [], launches: [], reconciliations: [], stages: [], tasks: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in Review or Publish results and historical task metadata.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
   const published=[], seenPublish=new Set();
   const rejectedLegacy=new Set();
   let legacyWorkflow;
@@ -363,6 +406,157 @@ export function inspectRun(directory) {
   const manifestRun=runDoc?.schema_version==='run-manifest.v2' && /^[a-z0-9]{16}$/.test(runDoc.run_id) &&
     /^[a-f0-9]{40}$/.test(runDoc.head_commit) ? runDoc.run_id : undefined;
   const endRun=manifestRun && pathRun && manifestRun!==pathRun ? undefined : manifestRun ?? pathRun;
+  function reportCapture(path,obj,loadRecords,isVerified=()=>true) {
+    const capture={path,complete:obj.complete===true,native_outcome:identity(obj.native_outcome),exit_code:Number.isInteger(obj.exit_code)?obj.exit_code:undefined,started:timestamp(obj.started),completed:timestamp(obj.finished),elapsed_ms:number(obj.elapsed_ms),native_started:timestamp(obj.native_started),native_finished:timestamp(obj.native_finished),native_elapsed_ms:number(obj.native_elapsed_ms),first_output:timestamp(obj.first_output_observed),last_output:timestamp(obj.last_output_observed),capture_finished:timestamp(obj.capture_finished),native_version:identity(obj.native_version),chunks:obj.chunks?.length ?? 0,uploads:[],integrity:'not_verified'};
+    report.captures.push(capture);
+    capture.requested_model=identity(obj.requested_model);
+    capture.requested_reasoning=identity(obj.requested_reasoning);
+    capture.requested_review_intensity=identity(obj.requested_review_intensity);
+    capture.process_diagnostics = { available: false, samples: 0, unavailable: [] };
+    if(Array.isArray(obj.invocations)) capture.invocations=obj.invocations.map(inv=>({number:number(inv.number),started:timestamp(inv.started),completed:timestamp(inv.finished),elapsed_ms:number(inv.elapsed_ms),exit_code:Number.isInteger(inv.exit_code)?inv.exit_code:undefined,signal:identity(inv.signal),outcome:identity(inv.outcome),native_status:identity(inv.native_status),conversation_id:identity(inv.conversation_id)}));
+    capture.chunks=0;
+    const process=new Map();
+    for(const chunk of loadRecords()) {
+      if(chunk===null) {
+        process.clear();
+        continue;
+      }
+      capture.chunks++;
+      if(chunk.stream==='process') {
+        capture.process_diagnostics.available=true;
+        const inv=chunk.invocation ?? 0;
+        const previous=process.get(inv);
+        const orphaned=chunk.continued===true && previous?.continues!==true;
+        const lines=((orphaned ? '' : previous?.line ?? '')+chunk.data.toString('utf8')).split('\n');
+        if(orphaned) lines.shift();
+        if(lines.length) {
+          process.set(inv,{line:lines.pop(),continues:chunk.continues===true});
+          for(const line of lines) addProcessSample(line);
+        }
+      }
+      capture.uploads.push({stream:identity(chunk.stream),invocation:number(chunk.invocation),bytes:number(chunk.bytes ?? chunk.data.length),queued:timestamp(chunk.time),committed:timestamp(chunk.committed_at),upload_ms:number(chunk.upload_ms)});
+    }
+    const verified=isVerified();
+    capture.complete=capture.complete && verified;
+    for(const {line,continues} of process.values()) {
+      if(!line.trim() || !capture.complete && continues) continue;
+      try { addProcessSample(line); }
+      catch(error) {
+        if(capture.complete || !(error instanceof SyntaxError)) throw error;
+      }
+    }
+    function addProcessSample(line) {
+      const event=JSON.parse(line);
+      if(event.event!=='sample') return;
+      capture.process_diagnostics.samples++;
+      for(const item of event.unavailable ?? []) {
+        if(event.after_wait===true && ['native_process_group','native_process_stat'].includes(item)) continue;
+        const safe=identity(item);
+        if(safe && !capture.process_diagnostics.unavailable.includes(safe)) capture.process_diagnostics.unavailable.push(safe);
+      }
+    }
+    if(verified) capture.integrity='verified';
+    if(obj.complete!==true) report.gaps.push({path,reason:identity(obj.gap) ?? 'capture incomplete',details: (obj.gaps ?? []).map(g=>({reason:identity(g.reason),stream:identity(g.stream),offset:number(g.offset_bytes),invocation:number(g.invocation)}))});
+    if(obj.provider==='codex' && obj.operation==='review') capture.codex_review_usage=nativeUsageSummary(obj,'codex',capture.complete);
+    if(obj.provider==='muse' && obj.operation==='review') capture.muse_review_usage=nativeUsageSummary(obj,'muse',capture.complete);
+    return capture;
+  }
+  function presentFile(path) {
+    return lstatSync(join(root,path),{throwIfNoEntry:false})!==undefined;
+  }
+  function checkReviewResult(result,path,where) {
+    const m=result?.manifest ?? {};
+    if(result?.schema_version!=='review-result.v1' || m.schema_version!=='provider-attempt-manifest.v3' ||
+      m.run_id!==runIdentity || m.provider!==where[1] ||
+      (m.reviewer_id || m.provider)!==where[2] || m.provider_attempt_id!==where[3] ||
+      !['success','failed'].includes(m.outcome) || (m.outcome==='success')!==(m.classification==='success') ||
+      (m.outcome==='success')!==(m.native_output!=null)) throw Error('Review result identity or schema invalid');
+    if(presentFile('providers/'+m.provider+'/review/'+m.provider_attempt_id+'/manifest.json')) throw Error('Both review result layouts exist');
+    if(m.native_output) {
+      const body=base64(result.native_output);
+      if(m.native_output.path!==undefined || body.length<1 || body.length>MiB ||
+        body.length!==m.native_output.size_bytes || digest(body)!==m.native_output.sha256) throw Error('Evidence size/hash mismatch');
+    } else if(result.native_output!==null) throw Error('Review result contains unlinked native output');
+    return m;
+  }
+  function recordReviewDiagnostics(result,path,m) {
+    if(Boolean(result.capture)!==Boolean(m.execution_evidence)) throw Error('Review result capture identity invalid');
+    const measurements=result.measurements;
+    if(!measurements || !Array.isArray(measurements.events) || measurements.events.length>2048) throw Error('Review result measurements invalid');
+    const resources=measurements.resources ?? {}, processSummary=measurements.process ?? {};
+    report.review_measurements.push({path,
+      task_unavailable:identity(measurements.task_unavailable),
+      omitted_events:number(measurements.omitted_events),
+      resources:{samples:number(resources.samples),cpu_samples:number(resources.cpu_samples),sample_errors:number(resources.sample_errors),
+        peak_memory_bytes:number(resources.peak_memory_bytes),aggregate_cpu_nanoseconds:number(resources.aggregate_cpu_nanoseconds),
+        sampled_seconds:number(resources.sampled_seconds),unavailable:identity(resources.unavailable),cpu_unavailable:identity(resources.cpu_unavailable)},
+      process:{scope:identity(processSummary.scope),samples:number(processSummary.samples),peak_memory_bytes:number(processSummary.peak_memory_bytes),
+        cpu_microseconds:number(processSummary.cpu_microseconds),unavailable:identity(processSummary.unavailable)}});
+    if(measurements.task) report.tasks.push(taskTiming(path,measurements.task));
+    for(const event of measurements.events) report.stages.push(stageTiming(path,event));
+    if(result.capture) {
+      const c=result.capture, ref=m.execution_evidence, metadata=c.metadata;
+      if(!metadata || metadata.version!=='execution-evidence.v1' || metadata.provider!==m.provider || metadata.operation!=='review' ||
+        metadata.requested_model!==m.model || metadata.requested_reasoning!==m.reasoning || ref.path!==path ||
+        ref.complete!==metadata.complete || ref.complete!==(ref.gap===undefined || ref.gap==='') ||
+        ref.size_bytes!==undefined || ref.sha256!==undefined || (ref.gap ?? '')!==(metadata.gap ?? '') || !Array.isArray(c.parts) ||
+        c.parts.length>32 || !Number.isSafeInteger(c.ceiling_discarded_bytes) || c.ceiling_discarded_bytes<0) throw Error('Review result capture identity invalid');
+      const partDir=dirname(path)+'/output/';
+      let partMissingOrInvalid=false;
+      const capture=reportCapture(path,metadata,function* () {
+        let bytes=0, nextRecord=1;
+        function verifySequence(p) {
+          if((metadata.complete || p.sequence<=c.parts.length) && nextRecord!==undefined &&
+            p.records.length && p.records[0].sequence!==nextRecord) throw Error('Invalid sealed capture sequence');
+          if(p.records.length) nextRecord=p.records.at(-1).sequence+1;
+        }
+        for(const [i,part] of c.parts.entries()) {
+          const n=i+1, key=partDir+String(n).padStart(6,'0')+'.gz';
+          bytes+=4*MiB;
+          inventoriedSealed.add(key);
+          let decoded;
+          try {
+            if(part?.sequence!==n || part.screened_bytes!==4*MiB || !c.identity) throw Error('Invalid sealed capture inventory');
+            const raw=checked(join(root,key),part.size_bytes,part.sha256);
+            decoded=sealedPart(raw,n,4*MiB,c.identity);
+            verifySequence(decoded);
+          } catch(error) {
+            const reason=error.code==='ENOENT'?'sealed capture part is missing':
+              error.message==='Evidence size/hash mismatch'?error.message:'sealed capture part is invalid';
+            report.gaps.push({path:key,reason});
+            partMissingOrInvalid=true;
+            nextRecord=undefined;
+            yield null;
+            continue;
+          }
+          yield* decoded.records;
+        }
+        let final, finalFollowsGap=false;
+        try {
+          if(c.final_part) {
+            final=sealedPart(base64(c.final_part), undefined, undefined, c.identity);
+            if(final.total>=4*MiB || final.sequence<c.parts.length+1 || final.sequence>33 ||
+              metadata.complete && final.sequence!==c.parts.length+1) throw Error('Invalid final capture part');
+            finalFollowsGap=final.sequence!==c.parts.length+1 ||
+              (nextRecord!==undefined && final.records.length>0 && final.records[0].sequence!==nextRecord);
+            verifySequence(final);
+            bytes+=final.total;
+          } else if(metadata.complete) throw Error('Final capture part missing');
+          if(bytes!==c.retained_bytes || bytes>128*MiB) throw Error('Invalid sealed capture size');
+        } catch(error) {
+          report.gaps.push({path,reason:reviewDiagnosticErrors.has(error.message)?error.message:'Invalid final capture part'});
+          partMissingOrInvalid=true;
+          yield null;
+          return;
+        }
+        if(finalFollowsGap) yield null;
+        if(final) yield* final.records;
+      },()=>!partMissingOrInvalid);
+      capture.ceiling_discarded_bytes=c.ceiling_discarded_bytes;
+      if(c.storage_discarded_bytes!==undefined) capture.storage_discarded_bytes=number(c.storage_discarded_bytes);
+    }
+  }
+  const sealedFiles=[], inventoriedSealed=new Set();
   const descriptions=[];
   function inspectDescription(path, obj, attempt) {
     const description=reviewDescription(path,obj);
@@ -416,7 +610,7 @@ export function inspectRun(directory) {
       report.gaps.push({path:source,reason:'referenced launch evidence missing'});
       return;
     }
-    const expected='providers/'+owner?.provider+'/review/'+owner?.provider_attempt_id+'/evidence/launch/';
+    const expected=(resultKey.test(source) ? 'review/'+owner?.provider+'/'+(owner?.reviewer_id ?? owner?.provider)+'/'+owner?.provider_attempt_id : 'providers/'+owner?.provider+'/review/'+owner?.provider_attempt_id)+'/evidence/launch/';
     if(!ref.path.startsWith(expected) || !/^[0-2]\.json$/.test(ref.path.slice(expected.length))) {
       report.gaps.push({path:source,reason:'referenced launch evidence identity invalid'});
       return;
@@ -541,7 +735,9 @@ export function inspectRun(directory) {
         }
         continue;
       }
-      const reconciliationFile=/^providers\/(codex|claude|antigravity|grok|muse)\/review\/[a-z0-9]{16}\/evidence\/reconciliation-failures\/[^/]+\.json$/.test(canonicalPath);
+      const reviewResult=resultKey.exec(canonicalPath), sealed=sealedKey.exec(canonicalPath);
+      if(sealed) { sealedFiles.push({path:canonicalPath,n:Number(sealed[4])}); continue; }
+      const reconciliationFile=reconciliationKey.exec(canonicalPath);
       const statusFile=/^status\/(history|join)\/[a-z0-9]{16}\.json$/.exec(canonicalPath);
       const stopFile=/^ecs-stop(ped|-reports)\/[a-f0-9]{64}\.json$/.test(canonicalPath);
       const endFile=/^execution-end\/(0|[1-9]\d*)-(0|[1-9]\d*)\.json$/.exec(canonicalPath);
@@ -554,9 +750,11 @@ export function inspectRun(directory) {
         }
         continue;
       }
-      if(!stopFile && !endFile && !reconciliationFile && !statusFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
+      if(!reviewResult && !stopFile && !endFile && !reconciliationFile && !statusFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
       try {
-        const obj=JSON.parse(read(file,stopFile ? 16*1024 : 32*1024*1024,stopPrefix ? dir : root));
+        const result=reviewResult ? gzipJSON(read(file,24*MiB),32*MiB) : undefined;
+        const obj=reviewResult ? checkReviewResult(result,canonicalPath,reviewResult) :
+          JSON.parse(read(file,stopFile ? 16*1024 : 32*MiB,stopPrefix ? dir : root));
         if(stopFile) {
           const stop=stopReport(canonicalPath,obj);
           if(stop && endRun && !runExecution(stop.group,endRun)) report.unrelated_stop_reports++;
@@ -591,8 +789,10 @@ export function inspectRun(directory) {
           } : joinInstance(i));
           report.joins.push({path,time:timestamp(obj.time),decision:identity(obj.decision),expected:number(obj.expected_count),received:number(obj.received_count),instances});
         } else if(reconciliationFile) {
-          const match=/^providers\/(codex|claude|antigravity|grok|muse)\/review\/([a-z0-9]{16})\/evidence\/reconciliation-failures\/([0-2])-([a-zA-Z0-9-]{1,128})\.json$/.exec(canonicalPath);
-          if(!match || !runIdentity || !reconciliationFailureSchemas.includes(obj.schema_version) || obj.run_id!==runIdentity || obj.provider!==match[1] || obj.provider_attempt_id!==match[2] || obj.launch_attempt!==Number(match[3]) || obj.correlation_id!==match[4] || obj.path!==canonicalPath) {
+          const [,provider,oldAttempt,newProvider,reviewer,newAttempt,launch,correlation]=reconciliationFile;
+          if(!runIdentity || !reconciliationFailureSchemas.includes(obj.schema_version) || obj.run_id!==runIdentity ||
+            (obj.provider!==(provider ?? newProvider) || newProvider && obj.reviewer_id!==reviewer) || obj.provider_attempt_id!==(oldAttempt ?? newAttempt) ||
+            obj.launch_attempt!==Number(launch) || obj.correlation_id!==correlation || obj.path!==canonicalPath) {
             report.gaps.push({path,reason:'reconciliation failure evidence identity invalid'});
             continue;
           }
@@ -601,7 +801,7 @@ export function inspectRun(directory) {
           report.reconciliations.push({path,provider:obj.provider,reviewer_id:identity(obj.reviewer_id),detail,attempt:obj.provider_attempt_id,launch_attempt:obj.launch_attempt,recorded:timestamp(obj.recorded_at),execution:identity(obj.execution_arn),correlation:obj.correlation_id,workflow_error:identity(obj.workflow_error),phase:identity(obj.phase),code:identity(obj.code),service:identity(obj.service?.service),operation:identity(obj.service?.operation),service_code:identity(obj.service?.code),http_status:number(obj.service?.http_status),request:identity(obj.service?.request_id),transport:identity(obj.service?.transport)});
         } else if(entry.name==='run-manifest.json') {
           report.run=identity(obj.run_id); report.head=identity(obj.head_commit); report.prepared=timestamp(obj.prepared_at);
-        } else if(entry.name==='manifest.json' && obj.schema_version) {
+        } else if((entry.name==='manifest.json' || reviewResult) && obj.schema_version) {
           const schema=typeof obj.schema_version==='string' ? obj.schema_version : '';
           const providerAttempt=schema==='provider-attempt-manifest.v3';
           const normalizationAttempt=schema==='extraction-attempt-manifest.v1';
@@ -612,6 +812,10 @@ export function inspectRun(directory) {
           }
           const runMatched=!(providerAttempt || normalizationAttempt) || Boolean(runIdentity) && obj.run_id===runIdentity;
           if(!runMatched) report.gaps.push({path,reason:(normalizationAttempt?'extraction':'provider')+' attempt run identity invalid'});
+          if(providerAttempt && !reviewResult && legacyReviewKey.test(canonicalPath) &&
+            presentFile('review/'+obj.provider+'/'+(obj.reviewer_id || obj.provider)+'/'+obj.provider_attempt_id+'/result.json.gz')) {
+            throw Error('Both review result layouts exist');
+          }
           if(normalizationAttempt) {
             const where=/^extraction\/([^/]+)\/([a-z0-9]{16})\/manifest\.json$/.exec(canonicalPath);
             if(!where || where[1]!==(obj.reviewer_id ?? obj.provider) || where[2]!==obj.normalization_attempt_id) {
@@ -620,12 +824,13 @@ export function inspectRun(directory) {
             }
           }
           report.attempts.push({path,stage:providerAttempt?'review':normalizationAttempt?'extraction':consolidationAttempt?'normalization':undefined,schema:identity(obj.schema_version),provider:identity(obj.provider),reviewer_id:identity(obj.reviewer_id ?? obj.provider),review_intensity:identity(obj.review_intensity),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),normalization_attempt:normalizationAttempt?identity(obj.normalization_attempt_id):undefined,outcome:identity(obj.outcome),classification:identity(obj.classification),recorded_by:identity(obj.recorded_by),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string',run:runMatched?identity(obj.run_id):undefined});
+          if(reviewResult) recordReviewDiagnostics(result,canonicalPath,obj);
           if((consolidationAttempt || normalizationAttempt) && obj.call_log && obj.call_log.path!=='call-log') {
             report.gaps.push({path,reason:(normalizationAttempt?'extraction':'normalization')+' call-log reference invalid'});
             continue;
           }
           for(const key of ['native_output','normalized_output','call_log','instruction','output_schema','extraction_output','warnings']) {
-            const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
+            const ref=obj[key]; if(ref && !(reviewResult && key==='native_output')) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
           if(schema==='provider-attempt-manifest.v3' && obj.recorded_by==='orchestration') referencedObject(obj.launch_evidence,path,obj);
           else if(normalizationAttempt && obj.recorded_by==='orchestration') normalizationLaunch(obj.launch_evidence,path,obj);
@@ -643,6 +848,7 @@ export function inspectRun(directory) {
             if(obj.call_log && !obj.execution_evidence) report.gaps.push({path,reason:'referenced evidence index missing'});
             else if(obj.execution_evidence) referencedIndex(obj.execution_evidence,path);
           }
+          else if(reviewResult) { /* Diagnostics were checked after recording the outcome. */ }
           else if(!obj.execution_evidence) report.gaps.push({path, reason:'referenced evidence index missing'});
           else referencedIndex(obj.execution_evidence, path);
         } else if(obj.schema_version==='provider-launch-evidence.v1') {
@@ -650,37 +856,13 @@ export function inspectRun(directory) {
         } else if(entry.name==='index.json' && obj.version!=='execution-evidence.v1') {
           if(hasChunks) report.gaps.push({path,reason:'unrecognized terminal evidence index'});
         } else if(entry.name==='index.json') {
-          const capture={path,complete:obj.complete===true,native_outcome:identity(obj.native_outcome),exit_code:Number.isInteger(obj.exit_code)?obj.exit_code:undefined,started:timestamp(obj.started),completed:timestamp(obj.finished),elapsed_ms:number(obj.elapsed_ms),native_started:timestamp(obj.native_started),native_finished:timestamp(obj.native_finished),native_elapsed_ms:number(obj.native_elapsed_ms),first_output:timestamp(obj.first_output_observed),last_output:timestamp(obj.last_output_observed),capture_finished:timestamp(obj.capture_finished),native_version:identity(obj.native_version),chunks:obj.chunks?.length ?? 0,uploads:[],integrity:'not_verified'};
-          report.captures.push(capture);
-          capture.requested_model=identity(obj.requested_model);
-          capture.requested_reasoning=identity(obj.requested_reasoning);
-          capture.requested_review_intensity=identity(obj.requested_review_intensity);
-          capture.process_diagnostics = { available: false, samples: 0, unavailable: [] };
-          if(Array.isArray(obj.invocations)) capture.invocations=obj.invocations.map(inv=>({number:number(inv.number),started:timestamp(inv.started),completed:timestamp(inv.finished),elapsed_ms:number(inv.elapsed_ms),exit_code:Number.isInteger(inv.exit_code)?inv.exit_code:undefined,signal:identity(inv.signal),outcome:identity(inv.outcome),native_status:identity(inv.native_status),conversation_id:identity(inv.conversation_id)}));
-          for(const chunk of obj.chunks ?? []) {
-            const name=basename(chunk.key);
-            if(!evidenceChunkName.test(name)) throw Error('Invalid evidence chunk identity');
-            checked(join(dirname(file),name),chunk.bytes,chunk.sha256);
-            if(chunk.stream==='process') {
-              capture.process_diagnostics.available=true;
-              for(const line of readFileSync(join(dirname(file),name),'utf8').trim().split('\n')) {
-                const event=JSON.parse(line);
-                if(event.event==='sample') {
-                  capture.process_diagnostics.samples++;
-                  for(const item of event.unavailable ?? []) {
-                    if(event.after_wait===true && ['native_process_group','native_process_stat'].includes(item)) continue;
-                    const safe=identity(item);
-                    if(safe && !capture.process_diagnostics.unavailable.includes(safe)) capture.process_diagnostics.unavailable.push(safe);
-                  }
-                }
-              }
+          reportCapture(path,obj,function* () {
+            for(const chunk of obj.chunks ?? []) {
+              const name=basename(chunk.key);
+              if(!evidenceChunkName.test(name)) throw Error('Invalid evidence chunk identity');
+              yield {...chunk,data:checked(join(dirname(file),name),chunk.bytes,chunk.sha256)};
             }
-            capture.uploads.push({stream:identity(chunk.stream),invocation:number(chunk.invocation),bytes:number(chunk.bytes),queued:timestamp(chunk.time),committed:timestamp(chunk.committed_at),upload_ms:number(chunk.upload_ms)});
-          }
-          capture.integrity='verified';
-          if(!capture.complete) report.gaps.push({path,reason:identity(obj.gap) ?? 'capture incomplete',details: (obj.gaps ?? []).map(g=>({reason:identity(g.reason),stream:identity(g.stream),offset:number(g.offset_bytes),invocation:number(g.invocation)}))});
-          if(obj.provider==='codex' && obj.operation==='review') capture.codex_review_usage=nativeUsageSummary(obj,'codex');
-          if(obj.provider==='muse' && obj.operation==='review') capture.muse_review_usage=nativeUsageSummary(obj,'muse');
+          });
         } else if(entry.name==='call-log' && Array.isArray(obj)) {
           for(const c of obj) {
             report.calls.push({path,call:identity(c.call_id),operation:identity(c.operation),classification:identity(c.classification),started:timestamp(c.started),completed:timestamp(c.completed),elapsed_ms:number(c.elapsed_ms),validation_failure:typeof c.validation_failure==='string'});
@@ -691,7 +873,7 @@ export function inspectRun(directory) {
         } else if(entry.name==='task.json') {
           report.tasks.push(taskTiming(path,obj));
         }
-      } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity','Invalid join results',...Object.values(codexUsageErrors),...Object.values(codexUsageErrors).map(value=>value.replace('Codex','Muse'))].includes(error.message) ? error.message : inspectionFailure(error)});}
+      } catch(error) {report.gaps.push({path,reason: ['Both review result layouts exist','Review result identity or schema invalid','Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity','Invalid join results',...Object.values(codexUsageErrors),...Object.values(codexUsageErrors).map(value=>value.replace('Codex','Muse'))].includes(error.message) || reviewDiagnosticErrors.has(error.message) ? error.message : inspectionFailure(error)});}
     }
   }
   visit(root, 0);
@@ -726,6 +908,17 @@ export function inspectRun(directory) {
       const dir=join(download,prefix), stat=lstatSync(dir,{throwIfNoEntry:false});
       if(stat?.isSymbolicLink()) report.gaps.push({path:prefix,reason:'symlink refused'});
       else if(stat?.isDirectory()) visit(dir,0,prefix);
+    }
+  }
+  for(const {path,n} of sealedFiles) {
+    if(inventoriedSealed.has(path)) continue;
+    try {
+      if(n<1 || n>32) throw Error('Invalid part number');
+      const part=sealedPart(read(join(root,path),16*MiB),n,4*MiB);
+      report.captures.push({path,complete:false,integrity:'verified',sealed_part:n,screened_bytes:part.total,task:identity(part.identity.ecs_task_arn),local_invocation:identity(part.identity.local_invocation_id)});
+      report.gaps.push({path,reason:'sealed capture part has no committed result inventory'});
+    } catch {
+      report.gaps.push({path,reason:'sealed capture part is invalid'});
     }
   }
   inspectOutput(outputPaths, readOutputPart, report);

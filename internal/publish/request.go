@@ -90,10 +90,14 @@ func ValidateRequest(req Request) error {
 		if _, err := reviewer.SelectIDs([]string{item.Provider}); err != nil {
 			return fail("request", "provider is invalid")
 		}
-		if !validProviderAttemptPath(item.Attempt.Path, item.Provider) {
+		if _, ok := manifests.ReviewAttemptID(item.Attempt.Path, item.Provider, item.ReviewerKey()); !ok {
 			return fail("request", "provider attempt path is invalid")
 		}
-		if err := validateIdentity(item.Attempt, item.Attempt.Path, maxManifestBytes); err != nil {
+		limit := int64(maxManifestBytes)
+		if strings.HasSuffix(item.Attempt.Path, "/"+manifests.ReviewResultFile) {
+			limit = manifests.MaxReviewResultBytes
+		}
+		if err := validateIdentity(item.Attempt, item.Attempt.Path, limit); err != nil {
 			return fail("request", "provider attempt identity is invalid")
 		}
 	}
@@ -116,16 +120,6 @@ func validateIdentity(id manifests.ObjectIdentity, wantPath string, maxSize int6
 		return fmt.Errorf("identity metadata is invalid")
 	}
 	return nil
-}
-
-func validProviderAttemptPath(path, provider string) bool {
-	prefix := "providers/" + provider + "/review/"
-	const suffix = "/manifest.json"
-	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
-		return false
-	}
-	attemptID := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
-	return artifacts.ValidID(attemptID)
 }
 
 func validConsolidationPath(path string) bool {

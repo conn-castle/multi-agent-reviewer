@@ -140,7 +140,7 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 	if !ok || m.Outcome != "success" || m.Model != "synthesis-model" || m.Reasoning != "medium" || m.ExecutionEvidence == nil {
 		t.Fatalf("Normalize manifest: %+v", m)
 	}
-	native := store.objects["runs/"+fixtureRunID+"/providers/codex/review/"+codex.ProviderAttemptID+"/native-output"]
+	native := storedReviewResult(t, store, fixtureRunID, codex.Provider, codex.ProviderAttemptID, codex.ReviewerKey()).NativeOutput
 	if string(native) != fixtureNativeReview {
 		t.Fatalf("native fixture: %q", native)
 	}
@@ -293,11 +293,11 @@ func TestConsolidateFailsWhenSuccessfulNativeLacksNormalization(t *testing.T) {
 
 func TestNormalizeCommitsFailedManifestForUnverifiableSource(t *testing.T) {
 	for name, corrupt := range map[string]func(*memStore, ProviderWork){
-		"replaced native source": func(store *memStore, p ProviderWork) {
-			store.objects["runs/"+fixtureRunID+"/providers/codex/review/"+p.ProviderAttemptID+"/native-output"] = []byte("replaced native review\n")
+		"corrupt embedded native source": func(store *memStore, p ProviderWork) {
+			store.objects["runs/"+fixtureRunID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)] = []byte("replaced native review\n")
 		},
 		"missing provider completion": func(store *memStore, p ProviderWork) {
-			delete(store.objects, "runs/"+fixtureRunID+"/"+manifests.ProviderAttemptPath("codex", p.ProviderAttemptID))
+			delete(store.objects, "runs/"+fixtureRunID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -379,12 +379,12 @@ type cancelAfterSourceRead struct {
 	cancel context.CancelFunc
 }
 
-func (s cancelAfterSourceRead) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha string) error {
-	err := s.memStore.GetVerified(ctx, bucket, key, dest, size, sha)
-	if strings.HasSuffix(key, "/native-output") {
+func (s cancelAfterSourceRead) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
+	size, sum, err := s.memStore.GetExact(ctx, bucket, key, dest, max)
+	if strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
 		s.cancel()
 	}
-	return err
+	return size, sum, err
 }
 
 func TestStageDeadlineIsDistinguishedFromTaskCancellation(t *testing.T) {

@@ -345,14 +345,19 @@ type probedFixtureStore struct {
 }
 
 func (s *probedFixtureStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if _, ok := s.objects[key]; !ok {
-		return 0, "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
+	if _, ok := s.objects[key]; !ok && strings.Contains(key, "/providers/grok/") {
+		return 0, "", deniedFixtureGet{}
 	}
 	return s.fixtureStore.GetExact(ctx, bucket, key, dest, max)
 }
 
+type deniedFixtureGet struct{}
+
+func (deniedFixtureGet) Error() string       { return "denied" }
+func (deniedFixtureGet) HTTPStatusCode() int { return 403 }
+
 func (s *probedFixtureStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	if s.listDenied {
+	if s.listDenied && strings.Contains(key, "/providers/grok/") {
 		return false, &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
 	}
 	_, ok := s.objects[key]

@@ -11,12 +11,20 @@ import (
 
 // LogHeartbeat writes one command-owned heartbeat from cached observations.
 func LogHeartbeat(ctx context.Context, progress *stageprogress.Progress, sequence uint64) {
+	level := slog.LevelDebug
 	attrs := []slog.Attr{slog.Uint64("sequence", sequence)}
+	if stageprogress.NativeReview(ctx) == progress {
+		level = slog.LevelInfo
+		attrs = append(attrs, slog.Uint64("agent_output_bytes", progress.AgentOutputBytes.Load()),
+			slog.Int64("elapsed_ms", time.Since(progress.Started).Milliseconds()))
+		if phase := progress.Phase.Load(); phase != nil {
+			attrs = append(attrs, slog.String("phase", *phase))
+		}
+	} else if bytes := progress.AgentOutputBytes.Load(); bytes > 0 {
+		attrs = append(attrs, slog.Uint64("agent_output_bytes", bytes))
+	}
 	if part := progress.Part.Load(); part != nil {
 		attrs = append(attrs, slog.String("part", *part))
-	}
-	if bytes := progress.AgentOutputBytes.Load(); bytes > 0 {
-		attrs = append(attrs, slog.Uint64("agent_output_bytes", bytes))
 	}
 	if sample := progress.Resources.Load(); sample != nil && time.Since(sample.Accepted) <= taskResourceFreshness {
 		attrs = append(attrs, slog.Uint64("memory_bytes", sample.MemoryBytes))
@@ -32,5 +40,5 @@ func LogHeartbeat(ctx context.Context, progress *stageprogress.Progress, sequenc
 	if arn := progress.TaskARN.Load(); arn != nil {
 		attrs = append(attrs, slog.String(logctx.TaskARN, *arn))
 	}
-	slog.LogAttrs(ctx, slog.LevelDebug, "heartbeat", attrs...)
+	slog.LogAttrs(ctx, level, "heartbeat", attrs...)
 }

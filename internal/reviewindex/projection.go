@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -111,6 +112,7 @@ type projection struct {
 	source                directory
 	run, prefix           string
 	objects               map[string]object
+	checkedSealedParts    map[string]bool
 	issues                []Issue
 	pending               map[string]bool
 	stops                 map[[2]string]stopEvidence
@@ -738,6 +740,8 @@ func attemptNumbers(numbers string) (int64, int32, bool) {
 func attemptKind(rel string) string {
 	parts := strings.Split(rel, "/")
 	switch {
+	case len(parts) == 5 && parts[0] == "review" && reviewsettings.Known(parts[1]) && reviewsettings.ValidInstanceID(parts[2]) && artifacts.ValidID(parts[3]) && parts[4] == manifests.ReviewResultFile:
+		return "review"
 	case len(parts) == 5 && parts[0] == "providers" && reviewsettings.Known(parts[1]) && parts[2] == "review" && artifacts.ValidID(parts[3]) && parts[4] == "manifest.json":
 		return "review"
 	case len(parts) == 4 && parts[0] == "extraction" && (reviewsettings.ValidInstanceID(parts[1]) || reviewsettings.Known(parts[1])) && artifacts.ValidID(parts[2]) && parts[3] == "manifest.json":
@@ -750,6 +754,9 @@ func attemptKind(rel string) string {
 
 func malformedAttemptKey(rel string) bool {
 	parts := strings.Split(rel, "/")
+	if len(parts) == 5 && parts[0] == "review" && parts[4] == manifests.ReviewResultFile {
+		return attemptKind(rel) == ""
+	}
 	if path.Base(rel) != "manifest.json" {
 		return false
 	}
@@ -779,12 +786,21 @@ func fileKey(key string) bool {
 		strings.HasPrefix(rel, "recovery/") && path.Base(rel) == cloudstage.StoredInputPath:
 		return true
 	}
+	if _, _, ok := sealedReviewPart(rel); ok {
+		return true
+	}
 	parent, name := path.Split(rel)
 	if folder, capture, ok := strings.Cut(rel, "/evidence/"); ok && attemptKind(folder+"/manifest.json") != "" {
 		// An attempt's pinned execution evidence index.
 		return path.Base(capture) == "index.json"
 	}
 	return attemptFiles[name] && attemptKind(parent+"manifest.json") != ""
+}
+
+func sealedReviewPart(rel string) (string, int, bool) {
+	folder, leaf, ok := strings.Cut(rel, "/output/")
+	n, numbered := agentoutput.PartNumber(leaf)
+	return folder, n, ok && numbered && attemptKind(folder+"/"+manifests.ReviewResultFile) == "review"
 }
 
 var auxiliaryFiles = map[string]bool{"checkout.tar.gz": true, "diff.patch": true, "head.json": true, "preparation.json": true}
@@ -794,6 +810,10 @@ var attemptFiles = map[string]bool{"native-output": true, "instruction": true, "
 	"model-input": true, "draft-output": true}
 
 func auxiliary(rel string) bool {
+	folder, _, evidence := strings.Cut(rel, "/evidence/")
+	if evidence && strings.HasPrefix(folder, "review/") && attemptKind(folder+"/"+manifests.ReviewResultFile) == "review" {
+		return true
+	}
 	if auxiliaryFiles[rel] {
 		return true
 	}
@@ -814,6 +834,56 @@ func auxiliary(rel string) bool {
 		return parts[i] == "evidence" || parts[i] == "timing"
 	}
 	return false
+}
+
+// checkLinkedSealedPart records that the inventory check ran even if the read
+// or verification failed. A generic read does not establish this.
+func (p *projection) checkLinkedSealedPart(key string, info agentoutput.PartInfo, identity agentoutput.Invocation) (agentoutput.SealedPart, string) {
+	if p.checkedSealedParts == nil {
+		p.checkedSealedParts = make(map[string]bool)
+	}
+	p.checkedSealedParts[key] = true
+	body, reason := p.linked(key, info.Size, info.SHA256, agentoutput.MaxPartBytes)
+	if reason != "" {
+		return agentoutput.SealedPart{}, reason
+	}
+	part, actual, err := agentoutput.DecodeSealedPart(body)
+	if err != nil || actual != info || part.Identity != identity {
+		return part, p.reject(key, invalid)
+	}
+	return part, ""
+}
+
+// Check discovered capture independently of whether a workflow slot uses it.
+func (p *projection) checkSealedParts(keys []string, attempts map[string]*attempt) {
+	for _, key := range keys {
+		folder, n, ok := sealedReviewPart(strings.TrimPrefix(key, p.prefix))
+		if !ok || p.checkedSealedParts[key] {
+			continue
+		}
+		a := attempts[folder+"/"+manifests.ReviewResultFile]
+		if a != nil && a.reason == "" && a.review != nil {
+			if capture := a.review.Capture; capture != nil && n <= len(capture.Parts) {
+				p.checkLinkedSealedPart(key, capture.Parts[n-1], capture.Identity)
+				continue
+			}
+		}
+		body, reason := p.read(key, agentoutput.MaxPartBytes)
+		if reason != "" {
+			p.issue(key, reason)
+			continue
+		}
+		_, info, err := agentoutput.DecodeSealedPart(body)
+		if err != nil || info.Sequence != n || info.Bytes != agentoutput.SealBytes {
+			p.reject(key, invalid)
+			continue
+		}
+		reason = "sealed_capture_without_verified_inventory"
+		if a == nil {
+			reason = "sealed_capture_without_result"
+		}
+		p.issue(key, reason)
+	}
 }
 
 func (p *projection) collect(keys []string) map[string]string {
@@ -856,6 +926,10 @@ func (p *projection) collect(keys []string) map[string]string {
 		case malformedAttemptKey(rel):
 			p.objects[key] = object{reason: invalid}
 			p.issue(key, invalid)
+		case strings.HasPrefix(rel, "review/") && strings.Contains(rel, "/output/"):
+			if _, _, ok := sealedReviewPart(rel); !ok {
+				p.reject(key, invalid)
+			}
 		case publishSource(rel):
 			// Publish sources are projected together with their workflow identity.
 		case auxiliary(rel):

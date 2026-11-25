@@ -45,6 +45,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -262,9 +263,15 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		}, nil
 	}
 	if mode == "extraction" {
-		reporter := reviewstatus.Reporter{
-			Evidence: &artifacts.S3{Client: c.S3}, SFN: c.SFN,
-			ExecutionPrefix: env("MAR_EXECUTION_PREFIX"), Bucket: env("MAR_BUCKET"),
+		bucket := env("MAR_BUCKET")
+		store := &artifacts.S3{Client: c.S3}
+		reporter, err := reviewstatus.NewReporter(reviewstatus.Reporter{
+			Evidence: store, SFN: c.SFN,
+			ExecutionPrefix: env("MAR_EXECUTION_PREFIX"), Bucket: bucket,
+			ReadProviderManifest: providerManifestReader(store, bucket),
+		})
+		if err != nil {
+			return nil, err
 		}
 		handler := reportHandler{report: reporter.ReportResult}
 		return func(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
@@ -339,11 +346,13 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 			return result, messages.InvokeResponse_Error{Type: "AdmissionFailed.unclassified", Message: reviewer.FailureMessage(err)}
 		}, nil
 	}
-	reporter := reviewstatus.Reporter{
+	store := &artifacts.S3{Client: c.S3}
+	reporter, err := reviewstatus.NewReporter(reviewstatus.Reporter{
 		Progress: progress,
-		Evidence: &artifacts.S3{Client: c.S3},
+		Evidence: store,
 		SFN:      c.SFN, ExecutionPrefix: env("MAR_EXECUTION_PREFIX"), Bucket: bucket,
-		Read: statusReader(c.S3, bucket),
+		Read:                 statusReader(c.S3, bucket),
+		ReadProviderManifest: providerManifestReader(store, bucket),
 		GitHub: func(ctx context.Context, repository string) (reviewstatus.GitHub, error) {
 			owner, name, err := prepare.ParseRepository(repository)
 			if err != nil {
@@ -357,6 +366,9 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 			token, err := client.MintReporting(ctx, name, key)
 			return reviewstatus.GitHub{Token: token, AppID: appID}, err
 		},
+	})
+	if err != nil {
+		return nil, err
 	}
 	var resolve func(context.Context, reviewstatus.Event) (reviewstatus.Event, bool, error)
 	if env("MAR_RESUME_AUTHORIZER") != "" {
@@ -407,6 +419,12 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 	return reportHandler{report: reporter.ReportResult, resolve: resolve}, nil
 }
 
+func providerManifestReader(store artifacts.Store, bucket string) func(context.Context, string, stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
+	return func(ctx context.Context, runID string, id stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
+		return stage.LoadProviderManifest(ctx, store, bucket, runID, id)
+	}
+}
+
 // statusReader reads one reporting artifact of at most maxStatusRead bytes. It
 // returns nil only when an exact-key listing proves the object absent: under
 // the prefix-conditioned ListBucket grant S3 answers GetObject for an absent
@@ -426,11 +444,12 @@ func statusReader(objects objectClient, bucket string) func(context.Context, str
 			return nil, artifacts.ServiceFailure(ctx, "S3", "GetObject", key, err)
 		}
 		defer out.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(out.Body, maxStatusRead+1))
+		limit := int64(maxStatusRead)
+		raw, err := io.ReadAll(io.LimitReader(out.Body, limit+1))
 		if err != nil {
 			return nil, artifacts.ServiceFailure(ctx, "S3", "ReadObject", key, err)
 		}
-		if len(raw) > maxStatusRead {
+		if int64(len(raw)) > limit {
 			return nil, failure.New(fmt.Sprintf("reporting artifact %s exceeds the status read limit", key))
 		}
 		return raw, nil

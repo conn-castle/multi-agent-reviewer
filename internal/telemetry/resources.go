@@ -37,10 +37,12 @@ func MeasureTaskResources(ctx context.Context, attrs ...any) func() map[string]a
 	endpoint, err := taskMetadataEndpoint()
 	if err != nil {
 		logger.Debug("task_resource_usage_unavailable", "reason", "metadata_endpoint_invalid")
+		setResourceUnavailable(ctx, "metadata_endpoint_invalid")
 		return func() map[string]any { return nil }
 	}
 	if endpoint == "" {
 		logger.Debug("task_resource_usage_unavailable", "reason", "metadata_endpoint_unavailable")
+		setResourceUnavailable(ctx, "metadata_endpoint_unavailable")
 		return func() map[string]any { return nil }
 	}
 	return startTaskResources(endpoint, taskMetadataClient(), logger, taskResourceInterval, ctx)
@@ -140,6 +142,32 @@ func (u *resourceUsage) add(s resourceStats) error {
 	return nil
 }
 
+func setResourceUnavailable(ctx context.Context, reason string) {
+	if progress := stageprogress.From(ctx); progress != nil {
+		progress.Summary.Store(&stageprogress.ResourceSummary{Unavailable: reason, CPUUnavailable: reason})
+	}
+}
+
+func (u *resourceUsage) snapshot(reason string) {
+	if u.progress == nil {
+		return
+	}
+	s := stageprogress.ResourceSummary{Samples: u.samples, CPUSamples: len(u.cpu), SampleErrors: u.errors, SampledSeconds: u.observed.Seconds()}
+	if u.samples == 0 {
+		s.Unavailable = reason
+	} else {
+		peak := u.peakMemory
+		s.PeakMemoryBytes = &peak
+	}
+	if len(u.cpu) == 0 {
+		s.CPUUnavailable = "no_valid_cpu_interval"
+	} else {
+		cpu := u.cpuNanos
+		s.AggregateCPUNanoseconds = &cpu
+	}
+	u.progress.Summary.Store(&s)
+}
+
 func (u *resourceUsage) summary(started time.Time) []any {
 	attrs := []any{"summary_type", "final", "duration_seconds", time.Since(started).Seconds(), "sample_count", u.samples,
 		"cpu_sample_count", len(u.cpu), "sampled_seconds", u.observed.Seconds(), "sample_error_count", u.errors}
@@ -220,6 +248,7 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 		var pressure memoryPressure
 		unavailable := func(reason string) {
 			usage.errors++
+			usage.snapshot(reason)
 			if !warned {
 				logger.Debug("task_resource_usage_unavailable", "reason", reason)
 				warned = true
@@ -263,6 +292,7 @@ func startTaskResources(endpoint string, client *http.Client, logger *slog.Logge
 				if err := usage.add(stats); err != nil {
 					unavailable("stats_fields_missing")
 				} else if fresh {
+					usage.snapshot("")
 					pressure.observe(work, logger, progress, usage.task, stats)
 				}
 			}

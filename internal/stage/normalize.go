@@ -154,7 +154,7 @@ func normalizationInput(run LoadedRun, provider LoadedProviderAttempt) manifests
 
 func nativeIdentity(provider LoadedProviderAttempt) LinkedObject {
 	return LinkedObject{
-		Path:      manifests.ProviderOutputPath(provider.Provider, provider.AttemptID),
+		Path:      manifests.NativeSourcePath(provider.ManifestPath, provider.Provider, provider.AttemptID),
 		SizeBytes: provider.Manifest.NativeOutput.SizeBytes,
 		SHA256:    provider.Manifest.NativeOutput.SHA256,
 	}

@@ -3,11 +3,15 @@ package reviewstatus
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 // JoinObservation is the gate's control-plane result, not native review output.
@@ -41,25 +45,52 @@ func logUnretainedJoin(ctx context.Context, arn string, observation *JoinObserva
 	slog.ErrorContext(ctx, "review_join_unretained", attrs...)
 }
 
-func logJoin(ctx context.Context, execution string, req cloudstage.PrepareRequest, observation JoinObservation) {
+type joinInstanceDiagnostic struct {
+	reviewrecord.JoinInstance
+	Manifest              string `json:"manifest"`
+	NormalizationManifest string `json:"extraction_manifest"`
+}
+
+func (r Reporter) logJoin(ctx context.Context, execution string, req cloudstage.PrepareRequest, observation JoinObservation) error {
 	decision := normalizedDecision(observation.Decision)
 	level := slog.LevelInfo
 	if decision != "passed" {
 		level = slog.LevelError
 	}
-	instances := make([]reviewrecord.JoinInstance, 0, len(req.Providers))
+	instances := make([]joinInstanceDiagnostic, 0, len(req.Providers))
+	prefix := artifacts.RunPrefix(req.RunID) + "/"
+	var readErr error
 	for n, p := range req.Providers {
 		instance := reviewrecord.JoinInstance{ReviewerID: p.ReviewerKey(), Provider: p.Provider, AttemptID: p.ProviderAttemptID,
 			Reconciliation: "missing", Normalization: "missing"}
 		if n < len(observation.Results) {
 			instance.Observe(observation.Results[n])
 		}
+		path := manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+		commit, err := r.readProviderResult(ctx, req.RunID, p)
+		switch {
+		case err == nil:
+			path = commit.ManifestPath
+		case errors.Is(err, stage.ErrInvalidProviderCommit):
+			instance.Reconciliation, instance.Normalization = "invalid", "invalid"
+			instance.InvalidReason = "invalid_review_result"
+			instance.ReportError, instance.UnreconciledError = "", ""
+		case !errors.Is(err, stage.ErrMissing):
+			readErr = joinFailures(readErr, evidenceFailure("join evidence Review result path could not be verified", err))
+		}
 		if decision == "passed" && (instance.Reconciliation == "missing" || instance.InvalidReason != "") {
 			level = slog.LevelWarn
 		}
-		instances = append(instances, instance)
+		instances = append(instances, joinInstanceDiagnostic{
+			JoinInstance: instance, Manifest: prefix + path,
+			NormalizationManifest: prefix + manifests.NormalizationAttemptPath(p.ReviewerKey(), req.ConsolidationAttemptID),
+		})
 	}
 	slog.Log(ctx, level, "review_join", "execution_arn", execution, "run_id", req.RunID,
 		"decision", decision, "expected_count", len(instances), "received_count", len(observation.Results))
 	slog.DebugContext(ctx, "review_join_instances", "instances", instances)
+	if readErr != nil {
+		logUnretainedJoin(ctx, execution, &observation, "review_result_unverified")
+	}
+	return readErr
 }

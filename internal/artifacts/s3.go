@@ -192,26 +192,45 @@ func (s *S3) GetVerified(ctx context.Context, bucket, key string, dest io.Writer
 }
 
 func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
-	if !ValidBucket(bucket) || validObjectKey(key) != nil || maxBytes < 1 {
-		return 0, "", failure.New(fmt.Sprintf("S3 download of %s failed", key))
-	}
-	if s == nil || s.Client == nil {
-		return 0, "", failure.New(fmt.Sprintf("S3 download of %s failed", key))
-	}
 	var buf bytes.Buffer
-	var written int64
-	err := retried(ctx, "s3_read_exact", key, func(ctx context.Context) error {
+	size, sum, err := s.ReadExact(ctx, bucket, key, maxBytes, func(body io.Reader) {
 		buf.Reset()
+		_, _ = buf.ReadFrom(body)
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	if _, err := dest.Write(buf.Bytes()); err != nil {
+		if ctx.Err() != nil {
+			return 0, "", contextFailure(ctx, "GetObject", key, nil)
+		}
+		return 0, "", failure.New(fmt.Sprintf("S3 download of %s failed", key))
+	}
+	return size, sum, nil
+}
+
+func (s *S3) ReadExact(ctx context.Context, bucket, key string, maxBytes int64, consume func(io.Reader)) (int64, string, error) {
+	if !ValidBucket(bucket) || validObjectKey(key) != nil || maxBytes < 1 || s == nil || s.Client == nil {
+		return 0, "", failure.New(fmt.Sprintf("S3 download of %s failed", key))
+	}
+	var size int64
+	digest := sha256.New()
+	err := retried(ctx, "s3_read_exact", key, func(ctx context.Context) error {
+		digest.Reset()
 		ctx, observe := observeS3(ctx)
 		out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, observe)
 		if err != nil {
 			return storageFailure(ctx, "GetObject", key, err)
 		}
 		defer out.Body.Close()
-		written, err = io.Copy(&buf, io.LimitReader(out.Body, maxBytes+1))
+		limit := &io.LimitedReader{R: out.Body, N: maxBytes + 1}
+		body := &exactBody{Reader: io.TeeReader(limit, digest)}
+		consume(body)
+		_, err = io.Copy(io.Discard, body)
 		if err != nil {
 			return storageFailure(ctx, "ReadObject", key, err)
 		}
+		size = maxBytes + 1 - limit.N
 		return nil
 	}, func(err error) bool {
 		d, ok := ServiceDetails(err)
@@ -223,17 +242,25 @@ func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, m
 		}
 		return 0, "", err
 	}
-	if written > maxBytes {
+	if size > maxBytes {
 		return 0, "", failure.Wrap(fmt.Sprintf("S3 object %s exceeded the download limit", key), ErrSizeLimit)
 	}
-	if _, err := dest.Write(buf.Bytes()); err != nil {
-		if ctx.Err() != nil {
-			return 0, "", contextFailure(ctx, "GetObject", key, nil)
-		}
-		return 0, "", failure.New(fmt.Sprintf("S3 download of %s failed", key))
+	return size, hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// Keep read failures observable even when the consumer stopped on the error.
+type exactBody struct {
+	io.Reader
+	err error
+}
+
+func (b *exactBody) Read(p []byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
 	}
-	sum := sha256.Sum256(buf.Bytes())
-	return written, hex.EncodeToString(sum[:]), nil
+	n, err := b.Reader.Read(p)
+	b.err = err
+	return n, err
 }
 
 // ExactObjectExists uses the bucket-level ListBucket permission to distinguish

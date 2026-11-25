@@ -9,7 +9,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -169,8 +168,7 @@ func hostedReviews(t *testing.T) func(bound func(context.Context) context.Contex
 			}
 			r.Outcome = out
 		})
-		key, _ := artifacts.AttemptKey("abcdefghijklmnop", reviewer.Codex, "codexattempt0001", "manifest.json")
-		r.Manifest = store.objects[key]
+		r.Manifest, _ = json.Marshal(storedReviewResult(t, store, "abcdefghijklmnop", reviewer.Codex, "codexattempt0001").Manifest)
 		all := records()
 		r.Completion = onlyRecord(t, all, "review_completion")
 		r.Ended = endedWork(all)

@@ -67,7 +67,7 @@ func DecodeProviderAttempt(data []byte) (ProviderAttempt, error) {
 	if err := DecodeJSON(data, &manifest); err != nil {
 		return ProviderAttempt{}, err
 	}
-	if err := validateProviderAttempt(manifest); err != nil {
+	if err := validateProviderAttempt(manifest, false); err != nil {
 		return ProviderAttempt{}, err
 	}
 	return manifest, nil
@@ -85,7 +85,7 @@ func DecodeConsolidationAttempt(data []byte) (ConsolidationAttempt, error) {
 	return manifest, nil
 }
 
-func validateProviderAttempt(m ProviderAttempt) error {
+func validateProviderAttempt(m ProviderAttempt, result bool) error {
 	if m.ReviewerID != "" && !reviewsettings.ValidInstanceID(m.ReviewerID) {
 		return fmt.Errorf("reviewer instance identity is invalid")
 	}
@@ -111,24 +111,32 @@ func validateProviderAttempt(m ProviderAttempt) error {
 		if m.LaunchEvidence == nil || m.LaunchEvidence.SizeBytes < 1 || m.LaunchEvidence.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(m.LaunchEvidence.SHA256) {
 			return fmt.Errorf("provider launch evidence identity is invalid")
 		}
-		if _, err := ProviderLaunchAttempt(m.LaunchEvidence.Path, m.Provider, m.ProviderAttemptID); err != nil {
+		step := strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "/manifest.json")
+		if result {
+			step = ReviewPrefix(m.Provider, m.ReviewerKey(), m.ProviderAttemptID)
+		}
+		if _, err := providerLaunchAttempt(m.LaunchEvidence.Path, step); err != nil {
 			return err
 		}
 	}
 	if e := m.ExecutionEvidence; e != nil {
-		step := strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "/manifest.json")
-		parts, err := agentoutput.ValidateReference(step, e.Path, e.SHA256, e.SizeBytes, e.Complete, e.Gap)
-		if err != nil || (!parts && e.Path != step+"/evidence/native/index.json") {
-			return fmt.Errorf("provider evidence identity is invalid")
-		}
-		if e.SizeBytes < 0 || (e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1)) {
-			return fmt.Errorf("provider evidence digest is invalid")
-		}
-		if e.Complete && (e.SHA256 == "" || e.Gap != "") {
-			return fmt.Errorf("provider evidence completeness is invalid")
-		}
-		if !e.Complete && e.Gap == "" {
-			return fmt.Errorf("provider evidence gap is missing")
+		if result {
+			if e.Path != ReviewResultPath(m.Provider, m.ReviewerKey(), m.ProviderAttemptID) ||
+				e.SizeBytes != 0 || e.SHA256 != "" || e.Complete != (e.Gap == "") {
+				return fmt.Errorf("provider evidence status is invalid")
+			}
+		} else {
+			step := strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "/manifest.json")
+			parts, err := agentoutput.ValidateReference(step, e.Path, e.SHA256, e.SizeBytes, e.Complete, e.Gap)
+			if err != nil || (!parts && e.Path != step+"/evidence/native/index.json") {
+				return fmt.Errorf("provider evidence identity is invalid")
+			}
+			if e.SizeBytes < 0 || (e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1)) {
+				return fmt.Errorf("provider evidence digest is invalid")
+			}
+			if e.Complete != (e.Gap == "") || (e.Complete && e.SHA256 == "") {
+				return fmt.Errorf("provider evidence completeness is invalid")
+			}
 		}
 	}
 	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) {
@@ -159,7 +167,11 @@ func validateProviderAttempt(m ProviderAttempt) error {
 		if m.NativeOutput == nil || m.DiscardedNativeOutput != nil {
 			return fmt.Errorf("successful provider attempt is missing native output")
 		}
-		if m.NativeOutput.Path != "native-output" || m.NativeOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NativeOutput.SHA256) {
+		path := "native-output"
+		if result {
+			path = ""
+		}
+		if m.NativeOutput.Path != path || m.NativeOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NativeOutput.SHA256) {
 			return fmt.Errorf("provider native output identity is invalid")
 		}
 	case "failed":
@@ -180,7 +192,11 @@ func validateProviderAttempt(m ProviderAttempt) error {
 // ProviderLaunchAttempt validates the canonical, run-relative launch evidence
 // path and returns its bounded launch number. It accepts no path aliases.
 func ProviderLaunchAttempt(value, provider, attemptID string) (int, error) {
-	prefix := strings.TrimSuffix(ProviderAttemptPath(provider, attemptID), "manifest.json") + "evidence/launch/"
+	return providerLaunchAttempt(value, strings.TrimSuffix(ProviderAttemptPath(provider, attemptID), "/manifest.json"))
+}
+
+func providerLaunchAttempt(value, step string) (int, error) {
+	prefix := step + "/evidence/launch/"
 	if value == "" || path.Clean(value) != value || !strings.HasPrefix(value, prefix) {
 		return 0, fmt.Errorf("provider launch evidence identity is invalid")
 	}
@@ -273,7 +289,11 @@ func VerifyProviderLaunchEvidence(raw []byte, manifest ProviderAttempt) error {
 	if manifest.RecordedBy != "orchestration" || manifest.LaunchEvidence == nil {
 		return fmt.Errorf("provider launch provenance is invalid")
 	}
-	wantAttempt, err := ProviderLaunchAttempt(manifest.LaunchEvidence.Path, manifest.Provider, manifest.ProviderAttemptID)
+	step := strings.TrimSuffix(ProviderAttemptPath(manifest.Provider, manifest.ProviderAttemptID), "/manifest.json")
+	if strings.HasPrefix(manifest.LaunchEvidence.Path, "review/") {
+		step = ReviewPrefix(manifest.Provider, manifest.ReviewerKey(), manifest.ProviderAttemptID)
+	}
+	wantAttempt, err := providerLaunchAttempt(manifest.LaunchEvidence.Path, step)
 	if err != nil {
 		return err
 	}
@@ -438,14 +458,14 @@ func validateConsolidationInput(m ConsolidationAttempt, input ConsolidationInput
 		if err := validateLinked(item.AttemptManifest); err != nil {
 			return fmt.Errorf("consolidation provider attempt identity is invalid")
 		}
-		if item.AttemptManifest.Path != ProviderAttemptPath(item.Provider, item.ProviderAttemptID) {
+		if id, ok := ReviewAttemptID(item.AttemptManifest.Path, item.Provider, item.ReviewerKey()); !ok || id != item.ProviderAttemptID {
 			return fmt.Errorf("consolidation provider attempt identity is invalid")
 		}
 		if item.NativeOutput != nil {
 			if err := validateLinked(*item.NativeOutput); err != nil {
 				return fmt.Errorf("consolidation native output identity is invalid")
 			}
-			if item.NativeOutput.Path != ProviderOutputPath(item.Provider, item.ProviderAttemptID) || item.NativeOutput.SizeBytes < 1 {
+			if item.NativeOutput.Path != NativeSourcePath(item.AttemptManifest.Path, item.Provider, item.ProviderAttemptID) || item.NativeOutput.SizeBytes < 1 {
 				return fmt.Errorf("consolidation native output identity is invalid")
 			}
 		}
