@@ -25,6 +25,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
@@ -1316,6 +1317,27 @@ func TestRunCompletedNamesPublishStagePhaseWithoutReviewerClassification(t *test
 	logRunCompleted(Result{RunID: "abcdefghijklmnop", Failed: true}, "provider_uncommitted", &reviewer.Error{Provider: reviewer.Codex, Classification: reviewer.UsageLimit, Phase: "exec-review", Message: "usage limit reached"})
 	if record := logRecord(t, logs, "review_pr_completed"); record["classification"] != string(reviewer.UsageLimit) || record["reason"] != "provider_uncommitted" || record["phase"] != "exec-review" {
 		t.Fatalf("record=%v", record)
+	}
+}
+
+func TestRunCompletedKeepsPublishLookupDeadlineDiagnosticOnly(t *testing.T) {
+	for _, lookupCause := range []error{context.DeadlineExceeded, context.Canceled} {
+		t.Run(lookupCause.Error(), func(t *testing.T) {
+			logs := captureLogs(t)
+			err := &publish.Error{
+				Phase: "github", Message: "GitHub review creation failed",
+				Cause:     githubcli.HTTPFailure("POST", "repos/acme/widget/pulls/3/reviews", 502, nil, nil, nil),
+				LookupErr: &publish.Error{Phase: "github", Message: "GitHub review listing failed", Cause: lookupCause},
+			}
+			logRunCompleted(Result{RunID: "abcdefghijklmnop", Failed: true}, "finalization_failed", err)
+			record := logRecord(t, logs, "review_pr_completed")
+			detail, _ := record["detail"].(string)
+			if _, classified := record["classification"]; classified || record["phase"] != "github" ||
+				record["reason"] != "finalization_failed" || !strings.Contains(detail, "http_status=502") ||
+				!strings.Contains(detail, "GitHub review listing failed") {
+				t.Fatalf("record=%v", record)
+			}
+		})
 	}
 }
 

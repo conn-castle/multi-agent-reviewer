@@ -13,6 +13,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -191,44 +193,22 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 			result.Reused = true
 			receipt("reused", existing)
 		} else {
-			phase = telemetry.StartPhase(ctx, "github_marker_lookup")
-			found, err := deps.Publisher.FindMarker(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, MarkerLine(req.RunID))
-			phase(err)
+			published, created, err := createOrReuseReview(ctx, deps, verified.Run, rendered, login)
+			if created {
+				receipt("created", published)
+				// GitHub accepted the review even when its response then
+				// failed verification; keep that fact for the summary.
+				result.Publication = published
+				result.Created = true
+			}
 			if err != nil {
 				return result, err
 			}
-			if found != nil {
-				if err := requirePublication(found, verified.Run.HeadCommit, login); err != nil {
-					return result, err
-				}
-				publication = found
-				result.Publication = found
+			publication = published
+			if !created {
+				result.Publication = published
 				result.Reused = true
-				receipt("reused", found)
-			} else {
-				phase = telemetry.StartPhase(ctx, "github_publication")
-				check, refused, recordCheck := writeCheck(deps)
-				created, err := deps.Publisher.Create(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, rendered, check)
-				recordCheck()
-				if *refused != nil {
-					phase(*refused)
-					return result, *refused
-				}
-				phase(err)
-				if created != nil {
-					receipt("created", created)
-					// GitHub accepted the review even when its response then
-					// failed verification; keep that fact for the summary.
-					result.Publication = created
-					result.Created = true
-				}
-				if err != nil {
-					return result, err
-				}
-				if err := requirePublication(created, verified.Run.HeadCommit, login); err != nil {
-					return result, err
-				}
-				publication = created
+				receipt("reused", published)
 			}
 			if deps.AfterGitHub != nil {
 				result.Publication = publication
@@ -267,6 +247,165 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	historyRecorded = true
 	result.HistoryRunID = rec.Run.RunID
 	return result, nil
+}
+
+// Stop replay attempts early enough to read back a lost response and record
+// the review in PostgreSQL within the original task context.
+const (
+	reviewHistoryReserve = 5 * time.Second
+	reviewLookupReserve  = 10 * time.Second
+	reviewRecheckDelay   = 5 * time.Second
+)
+
+// createOrReuseReview runs under the publication lock. A replay requires two
+// fresh, empty marker lookups, separated by a short visibility delay.
+func createOrReuseReview(ctx context.Context, deps Deps, run prepare.Manifest, review ReviewRequest, login string) (*postgres.Publication, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	lookupDeadline := deadline.Add(-reviewHistoryReserve)
+	lookupCtx, stopLookup := context.WithDeadline(ctx, lookupDeadline)
+	defer stopLookup()
+	postCtx, stopPost := context.WithDeadline(lookupCtx, lookupDeadline.Add(-reviewLookupReserve))
+	defer stopPost()
+
+	owner, repo, pull := run.Repository.Owner, run.Repository.Name, run.PullRequest
+	marker := MarkerLine(run.RunID)
+	lookup := func(readCtx context.Context) (*postgres.Publication, error) {
+		finish := telemetry.StartPhase(readCtx, "github_marker_lookup")
+		found, err := deps.Publisher.FindMarker(readCtx, owner, repo, pull, marker)
+		if err == nil && found != nil {
+			err = requirePublication(found, review.CommitID, login)
+		}
+		finish(err)
+		return found, err
+	}
+	if found, err := lookup(ctx); found != nil || err != nil {
+		return found, false, err
+	}
+
+	var postErr error
+	for attempt := 1; ; attempt++ {
+		writeCtx := ctx
+		if attempt > 1 {
+			if postCtx.Err() != nil {
+				return nil, false, postErr
+			}
+			writeCtx = postCtx
+		}
+		finish := telemetry.StartPhase(writeCtx, "github_publication")
+		check, refused, recordCheck := writeCheck(deps)
+		created, err := deps.Publisher.Create(writeCtx, owner, repo, pull, review, check)
+		recordCheck()
+		if *refused != nil {
+			finish(*refused)
+			return nil, false, *refused
+		}
+		if err == nil {
+			err = requirePublication(created, review.CommitID, login)
+		}
+		finish(err)
+		request := reviewPostForReconciliation(err)
+		if request == nil {
+			// The deadline can expire before Create starts its next POST.
+			if created == nil && attempt > 1 && postCtx.Err() != nil && errors.Is(err, context.Cause(postCtx)) {
+				return nil, false, postErr
+			}
+			if attempt == 1 && ctx.Err() != nil && errors.Is(err, context.Cause(ctx)) {
+				err = failCause("github", "GitHub review creation failed", err)
+			}
+			return created, created != nil, err
+		}
+		if attempt > 1 && postCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			// Keep the POST diagnostic without classifying the retry cutoff
+			// as a deadline of the publication task.
+			diagnostic := *request
+			diagnostic.Cause = nil
+			err = failCause("github", "GitHub review retry reached its time limit", &diagnostic)
+		}
+		postErr = err
+		accepted := created != nil
+		retryAt := time.Now().Add(request.RetryDelay())
+		replay := !accepted && attempt < retry.Attempts &&
+			waitBeforeReview(postCtx, max(time.Second<<(attempt-1), time.Until(retryAt)))
+		if !replay {
+			// A readback can still use the lookup reserve. Retry-After delays
+			// a replay but cannot prevent the last readback of this POST.
+			waitBeforeReview(postCtx, time.Until(retryAt))
+		}
+		readCtx := lookupCtx
+		if lookupCtx.Err() != nil {
+			// A first POST can run even when the reserves have elapsed.
+			readCtx = ctx
+		}
+		found, lookupErr := lookup(readCtx)
+		if found == nil && lookupErr == nil {
+			waitCtx := readCtx
+			if cutoff, _ := postCtx.Deadline(); replay && time.Until(cutoff) > reviewRecheckDelay {
+				waitCtx = postCtx
+			} else {
+				replay = false
+			}
+			if waitBeforeReview(waitCtx, reviewRecheckDelay) {
+				found, lookupErr = lookup(readCtx)
+			} else {
+				lookupErr = failCause("github", "GitHub review visibility recheck did not complete", context.Cause(waitCtx))
+			}
+		}
+		if lookupErr != nil {
+			return created, accepted, reviewReconciliationFailure(postErr, lookupErr)
+		}
+		if found != nil {
+			if accepted && created.ReviewID > 0 && found.ReviewID != created.ReviewID {
+				mismatch := fail("github", "marker review ID does not match the accepted POST review ID")
+				return created, true, reviewReconciliationFailure(postErr, mismatch)
+			}
+			return found, accepted, nil
+		}
+		if !replay {
+			return created, accepted, postErr
+		}
+	}
+}
+
+// waitBeforeReview returns false without waiting if the delay cannot fit.
+func waitBeforeReview(ctx context.Context, delay time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if delay <= 0 {
+		return true
+	}
+	if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}
+
+func reviewPostForReconciliation(err error) *githubcli.RequestError {
+	var request *githubcli.RequestError
+	if !errors.As(err, &request) || request.Operation != "POST" || request.Transport == "response_validation" {
+		return nil
+	}
+	switch status := request.Diagnostic.Status; {
+	case status/100 == 2, status/100 == 5:
+		return request
+	case status != 0:
+		return nil
+	}
+	switch request.Transport {
+	case "timeout", "dns", "connection_reset", "connection_refused", "connection_closed", "tls":
+		return request
+	default:
+		return nil
+	}
 }
 
 // failureCategories returns the stable categories a failure carries beyond

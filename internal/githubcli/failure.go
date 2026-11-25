@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/textproto"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
@@ -85,10 +87,40 @@ func HTTPFailure(operation, path string, status int, headers http.Header, body [
 		e.Transport = "http"
 	}
 	e.RequestID = clipToken(headers.Get("X-Github-Request-Id"), 128)
-	e.RetryAfter = clipToken(headers.Get("Retry-After"), 64)
+	e.RetryAfter = retryAfterHeader(headers.Get("Retry-After"))
 	e.RateLimitRemaining = clipToken(headers.Get("X-Ratelimit-Remaining"), 32)
 	e.RateLimitReset = clipToken(headers.Get("X-Ratelimit-Reset"), 32)
 	return e
+}
+
+// RetryDelay returns the delay requested by GitHub, saturated at the largest
+// representable duration. A missing, invalid, or expired value returns zero.
+func (e *RequestError) RetryDelay() time.Duration {
+	if when, err := time.Parse(time.RFC3339, e.RetryAfter); err == nil {
+		return max(time.Until(when), 0)
+	}
+	if strings.Trim(e.RetryAfter, "0123456789") != "" {
+		return 0
+	}
+	seconds, err := strconv.ParseUint(e.RetryAfter, 10, 64)
+	if errors.Is(err, strconv.ErrRange) || seconds > uint64(math.MaxInt64/int64(time.Second)) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func retryAfterHeader(value string) string {
+	value = strings.TrimSpace(value)
+	if when, err := http.ParseTime(value); err == nil {
+		return when.UTC().Format(time.RFC3339)
+	}
+	if len(value) > 64 && strings.Trim(value, "0123456789") == "" {
+		value = strings.TrimLeft(value, "0")
+		if len(value) > 64 {
+			return strconv.FormatUint(math.MaxUint64, 10)
+		}
+	}
+	return clipToken(value, 64)
 }
 
 // response is one captured gh --include output: the body without header
@@ -195,7 +227,7 @@ func requestFailure(operation, path string, err error, resp response) *RequestEr
 	}
 	if h != nil {
 		e.RequestID = clipToken(h.Get("X-Github-Request-Id"), 128)
-		e.RetryAfter = clipToken(h.Get("Retry-After"), 64)
+		e.RetryAfter = retryAfterHeader(h.Get("Retry-After"))
 		e.RateLimitRemaining = clipToken(h.Get("X-Ratelimit-Remaining"), 32)
 		e.RateLimitReset = clipToken(h.Get("X-Ratelimit-Reset"), 32)
 	}
@@ -213,6 +245,12 @@ func requestFailure(operation, path string, err error, resp response) *RequestEr
 			e.Transport = "connection_refused"
 		case strings.Contains(lower, "connection reset"):
 			e.Transport = "connection_reset"
+		case strings.HasSuffix(strings.TrimSpace(lower), ": eof"),
+			strings.Contains(lower, "unexpected eof"),
+			strings.Contains(lower, "broken pipe"),
+			strings.Contains(lower, "client connection lost"),
+			strings.Contains(lower, "stream error: stream id"):
+			e.Transport = "connection_closed"
 		case strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out"):
 			e.Transport = "timeout"
 		default:

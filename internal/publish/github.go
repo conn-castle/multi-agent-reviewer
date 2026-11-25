@@ -262,6 +262,10 @@ func (p *GitHubPublisher) postReview(ctx context.Context, path string, payload [
 		return nil, refused
 	}
 	if err != nil {
+		if resp.Status/100 == 2 {
+			created, _ := parseCreatedReview(resp.Body)
+			return created, failCause("github", "GitHub accepted the review but its response could not be verified", err)
+		}
 		if resp.Status == 401 {
 			return nil, failCause("github", "GitHub authentication is required", err)
 		}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRequestFailureCarriesSafeHeadersAndPrimaryCause(t *testing.T) {
@@ -20,6 +22,25 @@ func TestRequestFailureCarriesSafeHeadersAndPrimaryCause(t *testing.T) {
 	}
 	if strings.Contains(string(body), "Authorization") || strings.Contains(err.Error(), "never-print") || strings.Contains(err.Error(), "do-not-log") {
 		t.Fatal("unsafe diagnostic")
+	}
+}
+
+func TestRetryDelaySaturatesOnlyValidNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   time.Duration
+	}{
+		{"184467440737095516160x", 0},
+		{"184467440737095516160", time.Duration(math.MaxInt64)},
+	} {
+		err := HTTPFailure("POST", "/reviews", 502, map[string][]string{"Retry-After": {tc.header}}, nil, nil)
+		var request *RequestError
+		if !errors.As(err, &request) {
+			t.Fatalf("expected GitHub request error, got %v", err)
+		}
+		if got := request.RetryDelay(); got != tc.want {
+			t.Fatalf("Retry-After %q: got %v, want %v", tc.header, got, tc.want)
+		}
 	}
 }
 

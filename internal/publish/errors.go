@@ -12,6 +12,8 @@ type Error struct {
 	Cause   error
 	Phase   string
 	Message string
+	// LookupErr is diagnostic only. Unwrap follows the primary failure.
+	LookupErr error
 }
 
 func (e *Error) Unwrap() error { return e.Cause }
@@ -32,9 +34,21 @@ func (e *Error) Error() string {
 	}
 	text := "publish " + phase + ": " + message
 	if cause := authoredCause(e.Cause); cause != "" {
-		return text + ": " + cause
+		text += ": " + cause
+	}
+	if e.LookupErr != nil {
+		text += ". GitHub marker lookup failed: " + reviewer.FailureMessage(e.LookupErr)
 	}
 	return text
+}
+
+func reviewReconciliationFailure(postErr, lookupErr error) error {
+	if post, ok := postErr.(*Error); ok {
+		result := *post
+		result.LookupErr = lookupErr
+		return &result
+	}
+	return &Error{Phase: "github", Message: "GitHub review creation failed", Cause: postErr, LookupErr: lookupErr}
 }
 
 // authoredCause renders only MAR-authored or allowlisted S3 service cause
