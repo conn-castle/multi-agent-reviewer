@@ -1,5 +1,4 @@
-// Package taskproof holds immutable token-free ECS STOPPED evidence. Only the
-// EventBridge writer can create it; native task roles cannot write this prefix.
+// Package taskproof verifies immutable token-free ECS STOPPED evidence.
 package taskproof
 
 import (
@@ -52,41 +51,39 @@ func validStopCode(code string) bool {
 	}
 }
 
-func Write(ctx context.Context, store artifacts.Store, bucket string, s Stopped) error {
-	if err := s.validate(s.Cluster, s.Task, s.Group); err != nil {
-		return err
-	}
-	body, err := json.Marshal(s)
-	if err != nil {
-		return errors.New("ECS stop evidence encoding failed")
-	}
-	size, sum := artifacts.HashBytes(body)
-	return artifacts.PutVerified(ctx, store, bucket, Key(s.Task), bytes.NewReader(body), size, sum, "application/json")
-}
-
-// Confirm never treats missing/denied/malformed evidence as STOPPED. The
-// caller can still use historical or live stop proof when this record is absent.
+// Confirm requires exact retained STOPPED proof for this task. A legacy
+// receipt can supply proof if the full report is absent or has no valid code.
 func Confirm(ctx context.Context, store artifacts.Store, bucket, cluster, task, group string) error {
-	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, Key(task))
+	body, err := readStopProof(ctx, store, bucket, ReportKey(task))
 	if err != nil {
 		return err
 	}
-	if probed && !found {
-		return errors.New("retained ECS STOPPED evidence missing")
+	absentProof := "retained ECS STOPPED evidence missing"
+	if body != nil {
+		report, err := decodeStopReport(body, cluster, task, group)
+		if err != nil {
+			return err
+		}
+		if report.StopCode != nil && ValidReportStopCode(*report.StopCode) {
+			return nil
+		}
+		absentProof = "retained ECS stop report lacks a valid stop code"
 	}
-	var body bytes.Buffer
-	_, _, err = store.GetExact(ctx, bucket, Key(task), &body, maxStoppedBytes)
+	body, err = readStopProof(ctx, store, bucket, Key(task))
 	if err != nil {
 		return err
+	}
+	if body == nil {
+		return errors.New(absentProof)
 	}
 	var version struct {
 		SchemaVersion json.RawMessage `json:"schema_version"`
 	}
-	if json.Unmarshal(body.Bytes(), &version) != nil {
+	if json.Unmarshal(body, &version) != nil {
 		return errors.New("retained ECS stop evidence invalid")
 	}
 	if version.SchemaVersion != nil {
-		report, err := DecodeStoppedV2(body.Bytes(), cluster, task, group)
+		report, err := DecodeStoppedV2(body, cluster, task, group)
 		if err != nil {
 			return err
 		}
@@ -97,8 +94,27 @@ func Confirm(ctx context.Context, store artifacts.Store, bucket, cluster, task, 
 		}
 		return nil
 	}
-	_, err = DecodeStopped(body.Bytes(), cluster, task, group)
+	_, err = DecodeStopped(body, cluster, task, group)
 	return err
+}
+
+func readStopProof(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, error) {
+	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
+	if err != nil || probed && !found {
+		return nil, err
+	}
+	var body bytes.Buffer
+	_, _, err = store.GetExact(ctx, bucket, key, &body, MaxStopReportBytes)
+	if !probed && artifacts.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if body.Len() == 0 {
+		return nil, errors.New("retained ECS STOPPED evidence empty")
+	}
+	return body.Bytes(), nil
 }
 
 // DecodeStopped validates the original v1 receipt against its expected identity.

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aws/aws-lambda-go/events"
 	"io"
 	"log/slog"
 	"os"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -208,15 +208,15 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 			if err != nil {
 				return nil, &startupError{Reason: "ecs_stop_only_tasks_invalid"}
 			}
-			// A family with a receipt must never take the log-only path.
+			// Each task family must have exactly one observation scope.
 			for definition := range definitions {
 				if _, both := b.StopOnlyTasks[definition[:strings.LastIndexByte(definition, ':')]]; both {
 					return nil, &startupError{Reason: "ecs_stop_only_tasks_invalid"}
 				}
 			}
 			return func(ctx context.Context, raw json.RawMessage) error {
-				if err := b.RetainStopped(ctx, raw); err != nil {
-					return messages.InvokeResponse_Error{Type: "ECSStoppedFailed", Message: "trusted ECS STOPPED evidence unavailable"}
+				if err := b.ObserveStopped(ctx, raw); err != nil {
+					return messages.InvokeResponse_Error{Type: "ECSStoppedFailed", Message: "trusted ECS STOPPED event rejected"}
 				}
 				return nil
 			}, nil

@@ -56,9 +56,11 @@ func writeReceipt(t *testing.T, s fixtureStore, task, execution, code string) {
 	t.Helper()
 	receipt := taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: clusterARN, Task: task, Group: execution,
 		Definition: testAWS + "ecs" + testRegion + "task-definition/model:1", StopCode: code, StoppedAt: origin.Add(3 * time.Second)}
-	if err := taskproof.Write(t.Context(), s, testBucket, receipt); err != nil {
+	body, err := json.Marshal(receipt)
+	if err != nil {
 		t.Fatal(err)
 	}
+	put(t, s, taskproof.Key(task), body)
 }
 
 func TestAdmissionRejectionDoesNotExpectPreparation(t *testing.T) {
@@ -216,11 +218,11 @@ func TestConflictingEndsAndStopFacts(t *testing.T) {
 	_, done = w.task("GrokReview2", w.iteration(retry, 0), "", "", "", "ECS.AmazonECSException")
 	secondEnd := w.end(t, s, i, types.ExecutionStatusSucceeded, done)
 	fullStop(t, s, task, w.arn())
-	fullKey := recorder.ReportKey(task)
-	full := stored[recorder.StopReport](t, s, fullKey)
+	fullKey := taskproof.ReportKey(task)
+	full := stored[taskproof.StopReport](t, s, fullKey)
 	full.PullStartedAt = aws.Time(full.PullStoppedAt.Add(time.Second))
 	raw := replaceStored(t, s, fullKey, full)
-	if _, err := recorder.DecodeStopReport(raw, clusterARN, task, w.arn()); err != nil {
+	if _, err := taskproof.DecodeStopReport(raw, clusterARN, task, w.arn()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -422,7 +424,7 @@ func TestCorruptReceiptExplainsMissingStopFacts(t *testing.T) {
 	put(t, s, taskproof.Key(task), []byte(`{"version":"ecs-stopped.v1"}`))
 	r := runLoad(t, url, s, false)
 	hasIssue(t, r, taskproof.Key(task), "invalid_record")
-	hasIssue(t, r, recorder.ReportKey(task), "missing_object")
+	hasIssue(t, r, taskproof.ReportKey(task), "missing_object")
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE task_arn=$1 AND stop_code IS NULL
 		AND unavailable->>'stop_code'='invalid_record' AND unavailable->>'task_definition_arn'='invalid_record'`, task)
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 const (
@@ -253,8 +254,8 @@ func (r *recorder) record(ctx context.Context, message events.SQSMessage) (item,
 		}
 		cancel()
 		report := stopReport(e.Detail, stop)
-		return id, r.save(ctx, ReportKey(report.Task), maxStopReportBytes, report, func(body []byte) bool {
-			first, err := DecodeStopReport(body, report.Cluster, report.Task, report.Group)
+		return id, r.save(ctx, taskproof.ReportKey(report.Task), taskproof.MaxStopReportBytes, report, func(body []byte) bool {
+			first, err := taskproof.DecodeStopReport(body, report.Cluster, report.Task, report.Group)
 			return err == nil && first.Definition == report.Definition && first.StoppedAt.Equal(report.StoppedAt)
 		})
 	case e.Source == "aws.states" && e.Type == "Step Functions Execution Status Change":
@@ -312,7 +313,7 @@ func (r *recorder) save(ctx context.Context, key string, limit int64, record any
 	return outcome{}
 }
 
-// readExact makes one bounded GET for the key that lost its conditional PUT.
+// readExact makes one bounded GET of an existing immutable object.
 // The queue owns retry and the handler owns logging this read's outcome.
 func (r *recorder) readExact(ctx context.Context, key string, limit int64) ([]byte, error) {
 	obj, err := r.store.Client.GetObject(ctx, &s3.GetObjectInput{

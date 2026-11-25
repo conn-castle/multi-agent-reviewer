@@ -27,6 +27,7 @@ type phaseLogKey struct{}
 type Trace struct {
 	mu                              sync.Mutex
 	store                           artifacts.Store
+	logOnly                         bool
 	bucket, prefix                  string
 	start                           time.Time
 	seq                             int
@@ -99,6 +100,13 @@ func Local(ctx context.Context, stage, runID string) context.Context {
 	}
 	ctx = logctx.With(ctx, logctx.RunID, runID)
 	return context.WithValue(ctx, key{}, t)
+}
+
+// Logs starts a lightweight diagnostic trace that emits structured debug logs.
+func Logs(ctx context.Context, stage string) context.Context {
+	ctx = Local(ctx, stage, "")
+	ctx.Value(key{}).(*Trace).logOnly = true
+	return ctx
 }
 
 // BindRun attaches the validated run once a reporting invocation resolves it.
@@ -226,7 +234,7 @@ func MarkPart(ctx context.Context, name string) func() {
 // on both timing events; completion may add response metadata.
 func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	t, _ := ctx.Value(key{}).(*Trace)
-	if t == nil || t.store == nil && t.measurements == nil {
+	if t == nil || t.store == nil && t.measurements == nil && (!t.logOnly || !slog.Default().Enabled(ctx, slog.LevelDebug)) {
 		return func(Event, error) {}
 	}
 	start := time.Now()
@@ -309,6 +317,10 @@ func (t *Trace) record(ctx context.Context, event Event) {
 	}
 	ctx = logctx.With(ctx, logctx.RunID, t.runID,
 		logctx.Provider, t.provider, logctx.ReviewerID, t.reviewerID, logctx.ProviderAttemptID, t.attemptID)
+	if t.logOnly {
+		slog.DebugContext(ctx, "stage_timing", "event", json.RawMessage(body))
+		return
+	}
 	if t.store != nil {
 		// Completion is diagnostic work after the operation has returned. Keep its
 		// separate bounded tail even when the caller's deadline expires mid-upload;

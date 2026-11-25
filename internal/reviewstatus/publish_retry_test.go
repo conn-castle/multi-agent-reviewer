@@ -9,7 +9,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -146,10 +145,8 @@ func TestPublicationRetryProbeBindsFrozenRequestBeforePublication(t *testing.T) 
 					if h.requests != 0 || strings.Contains(logs.String(), "PRIVATE_DIAGNOSTIC") {
 						t.Fatal("probe contacted GitHub or exposed private cause")
 					}
-					for key := range h.store.objects {
-						if strings.HasPrefix(key, artifacts.RunPrefix(runID)+"/publish/") {
-							t.Fatalf("retry probe wrote a Publish result: %s", key)
-						}
+					if len(h.store.objects) != 0 {
+						t.Fatalf("retry probe wrote objects: %v", h.store.objects)
 					}
 				})
 			}

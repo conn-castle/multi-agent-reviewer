@@ -14,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
 type slot struct {
@@ -138,8 +139,14 @@ func (p *projection) collectHistory(g int64, x *execution) map[slot][]*launch {
 		arn = e.ExecutionARN
 	}
 	var events map[int64]recorder.ExecutionHistoryEvent
+	var joinKeys map[int64]string
 	listed := len(x.ends)
-	x.ends, events = p.compatibleEnds(x.ends)
+	x.ends, events, joinKeys = p.compatibleEnds(x.ends)
+	for id, event := range events {
+		if id > x.gateEvent.ID && isGateEvent(event.Type, event.State) {
+			x.gateEvent, x.gateJoinKey = event, joinKeys[id]
+		}
+	}
 	// A rejected end's segment is missing for completeness.
 	x.rejectedEnds = x.rejectedEnds || len(x.ends) != listed
 	p.findSegmentGaps(g, x)
@@ -310,10 +317,17 @@ func endedAtAdmission(x *execution) bool {
 	return true
 }
 
+func isGateEvent(kind, name string) bool {
+	_, state := machineState(name)
+	return kind == "ChoiceStateEntered" && state == "ReconciliationGate" ||
+		kind == "TaskStateEntered" && reviewrecord.JoinDecision(name) != ""
+}
+
 // An end is cumulative across redrive. Shared event IDs must describe the
 // same event. Optional observations can become available in a later record;
 // the returned events merge them across the compatible ends.
-func (p *projection) compatibleEnds(ends []endRecord) ([]endRecord, map[int64]recorder.ExecutionHistoryEvent) {
+func (p *projection) compatibleEnds(ends []endRecord) ([]endRecord, map[int64]recorder.ExecutionHistoryEvent, map[int64]string) {
+	joinKeys := map[int64]string{}
 	known := map[int64]recorder.ExecutionHistoryEvent{}
 	out := ends[:0]
 	for _, end := range ends {
@@ -322,7 +336,8 @@ func (p *projection) compatibleEnds(ends []endRecord) ([]endRecord, map[int64]re
 			return ok && (old.Type != event.Type || *old.Previous != *event.Previous ||
 				conflictText(old.State, event.State) || conflictText(old.Reviewer, event.Reviewer) ||
 				conflictText(old.Error, event.Error) || conflictText(old.TaskARN, event.TaskARN) ||
-				conflictText(old.ResultSHA256, event.ResultSHA256) || differentTimes(old.Time, event.Time))
+				conflictText(old.ResultSHA256, event.ResultSHA256) || differentTimes(old.Time, event.Time) ||
+				old.Join != nil && event.Join != nil && (old.Join.Received != event.Join.Received || !slices.Equal(old.Join.Instances, event.Join.Instances)))
 		}) {
 			p.issue(end.key, invalid)
 			continue
@@ -335,12 +350,17 @@ func (p *projection) compatibleEnds(ends []endRecord) ([]endRecord, map[int64]re
 			event.TaskARN = firstText(event.TaskARN, old.TaskARN)
 			event.ResultSHA256 = firstText(event.ResultSHA256, old.ResultSHA256)
 			event.Time = first(event.Time, old.Time)
+			if event.Join != nil {
+				joinKeys[event.ID] = end.key
+			} else {
+				event.Join = old.Join
+			}
 			event.Unavailable = mergedUnavailable(event, old)
 			known[event.ID] = event
 		}
 		out = append(out, end)
 	}
-	return out, known
+	return out, known, joinKeys
 }
 
 func conflictText(a, b string) bool { return a != "" && b != "" && a != b }
@@ -354,7 +374,7 @@ func mergedUnavailable(event, old recorder.ExecutionHistoryEvent) map[string]str
 	}
 	maps.Copy(reasons, event.Unavailable)
 	for field, known := range map[string]bool{"time": event.Time != nil, "state": event.State != "", "reviewer": event.Reviewer != "",
-		"error": event.Error != "", "task_arn": event.TaskARN != "", "committed_result_sha256": event.ResultSHA256 != ""} {
+		"error": event.Error != "", "task_arn": event.TaskARN != "", "committed_result_sha256": event.ResultSHA256 != "", "join_results": event.Join != nil} {
 		if known {
 			delete(reasons, field)
 		}

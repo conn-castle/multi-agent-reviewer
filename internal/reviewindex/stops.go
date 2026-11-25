@@ -4,7 +4,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
@@ -33,13 +32,13 @@ func (p *projection) stop(x *execution, task, execution, bindingKey string) stop
 		return stopEvidence{reason: invalid}
 	}
 	cluster := taskCluster(task)
-	s := stopEvidence{fullKey: recorder.ReportKey(task), receiptKey: taskproof.Key(task)}
+	s := stopEvidence{fullKey: taskproof.ReportKey(task), receiptKey: taskproof.Key(task)}
 	body, reason := p.record(s.fullKey, stopBytes)
 	if reason == "" {
-		reason = version(body, "schema_version", recorder.StopReportSchema)
+		reason = version(body, "schema_version", taskproof.StopReportSchema)
 	}
 	if reason == "" {
-		r, err := recorder.DecodeStopReport(body, cluster, task, execution)
+		r, err := taskproof.DecodeStopReport(body, cluster, task, execution)
 		if err != nil || containsNUL(r.Definition) {
 			reason = invalid
 		} else {

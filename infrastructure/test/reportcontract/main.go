@@ -231,7 +231,6 @@ func keys(out io.Writer) error {
 	}
 	relative := map[string]string{
 		"preparation_timing":         "preparation/timing/" + attempt + "/0001.json",
-		"status_timing":              "status/timing/" + attempt + "/0001.json",
 		"provider_timing":            strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "timing/" + attempt + "/0001.json",
 		"extraction_timing":          manifests.NormalizationPath(reviewerKey, norm, "timing/"+attempt+"/0001.json"),
 		"normalization_timing":       strings.TrimSuffix(manifests.ConsolidationAttemptPath(norm), "manifest.json") + "timing/" + attempt + "/0001.json",
@@ -270,7 +269,9 @@ func keys(out io.Writer) error {
 		return fmt.Errorf("run manifest key differs from artifacts.ManifestKey")
 	}
 	result["publish_result"] = publish.TaskResultKey(run, 3, 2)
-	result["stopped_evidence"] = taskproof.Key("arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef")
+	task := "arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef"
+	result["stopped_evidence"] = taskproof.Key(task)
+	result["stop_report"] = taskproof.ReportKey(task)
 	result["deployment"], err = deployment.Key(manifests.FixedObjectIdentity{SizeBytes: 1, SHA256: strings.Repeat("a", 64)})
 	if err != nil {
 		return err

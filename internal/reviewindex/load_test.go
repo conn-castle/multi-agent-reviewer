@@ -35,6 +35,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -346,15 +347,15 @@ func fullStop(t *testing.T, s fixtureStore, task, execution string) {
 	zero := 0
 	start, stop := origin.Add(time.Second), origin.Add(3*time.Second)
 	pull := origin.Add(700 * time.Millisecond)
-	r := recorder.StopReport{SchemaVersion: recorder.StopReportSchema, Cluster: clusterARN, Task: task, Group: execution,
+	r := taskproof.StopReport{SchemaVersion: taskproof.StopReportSchema, Cluster: clusterARN, Task: task, Group: execution,
 		Definition: testAWS + "ecs" + testRegion + "task-definition/model:1", StopCode: aws.String("EssentialContainerExited"),
 		ExitCode: &zero, StoppedAt: stop, StartedAt: &start, PullStartedAt: &pull, PullStoppedAt: &start,
 		Unavailable: map[string]string{"created_at": "not_reported", "stopping_at": "not_reported", "stopped_reason": "not_categorised", "container_reason": "not_reported"}}
 	raw := encode(t, r)
-	if _, err := recorder.DecodeStopReport(raw, clusterARN, task, execution); err != nil {
+	if _, err := taskproof.DecodeStopReport(raw, clusterARN, task, execution); err != nil {
 		t.Fatal(err)
 	}
-	put(t, s, recorder.ReportKey(task), raw)
+	put(t, s, taskproof.ReportKey(task), raw)
 }
 
 func callDigest(t *testing.T, s fixtureStore, mode string, req any) string {
@@ -862,7 +863,7 @@ func TestFailedLaunchAndLateEndAndStop(t *testing.T) {
 	}
 	writeReceipt(t, s, task, w.arn(), "EssentialContainerExited")
 	r = runLoad(t, url, s, false)
-	pending := []string{recorder.ReportKey(task), initialEnd}
+	pending := []string{taskproof.ReportKey(task), initialEnd}
 	slices.Sort(pending)
 	if len(r.Open) != 1 || !slices.Equal(r.Open[0].PendingKeys, pending) {
 		t.Fatalf("wrong pending keys: %+v", r.Open)
@@ -1025,7 +1026,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	execSQL(t, c, `CREATE TABLE public.index_sentinel (value integer); INSERT INTO public.index_sentinel VALUES (17);
 		CREATE SCHEMA independent; CREATE TABLE independent.index_sentinel(value integer); INSERT INTO independent.index_sentinel VALUES (27);
 		UPDATE mar_index.schema_version SET version=1`)
-	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 3, use --rebuild" {
+	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 4, use --rebuild" {
 		t.Fatalf("expected version error, got %v", err)
 	}
 	execSQL(t, c, `CREATE VIEW independent.outside AS SELECT run_id FROM mar_index.reviews`)
@@ -1065,7 +1066,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	// Rebuild does not compare definitions: what is attached to the loader's
 	// own tables is dropped with them.
 	runLoad(t, url, s, true)
-	get(t, c, 3, `SELECT version FROM mar_index.schema_version`)
+	get(t, c, 4, `SELECT version FROM mar_index.schema_version`)
 	get(t, c, 0, `SELECT count(*) FROM pg_attribute WHERE attrelid='mar_index.reviews'::regclass AND attname='operator_column'`)
 	get(t, c, 0, `SELECT count(*) FROM pg_statistic_ext WHERE stxname='inside_statistics'`)
 
@@ -1124,4 +1125,214 @@ func TestUnavailableCheckForEveryFactTable(t *testing.T) {
 			get(t, c, 0, "SELECT count(*) FROM "+table+" WHERE "+col+" IS NOT NULL")
 		})
 	}
+}
+
+func TestRecorderConsolidatedEvidenceMatchesEarlierLayout(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := start(t, s, "real", reviewer.Codex)
+	prepareRun(t, s, i, true)
+	w := workflow{machine: "ReviewMachine", run: i.RunID}
+	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
+	gate := w.entered(types.HistoryEventTypeChoiceStateEntered, "ReconciliationGate", first)
+	_, reported := w.task("ReportJoined", gate, "", "", "", "")
+	endKey := w.end(t, s, i, types.ExecutionStatusSucceeded, reported)
+	end := stored[recorder.ExecutionEnd](t, s, endKey)
+	events := make([]wire, 0, len(*end.History))
+	var joinEvent *recorder.ExecutionHistoryEvent
+	for n := range *end.History {
+		event := &(*end.History)[n]
+		row := wire{"id": event.ID, "previous": *event.Previous, "type": event.Type, "time": event.Time}
+		if event.State != "" {
+			row["state"] = event.State
+		}
+		events = append(events, row)
+		if event.State == "ReviewMachineReportJoined" && event.Type == "TaskStateEntered" {
+			// The earlier recorder stored the gate path without its join observation.
+			delete(event.Unavailable, "join_results")
+			joinEvent = event
+		}
+	}
+	if joinEvent == nil {
+		t.Fatal("history has no gate report state")
+	}
+	replaceStored(t, s, endKey, end)
+	historyKey := putLegacyHistory(t, s, i.RunID, "original", "v2", events...)
+	provider := i.Providers[0]
+	join := joinInstance(provider.ReviewerKey(), provider.Provider, provider.ProviderAttemptID)
+	join["extraction"], join["extraction_report_error"] = "failed", "Lambda.ServiceException"
+	joinKey := putJoinInstances(t, s, i.RunID, "original", w.arn(), join)
+	runLoad(t, url, s, false)
+
+	query := `SELECT jsonb_build_object(
+		'description', jsonb_build_array(r.title, r.author_id, r.author_login, r.head_ref, r.base_ref, r.pr_metadata_observed_at),
+		'history', (SELECT jsonb_agg(to_jsonb(t) - 'sources' ORDER BY t.timing_key) FROM mar_index.timing t WHERE t.run_id=r.run_id),
+		'join', e.gate_join)::text FROM mar_index.reviews r JOIN mar_index.executions e USING (run_id) WHERE r.run_id=$1`
+	var old string
+	if err := c.QueryRow(t.Context(), query, i.RunID).Scan(&old); err != nil {
+		t.Fatal(err)
+	}
+	get(t, c, true, `SELECT gate_join->>'decision'='passed' AND gate_join->>'expected_count'='1'
+		AND gate_join->>'received_count'='1' AND gate_join#>>'{instances,0,reviewer_id}'=$2
+		AND gate_join#>>'{instances,0,attempt_id}'=$3 AND gate_join#>>'{instances,0,extraction_report_error}'='Lambda.ServiceException'
+		FROM mar_index.executions WHERE run_id=$1`, i.RunID, provider.ReviewerKey(), provider.ProviderAttemptID)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.timing WHERE run_id=$1 AND kind='ReviewMachineReportJoined'`, i.RunID)
+
+	descriptionKey := runKey(i.RunID, reviewrecord.DescriptionPath)
+	end.Description = storedBytes(t, s, descriptionKey)
+	joinEvent.Join = &reviewrecord.JoinResults{Received: 1, Instances: []reviewrecord.JoinInstance{{
+		ReviewerID: provider.ReviewerKey(), Provider: provider.Provider, AttemptID: provider.ProviderAttemptID,
+		Reconciliation: "recorded", Normalization: "failed", ReportError: "Lambda.ServiceException",
+	}}}
+	replaceStored(t, s, endKey, end)
+	for _, key := range []string{descriptionKey, historyKey, joinKey} {
+		if err := os.Remove(s.path(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runLoad(t, url, s, false)
+	get(t, c, old, query, i.RunID)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) source
+		WHERE r.run_id=$1 AND source->>'key'=$2`, i.RunID, endKey)
+}
+
+func TestGateJoinUnavailableReasons(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	for _, tc := range []struct {
+		name, state, want string
+		end, legacy       bool
+	}{
+		{name: "Prepare failed before gate", state: "Prepare", end: true, want: "not_applicable"},
+		{name: "end pending", want: "missing_object"},
+		{name: "execution stopped at gate", state: "ReconciliationGate", end: true, want: "missing_object"},
+		{name: "gate input unreported", state: "ReportJoined", end: true, want: "missing_object"},
+		{name: "legacy execution stopped at gate", state: "ReconciliationGate", legacy: true, want: "missing_object"},
+		{name: "legacy join reporter without join record", state: "ReportJoined", legacy: true, want: "missing_object"},
+		{name: "legacy history without a join reporter", state: "Prepare", legacy: true, want: "not_recorded_in_layout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := "real"
+			if tc.legacy {
+				mode = "pre-recorder"
+			}
+			i := start(t, s, mode, reviewer.Codex)
+			kind := types.HistoryEventTypeTaskStateEntered
+			if tc.state == "ReconciliationGate" {
+				kind = types.HistoryEventTypeChoiceStateEntered
+			}
+			if tc.legacy {
+				putLegacyHistory(t, s, i.RunID, "no-join", "v2",
+					legacyHistoryEvent(1, 0, "ExecutionStarted", &origin),
+					wire{"id": 2, "previous": 1, "type": kind, "time": origin, "state": "ReviewMachine" + tc.state},
+					legacyHistoryEvent(3, 2, "ExecutionFailed", &origin))
+			}
+			if tc.end {
+				w := workflow{machine: "ReviewMachine", run: i.RunID}
+				first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
+				state := w.entered(kind, tc.state, first)
+				w.end(t, s, i, types.ExecutionStatusFailed, state)
+			}
+			runLoad(t, url, s, false)
+			get(t, c, tc.want, `SELECT unavailable->>'gate_join' FROM mar_index.executions
+				WHERE run_id=$1 AND generation=0 AND gate_join IS NULL`, i.RunID)
+			get(t, c, !tc.end && !tc.legacy, `SELECT pending_keys ? $2::text FROM mar_index.load_state WHERE run_id=$1`,
+				i.RunID, recorder.ExecutionEndKey(i.RunID, 0, 0))
+		})
+	}
+}
+
+func TestCumulativeEndKeepsEarlierJoinFacts(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := start(t, s, "real", reviewer.Codex)
+	prepareRun(t, s, i, false)
+	w := workflow{machine: "ReviewMachine", run: i.RunID}
+	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
+	gate := w.entered(types.HistoryEventTypeChoiceStateEntered, "ReconciliationGate", first)
+	_, reported := w.task("ReportJoined", gate, "", "", "", "")
+	originalKey := w.end(t, s, i, types.ExecutionStatusFailed, reported)
+	redrive := w.event(types.HistoryEventTypeExecutionRedriven, int64(len(w.events))).Id
+	newKey := w.end(t, s, i, types.ExecutionStatusSucceeded, redrive)
+	findJoin := func(end recorder.ExecutionEnd) *recorder.ExecutionHistoryEvent {
+		for n, event := range *end.History {
+			if event.State == "ReviewMachineReportJoined" {
+				return &(*end.History)[n]
+			}
+		}
+		t.Fatal("history did not include the joined state")
+		return nil
+	}
+	original := stored[recorder.ExecutionEnd](t, s, originalKey)
+	joined := findJoin(original)
+	delete(joined.Unavailable, "join_results")
+	p := i.Providers[0]
+	joined.Join = &reviewrecord.JoinResults{Received: 1, Instances: []reviewrecord.JoinInstance{{
+		ReviewerID: p.ReviewerKey(), Provider: p.Provider, AttemptID: p.ProviderAttemptID,
+		Reconciliation: "recorded", Normalization: "failed", ReportError: "Lambda.ServiceException",
+	}}}
+	replaceStored(t, s, originalKey, original)
+	later := stored[recorder.ExecutionEnd](t, s, newKey)
+	laterJoin := findJoin(later)
+	for _, why := range []string{"not_reported", "execution_data_truncated", ""} {
+		if why == "" {
+			delete(laterJoin.Unavailable, "join_results")
+		} else {
+			laterJoin.Unavailable["join_results"] = why
+		}
+		replaceStored(t, s, newKey, later)
+		runLoad(t, url, s, false)
+		get(t, c, true, `SELECT gate_join->>'decision'='passed'
+			AND gate_join#>>'{instances,0,extraction_report_error}'='Lambda.ServiceException'
+			AND NOT (unavailable ? 'gate_join') FROM mar_index.executions WHERE run_id=$1`, i.RunID)
+	}
+
+	// If the merged fact names an unverified roster, its issue identifies
+	// the original end that carried it.
+	joined.Join.Instances[0].AttemptID = syntheticID("another-attempt")
+	replaceStored(t, s, originalKey, original)
+	report := runLoad(t, url, s, false)
+	hasIssue(t, report, originalKey, "invalid_record")
+	get(t, c, "invalid_record", `SELECT unavailable->>'gate_join' FROM mar_index.executions WHERE run_id=$1`, i.RunID)
+}
+
+func TestDescriptionSelectsVerifiedObservationAcrossRedriveCuts(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := start(t, s, "real", reviewer.Codex)
+	prepareRun(t, s, i, true)
+	legacyKey := runKey(i.RunID, reviewrecord.DescriptionPath)
+	body := storedBytes(t, s, legacyKey)
+	w := workflow{machine: "ReviewMachine", run: i.RunID}
+	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
+	originalKey := w.end(t, s, i, types.ExecutionStatusFailed, first)
+	redrive := w.event(types.HistoryEventTypeExecutionRedriven, int64(len(w.events))).Id
+	newKey := w.end(t, s, i, types.ExecutionStatusSucceeded, redrive)
+	original, later := stored[recorder.ExecutionEnd](t, s, originalKey), stored[recorder.ExecutionEnd](t, s, newKey)
+	original.Description, later.Description = body, body
+	replaceStored(t, s, originalKey, original)
+	replaceStored(t, s, newKey, later)
+	runLoad(t, url, s, false)
+	get(t, c, "Synthetic review", `SELECT title FROM mar_index.reviews WHERE run_id=$1`, i.RunID)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) s
+		WHERE r.run_id=$1 AND s->>'key'=$2`, i.RunID, legacyKey)
+
+	if err := os.WriteFile(s.path(legacyKey), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report := runLoad(t, url, s, false)
+	hasIssue(t, report, legacyKey, "invalid_record")
+	get(t, c, "Synthetic review", `SELECT title FROM mar_index.reviews WHERE run_id=$1`, i.RunID)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) s
+		WHERE r.run_id=$1 AND s->>'key'=$2`, i.RunID, originalKey)
+	description, err := reviewrecord.DecodeDescription(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	description.Title = aws.String("A different observation")
+	later.Description = encode(t, description)
+	replaceStored(t, s, newKey, later)
+	report = runLoad(t, url, s, false)
+	hasIssue(t, report, newKey, "ambiguous_attempt")
+	get(t, c, "ambiguous_attempt", `SELECT unavailable->>'title' FROM mar_index.reviews WHERE run_id=$1`, i.RunID)
 }

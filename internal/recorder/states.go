@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -87,7 +88,7 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 	} else if name != req.RunID && !legacyExecutionName(name, req.RunID) {
 		return id, refused("validate_execution_input", "run does not match the execution name")
 	}
-	history, err := r.getHistory(reads, e)
+	history, err := r.getHistory(reads, e, req.Providers)
 	switch {
 	case errors.Is(err, errHistoryCap):
 		return id, refused("read_history", "execution history limit exceeded")
@@ -113,17 +114,44 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 	if reads.Err() != nil {
 		return id, readFailure("derive_execution_end", reads.Err())
 	}
-	cancel()
 	redrive := *record.RedriveCount
-	saved := r.save(ctx, ExecutionEndKey(id.run, id.generation, redrive), MaxExecutionEndBytes, record, func(body []byte) bool {
+	var malformedDescription bool
+	if id.generation == 0 {
+		description, first, malformed := history.reviewDescription(r.machines[e.Machine], id.run, redrive)
+		malformedDescription = malformed
+		if description != nil {
+			earlier, result := r.earlierDescriptionCut(reads, id.run, e.Execution, first, redrive, description)
+			if result != (outcome{}) {
+				return id, result
+			}
+			if !earlier {
+				record.Description, err = json.Marshal(description)
+				if err != nil {
+					return id, refused("encode_review_description", "Prepare review description could not be encoded")
+				}
+			}
+		}
+	}
+	cancel()
+	key := ExecutionEndKey(id.run, id.generation, redrive)
+	saved := r.save(ctx, key, MaxExecutionEndBytes, record, func(body []byte) bool {
 		first, err := DecodeExecutionEnd(body, id.run, id.generation, redrive)
-		return err == nil && first.ExecutionARN == e.Execution && first.Status == e.Status &&
-			first.StoppedAt != nil && first.StoppedAt.UnixMilli() == e.StopMillis
+		if err != nil || first.ExecutionARN != e.Execution || first.Status != e.Status ||
+			first.StoppedAt == nil || first.StoppedAt.UnixMilli() != e.StopMillis {
+			return false
+		}
+		if len(record.Description) != 0 && len(first.Description) == 0 {
+			slog.WarnContext(ctx, "review_description_absent_from_committed_end", "run_id", id.run, "key", key)
+		}
+		return true
 	})
 	if saved != (outcome{}) {
 		return id, saved
 	}
-	return id, r.saveDescription(ctx, e.Machine, id, history)
+	if malformedDescription {
+		return id, refused("validate_review_description", "Prepare result contains an invalid review description")
+	}
+	return id, outcome{}
 }
 
 // Older webhooks name the execution github-<delivery hash> and use its
@@ -152,8 +180,9 @@ func (r *recorder) describe(ctx context.Context, e terminal) (*sfn.DescribeExecu
 
 // getHistory reads the execution's history up to the event's own terminal
 // event, or to its end when that event is not there yet.
-func (r *recorder) getHistory(ctx context.Context, e terminal) (*ExecutionHistory, error) {
+func (r *recorder) getHistory(ctx context.Context, e terminal, providers []cloudstage.ProviderWork) (*ExecutionHistory, error) {
 	history := NewExecutionHistory(r.cluster, types.ExecutionStatus(e.Status), e.StopMillis)
+	history.providers = providers
 	httpClient := &historyHTTP{client: r.states.Options().HTTPClient}
 	input := &sfn.GetExecutionHistoryInput{
 		ExecutionArn: aws.String(e.Execution), IncludeExecutionData: aws.Bool(true),

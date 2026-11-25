@@ -14,7 +14,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
-const descriptionKey = "runs/" + runID + "/review-description.json"
 const firstEndKey = "runs/" + runID + "/execution-end/0-0.json"
 
 func reviewDescriptionBody(t *testing.T, title string) []byte {
@@ -134,30 +133,25 @@ func TestRecorderDescriptionAttributionAndIsolation(t *testing.T) {
 			invoke(t, h, event, time.Now().Add(time.Minute), false)
 			endKey := ExecutionEndKey(runID, tc.generation, 0)
 			firstEnd := bytes.Clone(f.objects[endKey])
-			if _, err := DecodeExecutionEnd(firstEnd, runID, tc.generation, 0); err != nil {
+			record, err := DecodeExecutionEnd(firstEnd, runID, tc.generation, 0)
+			if err != nil {
 				t.Fatalf("description cost or damaged the end record: %v", err)
 			}
 			if tc.saved {
-				got, err := reviewrecord.DecodeDescription(f.objects[descriptionKey])
+				got, err := reviewrecord.DecodeDescription(record.Description)
 				if err != nil || got.Title == nil || *got.Title != "Fork pull request" ||
-					got.AuthorID == nil || *got.AuthorID != 1<<53 || len(f.objects) != 2 {
-					t.Fatalf("wrong description stored: %s (%v)", f.objects[descriptionKey], err)
+					got.AuthorID == nil || *got.AuthorID != 1<<53 || len(f.objects) != 1 {
+					t.Fatalf("wrong description stored: %s (%v)", record.Description, err)
 				}
-			} else if len(f.objects) != 1 {
-				t.Fatalf("unexpected description: %s", f.objects[descriptionKey])
+			} else if len(record.Description) != 0 {
+				t.Fatalf("unexpected description: %s", record.Description)
 			}
 			want := []string{"gate", "describe", "history", "history", "register", "put"}
-			if tc.saved {
-				want = append(want, "put")
-			}
 			want = append(want, "finish-read", "finish")
 			if !slices.Equal(f.operations, want) {
 				t.Fatalf("AWS requests %v, want %v", f.operations, want)
 			}
 			keys := []string{endKey}
-			if tc.saved {
-				keys = append(keys, descriptionKey)
-			}
 			if !slices.Equal(f.objectPuts, keys) {
 				t.Fatalf("PUT order %v, want %v", f.objectPuts, keys)
 			}
@@ -167,13 +161,14 @@ func TestRecorderDescriptionAttributionAndIsolation(t *testing.T) {
 			}
 
 			// Store the same history with every Lambda's result stripped of
-			// the optional member. Every byte of the end record must match.
+			// the optional member. The retained history remains the same.
 			f.objects = map[string][]byte{}
 			f.pages, f.writes = 0, 0
 			logs.Reset()
 			output, decoy = bare, bare
 			invoke(t, h, event, time.Now().Add(time.Minute), false)
-			if !bytes.Equal(firstEnd, f.objects[endKey]) || f.writes != 1 {
+			record.Description = nil
+			if !bytes.Equal(jsonBytes(t, record), f.objects[endKey]) || f.writes != 1 {
 				t.Fatal("the description changed execution-end.v1 or a Lambda row")
 			}
 			assertLog(t, logs, "")
@@ -201,120 +196,101 @@ func TestRecorderDescriptionRedriveAndDuplicate(t *testing.T) {
 	newEvent := endEventAt(t, review, executionARN, "SUCCEEDED", secondStop)
 	oldEvent := endEvent(t, review, executionARN, "FAILED")
 	invoke(t, h, newEvent, time.Now().Add(time.Minute), false)
-	winning := bytes.Clone(f.objects[descriptionKey])
-	winner, err := reviewrecord.DecodeDescription(winning)
-	if err != nil || winner.Title == nil || *winner.Title != "First observation" {
-		t.Fatalf("redrive lost its cumulative Prepare result: %s (%v)", winning, err)
+	redriveKey := ExecutionEndKey(runID, 0, 1)
+	redrive, err := DecodeExecutionEnd(f.objects[redriveKey], runID, 0, 1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, event := range []string{oldEvent, newEvent, oldEvent} {
+	recovered, err := reviewrecord.DecodeDescription(redrive.Description)
+	if err != nil || recovered.Title == nil || *recovered.Title != "First observation" {
+		t.Fatalf("redrive did not recover the missing original observation: %v", err)
+	}
+
+	f.pages = 0
+	invoke(t, h, oldEvent, time.Now().Add(time.Minute), false)
+	if f.pages != 1 {
+		t.Fatal("older delivery read beyond its own terminal event")
+	}
+	winning := bytes.Clone(f.objects[firstEndKey])
+	first, err := DecodeExecutionEnd(winning, runID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner, err := reviewrecord.DecodeDescription(first.Description)
+	if err != nil || winner.Title == nil || *winner.Title != "First observation" {
+		t.Fatalf("first Prepare result=%s (%v)", first.Description, err)
+	}
+	initial = later
+	for _, event := range []string{newEvent, oldEvent} {
 		f.pages = 0
 		invoke(t, h, event, time.Now().Add(time.Minute), false)
-		if event == oldEvent && f.pages != 1 {
-			t.Fatal("older delivery read beyond its own terminal event")
-		}
-		if !bytes.Equal(f.objects[descriptionKey], winning) {
-			t.Fatal("redrive or duplicate overwrote the first description")
-		}
 	}
-	if f.writes != 3 || f.objects[firstEndKey] == nil || f.objects[ExecutionEndKey(runID, 0, 1)] == nil {
-		t.Fatalf("expected two end records and one description, got %d writes", f.writes)
+	if f.writes != 2 || len(f.objects) != 2 || !bytes.Equal(f.objects[firstEndKey], winning) {
+		t.Fatalf("redelivery changed the committed winner: %v", f.objectPuts)
 	}
-	assertLog(t, logs, "")
-
-	// Exercise a differing, valid body on redelivery. The same run key can
-	// already hold a prior observation, and its winner must stand as-is.
-	initial = later
-	f.pages = 0
-	invoke(t, h, newEvent, time.Now().Add(time.Minute), false)
-	if f.writes != 3 || !bytes.Equal(f.objects[descriptionKey], winning) {
-		t.Fatal("a different valid observation displaced the winner")
+	if !slices.Equal(f.objectPuts, []string{redriveKey, firstEndKey, redriveKey, firstEndKey}) {
+		t.Fatalf("unexpected PUT keys: %v", f.objectPuts)
 	}
 	assertLog(t, logs, "")
 }
 
-func TestRecorderDescriptionStallAndRedelivery(t *testing.T) {
-	h, f, logs := startHandler(t)
-	describes(t, f, description(t, review, executionARN, "SUCCEEDED", testInput()))
-	output := lambdaPrepareOutput(t, reviewDescriptionBody(t, "Observed"), runID, "prepare", "recorded")
-	f.history = func(int) *http.Response {
-		return page(t, 0, timedEvent(1, 0, "ExecutionStarted", endStart),
-			named(timedEvent(2, 1, "TaskStateEntered", endStart), "ReviewMachinePrepare"),
-			lambdaSuccess(3, 2, output, false), timedEvent(4, 3, "ExecutionSucceeded", wireEndStop))
-	}
-	f.stallObject = descriptionKey
-	event := endEvent(t, review, executionARN, "SUCCEEDED")
-	start := time.Now()
-	invoke(t, h, event, start.Add(time.Minute), true)
-	if elapsed := time.Since(start); elapsed < 5*time.Second || elapsed > 15*time.Second {
-		t.Fatalf("stalled description write took %s, expected the five-second I/O bound", elapsed)
-	}
-	first := bytes.Clone(f.objects[firstEndKey])
-	if len(first) == 0 || f.writes != 1 || f.objects[descriptionKey] != nil {
-		t.Fatal("stalled description must leave the end record committed")
-	}
-	assertDeliveryLog(t, logs, "save_review_description/put_record", true)
-	t.Logf("stalled description Warning uses %d bytes", logs.Len())
-
-	logs.Reset()
-	f.operations = nil
-	f.pages, f.stallObject = 0, ""
-	invoke(t, h, event, time.Now().Add(time.Minute), false)
-	if f.writes != 2 || !bytes.Equal(f.objects[firstEndKey], first) || f.objects[descriptionKey] == nil {
-		t.Fatal("redelivery should commit only the missing description")
-	}
-	want := []string{"gate", "describe", "history", "register", "put", "read-back", "put", "finish-read", "finish"}
-	if !slices.Equal(f.operations, want) {
-		t.Fatalf("redelivery requested %v, want %v", f.operations, want)
-	}
-	assertLog(t, logs, "")
-}
-
-// The description write keeps the end record's outcome classes.
-func TestRecorderDescriptionWriteOutcomeClasses(t *testing.T) {
-	for _, tc := range []struct {
-		name, code string
-		stored     []byte
-		status     int
-		retry      bool
-		log        string
-	}{
-		{name: "throttled read-back retries quietly", status: http.StatusServiceUnavailable, retry: true},
-		// S3 reports a request timeout as 400 RequestTimeout, which is
-		// neither a throttling code nor a throttling status.
-		{name: "timed-out read-back retries quietly", status: http.StatusBadRequest, code: "RequestTimeout", retry: true},
-		// A gateway timeout with a code that is not a throttling code, so only
-		// the status makes it a quiet retry.
-		{name: "gateway-timeout read-back retries quietly", status: http.StatusGatewayTimeout, code: "GatewayTimeout", retry: true},
-		{name: "denied read-back retries with an Error", status: http.StatusForbidden, code: "AccessDenied", retry: true,
-			log: "save_review_description/read_record"},
-		{name: "invalid stored body is acknowledged", stored: []byte(`{"schema_version":"review-description.v1"}`),
-			log: "save_review_description/compare_record"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestRecorderDescriptionChecksEarlierCutForObservation(t *testing.T) {
+	for _, earlierHasDescription := range []bool{true, false} {
+		name := "already saved"
+		if !earlierHasDescription {
+			name = "earlier end lacks description"
+		}
+		t.Run(name, func(t *testing.T) {
 			h, f, logs := startHandler(t)
+			secondStop := wireEndStop.Add(time.Second)
 			describes(t, f, description(t, review, executionARN, "SUCCEEDED", testInput()))
-			output := lambdaPrepareOutput(t, reviewDescriptionBody(t, "Observed"), runID, "prepare", "recorded")
+			initial := lambdaPrepareOutput(t, reviewDescriptionBody(t, "First observation"), runID, "prepare", "recorded")
 			f.history = func(int) *http.Response {
 				return page(t, 0, timedEvent(1, 0, "ExecutionStarted", endStart),
 					named(timedEvent(2, 1, "TaskStateEntered", endStart), "ReviewMachinePrepare"),
-					lambdaSuccess(3, 2, output, false), timedEvent(4, 3, "ExecutionSucceeded", wireEndStop))
+					lambdaSuccess(3, 2, initial, false), closing(4, 3, "ExecutionFailed", wireEndStop, "States.TaskFailed"),
+					timedEvent(5, 4, "ExecutionRedriven", wireEndStop), timedEvent(6, 5, "ExecutionSucceeded", secondStop))
 			}
-			event := endEvent(t, review, executionARN, "SUCCEEDED")
-			// Only the description exists, so its conditional create is the
-			// write that loses and reads back.
-			f.objects[descriptionKey] = reviewDescriptionBody(t, "Stored")
-			if tc.stored != nil {
-				f.objects[descriptionKey] = tc.stored
+			old := endEvent(t, review, executionARN, "FAILED")
+			later := endEventAt(t, review, executionARN, "SUCCEEDED", secondStop)
+			invoke(t, h, old, time.Now().Add(time.Minute), false)
+			stored, err := DecodeExecutionEnd(f.objects[firstEndKey], runID, 0, 0)
+			if err != nil || len(stored.Description) == 0 {
+				t.Fatalf("original description missing: %v", err)
 			}
-			stored := bytes.Clone(f.objects[descriptionKey])
-			f.readBackError, f.readBackCode = tc.status, tc.code
-			invoke(t, h, event, time.Now().Add(time.Minute), tc.retry)
-			want := []string{"gate", "describe", "history", "register", "put", "put", "read-back", "finish-read", "finish"}
-			if !slices.Equal(f.operations, want) || f.objects[firstEndKey] == nil ||
-				!bytes.Equal(f.objects[descriptionKey], stored) {
-				t.Fatalf("AWS requests %v, want %v; stored %s", f.operations, want, f.objects[descriptionKey])
+			if !earlierHasDescription {
+				// The older writer could commit the end before its sidecar.
+				stored.Description = nil
+				f.objects[firstEndKey] = jsonBytes(t, stored)
+				f.pages = 0
+				invoke(t, h, old, time.Now().Add(time.Minute), false)
+				var warning map[string]any
+				if err := json.Unmarshal(logctxtest.Without(t, logs.Bytes(), "work_phase"), &warning); err != nil ||
+					warning["msg"] != "review_description_absent_from_committed_end" || warning["level"] != "WARN" ||
+					warning["run_id"] != runID || warning["key"] != firstEndKey || f.writes != 1 || len(f.objects) != 1 {
+					t.Fatalf("expected a warning and the original object preserved: %s", logs.Bytes())
+				}
+				logs.Reset()
 			}
-			assertLog(t, logs, tc.log)
+			before := bytes.Clone(f.objects[firstEndKey])
+			f.pages, f.objectPuts = 0, nil
+			invoke(t, h, later, time.Now().Add(time.Minute), false)
+			key := ExecutionEndKey(runID, 0, 1)
+			end, err := DecodeExecutionEnd(f.objects[key], runID, 0, 1)
+			if err != nil || !slices.Equal(f.objectPuts, []string{key}) || !bytes.Equal(f.objects[firstEndKey], before) {
+				t.Fatalf("unexpected redrive records or keys: %v %v", err, f.objectPuts)
+			}
+			if earlierHasDescription {
+				if len(end.Description) != 0 {
+					t.Fatal("redrive repeated an already saved observation")
+				}
+			} else {
+				recovered, err := reviewrecord.DecodeDescription(end.Description)
+				if err != nil || recovered.Title == nil || *recovered.Title != "First observation" {
+					t.Fatalf("redrive did not recover the description: %v", err)
+				}
+			}
+			assertLog(t, logs, "")
 		})
 	}
 }
@@ -346,16 +322,18 @@ func TestRecorderDescriptionScansPastMalformedMembers(t *testing.T) {
 					lambdaSuccess(7, 6, tc.later, false), timedEvent(8, 7, "ExecutionSucceeded", secondStop))
 			}
 			invoke(t, h, endEventAt(t, review, executionARN, "SUCCEEDED", secondStop), time.Now().Add(time.Minute), false)
-			if f.objects[ExecutionEndKey(runID, 0, 1)] == nil {
-				t.Fatal("the malformed member cost the end record")
+			key := ExecutionEndKey(runID, 0, 1)
+			record, err := DecodeExecutionEnd(f.objects[key], runID, 0, 1)
+			if err != nil || !slices.Equal(f.objectPuts, []string{key}) {
+				t.Fatalf("end record and keys: %v, %v", err, f.objectPuts)
 			}
 			if tc.saved {
-				got, err := reviewrecord.DecodeDescription(f.objects[descriptionKey])
+				got, err := reviewrecord.DecodeDescription(record.Description)
 				if err != nil || got.Title == nil || *got.Title != "Redriven" {
-					t.Fatalf("later valid description not saved: %s (%v)", f.objects[descriptionKey], err)
+					t.Fatalf("later valid description not saved: %s (%v)", record.Description, err)
 				}
-			} else if f.objects[descriptionKey] != nil {
-				t.Fatalf("malformed members produced a description: %s", f.objects[descriptionKey])
+			} else if record.Description != nil {
+				t.Fatalf("malformed members produced a description: %s", record.Description)
 			}
 			assertLog(t, logs, tc.logged)
 			if tc.logged != "" {
@@ -365,6 +343,92 @@ func TestRecorderDescriptionScansPastMalformedMembers(t *testing.T) {
 					t.Fatalf("Error does not name the run and event: %s", logs.String())
 				}
 			}
+		})
+	}
+}
+
+func TestRecorderRetainsJoinCallbackFactsInEndHistory(t *testing.T) {
+	req := testInput()
+	req.Providers = append(req.Providers, cloudstage.ProviderWork{
+		ReviewerID: "claude-low", Provider: "claude", ProviderAttemptID: "bbbbbbbbbbbbbbbb",
+	})
+	const recorded = `{"reviewer_id":"grok","provider":"grok","provider_attempt_id":"aaaaaaaaaaaaaaaa","reconciliation":"recorded","extraction":"recorded"}`
+	const normalizeFailed = `{"reviewer_id":"claude-low","provider":"claude","provider_attempt_id":"bbbbbbbbbbbbbbbb","reconciliation":"recorded","extraction":"failed","extraction_report_error":"Lambda.ServiceException"}`
+	const unreconciled = `{"reviewer_id":"claude-low","provider":"claude","provider_attempt_id":"bbbbbbbbbbbbbbbb","reconciliation":"unreconciled","extraction":"skipped_native_failure","unreconciled_error":"States.Timeout"}`
+	grok := reviewrecord.JoinInstance{ReviewerID: "grok", Provider: "grok", AttemptID: "aaaaaaaaaaaaaaaa",
+		Reconciliation: "recorded", Normalization: "recorded"}
+	failed := reviewrecord.JoinInstance{ReviewerID: "claude-low", Provider: "claude", AttemptID: "bbbbbbbbbbbbbbbb",
+		Reconciliation: "recorded", Normalization: "failed", ReportError: "Lambda.ServiceException"}
+	timeout := reviewrecord.JoinInstance{ReviewerID: "claude-low", Provider: "claude", AttemptID: "bbbbbbbbbbbbbbbb",
+		Reconciliation: "unreconciled", Normalization: "skipped_native_failure", UnreconciledError: "States.Timeout"}
+	missing := reviewrecord.JoinInstance{ReviewerID: "claude-low", Provider: "claude", AttemptID: "bbbbbbbbbbbbbbbb",
+		Reconciliation: "missing", Normalization: "missing"}
+	mismatch := reviewrecord.JoinInstance{ReviewerID: "claude-low", Provider: "claude", AttemptID: "bbbbbbbbbbbbbbbb",
+		Reconciliation: "invalid", Normalization: "invalid", InvalidReason: "identity_mismatch"}
+	for _, tc := range []struct {
+		name, state, results, unavailable string
+		received                          int
+		instances                         []reviewrecord.JoinInstance
+	}{
+		{name: "roster order and Normalize reporting failure", state: "ReportJoined",
+			results: "[" + recorded + "," + normalizeFailed + "]", received: 2, instances: []reviewrecord.JoinInstance{grok, failed}},
+		{name: "unreconciled branch stops gate", state: "ReportUnreconciled",
+			results: "[" + recorded + "," + unreconciled + "]", received: 2, instances: []reviewrecord.JoinInstance{grok, timeout}},
+		{name: "extra result counts without retaining a third instance", state: "ReportUnreconciled",
+			results:  "[" + recorded + "," + normalizeFailed + `,{"reviewer_id":"PRIVATE_PAYLOAD","reconciliation":"recorded"}]`,
+			received: 3, instances: []reviewrecord.JoinInstance{grok, failed}},
+		{name: "missing result retains its roster identity", state: "ReportUnreconciled",
+			results: "[" + recorded + "]", received: 1, instances: []reviewrecord.JoinInstance{grok, missing}},
+		{name: "result naming another reviewer is invalid", state: "ReportJoined",
+			results:  "[" + recorded + "," + strings.Replace(normalizeFailed, "claude-low", "PRIVATE_PAYLOAD", 1) + "]",
+			received: 2, instances: []reviewrecord.JoinInstance{grok, mismatch}},
+		{name: "object results", state: "ReportUnreconciled", results: recorded, unavailable: "invalid"},
+		{name: "null results", state: "ReportUnreconciled", results: "null", unavailable: "invalid"},
+		{name: "truncated state data", state: "ReportJoined", results: "[" + recorded + "," + normalizeFailed + "]", unavailable: "execution_data_truncated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f, logs := startHandler(t)
+			status := "SUCCEEDED"
+			terminal := timedEvent(4, 3, "ExecutionSucceeded", wireEndStop)
+			if tc.state == "ReportUnreconciled" {
+				status = "FAILED"
+				terminal = closing(4, 3, "ExecutionFailed", wireEndStop, "provider_reconciliation_failed")
+			}
+			describes(t, f, description(t, review, executionARN, status, req))
+			f.history = func(int) *http.Response {
+				event := named(timedEvent(3, 2, "TaskStateEntered", endStart), "ReviewMachine"+tc.state)
+				detail := event["stateEnteredEventDetails"].(map[string]any)
+				detail["input"] = `{"provider_results":` + tc.results + `,"private":"PRIVATE_PAYLOAD"}`
+				detail["inputDetails"] = map[string]any{"truncated": tc.unavailable == "execution_data_truncated"}
+				return page(t, 0, timedEvent(1, 0, "ExecutionStarted", endStart),
+					named(timedEvent(2, 1, "ChoiceStateEntered", endStart), "ReviewMachineReconciliationGate"),
+					event, terminal)
+			}
+			invoke(t, h, endEvent(t, review, executionARN, status), time.Now().Add(time.Minute), false)
+			if !slices.Equal(f.objectPuts, []string{firstEndKey}) || bytes.Contains(f.objects[firstEndKey], []byte("PRIVATE_PAYLOAD")) {
+				t.Fatalf("unexpected object writes or private input retained: %v", f.objectPuts)
+			}
+			end, err := DecodeExecutionEnd(f.objects[firstEndKey], runID, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			history := *end.History
+			n := slices.IndexFunc(history, func(e ExecutionHistoryEvent) bool {
+				return e.State == "ReviewMachine"+tc.state && e.Type == "TaskStateEntered"
+			})
+			if n < 0 {
+				t.Fatal("missing gate report state")
+			}
+			event := history[n]
+			if tc.unavailable != "" {
+				if event.Join != nil || event.Unavailable["join_results"] != tc.unavailable {
+					t.Fatalf("expected %s for join results: %+v", tc.unavailable, event)
+				}
+			} else if event.Join == nil || event.Join.Received != tc.received ||
+				!slices.Equal(event.Join.Instances, tc.instances) {
+				t.Fatalf("wrong join: %+v, want %d received and %+v", event.Join, tc.received, tc.instances)
+			}
+			assertLog(t, logs, "")
 		})
 	}
 }

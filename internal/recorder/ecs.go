@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
-func (r *recorder) reviewTaskStop(raw json.RawMessage) (StopReport, bool) {
+func (r *recorder) reviewTaskStop(raw json.RawMessage) (taskproof.StopReport, bool) {
 	var e struct {
 		Cluster    string    `json:"clusterArn"`
 		Task       string    `json:"taskArn"`
@@ -23,18 +23,18 @@ func (r *recorder) reviewTaskStop(raw json.RawMessage) (StopReport, bool) {
 	}
 	if json.Unmarshal(raw, &e) != nil || e.Cluster != r.cluster || !canonicalTask(r.cluster, e.Task) ||
 		e.Last != "STOPPED" || e.Desired != "STOPPED" || e.StoppedAt.IsZero() {
-		return StopReport{}, false
+		return taskproof.StopReport{}, false
 	}
 	family, revisionText, ok := cutLast(e.Definition, ':')
 	revision, err := strconv.Atoi(revisionText)
 	if !ok || err != nil || revision <= 0 || strconv.Itoa(revision) != revisionText {
-		return StopReport{}, false
+		return taskproof.StopReport{}, false
 	}
 	machine, ok := executionMachine(e.Group)
 	if !ok || r.families[family]&r.machines[machine] == 0 {
-		return StopReport{}, false
+		return taskproof.StopReport{}, false
 	}
-	return StopReport{SchemaVersion: StopReportSchema, Cluster: e.Cluster, Task: e.Task, Group: e.Group,
+	return taskproof.StopReport{SchemaVersion: taskproof.StopReportSchema, Cluster: e.Cluster, Task: e.Task, Group: e.Group,
 		Definition: e.Definition, StoppedAt: e.StoppedAt.UTC()}, true
 }
 
@@ -55,7 +55,7 @@ type stoppedContainer struct {
 	Reason   json.RawMessage `json:"reason"`
 }
 
-func stopReport(raw json.RawMessage, receipt StopReport) StopReport {
+func stopReport(raw json.RawMessage, receipt taskproof.StopReport) taskproof.StopReport {
 	var detail stoppedDetail
 	// The identity and stop time are already verified. A malformed optional
 	// field is named invalid.
@@ -115,7 +115,7 @@ func stopReport(raw json.RawMessage, receipt StopReport) StopReport {
 	report.StoppedReason = stoppedReason(report.Unavailable, "stopped_reason", detail.StoppedReason, report.Group)
 	if reason := readStoppedFact(detail.StopCode, &report.StopCode); reason != "" {
 		report.Unavailable["stop_code"] = reason
-	} else if !validStopCode(*report.StopCode) {
+	} else if !taskproof.ValidReportStopCode(*report.StopCode) {
 		report.StopCode = nil
 		report.Unavailable["stop_code"] = "invalid"
 	}
@@ -171,39 +171,12 @@ func stoppedReason(unavailable map[string]string, field string, raw json.RawMess
 		if category, known := reasonCategories[prefix]; prefix == "OutOfMemoryError" && known {
 			return &category
 		}
-		if asciiCategory(prefix) {
+		if taskproof.ValidStopReasonPrefix(prefix) {
 			return &prefix
 		}
 	}
 	unavailable[field] = "not_categorised"
 	return nil
-}
-
-func asciiCategory(s string) bool {
-	if len(s) > MaxStoppedReasonBytes {
-		return false
-	}
-	hasLetterOrDigit := false
-	for i := range len(s) {
-		c := s[i]
-		switch {
-		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
-			hasLetterOrDigit = true
-		case c == ' ':
-		default:
-			return false
-		}
-	}
-	return hasLetterOrDigit && !credential.Contains([]byte(s))
-}
-
-func validCategory(s string) bool {
-	for _, category := range reasonCategories {
-		if s == category {
-			return true
-		}
-	}
-	return s == "workflow_ended" || s == "task_state_aborted" || asciiCategory(s)
 }
 
 func cutLast(s string, separator byte) (string, string, bool) {

@@ -1,4 +1,4 @@
-package recorder
+package taskproof
 
 import (
 	"crypto/sha256"
@@ -8,17 +8,18 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 )
 
 const (
 	ReportPrefix          = "ecs-stop-reports/"
 	StopReportSchema      = "ecs-stop-report.v1"
 	MaxStoppedReasonBytes = 64
-	maxStopReportBytes    = 16 << 10
+	MaxStopReportBytes    = 16 << 10
 )
 
-// StopReport is the full STOPPED event of one review task, kept beside the
-// v1 receipt. A fact the event lacks is named in Unavailable.
+// StopReport is the full STOPPED event of one review task, retained by the
+// recorder. A fact the event lacks is named in Unavailable.
 type StopReport struct {
 	SchemaVersion   string            `json:"schema_version"`
 	Cluster         string            `json:"cluster_arn"`
@@ -43,7 +44,7 @@ func ReportKey(task string) string {
 	return ReportPrefix + hex.EncodeToString(sum[:]) + ".json"
 }
 
-func validStopCode(code string) bool {
+func ValidReportStopCode(code string) bool {
 	switch code {
 	case "TaskFailedToStart", "EssentialContainerExited", "UserInitiated", "ServiceSchedulerInitiated",
 		"SpotInterruption", "TerminationNotice", "InfrastructureHealth":
@@ -55,8 +56,21 @@ func validStopCode(code string) bool {
 
 // DecodeStopReport decodes a stored report for the expected task identity.
 func DecodeStopReport(body []byte, cluster, task, group string) (StopReport, error) {
+	report, err := decodeStopReport(body, cluster, task, group)
+	if err != nil {
+		return StopReport{}, err
+	}
+	if report.StopCode != nil && !ValidReportStopCode(*report.StopCode) {
+		return StopReport{}, errors.New("ECS stop report stop code invalid")
+	}
+	return report, nil
+}
+
+// decodeStopReport verifies the structure and identity independently of the
+// stop code, which may be unavailable in an otherwise trustworthy report.
+func decodeStopReport(body []byte, cluster, task, group string) (StopReport, error) {
 	var report StopReport
-	if len(body) > maxStopReportBytes || artifacts.DecodeRecord(body, &report) != nil {
+	if len(body) > MaxStopReportBytes || artifacts.DecodeRecord(body, &report) != nil {
 		return StopReport{}, errors.New("ECS stop report invalid")
 	}
 	if err := report.validate(cluster, task, group); err != nil {
@@ -69,9 +83,6 @@ func (s StopReport) validate(cluster, task, group string) error {
 	if s.SchemaVersion != StopReportSchema || cluster == "" || task == "" || group == "" ||
 		s.Cluster != cluster || s.Task != task || s.Group != group || !strings.Contains(s.Definition, ":task-definition/") || s.StoppedAt.IsZero() {
 		return errors.New("ECS stop report identity invalid")
-	}
-	if s.StopCode != nil && !validStopCode(*s.StopCode) {
-		return errors.New("ECS stop report stop code invalid")
 	}
 	for _, reason := range []*string{s.StoppedReason, s.ContainerReason} {
 		if reason != nil && !validCategory(*reason) {
@@ -111,4 +122,29 @@ func (s StopReport) validate(cluster, task, group string) error {
 		}
 	}
 	return nil
+}
+func ValidStopReasonPrefix(s string) bool {
+	if len(s) > MaxStoppedReasonBytes {
+		return false
+	}
+	hasLetterOrDigit := false
+	for i := range len(s) {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+			hasLetterOrDigit = true
+		case c == ' ':
+		default:
+			return false
+		}
+	}
+	return hasLetterOrDigit && !credential.Contains([]byte(s))
+}
+
+func validCategory(s string) bool {
+	switch s {
+	case "out_of_memory", "essential_container_exited", "sign_in_ended", "workflow_ended", "task_state_aborted":
+		return true
+	}
+	return ValidStopReasonPrefix(s)
 }

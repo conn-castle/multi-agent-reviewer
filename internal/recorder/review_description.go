@@ -3,6 +3,7 @@ package recorder
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
@@ -49,26 +50,29 @@ func (h *ExecutionHistory) observeDescription(e types.HistoryEvent) {
 	h.descriptions[e.Id] = descriptionCandidate{run: run, value: value}
 }
 
-func (r *recorder) saveDescription(ctx context.Context, machine string, id item, history *ExecutionHistory) outcome {
-	if id.generation != 0 || len(history.descriptions) == 0 {
-		return outcome{}
+func (h *ExecutionHistory) reviewDescription(machine uint8, run string, latestRedrive int32) (*reviewrecord.Description, int32, bool) {
+	if len(h.descriptions) == 0 {
+		return nil, 0, false
 	}
-	// The namespace is supplied in Review, Fixture, ResumeCanary order.
-	// Use the configured machine's bit: its physical name has a CDK suffix.
+	// The configured namespace orders the live, fixture and Resume canary machines.
 	var prepareState string
-	switch r.machines[machine] {
+	switch machine {
 	case 1:
 		prepareState = "ReviewMachinePrepare"
 	case 4:
 		prepareState = "ResumeCanaryMachinePrepare"
 	default:
-		return outcome{} // Synthetic fixture preparation has no GitHub facts.
+		return nil, 0, false
 	}
-	lineage := stateLineage(projectControlHistory(history.events, nil))
+	lineage := stateLineage(projectControlHistory(h.events, nil))
 	malformed := false
-	for _, event := range history.events {
-		candidate, ok := history.descriptions[event.Id]
-		if !ok || candidate.run != id.run {
+	var redrive int32
+	for _, event := range h.events {
+		if event.Type == types.HistoryEventTypeExecutionRedriven {
+			redrive++
+		}
+		candidate, ok := h.descriptions[event.Id]
+		if !ok || candidate.run != run {
 			continue
 		}
 		entry := lineage.entries[lineage.entry[event.Id]]
@@ -76,26 +80,38 @@ func (r *recorder) saveDescription(ctx context.Context, machine string, id item,
 			continue
 		}
 		if candidate.value == nil {
-			// A later attempt in a redrive's cumulative history can still
-			// carry a valid body.
-			malformed = true
+			malformed = malformed || redrive == latestRedrive
 			continue
 		}
-		key := artifacts.RunPrefix(id.run) + "/" + reviewrecord.DescriptionPath
-		result := r.save(ctx, key, reviewrecord.MaxDescriptionBytes, candidate.value, func(body []byte) bool {
-			// This key binds the run. Later attempts can observe different
-			// GitHub facts or a different manifest. The first valid body wins.
-			_, err := reviewrecord.DecodeDescription(body)
-			return err == nil
-		})
-		// Keep the end record's outcome and add the description step to the log.
-		if result.operation != "" {
-			result.operation = "save_review_description/" + result.operation
+		return candidate.value, redrive, false
+	}
+	return nil, 0, malformed
+}
+
+// Read earlier cuts that could have saved this observation. A cut written
+// without the observation leaves it eligible for recovery on a redrive.
+func (r *recorder) earlierDescriptionCut(ctx context.Context, run, execution string, first, last int32, observation *reviewrecord.Description) (bool, outcome) {
+	for redrive := first; redrive < last; redrive++ {
+		key := ExecutionEndKey(run, 0, redrive)
+		found, err := r.store.ExactObjectExists(ctx, r.bucket, key)
+		if err != nil {
+			return false, readFailure("probe_earlier_execution_end", err)
 		}
-		return result
+		if !found {
+			continue
+		}
+		body, err := r.readExact(ctx, key, MaxExecutionEndBytes)
+		if err != nil {
+			return false, readFailure("read_earlier_execution_end", err)
+		}
+		end, err := DecodeExecutionEnd(body, run, 0, redrive)
+		if err != nil || end.ExecutionARN != execution || len(end.Description) == 0 {
+			continue
+		}
+		saved, err := reviewrecord.DecodeDescription(end.Description)
+		if err == nil && reflect.DeepEqual(saved, observation) {
+			return true, outcome{}
+		}
 	}
-	if malformed {
-		return refused("validate_review_description", "Prepare result contains an invalid review description")
-	}
-	return outcome{}
+	return false, outcome{}
 }

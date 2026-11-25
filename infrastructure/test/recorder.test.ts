@@ -11,11 +11,11 @@ const productionContext = JSON.parse(
 
 // Fingerprints of every non-recorder resource, synthesized with the release
 // packaging flags and parameters and sorted by logical ID. They were taken from
-// this repository with the Publish result layout. Regenerate them only
-// for an intended change outside the recorder.
+// the template with the Publish result layout and recorder IAM changes.
+// Regenerate them only for an intended change outside the recorder.
 const baseline = {
-  default: "22f280caa8e94baa401bc2350eb9b0c479677ea12fa426c6e34c24a2dfe612ab",
-  canary: "f974fedb0356d1215514cba3205dc72fa88b603c91164541ed362b006ffbb438",
+  default: "d1efb7716530413270f8e9a2230e717e579fb008ddbaa1b983ea46ed8054180b",
+  canary: "dd88c7c4e203452be886ee5129dcacf3fcb3dc6cc45c198c9cee77707a8c25bd",
 };
 
 function synth(canary: boolean) {
@@ -241,6 +241,7 @@ test.each([false, true])(
     ).toEqual(
       [
         "s3:GetObject",
+        "s3:ListBucket",
         "s3:PutObject",
         "logs:CreateLogStream",
         "logs:PutLogEvents",
@@ -265,6 +266,14 @@ test.each([false, true])(
         Condition: { StringEquals: { "s3:if-none-match": "*" } },
       }),
     );
+    expect(statements).toContainEqual(
+      expect.objectContaining({
+        Action: "s3:ListBucket",
+        Condition: {
+          StringLike: { "s3:prefix": "runs/*/execution-end/0-*.json" },
+        },
+      }),
+    );
     for (const action of ["s3:GetObject", "s3:PutObject"]) {
       const grant = statements.find(
         (s: { Action: string }) => s.Action === action,
@@ -273,11 +282,7 @@ test.each([false, true])(
         grant.Resource.map((arn: { "Fn::Join": [string, unknown[]] }) =>
           arn["Fn::Join"][1].at(-1),
         ),
-      ).toEqual([
-        "/ecs-stop-reports/*.json",
-        "/runs/*/execution-end/*.json",
-        "/runs/*/review-description.json",
-      ]);
+      ).toEqual(["/ecs-stop-reports/*.json", "/runs/*/execution-end/*.json"]);
     }
     const namespaceParts =
       fn.Properties.Environment.Variables.MAR_RECORDER_NAMESPACE["Fn::Join"][1];

@@ -45,6 +45,188 @@ test('offline diagnostics shows the review description bound to the original man
   }
 });
 
+test('offline diagnostics reads workflow facts from the generation-zero end record',()=>{
+  const {root}=fixture(true);
+  const run='abcdefghijklmnop', path='execution-end/0-0.json', legacy='review-description.json';
+  const manifest=Buffer.from(JSON.stringify({schema_version:'run-manifest.v2',run_id:run,head_commit:'a'.repeat(40)}));
+  writeFileSync(join(root,'run-manifest.json'),manifest);
+  const time='2026-11-22T12:00:00Z';
+  const description={schema_version:'review-description.v1',source:'github_preparation',observed_at:time,
+    run_manifest:{path:'run-manifest.json',size_bytes:manifest.length,sha256:createHash('sha256').update(manifest).digest('hex')},
+    title:'Original preparation',unavailable:{author_id:'not_reported',author_login:'not_reported',head_ref:'not_reported',
+      base_ref:'not_reported',head_repository:'not_reported',base_repository:'not_reported'}};
+  const instance={reviewer_id:'grok',provider:'grok',attempt_id:'grok000000000000',reconciliation:'recorded',
+    extraction:'failed',extraction_report_error:'Lambda.ServiceException'};
+  const end={schema_version:'execution-end.v1',run_id:run,generation:0,redrive_count:0,status:'SUCCEEDED',
+    execution_arn:'arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:'+run,review_description:description,
+    history:[
+      {id:1,previous:0,type:'ExecutionStarted',time},
+      {id:2,previous:1,type:'TaskStateEntered',state:'ReviewMachineReportJoined',time,join_results:{received_count:1,instances:[instance]}},
+      {id:3,previous:2,type:'ExecutionSucceeded',time},
+    ]};
+  put(root,path,end);
+  let report=inspectRun(root);
+  assert.deepEqual(report.review_description,{path,...description});
+  assert.equal(report.workflow.path,path);
+  assert.equal(report.workflow.tasks[0].state,'ReviewMachineReportJoined');
+  assert.equal(report.joins.length,1);
+  assert.equal(report.joins[0].decision,'passed');
+  assert.equal(report.joins[0].expected,1);
+  assert.equal(report.joins[0].received,1);
+  assert.equal(report.joins[0].instances[0].extraction_report_error,'Lambda.ServiceException');
+  assert.deepEqual(report.gaps,[]);
+  const recoveredPath='execution-end/0-1.json';
+  const redrive={...end,status:'SUCCEEDED',redrive_count:1,history:[
+    end.history[0],
+    {...end.history[1],join_results:undefined,unavailable:{join_results:'execution_data_truncated'}},
+    {...end.history[2],type:'ExecutionFailed'},
+    {id:4,previous:3,type:'ExecutionRedriven',time},
+    {id:5,previous:4,type:'ExecutionSucceeded',time},
+  ]};
+  put(root,recoveredPath,redrive);
+  report=inspectRun(root);
+  assert.deepEqual(report.review_description,{path,...description});
+  assert.equal(report.joins[0].path,path);
+  assert.deepEqual(report.gaps,[]);
+  put(root,legacy,{...description,title:'bad\ntitle'});
+  report=inspectRun(root);
+  assert.deepEqual(report.review_description,{path,...description});
+  assert.deepEqual(report.gaps.map(g=>g.path),[legacy]);
+  put(root,recoveredPath,{...redrive,review_description:{...description,title:'Conflicting preparation'}});
+  report=inspectRun(root);
+  assert.equal(report.review_description,undefined);
+  assert.deepEqual(report.gaps,[
+    {path:legacy,reason:'review description or its run manifest binding is invalid'},
+    {path,reason:'conflicting descriptions'},
+    {path:recoveredPath,reason:'conflicting descriptions'},
+  ]);
+  rmSync(join(root,recoveredPath));
+  put(root,legacy,description);
+  report=inspectRun(root);
+  assert.deepEqual(report.review_description,{path:legacy,...description});
+  assert.deepEqual(report.gaps,[]);
+  put(root,legacy,{...description,title:'Different legacy observation'});
+  report=inspectRun(root);
+  assert.equal(report.review_description,undefined);
+  assert.deepEqual(report.gaps,[legacy,path].map(path=>({path,reason:'conflicting descriptions'})));
+  rmSync(join(root,legacy));
+  put(root,path,{...end,review_description:{...description,run_manifest:{...description.run_manifest,sha256:'b'.repeat(64)}}});
+  report=inspectRun(root);
+  assert.equal(report.review_description,undefined);
+  assert.ok(report.gaps.some(g=>g.path===path && g.reason.includes('binding')));
+});
+
+test('offline workflow timings use the longest cut of each execution',()=>{
+  const {root}=fixture(true);
+  const run='abcdefghijklmnop', time='2026-11-22T12:00:00Z';
+  const prefix='arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:';
+  const first={schema_version:'execution-end.v1',run_id:run,generation:0,redrive_count:0,status:'FAILED',
+    execution_arn:prefix+run,history:[
+      {id:1,previous:0,type:'ExecutionStarted',time},
+      {id:2,previous:1,type:'TaskStateEntered',state:'ReviewMachineCodexReview1',reviewer:'codex',time},
+      {id:3,previous:2,type:'TaskFailed',time},
+      {id:4,previous:3,type:'ExecutionFailed',time},
+    ]};
+  const redrive={...first,redrive_count:1,history:[...first.history,
+    {id:5,previous:4,type:'ExecutionRedriven',time},{id:6,previous:5,type:'ExecutionFailed',time}
+  ]};
+  const resumed={...first,generation:1,status:'SUCCEEDED',execution_arn:prefix+'resume-'+run+'-1',history:[
+    {id:1,previous:0,type:'ExecutionStarted',time},
+    {id:2,previous:1,type:'TaskStateEntered',state:'ReviewMachineExtract',reviewer:'grok',time},
+    {id:3,previous:2,type:'TaskScheduled',time},
+    {id:4,previous:3,type:'TaskSubmitted',time},
+    {id:5,previous:4,type:'TaskStarted',time:'2026-11-22T12:00:01Z'},
+    {id:6,previous:5,type:'TaskSucceeded',time:'2026-11-22T12:00:03Z'},
+    {id:7,previous:6,type:'ExecutionSucceeded',time:'2026-11-22T12:00:04Z'},
+  ]};
+  put(root,'execution-end/0-0.json',first);
+  put(root,'execution-end/0-1.json',redrive);
+  put(root,'execution-end/1-0.json',resumed);
+  const report=inspectRun(root);
+  assert.deepEqual(report.workflows.map(({path,generation,attempt,execution_arn})=>({path,generation,attempt,execution_arn})),[
+    {path:'execution-end/0-1.json',generation:0,attempt:1,execution_arn:first.execution_arn},
+    {path:'execution-end/1-0.json',generation:1,attempt:0,execution_arn:resumed.execution_arn},
+  ]);
+  assert.deepEqual(report.workflow,{path:'execution-end/0-1.json',tasks:report.workflows[0].tasks});
+  assert.equal(report.workflow.tasks[0].state,'ReviewMachineCodexReview1');
+  assert.equal(report.workflow.tasks[0].outcome,'failed');
+  assert.equal(report.workflows[1].tasks[0].state,'ReviewMachineExtract');
+  assert.equal(report.workflows[1].tasks[0].started_to_completed_ms,2000);
+  assert.deepEqual(report.gaps,[]);
+});
+
+test('offline diagnostics keeps legacy workflow timings when the original end has no tasks',()=>{
+  const {root}=fixture(true);
+  const run='abcdefghijklmnop', time='2026-11-22T12:00:00Z';
+  const path='execution-end/0-0.json', legacyPath='status/history/aaaaaaaaaaaaaaaa.json';
+  const end={schema_version:'execution-end.v1',run_id:run,generation:0,redrive_count:0,status:'SUCCEEDED',
+    execution_arn:'arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:'+run,history:[]};
+  put(root,path,end);
+  assert.deepEqual(inspectRun(root).workflow,{path,tasks:[]});
+
+  put(root,legacyPath,{version:'workflow-timing.v2',events:[
+    {id:1,previous:0,type:'TaskStateEntered',state:'ReviewMachineExtract',time},
+    {id:2,previous:1,type:'TaskStarted',time},
+    {id:3,previous:2,type:'TaskSucceeded',time:'2026-11-22T12:00:02Z'},
+  ]});
+  for(const history of [[],[{id:1,previous:0,type:'ExecutionStarted',time}]]) {
+    put(root,path,{...end,history});
+    const report=inspectRun(root);
+    assert.equal(report.workflow.path,legacyPath);
+    assert.equal(report.workflow.tasks[0].started_to_completed_ms,2000);
+    assert.deepEqual(report.workflows,[{execution_arn:end.execution_arn,generation:0,attempt:0,path,tasks:[]}]);
+  }
+
+  put(root,path,{...end,history:[{id:1,previous:0,type:'TaskStateEntered',state:'ReviewMachineNormalize',time}]});
+  const report=inspectRun(root);
+  assert.equal(report.workflow.path,path);
+  assert.equal(report.workflow.tasks[0].state,'ReviewMachineNormalize');
+});
+
+test('offline diagnostics reads legacy join reconciliation without extraction',()=>{
+  const {root}=fixture(true);
+  const path='status/join/abcdefghijklmnop.json';
+  put(root,path,{version:'review-join.v1',decision:'blocked',expected_count:2,received_count:1,instances:[
+    {reviewer_id:'codex',provider:'codex',attempt_id:'codexattempt0001',outcome:'unreconciled'},
+    {reviewer_id:'grok',provider:'grok',attempt_id:'grokattempt00001',outcome:'missing'},
+  ]});
+  const report=inspectRun(root);
+  assert.deepEqual(report.joins[0].instances,[
+    {reviewer_id:'codex',provider:'codex',attempt:'codexattempt0001',reconciliation:'unreconciled'},
+    {reviewer_id:'grok',provider:'grok',attempt:'grokattempt00001',reconciliation:'missing'},
+  ]);
+  assert.equal(report.joins[0].decision,'blocked');
+  assert.equal(report.joins[0].expected,2);
+  assert.equal(report.joins[0].received,1);
+});
+
+test('offline diagnostics reports invalid legacy join counts and outcomes as gaps',()=>{
+  const {root}=fixture(true);
+  const path='status/join/abcdefghijklmnop.json';
+  const known={version:'review-join.v1',decision:'blocked',expected_count:2,received_count:1,instances:[
+    {reviewer_id:'codex',provider:'codex',attempt_id:'codexattempt0001',outcome:'unreconciled'},
+    {reviewer_id:'grok',provider:'grok',attempt_id:'grokattempt00001',outcome:'missing'},
+  ]};
+  for(const edit of [
+    {expected_count:0,received_count:0,instances:[]},
+    {expected_count:3}, {received_count:-1}, {received_count:0.5},
+    {instances:[{...known.instances[0],outcome:'bogus'},known.instances[1]]},
+    {instances:known.instances.toReversed()},
+    {instances:[known.instances[0],{...known.instances[1],outcome:'recorded'}]},
+  ]) {
+    put(root,path,{...known,...edit});
+    const report=inspectRun(root);
+    assert.deepEqual(report.joins,[]);
+    assert.deepEqual(report.gaps,[{path,reason:'join evidence invalid'}]);
+  }
+
+  // Older reporters counted extra results while storing only roster entries.
+  put(root,path,{...known,received_count:3,instances:[known.instances[0],{...known.instances[1],outcome:'recorded'}]});
+  const report=inspectRun(root);
+  assert.equal(report.joins[0].received,3);
+  assert.deepEqual(report.gaps,[]);
+});
+
 test('Publish diagnostics reads the result and keeps historical timing',()=>{
   const {root}=fixture(true);
   const run='abcdefghijklmnop', path='publish/2-1/result.json', time='2026-11-22T12:00:00Z';

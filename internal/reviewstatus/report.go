@@ -59,7 +59,7 @@ type Event struct {
 	Failed          bool                `json:"failed,omitempty"`
 	WorkflowFailure *WorkflowFailure    `json:"workflow_failure,omitempty"`
 	Join            *JoinObservation    `json:"join,omitempty"`
-	// FixtureJoin retains only the join verdict of a fixture execution. The
+	// FixtureJoin reports only the join verdict of a fixture execution. The
 	// execution's frozen provider outcomes must all be fixture outcomes.
 	FixtureJoin bool `json:"fixture_join,omitempty"`
 	// Normalization requests one branch's typed normalization result instead of a
@@ -115,7 +115,7 @@ type Result struct {
 const ServiceFailureClass = "service"
 
 func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error) {
-	ctx = telemetry.Local(ctx, "report", "")
+	ctx = telemetry.Logs(ctx, "report")
 	result := Result{Status: "unknown"}
 	err := r.report(ctx, event, &result)
 	return result, err
@@ -212,26 +212,9 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "normalization report cannot be combined with a Check update"}
 	}
 	if event.Join != nil {
-		// Capture before other reporting I/O so a later GitHub or artifact failure
-		// cannot hide the gate decision. This evidence never decides review health.
-		joinErr := r.retainJoin(ctx, arn, req, *event.Join)
-		defer func() { retErr = joinFailures(retErr, joinErr) }()
+		logJoin(ctx, arn, req, *event.Join)
 	}
-	if r.Evidence != nil {
-		var trace *telemetry.Trace
-		ctx, trace, err = telemetry.With(ctx, r.Evidence, r.Bucket, "runs/"+req.RunID+"/status/timing")
-		if err != nil {
-			defer func(e error) { retErr = joinFailures(retErr, timingFailure(e)) }(err)
-		} else {
-			// Timing evidence lost after the report's work finished never
-			// fails or replaces the report's own result: the trace already
-			// logged the ERROR stage_timing_storage_failed record, and a
-			// failed report keeps its primary failure. Failing a committed
-			// result (a recorded normalization, an updated Check) would
-			// misreport it.
-			defer trace.Finish(ctx)
-		}
-	}
+
 	switch {
 	case event.Publish != nil:
 		return r.publicationRetry(ctx, req, *event.Publish, result)
@@ -253,9 +236,7 @@ func (r Reporter) latestAttempt(ctx context.Context, arn string, req cloudstage.
 	}
 	if latest.Execution != "" && latest.Execution != arn {
 		if join != nil {
-			if err := r.retainJoin(ctx, arn, req, *join); err != nil {
-				return 0, "", true, err
-			}
+			logJoin(ctx, arn, req, *join)
 		}
 		stale := logctx.With(ctx, "latest_execution_arn", logctx.ExecutionARN(latest.Execution))
 		var id int64
@@ -298,14 +279,12 @@ func (r Reporter) recordFixtureJoin(ctx context.Context, arn string, req cloudst
 	if !fixture || event.Join == nil || event.Normalization != nil {
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "join", Message: "fixture join request does not match a fixture execution"}
 	}
-	if err := r.retainJoin(ctx, arn, req, *event.Join); err != nil {
-		return err
-	}
+	logJoin(ctx, arn, req, *event.Join)
 	result.Status = "recorded"
 	return nil
 }
 
-// reportCheck reports a Check-path execution. Along the way it retains history, records the
+// reportCheck reports a Check-path execution. It reads live history, records the
 // review checkpoint and offers Resume; it returns early, without a Check, when there is none to publish yet.
 func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.DescribeExecutionOutput, failed bool, req cloudstage.PrepareRequest, knownCheckID int64, previousExecutionARN string, result *Result) (retErr error) {
 	if aws.ToString(execution.Output) == `"duplicate_head"` {
@@ -328,13 +307,6 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	if !prepared && execution.Status == types.ExecutionStatusRunning && !failed &&
 		(states["Admission"] != "success" || states["Prepare"] != "running") {
 		return nil
-	}
-	retentionErr := r.retainHistory(ctx, arn, req, history)
-	if retentionErr != nil {
-		// Workflow timing evidence is diagnostics: losing it never fails or
-		// replaces the report's result. The Check says diagnostics are
-		// incomplete, retainHistory's ERROR record names the loss, and failing a report
-		// whose Check was already updated would misreport it.
 	}
 	terminal := execution.Status != types.ExecutionStatusRunning || failed
 	finished := terminal || states["Publish"] == "success"
@@ -427,9 +399,6 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	s.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
 	check.Output.Summary = s.String()
 	*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
-	if retentionErr != nil {
-		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the review_control_history_retention_failed log record for this run.\n"
-	}
 	return r.publishCheck(ctx, req, check, knownCheckID, generation, runRaw != nil, previousExecutionARN, result)
 }
 
@@ -502,27 +471,6 @@ func (r Reporter) executionHistory(ctx context.Context, arn string) ([]types.His
 			return history, nil
 		}
 	}
-}
-
-// retainHistory retains the workflow's control history and logs its loss.
-func (r Reporter) retainHistory(ctx context.Context, arn string, req cloudstage.PrepareRequest, history []types.HistoryEvent) error {
-	if r.Evidence == nil {
-		return nil
-	}
-	finish := telemetry.Start(ctx, "retain_control_history")
-	// Losing control history is tolerated; its storage failures remain errors.
-	retainCtx := logctx.With(ctx, "execution_arn", arn, "run_id", req.RunID)
-	err := retainControlHistory(retainCtx, r.Evidence, r.Bucket, req.RunID, history, req.Providers)
-	finish(err)
-	if err != nil {
-		attrs := []any{"run_id", req.RunID, "execution_arn", arn, "reason", "control_history_retention_failed",
-			"detail", reviewer.FailureMessage(err), "error_type", fmt.Sprintf("%T", err)}
-		if service, ok := artifacts.ServiceDetails(err); ok {
-			attrs = append(attrs, service.LogAttr())
-		}
-		slog.ErrorContext(ctx, "review_control_history_retention_failed", attrs...)
-	}
-	return err
 }
 
 // reviewSnapshot loads the run manifest, or else the head record; head is empty when neither exists.
@@ -993,11 +941,6 @@ func (r Reporter) reportLimit(ctx context.Context, req cloudstage.PrepareRequest
 	}
 	*result = Result{RunID: req.RunID, Status: "completed", Conclusion: "skipped"}
 	return nil
-}
-
-// timingFailure classifies a reporting timing-evidence failure.
-func timingFailure(err error) error {
-	return &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "report timing evidence could not be retained", Cause: err}
 }
 
 // evidenceFailure classifies a failed reporting read. A proven-missing or

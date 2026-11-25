@@ -48,15 +48,15 @@ CREATE TABLE mar_index.executions (
   generation bigint NOT NULL CONSTRAINT executions_generation_check CHECK (generation >= 0),
   execution_arn text, state_machine_arn text, requested_by bigint, deployment_sha256 text,
   started_at timestamptz, stopped_at timestamptz, status text, error text,
-  redrive_count bigint, admission_outcome text, ran boolean, record_complete boolean,
+  redrive_count bigint, admission_outcome text, ran boolean, record_complete boolean, gate_join jsonb,
   unavailable jsonb NOT NULL,
   sources jsonb NOT NULL CONSTRAINT executions_sources_check CHECK (jsonb_typeof(sources) = 'array'),
   CONSTRAINT executions_pkey PRIMARY KEY (run_id, generation),
   CONSTRAINT executions_unavailable_check CHECK (mar_index.valid_unavailable(unavailable,
-    'execution_arn state_machine_arn requested_by deployment_sha256 started_at stopped_at status error redrive_count admission_outcome ran record_complete',
+    'execution_arn state_machine_arn requested_by deployment_sha256 started_at stopped_at status error redrive_count admission_outcome ran record_complete gate_join',
     ARRAY[execution_arn IS NULL, state_machine_arn IS NULL, requested_by IS NULL, deployment_sha256 IS
           NULL, started_at IS NULL, stopped_at IS NULL, status IS NULL, error IS NULL, redrive_count
-          IS NULL, admission_outcome IS NULL, ran IS NULL, record_complete IS NULL]))
+          IS NULL, admission_outcome IS NULL, ran IS NULL, record_complete IS NULL, gate_join IS NULL]))
 );
 
 CREATE TABLE mar_index.steps (
@@ -160,7 +160,7 @@ CREATE TABLE mar_index.publish_results (
 CREATE TABLE mar_index.schema_version (
   singleton boolean CONSTRAINT schema_version_pkey PRIMARY KEY CONSTRAINT schema_version_singleton_check CHECK (singleton), version bigint NOT NULL
 );
-INSERT INTO mar_index.schema_version VALUES (true, 3);
+INSERT INTO mar_index.schema_version VALUES (true, 4);
 
 CREATE TABLE mar_index.load_state (
   run_id text CONSTRAINT load_state_pkey PRIMARY KEY CONSTRAINT load_state_run_id_fkey REFERENCES mar_index.reviews,

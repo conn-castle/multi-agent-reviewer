@@ -47,11 +47,7 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
   const keys = (...partitions: string[]) => ({
     "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": partitions },
   });
-  const prefixes = [
-    "ecs-stop-reports/*.json",
-    "runs/*/execution-end/*.json",
-    "runs/*/review-description.json",
-  ];
+  const prefixes = ["ecs-stop-reports/*.json", "runs/*/execution-end/*.json"];
   const evidence = prefixes.map((prefix) => props.bucket.arnForObjects(prefix));
   const role = new iam.Role(scope, "ReviewRecorderRole", {
     assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
@@ -73,6 +69,13 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
           new iam.PolicyStatement({
             actions: ["s3:GetObject"],
             resources: evidence,
+          }),
+          new iam.PolicyStatement({
+            actions: ["s3:ListBucket"],
+            resources: [props.bucket.bucketArn],
+            conditions: {
+              StringLike: { "s3:prefix": "runs/*/execution-end/0-*.json" },
+            },
           }),
           new iam.PolicyStatement({
             actions: ["s3:PutObject"],

@@ -25,19 +25,14 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
-	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 type memory struct {
 	objects map[string][]byte
-	putErr  error
 }
 
 func (m *memory) HeadBucket(context.Context, string) error { return nil }
 func (m *memory) PutImmutable(_ context.Context, _, key string, r io.Reader, size int64, sum, _ string) error {
-	if m.putErr != nil {
-		return m.putErr
-	}
 	if _, ok := m.objects[key]; ok {
 		return artifacts.ErrAlreadyExists
 	}
@@ -374,35 +369,34 @@ func TestBrokerCloudFormationExecutionNames(t *testing.T) {
 	}
 }
 
-func TestStoppedWriterRetainsOnlyTrustedImmutableEvidence(t *testing.T) {
-	b, r, api, store, _ := brokerFixture(t)
+func TestStoppedObserverRejectsUntrustedEvents(t *testing.T) {
+	b, r, api, _, _ := brokerFixture(t)
+	store := &memory{objects: map[string][]byte{}}
+	b.Store = store
 	detail := map[string]any{"clusterArn": b.Cluster, "taskArn": r.TaskARN, "group": aws.ToString(api.task.Group), "taskDefinitionArn": strings.TrimSuffix(aws.ToString(api.task.TaskDefinitionArn), ":1") + ":99", "lastStatus": "STOPPED", "desiredStatus": "STOPPED", "stoppedAt": time.Now().UTC(), "stopCode": "EssentialContainerExited", "overrides": map[string]any{TokenEnv: "PRIVATE_SYNTHETIC_TOKEN"}}
 	event := map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": detail}
-	raw, _ := json.Marshal(event)
-	for i := 0; i < 2; i++ {
-		if err := b.RetainStopped(context.Background(), raw); err != nil {
-			t.Fatal(err)
+	for _, code := range []string{"EssentialContainerExited", "InfrastructureHealth", "", "FutureStopCode"} {
+		detail["stopCode"] = code
+		raw, _ := json.Marshal(event)
+		if err := b.ObserveStopped(context.Background(), raw); err != nil {
+			t.Fatalf("trusted stop with code %q was refused: %v", code, err)
 		}
 	}
-	proof := store.objects[taskproof.Key(r.TaskARN)]
-	if strings.Contains(string(proof), "PRIVATE_SYNTHETIC_TOKEN") || strings.Contains(string(proof), "overrides") {
-		t.Fatal("STOPPED evidence leaked overrides")
-	}
-	if err := taskproof.Confirm(context.Background(), store, b.Bucket, b.Cluster, r.TaskARN, aws.ToString(api.task.Group)); err != nil {
-		t.Fatal(err)
+	if len(store.objects) != 0 {
+		t.Fatalf("observer wrote objects: %v", store.objects)
 	}
 	for _, field := range []string{"clusterArn", "taskArn", "group", "taskDefinitionArn", "lastStatus", "desiredStatus"} {
 		old := detail[field]
 		detail[field] = "wrong"
 		raw, _ := json.Marshal(event)
-		if err := b.RetainStopped(context.Background(), raw); err == nil {
+		if err := b.ObserveStopped(context.Background(), raw); err == nil {
 			t.Fatalf("untrusted %s accepted", field)
 		}
 		detail[field] = old
 	}
 }
 
-func TestStoppedWriterLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
+func TestStoppedObserverLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 	// A valid ARN for a long cluster name exceeds the 128-byte token screen.
 	const (
 		cluster    = "arn:aws:ecs:us-east-1:123456789012:cluster/review-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -452,7 +446,7 @@ func TestStoppedWriterLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 			// A valid-looking kill in another namespace must not write or log.
 			detail["clusterArn"] = "wrong"
 			untrusted, _ := json.Marshal(event)
-			if err := b.RetainStopped(ctx, untrusted); err == nil || err.Error() != "ECS stop event outside trusted namespace" || len(store.objects) != 0 || logs.Len() != 0 {
+			if err := b.ObserveStopped(ctx, untrusted); err == nil || err.Error() != "ECS stop event outside trusted namespace" || len(store.objects) != 0 || logs.Len() != 0 {
 				t.Fatalf("untrusted receipt: err=%v logs=%s", err, logs.String())
 			}
 			detail["clusterArn"] = cluster
@@ -460,21 +454,13 @@ func TestStoppedWriterLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			denied := errors.New("PRIVATE_WRITE_FAILURE")
-			store.putErr = denied
-			if err := b.RetainStopped(ctx, raw); !errors.Is(err, denied) || !strings.HasSuffix(err.Error(), "upload could not be reconciled") ||
-				len(store.objects) != 0 || strings.Contains(logs.String(), `"msg":"task_killed"`) {
-				t.Fatalf("failed receipt wrote kill or changed error: %v, logs=%s", err, logs.String())
-			}
-			store.putErr = nil
 			for range 2 {
-				if err := b.RetainStopped(ctx, raw); err != nil {
+				if err := b.ObserveStopped(ctx, raw); err != nil {
 					t.Fatal(err)
 				}
 			}
-			want := `{"version":"ecs-stopped.v1","cluster_arn":"` + cluster + `","task_arn":"` + task + `","group":"` + group + `","task_definition_arn":"` + definition + `","stopped_at":"` + stopped + `","stop_code":"` + tt.code + `"}`
-			if got := string(store.objects[taskproof.Key(task)]); got != want || len(store.objects) != 1 {
-				t.Fatalf("immutable receipt changed: %s", got)
+			if len(store.objects) != 0 {
+				t.Fatalf("observer wrote objects: %v", store.objects)
 			}
 			var killed []map[string]any
 			for _, line := range strings.Split(logs.String(), "\n") {
@@ -513,20 +499,11 @@ func TestStoppedWriterLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 					}
 				}
 			}
-			// A conflicting delivery retains the original integrity error and no kill.
-			logs.Reset()
-			detail["stoppedAt"] = started
-			conflict, _ := json.Marshal(event)
-			if err := b.RetainStopped(ctx, conflict); !errors.Is(err, artifacts.ErrIntegrity) || strings.Contains(logs.String(), `"msg":"task_killed"`) || string(store.objects[taskproof.Key(task)]) != want {
-				t.Fatalf("conflicting STOPPED receipt: err=%v logs=%s", err, logs.String())
-			}
 		})
 	}
 }
 
-// The receipt holds no kill details, so a later delivery that carries them
-// must still be evaluated after an earlier one created the receipt.
-func TestStoppedWriterLogsKillFromLaterDeliveryOfExistingReceipt(t *testing.T) {
+func TestStoppedObserverLogsKillFromLaterDelivery(t *testing.T) {
 	const (
 		cluster    = "arn:aws:ecs:us-east-1:123456789012:cluster/review"
 		task       = "arn:aws:ecs:us-east-1:123456789012:task/review/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -548,10 +525,10 @@ func TestStoppedWriterLogsKillFromLaterDeliveryOfExistingReceipt(t *testing.T) {
 		}
 		return raw
 	}
-	if err := b.RetainStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED"}]`)); err != nil || len(store.objects) != 1 || len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
+	if err := b.ObserveStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED"}]`)); err != nil || len(store.objects) != 0 || len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
 		t.Fatalf("first delivery without kill details: err=%v objects=%d logs=%s", err, len(store.objects), logs.String())
 	}
-	if err := b.RetainStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED","exitCode":137}]`)); err != nil {
+	if err := b.ObserveStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED","exitCode":137}]`)); err != nil {
 		t.Fatal(err)
 	}
 	var lines []map[string]any

@@ -94,7 +94,7 @@ func (s *evidenceStore) GetVerified(_ context.Context, _, key string, dest io.Wr
 	return err
 }
 
-func TestReporterRetainsOnlySafeControlAndCheckTiming(t *testing.T) {
+func TestReporterLogsSafeCheckTimingWithoutWritingObjects(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
 	s := &evidenceStore{objects: map[string][]byte{}}
@@ -105,17 +105,11 @@ func TestReporterRetainsOnlySafeControlAndCheckTiming(t *testing.T) {
 		types.HistoryEvent{Id: 3, Type: types.HistoryEventTypeTaskSubmitted, TaskSubmittedEventDetails: &types.TaskSubmittedEventDetails{Output: aws.String(`{"MAR_ECS_COMPLETION_TOKEN":"PRIVATE_COMPLETION_TOKEN"}`)}},
 		types.HistoryEvent{Id: 4, Type: types.HistoryEventTypeTaskFailed, TaskFailedEventDetails: &types.TaskFailedEventDetails{Cause: aws.String(`{"MAR_ECS_COMPLETION_TOKEN":"PRIVATE_COMPLETION_TOKEN"}`)}},
 	)
+	logs := captureDebugLogs(t)
 	h.report(t)
-	var all strings.Builder
-	for _, b := range s.objects {
-		all.Write(b)
-	}
-	if strings.Contains(all.String(), "secret input") || strings.Contains(all.String(), "PRIVATE_COMPLETION_TOKEN") || !strings.Contains(all.String(), "workflow-timing.v2") || !strings.Contains(all.String(), "github_check_update") {
-		t.Fatal("unsafe or absent retained telemetry")
-	}
-	s.fail = true
-	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
-		t.Fatalf("lost timing evidence failed the report: %v", err)
+	if strings.Contains(logs.String(), "secret input") || strings.Contains(logs.String(), "PRIVATE_COMPLETION_TOKEN") ||
+		!strings.Contains(logs.String(), "github_check_update") || len(s.objects) != 0 {
+		t.Fatal("unsafe or absent diagnostics or unexpected status objects")
 	}
 }
 
@@ -1252,26 +1246,22 @@ func TestSupersededReportCompletionCarriesBothExecutions(t *testing.T) {
 	}
 }
 
-func TestStatusArtifactReadFactsAreRetained(t *testing.T) {
+func TestStatusArtifactReadFactsAreLogged(t *testing.T) {
 	const key = "runs/" + runID + "/preparation.json"
 	dependencyErr := errors.New("PRIVATE_RESPONSE")
 	for _, tc := range []struct {
 		name    string
 		body    []byte
 		readErr error
-		stored  bool
 	}{
-		{"stored read", []byte(`{"duplicate_head":true}`), nil, true},
-		{"empty object is present", []byte{}, nil, false},
-		{"missing object", nil, nil, false},
-		{"failed read", nil, dependencyErr, true},
-		{"injected reader returns bytes and error", []byte("partial"), dependencyErr, false},
+		{"stored read", []byte(`{"duplicate_head":true}`), nil},
+		{"empty object is present", []byte{}, nil},
+		{"missing object", nil, nil},
+		{"failed read", nil, dependencyErr},
+		{"injected reader returns bytes and error", []byte("partial"), dependencyErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
-			if !tc.stored {
-				h.r.Evidence = nil
-			}
 			read := h.r.Read
 			h.r.Read = func(ctx context.Context, name string) ([]byte, error) {
 				if name == key {
@@ -1279,7 +1269,7 @@ func TestStatusArtifactReadFactsAreRetained(t *testing.T) {
 				}
 				return read(ctx, name)
 			}
-			logs := captureLogs(t)
+			logs := captureDebugLogs(t)
 			if _, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN}); (err != nil) != (tc.readErr != nil || tc.body != nil && len(tc.body) == 0) {
 				t.Fatalf("unexpected report error: %v", err)
 			}
@@ -1293,14 +1283,15 @@ func TestStatusArtifactReadFactsAreRetained(t *testing.T) {
 					events = append(events, event)
 				}
 			}
-			if tc.stored {
-				for name, raw := range h.store.objects {
-					if strings.HasPrefix(name, "runs/"+runID+"/status/timing/") {
-						addEvent(raw)
-					}
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] != "stage_timing" {
+					continue
 				}
-			} else if strings.Contains(logs.String(), `"msg":"stage_timing"`) {
-				t.Fatalf("timing reached application logs: %s", logs)
+				raw, err := json.Marshal(line["event"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				addEvent(raw)
 			}
 			var wantSHA string
 			wantOutcome := "success"
@@ -1309,16 +1300,16 @@ func TestStatusArtifactReadFactsAreRetained(t *testing.T) {
 			} else if tc.body != nil {
 				_, wantSHA = artifacts.HashBytes(tc.body)
 			}
-			if tc.stored && (len(events) != 1 || events[0].RunID != runID || events[0].Outcome != wantOutcome || events[0].ResponseSHA256 != wantSHA) {
+			if len(events) != 1 || events[0].RunID != runID || events[0].Outcome != wantOutcome || events[0].ResponseSHA256 != wantSHA {
 				t.Fatalf("read facts=%+v", events)
 			}
 			if tc.readErr != nil && tc.body != nil {
 				line := oneRecord(t, logs, "review_report_artifact")
-				if line["level"] != "WARN" || line["key"] != key || line["run_id"] != runID || line["present"] != true || line["read_failed"] != true {
+				if line["level"] != "WARN" || line["key"] != key || line["present"] != true || line["read_failed"] != true {
 					t.Fatalf("lost exceptional read details: %v", line)
 				}
 			} else if strings.Contains(logs.String(), `"msg":"review_report_artifact"`) {
-				t.Fatalf("read duplicated in logs: %s", logs)
+				t.Fatalf("read duplicated in logs: %s", logs.String())
 			}
 			if strings.Contains(logs.String(), "PRIVATE_RESPONSE") {
 				t.Fatal("dependency response leaked")

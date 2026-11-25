@@ -30,17 +30,15 @@ stacked with PR1 it also honors `MAR_EXECUTION_DEADLINE`. Model work retains its
 through the existing finite `.sync` failure/fallback path. No launch controller,
 callback registry, token generation, ownership mirror or sweeper is introduced.
 
-Early `TaskSucceeded` contains the callback payload, not historic STOPPED proof.
-A dedicated `ecs-stopped` handler in the same trusted image projects ECS
-STOPPED events into immutable `ecs-stopped/<task-arn-sha256>.json` objects.
-Only its role can write that prefix. It validates task/cluster, execution
-namespace and the configured native task-definition family (including prior
-revisions for delayed events) and keeps the exact task definition, task, group, stop timestamp
-and stop code; overrides and tokens are discarded. Recovery checks these records
-alongside historical and live proof, while retaining its existing authoritative
-attempt matching and active-task inventory checks. Hours-later Resume therefore
-works after ECS record expiry when the event was retained. Missed evidence and
-live `MISSING` still fail closed.
+Early `TaskSucceeded` contains the callback payload, which can arrive before
+the task stops. The independent review recorder validates the ECS STOPPED
+event and writes `ecs-stop-reports/<sha256(task ARN)>.json`. The EventBridge
+`ecs-stopped` handler independently logs qualifying kills. Recovery checks
+the full report with a valid stop code, or a legacy `ecs-stopped/` receipt
+when the full report is absent or lacks a valid code. It also checks workflow
+termination and the active task inventory. A fresh task can be confirmed by
+live ECS while its report is queued. When ECS returns `MISSING`, missing or
+invalid durable proof can leave Resume blocked.
 
 ## Operational failure paths
 

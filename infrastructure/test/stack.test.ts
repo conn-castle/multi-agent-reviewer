@@ -1462,6 +1462,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     [
       "status-queue/*",
       "deployments/*.json",
+      "ecs-stop-reports/*.json",
       "ecs-stopped/*.json",
       "runs/*/execution-input.json",
       "runs/*/recovery/*/execution-input.json",
@@ -1482,18 +1483,17 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
       "runs/*/normalization/*/manifest.json",
       "runs/*/normalization/*/warnings",
-      "runs/*/status/timing/*",
     ].sort(),
   );
   expect(listPrefixes(reportingStatements)).toEqual([
     ["status-queue/*"],
-    ["runs/*/status/timing/*"],
+
     reportingReads.filter(
       (p) =>
         ![
           "status-queue/*",
           "deployments/*.json",
-          "runs/*/status/timing/*",
+
           "runs/*/execution-input.json",
           "runs/*/recovery/*/execution-input.json",
           "runs/*/checkout.tar.gz",
@@ -1501,16 +1501,17 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         ].includes(p),
     ),
   ]);
+  expect(
+    objectPatterns(reportingStatements, "s3:GetObjectVersion"),
+  ).not.toContain("ecs-stop-reports/*.json");
   const reportingWrites = objectPatterns(reportingStatements, "s3:PutObject");
-  // Status, plus only the evidence and failed manifest for a caught
-  // extraction task failure: never extraction output or native artifacts.
+  // Queue delivery, Resume and caught extraction task failure records.
   expect(reportingWrites).toEqual([
     "deployments/*",
     "runs/*/extraction/*/*/launch-evidence",
     "runs/*/extraction/*/*/manifest.json",
     "runs/*/recovery/*",
-    "runs/*/status/*",
-    "runs/*/status/timing/*",
+
     "status-queue/*",
   ]);
   for (const forbidden of [
@@ -1682,11 +1683,8 @@ test("extraction reports use independent capacity without Check authority", () =
   expect(objectPatterns(policies, "s3:PutObject")).toEqual([
     "runs/*/extraction/*/*/launch-evidence",
     "runs/*/extraction/*/*/manifest.json",
-    "runs/*/status/timing/*",
   ]);
-  expect(objectPatterns(policies, "s3:AbortMultipartUpload")).toEqual([
-    "runs/*/status/timing/*",
-  ]);
+  expect(objectPatterns(policies, "s3:AbortMultipartUpload")).toEqual([]);
 
   for (const candidate of [template, synthCanary()]) {
     const machines = candidate.findResources(
@@ -4681,10 +4679,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     ],
     probes: [...native, ...extraction, "normalization_manifest"],
   };
-  roles.ECSStoppedEvidence = {
-    reads: ["stopped_evidence"],
-    probes: ["stopped_evidence"],
-  };
   roles.FixtureReviewTask = {
     reads: ["run_manifest", "checkout", ...native],
     probes: native,
@@ -4724,8 +4718,8 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   }
   keys.queue_claim = "status-queue/" + "a".repeat(64) + "/claim.json";
   keys.queue_result = "status-queue/" + "a".repeat(64) + "/result.json";
-  roles.ReviewStatus.reads.push("queue_claim", "queue_result");
-  roles.ReviewStatus.probes.push("queue_claim", "queue_result");
+  roles.ReviewStatus.reads.push("queue_claim", "queue_result", "stop_report");
+  roles.ReviewStatus.probes.push("queue_claim", "queue_result", "stop_report");
   const timingRoles: Array<[RegExp, string]> = [
     [/^(PrepareTask|PrepareLambda)$/, "preparation_timing"],
     [
@@ -4740,7 +4734,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       /^(?:Fixture|Claude|Antigravity|Grok|Muse)?NormalizeTask$/,
       "normalization_timing",
     ],
-    [/^(ReviewStatus|ExtractionStatus)$/, "status_timing"],
   ];
   for (const [name, role] of Object.entries(roles)) {
     const timing = timingRoles.find(([pattern]) => pattern.test(name))?.[1];
@@ -7438,13 +7431,9 @@ test("all task families have one narrow STOPPED route and only native tasks have
       template,
       writer.Properties.Role["Fn::GetAtt"][0],
     );
-    expect(objectPatterns(writerStatements, "s3:PutObject")).toEqual([
-      "ecs-stopped/*",
-    ]);
-    expect(objectPatterns(writerStatements, "s3:GetObject")).toEqual([
-      "ecs-stopped/*.json",
-    ]);
-    expect(listPrefixes(writerStatements)).toEqual([["ecs-stopped/*.json"]]);
+    expect(objectPatterns(writerStatements, "s3:PutObject")).toEqual([]);
+    expect(objectPatterns(writerStatements, "s3:GetObject")).toEqual([]);
+    expect(listPrefixes(writerStatements)).toEqual([]);
     expect(
       writerStatements
         .flatMap(actionsOf)

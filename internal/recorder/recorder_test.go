@@ -30,6 +30,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 const (
@@ -73,7 +74,6 @@ type awsTransport struct {
 	stallPut, uncertainPut, rejectRegistration bool
 	loseRegistration, failPut, failFinish      bool
 	dropRegistration                           bool
-	stallObject                                string
 	raceBody                                   string
 	readBackError                              int
 	readBackCode                               string
@@ -203,7 +203,7 @@ func (f *awsTransport) object(req *http.Request) (*http.Response, error) {
 		if f.failPut {
 			return response(403, "<Error><Code>AccessDenied</Code></Error>"), nil
 		}
-		if f.stallPut || key == f.stallObject {
+		if f.stallPut {
 			<-req.Context().Done()
 			return nil, req.Context().Err()
 		}
@@ -236,6 +236,19 @@ func (f *awsTransport) object(req *http.Request) (*http.Response, error) {
 		}
 		return response(200, ""), nil
 	case http.MethodGet:
+		if req.URL.Query().Get("list-type") == "2" {
+			f.operations = append(f.operations, "probe-end")
+			prefix := req.URL.Query().Get("prefix")
+			if !strings.HasPrefix(prefix, "runs/"+runID+"/execution-end/0-") ||
+				!strings.HasSuffix(prefix, ".json") || req.URL.Query().Get("max-keys") != "1" {
+				f.t.Fatalf("unexpected end existence probe: %v", req.URL.Query())
+			}
+			body := "<ListBucketResult>"
+			if _, found := f.objects[prefix]; found {
+				body += "<Contents><Key>" + prefix + "</Key></Contents>"
+			}
+			return response(200, body+"</ListBucketResult>"), nil
+		}
 		f.operations = append(f.operations, "read-back")
 		if f.readBackError != 0 {
 			code := f.readBackCode
@@ -409,7 +422,7 @@ func TestRecorderRetriesConditionalPut(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, f, logs := startHandler(t)
-			body, key := stopEvent(t, ecsDetail(review, "native-review", task)), ReportKey(task)
+			body, key := stopEvent(t, ecsDetail(review, "native-review", task)), taskproof.ReportKey(task)
 			if tc.end {
 				describes(t, f, description(t, review, executionARN, "SUCCEEDED", testInput()))
 				f.history = func(int) *http.Response {
@@ -783,7 +796,7 @@ func TestRecorderStopFamiliesAndRedelivery(t *testing.T) {
 				continue
 			}
 			assertLog(t, logs, "")
-			var stored StopReport
+			var stored taskproof.StopReport
 			if err := json.Unmarshal(f.objects[key], &stored); err != nil ||
 				stored.SchemaVersion != "ecs-stop-report.v1" || stored.Task != arn ||
 				!stored.StoppedAt.Equal(endStop) || stored.StoppedAt.Location() != time.UTC ||
@@ -854,7 +867,7 @@ func TestRecorderRejectsInvalidStop(t *testing.T) {
 
 func TestRecorderStopReasonCategories(t *testing.T) {
 	for _, code := range types.TaskStopCode("").Values() {
-		if !validStopCode(string(code)) {
+		if !taskproof.ValidReportStopCode(string(code)) {
 			t.Errorf("pinned ECS SDK stop code %s is missing", code)
 		}
 	}
@@ -886,7 +899,7 @@ func TestRecorderStopReasonCategories(t *testing.T) {
 			d["containers"] = []map[string]any{{"name": "host", "exitCode": 0}, {"name": "host", "exitCode": 42}}
 			invoke(t, h, stopEvent(t, d), time.Now().Add(time.Minute), false)
 			body := f.objects[fmt.Sprintf("ecs-stop-reports/%x.json", sha256.Sum256([]byte(task)))]
-			var report StopReport
+			var report taskproof.StopReport
 			if json.Unmarshal(body, &report) != nil || aws.ToString(report.StoppedReason) != tc.category ||
 				report.Unavailable["stopped_reason"] != tc.unavailable || report.Unavailable["stop_code"] != "invalid" ||
 				report.Unavailable["exit_code"] != "invalid" || report.Unavailable["container_reason"] != "invalid" ||
@@ -941,7 +954,7 @@ func TestRecorderRecordsFailedStartWithStopTime(t *testing.T) {
 	delete(detail, "containers")
 	invoke(t, h, stopEvent(t, detail), time.Now().Add(time.Minute), false)
 	body := f.objects[fmt.Sprintf("ecs-stop-reports/%x.json", sha256.Sum256([]byte(task)))]
-	var stored StopReport
+	var stored taskproof.StopReport
 	if err := json.Unmarshal(body, &stored); err != nil ||
 		aws.ToString(stored.StopCode) != "TaskFailedToStart" ||
 		stored.Unavailable["exit_code"] != "not_reported" ||

@@ -1,7 +1,7 @@
 // Read-only, offline operator report from a downloaded runs/<run-id> S3 tree.
 // Never prints native text, prompts or invocation arguments. It prints the
-// pull request title, author, branch and repository names from
-// review-description.json, which the recorder credential-screens before
+// pull request title, author, branch and repository names from the review
+// description, which the recorder credential-screens before
 // writing; this script applies no credential screen to any record.
 import { readFileSync, opendirSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, relative, dirname, basename, join, sep } from 'node:path';
@@ -51,7 +51,7 @@ const descriptionTextLimits = {title:1024,author_login:100,head_ref:1024,base_re
 const descriptionFields = [...Object.keys(descriptionTextLimits),'author_id'];
 const descriptionReasons = new Set(['not_reported','invalid','withheld']);
 
-function reviewDescription(obj) {
+function reviewDescription(path, obj) {
   const observed=timestamp(obj?.observed_at), ref=obj?.run_manifest, missing=obj?.unavailable;
   if(obj?.schema_version!=='review-description.v1' || obj.source!=='github_preparation' ||
     !observed?.endsWith('Z') || !Number.isFinite(Date.parse(observed)) || ref?.path!=='run-manifest.json' ||
@@ -59,7 +59,7 @@ function reviewDescription(obj) {
     !missing || typeof missing!=='object' || Array.isArray(missing) ||
     Object.keys(missing).some(key=>!descriptionFields.includes(key))) return undefined;
 
-  const result={path:descriptionPath,schema_version:obj.schema_version,source:obj.source,observed_at:observed,
+  const result={path,schema_version:obj.schema_version,source:obj.source,observed_at:observed,
     run_manifest:{path:ref.path,size_bytes:ref.size_bytes,sha256:ref.sha256},unavailable:{}};
   for(const field of descriptionFields) {
     if(!Object.hasOwn(obj,field)) {
@@ -105,6 +105,32 @@ const partialBinding = e => (e?.task_arn!==undefined || e?.committed_result_sha2
   !(e.task_arn===undefined && e.committed_result_sha256===undefined && unavailableReasons.has(e.unavailable?.task_arn) &&
     e.unavailable.task_arn===e.unavailable.committed_result_sha256);
 
+function joinInstance(i) {
+  return {reviewer_id:identity(i.reviewer_id),provider:identity(i.provider),attempt:identity(i.attempt_id),
+    reconciliation:identity(i.reconciliation),extraction:identity(i.extraction),extraction_report_error:identity(i.extraction_report_error),
+    unreconciled_error:identity(i.unreconciled_error),invalid_reason:identity(i.invalid_reason)};
+}
+
+function validLegacyJoin(obj) {
+  return ['passed','blocked','invalid'].includes(obj.decision) &&
+    obj.instances.length>0 && Number.isSafeInteger(obj.expected_count) && obj.expected_count===obj.instances.length &&
+    Number.isSafeInteger(obj.received_count) && obj.received_count>=0 &&
+    obj.instances.every((i,n)=>n<obj.received_count ? ['recorded','unreconciled','invalid'].includes(i?.outcome) : i?.outcome==='missing');
+}
+
+function joinResult(event) {
+  const state=/^(?:Review|Fixture|ResumeCanary)MachineReport(Joined|Unreconciled)$/.exec(event.state ?? '');
+  const join=event.join_results;
+  if(join===undefined) return undefined;
+  if(event.type!=='TaskStateEntered' || !state || !Number.isSafeInteger(join?.received_count) || join.received_count<0 ||
+      !Array.isArray(join.instances) || join.instances.length<1 || join.instances.length>10 ||
+      join.instances.some(i=>!identity(i?.reviewer_id) || !identity(i.provider) || !/^[a-z0-9]{16}$/.test(i.attempt_id ?? '') ||
+        !['recorded','unreconciled','invalid','missing'].includes(i.reconciliation) ||
+        !['recorded','failed','skipped_native_failure','invalid','missing'].includes(i.extraction))) throw Error('Invalid join results');
+  return {decision:state[1]==='Joined' ? 'passed' : 'blocked',expected:join.instances.length,
+    received:join.received_count,instances:join.instances.map(joinInstance)};
+}
+
 function executionEnd(path, generation, attempt, run, obj) {
   if (obj?.schema_version!=='execution-end.v1' || obj.generation!==generation || !Number.isSafeInteger(generation) ||
       !Number.isSafeInteger(attempt) || (obj.redrive_count!==undefined && obj.redrive_count!==attempt) ||
@@ -119,7 +145,8 @@ function executionEnd(path, generation, attempt, run, obj) {
     history:Array.isArray(obj.history) ? obj.history.map(e=>({id:number(e.id),previous:number(e.previous),type:identity(e.type),
       time:timestamp(e.time),state:stateName(e.state),reviewer:identity(e.reviewer),error:executionError(e.error),
       task_arn:ecsTaskARN(e.task_arn) ? e.task_arn : undefined,committed_result_sha256:sha256Digest(e.committed_result_sha256),
-      unavailable:unavailable(e.unavailable,['time','state','reviewer','error','task_arn','committed_result_sha256'])})) : undefined,
+      join_results:joinResult(e),
+      unavailable:unavailable(e.unavailable,['time','state','reviewer','error','task_arn','committed_result_sha256','join_results'])})) : undefined,
     tasks:Array.isArray(obj.tasks) ? obj.tasks.map(e=>({submitted_event_id:number(e.submitted_event_id),
       task_arn:ecsTaskARN(e.task_arn) ? e.task_arn : undefined,state:stateName(e.state),launch_ordinal:number(e.launch_ordinal),
       unavailable:unavailable(e.unavailable,['task_arn','state','launch_ordinal'])})) : undefined,
@@ -311,7 +338,7 @@ export function inspectRun(directory) {
   const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], launches: [], reconciliations: [], stages: [], tasks: [], publish_results: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in task metadata.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
   const published=[], seenPublish=new Set();
   const rejectedLegacy=new Set();
-  let workflow;
+  let legacyWorkflow;
   function read(file, limit, base = root) {
     const p = resolve(file), rel = relative(base, p);
     if (rel.startsWith('..'+sep) || rel === '..' || !rel) throw Error('Evidence path escapes run');
@@ -336,6 +363,14 @@ export function inspectRun(directory) {
   const manifestRun=runDoc?.schema_version==='run-manifest.v2' && /^[a-z0-9]{16}$/.test(runDoc.run_id) &&
     /^[a-f0-9]{40}$/.test(runDoc.head_commit) ? runDoc.run_id : undefined;
   const endRun=manifestRun && pathRun && manifestRun!==pathRun ? undefined : manifestRun ?? pathRun;
+  const descriptions=[];
+  function inspectDescription(path, obj, attempt) {
+    const description=reviewDescription(path,obj);
+    if(!description || !manifestRun || manifestRun!==endRun) throw Error('Invalid description identity');
+    const ref=description.run_manifest;
+    checked(join(root,ref.path),ref.size_bytes,ref.sha256);
+    descriptions.push({description,attempt});
+  }
   function referencedIndex(ref, source) {
     if (!ref || typeof ref !== 'object') return;
     if (typeof ref.path !== 'string' || !ref.path) {
@@ -513,12 +548,7 @@ export function inspectRun(directory) {
       if(!stopPrefix && canonicalPath===descriptionPath) {
         try {
           const body=read(file,32*1024);
-          const description=reviewDescription(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body)));
-          if(!description) throw Error('Invalid review description');
-          const ref=description.run_manifest;
-          if(!manifestRun || manifestRun!==endRun) throw Error('Invalid run manifest identity');
-          checked(join(root,ref.path),ref.size_bytes,ref.sha256);
-          report.review_description=description;
+          inspectDescription(canonicalPath,JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body)));
         } catch {
           report.gaps.push({path,reason:'review description or its run manifest binding is invalid'});
         }
@@ -537,15 +567,29 @@ export function inspectRun(directory) {
         } else if(endFile) {
           const end=executionEnd(canonicalPath,Number(endFile[1]),Number(endFile[2]),endRun,obj);
           if(end && !runExecution(end.execution_arn,end.run_id,end.generation)) report.gaps.push({path:canonicalPath,reason:'execution end record names another execution than its run and generation'});
-          else if(end) report.execution_ends.push(end);
+          else if(end) {
+            report.execution_ends.push(end);
+            if(Object.hasOwn(obj,'review_description')) {
+              try {
+                if(end.generation!==0) throw Error('Invalid description generation');
+                inspectDescription(canonicalPath,obj.review_description,end.attempt);
+              } catch {
+                report.gaps.push({path,reason:'review description or its run manifest binding is invalid'});
+              }
+            }
+          }
           else report.gaps.push({path:canonicalPath,reason:'execution end record identity or schema invalid'});
         } else if(statusFile?.[1]==='history') {
           if(obj.version!=='workflow-timing.v2' || !Array.isArray(obj.events)) { report.gaps.push({path,reason:'workflow timing evidence invalid'}); continue; }
           // Each report retains a full snapshot; the longest is the latest.
-          if(!workflow || obj.events.length>workflow.events.length) workflow={path,events:obj.events};
+          if(!legacyWorkflow || obj.events.length>legacyWorkflow.events.length) legacyWorkflow={path,events:obj.events};
         } else if(statusFile?.[1]==='join') {
-          if(obj.version!=='review-join.v2' || !Array.isArray(obj.instances)) { report.gaps.push({path,reason:'join evidence invalid'}); continue; }
-          report.joins.push({path,time:timestamp(obj.time),decision:identity(obj.decision),expected:number(obj.expected_count),received:number(obj.received_count),instances:obj.instances.map(i=>({reviewer_id:identity(i.reviewer_id),provider:identity(i.provider),attempt:identity(i.attempt_id),reconciliation:identity(i.reconciliation),extraction:identity(i.extraction),extraction_report_error:identity(i.extraction_report_error),unreconciled_error:identity(i.unreconciled_error),invalid_reason:identity(i.invalid_reason)}))});
+          if(!['review-join.v1','review-join.v2'].includes(obj.version) || !Array.isArray(obj.instances) ||
+              obj.version==='review-join.v1' && !validLegacyJoin(obj)) { report.gaps.push({path,reason:'join evidence invalid'}); continue; }
+          const instances=obj.instances.map(i=>obj.version==='review-join.v1' ? {
+            reviewer_id:identity(i.reviewer_id),provider:identity(i.provider),attempt:identity(i.attempt_id),reconciliation:identity(i.outcome)
+          } : joinInstance(i));
+          report.joins.push({path,time:timestamp(obj.time),decision:identity(obj.decision),expected:number(obj.expected_count),received:number(obj.received_count),instances});
         } else if(reconciliationFile) {
           const match=/^providers\/(codex|claude|antigravity|grok|muse)\/review\/([a-z0-9]{16})\/evidence\/reconciliation-failures\/([0-2])-([a-zA-Z0-9-]{1,128})\.json$/.exec(canonicalPath);
           if(!match || !runIdentity || !reconciliationFailureSchemas.includes(obj.schema_version) || obj.run_id!==runIdentity || obj.provider!==match[1] || obj.provider_attempt_id!==match[2] || obj.launch_attempt!==Number(match[3]) || obj.correlation_id!==match[4] || obj.path!==canonicalPath) {
@@ -647,10 +691,33 @@ export function inspectRun(directory) {
         } else if(entry.name==='task.json') {
           report.tasks.push(taskTiming(path,obj));
         }
-      } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity',...Object.values(codexUsageErrors),...Object.values(codexUsageErrors).map(value=>value.replace('Codex','Muse'))].includes(error.message) ? error.message : inspectionFailure(error)});}
+      } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity','Invalid join results',...Object.values(codexUsageErrors),...Object.values(codexUsageErrors).map(value=>value.replace('Codex','Muse'))].includes(error.message) ? error.message : inspectionFailure(error)});}
     }
   }
   visit(root, 0);
+  if(descriptions.length) {
+    descriptions.sort((a,b)=>(a.attempt??-1)-(b.attempt??-1));
+    const {description:first}=descriptions[0];
+    const observation=({path,...fields})=>JSON.stringify(fields);
+    if(descriptions.slice(1).some(d=>observation(d.description)!==observation(first))) {
+      for(const {description} of descriptions) report.gaps.push({path:description.path,reason:'conflicting descriptions'});
+    } else {
+      report.review_description=first;
+    }
+  }
+  report.execution_ends.sort((a,b)=>a.generation-b.generation || a.attempt-b.attempt);
+  const recordedJoins=new Map(), missingJoins=new Map(), workflowCuts=new Map();
+  for(const end of report.execution_ends) {
+    const prior=workflowCuts.get(end.execution_arn);
+    if(!prior || end.history.length>=prior.history.length) workflowCuts.set(end.execution_arn,end);
+    for(const event of end.history) {
+      const key=end.execution_arn+':'+event.id;
+      if(event.unavailable?.join_results) missingJoins.set(key,{path:end.path,reason:'join results '+event.unavailable.join_results});
+      if(event.join_results) recordedJoins.set(key,{path:end.path,...event.join_results,time:event.time});
+    }
+  }
+  for(const [key,gap] of missingJoins) if(!recordedJoins.has(key)) report.gaps.push(gap);
+  report.joins.push(...recordedJoins.values());
   projectPublish(report,published,seenPublish,rejectedLegacy);
   // Stop evidence is keyed by task ARN at the bucket root.
   if(pathRun && !lstatSync(dirname(root)).isSymbolicLink()) {
@@ -670,11 +737,11 @@ export function inspectRun(directory) {
   for(const review of report.attempts.filter(a=>a.stage==='review' && a.run && a.outcome==='success')) {
     if(!report.attempts.some(e=>e.stage==='extraction' && e.run===review.run && e.reviewer_id===review.reviewer_id && e.attempt===review.attempt)) report.gaps.push({path:review.path,reason:'extraction record missing for successful native review'});
   }
-  if(workflow) {
+  function workflowTiming(path, events) {
     const byId=new Map(), tasks=new Map();
-    for(const e of workflow.events) if(Number.isInteger(e?.id)) byId.set(e.id,e);
+    for(const e of events) if(Number.isInteger(e?.id)) byId.set(e.id,e);
     const ended={TaskSucceeded:'success',TaskFailed:'failed',TaskStartFailed:'failed',TaskSubmitFailed:'failed',TaskTimedOut:'timed_out'};
-    for(const e of workflow.events) {
+    for(const e of events) {
       if(e?.type==='TaskStateEntered') { tasks.set(e.id,{state:identity(e.state),reviewer_id:identity(e.reviewer),entered:timestamp(e.time)}); continue; }
       if(e?.type!=='TaskScheduled' && e?.type!=='TaskStarted' && !ended[e?.type]) continue;
       let parent=byId.get(e.previous);
@@ -686,11 +753,20 @@ export function inspectRun(directory) {
       else { task.completed=timestamp(e.time); task.outcome=ended[e.type]; }
     }
     const between=(a,b)=>a && b && Number.isFinite(Date.parse(a)) && Number.isFinite(Date.parse(b)) ? Date.parse(b)-Date.parse(a) : undefined;
-    report.workflow={path:workflow.path,tasks:[...tasks.values()].map(t=>({...t,scheduled_to_started_ms:between(t.scheduled,t.started),started_to_completed_ms:between(t.started,t.completed)}))};
+    return {path,tasks:[...tasks.values()].map(t=>({...t,scheduled_to_started_ms:between(t.scheduled,t.started),started_to_completed_ms:between(t.started,t.completed)}))};
+  }
+  if(legacyWorkflow) report.workflow=workflowTiming(legacyWorkflow.path,legacyWorkflow.events);
+  if(workflowCuts.size) {
+    report.workflows=[...workflowCuts.values()].map(end=>({
+      execution_arn:end.execution_arn,generation:end.generation,attempt:end.attempt,...workflowTiming(end.path,end.history)
+    }));
+    // Keep the original workflow view for existing consumers. Legacy
+    // snapshots lack an execution identity and cannot join the per-ARN list.
+    const original=report.workflows.find(w=>w.generation===0);
+    if(original && (original.tasks.length || !legacyWorkflow)) report.workflow={path:original.path,tasks:original.tasks};
   }
   if(!report.head) report.gaps.push({path:'run-manifest.json',reason:'No verified preparation snapshot in downloaded evidence'});
   report.stages.sort((a,b)=>(a.time??'').localeCompare(b.time??''));
-  report.execution_ends.sort((a,b)=>a.generation-b.generation || a.attempt-b.attempt);
   report.calls.sort((a,b)=>(a.started??'').localeCompare(b.started??''));
   // Wall-clock envelopes, not sums of nested/parallel spans. Native vendor
   // internals remain unknown; these intervals identify where to inspect next.

@@ -133,6 +133,8 @@ type execution struct {
 	inputSources                    []string
 	raw                             map[string]json.RawMessage
 	ends                            []endRecord
+	gateEvent                       recorder.ExecutionHistoryEvent
+	gateJoinKey                     string
 	endReason                       string
 	segmentGaps                     map[int32]string
 	rejectedEnds                    bool
@@ -501,42 +503,81 @@ func endName(arn, run string, g int64) bool {
 	return name == run || legacy && strings.HasPrefix(hash, run) && artifacts.ValidSHA256(hash)
 }
 
+func (p *projection) readDescription(body []byte) (*reviewrecord.Description, string) {
+	if reason := version(body, "schema_version", reviewrecord.DescriptionVersion); reason != "" {
+		return nil, reason
+	}
+	d, err := reviewrecord.DecodeDescription(body)
+	if err != nil {
+		return nil, invalid
+	}
+	if p.manifestReason != "" {
+		return nil, p.manifestReason
+	}
+	if reason := p.checkLink(p.key(d.RunManifest.Path), d.RunManifest.SizeBytes, d.RunManifest.SHA256); reason != "" {
+		return nil, reason
+	}
+	return d, ""
+}
+
 func (p *projection) describe() {
-	r := p.review
-	key := p.key(reviewrecord.DescriptionPath)
+	const columns = "title author_id author_login head_ref base_ref pr_metadata_source pr_metadata_observed_at"
+	r, x := p.review, p.generations[0]
+	legacyKey := p.key(reviewrecord.DescriptionPath)
+	key := legacyKey
 	body, reason := p.record(key, reviewrecord.MaxDescriptionBytes)
-	if reason == missing && (p.admissionOnly || p.generations[0].usesLegacyEvidence() || p.generations[0].machine == "FixtureMachine") {
-		r.mark(layout, "title author_id author_login head_ref base_ref pr_metadata_source pr_metadata_observed_at")
-		p.layoutSources(r, p.generations[0])
-		return
-	}
+	var selected *reviewrecord.Description
 	if reason == "" {
-		reason = version(body, "schema_version", reviewrecord.DescriptionVersion)
+		selected, reason = p.readDescription(body)
 	}
-	if reason == "" {
-		d, err := reviewrecord.DecodeDescription(body)
-		switch {
-		case err != nil:
-			reason = invalid
-		case p.manifestReason != "":
-			reason = p.manifestReason
-		default:
-			reason = p.checkLink(p.key(d.RunManifest.Path), d.RunManifest.SizeBytes, d.RunManifest.SHA256)
-			if reason == "" {
-				fact(r, "title", d.Title, d.Unavailable["title"])
-				fact(r, "author_id", d.AuthorID, d.Unavailable["author_id"])
-				fact(r, "author_login", d.AuthorLogin, d.Unavailable["author_login"])
-				fact(r, "head_ref", d.HeadRef, d.Unavailable["head_ref"])
-				fact(r, "base_ref", d.BaseRef, d.Unavailable["base_ref"])
-				r.set("pr_metadata_source", d.Source)
-				r.set("pr_metadata_observed_at", d.ObservedAt)
-				p.sourceFor(r, key, p.key(d.RunManifest.Path))
+	if reason != "" && (reason != missing || body != nil) {
+		p.issue(key, reason)
+	}
+
+	for _, end := range x.ends {
+		if len(end.record.Description) == 0 {
+			continue
+		}
+		d, why := p.readDescription(end.record.Description)
+		if why != "" {
+			p.issue(end.key, why)
+			if selected == nil {
+				key, reason = end.key, why
+			}
+			continue
+		}
+		if selected != nil {
+			if !reflect.DeepEqual(selected, d) {
+				p.issue(key, ambiguous)
+				p.issue(end.key, ambiguous)
+				r.mark(ambiguous, columns)
 				return
 			}
+			continue // A late delivery can repeat the same Prepare observation.
 		}
+		key, selected, reason = end.key, d, ""
 	}
-	p.issue(key, reason)
-	r.mark(reason, "title author_id author_login head_ref base_ref pr_metadata_source pr_metadata_observed_at")
+	if selected == nil {
+		if reason == missing && (p.admissionOnly || x.usesLegacyEvidence() || x.machine == "FixtureMachine") {
+			r.mark(layout, columns)
+			p.layoutSources(r, x)
+			return
+		}
+		if key == legacyKey && reason == missing && body == nil {
+			p.issue(key, reason)
+		}
+		r.mark(reason, columns)
+		return
+	}
+	d := selected
+	fact(r, "title", d.Title, d.Unavailable["title"])
+	fact(r, "author_id", d.AuthorID, d.Unavailable["author_id"])
+	fact(r, "author_login", d.AuthorLogin, d.Unavailable["author_login"])
+	fact(r, "head_ref", d.HeadRef, d.Unavailable["head_ref"])
+	fact(r, "base_ref", d.BaseRef, d.Unavailable["base_ref"])
+	r.set("pr_metadata_source", d.Source)
+	r.set("pr_metadata_observed_at", d.ObservedAt)
+	p.sourceFor(r, key, p.key(d.RunManifest.Path))
 }
 
 func (p *projection) projectReview() {
@@ -669,6 +710,7 @@ func (p *projection) projectExecution(g int64, x *execution) {
 	if len(x.ends) == 0 && x.preRecorder {
 		p.projectLegacyExecution(g, x, r)
 	}
+	p.projectJoin(x, r)
 	if g == 0 {
 		p.projectAdmissionOutcome(r)
 	}

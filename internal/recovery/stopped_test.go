@@ -2,9 +2,10 @@ package recovery
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,6 +16,8 @@ import (
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 const retainedTask = "arn:aws:ecs:us-east-1:123456789012:task/cluster/retained"
@@ -282,7 +285,7 @@ func TestStoppedCharacterization(t *testing.T) {
 }
 
 func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing.T) {
-	for _, kind := range []string{"trusted stopped", "trusted v2 report", "v2 task failed to start", "v2 without stop time", "v2 without stop code", "unknown version", "contradictory v2", "null v2 fact", "unknown v2 field", "duplicate v2 field", "missed event", "wrong group", "active inventory"} {
+	for _, kind := range []string{"full report", "full report without code", "full report without code and legacy", "full report with unknown code", "full report with unknown code and legacy", "invalid full report", "invalid full and valid legacy", "full report and legacy", "pending recorder with live stop", "trusted stopped", "trusted v2 report", "v2 task failed to start", "v2 without stop time", "v2 without stop code", "unknown version", "contradictory v2", "null v2 fact", "unknown v2 field", "duplicate v2 field", "missed event", "wrong group", "active inventory"} {
 		t.Run(kind, func(t *testing.T) {
 			ex, tasks := stoppedServices()
 			ex.pages[""].out.Events[1] = succeeded(`{"task_arn":"`+retainedTask+`","stage":"review","committed_result_sha256":"small-callback-payload"}`, false)
@@ -294,10 +297,44 @@ func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing
 			if kind == "wrong group" {
 				group = "other-execution"
 			}
-			switch kind {
-			case "trusted stopped", "wrong group", "active inventory":
-				if err := taskproof.Write(context.Background(), store, "mar-dev-bucket", taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: "cluster", Task: retainedTask, Group: group, Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/native:1", StoppedAt: time.Now().Add(-4 * time.Hour), StopCode: "EssentialContainerExited"}); err != nil {
+			if kind == "trusted stopped" || kind == "wrong group" || kind == "active inventory" || kind == "invalid full and valid legacy" || kind == "full report and legacy" ||
+				kind == "full report without code and legacy" || kind == "full report with unknown code and legacy" {
+				receipt := taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: "cluster", Task: retainedTask, Group: group,
+					Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/native:1", StoppedAt: time.Now().Add(-4 * time.Hour), StopCode: "EssentialContainerExited"}
+				body, err := json.Marshal(receipt)
+				if err != nil {
 					t.Fatal(err)
+				}
+				store.objects[taskproof.Key(retainedTask)] = body
+			}
+			switch kind {
+			case "full report", "full report without code", "full report without code and legacy", "full report with unknown code", "full report with unknown code and legacy", "invalid full report", "invalid full and valid legacy", "full report and legacy":
+				report := taskproof.StopReport{SchemaVersion: taskproof.StopReportSchema, Cluster: "cluster", Task: retainedTask, Group: group,
+					Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/native:1", StoppedAt: time.Now().Add(-4 * time.Hour),
+					StopCode: aws.String("EssentialContainerExited"), Unavailable: map[string]string{
+						"exit_code": "not_reported", "stopped_reason": "not_reported", "container_reason": "not_reported",
+						"created_at": "not_reported", "pull_started_at": "not_reported", "pull_stopped_at": "not_reported",
+						"started_at": "not_reported", "stopping_at": "not_reported",
+					}}
+				if kind == "full report without code" || kind == "full report without code and legacy" {
+					report.StopCode = nil
+					report.Unavailable["stop_code"] = "not_reported"
+				}
+				if kind == "full report with unknown code" || kind == "full report with unknown code and legacy" {
+					report.StopCode = aws.String("FutureStopCode")
+				}
+				if kind == "invalid full report" || kind == "invalid full and valid legacy" {
+					report.Group = "another-execution"
+				}
+				body, err := json.Marshal(report)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.objects[taskproof.ReportKey(retainedTask)] = body
+			case "trusted stopped", "wrong group", "active inventory":
+			case "pending recorder with live stop":
+				tasks.describe = func(*ecs.DescribeTasksInput) (*ecs.DescribeTasksOutput, error) {
+					return &ecs.DescribeTasksOutput{Tasks: []et.Task{{TaskArn: aws.String(retainedTask), LastStatus: aws.String("STOPPED")}}}, nil
 				}
 			case "missed event":
 			default:
@@ -335,9 +372,72 @@ func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing
 				inventory(tasks, taskRequest("RUNNING", requestEnv("MAR_CLOUD_REQUEST", `{"run_id":"`+runID+`"}`)))
 			}
 			err := Stopped(context.Background(), ex, tasks, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: "mar-dev-bucket"})
-			wantStopped := kind == "trusted stopped" || kind == "trusted v2 report" || kind == "v2 task failed to start"
+			wantStopped := kind == "full report" || kind == "full report without code and legacy" || kind == "full report with unknown code and legacy" || kind == "full report and legacy" || kind == "pending recorder with live stop" || kind == "trusted stopped" || kind == "trusted v2 report" || kind == "v2 task failed to start"
 			if (err == nil) != wantStopped {
 				t.Fatalf("recovery error=%v", err)
+			}
+			if !wantStopped && kind != "active inventory" && !strings.Contains(err.Error(), "retained STOPPED evidence unavailable") {
+				t.Fatalf("explicit stop refusal missing: %v", err)
+			}
+		})
+	}
+}
+
+type stopProofServiceFailure struct {
+	*memory
+	err      error
+	failRead bool
+	calls    []string
+}
+
+func (s *stopProofServiceFailure) ExactObjectExists(ctx context.Context, bucket, key string) (bool, error) {
+	s.calls = append(s.calls, "probe "+key)
+	if key == taskproof.ReportKey(retainedTask) {
+		if s.failRead {
+			return true, nil
+		}
+		return false, s.err
+	}
+	return s.memory.ExactObjectExists(ctx, bucket, key)
+}
+
+func (s *stopProofServiceFailure) GetExact(ctx context.Context, bucket, key string, w io.Writer, max int64) (int64, string, error) {
+	s.calls = append(s.calls, "read "+key)
+	if key == taskproof.ReportKey(retainedTask) {
+		return 0, "", s.err
+	}
+	return s.memory.GetExact(ctx, bucket, key, w, max)
+}
+
+func TestStoppedRefusesFullReportServiceFailureDespiteLegacyReceipt(t *testing.T) {
+	fullKey := taskproof.ReportKey(retainedTask)
+	for _, tc := range []struct {
+		name     string
+		failRead bool
+		calls    []string
+	}{
+		{name: "probe", calls: []string{"probe " + fullKey}},
+		{name: "read after successful probe", failRead: true, calls: []string{"probe " + fullKey, "read " + fullKey}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex, tasks := stoppedServices()
+			ex.pages[""].out.Events[1] = succeeded(`{"task_arn":"`+retainedTask+`","stage":"review","committed_result_sha256":"small-callback-payload"}`, false)
+			tasks.describe = func(*ecs.DescribeTasksInput) (*ecs.DescribeTasksOutput, error) {
+				return &ecs.DescribeTasksOutput{Failures: []et.Failure{{Arn: aws.String(retainedTask), Reason: aws.String("MISSING")}}}, nil
+			}
+			receipt := taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: "cluster", Task: retainedTask, Group: originalARN,
+				Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/native:1", StoppedAt: time.Now().Add(-4 * time.Hour),
+				StopCode: "EssentialContainerExited"}
+			store := &stopProofServiceFailure{
+				memory: &memory{objects: map[string][]byte{taskproof.Key(retainedTask): encoded(receipt)}},
+				err:    &smithy.GenericAPIError{Code: "SlowDown"}, failRead: tc.failRead,
+			}
+			err := Stopped(t.Context(), ex, tasks, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: "mar-dev-bucket"})
+			if !errors.Is(err, store.err) || !strings.Contains(err.Error(), "retained STOPPED evidence unavailable") {
+				t.Fatalf("wanted explicit refusal with the service failure, got %v", err)
+			}
+			if !reflect.DeepEqual(store.calls, tc.calls) {
+				t.Fatalf("proof requests = %v, want %v", store.calls, tc.calls)
 			}
 		})
 	}

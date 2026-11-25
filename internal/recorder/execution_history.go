@@ -15,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
 // ExecutionHistory holds what an end record needs from one execution's
@@ -25,8 +26,9 @@ type ExecutionHistory struct {
 	// cluster is the review cluster a callback's task must belong to.
 	cluster string
 	// descriptions holds screened Lambda response candidates for attribution
-	// after the end record has been saved.
+	// before the end record is saved.
 	descriptions map[int64]descriptionCandidate
+	providers    []cloudstage.ProviderWork
 	// status and stopMillis name the event's own terminal event.
 	status     types.ExecutionStatus
 	stopMillis int64
@@ -89,7 +91,9 @@ func (h *ExecutionHistory) Add(page *sfn.GetExecutionHistoryOutput) error {
 			h.lastStop = max(h.lastStop, e.Timestamp.UnixMilli())
 		}
 		h.succeeded = h.succeeded || e.Type == types.HistoryEventTypeExecutionSucceeded
-		if facts, ok := h.eventFacts(e); ok {
+		facts, ok := h.eventFacts(e)
+		facts.join, facts.joinReason = h.observeJoin(e)
+		if ok || facts.join != nil || facts.joinReason != "" {
 			if h.facts == nil {
 				h.facts = map[int64]eventFacts{}
 			}
@@ -133,6 +137,8 @@ func (h *ExecutionHistory) Add(page *sfn.GetExecutionHistoryOutput) error {
 // failure's screened error name, or an ECS callback's result binding. A
 // reason names a fact the event should have had but that cannot be kept.
 type eventFacts struct {
+	join                            *reviewrecord.JoinResults
+	joinReason                      string
 	err, errReason                  string
 	callback                        bool
 	task, result, run, resultReason string
@@ -266,6 +272,13 @@ func (h *ExecutionHistory) eventFacts(e types.HistoryEvent) (eventFacts, bool) {
 // apply puts the event's facts on its stored row. A callback naming another
 // run is not this record's binding and is stored as invalid.
 func (f eventFacts) apply(row *ExecutionHistoryEvent, run string) {
+	row.Join = f.join
+	if f.joinReason != "" {
+		if row.Unavailable == nil {
+			row.Unavailable = make(map[string]string)
+		}
+		row.Unavailable["join_results"] = f.joinReason
+	}
 	reason := ""
 	switch {
 	case f.err != "":
@@ -732,4 +745,39 @@ func stageName(name string) string {
 	default:
 		return ""
 	}
+}
+
+// The gate report state receives the exact Map result independently of whether
+// the SQS callback is sent or the status worker can finish.
+func (h *ExecutionHistory) observeJoin(event types.HistoryEvent) (*reviewrecord.JoinResults, string) {
+	detail := event.StateEnteredEventDetails
+	if event.Type != types.HistoryEventTypeTaskStateEntered || detail == nil || reviewrecord.JoinDecision(aws.ToString(detail.Name)) == "" {
+		return nil, ""
+	}
+	if detail.InputDetails != nil && detail.InputDetails.Truncated {
+		return nil, "execution_data_truncated"
+	}
+	if detail.Input == nil || len(h.providers) == 0 {
+		return nil, "not_reported"
+	}
+	var input struct {
+		Results json.RawMessage `json:"provider_results"`
+	}
+	var results []json.RawMessage
+	if json.Unmarshal([]byte(*detail.Input), &input) != nil || json.Unmarshal(input.Results, &results) != nil || results == nil {
+		return nil, "invalid"
+	}
+	join := &reviewrecord.JoinResults{Received: len(results), Instances: make([]reviewrecord.JoinInstance, len(h.providers))}
+	for n, work := range h.providers {
+		instance := reviewrecord.JoinInstance{ReviewerID: work.ReviewerKey(), Provider: work.Provider, AttemptID: work.ProviderAttemptID,
+			Reconciliation: "missing", Normalization: "missing"}
+		if n < len(results) {
+			instance.Observe(results[n])
+		}
+		join.Instances[n] = instance
+	}
+	if !join.Valid() {
+		return nil, "invalid"
+	}
+	return join, ""
 }

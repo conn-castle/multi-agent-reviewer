@@ -40,7 +40,8 @@ it must contain `runs/`. The loader only reads the mirror, which must not
 change during a load, and refuses symlinks, including in the path of
 `--source-dir`. It indexes stored evidence in its own `mar_index` schema with
 file provenance, reading the record formats of past releases as well as the
-current ones.
+current ones. `mar_index.executions.gate_join` includes the verdict, expected
+and received counts, and ordered branch results when available.
 
 A fact the loader cannot supply is blank with a reason: the producer's own, or
 `missing_object`, `invalid_record`, `hash_mismatch`, `unknown_version`,
@@ -447,9 +448,10 @@ Canonical timing and capture sources are
 [telemetry](../internal/telemetry/), [process diagnostics](../internal/reviewer/process_diagnostics.go),
 and the [collector](../scripts/review-diagnostics.mjs).
 
-Look under the stage attempt's timing prefix or the report invocation's timing
-prefix for numbered JSON events. A sibling `task.json`, when present, identifies
-the ECS task. Order events by their `time` field. At Error,
+Look under the stage attempt's timing prefix for numbered JSON events. Status
+worker timing appears as `stage_timing` logs at Debug. Older reviews may still
+have numbered events under `status/timing/`. A sibling `task.json`, when
+present, identifies the ECS task. Order events by their `time` field. At Error,
 `stage_timing_storage_failed` names the first failed write's operation, cause,
 prefix and sequence. Sequence 3 corresponds to `<prefix>/0003.json`. A write may
 have reached S3 before losing its acknowledgement. The reason
@@ -1051,11 +1053,11 @@ cluster:
 | Provider model catalog                                                    |     5 | Model catalog workflow                                      |
 | Lifecycle SQL                                                             |     1 | Application stack during provisioning, including updates    |
 
-For review, normalization and consolidation, the writer first stores or verifies
-the immutable STOPPED receipt. The other families write the log line only and
-include the configured `task_definition_family`. For a task without a review
-run, use the family and `task_arn` to identify it. The line also carries the
-writer component, timestamp, level, `lambda_request_id`, screened `stop_code`
+The observer logs independently of the durable stop report. For preparation,
+publication and other stop-only task families, the line includes the
+configured `task_definition_family`. For a task without a review run, use
+the family and `task_arn` to identify it. The line also carries the
+observer component, timestamp, level, `lambda_request_id`, screened `stop_code`
 and numeric `exit_code` when available. Review identifiers, raw groups,
 overrides and AWS's original reason text are omitted. Use `task_arn` to join
 the line to container logs and to `target_task_arn` on a stop request.
@@ -1082,10 +1084,10 @@ caused by a workflow time limit has not been observed.
 event establishes that cause. An external stop with no recognized reason
 carries the stop code alone for its cause. An ordinary exit, a generic exit code
 of 137 or a failure before the workload starts produces no kill line. Use the
-container and workflow evidence in those cases. A delivery failure can leave a
-native STOPPED receipt without a corresponding line.
+container and workflow evidence in those cases. A delivery failure can leave
+a stop report without a corresponding log line.
 
-Select the container, STOPPED writer, and relevant lifecycle log groups in
+Select the container, STOPPED observer and relevant lifecycle log groups in
 CloudWatch Logs Insights. Where heartbeat logging is available, the first
 heartbeat in this descending timeline is the last one received for the task.
 
@@ -1100,15 +1102,13 @@ fields @timestamp, component, msg, level, task_arn, target_task_arn, reason,
 
 ### Retained ECS stop reports
 
-Resume uses `ecs-stopped/<sha256-of-task-arn>.json` as durable stop proof when
-Step Functions history lacks stop evidence and ECS no longer retains the task.
-The trusted EventBridge writer stores `version:"ecs-stopped.v1"` with the
-cluster ARN, task ARN, group, task definition ARN, stop time and stop code.
-Resume still checks workflow termination and the active task inventory.
-
-The reader also accepts `schema_version:"ecs-stopped.v2"` at the same key; no
-release writes it. An unsupported, unreadable or mismatched report cannot
-confirm a stop. Resume can still use independent trusted stop proof.
+Resume uses `ecs-stop-reports/<sha256(task ARN)>.json` with a valid stop code
+as durable stop proof. If the full report is absent or otherwise verifies but
+lacks a valid stop code, Resume can use an existing `ecs-stopped/` receipt
+with `version:"ecs-stopped.v1"` or `schema_version:"ecs-stopped.v2"`. The
+recorder is the sole stop-proof writer for new tasks. History or live ECS
+can still supply independent proof. Resume checks successful workflow
+termination and the active task inventory for every attempt.
 
 ## Fargate CPU and memory usage
 
@@ -1162,8 +1162,8 @@ when the new rules receive events, including events for already running work.
 Queue bodies can contain execution inputs, outputs and ECS overrides. The
 recorder never logs or stores a queue body as evidence.
 
-It writes three kinds of record. Each is created once, and the first valid
-body wins:
+The recorder creates each of its two record types once per key. The first
+valid body wins.
 
 - `ecs-stop-reports/<sha256(task ARN)>.json` (`ecs-stop-report.v1`) for each
   stopped task of a review workflow: the task's identity, stop code, host
@@ -1176,12 +1176,23 @@ body wins:
   times, and ECS launch identities. A redriven execution keeps one record per
   terminal attempt. A history event keeps a failure's error name when it
   passes screening, and the task ARN and committed result digest of an ECS
-  success reported through the completion broker. A history event's `Cause`
-  is never stored.
-- `runs/<run-id>/review-description.json` (`review-description.v1`) for a
-  review prepared by Lambda: the pull request's title, author, head and base
-  refs and repositories as GitHub reported them when preparation read them,
-  which can be later than the commits the run reviewed.
+  success reported through the completion broker. The gate report state
+  carries screened join results, including callback failures and branch
+  attribution. The state name identifies the verdict. Raw history payloads and
+  event causes are omitted.
+- The first saved generation-zero end record that saw a verified Lambda
+  Prepare result carries `review_description`. The screened
+  `review-description.v1` observation is bound to the run manifest and
+  captures the pull request's title, author, head and base refs and
+  repositories as GitHub reported them to Prepare. A later redrive can
+  recover the observation when no earlier cut saved it. Readers collapse
+  repeated identical observations across retained files.
+
+The index and diagnostics collector also read the earlier
+`review-description.json`, `status/history/` and `status/join/` records. The
+collector reports the longest cut per execution in `workflows`, with one row
+per execution ARN and generation. `workflow` shows the original execution
+when available, or the longest anonymous legacy history snapshot.
 
 A fact a record cannot state is named in its `unavailable` member with a
 reason.
@@ -1258,9 +1269,8 @@ immutable writes handle.
 [SQS SendMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html) ·
 [SQS DeleteMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_DeleteMessage.html)
 
-The older release uses its original evidence paths, including the
-`ecs-stopped/` receipts that Resume uses. Offline diagnostics reads both
-recorder records and the original receipts.
+Offline diagnostics reads both full stop reports and the original
+`ecs-stopped/` receipts.
 
 ### Recorder cost
 

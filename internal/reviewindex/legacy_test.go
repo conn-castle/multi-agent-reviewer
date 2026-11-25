@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewindex"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 func TestPreRecorderLayoutProof(t *testing.T) {
@@ -406,9 +407,9 @@ func TestPreRecorderAdmissionAndEarlyRedrive(t *testing.T) {
 		t.Fatalf("open runs: %+v", report.Open)
 	}
 	hasIssue(t, report, initial, "missing_object")
-	hasIssue(t, report, recorder.ReportKey(early), "missing_object")
+	hasIssue(t, report, taskproof.ReportKey(early), "missing_object")
 	get(t, c, true, `SELECT open AND pending_keys ? $2::text AND pending_keys ? $3::text
-		FROM mar_index.load_state WHERE run_id=$1`, j.RunID, initial, recorder.ReportKey(early))
+		FROM mar_index.load_state WHERE run_id=$1`, j.RunID, initial, taskproof.ReportKey(early))
 	for _, issue := range report.Issues {
 		if strings.HasPrefix(issue.Key, "runs/"+i.RunID+"/status/history") {
 			t.Fatalf("a review rejected at admission reported a history issue: %+v", issue)
@@ -547,7 +548,7 @@ func TestPreRecorderAttemptsAndLateEnd(t *testing.T) {
 		put(t, s, descriptionKey, description)
 	})
 	t.Run("missing-full-stop-with-end", func(t *testing.T) {
-		stopKey := recorder.ReportKey(taskARN(10))
+		stopKey := taskproof.ReportKey(taskARN(10))
 		if err := os.Remove(s.path(stopKey)); err != nil {
 			t.Fatal(err)
 		}
@@ -704,11 +705,11 @@ func TestPreRecorderLaunchDisagreesWithJoin(t *testing.T) {
 	task := taskARN(63)
 	putFailedNormalization(t, s, i.RunID, launch.arn(), task)
 	// A probed report would be read and rejected.
-	put(t, s, recorder.ReportKey(task), []byte("{"))
+	put(t, s, taskproof.ReportKey(task), []byte("{"))
 	report := runLoad(t, url, s, false)
 	hasIssue(t, report, runKey(i.RunID, launchRel), "invalid_record")
 	hasIssue(t, report, runKey(i.RunID, manifests.NormalizationPath("codex", historicalNormID, manifests.NormalizationLaunchEvidenceName)), "invalid_record")
-	if len(report.Open) != 0 || slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == recorder.ReportKey(task) }) {
+	if len(report.Open) != 0 || slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == taskproof.ReportKey(task) }) {
 		t.Fatalf("launch for another execution was probed: %+v", report)
 	}
 	get(t, c, join.arn(), `SELECT execution_arn FROM mar_index.executions WHERE run_id=$1`, i.RunID)
@@ -818,7 +819,7 @@ func TestPreRecorderConflictingJoinsBindNoLaunch(t *testing.T) {
 	task := taskARN(64)
 	putFailedNormalization(t, s, i.RunID, launch.arn(), task)
 	// A probed report would be read and rejected.
-	put(t, s, recorder.ReportKey(task), []byte("{"))
+	put(t, s, taskproof.ReportKey(task), []byte("{"))
 	report := runLoad(t, url, s, false)
 	if !slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool {
 		return (i.Key == first || i.Key == second) && i.Reason == "ambiguous_attempt"
@@ -826,7 +827,7 @@ func TestPreRecorderConflictingJoinsBindNoLaunch(t *testing.T) {
 		t.Fatalf("join conflict was not reported: %+v", report.Issues)
 	}
 	hasIssue(t, report, runKey(i.RunID, manifests.NormalizationPath("codex", historicalNormID, manifests.NormalizationLaunchEvidenceName)), "invalid_record")
-	if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == recorder.ReportKey(task) }) {
+	if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == taskproof.ReportKey(task) }) {
 		t.Fatalf("a launch bound despite conflicting joins: %+v", report.Issues)
 	}
 	get(t, c, true, `SELECT execution_arn IS NULL FROM mar_index.executions WHERE run_id=$1`, i.RunID)
@@ -854,11 +855,11 @@ func TestPreRecorderUnverifiedJoinBindsNoLaunch(t *testing.T) {
 			task := taskARN(65 + n)
 			putFailedNormalization(t, s, i.RunID, launch.arn(), task)
 			// A probed report would be read and rejected.
-			put(t, s, recorder.ReportKey(task), []byte("{"))
+			put(t, s, taskproof.ReportKey(task), []byte("{"))
 			report := runLoad(t, url, s, false)
 			hasIssue(t, report, join, "invalid_record")
 			hasIssue(t, report, runKey(i.RunID, manifests.NormalizationPath("codex", historicalNormID, manifests.NormalizationLaunchEvidenceName)), "invalid_record")
-			if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == recorder.ReportKey(task) }) {
+			if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == taskproof.ReportKey(task) }) {
 				t.Fatalf("a launch bound despite an unverified join: %+v", report.Issues)
 			}
 			get(t, c, true, `SELECT execution_arn IS NULL FROM mar_index.executions WHERE run_id=$1`, i.RunID)
@@ -916,4 +917,65 @@ func TestV1RunWithEndRecordExpectsInput(t *testing.T) {
 	report := runLoad(t, url, s, false)
 	hasIssue(t, report, runKey(i.RunID, cloudstage.StoredInputPath), "missing_object")
 	get(t, c, "missing_object", `SELECT unavailable->>'deployment_sha256' FROM mar_index.executions WHERE run_id=$1`, i.RunID)
+}
+
+func TestLegacyJoinV1ProjectsReconciliationWithoutExtraction(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := historicalInput("v1-join")
+	historicalPut(t, s, i.RunID, cloudstage.StoredInputPath, i)
+	w := workflow{machine: "ReviewMachine", run: i.RunID}
+	key := putLegacyJoin(t, s, i.RunID, "v1-outcome", "v1", w.arn(), testBucket)
+	join := stored[wire](t, s, key)
+	join["decision"] = "blocked"
+	join["instances"].([]any)[0].(map[string]any)["outcome"] = "unreconciled"
+	replaceStored(t, s, key, join)
+	runLoad(t, url, s, false)
+	get(t, c, true, `SELECT gate_join->>'decision'='blocked'
+		AND gate_join->>'expected_count'='1' AND gate_join->>'received_count'='1'
+		AND gate_join#>>'{instances,0,reconciliation}'='unreconciled'
+		AND NOT ((gate_join#>'{instances,0}') ? 'extraction')
+		FROM mar_index.executions WHERE run_id=$1`, i.RunID)
+}
+
+func TestInvalidLegacyJoinKeepsExecutionBinding(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	for _, tc := range []struct {
+		name, version, outcome string
+		received               int
+		validAlternative       bool
+	}{
+		{name: "v2-negative-count", version: "v2", received: -1},
+		{name: "v1-negative-count", version: "v1", received: -1},
+		{name: "v1-inconsistent-outcome", version: "v1", received: 1, outcome: "missing"},
+		{name: "v2-with-earlier-valid-join", version: "v2", received: -1, validAlternative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := historicalInput(tc.name)
+			historicalPut(t, s, i.RunID, cloudstage.StoredInputPath, i)
+			w := workflow{machine: "ReviewMachine", run: i.RunID}
+			key := putLegacyJoin(t, s, i.RunID, "invalid-join", tc.version, w.arn(), testBucket)
+			join := stored[wire](t, s, key)
+			join["received_count"], join["time"] = tc.received, origin.Add(time.Second)
+			if tc.outcome != "" {
+				join["instances"].([]any)[0].(map[string]any)["outcome"] = tc.outcome
+			}
+			replaceStored(t, s, key, join)
+			if tc.validAlternative {
+				putLegacyJoin(t, s, i.RunID, "valid-join", tc.version, w.arn(), testBucket)
+			}
+
+			report := runLoad(t, url, s, false)
+			get(t, c, w.arn(), `SELECT execution_arn FROM mar_index.executions WHERE run_id=$1`, i.RunID)
+			if tc.validAlternative {
+				get(t, c, true, `SELECT gate_join->>'received_count'='1' AND NOT (unavailable ? 'gate_join')
+					FROM mar_index.executions WHERE run_id=$1`, i.RunID)
+			} else {
+				get(t, c, "invalid_record", `SELECT unavailable->>'gate_join' FROM mar_index.executions
+					WHERE run_id=$1 AND gate_join IS NULL`, i.RunID)
+			}
+			hasIssue(t, report, key, "invalid_record")
+		})
+	}
 }

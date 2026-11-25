@@ -16,9 +16,13 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
 type legacyExecution struct {
+	join          *joinProjection
+	joinTime      *time.Time
+	joinKey       string
 	historyReason string
 	historyKeys   []string
 	started       *time.Time
@@ -27,6 +31,8 @@ type legacyExecution struct {
 	arn           string
 	joinKeys      []string
 	joinConflict  bool
+	joinInvalid   bool
+	joinReached   bool
 	// joinBlocked means a join is stored for the generation but none
 	// verified and agreed, so no launch can be bound to an execution.
 	joinBlocked bool
@@ -274,11 +280,15 @@ func (p *projection) mergeLegacyHistory(x *execution) string {
 		}
 	}
 	machine, status := "", ""
+	joinReached := false
 	start := events[1].Time
 	var stop, boundary *time.Time
 	last := ids[len(ids)-1]
 	for _, id := range ids {
 		event := events[id]
+		if isGateEvent(string(event.Type), event.State) {
+			joinReached = true
+		}
 		if name, _ := machineState(event.State); name != "" {
 			if machine != "" && machine != name {
 				machine = invalid
@@ -319,7 +329,7 @@ func (p *projection) mergeLegacyHistory(x *execution) string {
 		x.machine, x.fixture = priorMachine, priorFixture
 		return p.historyIssue(invalid, "history machine conflicts with other execution evidence")
 	}
-	x.legacy.historyKeys = p.historyKeys
+	x.legacy.historyKeys, x.legacy.joinReached = p.historyKeys, joinReached
 	x.legacy.started, x.legacy.stopped, x.legacy.status = start, stop, status
 	return ""
 }
@@ -344,6 +354,7 @@ func (p *projection) readLegacyExecutions(generations []int64, attempts map[stri
 			wanted = append(wanted, x)
 		}
 	}
+	p.readLegacyJoins(generations)
 	if len(wanted) == 0 {
 		return
 	}
@@ -362,7 +373,6 @@ func (p *projection) readLegacyExecutions(generations []int64, attempts map[stri
 	for _, x := range wanted {
 		x.legacy.historyReason = reason
 	}
-	p.readLegacyJoins(generations)
 }
 
 type joinIdentity struct {
@@ -378,22 +388,44 @@ type joinIdentity struct {
 	Instances json.RawMessage `json:"instances"`
 }
 
-type joinInstance struct {
-	ReviewerID string `json:"reviewer_id"`
-	Provider   string `json:"provider"`
-	AttemptID  string `json:"attempt_id"`
+func (j joinIdentity) results() (reviewrecord.JoinResults, bool) {
+	result := reviewrecord.JoinResults{Received: j.Received}
+	if j.Version == "review-join.v2" {
+		if json.Unmarshal(j.Instances, &result.Instances) != nil {
+			return reviewrecord.JoinResults{}, false
+		}
+		return result, result.Valid()
+	}
+
+	var instances []struct {
+		ReviewerID string `json:"reviewer_id"`
+		Provider   string `json:"provider"`
+		AttemptID  string `json:"attempt_id"`
+		Outcome    string `json:"outcome"`
+	}
+	if json.Unmarshal(j.Instances, &instances) != nil || instances == nil {
+		return reviewrecord.JoinResults{}, false
+	}
+	result.Instances = make([]reviewrecord.JoinInstance, len(instances))
+	valid := j.Received >= 0
+	for i, instance := range instances {
+		result.Instances[i] = reviewrecord.JoinInstance{ReviewerID: instance.ReviewerID, Provider: instance.Provider,
+			AttemptID: instance.AttemptID, Reconciliation: instance.Outcome}
+		if i >= j.Received {
+			valid = valid && instance.Outcome == "missing"
+		} else {
+			valid = valid && (instance.Outcome == "recorded" || instance.Outcome == "unreconciled" || instance.Outcome == "invalid")
+		}
+	}
+	return result, valid
 }
 
 // joinRosterAgrees checks the attempts a join records. Every join writer
 // recorded one instance per selected provider of the input, in its order.
 // Without a stored input only the verified manifest roster can confirm them.
-func (p *projection) joinRosterAgrees(x *execution, raw json.RawMessage) bool {
-	var instances []joinInstance
-	if json.Unmarshal(raw, &instances) != nil {
-		return false
-	}
+func (p *projection) joinRosterAgrees(x *execution, instances []reviewrecord.JoinInstance) bool {
 	if x.input != nil {
-		return slices.EqualFunc(instances, x.input.Providers, func(i joinInstance, work cloudstage.ProviderWork) bool {
+		return slices.EqualFunc(instances, x.input.Providers, func(i reviewrecord.JoinInstance, work cloudstage.ProviderWork) bool {
 			return i.ReviewerID == work.ReviewerKey() && i.Provider == work.Provider && i.AttemptID == work.ProviderAttemptID
 		})
 	}
@@ -411,11 +443,25 @@ func (p *projection) joinRosterAgrees(x *execution, raw json.RawMessage) bool {
 	return true
 }
 
+// needsLegacyJoin also covers recorder releases whose end record retained
+// the gate path but left the branch verdicts in the status record.
+func (x *execution) needsLegacyJoin() bool {
+	if x.usesLegacyEvidence() {
+		return true
+	}
+	event := x.gateEvent
+	reason := event.Unavailable["join_results"]
+	return reviewrecord.JoinDecision(event.State) != "" && event.Join == nil && (reason == "" || reason == "not_reported")
+}
+
 // readLegacyJoins takes each legacy generation's execution ARN from its
 // verified, agreeing joins. A stored join that yields none blocks launch
 // binding for its generation; one that cannot be routed blocks every
 // legacy generation without an ARN.
 func (p *projection) readLegacyJoins(generations []int64) {
+	if !slices.ContainsFunc(generations, func(g int64) bool { return p.generations[g].needsLegacyJoin() }) {
+		return
+	}
 	stored, unrouted := map[int64]bool{}, false
 	for _, key := range p.joinKeys {
 		if !p.usableStatusRecord(key) {
@@ -445,7 +491,7 @@ func (p *projection) readLegacyJoins(generations []int64) {
 		}
 		g := generations[index]
 		x := p.generations[g]
-		if !x.usesLegacyEvidence() {
+		if !x.needsLegacyJoin() || !x.usesLegacyEvidence() && x.ends[len(x.ends)-1].record.ExecutionARN != join.Execution {
 			continue
 		}
 		stored[g] = true
@@ -453,7 +499,8 @@ func (p *projection) readLegacyJoins(generations []int64) {
 			p.issue(key, invalid)
 			continue
 		}
-		if !p.joinRosterAgrees(x, join.Instances) {
+		results, validResults := join.results()
+		if results.Instances == nil || !p.joinRosterAgrees(x, results.Instances) {
 			p.issue(key, invalid)
 			continue
 		}
@@ -465,6 +512,15 @@ func (p *projection) readLegacyJoins(generations []int64) {
 		}
 		l.arn = join.Execution
 		l.joinKeys = append(l.joinKeys, key)
+		if !validResults || join.Expected != len(results.Instances) || join.Time == nil ||
+			(join.Decision != "passed" && join.Decision != "blocked" && join.Decision != "invalid") {
+			p.issue(key, invalid)
+			l.joinInvalid = true
+			continue
+		}
+		if l.joinTime == nil || l.joinTime.Before(*join.Time) {
+			l.join, l.joinTime, l.joinKey = &joinProjection{join.Decision, join.Expected, results}, join.Time, key
+		}
 	}
 	for _, g := range generations {
 		if x := p.generations[g]; x.usesLegacyEvidence() {
@@ -496,4 +552,47 @@ func (p *projection) projectLegacyExecution(g int64, x *execution, r *row) {
 	fact(r, "stopped_at", l.stopped, stopReason)
 	p.sourceFor(r, l.historyKeys...)
 	p.timing(g, nil, "execution", "execution", l.started, l.stopped, nil, layout, stopReason, l.historyKeys[0], rowKeys(r)...)
+}
+
+type joinProjection struct {
+	Decision string `json:"decision"`
+	Expected int    `json:"expected_count"`
+	reviewrecord.JoinResults
+}
+
+func (p *projection) projectJoin(x *execution, r *row) {
+	event, key := x.gateEvent, x.gateJoinKey
+	if reason := event.Unavailable["join_results"]; reason != "" && reason != "not_reported" {
+		r.mark(reason, "gate_join")
+		return
+	}
+	if event.Join != nil {
+		if !p.joinRosterAgrees(x, event.Join.Instances) {
+			r.mark(invalid, "gate_join")
+			p.issue(key, invalid)
+			return
+		}
+		r.set("gate_join", joinProjection{reviewrecord.JoinDecision(event.State), len(event.Join.Instances), *event.Join})
+		p.sourceFor(r, key)
+		return
+	}
+	if l := x.legacy; l.join != nil && !l.joinConflict {
+		r.set("gate_join", l.join)
+		p.sourceFor(r, l.joinKey)
+		return
+	}
+	switch {
+	case x.legacy.joinInvalid && !x.legacy.joinConflict:
+		r.mark(invalid, "gate_join")
+	case event.ID != 0 || x.legacy.joinReached:
+		r.mark(missing, "gate_join")
+	case x.usesLegacyEvidence() && len(x.legacy.joinKeys) == 0 && !x.legacy.joinBlocked:
+		r.mark(layout, "gate_join")
+	case x.rejectedEnds && x.endReason != "":
+		r.mark(x.endReason, "gate_join")
+	case len(x.ends) != 0 && len(x.segmentGaps) == 0 && !x.rejectedEnds:
+		r.mark("not_applicable", "gate_join")
+	default:
+		r.mark(missing, "gate_join")
+	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -111,23 +112,11 @@ type TaskFailure struct {
 // Native reconciliation and normalization are separate typed outcomes: an
 // normalization failure is never reported as a native reconciliation failure.
 const (
-	ReconciliationRecorded     = "recorded"
-	ReconciliationUnreconciled = "unreconciled"
+	ReconciliationRecorded     = reviewrecord.ReconciliationRecorded
+	ReconciliationUnreconciled = reviewrecord.ReconciliationUnreconciled
 )
 
-// BranchResult is one Map iteration's typed result. ReportError names the
-// reporting failure when the workflow could not obtain a derived status.
-// UnreconciledError is the Step Functions error name (never its Cause) that
-// left an unreconciled branch without a canonical native outcome.
-type BranchResult struct {
-	ReviewerID        string                        `json:"reviewer_id"`
-	Provider          string                        `json:"provider"`
-	ProviderAttemptID string                        `json:"provider_attempt_id"`
-	Reconciliation    string                        `json:"reconciliation"`
-	Normalization     manifests.NormalizationStatus `json:"extraction"`
-	ReportError       string                        `json:"extraction_report_error,omitempty"`
-	UnreconciledError string                        `json:"unreconciled_error,omitempty"`
-}
+type BranchResult = reviewrecord.BranchResult
 
 // BranchIdentity names one Map branch; run and attempt identities are checked
 // against the trusted execution input.

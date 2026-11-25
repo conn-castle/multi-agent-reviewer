@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
 const ExecutionEndSchema = "execution-end.v1"
@@ -33,6 +35,7 @@ type ExecutionEnd struct {
 	History       *[]ExecutionHistoryEvent `json:"history,omitempty"`
 	Tasks         *[]ExecutionTask         `json:"tasks,omitempty"`
 	ControlStates *[]ExecutionControlState `json:"control_states,omitempty"`
+	Description   json.RawMessage          `json:"review_description,omitempty"`
 	Unavailable   map[string]string        `json:"unavailable,omitempty"`
 }
 
@@ -47,9 +50,10 @@ type ExecutionHistoryEvent struct {
 	Error string `json:"error,omitempty"`
 	// TaskARN and ResultSHA256 bind an ECS callback's TaskSucceeded event to
 	// the task and committed result the completion broker verified.
-	TaskARN      string            `json:"task_arn,omitempty"`
-	ResultSHA256 string            `json:"committed_result_sha256,omitempty"`
-	Unavailable  map[string]string `json:"unavailable,omitempty"`
+	TaskARN      string                    `json:"task_arn,omitempty"`
+	ResultSHA256 string                    `json:"committed_result_sha256,omitempty"`
+	Join         *reviewrecord.JoinResults `json:"join_results,omitempty"`
+	Unavailable  map[string]string         `json:"unavailable,omitempty"`
 }
 
 type ExecutionTask struct {
@@ -146,6 +150,14 @@ func (r ExecutionEnd) validate(run string, generation int64, redrive int32) erro
 				return executionEndInvalid
 			}
 		default:
+			return executionEndInvalid
+		}
+	}
+	if len(r.Description) != 0 {
+		if generation != 0 {
+			return executionEndInvalid
+		}
+		if _, err := reviewrecord.DecodeDescription(r.Description); err != nil {
 			return executionEndInvalid
 		}
 	}
@@ -267,6 +279,14 @@ func (e ExecutionHistoryEvent) validFacts(taskPrefix string) bool {
 		}
 	} else if e.TaskARN != "" || e.ResultSHA256 != "" {
 		return false
+	}
+	if reason, unavailable := e.Unavailable["join_results"]; e.Join != nil || unavailable {
+		if e.Type != string(types.HistoryEventTypeTaskStateEntered) || reviewrecord.JoinDecision(e.State) == "" ||
+			e.Join != nil && !e.Join.Valid() ||
+			unavailable && reason != "execution_data_truncated" && reason != "invalid" && reason != "not_reported" {
+			return false
+		}
+		facts["join_results"] = e.Join != nil
 	}
 	return executionFacts(e.Unavailable, facts)
 }

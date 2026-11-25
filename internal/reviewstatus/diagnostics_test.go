@@ -15,13 +15,23 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
+func captureDebugLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	var logs bytes.Buffer
+	prior := slog.Default()
+	logctx.Start(&logs, "report")
+	t.Cleanup(func() { slog.SetDefault(prior) })
+	return &logs
+}
+
 func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
-	for _, kind := range []string{"review failure", "artifact failure", "history retention failure", "reaction failure"} {
+	for _, kind := range []string{"review failure", "artifact failure", "reaction failure"} {
 		t.Run(kind, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
 			delete(h.objects, "preparation.json") // Accepted runs need not have a policy artifact.
-			store := &evidenceStore{objects: map[string][]byte{}, fail: kind == "history retention failure"}
+			store := &evidenceStore{objects: map[string][]byte{}, fail: true}
 			h.r.Evidence = store
 			if kind == "artifact failure" {
 				h.r.Read = func(context.Context, string) ([]byte, error) { return nil, errors.New("PRIVATE_RESPONSE") }
@@ -29,10 +39,7 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			if kind == "reaction failure" {
 				h.eyesStatus = 403
 			}
-			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "report"))
-			defer slog.SetDefault(prior)
+			logs := captureDebugLogs(t)
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request"})
 			var result Result
 			_, err := logctxtest.Invoke(t, ctx, logctx.Lambda(func(ctx context.Context, event Event) error {
@@ -40,13 +47,13 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 				result, err = h.r.ReportResult(ctx, event)
 				return err
 			}), Event{ExecutionARN: executionARN, Failed: true})
-			// Lost control history is diagnostics only; it never fails the report.
-			if (err == nil) != (kind == "review failure" || kind == "history retention failure") {
+			// Timing logs never write to the store or change the reporting outcome.
+			if (err == nil) != (kind == "review failure") {
 				t.Fatalf("unexpected reporting error %v", err)
 			}
 			for _, row := range logctxtest.Lines(t, logs.Bytes()) {
 				switch row["msg"] {
-				case "review_report_completed", "review_report_outcome", "stage_timing", "review_report_artifact":
+				case "review_report_completed", "review_report_outcome", "review_report_artifact":
 					t.Fatalf("redundant diagnostic: %v", row)
 				}
 			}
@@ -56,19 +63,17 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			if strings.Contains(logs.String(), "PRIVATE_RESPONSE") || strings.Contains(logs.String(), "backend secret payload") {
 				t.Fatal("unsafe logging")
 			}
-			for key, body := range store.objects {
-				if bytes.Contains(body, []byte("PRIVATE_RESPONSE")) || bytes.Contains(body, []byte("backend secret payload")) {
-					t.Fatalf("unsafe stored evidence %s: %s", key, body)
-				}
-			}
-			if store.fail {
-				oneRecord(t, &logs, "stage_timing_storage_failed")
-				return
+			if len(store.objects) != 0 {
+				t.Fatalf("status wrote objects: %v", store.objects)
 			}
 			var postOpen []telemetry.Event
-			for key, body := range store.objects {
-				if !strings.HasPrefix(key, "runs/"+runID+"/status/timing/") {
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
+				if line["msg"] != "stage_timing" {
 					continue
+				}
+				body, err := json.Marshal(line["event"])
+				if err != nil {
+					t.Fatal(err)
 				}
 				var event telemetry.Event
 				if err := json.Unmarshal(body, &event); err != nil {

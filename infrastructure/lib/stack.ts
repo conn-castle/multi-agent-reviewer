@@ -1007,9 +1007,6 @@ export class ReviewerStack extends cdk.Stack {
           : ownReads,
       );
     }
-    grantCreateOnly(bucket, stoppedWriter.role!, "ecs-stopped/");
-    grantReadOnly(bucket, stoppedWriter.role!, ["ecs-stopped/*.json"]);
-    grantExactListing(bucket, stoppedWriter.role!, ["ecs-stopped/*.json"]);
 
     const statusDLQ = new sqs.Queue(this, "ReviewStatusDLQ", {
       fifo: true,
@@ -1082,8 +1079,6 @@ export class ReviewerStack extends cdk.Stack {
     grantReadOnly(bucket, reporting.role!, ["status-queue/*"]);
     grantExactListing(bucket, reporting.role!, ["status-queue/*"]);
     githubKey.grantRead(reporting);
-    grantCreateOnly(bucket, reporting.role!, "runs/*/status/");
-    grantVerifiedWrites(bucket, reporting.role!, ["runs/*/status/timing/*"]);
     // Reporting derives each branch's normalization status from verified
     // artifacts, which revalidates normalization against the native source.
     grantReadOnly(bucket, reporting.role!, [
@@ -1091,6 +1086,12 @@ export class ReviewerStack extends cdk.Stack {
       ...RECOVERY_READS,
       "ecs-stopped/*.json",
     ]);
+    reporting.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [bucket.arnForObjects("ecs-stop-reports/*.json")],
+      }),
+    );
     reporting.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],
@@ -1103,6 +1104,7 @@ export class ReviewerStack extends cdk.Stack {
     // ListBucket makes S3 answer 403, never 404, for an absent readable key.
     grantExactListing(bucket, reporting.role!, [
       ...REPORTING_READS,
+      "ecs-stop-reports/*.json",
       "ecs-stopped/*.json",
     ]);
     // Branch normalization bookkeeping uses the reporting image, but has its
@@ -1140,9 +1142,6 @@ export class ReviewerStack extends cdk.Stack {
     grantExactListing(bucket, normalizationStatus.role!, [
       ...NATIVE_SOURCE_OBJECTS,
       ...NORMALIZATION_OBJECTS,
-    ]);
-    grantVerifiedWrites(bucket, normalizationStatus.role!, [
-      "runs/*/status/timing/*",
     ]);
     normalizationStatus.addToRolePolicy(
       new iam.PolicyStatement({

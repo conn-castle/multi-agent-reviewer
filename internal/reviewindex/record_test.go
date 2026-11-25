@@ -35,7 +35,7 @@ func TestCurrentRecordsWithCaseVariantMembersAreInvalid(t *testing.T) {
 				"provider":      runKey(i.RunID, manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)),
 				"extraction":    runKey(i.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)),
 				"normalization": runKey(i.RunID, manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)),
-				"stop-report":   recorder.ReportKey(task),
+				"stop-report":   taskproof.ReportKey(task),
 				"receipt":       taskproof.Key(task),
 			}[name]
 			if name == "receipt" {
