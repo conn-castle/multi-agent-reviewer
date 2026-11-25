@@ -211,7 +211,11 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	env.Printer("s3 prefix: s3://" + opts.Bucket + "/" + agg.Prefix + "/")
 	env.Printer("local run directory: " + runDir)
 
-	prepared, err := env.Prepare(ctx, prepare.Request{
+	// Task metadata is optional for local reviews.
+	prepareCtx, prepareTrace := telemetry.Collect(ctx, "prepare", runID)
+	_ = prepareTrace.CaptureTask(prepareCtx)
+	finishPrepare := telemetry.Start(prepareCtx, "prepare_snapshot")
+	prepared, err := env.Prepare(prepareCtx, prepare.Request{
 		Owner:       owner,
 		Name:        name,
 		PullNumber:  opts.PullNumber,
@@ -219,6 +223,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		RunID:       runID,
 		WorkDir:     runDir,
 	}, prepare.Deps{})
+	finishPrepare(err)
 	if err != nil {
 		agg.Failed, agg.Reason = true, "prepare_failed"
 		return agg, err
@@ -234,7 +239,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		}
 		return agg, err
 	}
-	if err := stage.UploadRun(ctx, env.Store, opts.Bucket, prepared, runDir); err != nil {
+	if err := stage.UploadRun(prepareCtx, env.Store, opts.Bucket, prepared, runDir); err != nil {
 		agg.Failed, agg.Reason = true, "upload_failed"
 		return agg, err
 	}

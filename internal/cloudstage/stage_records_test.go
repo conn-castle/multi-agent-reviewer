@@ -57,24 +57,6 @@ func TestCommittedStagesSucceedWhenTimingStorageFails(t *testing.T) {
 	}
 }
 
-// Preparation that committed its snapshot and result stays successful when
-// only its timing evidence is lost, so the workflow does not end
-// prepare_failed over a real, committed snapshot.
-func TestCommittedPreparationSucceedsWhenTimingStorageFails(t *testing.T) {
-	usePrepareWorkRoot(t)
-	records := captureStageLogs(t)
-	store := &memStore{objects: map[string][]byte{}}
-	raw := storeAdmission(t, store.objects, nil)
-	out, err := Prepare(context.Background(), raw, Host{Store: timingLossStore{store}, Mint: mintedToken, Prepare: stubSnapshot})
-	if err != nil || out.Status != StatusRecorded || !out.DiagnosticsIncomplete || out.Classification != "success" {
-		t.Fatalf("outcome=%+v err=%v", out, err)
-	}
-	if _, ok := store.objects["runs/abcdefghijklmnop/preparation.json"]; !ok {
-		t.Fatal("preparation result was not committed")
-	}
-	assertCommittedStageTimingFallback(t, records(), "prepare")
-}
-
 func assertCommittedStageTimingFallback(t *testing.T, records []map[string]any, stage string) {
 	t.Helper()
 	loss := onlyRecord(t, records, "stage_timing_storage_failed")

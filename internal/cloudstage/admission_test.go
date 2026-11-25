@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -145,20 +148,19 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 				if err != nil || result.Decision != tc.reason {
 					t.Fatal(result, err)
 				}
-				if i == 1 {
-				}
 				req.Admission = &result.Handoff
 				if _, err := loadAdmission(context.Background(), s, req); err == nil || !strings.Contains(err.Error(), "admission handoff does not match preparation") {
 					t.Fatalf("rejected admission must fail validation: %v", err)
 				}
 			}
-			policy := string(s.objects[artifacts.RunPrefix(req.RunID)+"/preparation.json"])
-			if !strings.Contains(policy, "true") {
-				t.Fatal("reporter policy artifact missing")
+			key := artifacts.RunPrefix(req.RunID) + "/" + AdmissionPath
+			if len(s.objects) != 1 {
+				t.Fatalf("skipped admission wrote keys %v", slices.Sorted(maps.Keys(s.objects)))
 			}
-			// Only a capped head is reported, with the checkpoint this decision saw.
-			if strings.Contains(policy, `"checkpoint":{"ordinal":3,"head":"`+checkpoint.Head+`","base":"`+checkpoint.Base+`"}`) != (tc.reason == "review_limit_reached") {
-				t.Fatalf("policy=%s", policy)
+			record, err := DecodeAdmissionRecord(s.objects[key], req.RunID)
+			if err != nil || record.Schema != AdmissionSchema || record.Admission.Rejection != tc.reason ||
+				record.Admission.Head != p.saved.Head || !reflect.DeepEqual(record.Admission.Checkpoint, checkpoint) {
+				t.Fatalf("invalid policy in admission: %+v, %v", record, err)
 			}
 		})
 	}
@@ -376,23 +378,9 @@ func TestAdmissionRejectsInconsistentStoredDecision(t *testing.T) {
 		t.Fatal("inconsistent stored decision was accepted")
 	}
 	assertAdmissionFailure(t, records(), "validate_handoff", "stored admission decision is inconsistent")
-	if _, ok := store.objects[artifacts.RunPrefix(req.RunID)+"/"+admissionPath]; ok {
+	if _, ok := store.objects[artifacts.RunPrefix(req.RunID)+"/"+AdmissionPath]; ok {
 		t.Fatal("inconsistent decision wrote a handoff")
 	}
-}
-
-func TestAdmissionPolicyResultConflictFails(t *testing.T) {
-	records := captureStageLogs(t)
-	req := admissionRequest()
-	req.Automatic = true
-	raw, _ := json.Marshal(req)
-	progress := &admissionProgress{err: reviewprogress.ErrDuplicate, saved: reviewprogress.Admission{Rejection: "duplicate_head", RunID: req.RunID, Automatic: true, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
-	store := &integrityStore{admissionStore{conflict: artifacts.ErrConditionalConflict}}
-	store.objects = map[string][]byte{artifacts.RunPrefix(req.RunID) + "/preparation.json": []byte(`{"duplicate_head":false,"review_limit_reached":true}`)}
-	if _, err := Admit(context.Background(), raw, admissionHost(store, progress)); err == nil || !errors.Is(err, artifacts.ErrIntegrity) {
-		t.Fatalf("conflicting policy result accepted: %v", err)
-	}
-	assertAdmissionFailure(t, records(), "verify_existing_policy_result", "existing policy result differs from this decision")
 }
 
 func TestAdmissionExistingHandoffConflictNamesTheDifference(t *testing.T) {
@@ -400,7 +388,7 @@ func TestAdmissionExistingHandoffConflictNamesTheDifference(t *testing.T) {
 	req := admissionRequest()
 	raw, _ := json.Marshal(req)
 	store := &integrityStore{admissionStore{conflict: artifacts.ErrConditionalConflict}}
-	store.objects = map[string][]byte{artifacts.RunPrefix(req.RunID) + "/" + admissionPath: []byte("conflicting-writer")}
+	store.objects = map[string][]byte{artifacts.RunPrefix(req.RunID) + "/" + AdmissionPath: []byte("conflicting-writer")}
 	if _, err := Admit(context.Background(), raw, admissionHost(store, &admissionProgress{})); err == nil {
 		t.Fatal("conflicting handoff accepted")
 	}
@@ -457,4 +445,37 @@ func TestAdmissionLogBudget(t *testing.T) {
 		t.Fatalf("preparation could not load admission: %+v, %v", saved, err)
 	}
 	logbudgettest.Check(t, logbudget.Admission, logs.Bytes())
+}
+
+func TestAdmitRedrivesLegacyRecordOnlyWhenBytesMatch(t *testing.T) {
+	req := admissionRequest()
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := artifacts.RunPrefix(req.RunID) + "/admission.json"
+	for _, ordinal := range []int64{1, 2} {
+		t.Run(fmt.Sprintf("stored ordinal %d", ordinal), func(t *testing.T) {
+			record := AdmissionHandoff{Schema: "admission.v1", InputSHA256: admissionInputHash(req), RepositoryID: 42,
+				Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: ordinal,
+					Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
+			body, err := json.Marshal(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &admissionStore{memStore: memStore{objects: map[string][]byte{key: body}}}
+			out, err := Admit(t.Context(), raw, admissionHost(store, &admissionProgress{}))
+			n, sum := artifacts.HashBytes(body)
+			if ordinal == 1 {
+				if err != nil || out.Decision != "accepted" || out.Handoff.SizeBytes != n || out.Handoff.SHA256 != sum {
+					t.Fatalf("legacy redrive=%+v, err=%v", out, err)
+				}
+			} else if !errors.Is(err, artifacts.ErrIntegrity) {
+				t.Fatalf("different admission accepted: %+v, err=%v", out, err)
+			}
+			if len(store.objects) != 1 || !bytes.Equal(store.objects[key], body) {
+				t.Fatalf("redrive changed stored admission: %v", slices.Sorted(maps.Keys(store.objects)))
+			}
+		})
+	}
 }

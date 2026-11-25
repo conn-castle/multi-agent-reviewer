@@ -1,6 +1,8 @@
 package reviewstatus
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -114,8 +116,9 @@ func TestReporterLogsSafeCheckTimingWithoutWritingObjects(t *testing.T) {
 }
 
 type executionStub struct {
-	description sfn.DescribeExecutionOutput
-	history     []types.HistoryEvent
+	description   sfn.DescribeExecutionOutput
+	history       []types.HistoryEvent
+	beforeHistory func()
 }
 
 func (s *executionStub) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
@@ -124,6 +127,9 @@ func (s *executionStub) DescribeExecution(context.Context, *sfn.DescribeExecutio
 func (s *executionStub) GetExecutionHistory(_ context.Context, in *sfn.GetExecutionHistoryInput, _ ...func(*sfn.Options)) (*sfn.GetExecutionHistoryOutput, error) {
 	if aws.ToBool(in.IncludeExecutionData) {
 		return nil, errors.New("reporter requested raw execution payloads")
+	}
+	if in.NextToken == nil && s.beforeHistory != nil {
+		s.beforeHistory()
 	}
 	// Force pagination, including ancestry across pages.
 	if len(s.history) > 1 && in.NextToken == nil {
@@ -711,6 +717,164 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 				if strings.Contains(check.Output.Summary+summary, withheld) || strings.Contains(check.Output.Summary+summary, findings.LiteralMarkdown(withheld)) {
 					t.Fatalf("private or invalid native detail reached public output: %s", withheld)
 				}
+			}
+		})
+	}
+}
+
+type streamingEvidence struct {
+	*evidenceStore
+	body io.ReadCloser
+	err  error
+}
+
+func (s streamingEvidence) OpenObject(context.Context, string, string, int64) (io.ReadCloser, error) {
+	return s.body, s.err
+}
+
+type interruptedResultBody struct {
+	bytes  []byte
+	err    error
+	closed bool
+	// Simulate a buffered read-ahead failure delivered with useful bytes.
+	endWithError bool
+}
+
+func (b *interruptedResultBody) Read(p []byte) (int, error) {
+	if len(b.bytes) == 0 {
+		return 0, b.err
+	}
+	n := copy(p, b.bytes)
+	b.bytes = b.bytes[n:]
+	if b.endWithError && len(b.bytes) == 0 {
+		return n, b.err
+	}
+	return n, nil
+}
+
+func (b *interruptedResultBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestReportClassifiesStreamingCommitErrors(t *testing.T) {
+	reset := errors.New("test connection reset")
+	for _, tc := range []struct {
+		name    string
+		readErr error
+		class   reviewer.Classification
+	}{
+		{"interrupted stream", reset, reviewer.ArtifactTransfer},
+		{"truncated object", io.EOF, reviewer.InvalidOutput},
+		{"download limit", artifacts.ErrSizeLimit, reviewer.InvalidOutput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			var compressed bytes.Buffer
+			writer := gzip.NewWriter(&compressed)
+			if _, err := io.WriteString(writer, `{"schema_version":"prepare-result.v1","run_manifest":"`); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			body := &interruptedResultBody{bytes: bytes.Clone(compressed.Bytes()), err: tc.readErr}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			h.r.Evidence = streamingEvidence{evidenceStore: h.store, body: body}
+			_, err := h.r.ReportResult(t.Context(), Event{ExecutionARN: executionARN})
+			var classified *reviewer.Error
+			if !errors.As(err, &classified) || classified.Classification != tc.class || classified.Phase != "prepare_manifest" ||
+				!body.closed || len(h.checks) != 0 || tc.readErr != io.EOF && !errors.Is(err, tc.readErr) {
+				t.Fatalf("closed=%t checks=%d err=%v (class %s)", body.closed, len(h.checks), err, reviewer.Classify(err))
+			}
+		})
+	}
+}
+
+func TestReportUsesDecodedManifestAfterReadAheadError(t *testing.T) {
+	for _, readErr := range []error{errors.New("read-ahead connection reset"), artifacts.ErrSizeLimit} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			manifest := h.objects["run-manifest.json"]
+			delete(h.objects, "run-manifest.json")
+			var compressed bytes.Buffer
+			writer := gzip.NewWriter(&compressed)
+			record := struct {
+				Schema   string `json:"schema_version"`
+				Manifest []byte `json:"run_manifest"`
+			}{"prepare-result.v1", manifest}
+			if err := errors.Join(json.NewEncoder(writer).Encode(record), writer.Close()); err != nil {
+				t.Fatal(err)
+			}
+			body := &interruptedResultBody{bytes: compressed.Bytes(), err: readErr, endWithError: true}
+			h.r.Evidence = streamingEvidence{evidenceStore: h.store, body: body}
+			if check := h.report(t); check.Head != strings.Repeat("a", 40) || !body.closed || len(body.bytes) != 0 {
+				t.Fatalf("head=%s closed=%t unread=%d", check.Head, body.closed, len(body.bytes))
+			}
+		})
+	}
+}
+
+func TestReportTreatsUnprobedStreamingNotFoundAsAbsent(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.r.Evidence = streamingEvidence{evidenceStore: h.store, err: &smithy.GenericAPIError{Code: "NoSuchKey"}}
+	if check := h.report(t); check.Head != strings.Repeat("a", 40) {
+		t.Fatalf("legacy commit was not used: %+v", check)
+	}
+}
+
+func TestReportRefreshesMissingCommitAfterPrepareSucceeded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		appears bool
+	}{
+		{"commit appears during history read", true},
+		{"commit remains absent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			manifest := h.objects["run-manifest.json"]
+			delete(h.objects, "run-manifest.json")
+			delete(h.objects, "preparation.json")
+
+			h.execution.history = []types.HistoryEvent{
+				entered(1, "Prepare"), ended(2, 1, types.HistoryEventTypeTaskSucceeded),
+			}
+			reads := 0
+			read := h.r.Read
+			h.r.Read = func(ctx context.Context, key string) ([]byte, error) {
+				if key == "runs/"+runID+"/run-manifest.json" {
+					reads++
+				}
+				return read(ctx, key)
+			}
+			h.execution.beforeHistory = func() {
+				if reads != 1 {
+					t.Fatalf("read commit %d times before history", reads)
+				}
+				if tc.appears {
+					h.objects["run-manifest.json"] = manifest
+				}
+			}
+
+			result, err := h.r.ReportResult(t.Context(), Event{ExecutionARN: executionARN})
+			if reads != 2 {
+				t.Fatalf("read commit %d times, want exactly two", reads)
+			}
+			if !tc.appears {
+				if !errors.Is(err, stage.ErrPreparationMissing) || len(h.checks) != 0 {
+					t.Fatalf("missing commit: checks=%+v err=%v", h.checks, err)
+				}
+				return
+			}
+			if err != nil || result.Status != "in_progress" || len(h.checks) != 1 ||
+				h.checks[0].Head != strings.Repeat("a", 40) {
+				t.Fatalf("refreshed commit: result=%+v checks=%+v err=%v", result, h.checks, err)
 			}
 		})
 	}

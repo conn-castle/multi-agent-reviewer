@@ -119,6 +119,7 @@ type projection struct {
 	rows                  map[string][]*row
 	review                *row
 	manifest              stage.LoadedRun
+	manifestKey           string
 	manifestReason        string
 	manifestRoster        map[string]string
 	admission             admissionEvidence
@@ -353,16 +354,39 @@ func (p *projection) reject(key string, reason string) string {
 }
 
 func (p *projection) readManifest() {
-	key := p.key("run-manifest.json")
-	body, reason := p.record(key, artifacts.MaxManifestBytes)
+	currentKey, legacyKey := p.key(artifacts.PrepareResultPath), p.key(stage.LegacyManifestPath)
+	current, currentReason := p.read(currentKey, stage.MaxPrepareResultBytes)
+	p.manifestKey = legacyKey
+	if currentReason != missing {
+		p.manifestKey = currentKey
+		_, legacyReason := p.read(legacyKey, artifacts.MaxManifestBytes)
+		if legacyReason == missing {
+			delete(p.objects, legacyKey) // An absent alternative is not source evidence.
+		}
+		if currentReason != "" || legacyReason != missing {
+			p.manifestReason = invalid
+			if legacyReason != missing {
+				p.issue(legacyKey, invalid)
+			}
+			return
+		}
+		loaded, _, err := stage.DecodePrepareResult(current, p.run)
+		if err != nil || !plainRecord(loaded.Raw) || version(loaded.Raw, "schema_version", manifests.RunManifestSchema) != "" {
+			p.manifestReason = invalid
+			return
+		}
+		p.manifest = loaded
+		return
+	}
+	delete(p.objects, currentKey) // An absent alternative is not source evidence.
+	body, reason := p.record(legacyKey, artifacts.MaxManifestBytes)
 	p.manifestReason = reason
 	if reason != "" {
 		return
 	}
-	o := p.objects[key]
-	live, err := stage.LoadRunManifest(p.ctx, p.source, "", p.run)
-	if err == nil && live.Size == o.size && live.SHA256 == o.sum &&
-		version(body, "schema_version", manifests.RunManifestSchema) == "" {
+	o := p.objects[legacyKey]
+	live, err := stage.DecodeRunManifest(body, p.run)
+	if err == nil && version(body, "schema_version", manifests.RunManifestSchema) == "" {
 		p.manifest = live
 		return
 	}
@@ -372,6 +396,16 @@ func (p *projection) readManifest() {
 		p.manifest = stage.LoadedRun{Manifest: m, Size: o.size, SHA256: o.sum}
 		p.manifestRoster = roster
 	}
+}
+
+func (p *projection) checkManifestLink(rel string, size int64, sum string) string {
+	if rel != stage.LegacyManifestPath {
+		return invalid
+	}
+	if size != p.manifest.Size || sum != p.manifest.SHA256 {
+		return mismatch
+	}
+	return ""
 }
 
 func (p *projection) readInput(g int64, rel string) {
@@ -458,7 +492,7 @@ func (p *projection) readInput(g int64, rel string) {
 			x.inputReason = p.reject(key, invalid)
 			return
 		}
-		x.inputSources = append(x.inputSources, p.key("run-manifest.json"))
+		x.inputSources = append(x.inputSources, p.manifestKey)
 	}
 	x.input, x.inputReason, x.raw, x.oldSettings = &i, "", raw, old
 }
@@ -516,7 +550,7 @@ func (p *projection) readDescription(body []byte) (*reviewrecord.Description, st
 	if p.manifestReason != "" {
 		return nil, p.manifestReason
 	}
-	if reason := p.checkLink(p.key(d.RunManifest.Path), d.RunManifest.SizeBytes, d.RunManifest.SHA256); reason != "" {
+	if reason := p.checkManifestLink(d.RunManifest.Path, d.RunManifest.SizeBytes, d.RunManifest.SHA256); reason != "" {
 		return nil, reason
 	}
 	return d, ""
@@ -579,7 +613,7 @@ func (p *projection) describe() {
 	fact(r, "base_ref", d.BaseRef, d.Unavailable["base_ref"])
 	r.set("pr_metadata_source", d.Source)
 	r.set("pr_metadata_observed_at", d.ObservedAt)
-	p.sourceFor(r, key, p.key(d.RunManifest.Path))
+	p.sourceFor(r, key, p.manifestKey)
 }
 
 func (p *projection) projectReview() {
@@ -604,7 +638,7 @@ func (p *projection) projectReview() {
 		if m.SelectedReviewers != nil {
 			r.set("selected_reviewers", m.SelectedReviewers)
 		}
-		p.sourceFor(r, p.key("run-manifest.json"))
+		p.sourceFor(r, p.manifestKey)
 	}
 	r.mark(missing, "automatic fixture")
 	x := p.generations[0]
@@ -648,7 +682,7 @@ func (p *projection) projectReview() {
 		}
 	}
 	if p.manifestReason != "" && !(p.admissionOnly && p.manifestReason == missing) {
-		p.issue(p.key("run-manifest.json"), p.manifestReason)
+		p.issue(p.manifestKey, p.manifestReason)
 	}
 	p.projectAdmissionRepository(r)
 	p.describe()
@@ -779,7 +813,7 @@ func fileKey(key string) bool {
 		return false
 	}
 	switch {
-	case rel == "run-manifest.json", rel == reviewrecord.DescriptionPath, rel == cloudstage.StoredInputPath, rel == "admission.json", auxiliaryFiles[rel],
+	case rel == stage.LegacyManifestPath, rel == artifacts.PrepareResultPath, rel == reviewrecord.DescriptionPath, rel == cloudstage.StoredInputPath, rel == "admission.json", auxiliaryFiles[rel],
 		attemptKind(rel) != "", strings.HasPrefix(rel, "execution-end/"),
 		publishSource(rel) && strings.HasSuffix(rel, ".json"),
 		statusRecord(rel) != "",
@@ -893,7 +927,7 @@ func (p *projection) collect(keys []string) map[string]string {
 	p.readManifest()
 	for _, key := range keys {
 		rel := strings.TrimPrefix(key, p.prefix)
-		if rel == "" || rel == "run-manifest.json" || rel == reviewrecord.DescriptionPath || rel == cloudstage.StoredInputPath {
+		if rel == "" || rel == stage.LegacyManifestPath || rel == artifacts.PrepareResultPath || rel == reviewrecord.DescriptionPath || rel == cloudstage.StoredInputPath {
 			continue
 		}
 		statusKind := statusRecord(rel)

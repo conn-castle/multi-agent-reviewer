@@ -1,85 +1,65 @@
 package stage
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
-// UploadRun writes prepared objects then the run manifest last.
-func UploadRun(ctx context.Context, store artifacts.Store, bucket string, result prepare.Result, workDir string) error {
-	for _, art := range result.Manifest.Artifacts {
-		key, err := artifacts.RunKey(result.Manifest.RunID, art.Path)
-		if err != nil {
-			return err
-		}
-		path := filepath.Join(workDir, filepath.FromSlash(art.Path))
-		file, info, err := artifacts.OpenRegular(path)
-		if err != nil {
-			return failure.New("prepared input " + art.Path + " could not be read for upload")
-		}
-		if info.Size() != art.SizeBytes {
-			_ = file.Close()
-			return failure.New("prepared input " + art.Path + " changed before upload")
-		}
-		err = artifacts.PutVerified(ctx, store, bucket, key, file, art.SizeBytes, art.SHA256, ContentType(art.Path))
-		closeErr := file.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return failure.New("prepared input " + art.Path + " could not be uploaded")
-		}
-	}
-	key, err := artifacts.ManifestKey(result.Manifest.RunID)
-	if err != nil {
-		return err
-	}
-	return artifacts.PutVerified(ctx, store, bucket, key, bytes.NewReader(result.ManifestBytes), result.ManifestSize, result.ManifestSHA256, "application/json")
-}
-
-// LoadedRun is a verified run manifest plus its derived object identity.
+// LoadedRun holds the manifest and its original byte identity, plus the
+// verified embedded diff when the caller loads the whole Prepare result.
 type LoadedRun struct {
 	Manifest ManifestView
 	Size     int64
 	SHA256   string
+	Raw      []byte
+	bundled  bool
+	diff     []byte
 }
 
-// ManifestView is prepare.Manifest without importing callers into prepare details.
 type ManifestView = prepare.Manifest
 
-// LoadRunManifest downloads the completion marker and derives its size and digest.
-func LoadRunManifest(ctx context.Context, store interface {
-	GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error)
-}, bucket, runID string) (LoadedRun, error) {
-	key, err := artifacts.ManifestKey(runID)
-	if err != nil {
-		return LoadedRun{}, err
+func (run LoadedRun) artifactKey(artifact prepare.Artifact) (string, error) {
+	if run.bundled && artifact.Path == "checkout.tar.gz" {
+		return artifacts.SnapshotKey(run.Manifest.RunID, artifact.SHA256)
 	}
-	var buf bytes.Buffer
-	size, sum, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes)
-	if err != nil {
-		return LoadedRun{}, err
+	return artifacts.RunKey(run.Manifest.RunID, artifact.Path)
+}
+
+// VerifyArtifacts checks the linked snapshot and, for legacy runs, the diff.
+func (run LoadedRun) VerifyArtifacts(ctx context.Context, store artifacts.Store, bucket string) error {
+	for _, artifact := range run.Manifest.Artifacts {
+		if run.bundled && artifact.Path == "diff.patch" {
+			if run.diff == nil {
+				return failure.New("Prepare result diff was not loaded for verification")
+			}
+			continue
+		}
+		key, err := run.artifactKey(artifact)
+		if err != nil {
+			return err
+		}
+		if err := store.GetVerified(ctx, bucket, key, io.Discard, artifact.SizeBytes, artifact.SHA256); err != nil {
+			return err
+		}
 	}
-	raw := buf.Bytes()
-	var manifest prepare.Manifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return LoadedRun{}, failure.New("run manifest was not valid JSON")
+	return nil
+}
+
+func (run LoadedRun) loadDiff(ctx context.Context, store artifacts.Store, bucket string, pin LinkedObject) ([]byte, error) {
+	if run.bundled {
+		if run.diff == nil {
+			return nil, failure.New("Prepare result diff was not loaded")
+		}
+		return run.diff, nil
 	}
-	if err := prepare.ValidateStandaloneManifest(manifest); err != nil {
-		return LoadedRun{}, err
-	}
-	if manifest.RunID != runID {
-		return LoadedRun{}, failure.New("run manifest identity is invalid")
-	}
-	return LoadedRun{Manifest: manifest, Size: size, SHA256: sum}, nil
+	return getVerifiedRunBytes(ctx, store, bucket, run.Manifest.RunID, pin, findings.DiffLimitBytes)
 }
 
 // ConsumePrepared verifies the manifest and downloads only the reviewer checkout archive.
@@ -123,7 +103,7 @@ func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest str
 		if art.Path != "checkout.tar.gz" {
 			continue
 		}
-		artKey, err := artifacts.RunKey(loaded.Manifest.RunID, art.Path)
+		artKey, err := loaded.artifactKey(art)
 		if err != nil {
 			return err
 		}

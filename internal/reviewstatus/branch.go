@@ -209,7 +209,10 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 	if err == nil {
 		state, err = r.deriveNormalization(ctx, req.Bucket, run, branch, req.ConsolidationAttemptID)
 	} else {
-		err = evidenceFailure("run manifest could not be verified", err)
+		var classified *reviewer.Error
+		if !errors.As(err, &classified) {
+			err = evidenceFailure("run manifest could not be verified", err)
+		}
 	}
 	finish(err)
 	attrs := []any{"run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider, "provider_attempt_id", branch.ProviderAttemptID,

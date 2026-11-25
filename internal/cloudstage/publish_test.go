@@ -19,7 +19,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -81,7 +80,7 @@ func (m *memStore) GetExact(_ context.Context, _, key string, dest io.Writer, ma
 	data, ok := m.objects[key]
 	m.mu.Unlock()
 	if !ok {
-		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey", Message: "object is missing"}
+		return 0, "", stageServiceError{code: "NoSuchKey", status: 404}
 	}
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		return 0, "", fmt.Errorf("S3 object %s exceeded the download limit", key)
@@ -571,7 +570,7 @@ type probingStore struct {
 }
 
 func (s *probingStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	if s.probeErr != nil {
+	if s.probeErr != nil && !strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) && !strings.HasSuffix(key, "/run-manifest.json") {
 		return false, s.probeErr
 	}
 	s.mu.Lock()

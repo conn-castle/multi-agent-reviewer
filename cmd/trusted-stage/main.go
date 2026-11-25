@@ -90,7 +90,13 @@ type preparationInput = trustedworkflow.StageInput
 // Lambda serializes invocations in one environment. The poller is joined and
 // Git command groups are terminated before the handler returns to that runtime.
 func handlePreparation(ctx context.Context, input preparationInput, mode, scratch string, store artifacts.Store, check func(context.Context) error, makeHost func(string) cloudstage.Host) (out cloudstage.Outcome, err error) {
+	phase := "validate_preparation_request"
 	failed := func(err error) (cloudstage.Outcome, error) {
+		if phase != "" {
+			attrs := append(cloudstage.StageLogAttrs([]byte(input.Request)), "phase", phase,
+				"detail", reviewer.FailureMessage(err), logctx.CauseOf(err).Attr())
+			slog.ErrorContext(ctx, "preparation_invocation_failed", attrs...)
+		}
 		kind := "PreparationFailed"
 		if errors.Is(err, cloudstage.ErrExecutionDeadline) {
 			kind = cloudstage.ExecutionDeadlineFailure
@@ -107,6 +113,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	if input.Execution == "" || input.ExecutionDeadline == "" || input.StageStartedAt.IsZero() || input.RedriveCount < 0 || check == nil {
 		return failed(errors.New("original preparation identity or budget missing"))
 	}
+	phase = "original_budget"
 	runtime, ok := ctx.Deadline()
 	ctx, cancelExecution, err := originalContext(ctx, input)
 	defer cancelExecution()
@@ -131,7 +138,8 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	}
 	ctx = cloudstage.WorkContext(ctx, mode, []byte(input.Request), input.Execution)
 	preparationCheck := check
-	logctx.Phase(ctx, "verify_workflow_liveness")
+	phase = "verify_workflow_liveness"
+	logctx.Phase(ctx, phase)
 	guard, err := trustedworkflow.Start(ctx, func(checkCtx context.Context) error {
 		return trustedCheckError(checkCtx, preparationCheck(checkCtx))
 	}, trustedworkflow.PollInterval)
@@ -141,30 +149,38 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	defer guard.Stop()
 	ctx = guard.Context
 	check = guard.Check
+	phase = "decode_request"
 	request, decodeErr := cloudstage.DecodePrepare([]byte(input.Request))
 	if decodeErr != nil {
 		return failed(decodeErr)
 	}
-	guarded := checkedStore{Store: store, check: check, timingPrefix: artifacts.RunPrefix(request.RunID) + "/preparation/timing/"}
+	guarded := checkedStore{Store: store, check: check}
 	host := cloudstage.Host{Store: guarded, CheckAlive: check}
+	// A committed replay must succeed even when local scratch cannot be
+	// cleaned or allocated. It also returns the original bare replay response.
+	// The stages recheck after workspace setup and share that check with ECS.
+	phase = "verify_preparation_replay"
 	replayed, err := cloudstage.ReplayPreparation(ctx, []byte(input.Request), host)
 	if err != nil {
 		return failed(err)
 	}
 	if replayed {
+		phase = "verify_workflow_liveness"
 		if err := trustedCheckError(ctx, check(ctx)); err != nil {
 			return failed(err)
 		}
 		slog.InfoContext(ctx, "work_skipped", "operation", "prepare_snapshot", "reason", "preparation_already_committed")
 		return cloudstage.Outcome{Status: cloudstage.StatusRecorded, Classification: "success"}, nil
 	}
+	phase = "cleanup_workspaces"
 	if err := cleanWorkspaces(scratch); err != nil {
 		return failed(errors.New("preparation workspace cleanup failed"))
 	}
+	phase = "create_workspace"
 	root, err := os.MkdirTemp(scratch, "mar-prepare-")
 	if err != nil {
 		host.CapacityCheck = cloudstage.IsStorageExhausted
-		return failed(cloudstage.ClassifyPreparationCapacity(ctx, []byte(input.Request), host, scratch, err))
+		return failed(cloudstage.ClassifyPreparationCapacity(ctx, []byte(input.Request), host, scratch, failure.Wrap("preparation workspace could not be created", err)))
 	}
 	defer func() {
 		if cleanup := os.RemoveAll(root); cleanup != nil {
@@ -185,6 +201,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 			}
 		}
 	}()
+	phase = "" // The stage logs its own failure.
 	host = makeHost(root)
 	host.Store = guarded
 	host.CheckAlive = check
@@ -194,6 +211,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		out, err = cloudstage.FixturePrepare(ctx, []byte(input.Request), host)
 	}
 	if err == nil {
+		phase = "verify_workflow_liveness"
 		err = trustedCheckError(ctx, check(ctx))
 	}
 	if err != nil {
@@ -205,16 +223,11 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 type checkedStore struct {
 	artifacts.Store
 	check func(context.Context) error
-	// Only this invocation’s append-only timing records bypass product liveness.
-	timingPrefix string
 }
 
 func (s checkedStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
-	}
-	if s.timingPrefix != "" && strings.HasPrefix(key, s.timingPrefix) {
-		return s.Store.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 	}
 	if err := s.check(ctx); err != nil {
 		return err

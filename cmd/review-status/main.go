@@ -425,7 +425,7 @@ func providerManifestReader(store artifacts.Store, bucket string) func(context.C
 	}
 }
 
-// statusReader reads one reporting artifact of at most maxStatusRead bytes. It
+// statusReader reads one reporting artifact within its size limit. It
 // returns nil only when an exact-key listing proves the object absent: under
 // the prefix-conditioned ListBucket grant S3 answers GetObject for an absent
 // key with 403, and a denied listing is a failure, never absence.
@@ -445,6 +445,9 @@ func statusReader(objects objectClient, bucket string) func(context.Context, str
 		}
 		defer out.Body.Close()
 		limit := int64(maxStatusRead)
+		if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
+			limit = stage.MaxPrepareResultBytes
+		}
 		raw, err := io.ReadAll(io.LimitReader(out.Body, limit+1))
 		if err != nil {
 			return nil, artifacts.ServiceFailure(ctx, "S3", "ReadObject", key, err)

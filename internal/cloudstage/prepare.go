@@ -1,10 +1,8 @@
 package cloudstage
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -38,7 +36,6 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("original_budget", err)
 	}
-	ctx = telemetry.Local(ctx, "prepare", StageRunID(raw))
 	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
 	defer func() {
@@ -49,6 +46,17 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		}
 	}()
 	host = host.defaults()
+	ctx, trace := telemetry.Collect(ctx, "prepare", StageRunID(raw))
+	defer func() {
+		if retErr != nil {
+			logPreparationMeasurements(ctx, outcome.Phase)
+		}
+	}()
+	if err := trace.CaptureTask(ctx); err != nil {
+		out, err := preparationFailed("initialize_timing", preparationOperationError(ctx, err))
+		out.DiagnosticsIncomplete = true
+		return out, err
+	}
 	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodePrepare(raw)
 	err = preparationOperationError(ctx, err)
@@ -71,14 +79,30 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("load_artifact_store", err)
 	}
-	phase = telemetry.StartStage(ctx, "initialize_durable_timing")
-	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/preparation/timing")
+	phase = telemetry.StartStage(ctx, "load_execution_input")
+	err = req.hydrate(ctx, store)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
-		return Outcome{Status: StatusStageFailed, Phase: "initialize_durable_timing", DiagnosticsIncomplete: true}, err
+		return preparationFailed("load_execution_input", err)
 	}
-	defer func() { finishStageTrace(ctx, &outcome, &retErr, trace) }()
+	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
+	phase = telemetry.StartStage(ctx, "verify_admission")
+	handoff, err := loadAdmission(ctx, store, req)
+	err = preparationOperationError(ctx, err)
+	phase(err)
+	if err != nil {
+		return preparationFailed("verify_admission", err)
+	}
+	phase = telemetry.StartStage(ctx, "verify_preparation_replay")
+	replayed, err := replayPreparation(ctx, store, req, &handoff)
+	phase(err)
+	if err != nil {
+		return preparationFailed("verify_preparation_replay", preparationOperationError(ctx, err))
+	}
+	if replayed {
+		return Outcome{Status: StatusRecorded, Classification: "success"}, nil
+	}
 	logctx.Phase(ctx, "mint_github_token")
 	phase = telemetry.StartStage(ctx, "acquire_github_credentials")
 	token, err := host.mintToken(ctx, owner, name, false)
@@ -98,21 +122,6 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	phase(err)
 	if err != nil {
 		return preparationFailed("write_github_credentials", err)
-	}
-	phase = telemetry.StartStage(ctx, "load_execution_input")
-	err = req.hydrate(ctx, store)
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("load_execution_input", err)
-	}
-	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
-	phase = telemetry.StartStage(ctx, "verify_admission")
-	handoff, err := loadAdmission(ctx, store, req)
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("verify_admission", err)
 	}
 	phase = telemetry.StartStage(ctx, "create_workspace")
 	root := host.PrepareRoot
@@ -140,76 +149,45 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("prepare_snapshot", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
-	logctx.Phase(ctx, "commit_snapshot")
-	phase = telemetry.StartStage(ctx, "upload_snapshot")
-	if err = host.checkAlive(ctx); err == nil {
-		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
-	}
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("upload_snapshot", err)
-	}
-	phase = telemetry.StartStage(ctx, "write_preparation_result")
-	if err = host.checkAlive(ctx); err == nil {
-		err = writePreparationResult(ctx, store, req, false)
-	}
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("write_preparation_result", err)
+	if commitPhase, err := commitPreparation(ctx, host, store, req.Bucket, prepared, workDir); err != nil {
+		return preparationFailed(commitPhase, err)
 	}
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	prepare.CaptureDescription(ctx, prepared)
 	return out, nil
 }
 
-// writeReportingHead retains the admitted head for reporting. A retained head
-// with identical bytes is success. Every failure logs one ERROR
-// review_status_head_write_failed record whose reason separates a failed
-// write (write_failed), a retained head that could not be read back
-// (existing_head_unreadable) and a retained head naming a different commit
-// (head_conflict). A storage failure is logged as service_failure once.
-func writeReportingHead(ctx context.Context, store artifacts.Store, bucket, runID, head string) error {
-	body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
-	size, sum := artifacts.HashBytes(body)
-	reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	key := "runs/" + runID + "/head.json"
-	err := store.PutImmutable(reportCtx, bucket, key, bytes.NewReader(body), size, sum, "application/json")
-	if err == nil {
-		return nil
+func commitPreparation(ctx context.Context, host Host, store artifacts.Store, bucket string, prepared prepare.Result, workDir string) (string, error) {
+	const snapshot = "commit_snapshot"
+	logctx.Phase(ctx, snapshot)
+	done := telemetry.MarkPart(ctx, snapshot)
+	defer done()
+
+	if err := host.checkAlive(ctx); err != nil {
+		return snapshot, preparationOperationError(ctx, err)
 	}
-	reason := "write_failed"
-	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
-		var existing bytes.Buffer
-		_, _, readErr := store.GetExact(reportCtx, bucket, key, &existing, 1024)
-		switch {
-		case readErr != nil:
-			reason, err = "existing_head_unreadable", failure.Wrap("existing reporting head could not be read", readErr)
-		case bytes.Equal(existing.Bytes(), body):
-			return nil
-		default:
-			reason, err = "head_conflict", failure.New("reporting head already records a different commit")
-		}
+	err := stage.UploadRun(ctx, store, bucket, prepared, workDir)
+	var commitErr *stage.PrepareResultCommitError
+	if errors.As(err, &commitErr) {
+		return "commit_result", preparationOperationError(ctx, commitErr.Unwrap())
 	}
-	attrs := []any{"run_id", runID, "key", key, "reason", reason, "detail", reviewer.FailureMessage(err)}
-	if reason == "write_failed" {
-		if _, logged := artifacts.ServiceDetails(err); !logged {
-			err = artifacts.ServiceFailure(ctx, "S3", "RetainReportingHead", key, err)
-		}
-	}
-	if d, ok := artifacts.ServiceDetails(err); ok {
-		attrs = append(attrs, d.LogAttr())
-	}
-	slog.ErrorContext(ctx, "review_status_head_write_failed", attrs...)
-	return err
+	return snapshot, preparationOperationError(ctx, err)
 }
 
-func writePreparationResult(ctx context.Context, store artifacts.Store, req PrepareRequest, duplicate bool) error {
-	body := []byte(fmt.Sprintf(`{"duplicate_head":%t,"review_limit_reached":false}`, duplicate))
-	size, sum := artifacts.HashBytes(body)
-	return artifacts.PutVerified(ctx, store, req.Bucket, "runs/"+req.RunID+"/preparation.json", bytes.NewReader(body), size, sum, "application/json")
+// Only completed spans and screened task identity are needed to diagnose a failure.
+func logPreparationMeasurements(ctx context.Context, phase string) {
+	measurements := telemetry.Collected(ctx)
+	durations := make(map[string]int64)
+	for _, event := range measurements.Events {
+		if event.DurationMS != nil && event.Operation == "" && event.Resource == "" {
+			durations[event.Name] += *event.DurationMS
+		}
+	}
+	args := []any{"phase", phase, "phase_durations_ms", durations}
+	if task := measurements.Task; task != nil {
+		args = append(args, "task_arn", task.TaskARN, "task_family", task.Family, "task_revision", task.Revision)
+	}
+	slog.WarnContext(context.WithoutCancel(ctx), "prepare_failed_measurements", args...)
 }
 
 // preparationFailed records the telemetry phase that failed; describeStage

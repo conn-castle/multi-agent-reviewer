@@ -403,27 +403,53 @@ func resumeExecution(machine, run string, generation int64) string {
 // limitReached reports whether admission recorded this run as a capped head.
 // An absent policy result is not a cap.
 func (c Controller) limitReached(ctx context.Context, run string) (bool, error) {
-	key, err := artifacts.RunKey(run, "preparation.json")
+	body, err := c.readAdmissionArtifact(ctx, run, cloudstage.AdmissionPath)
 	if err != nil {
 		return false, err
 	}
-	if found, probed, err := artifacts.ProbeExists(ctx, c.Store, c.Bucket, key); err != nil || probed && !found {
+	capped := false
+	if body != nil {
+		h, err := cloudstage.DecodeAdmissionRecord(body, run)
+		if err != nil {
+			return false, err
+		}
+		capped = h.Admission.Rejection == "review_limit_reached"
+		if h.Schema == cloudstage.AdmissionSchema {
+			return capped, nil
+		}
+	}
+	body, err = c.readAdmissionArtifact(ctx, run, "preparation.json")
+	if err != nil {
 		return false, err
 	}
-	var body bytes.Buffer
-	if _, _, err := c.Store.GetExact(ctx, c.Bucket, key, &body, artifacts.MaxManifestBytes); err != nil {
-		if absent, absentErr := artifacts.Absent(ctx, c.Store, c.Bucket, key, err); absent || absentErr != nil {
-			return false, absentErr
-		}
-		return false, err
+	if body == nil {
+		return capped, nil
 	}
 	var policy struct {
 		Limit bool `json:"review_limit_reached"`
 	}
-	if json.Unmarshal(body.Bytes(), &policy) != nil {
+	if json.Unmarshal(body, &policy) != nil {
 		return false, failure.New("preparation result is invalid")
 	}
 	return policy.Limit, nil
+}
+
+func (c Controller) readAdmissionArtifact(ctx context.Context, run, path string) ([]byte, error) {
+	key, err := artifacts.RunKey(run, path)
+	if err != nil {
+		return nil, err
+	}
+	if found, probed, err := artifacts.ProbeExists(ctx, c.Store, c.Bucket, key); err != nil || probed && !found {
+		return nil, err
+	}
+	var body bytes.Buffer
+	if _, _, err := c.Store.GetExact(ctx, c.Bucket, key, &body, artifacts.MaxManifestBytes); err != nil {
+		if absent, absentErr := artifacts.Absent(ctx, c.Store, c.Bucket, key, err); absent || absentErr != nil {
+			return nil, absentErr
+		}
+		return nil, err
+	}
+	return append([]byte{}, body.Bytes()...), nil
 }
 
 func attemptID(run string, generation int64, label string) string {

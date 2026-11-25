@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"reflect"
 	"slices"
 
@@ -75,7 +74,7 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 			}
 		}
 	}
-	run, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
+	run, err := stage.LoadPreparedRun(ctx, store, req.Bucket, req.RunID)
 	if err != nil {
 		return out, err
 	}
@@ -83,14 +82,8 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 	if run.Manifest.SchemaVersion != manifests.RunManifestSchema || run.Manifest.Repository.Owner+"/"+run.Manifest.Repository.Name != req.Repository || run.Manifest.PullRequest != req.PullNumber || !reflect.DeepEqual(run.Manifest.Settings, req.Settings) || len(run.Manifest.ReviewerIDs()) != len(req.Providers) {
 		return out, failure.New("recovery input differs from original snapshot")
 	}
-	for _, a := range run.Manifest.Artifacts {
-		key, err := artifacts.RunKey(req.RunID, a.Path)
-		if err != nil {
-			return out, err
-		}
-		if err = store.GetVerified(ctx, req.Bucket, key, io.Discard, a.SizeBytes, a.SHA256); err != nil {
-			return out, failure.Wrap("original prepared input could not be verified", err)
-		}
+	if err := run.VerifyArtifacts(ctx, store, req.Bucket); err != nil {
+		return out, failure.Wrap("original prepared input could not be verified", err)
 	}
 	ids := make([]stage.ProviderAttemptIdentity, len(req.Providers))
 	for i, p := range req.Providers {

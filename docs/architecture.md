@@ -51,13 +51,17 @@ the existing Fargate preparer retained for proven scratch exhaustion before
 upload. Invocation replay verifies the immutable snapshot; both paths share the
 original stage budget and identity.
 
-Preparation pins the repository, pull request, base/head commits, review range,
-reviewer identities/selections, and independent Normalize/Consolidate
-selections. It writes an archive, full postable diff, metadata, and checksums before committing the run
-manifest. Consumers verify sizes and hashes and use independent materialized
-copies. The native review range can be incremental; placement is checked against
-the full PR diff. Git submodules and unresolved Git LFS pointers are rejected
-explicitly. Large repositories remain subject to task resource limits.
+Admission writes `runs/<run_id>/admission.json` with the resolved head, policy
+decision, and checkpoint. Prepare pins the repository, pull request, commits,
+review range, and reviewer and stage selections. It writes
+`snapshots/<run_id>/<sha256>.tar.gz` before committing
+`runs/<run_id>/prepare/result.json.gz`. The gzip result contains the original run
+manifest bytes, the unified diff, and Prepare timings. The manifest pins the
+snapshot and diff by size and SHA-256. Review workers verify the snapshot before
+materializing an independent checkout. The native review range can be
+incremental, and placement is checked against the full PR diff. Prepare rejects
+Git submodules and unresolved Git LFS pointers. Large repositories are subject
+to task resource limits.
 
 Native reviewers receive the checkout and exact target range. MAR does not
 inject PR descriptions, previous findings, discussion history, a review rubric,
@@ -155,7 +159,13 @@ explicitly. It does not create approval or change-request verdicts.
 | Aurora PostgreSQL      | Terminal run/attempt history and publication index                                     |
 | EFS / SSM SecureString | Required native credentials and GitHub/management secrets                              |
 
-Artifacts are under `runs/<run_id>/`. Review commits
+Review records are under `runs/<run_id>/`; checkout snapshots have their own
+top-level prefix. Downstream attempts keep separate identities and verify their
+pinned inputs. For historical runs, readers still recognize the original
+`run-manifest.json` and its separate diff and checkout. A run with both Prepare
+commit formats is ambiguous and fails verification.
+
+Review commits
 `review/<provider>/<reviewer>/<attempt>/result.json.gz` once per attempt, binding the
 manifest, exact native text, measured work, and the capture inventory and final
 part. Full 4 MiB capture parts appear under `output/` alongside the result and
@@ -164,7 +174,7 @@ state. Normalize, Consolidate, and Resume use verified native bytes from the
 result or the historical provider manifest and native file. Normalize and
 Consolidate still commit their manifests after the objects they bind.
 See [Review evidence](review-evidence.md) for the capture and verification
-contracts.
+contracts and [schemas](../schemas/) for the record formats.
 
 ## Triggers, settings, and dashboard
 

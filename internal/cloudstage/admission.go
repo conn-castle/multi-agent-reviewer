@@ -21,7 +21,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-const admissionPath = "admission.json"
+const AdmissionPath = "admission.json"
+const AdmissionSchema = "admission.v2"
+const legacyAdmissionSchema = "admission.v1"
 
 // admissionDeadlineReserve ends admission work this long before the Lambda
 // deadline, so a stalled dependency (SSM, GitHub, DynamoDB, S3) still ends in
@@ -183,7 +185,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		return result, err
 	}
 	operation = "validate_handoff"
-	handoff := AdmissionHandoff{Schema: "admission.v1", InputSHA256: admissionInputHash(req), RepositoryID: identity.RepositoryID, Admission: a}
+	handoff := AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: identity.RepositoryID, Admission: a}
 	if err := validateHandoff(handoff, req, false); err != nil {
 		return result, err
 	}
@@ -191,10 +193,6 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		return result, failure.New("stored admission decision is inconsistent")
 	}
 	logctx.Phase(ctx, "commit_admission_handoff")
-	operation = "write_reporting_head"
-	if err := writeReportingHead(ctx, store, req.Bucket, req.RunID, a.Head); err != nil {
-		return result, err
-	}
 	operation = "encode_handoff"
 	body, err := json.Marshal(handoff)
 	if err != nil {
@@ -204,53 +202,30 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if size > artifacts.MaxManifestBytes {
 		return result, failure.New("admission handoff exceeds artifact limit")
 	}
-	key := artifacts.RunPrefix(req.RunID) + "/" + admissionPath
+	key := artifacts.RunPrefix(req.RunID) + "/" + AdmissionPath
 	operation = "write_handoff"
 	err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
 	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
 		operation = "verify_existing_handoff"
 		var existing bytes.Buffer
-		if err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum); err != nil {
+		if _, _, err = store.GetExact(ctx, req.Bucket, key, &existing, artifacts.MaxManifestBytes); err != nil {
 			return result, existingObjectFailure("existing admission handoff", err)
+		}
+		if !bytes.Equal(existing.Bytes(), body) {
+			// A redrive may meet the same immutable admission written before
+			// this release. Reuse its exact identity if only the schema differs.
+			handoff.Schema = legacyAdmissionSchema
+			legacy, encodeErr := json.Marshal(handoff)
+			if encodeErr != nil || !bytes.Equal(existing.Bytes(), legacy) {
+				return result, existingObjectFailure("existing admission handoff", artifacts.ErrIntegrity)
+			}
+			size, sum = artifacts.HashBytes(existing.Bytes())
 		}
 	}
 	if err != nil {
 		return result, err
 	}
 	result.Handoff = manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
-	// Reporting reads this policy artifact. Duplicate and unchanged heads stay
-	// silent; a capped head gets a skipped Check naming the shared checkpoint
-	// this decision saw, which is the reporter's only source for it.
-	if result.Decision != "accepted" {
-		operation = "write_policy_result"
-		body = []byte(fmt.Sprintf(`{"duplicate_head":%t,"review_limit_reached":%t}`, result.Decision == "duplicate_head", result.Decision == "review_limit_reached"))
-		if result.Decision == "no_changes" {
-			body = []byte(`{"duplicate_head":false,"review_limit_reached":false,"no_changes":true}`)
-		}
-		if result.Decision == "review_limit_reached" {
-			body, err = json.Marshal(struct {
-				Duplicate  bool                       `json:"duplicate_head"`
-				Limit      bool                       `json:"review_limit_reached"`
-				Checkpoint *reviewprogress.Checkpoint `json:"checkpoint"`
-			}{Limit: true, Checkpoint: a.Checkpoint})
-			if err != nil {
-				return result, failure.Wrap("admission policy result could not be encoded", err)
-			}
-		}
-		size, sum = artifacts.HashBytes(body)
-		key = artifacts.RunPrefix(req.RunID) + "/preparation.json"
-		err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
-		if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
-			operation = "verify_existing_policy_result"
-			var existing bytes.Buffer
-			if err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum); err != nil {
-				return result, existingObjectFailure("existing policy result", err)
-			}
-		}
-		if err != nil {
-			return result, err
-		}
-	}
 	operation = "complete"
 	return result, nil
 }
@@ -267,7 +242,7 @@ func existingObjectFailure(what string, err error) error {
 
 func validateHandoff(h AdmissionHandoff, req PrepareRequest, accepted bool) error {
 	a := h.Admission
-	if h.Schema != "admission.v1" || h.InputSHA256 != admissionInputHash(req) || h.RepositoryID < 1 || a.RunID != req.RunID || a.Automatic != req.Automatic || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base || (accepted && (a.Rejection != "" || a.Ordinal < 1)) {
+	if (h.Schema != AdmissionSchema && h.Schema != legacyAdmissionSchema) || h.InputSHA256 != admissionInputHash(req) || h.RepositoryID < 1 || a.RunID != req.RunID || a.Automatic != req.Automatic || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base || (accepted && (a.Rejection != "" || a.Ordinal < 1)) {
 		return failure.New("admission handoff does not match preparation")
 	}
 	return nil
@@ -281,6 +256,33 @@ func validCommit(value string) bool {
 	return err == nil
 }
 
+// DecodeAdmissionRecord verifies the admission facts used by status and recovery.
+func DecodeAdmissionRecord(raw []byte, runID string) (AdmissionHandoff, error) {
+	var h AdmissionHandoff
+	if err := manifests.DecodeJSON(raw, &h); err != nil {
+		return h, failure.Wrap("admission record is invalid", err)
+	}
+	a := h.Admission
+	if (h.Schema != AdmissionSchema && h.Schema != legacyAdmissionSchema) ||
+		!artifacts.ValidSHA256(h.InputSHA256) || h.RepositoryID < 1 || a.RunID != runID ||
+		a.Ordinal < 0 || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base {
+		return h, failure.New("admission record identity is invalid")
+	}
+	if a.Checkpoint != nil && (a.Checkpoint.Ordinal < 1 || !validCommit(a.Checkpoint.Head) || !validCommit(a.Checkpoint.Base)) {
+		return h, failure.New("admission record checkpoint is invalid")
+	}
+	switch a.Rejection {
+	case "":
+		if a.Ordinal < 1 {
+			return h, failure.New("accepted admission record has no ordinal")
+		}
+	case "duplicate_head", "review_limit_reached", "no_changes":
+	default:
+		return h, failure.New("admission record decision is invalid")
+	}
+	return h, nil
+}
+
 func loadAdmission(ctx context.Context, store artifacts.Store, req PrepareRequest) (AdmissionHandoff, error) {
 	var h AdmissionHandoff
 	ref := req.Admission
@@ -288,14 +290,15 @@ func loadAdmission(ctx context.Context, store artifacts.Store, req PrepareReques
 		return h, failure.New("verified admission handoff is required")
 	}
 	var body bytes.Buffer
-	if err := store.GetVerified(ctx, req.Bucket, artifacts.RunPrefix(req.RunID)+"/"+admissionPath, &body, ref.SizeBytes, ref.SHA256); err != nil {
+	if err := store.GetVerified(ctx, req.Bucket, artifacts.RunPrefix(req.RunID)+"/"+AdmissionPath, &body, ref.SizeBytes, ref.SHA256); err != nil {
 		if errors.Is(err, artifacts.ErrIntegrity) {
 			return h, failure.Wrap("admission handoff failed integrity verification", err)
 		}
 		return h, failure.Wrap("admission handoff could not be verified", err)
 	}
-	if err := manifests.DecodeJSON(body.Bytes(), &h); err != nil {
-		return h, failure.Wrap("admission handoff is invalid", err)
+	h, err := DecodeAdmissionRecord(body.Bytes(), req.RunID)
+	if err != nil {
+		return h, err
 	}
 	return h, validateHandoff(h, req, true)
 }

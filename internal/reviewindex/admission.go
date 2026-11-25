@@ -19,6 +19,9 @@ func (p *projection) readAdmission() {
 	body, reason := p.record(key, artifacts.MaxManifestBytes)
 	if reason == "" {
 		reason = version(body, "schema_version", "admission.v1")
+		if reason == unknown {
+			reason = version(body, "schema_version", cloudstage.AdmissionSchema)
+		}
 	}
 	if reason == "" {
 		p.admission = p.decodeAdmission(body)
@@ -33,6 +36,11 @@ func (p *projection) decodeAdmission(body []byte) admissionEvidence {
 	var h cloudstage.AdmissionHandoff
 	if manifests.DecodeJSON(body, &h) != nil || h.RepositoryID < 1 || !artifacts.ValidSHA256(h.InputSHA256) {
 		return admissionEvidence{reason: invalid}
+	}
+	if h.Schema == cloudstage.AdmissionSchema {
+		if _, err := cloudstage.DecodeAdmissionRecord(body, p.run); err != nil {
+			return admissionEvidence{reason: invalid}
+		}
 	}
 	a := h.Admission
 	raw := fields(fields(body)["admission"])

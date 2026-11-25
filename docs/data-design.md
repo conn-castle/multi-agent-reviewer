@@ -336,26 +336,28 @@ Where AWS reports too little, the cause is recorded as unknown.
   tested, timed restore before any step changes how it writes.
 - **Never remove the only copy of a fact.** A fact is written to its new home
   before the object or log line that carries it goes away.
-- **Readers before writers, in separate releases.** Manifest decoding rejects
-  unknown fields, and grouping and finalization verify the evidence index, so
-  every reader learns a new layout in a release before any step writes it. A
-  rolled-back update must still handle reviews the newer release wrote.
+- **Readers ship with writers.** Every reader learns a new layout in the same
+  release that writes it. Older releases cannot read the newer layout, so a
+  release that fails after reviews have run is fixed by a newer release rather
+  than by going back. Stored data stays readable throughout: objects are never
+  overwritten, and the index and collector read every layout permanently.
 - **Proof on the development installation** before the owner's installation:
-  real reviews, a skipped request, an update, an update forced to roll back, a
-  resumed review with both layouts, a review resumed after its snapshot
+  real reviews, a skipped request, an update, an update that fails and rolls
+  back before any review runs on it, a review stored before the update and
+  resumed after it, a review resumed after its snapshot
   expired, a publish that fails before its receipt is saved, a deliberate
   container kill, a load of past reviews, and a rebuild of the index from
   nothing.
 
 ## Stages
 
-| Stage                        | Delivers                                                                                                                                                                                                                                                                                  |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0. Design and protection     | This document. Backup of the data files.                                                                                                                                                                                                                                                  |
-| 1. Logging                   | The log line reference, a shared writer, budget tests, heartbeat, alarms; then each component moved to the standard.                                                                                                                                                                      |
-| 2. Data at the source        | Request receipt. Complete step records. End records, full stop reports, reconciler. Publication receipt with GitHub IDs. Token readers for every tool. Then, readers released first: agent output in one or more objects per step, timing objects no longer written, temporary snapshots. |
-| 3. The index                 | The index schema, the loader for new and past reviews with its coverage report, a read-only query path.                                                                                                                                                                                   |
-| 4. Cost and author responses | Dated price list and cost per review. Author responses read from GitHub and classified.                                                                                                                                                                                                   |
+| Stage                        | Delivers                                                                                                                                                                                                                                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 0. Design and protection     | This document. Backup of the data files.                                                                                                                                                                                                                                                         |
+| 1. Logging                   | The log line reference, a shared writer, budget tests, heartbeat, alarms; then each component moved to the standard.                                                                                                                                                                             |
+| 2. Data at the source        | Request receipt. Complete step records. End records, full stop reports, reconciler. Publication receipt with GitHub IDs. Token readers for every tool. Then, readers released with writers: agent output in one or more objects per step, timing objects no longer written, temporary snapshots. |
+| 3. The index                 | The index schema, the loader for new and past reviews with its coverage report, a read-only query path.                                                                                                                                                                                          |
+| 4. Cost and author responses | Dated price list and cost per review. Author responses read from GitHub and classified.                                                                                                                                                                                                          |
 
 The order may change where one piece turns out to depend on another.
 

@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -175,18 +178,7 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 	} else {
 		// The fixture preparation uses a single commit. The native review
 		// adapter requires a distinct base even for this offline stub.
-		path := filepath.Join(storeDir, artifacts.RunPrefix(reserveRun), "run-manifest.json")
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var manifest map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &manifest); err != nil {
-			t.Fatal(err)
-		}
-		manifest["base_commit"] = reserveJSON(t, strings.Repeat("a", 40))
-		manifest["merge_base_commit"] = manifest["base_commit"]
-		writeReserveFixture(t, path, string(reserveJSON(t, manifest)), 0o600)
+		rewriteReserveManifest(t, filepath.Join(storeDir, artifacts.RunPrefix(reserveRun), artifacts.PrepareResultPath))
 	}
 
 	var logs bytes.Buffer
@@ -291,11 +283,49 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 	assertReserveOutput(t, store, runDir, committed.Evidence, mode, callbackAt)
 }
 
+func rewriteReserveManifest(t *testing.T, path string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		SchemaVersion string          `json:"schema_version"`
+		RunManifest   []byte          `json:"run_manifest"`
+		Measurements  json.RawMessage `json:"measurements"`
+		Diff          json.RawMessage `json:"diff"`
+	}
+	if err := errors.Join(json.NewDecoder(reader).Decode(&result), reader.Close()); err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal(result.RunManifest, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest["base_commit"] = reserveJSON(t, strings.Repeat("a", 40))
+	manifest["merge_base_commit"] = manifest["base_commit"]
+	result.RunManifest = reserveJSON(t, manifest)
+	var encoded bytes.Buffer
+	writer := gzip.NewWriter(&encoded)
+	if err := errors.Join(json.NewEncoder(writer).Encode(result), writer.Close()); err != nil {
+		t.Fatal(err)
+	}
+	writeReserveFixture(t, path, encoded.String(), 0o600)
+}
+
 func serveReserveObjects(w http.ResponseWriter, r *http.Request, dir string) {
-	key, ok := strings.CutPrefix(r.URL.Path, "/"+reserveBucket+"/")
+	bucketPath := "/" + reserveBucket
+	key, ok := strings.CutPrefix(r.URL.Path, bucketPath+"/")
 	if !ok {
-		http.NotFound(w, r)
-		return
+		if r.URL.Path != bucketPath {
+			http.NotFound(w, r)
+			return
+		}
+		key = ""
 	}
 	// The root confines every key to the store.
 	root, err := os.OpenRoot(dir)
@@ -306,6 +336,10 @@ func serveReserveObjects(w http.ResponseWriter, r *http.Request, dir string) {
 	defer root.Close()
 	switch r.Method {
 	case http.MethodGet:
+		if key == "" && r.URL.Query().Get("list-type") == "2" {
+			serveReserveObjectList(w, root.FS(), r.URL.Query().Get("prefix"))
+			return
+		}
 		http.ServeFileFS(w, r, root.FS(), key)
 	case http.MethodPut:
 		body, err := io.ReadAll(r.Body)
@@ -329,6 +363,32 @@ func serveReserveObjects(w http.ResponseWriter, r *http.Request, dir string) {
 	default:
 		http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
 	}
+}
+
+func serveReserveObjectList(w http.ResponseWriter, store fs.FS, prefix string) {
+	type object struct{ Key string }
+	result := struct {
+		XMLName  xml.Name `xml:"ListBucketResult"`
+		Contents []object
+	}{}
+	// The caller probes with MaxKeys=1. WalkDir visits keys in lexical order.
+	first := errors.New("first matching key")
+	err := fs.WalkDir(store, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && strings.HasPrefix(path, prefix) {
+			result.Contents = []object{{Key: path}}
+			return first
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, first) {
+		http.Error(w, "list objects", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	_ = xml.NewEncoder(w).Encode(result)
 }
 
 func assertReserveOutput(t *testing.T, store artifacts.Store, runDir string, ref reviewer.EvidenceReference, mode string, callbackAt time.Time) {

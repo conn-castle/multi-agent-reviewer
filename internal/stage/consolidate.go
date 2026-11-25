@@ -76,7 +76,7 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 		return result
 	}
 	phase = telemetry.Start(ctx, "download_run_manifest")
-	run, err := LoadRunManifest(ctx, req.Store, req.Bucket, req.RunID)
+	run, err := LoadPreparedRun(ctx, req.Store, req.Bucket, req.RunID)
 	phase(err)
 	if err != nil {
 		result.Err = reviewer.WithSecondary(aggregateFailure(ClassificationArtifactTransfer, "s3-download", "run manifest could not be verified"), err)
@@ -123,7 +123,7 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 	}
 	work.manifest.Input = &input
 	phase = telemetry.Start(ctx, "download_diff")
-	diff, err := getVerifiedRunBytes(ctx, req.Store, req.Bucket, req.RunID, input.Diff, findings.DiffLimitBytes)
+	diff, err := run.loadDiff(ctx, req.Store, req.Bucket, input.Diff)
 	phase(err)
 	if err != nil {
 		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(ClassificationArtifactTransfer, "s3-download", "reviewed diff could not be verified"))

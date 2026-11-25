@@ -241,15 +241,13 @@ func keys(out io.Writer) error {
 		return err
 	}
 	relative := map[string]string{
-		"preparation_timing":         "preparation/timing/" + attempt + "/0001.json",
-		"status_timing":              "status/timing/" + attempt + "/0001.json",
-		"finalization_timing":        "finalization/timing/" + attempt + "/0001.json",
 		"review_result":              manifests.ReviewResultPath(provider, reviewerKey, attempt),
 		"review_launch_evidence":     manifests.ReviewPrefix(provider, reviewerKey, attempt) + "/evidence/launch/0.json",
 		"provider_timing":            strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "timing/" + attempt + "/0001.json",
 		"extraction_timing":          manifests.NormalizationPath(reviewerKey, norm, "timing/"+attempt+"/0001.json"),
 		"normalization_timing":       strings.TrimSuffix(manifests.ConsolidationAttemptPath(norm), "manifest.json") + "timing/" + attempt + "/0001.json",
 		"run_manifest":               "run-manifest.json",
+		"prepare_result":             artifacts.PrepareResultPath,
 		"stored_input":               cloudstage.StoredInputPath,
 		"recovery_input":             cloudstage.RecoveryInputPath(1),
 		"admission":                  "admission.json",
@@ -282,6 +280,10 @@ func keys(out io.Writer) error {
 	manifestKey, err := artifacts.ManifestKey(run)
 	if err != nil || manifestKey != result["run_manifest"] {
 		return fmt.Errorf("run manifest key differs from artifacts.ManifestKey")
+	}
+	result["snapshot"], err = artifacts.SnapshotKey(run, strings.Repeat("a", 64))
+	if err != nil {
+		return err
 	}
 	result["publish_result"] = publish.TaskResultKey(run, 3, 2)
 	task := "arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef"

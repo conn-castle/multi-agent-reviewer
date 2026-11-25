@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
@@ -62,6 +66,41 @@ func TestCurrentRecordsWithCaseVariantMembersAreInvalid(t *testing.T) {
 				t.Fatal(err)
 			}
 			hasIssue(t, runLoad(t, url, s, false), key, "invalid_record")
+		})
+	}
+}
+
+func TestBundledRunManifestRejectsAmbiguousMembers(t *testing.T) {
+	url, conn := database(t)
+	for _, member := range []string{"head_commit", "HEAD_COMMIT"} {
+		t.Run(member, func(t *testing.T) {
+			s := fixtureStore{t.TempDir()}
+			input := start(t, s, "fixture", reviewer.Codex)
+			h := host(t, s)
+			if _, err := cloudstage.FixturePrepare(t.Context(), encode(t, input), h); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := stage.LoadPreparedRun(t.Context(), s, testBucket, input.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := bytes.Replace(loaded.Raw, []byte(`"head_commit":`),
+				[]byte(`"`+member+`":"`+loaded.Manifest.HeadCommit+`","head_commit":`), 1)
+			if bytes.Equal(loaded.Raw, raw) {
+				t.Fatal("fixture has no head_commit member")
+			}
+			key := runKey(input.RunID, artifacts.PrepareResultPath)
+			if err := os.Remove(s.path(key)); err != nil {
+				t.Fatal(err)
+			}
+			size, sum := artifacts.HashBytes(raw)
+			result := prepare.Result{Manifest: loaded.Manifest, ManifestBytes: raw, ManifestSize: size, ManifestSHA256: sum}
+			if err := stage.UploadRun(t.Context(), s, testBucket, result, filepath.Join(h.PrepareRoot, "prepare")); err != nil {
+				t.Fatal(err)
+			}
+			hasIssue(t, runLoad(t, url, s, false), key, "invalid_record")
+			get(t, conn, true, `SELECT head_commit IS NULL AND unavailable->>'head_commit'='invalid_record'
+				FROM mar_index.reviews WHERE run_id=$1`, input.RunID)
 		})
 	}
 }

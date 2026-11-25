@@ -538,13 +538,34 @@ func TestOfferRetriesUntilOriginalCheckExists(t *testing.T) {
 }
 
 func TestResumePR31Corpus(t *testing.T) {
-	t.Run("new Review results", func(t *testing.T) { testResumePR31Corpus(t, "") })
-	t.Run("legacy reviewer reused with new stages", func(t *testing.T) { testResumePR31Corpus(t, "legacy") })
+	t.Run("legacy Prepare with new Review results", func(t *testing.T) { testResumePR31Corpus(t, "", false) })
+	t.Run("legacy reviewer reused with new stages", func(t *testing.T) { testResumePR31Corpus(t, "legacy", false) })
+	t.Run("current Prepare with new Review results", func(t *testing.T) { testResumePR31Corpus(t, "", true) })
 }
 
-func testResumePR31Corpus(t *testing.T, layout string) {
+func testResumePR31Corpus(t *testing.T, layout string, currentPrepare bool) {
 	f := newFixtureWithCapture(t, layout)
 	ctx := context.Background()
+	if currentPrepare {
+		prefix := artifacts.RunPrefix(runID) + "/"
+		manifest := f.s.objects[prefix+"run-manifest.json"]
+		run, err := stage.DecodeRunManifest(manifest, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		for _, name := range []string{"checkout.tar.gz", "diff.patch"} {
+			if err := os.WriteFile(filepath.Join(dir, name), f.s.objects[prefix+name], 0600); err != nil {
+				t.Fatal(err)
+			}
+			delete(f.s.objects, prefix+name)
+		}
+		delete(f.s.objects, prefix+"run-manifest.json")
+		prepared := prepare.Result{Manifest: run.Manifest, ManifestBytes: manifest, ManifestSize: run.Size, ManifestSHA256: run.SHA256}
+		if err := stage.UploadRun(ctx, f.s, bucket, prepared, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
 	original := append([]byte(nil), f.s.objects["runs/"+runID+"/execution-input.json"]...)
 	arn, e := f.controller.Handle(ctx, f.action)
 	if e != nil {

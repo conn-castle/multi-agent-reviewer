@@ -136,7 +136,19 @@ func validSegment(value string) bool {
 	return !strings.Contains(value, "/") && ValidRelativePath(value) == nil
 }
 
-// ManifestKey is the run completion marker.
+const PrepareResultPath = "prepare/result.json.gz"
+
+func SnapshotKey(runID, sha256 string) (string, error) {
+	if !ValidID(runID) {
+		return "", failure.New("snapshot run identity is invalid")
+	}
+	if !ValidSHA256(sha256) {
+		return "", failure.New("snapshot digest is invalid")
+	}
+	return "snapshots/" + runID + "/" + sha256 + ".tar.gz", nil
+}
+
+// ManifestKey is the legacy run completion marker.
 func ManifestKey(runID string) (string, error) {
 	return RunKey(runID, "run-manifest.json")
 }

@@ -960,7 +960,7 @@ func (m *memStore) GetVerified(_ context.Context, _, key string, dest io.Writer,
 func (m *memStore) GetExact(_ context.Context, _, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
 	data, ok := m.objects[key]
 	if !ok {
-		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey"}
+		return 0, "", publisherServiceError{code: "NoSuchKey", status: 404}
 	}
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		return 0, "", io.ErrUnexpectedEOF

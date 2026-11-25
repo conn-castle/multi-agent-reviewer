@@ -11,6 +11,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -34,11 +35,18 @@ type verified struct {
 }
 
 func verify(ctx context.Context, req Request, store artifacts.Store) (verified, error) {
-	runRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, req.RunManifest, maxManifestBytes)
+	loaded, err := stage.LoadPreparedRun(ctx, store, req.Bucket, req.RunID)
 	if err != nil {
-		return verified{}, s3OrVerify(err, "run manifest could not be verified")
+		message := "run manifest could not be verified"
+		if detail := failure.Message(err); detail != "" {
+			message += ": " + detail
+		}
+		return verified{}, s3OrVerify(err, message)
 	}
-	run, err := decodeRunManifest(runRaw)
+	if loaded.Size != req.RunManifest.SizeBytes || loaded.SHA256 != req.RunManifest.SHA256 {
+		return verified{}, s3OrVerify(artifacts.ErrIntegrity, "run manifest could not be verified")
+	}
+	run, err := decodeRunManifest(loaded.Raw)
 	if err != nil {
 		return verified{}, err
 	}

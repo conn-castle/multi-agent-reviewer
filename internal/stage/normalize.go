@@ -98,6 +98,10 @@ func PrepareNormalization(ctx context.Context, store artifacts.Store, bucket str
 	}
 	run, err := LoadRunManifest(ctx, store, bucket, id.RunID)
 	if err != nil {
+		var classified *reviewer.Error
+		if errors.As(err, &classified) {
+			return work, err
+		}
 		return work, normalizationFailure(ClassificationArtifactTransfer, "s3-download", "run manifest could not be verified")
 	}
 	if err := selectedReviewer(run.Manifest, id.Provider, id.ReviewerKey()); err != nil {

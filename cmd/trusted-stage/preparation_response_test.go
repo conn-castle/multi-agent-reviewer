@@ -24,6 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 func preparationTestJSON(t *testing.T, value any) []byte {
@@ -138,7 +139,7 @@ func TestLivePreparationDescriptionResponse(t *testing.T) {
 	check := func(ctx context.Context) error {
 		if stopAfterPreparation {
 			store.mu.Lock()
-			committed := len(store.objects["runs/ffffffffffffffff/preparation.json"]) > 0
+			committed := len(store.objects["runs/ffffffffffffffff/"+artifacts.PrepareResultPath]) > 0
 			store.mu.Unlock()
 			if committed {
 				return errors.New("controlled final liveness failure")
@@ -184,7 +185,11 @@ func TestLivePreparationDescriptionResponse(t *testing.T) {
 		t.Fatalf("full description = %s (%v)", fields["review_description"], err)
 	}
 	firstCalls := append([]string(nil), calls...)
-	manifest := store.objects["runs/aaaaaaaaaaaaaaaa/run-manifest.json"]
+	loaded, _, err := stage.DecodePrepareResult(store.objects["runs/aaaaaaaaaaaaaaaa/"+artifacts.PrepareResultPath], "aaaaaaaaaaaaaaaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := loaded.Raw
 	var snapshot prepare.Manifest
 	if err := json.Unmarshal(manifest, &snapshot); err != nil {
 		t.Fatal(err)
@@ -274,7 +279,7 @@ func TestLivePreparationDescriptionResponse(t *testing.T) {
 
 	stopAfterPreparation = true
 	raw, err = invokePreparation(t, handler, admittedPreparation(t, store, "ffffffffffffffff", base, head))
-	if len(store.objects["runs/ffffffffffffffff/preparation.json"]) == 0 ||
+	if len(store.objects["runs/ffffffffffffffff/"+artifacts.PrepareResultPath]) == 0 ||
 		!errors.As(err, &failure) || failure.Type != "PreparationFailed" || len(raw) != 0 {
 		t.Fatalf("final liveness failure after commit returned a response: %q (%v)", raw, err)
 	}

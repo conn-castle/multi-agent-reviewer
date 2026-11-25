@@ -133,20 +133,22 @@ const NORMALIZATION_FAILURE_OBJECTS = [
   "runs/*/extraction/*/*/manifest.json",
 ];
 
-// Run objects Prepare commits through artifacts.PutVerified. Recovering an
-// ambiguous write first lists the exact key as a prefix, so an absent object
-// is proven absent instead of read back as a denied GET.
-const PREPARED_RUN_OBJECTS = [
+const SNAPSHOT_OBJECT = "snapshots/*/*.tar.gz";
+const PREPARE_COMMIT_READS = [
+  "runs/*/run-manifest.json",
+  "runs/*/prepare/result.json.gz",
+];
+const PREPARED_RUN_OBJECTS = [PREPARE_COMMIT_READS[1], SNAPSHOT_OBJECT];
+// Replay and capacity fallback protect partial uploads from either layout.
+const LEGACY_PREPARED_RUN_OBJECTS = [
+  PREPARE_COMMIT_READS[0],
   "runs/*/checkout.tar.gz",
   "runs/*/diff.patch",
-  "runs/*/run-manifest.json",
 ];
 
-// The completion manifests Publish probes by exact key before reading. Its
-// ListBucket is conditioned to these keys, so an uncommitted completion
-// manifest is proven absent rather than read as a denied GET. The run
-// manifest must exist by then and is read without a probe.
+// The objects Publish probes by exact key before reading.
 const PUBLISH_EXACT_OBJECTS = [
+  ...PREPARE_COMMIT_READS,
   ...REVIEW_COMMITS,
   "runs/*/normalization/*/manifest.json",
 ];
@@ -158,6 +160,7 @@ const RECOVERY_READS = [
   "runs/*/execution-input.json",
   "runs/*/recovery/*/execution-input.json",
   "runs/*/checkout.tar.gz",
+  SNAPSHOT_OBJECT,
   "runs/*/diff.patch",
   "deployments/*.json",
 ];
@@ -165,7 +168,8 @@ const RECOVERY_READS = [
 const REPORTING_READS = [
   "runs/*/head.json",
   "runs/*/preparation.json",
-  "runs/*/run-manifest.json",
+  "runs/*/admission.json",
+  ...PREPARE_COMMIT_READS,
   ...NATIVE_SOURCE_OBJECTS,
   ...NORMALIZATION_OBJECTS,
   "runs/*/normalization/*/manifest.json",
@@ -173,7 +177,7 @@ const REPORTING_READS = [
 ];
 
 const NORMALIZATION_STATUS_READS = [
-  "runs/*/run-manifest.json",
+  ...PREPARE_COMMIT_READS,
   ...NATIVE_SOURCE_OBJECTS,
   ...NORMALIZATION_OBJECTS,
 ];
@@ -551,13 +555,11 @@ export class ReviewerStack extends cdk.Stack {
       githubKey,
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
-      // Timing and prepared artifacts reconcile ambiguous conditional writes.
-      s3VerifiedWrites: [
-        ...PREPARED_RUN_OBJECTS,
-        "runs/*/preparation.json",
-        "runs/*/preparation/timing/*",
+      s3VerifiedWrites: PREPARED_RUN_OBJECTS,
+      s3ReadPatterns: [
+        "runs/*/execution-input.json",
+        ...LEGACY_PREPARED_RUN_OBJECTS,
       ],
-      s3ReadPatterns: ["runs/*/execution-input.json"],
     });
     const fixturePrepareTask = trustedStage(this, "FixturePrepareTask", {
       cpu: 256,
@@ -567,8 +569,25 @@ export class ReviewerStack extends cdk.Stack {
       securityGroup: prepareSg,
       bucket,
       s3VerifiedWrites: PREPARED_RUN_OBJECTS,
-      s3ReadPatterns: ["runs/*/execution-input.json"],
+      s3ReadPatterns: [
+        "runs/*/execution-input.json",
+        ...LEGACY_PREPARED_RUN_OBJECTS,
+      ],
     });
+
+    for (const task of [prepareTask, fixturePrepareTask]) {
+      grantExactListing(
+        bucket,
+        task.definition.taskRole,
+        LEGACY_PREPARED_RUN_OBJECTS,
+      );
+    }
+
+    const reviewReads = [
+      ...PREPARE_COMMIT_READS,
+      "runs/*/checkout.tar.gz",
+      SNAPSHOT_OBJECT,
+    ];
 
     const reviewTasks: Record<string, StageTask> = {};
     for (const provider of [
@@ -588,10 +607,7 @@ export class ReviewerStack extends cdk.Stack {
           command: ["cloud-stage", "review"],
           securityGroup: modelSg,
           bucket,
-          s3ReadPatterns: [
-            "runs/*/run-manifest.json",
-            "runs/*/checkout.tar.gz",
-          ],
+          s3ReadPatterns: reviewReads,
           s3CreatePatterns: REVIEW_WRITES.map((path) =>
             providerReviewPath(path, provider),
           ),
@@ -615,12 +631,12 @@ export class ReviewerStack extends cdk.Stack {
     // own prefix. Consolidate reads committed Normalize results
     // and the diff. Neither reads the checkout; the normalizer image is shared.
     const normalizationReads = [
-      "runs/*/run-manifest.json",
+      ...PREPARE_COMMIT_READS,
       ...NATIVE_SOURCE_OBJECTS,
     ];
     const consolidationReads = [
       "runs/*/recovery/*/execution-input.json",
-      "runs/*/run-manifest.json",
+      ...PREPARE_COMMIT_READS,
       "runs/*/execution-input.json",
       "runs/*/diff.patch",
       ...NATIVE_SOURCE_OBJECTS,
@@ -690,9 +706,12 @@ export class ReviewerStack extends cdk.Stack {
       command: ["cloud-stage", "review"],
       securityGroup: modelSg,
       bucket,
-      s3ReadPatterns: ["runs/*/run-manifest.json", "runs/*/checkout.tar.gz"],
+      s3ReadPatterns: reviewReads,
       s3CreatePatterns: [REVIEW_RESULT],
     });
+    for (const task of [...Object.values(reviewTasks), fixtureReviewTask]) {
+      grantExactListing(bucket, task.definition.taskRole, PREPARE_COMMIT_READS);
+    }
     const fixtureReviewTasks = Object.fromEntries(
       ["codex", "claude", "antigravity", "grok", "muse"].map((provider) => [
         provider,
@@ -759,25 +778,25 @@ export class ReviewerStack extends cdk.Stack {
       props.imageDigests.trusted,
     );
     // Loaders tell a missing provider manifest, native source, diff, or
-    // normalization from denied access with an exact-key list probe. The run
-    // manifest and stored input must exist by then and are read without one.
+    // normalization from denied access with an exact-key list probe. The two
+    // Prepare commit keys are probed to reject an ambiguous layout.
     // Fixture stages get the same grants so fixture runs exercise the same
     // absence path.
     for (const task of [
       ...Object.values(normalizationTasks),
       fixtureNormalizationTask,
     ]) {
-      grantExactListing(
-        bucket,
-        task.definition.taskRole,
-        NATIVE_SOURCE_OBJECTS,
-      );
+      grantExactListing(bucket, task.definition.taskRole, [
+        ...PREPARE_COMMIT_READS,
+        ...NATIVE_SOURCE_OBJECTS,
+      ]);
     }
     for (const task of [
       ...Object.values(consolidationTasks),
       fixtureConsolidationTask,
     ]) {
       grantExactListing(bucket, task.definition.taskRole, [
+        ...PREPARE_COMMIT_READS,
         "runs/*/diff.patch",
         ...NATIVE_SOURCE_OBJECTS,
         ...NORMALIZATION_OBJECTS,
@@ -969,8 +988,10 @@ export class ReviewerStack extends cdk.Stack {
       "ecs-stopped",
     );
     const completionReads = [
-      "runs/*/run-manifest.json",
-      ...RECOVERY_READS.filter((p) => p !== "runs/*/checkout.tar.gz"),
+      ...PREPARE_COMMIT_READS,
+      ...RECOVERY_READS.filter(
+        (p) => p !== "runs/*/checkout.tar.gz" && p !== SNAPSHOT_OBJECT,
+      ),
       ...NATIVE_SOURCE_OBJECTS,
       ...NORMALIZATION_OBJECTS,
       "runs/*/normalization/*/*",
@@ -1156,6 +1177,7 @@ export class ReviewerStack extends cdk.Stack {
       NORMALIZATION_STATUS_READS,
     );
     grantExactListing(bucket, normalizationStatus.role!, [
+      ...PREPARE_COMMIT_READS,
       ...NATIVE_SOURCE_OBJECTS,
       ...NORMALIZATION_OBJECTS,
     ]);
@@ -1195,7 +1217,7 @@ export class ReviewerStack extends cdk.Stack {
       reconciliation.role!.roleArn,
     );
     grantReadOnly(bucket, reconciliation.role!, [
-      "runs/*/run-manifest.json",
+      ...PREPARE_COMMIT_READS,
       ...REVIEW_COMMITS,
       LEGACY_REVIEW_LAUNCH,
       REVIEW_LAUNCH,
@@ -1206,6 +1228,7 @@ export class ReviewerStack extends cdk.Stack {
       REVIEW_RECONCILIATION_FAILURE,
     ]);
     grantExactListing(bucket, reconciliation.role!, [
+      ...PREPARE_COMMIT_READS,
       ...REVIEW_COMMITS,
       REVIEW_LAUNCH,
     ]);
@@ -1236,26 +1259,16 @@ export class ReviewerStack extends cdk.Stack {
       repository.repositoryUriForDigest(props.imageDigests["review-status"]),
     );
     githubKey.grantRead(admission);
-    const admissionObjects = [
-      "admission.json",
-      "head.json",
-      "preparation.json",
-    ];
     admission.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],
-        resources: admissionObjects.map((name) =>
-          bucket.arnForObjects(`runs/*/${name}`),
-        ),
+        resources: [bucket.arnForObjects("runs/*/admission.json")],
       }),
     );
-    grantReadOnly(
-      bucket,
-      admission.role!,
-      [...admissionObjects, "execution-input.json"].map(
-        (name) => `runs/*/${name}`,
-      ),
-    );
+    grantReadOnly(bucket, admission.role!, [
+      "runs/*/admission.json",
+      "runs/*/execution-input.json",
+    ]);
     // Prepare reads its verified inputs by digest and never probes them, so
     // they get no listing.
     grantReadOnly(bucket, prepareTask.definition.taskRole, [
@@ -1284,22 +1297,13 @@ export class ReviewerStack extends cdk.Stack {
         repository.repositoryUriForDigest(props.imageDigests.trusted),
       );
       grantReadOnly(bucket, fn.role!, [
-        ...PREPARED_RUN_OBJECTS,
+        ...LEGACY_PREPARED_RUN_OBJECTS,
         "runs/*/execution-input.json",
         "runs/*/admission.json",
         "deployments/*.json",
       ]);
-      grantVerifiedWrites(bucket, fn.role!, [
-        ...PREPARED_RUN_OBJECTS,
-        "runs/*/preparation.json",
-      ]);
-      if (mode === "prepare") {
-        grantVerifiedWrites(bucket, fn.role!, ["runs/*/preparation/timing/*"]);
-      } else {
-        // Fixture preparation has no durable timing trace. Keep its existing
-        // create-only scope without adding unused readback/list authority.
-        grantCreateOnly(bucket, fn.role!, "runs/*/preparation/timing/");
-      }
+      grantVerifiedWrites(bucket, fn.role!, PREPARED_RUN_OBJECTS);
+      grantExactListing(bucket, fn.role!, LEGACY_PREPARED_RUN_OBJECTS);
       return fn;
     };
     const prepareLambda = prepareFunction("PrepareLambda", "prepare");
@@ -2181,7 +2185,7 @@ export class ReviewerStack extends cdk.Stack {
       }),
     );
     grantReadOnly(bucket, management.role!, [
-      "runs/*/run-manifest.json",
+      ...PREPARE_COMMIT_READS,
       "runs/*/execution-input.json",
       "runs/*/recovery/*/execution-input.json",
       ...REVIEW_COMMITS,
@@ -2190,7 +2194,10 @@ export class ReviewerStack extends cdk.Stack {
       "runs/*/normalization/*/call-log",
       "deployments/*.json",
     ]);
-    grantExactListing(bucket, management.role!, REVIEW_COMMITS);
+    grantExactListing(bucket, management.role!, [
+      ...PREPARE_COMMIT_READS,
+      ...REVIEW_COMMITS,
+    ]);
     grantCreateOnly(bucket, management.role!, "runs/*/execution-input.json");
     grantCreateOnly(bucket, management.role!, "deployments/");
     management.addToRolePolicy(

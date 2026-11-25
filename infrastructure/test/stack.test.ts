@@ -1348,11 +1348,7 @@ test("admission skips finish before Fargate and accepted work carries a verified
     template,
     fn.Properties.Role["Fn::GetAtt"][0],
   );
-  const writes = [
-    "runs/*/admission.json",
-    "runs/*/head.json",
-    "runs/*/preparation.json",
-  ];
+  const writes = ["runs/*/admission.json"];
   expect(objectPatterns(statements, "s3:PutObject")).toEqual(writes);
   expect(objectPatterns(statements, "s3:GetObject")).toEqual(
     [...writes, "runs/*/execution-input.json", "deployments/*.json"].sort(),
@@ -1467,9 +1463,12 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/execution-input.json",
       "runs/*/recovery/*/execution-input.json",
       "runs/*/checkout.tar.gz",
+      "snapshots/*/*.tar.gz",
       "runs/*/diff.patch",
       "runs/*/head.json",
       "runs/*/preparation.json",
+      "runs/*/admission.json",
+      "runs/*/prepare/result.json.gz",
       "runs/*/run-manifest.json",
       "runs/*/providers/*/review/*/manifest.json",
       "runs/*/providers/*/review/*/native-output",
@@ -1499,6 +1498,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
           "runs/*/execution-input.json",
           "runs/*/recovery/*/execution-input.json",
           "runs/*/checkout.tar.gz",
+          "snapshots/*/*.tar.gz",
           "runs/*/diff.patch",
         ].includes(p),
     ),
@@ -3575,6 +3575,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
         ...native,
         ...extraction,
         "runs/*/run-manifest.json",
+        "runs/*/prepare/result.json.gz",
         "runs/*/extraction/*/*/timing/*",
       ].sort(),
       writes: ["runs/*/extraction/*", "runs/*/extraction/*/*/timing/*"],
@@ -3590,6 +3591,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
       ...native,
       ...extraction,
       "runs/*/run-manifest.json",
+      "runs/*/prepare/result.json.gz",
       "runs/*/normalization/*/*",
       "runs/*/normalization/*/timing/*",
     ].sort(),
@@ -3602,6 +3604,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
       ...native,
       ...extraction,
       "runs/*/run-manifest.json",
+      "runs/*/prepare/result.json.gz",
       "runs/*/normalization/*/*",
       "runs/*/normalization/*/timing/*",
     ].sort(),
@@ -3848,6 +3851,8 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
   expect(listStatements[0].Condition).toEqual({
     StringLike: {
       "s3:prefix": [
+        "runs/*/run-manifest.json",
+        "runs/*/prepare/result.json.gz",
         "runs/*/providers/*/review/*/manifest.json",
         "runs/*/review/*/*/*/result.json.gz",
         "runs/*/review/*/*/*/evidence/launch/*.json",
@@ -4269,8 +4274,22 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   ]
     .map((name) => `runs/*/extraction/*/*/${name}`)
     .sort();
-  const extractionProbes = [...native].sort();
+  const prepareCommit = [
+    "runs/*/prepare/result.json.gz",
+    "runs/*/run-manifest.json",
+  ];
+  const prepareWrites = [
+    "runs/*/prepare/result.json.gz",
+    "snapshots/*/*.tar.gz",
+  ];
+  const prepareLegacyReads = [
+    "runs/*/checkout.tar.gz",
+    "runs/*/diff.patch",
+    "runs/*/run-manifest.json",
+  ];
+  const extractionProbes = [...prepareCommit, ...native].sort();
   const groupingProbes = [
+    ...prepareCommit,
     "runs/*/diff.patch",
     ...native,
     ...[
@@ -4284,6 +4303,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     ].map((name) => `runs/*/extraction/*/*/${name}`),
   ].sort();
   const finalizeProbes = [
+    ...prepareCommit,
     "runs/*/providers/*/review/*/manifest.json",
     "runs/*/review/*/*/*/result.json.gz",
     "runs/*/normalization/*/manifest.json",
@@ -4295,28 +4315,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   // loaders' absence checks. Inputs read only by digest get no listing.
   // Completion reloads each task's own result through exact-key probes.
   const listings: Array<[RegExp, string[][]]> = [
-    [
-      /^PrepareTask/,
-      [
-        [
-          "runs/*/checkout.tar.gz",
-          "runs/*/diff.patch",
-          "runs/*/preparation.json",
-          "runs/*/preparation/timing/*",
-          "runs/*/run-manifest.json",
-        ],
-      ],
-    ],
-    [
-      /^FixturePrepareTask/,
-      [
-        [
-          "runs/*/checkout.tar.gz",
-          "runs/*/diff.patch",
-          "runs/*/run-manifest.json",
-        ],
-      ],
-    ],
+    [/^(Fixture)?PrepareTask/, [prepareWrites, prepareLegacyReads]],
     [/^(Fixture)?FinalizeTask/, [finalizeProbes]],
     [
       /^(Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask/,
@@ -4330,13 +4329,14 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         ["runs/*/normalization/*/timing/*"],
       ],
     ],
-    [/^FixtureReviewTask/, [[...native].sort()]],
+    [/^FixtureReviewTask/, [prepareCommit, [...native].sort()]],
     ...["codex", "claude", "antigravity", "grok", "muse"].map(
       (provider): [RegExp, string[][]] => [
         new RegExp(
           `^${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`,
         ),
         [
+          prepareCommit,
           native
             .map((p) =>
               p
@@ -4400,23 +4400,10 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         (action) =>
           action.startsWith("s3:GetBucket") || action.startsWith("s3:List"),
       );
-    // Prepare commits its snapshot through verified writes: it creates, reads
-    // back, and lists as an exact prefix only the keys it writes, including
-    // timing. No Prepare role can write another stage's objects.
-    const prepared = [
-      "runs/*/checkout.tar.gz",
-      "runs/*/diff.patch",
-      "runs/*/run-manifest.json",
-    ];
-    const verified = isPrepare
-      ? [
-          ...prepared,
-          "runs/*/preparation.json",
-          "runs/*/preparation/timing/*",
-        ].sort()
-      : id.startsWith("FixturePrepareTask")
-        ? prepared
-        : undefined;
+    // Prepare lists both layout candidates and creates only its new objects.
+    const verified = /^(Fixture)?PrepareTask/.test(id)
+      ? prepareWrites
+      : undefined;
     expect({ id, lists: byText(listPrefixes(statements)) }).toEqual({
       id,
       lists: byText(listings.find(([pattern]) => pattern.test(id))?.[1] ?? []),
@@ -4437,6 +4424,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(objectPatterns(statements, "s3:GetObject")).toEqual(
         [
           ...verified,
+          ...prepareLegacyReads,
           "runs/*/execution-input.json",
           ...(isPrepare ? ["runs/*/admission.json", "deployments/*.json"] : []),
         ].sort(),
@@ -4552,7 +4540,8 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     "extraction_evidence_index",
     "extraction_agent_output",
   ];
-  const prepared = ["checkout", "diff", "run_manifest"];
+  const prepareCommit = ["run_manifest", "prepare_result"];
+  const prepared = ["checkout", "snapshot", "diff", ...prepareCommit];
   const normalization = ["normalization_manifest", "normalization_warnings"];
   // reads: every key the role's code reads. probes: every key it lists by
   // exact prefix (artifacts.ExactObjectExists, ProbeExists, Absent, and
@@ -4560,7 +4549,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   const roles: Record<string, { reads: string[]; probes: string[] }> = {
     Management: {
       reads: [
-        "run_manifest",
+        ...prepareCommit,
         "stored_input",
         "recovery_input",
         "provider_manifest",
@@ -4570,69 +4559,69 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "normalization_call_log",
         "deployment",
       ],
-      probes: ["provider_manifest", "review_result"],
+      probes: [...prepareCommit, "provider_manifest", "review_result"],
     },
     PrepareLambda: {
-      reads: [
-        ...prepared,
-        "preparation",
-        "stored_input",
-        "admission",
-        "deployment",
-      ],
-      probes: [...prepared, "preparation"],
+      reads: [...prepared, "stored_input", "admission", "deployment"],
+      probes: prepared,
     },
     FixturePrepareLambda: {
-      reads: [
-        ...prepared,
-        "preparation",
-        "stored_input",
-        "admission",
-        "deployment",
-      ],
-      probes: [...prepared, "preparation"],
+      reads: [...prepared, "stored_input", "admission", "deployment"],
+      probes: prepared,
     },
     PrepareTask: {
-      reads: [
-        ...prepared,
-        "preparation",
-        "stored_input",
-        "admission",
-        "deployment",
-      ],
-      probes: [...prepared, "preparation"],
+      reads: [...prepared, "stored_input", "admission", "deployment"],
+      probes: prepared,
     },
     FixturePrepareTask: {
       reads: [...prepared, "stored_input"],
       probes: prepared,
     },
     ExtractTask: {
-      reads: ["run_manifest", ...native, ...extraction],
-      probes: [...native, ...extraction],
+      reads: [...prepareCommit, ...native, ...extraction],
+      probes: [...prepareCommit, ...native, ...extraction],
     },
     FixtureExtractTask: {
-      reads: ["run_manifest", ...native, ...extraction],
-      probes: [...native, ...extraction],
+      reads: [...prepareCommit, ...native, ...extraction],
+      probes: [...prepareCommit, ...native, ...extraction],
     },
     NormalizeTask: {
       reads: [
         "recovery_input",
-        "run_manifest",
+        ...prepareCommit,
         "stored_input",
         "deployment",
         "diff",
         ...native,
         ...extraction,
       ],
-      probes: ["diff", ...native, ...extraction, "normalization_manifest"],
+      probes: [
+        ...prepareCommit,
+        "diff",
+        ...native,
+        ...extraction,
+        "normalization_manifest",
+      ],
     },
     FixtureNormalizeTask: {
-      reads: ["run_manifest", "stored_input", "diff", ...native, ...extraction],
-      probes: ["diff", ...native, ...extraction, "normalization_manifest"],
+      reads: [
+        ...prepareCommit,
+        "stored_input",
+        "diff",
+        ...native,
+        ...extraction,
+      ],
+      probes: [
+        ...prepareCommit,
+        "diff",
+        ...native,
+        ...extraction,
+        "normalization_manifest",
+      ],
     },
     FinalizeTask: {
       reads: [
-        "run_manifest",
+        ...prepareCommit,
         "stored_input",
         "deployment",
         "recovery_input",
@@ -4641,18 +4630,28 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "normalization_manifest",
         "publish_result",
       ],
-      probes: ["provider_manifest", "review_result", "normalization_manifest"],
+      probes: [
+        ...prepareCommit,
+        "provider_manifest",
+        "review_result",
+        "normalization_manifest",
+      ],
     },
     FixtureFinalizeTask: {
       reads: [
-        "run_manifest",
+        ...prepareCommit,
         "stored_input",
         "provider_manifest",
         "review_result",
         "normalization_manifest",
         "publish_result",
       ],
-      probes: ["provider_manifest", "review_result", "normalization_manifest"],
+      probes: [
+        ...prepareCommit,
+        "provider_manifest",
+        "review_result",
+        "normalization_manifest",
+      ],
     },
     ReviewStatus: {
       reads: [
@@ -4661,10 +4660,12 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "stored_input",
         "recovery_input",
         "checkout",
+        "snapshot",
         "diff",
         "head",
         "preparation",
-        "run_manifest",
+        "admission",
+        ...prepareCommit,
         ...native,
         ...extraction,
         "normalization_manifest",
@@ -4674,7 +4675,8 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "stopped_evidence",
         "head",
         "preparation",
-        "run_manifest",
+        "admission",
+        ...prepareCommit,
         ...native,
         ...extraction,
         "normalization_manifest",
@@ -4682,21 +4684,26 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       ],
     },
     ExtractionStatus: {
-      reads: ["run_manifest", ...native, ...extraction],
-      probes: [...native, ...extraction],
+      reads: [...prepareCommit, ...native, ...extraction],
+      probes: [...prepareCommit, ...native, ...extraction],
     },
     LaunchReconciliation: {
       reads: [
-        "run_manifest",
+        ...prepareCommit,
         "provider_manifest",
         "provider_launch_evidence",
         "review_result",
         "review_launch_evidence",
       ],
-      probes: ["provider_manifest", "review_result", "review_launch_evidence"],
+      probes: [
+        ...prepareCommit,
+        "provider_manifest",
+        "review_result",
+        "review_launch_evidence",
+      ],
     },
     ReviewAdmission: {
-      reads: ["admission", "head", "preparation", "stored_input", "deployment"],
+      reads: ["admission", "stored_input", "deployment"],
       probes: [],
     },
     Webhook: {
@@ -4706,7 +4713,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   };
   roles.ECSCompletion = {
     reads: [
-      "run_manifest",
+      ...prepareCommit,
       "stored_input",
       "recovery_input",
       "deployment",
@@ -4715,16 +4722,21 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       ...extraction,
       ...normalization,
     ],
-    probes: [...native, ...extraction, "normalization_manifest"],
+    probes: [
+      ...prepareCommit,
+      ...native,
+      ...extraction,
+      "normalization_manifest",
+    ],
   };
   roles.FixtureReviewTask = {
-    reads: ["run_manifest", "checkout", ...native],
-    probes: native,
+    reads: [...prepareCommit, "checkout", "snapshot", ...native],
+    probes: [...prepareCommit, ...native],
   };
   for (const provider of ["codex", "claude", "antigravity", "grok", "muse"])
     roles[`${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`] = {
-      reads: ["run_manifest", "checkout"],
-      probes: [],
+      reads: [...prepareCommit, "checkout", "snapshot"],
+      probes: [...prepareCommit],
     };
   for (const agent of ["Claude", "Antigravity", "Grok", "Muse"]) {
     roles[`${agent}ExtractTask`] = structuredClone(roles.ExtractTask);
@@ -4758,7 +4770,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   roles.ReviewStatus.reads.push("queue_claim", "queue_result", "stop_report");
   roles.ReviewStatus.probes.push("queue_claim", "queue_result", "stop_report");
   const timingRoles: Array<[RegExp, string]> = [
-    [/^(PrepareTask|PrepareLambda)$/, "preparation_timing"],
     [
       /^(?:Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask$/,
       "extraction_timing",

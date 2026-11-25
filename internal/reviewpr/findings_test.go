@@ -2,6 +2,7 @@ package reviewpr
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1030,36 +1031,77 @@ func TestPreviewReportsRenderFailure(t *testing.T) {
 	}
 }
 
-func TestPublicationDoesNotFetchDiffAfterConsolidation(t *testing.T) {
-	root := t.TempDir()
-	setupRepo(t, root, reviewer.Codex)
-	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
-	counted := &countingGetStore{inner: newMemoryStore()}
-	var getsAtNormalize int
-	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
-		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
-	}, func(ctx context.Context, job containerrun.FindingsAgentJob) ([]int, error) {
-		getsAtNormalize = counted.diffGets()
-		return writeApprovedConsolidated(ctx, job)
-	})
-	env.Store = counted
-	result, err := Run(context.Background(), Options{
-		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
-		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
-	}, env)
-	if result.RunDir != "" {
-		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+func TestPublicationVerifiesFullPrepareResult(t *testing.T) {
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "invalid")
+	for _, tc := range []struct {
+		name    string
+		change  func(*testing.T, []byte) []byte
+		message string
+	}{
+		{name: "valid"},
+		{name: "truncated trailer", change: func(_ *testing.T, raw []byte) []byte {
+			return raw[:len(raw)-1]
+		}, message: "Prepare result gzip could not be verified"},
+		{name: "bad CRC", change: func(_ *testing.T, raw []byte) []byte {
+			raw[len(raw)-8] ^= 1
+			return raw
+		}, message: "Prepare result gzip could not be verified"},
+		{name: "trailing data", change: func(_ *testing.T, raw []byte) []byte {
+			return append(raw, 1)
+		}, message: "Prepare result gzip contains trailing data"},
+		{name: "embedded diff mismatch", change: changePreparedDiff,
+			message: "Prepare result diff failed checksum or size verification"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			setupRepo(t, root, reviewer.Codex)
+			ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
+			store := &publishResultStore{memoryStore: newMemoryStore(), modify: tc.change, t: t}
+			env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+				return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
+			}, writeApprovedConsolidated)
+			env.Store = store
+			result, err := Run(t.Context(), Options{
+				RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
+				Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
+			}, env)
+			if !store.consolidated {
+				t.Fatalf("review did not reach publication: %v", err)
+			}
+			if tc.change == nil {
+				if err != nil || result.Publish == nil || result.Publish.Publication == nil {
+					t.Fatalf("valid Prepare result was not published: %+v %v", result.Publish, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.message) ||
+				result.Publish != nil && result.Publish.Publication != nil {
+				t.Fatalf("corrupt Prepare result: publication=%+v err=%v", result.Publish, err)
+			}
+		})
 	}
+}
+
+func changePreparedDiff(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	reader, err := gzip.NewReader(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Publish == nil || result.Publish.Publication == nil {
-		t.Fatalf("expected published Publish: %+v", result.Publish)
+	var record struct {
+		Schema       string          `json:"schema_version"`
+		RunManifest  []byte          `json:"run_manifest"`
+		Measurements json.RawMessage `json:"measurements"`
+		Diff         []byte          `json:"diff"`
 	}
-	after := counted.diffGets()
-	if after != getsAtNormalize {
-		t.Fatalf("orchestrator reread verified diff: at-normalize=%d after=%d keys=%v", getsAtNormalize, after, counted.keys)
+	if err := errors.Join(json.NewDecoder(reader).Decode(&record), reader.Close()); err != nil {
+		t.Fatal(err)
 	}
+	record.Diff[len(record.Diff)-1] ^= 1
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if err := errors.Join(json.NewEncoder(writer).Encode(record), writer.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return compressed.Bytes()
 }
 
 func TestFindingsAgentInputIsMaterializedFromS3NotProviderMemory(t *testing.T) {
@@ -1167,39 +1209,34 @@ func (o *orderStore) GetExact(ctx context.Context, bucket, key string, dest io.W
 	return o.inner.GetExact(ctx, bucket, key, dest, maxBytes)
 }
 
-type countingGetStore struct {
-	inner *memoryStore
-	mu    sync.Mutex
-	keys  []string
+// Publish sees the result after consolidation has already verified the original.
+type publishResultStore struct {
+	*memoryStore
+	t            *testing.T
+	modify       func(*testing.T, []byte) []byte
+	consolidated bool
 }
 
-func (c *countingGetStore) HeadBucket(ctx context.Context, bucket string) error {
-	return c.inner.HeadBucket(ctx, bucket)
-}
-
-func (c *countingGetStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error {
-	return c.inner.PutImmutable(ctx, bucket, key, body, size, sha256hex, contentType)
-}
-
-func (c *countingGetStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error {
-	c.mu.Lock()
-	c.keys = append(c.keys, key)
-	c.mu.Unlock()
-	return c.inner.GetVerified(ctx, bucket, key, dest, size, sha256hex)
-}
-
-func (c *countingGetStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
-	return c.inner.GetExact(ctx, bucket, key, dest, maxBytes)
-}
-
-func (c *countingGetStore) diffGets() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	n := 0
-	for _, key := range c.keys {
-		if strings.HasSuffix(key, "/diff.patch") {
-			n++
+func (s *publishResultStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error {
+	err := s.memoryStore.PutImmutable(ctx, bucket, key, body, size, sha256hex, contentType)
+	if err == nil && strings.HasSuffix(key, "/"+manifests.ConsolidationAttemptPath("aggregatenorm000")) {
+		s.consolidated = true
+		if s.modify != nil {
+			resultKey := "runs/abcdefghijklmnop/" + artifacts.PrepareResultPath
+			s.mu.Lock()
+			s.objects[resultKey] = s.modify(s.t, bytes.Clone(s.objects[resultKey]))
+			s.mu.Unlock()
 		}
 	}
-	return n
+	return err
+}
+
+func (s *publishResultStore) OpenObject(_ context.Context, _, key string, _ int64) (io.ReadCloser, error) {
+	s.mu.Lock()
+	raw, ok := s.objects[key]
+	s.mu.Unlock()
+	if !ok {
+		return nil, missingObject(key)
+	}
+	return io.NopCloser(bytes.NewReader(raw)), nil
 }

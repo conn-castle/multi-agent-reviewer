@@ -100,7 +100,7 @@ func runtimeContext(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return ctx
 }
-func TestPreparationHandlerReplaysExactSnapshotAndRejectsPartialOrChangedIdentity(t *testing.T) {
+func TestPreparationHandlerReplaysExactSnapshotAndRetriesPartialCommit(t *testing.T) {
 	store := &memoryStore{objects: map[string][]byte{}}
 	scratch := t.TempDir()
 	input := inputFor("abcdefghijklmnop")
@@ -110,7 +110,10 @@ func TestPreparationHandlerReplaysExactSnapshotAndRejectsPartialOrChangedIdentit
 		t.Fatalf("first invocation: %+v %v", out, err)
 	}
 	writes := store.writes
-	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, func(string) cloudstage.Host { t.Fatal("replay recloned snapshot"); return cloudstage.Host{} }); err != nil {
+	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", filepath.Join(scratch, "missing"), store, check, func(string) cloudstage.Host {
+		t.Fatal("replay attempted to construct a workspace host")
+		return cloudstage.Host{}
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if store.writes != writes {
@@ -125,13 +128,24 @@ func TestPreparationHandlerReplaysExactSnapshotAndRejectsPartialOrChangedIdentit
 		t.Fatal("different PR accepted committed snapshot")
 	}
 	input = inputFor("abcdefghijklmnop")
-	store.objects["runs/abcdefghijklmnop/diff.patch"] = []byte("corrupt")
+	var snapshotKey string
+	for key := range store.objects {
+		if strings.HasPrefix(key, "snapshots/abcdefghijklmnop/") {
+			snapshotKey = key
+		}
+	}
+	snapshot := store.objects[snapshotKey]
+	if snapshot == nil {
+		t.Fatal("no snapshot was written")
+	}
+	store.objects[snapshotKey] = []byte("corrupt")
 	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err == nil {
 		t.Fatal("corrupt immutable input accepted")
 	}
-	delete(store.objects, "runs/abcdefghijklmnop/run-manifest.json")
-	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err == nil {
-		t.Fatal("partial upload recloned")
+	store.objects[snapshotKey] = snapshot
+	delete(store.objects, "runs/abcdefghijklmnop/"+artifacts.PrepareResultPath)
+	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err != nil {
+		t.Fatalf("retry after interrupted commitment: %v", err)
 	}
 }
 func TestStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
@@ -163,14 +177,8 @@ func TestStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
 				return cloudstage.Host{PrepareRoot: root, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) { <-ctx.Done(); return "", ctx.Err() }}
 			}
 			_, err := handlePreparation(ctx, input, "prepare", t.TempDir(), store, check, makeHost)
-			productWrites := 0
-			for key := range store.objects {
-				if !strings.HasPrefix(key, "runs/abcdefghijklmnop/preparation/timing/") {
-					productWrites++
-				}
-			}
-			if err == nil || productWrites != 0 {
-				t.Fatalf("err=%v product_writes=%d diagnostic_writes=%d", err, productWrites, store.writes-productWrites)
+			if err == nil || store.writes != 0 {
+				t.Fatalf("err=%v writes=%d", err, store.writes)
 			}
 			mu.Lock()
 			atReturn := calls
@@ -306,23 +314,18 @@ func TestPreparationClockSkewAllowsFixtureAndImmutableReplay(t *testing.T) {
 
 // The published skew allowance validates metadata; canonical original-hour
 // identity remains distinct from the local work and physical ceilings.
-func TestPreparationTimingSurvivesStoppedWorkflowWithoutProductWrites(t *testing.T) {
+func TestStoppedWorkflowGuardsBothPrepareWrites(t *testing.T) {
 	store := &memoryStore{objects: map[string][]byte{}}
-	checks := 0
-	guard := checkedStore{Store: store, check: func(context.Context) error { checks++; return failure.New("workflow generation stopped") }, timingPrefix: "runs/abcdefghijklmnop/preparation/timing/"}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	ctx = context.WithoutCancel(ctx) // telemetry’s existing bounded evidence context
-	body := []byte("diagnostic")
+	guard := checkedStore{Store: store, check: func(context.Context) error { return failure.New("workflow generation stopped") }}
+	body := []byte("synthetic")
 	n, sum := artifacts.HashBytes(body)
-	for _, key := range []string{"runs/abcdefghijklmnop/preparation/timing/attempt/0001.json", "runs/abcdefghijklmnop/run-manifest.json", "runs/other-run/preparation/timing/attempt/0001.json", "runs/abcdefghijklmnop/preparation.json"} {
-		err := guard.PutImmutable(ctx, "mar-dev-bucket", key, bytes.NewReader(body), n, sum, "application/json")
-		if strings.Contains(key, "/abcdefghijklmnop/preparation/timing/") != (err == nil) {
-			t.Fatalf("guard bypass boundary: key=%s err=%v", key, err)
+	for _, key := range []string{"runs/abcdefghijklmnop/" + artifacts.PrepareResultPath, "snapshots/abcdefghijklmnop/" + sum + ".tar.gz"} {
+		if err := guard.PutImmutable(t.Context(), "mar-dev-bucket", key, bytes.NewReader(body), n, sum, "application/gzip"); err == nil {
+			t.Fatalf("stopped workflow wrote %s", key)
 		}
 	}
-	if checks != 3 || store.writes != 1 {
-		t.Fatalf("checks=%d writes=%d", checks, store.writes)
+	if store.writes != 0 {
+		t.Fatalf("writes=%d", store.writes)
 	}
 }
 
@@ -430,39 +433,6 @@ func TestPreparationDependencyTimeoutAfterCleanupDoesNotClaimHour(t *testing.T) 
 	}
 }
 
-// This store blocks the first timing tail until the original work reserve
-// expires, while retaining telemetry’s own bounded detached write context.
-type permissionTimingTailStore struct {
-	*memoryStore
-	work    context.Context
-	crossed bool
-}
-
-func (s *permissionTimingTailStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	if s.work != nil && !s.crossed && strings.Contains(key, "/preparation/timing/") {
-		<-s.work.Done()
-		s.crossed = true
-	}
-	return s.memoryStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
-}
-func TestPreparationPermissionBeforeTimingTailRetainsPrimaryFailure(t *testing.T) {
-	store := &permissionTimingTailStore{memoryStore: &memoryStore{objects: map[string][]byte{}}}
-	input := inputFor("abcdefghijklmnop")
-	input.ExecutionDeadline = time.Now().Add(-time.Hour + 12*time.Second).Add(time.Hour).Format(time.RFC3339Nano)
-	liveAtFailure := false
-	out, err := handlePreparation(runtimeContext(t), input, "prepare", t.TempDir(), store, func(ctx context.Context) error { return ctx.Err() }, func(root string) cloudstage.Host {
-		return cloudstage.Host{PrepareRoot: root, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {
-			liveAtFailure = ctx.Err() == nil
-			store.work = ctx
-			return "", failure.New("independent token permission failure")
-		}}
-	})
-	var response messages.InvokeResponse_Error
-	if !liveAtFailure || !store.crossed || !errors.As(err, &response) || response.Type != "PreparationFailed" || !strings.Contains(response.Message, "independent token permission failure") || out.Classification == "timed_out" || out.Phase != "acquire_github_credentials" {
-		t.Fatalf("timing tail replaced primary permission failure: live=%t crossed=%t out=%+v err=%v", liveAtFailure, store.crossed, out, err)
-	}
-}
-
 func TestPreparationGuardJoinsCancelledCheck(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{})
@@ -540,7 +510,7 @@ exec /bin/sleep 60
 			if !errors.As(err, &response) || response.Type != "PreparationFailed" {
 				t.Fatalf("preparation failure changed: %v", err)
 			}
-			if _, exists := store.objects["runs/abcdefghijklmnop/run-manifest.json"]; exists {
+			if _, exists := store.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath]; exists {
 				t.Fatal("stopped preparation committed a run")
 			}
 			raw, err := os.ReadFile(ready)

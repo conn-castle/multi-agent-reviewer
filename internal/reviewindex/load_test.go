@@ -29,6 +29,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewindex"
@@ -166,6 +167,14 @@ func (s fixtureStore) PutImmutable(_ context.Context, _, key string, src io.Read
 	_, err = f.Write(b)
 	return errors.Join(err, f.Close())
 }
+func (s fixtureStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
+	_, err := os.Stat(s.path(key))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s fixtureStore) GetExact(_ context.Context, _, key string, dst io.Writer, max int64) (int64, string, error) {
 	b, err := os.ReadFile(s.path(key))
 	if errors.Is(err, os.ErrNotExist) {
@@ -242,11 +251,35 @@ func host(t *testing.T, s fixtureStore) cloudstage.Host {
 
 func prepareRun(t *testing.T, s fixtureStore, i hosted.ExecutionInput, description bool) stage.LoadedRun {
 	t.Helper()
-	if _, err := cloudstage.FixturePrepare(t.Context(), encode(t, i), host(t, s)); err != nil {
+	h := host(t, s)
+	if _, err := cloudstage.FixturePrepare(t.Context(), encode(t, i), h); err != nil {
 		t.Fatal(err)
 	}
 	m, err := stage.LoadRunManifest(t.Context(), s, testBucket, i.RunID)
 	if err != nil {
+		t.Fatal(err)
+	}
+	// Construct the historical layout from the same verified fixture inputs.
+	put(t, s, runKey(i.RunID, "run-manifest.json"), m.Raw)
+	diff, err := os.ReadFile(filepath.Join(h.PrepareRoot, "prepare", "diff.patch"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, s, runKey(i.RunID, "diff.patch"), diff)
+	var snapshot string
+	for _, pin := range m.Manifest.Artifacts {
+		if pin.Path == "checkout.tar.gz" {
+			snapshot, err = artifacts.SnapshotKey(i.RunID, pin.SHA256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if err := os.Rename(s.path(snapshot), s.path(runKey(i.RunID, "checkout.tar.gz"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(s.path(runKey(i.RunID, artifacts.PrepareResultPath))); err != nil {
 		t.Fatal(err)
 	}
 	if description {
@@ -1138,6 +1171,70 @@ func TestUnavailableCheckForEveryFactTable(t *testing.T) {
 			get(t, c, 0, "SELECT count(*) FROM "+table+" WHERE "+col+" IS NOT NULL")
 		})
 	}
+}
+
+func TestPrepareLayoutsProjectTheSameReviewFacts(t *testing.T) {
+	url, conn := database(t)
+	legacy := fixtureStore{t.TempDir()}
+	input := completeRun(t, legacy)
+	before := runLoad(t, url, legacy, false)
+	runRows := func() []string {
+		t.Helper()
+		var values []string
+		for _, table := range []string{"reviews", "pull_requests", "executions", "steps", "timing", "token_use", "findings", "warnings"} {
+			var value string
+			if err := conn.QueryRow(t.Context(), "SELECT coalesce(jsonb_agg(r ORDER BY r), '[]'::jsonb)::text FROM (SELECT to_jsonb(t)-'sources' AS r FROM mar_index."+table+" t) rows").Scan(&value); err != nil {
+				t.Fatal(err)
+			}
+			values = append(values, value)
+		}
+		return values
+	}
+	want := runRows()
+
+	// Copy the synthetic review. Replace only Prepare's three old objects
+	// using the production writer, leaving every downstream pin unchanged.
+	current := fixtureStore{t.TempDir()}
+	if err := os.CopyFS(current.dir, os.DirFS(legacy.dir)); err != nil {
+		t.Fatal(err)
+	}
+	manifest := storedBytes(t, legacy, runKey(input.RunID, "run-manifest.json"))
+	loaded, err := stage.DecodeRunManifest(manifest, input.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	for _, name := range []string{"checkout.tar.gz", "diff.patch"} {
+		key := runKey(input.RunID, name)
+		if err := os.WriteFile(filepath.Join(work, name), storedBytes(t, legacy, key), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(current.path(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(current.path(runKey(input.RunID, "run-manifest.json"))); err != nil {
+		t.Fatal(err)
+	}
+	prepared := prepare.Result{Manifest: loaded.Manifest, ManifestBytes: manifest, ManifestSize: loaded.Size, ManifestSHA256: loaded.SHA256}
+	if err := stage.UploadRun(t.Context(), current, testBucket, prepared, work); err != nil {
+		t.Fatal(err)
+	}
+	// Current recorder observations live in the execution end record and
+	// still pin the logical manifest bytes inside the Prepare result.
+	descriptionKey := runKey(input.RunID, reviewrecord.DescriptionPath)
+	endKey := recorder.ExecutionEndKey(input.RunID, 0, 0)
+	end := stored[recorder.ExecutionEnd](t, current, endKey)
+	end.Description = storedBytes(t, current, descriptionKey)
+	replaceStored(t, current, endKey, end)
+	if err := os.Remove(current.path(descriptionKey)); err != nil {
+		t.Fatal(err)
+	}
+	after := runLoad(t, url, current, true)
+	if !reflect.DeepEqual(before.Rows, after.Rows) || !reflect.DeepEqual(want, runRows()) {
+		t.Fatalf("index facts differ: old rows %v, new rows %v, issues %v", before.Rows, after.Rows, after.Issues)
+	}
+	get(t, conn, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) s WHERE s->>'key'=$1`, runKey(input.RunID, artifacts.PrepareResultPath))
 }
 
 func TestRecorderConsolidatedEvidenceMatchesEarlierLayout(t *testing.T) {

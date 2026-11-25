@@ -127,6 +127,12 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 									t.Fatalf("unexpected timing log: %v", line)
 								}
 							}
+							if tc.name == "prepare" {
+								if len(store.objects) != 1 {
+									t.Fatal("failed Prepare retained artifacts")
+								}
+								return
+							}
 							if publishStore != nil {
 								wantGeneration := max(int64(0), generation)
 								key := fmt.Sprintf("runs/%s/publish/%d-0/result.json", fixtureRunID, wantGeneration)

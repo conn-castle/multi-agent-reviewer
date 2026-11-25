@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -122,22 +124,24 @@ func TestFixturePrepareUploadsVerifiedRun(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" || out.Stage != "fixture-prepare" || out.RunID != "abcdefghijklmnop" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	loaded, err := stage.LoadRunManifest(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop")
+	loaded, err := stage.LoadPreparedRun(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop")
 	if err != nil {
 		t.Fatalf("uploaded run manifest does not verify: %v", err)
 	}
 	if got := loaded.Manifest.ReviewerIDs(); len(got) != 1 || got[0] != "codex" || loaded.Manifest.PreparedAt != now.Format(time.RFC3339) {
 		t.Fatalf("manifest=%+v", loaded.Manifest)
 	}
-	for _, name := range []string{"checkout.tar.gz", "diff.patch"} {
-		want, ok := artifactByName(loaded.Manifest.Artifacts, name)
-		if !ok {
-			t.Fatalf("manifest omits %s", name)
-		}
-		size, sum := artifacts.HashBytes(store.objects["runs/abcdefghijklmnop/"+name])
-		if size != want.SizeBytes || sum != want.SHA256 {
-			t.Fatalf("%s does not match its manifest identity", name)
-		}
+	archive, err := os.ReadFile(filepath.Join(prepareWorkRoot, "prepare", "checkout.tar.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, snapshotSHA := artifacts.HashBytes(archive)
+	want := []string{"runs/abcdefghijklmnop/execution-input.json", "runs/abcdefghijklmnop/prepare/result.json.gz", "snapshots/abcdefghijklmnop/" + snapshotSHA + ".tar.gz"}
+	if got := slices.Sorted(maps.Keys(store.objects)); !slices.Equal(got, want) {
+		t.Fatalf("fixture Prepare stored %v, want %v", got, want)
+	}
+	if err := loaded.VerifyArtifacts(t.Context(), store, "mar-dev-bucket"); err != nil {
+		t.Fatalf("fixture checkout or diff does not match its pin: %v", err)
 	}
 	checkout := t.TempDir()
 	if _, err := stage.ConsumeRun(context.Background(), store, "mar-dev-bucket", filepath.Join(checkout, "input"), "abcdefghijklmnop"); err != nil {
@@ -155,6 +159,22 @@ func artifactByName(list []prepare.Artifact, name string) (prepare.Artifact, boo
 		}
 	}
 	return prepare.Artifact{}, false
+}
+
+func TestFixturePrepareReportsResultPutFailure(t *testing.T) {
+	memory, raw := useFixtureStorage(t)
+	interrupted := errors.New("result write interrupted")
+	store := &recordedAdmissionStore{admissionStore: &admissionStore{memStore: memStore{objects: memory.objects}}, failResult: interrupted}
+	logs := captureStageLogs(t)
+	out, err := FixturePrepare(t.Context(), raw, Host{Store: store, TokenRunner: diagnosticGitRunner(t)})
+	if !errors.Is(err, interrupted) || out.Phase != "commit_result" {
+		t.Fatalf("fixture result failure: outcome=%+v err=%v", out, err)
+	}
+	for _, message := range []string{"stage_failure", "prepare_failed_measurements"} {
+		if log := onlyRecord(t, logs(), message); log["phase"] != "commit_result" {
+			t.Fatalf("%s: %v", message, log)
+		}
+	}
 }
 
 func TestFixturePrepareFailuresAreStructuredPreparationFailures(t *testing.T) {
@@ -190,7 +210,7 @@ func TestFixturePrepareFailuresAreStructuredPreparationFailures(t *testing.T) {
 			if !timed {
 				t.Fatalf("failed phase has no timing: %v", records())
 			}
-			if _, uploaded := store.objects["runs/abcdefghijklmnop/run-manifest.json"]; uploaded {
+			if _, uploaded := store.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath]; uploaded {
 				t.Fatal("failed preparation uploaded a run manifest")
 			}
 		})

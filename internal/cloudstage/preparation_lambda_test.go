@@ -22,14 +22,25 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 )
 
 func TestPreparationFallsBackOnlyForRealLocalPreuploadCapacity(t *testing.T) {
-	for _, kind := range []string{"capacity", "partial", "ordinary", "stderr", "cancelled"} {
+	for _, kind := range []string{"capacity", "interrupted snapshot", "existing result", "legacy commit", "legacy partial", "ordinary", "stderr", "cancelled"} {
 		t.Run(kind, func(t *testing.T) {
 			usePrepareWorkRoot(t)
 			store := &probingStore{memStore: &memStore{objects: map[string][]byte{}}}
 			raw := storeAdmission(t, store.objects, nil)
+			var orphanKey string
+			if kind == "interrupted snapshot" {
+				_, digest := artifacts.HashBytes([]byte("prior checkout"))
+				var err error
+				orphanKey, err = artifacts.SnapshotKey("abcdefghijklmnop", digest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.objects[orphanKey] = []byte("prior checkout")
+			}
 			logs := logbudgettest.Capture(t, "prepare")
 			ctx := logctx.With(context.Background(), logctx.LambdaRequestID, logbudget.RequestID)
 			host := Host{Store: store, PrepareRoot: t.TempDir(), Mint: mintedToken, TokenRunner: func(string) prepare.Runner { return githubcli.Run }, CapacityCheck: IsStorageExhausted}
@@ -56,18 +67,26 @@ func TestPreparationFallsBackOnlyForRealLocalPreuploadCapacity(t *testing.T) {
 				if !errors.Is(err, syscall.ENOSPC) {
 					t.Fatal("kernel capacity evidence lost", err)
 				}
-				if kind == "partial" {
+				switch kind {
+				case "existing result":
+					store.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath] = []byte("existing")
+				case "legacy commit":
+					store.objects["runs/abcdefghijklmnop/run-manifest.json"] = []byte("existing")
+				case "legacy partial":
 					store.objects["runs/abcdefghijklmnop/diff.patch"] = []byte("partial")
 				}
 				return prepare.Result{}, err
 			}
 			_, err := Prepare(ctx, raw, host)
 			var capacity *PrepareCapacity
-			if errors.As(err, &capacity) != (kind == "capacity") {
+			if errors.As(err, &capacity) != (kind == "capacity" || kind == "interrupted snapshot") {
 				t.Fatalf("kind=%s err=%v", kind, err)
 			}
-			if _, ok := store.objects["runs/abcdefghijklmnop/run-manifest.json"]; ok {
-				t.Fatal("failed preparation committed manifest")
+			if got := string(store.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath]); (kind == "existing result" && got != "existing") || (kind != "existing result" && got != "") {
+				t.Fatal("failed preparation modified the commit key")
+			}
+			if orphanKey != "" && string(store.objects[orphanKey]) != "prior checkout" {
+				t.Fatal("fallback modified the earlier snapshot")
 			}
 			if kind == "capacity" {
 				logbudgettest.Check(t, logbudget.PrepareCapacity, logs.Bytes())
@@ -100,7 +119,7 @@ func TestFixtureInitializationCapacityRequiresLiveAuthoritativeAbsence(t *testin
 				store.probeErr = errors.New("artifact probe failed")
 			}
 			if kind == "unprobed" {
-				// PR4 adds probing to memStore; keep this case without that capability.
+				// Hide the embedded exact-key probe capability.
 				host.Store = struct{ artifacts.Store }{memory}
 			}
 			if kind == "stderr" {
@@ -161,7 +180,7 @@ func TestFixtureInitializationCapacityRequiresLiveAuthoritativeAbsence(t *testin
 			out, err := FixturePrepare(ctx, raw, host)
 			var capacity *PrepareCapacity
 			wantCapacity := kind == "readme" || kind == "init" || kind == "add" || kind == "commit"
-			if err == nil || errors.As(err, &capacity) != wantCapacity || out.Phase != "init_fixture_repo" {
+			if err == nil || errors.As(err, &capacity) != wantCapacity || (out.Phase != "init_fixture_repo" && out.Phase != "verify_preparation_replay") {
 				t.Fatalf("kind=%s outcome=%+v error=%v", kind, out, err)
 			}
 			if len(memory.objects) != before {
@@ -200,10 +219,47 @@ func TestReplayPreparationSettingsJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestReplayPreparationRestoresVerifiedRecoveryGeneration(t *testing.T) {
+	store, raw := useFixtureStorage(t)
+	req, err := DecodePrepare(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FixturePrepare(t.Context(), raw, Host{Store: store}); err != nil {
+		t.Fatal(err)
+	}
+
+	const generation = int64(3)
+	recovery := RecoveryReference{Generation: generation, OriginalInput: *req.StoredInput}
+	input, err := DecodePrepare(store.objects[artifacts.RunPrefix(req.RunID)+"/"+StoredInputPath])
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Recovery = &recovery
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, sum := artifacts.HashBytes(body)
+	req.StoredInput.SizeBytes, req.StoredInput.SHA256 = size, sum
+	req.StoredInputPath = RecoveryInputPath(generation)
+	store.objects[artifacts.RunPrefix(req.RunID)+"/"+req.StoredInputPath] = body
+	checked, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, progress := stageprogress.With(t.Context(), false)
+	replayed, err := ReplayPreparation(ctx, checked, Host{Store: store})
+	if err != nil || !replayed || progress.Generation.Load() != generation {
+		t.Fatalf("replayed=%t generation=%d err=%v", replayed, progress.Generation.Load(), err)
+	}
+}
+
 func TestFallbackPreparationUsesActualOriginalHourCause(t *testing.T) {
 	for _, kind := range []string{"hour_expired", "stage_expired", "hour_active", "stage_active"} {
 		t.Run(kind, func(t *testing.T) {
-			store, raw := useFixtureStorage(t)
+			store := &memStore{objects: map[string][]byte{}}
+			raw := storeAdmission(t, store.objects, nil)
 			hour := time.Now().Add(time.Hour)
 			stageEnd := time.Now().Add(-time.Second)
 			if strings.HasPrefix(kind, "hour") {
@@ -238,7 +294,7 @@ func TestFixtureCallSiteLivenessProtectsUnguardedStores(t *testing.T) {
 	memory, raw := useFixtureStorage(t)
 	before := len(memory.objects)
 	out, err := FixturePrepare(context.Background(), raw, Host{Store: memory, CheckAlive: func(context.Context) error { return errors.New("workflow no longer running") }})
-	if err == nil || out.Phase != "upload_run" || len(memory.objects) != before {
+	if err == nil || out.Phase != "commit_snapshot" || len(memory.objects) != before {
 		t.Fatalf("unguarded store crossed stopped workflow boundary: %+v err=%v before=%d after=%d", out, err, before, len(memory.objects))
 	}
 }

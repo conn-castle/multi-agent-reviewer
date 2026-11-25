@@ -6,7 +6,7 @@
 import { readFileSync, opendirSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, relative, dirname, basename, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, inflateRawSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { outputStep, inspectOutput, checkOutputReference } from './review-agent-output.mjs';
 
@@ -375,10 +375,47 @@ function nativeUsageSummary(index, provider, captureComplete) {
   return {status,reasons:(usage.reasons ?? []).map(identity).filter(Boolean),requests:requestCount,observed,total:status==='complete' ? total : undefined,...(models ? {models} : {})};
 }
 
+// gunzipSync validates the header and trailer but accepts concatenated
+// members and zero padding. Locate the end of the first deflate stream
+// before asking gunzipSync to verify and decode that one member.
+function gunzipPrepareResult(body, maxOutputLength) {
+  const trailer = body.length - 8;
+  if (trailer <= 10 || body.readUInt16LE(0) !== 0x8b1f || body[2] !== 8) {
+    throw Error('Invalid gzip header');
+  }
+  const flags = body[3];
+  let offset = 10;
+  if (flags & 0x04) {
+    if (offset + 2 > trailer) throw Error('Invalid gzip extra data');
+    offset += 2 + body.readUInt16LE(offset);
+  }
+  for (const field of [0x08, 0x10]) {
+    if (flags & field) {
+      const end = body.indexOf(0, offset);
+      if (end < 0 || end >= trailer) throw Error('Invalid gzip header string');
+      offset = end + 1;
+    }
+  }
+  if (flags & 0x02) offset += 2;
+  if (offset >= trailer) throw Error('Missing gzip payload');
+
+  const deflate = body.subarray(offset, trailer);
+  const { engine } = inflateRawSync(deflate, { info: true, maxOutputLength });
+  if (engine.bytesWritten !== deflate.length) throw Error('Trailing gzip data');
+  return gunzipSync(body, { maxOutputLength });
+}
+
+function validTaskContainers(task) {
+  // A nil Go slice is serialized as null.
+  const containers = task.Containers;
+  return containers == null || Array.isArray(containers) &&
+    containers.every(container => container !== null && typeof container === 'object' && !Array.isArray(container));
+}
+
 export function inspectRun(directory) {
   const root = resolve(directory);
   if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) throw Error('Run root must be a real directory');
-  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], review_measurements: [], publish_results: [], launches: [], reconciliations: [], stages: [], tasks: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in Review or Publish results and historical task metadata.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
+  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], review_measurements: [], publish_results: [], launches: [], reconciliations: [], stages: [], tasks: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in Prepare, Review, or Publish results and historical task metadata.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
   const published=[], seenPublish=new Set();
   const rejectedLegacy=new Set();
   let legacyWorkflow;
@@ -396,16 +433,87 @@ export function inspectRun(directory) {
     if (body.length!==size || digest(body)!==hash) throw Error('Evidence size/hash mismatch');
     return body;
   }
-  function loadJSON(file) {
-    try { return JSON.parse(read(file,32*1024*1024)); }
-    catch { return undefined; }
-  }
-  const runDoc=loadJSON(join(root,'run-manifest.json'));
-  const runIdentity=identity(runDoc?.run_id);
   const pathRun=basename(dirname(root))==='runs' && /^[a-z0-9]{16}$/.test(basename(root)) ? basename(root) : undefined;
+  const legacyPath='run-manifest.json', preparePath='prepare/result.json.gz';
+  const exists = path => lstatSync(join(root,path),{throwIfNoEntry:false})!==undefined;
+  const currentExists=exists(preparePath), legacyExists=exists(legacyPath);
+  const commitPath=currentExists ? preparePath : legacyPath;
+  let runDoc, manifestBytes, measurements;
+  function decodeBytes(encoded, max) {
+    if(typeof encoded!=='string' || encoded.length>4*Math.ceil(max/3)) throw Error('Encoded bytes invalid');
+    const bytes=Buffer.from(encoded,'base64');
+    if(bytes.length>max || bytes.toString('base64')!==encoded) throw Error('Encoded bytes invalid');
+    return bytes;
+  }
+  if(currentExists && legacyExists) {
+    report.gaps.push({path:preparePath,reason:'both Prepare result and legacy run manifest are committed'});
+  } else if(currentExists) {
+    try {
+      const maxJSON=16*1024*1024;
+      const result=JSON.parse(gunzipPrepareResult(read(join(root,preparePath),maxJSON+64*1024),maxJSON));
+      if(result?.schema_version!=='prepare-result.v1' ||
+        Object.keys(result).join(',')!=='schema_version,run_manifest,measurements,diff' ||
+        !Array.isArray(result.measurements?.events)) throw Error('Prepare result schema invalid');
+      const raw=decodeBytes(result.run_manifest,1024*1024), diff=decodeBytes(result.diff,8*1024*1024);
+      const doc=JSON.parse(raw);
+      const pin=doc?.artifacts?.find(a=>a.path==='diff.patch'), snapshot=doc?.artifacts?.find(a=>a.path==='checkout.tar.gz');
+      if(doc?.schema_version!=='run-manifest.v2' || !/^[a-z0-9]{16}$/.test(doc.run_id) ||
+        (pathRun && pathRun!==doc.run_id) || !/^[a-f0-9]{40}$/.test(doc.head_commit) ||
+        doc.artifacts?.length!==2 || pin?.size_bytes!==diff.length || pin?.sha256!==digest(diff) ||
+        !Number.isSafeInteger(snapshot?.size_bytes) || snapshot.size_bytes<0 || !sha256Digest(snapshot.sha256) ||
+        result.measurements.events.some(e=>e?.version!=='stage-timing.v1' || e.run_id!==doc.run_id) ||
+        (result.measurements.task!==undefined && (result.measurements.task?.version!=='task-timing.v1' ||
+          !ecsTaskARN(result.measurements.task.TaskARN) || !validTaskContainers(result.measurements.task)))) throw Error('Prepare result identity invalid');
+      runDoc=doc;
+      manifestBytes=raw;
+      measurements=result.measurements;
+    } catch {
+      report.gaps.push({path:preparePath,reason:'Prepare result invalid or exceeds size limit'});
+    }
+  } else if(legacyExists) {
+    try {
+      manifestBytes=read(join(root,legacyPath),1024*1024);
+      runDoc=JSON.parse(manifestBytes);
+    } catch {
+      report.gaps.push({path:legacyPath,reason:'evidence JSON invalid'});
+    }
+  }
+  const runIdentity=identity(runDoc?.run_id);
   const manifestRun=runDoc?.schema_version==='run-manifest.v2' && /^[a-z0-9]{16}$/.test(runDoc.run_id) &&
     /^[a-f0-9]{40}$/.test(runDoc.head_commit) ? runDoc.run_id : undefined;
   const endRun=manifestRun && pathRun && manifestRun!==pathRun ? undefined : manifestRun ?? pathRun;
+  const admissionPath='admission.json';
+  if(exists(admissionPath)) {
+    try {
+      const row=JSON.parse(read(join(root,admissionPath),1024*1024)), a=row?.admission;
+      const match=pathRun ?? runIdentity;
+      const checkpoint=a?.checkpoint;
+      const commit=value=>typeof value==='string' && /^[a-f0-9]{40}$/.test(value);
+      if(!['admission.v1','admission.v2'].includes(row?.schema_version) ||
+        !sha256Digest(row.input_sha256) || !Number.isSafeInteger(row.repository_id) || row.repository_id<1 ||
+        !/^[a-z0-9]{16}$/.test(a?.run_id ?? '') || (match && a.run_id!==match) ||
+        !commit(a.head) || !commit(a.base) || a.head===a.base ||
+        !['accepted','duplicate_head','review_limit_reached','no_changes'].includes(a.rejection ?? 'accepted') ||
+        (checkpoint != null && (!Number.isSafeInteger(checkpoint.ordinal) || checkpoint.ordinal<1 ||
+          !commit(checkpoint.head) || !commit(checkpoint.base))) ||
+        (manifestRun && (a.rejection || a.head!==runDoc.head_commit || a.base!==runDoc.base_commit ||
+          row.repository_id!==runDoc.repository?.id))) throw Error('Admission identity invalid');
+      report.admission={head:a.head,outcome:a.rejection ?? 'accepted',checkpoint:checkpoint == null ? checkpoint :
+        {ordinal:checkpoint.ordinal,head:checkpoint.head,base:checkpoint.base}};
+      report.run=a.run_id;
+    } catch {
+      report.gaps.push({path:admissionPath,reason:'admission evidence invalid'});
+    }
+  }
+  if(runDoc) {
+    report.run=identity(runDoc.run_id);
+    report.head=identity(runDoc.head_commit);
+    report.prepared=timestamp(runDoc.prepared_at);
+  }
+  if(measurements) {
+    for(const event of measurements.events) report.stages.push(stageTiming(preparePath,event));
+    if(measurements.task) report.tasks.push(taskTiming(preparePath,measurements.task));
+  }
   function reportCapture(path,obj,loadRecords,isVerified=()=>true) {
     const capture={path,complete:obj.complete===true,native_outcome:identity(obj.native_outcome),exit_code:Number.isInteger(obj.exit_code)?obj.exit_code:undefined,started:timestamp(obj.started),completed:timestamp(obj.finished),elapsed_ms:number(obj.elapsed_ms),native_started:timestamp(obj.native_started),native_finished:timestamp(obj.native_finished),native_elapsed_ms:number(obj.native_elapsed_ms),first_output:timestamp(obj.first_output_observed),last_output:timestamp(obj.last_output_observed),capture_finished:timestamp(obj.capture_finished),native_version:identity(obj.native_version),chunks:obj.chunks?.length ?? 0,uploads:[],integrity:'not_verified'};
     report.captures.push(capture);
@@ -461,9 +569,6 @@ export function inspectRun(directory) {
     if(obj.provider==='muse' && obj.operation==='review') capture.muse_review_usage=nativeUsageSummary(obj,'muse',capture.complete);
     return capture;
   }
-  function presentFile(path) {
-    return lstatSync(join(root,path),{throwIfNoEntry:false})!==undefined;
-  }
   function checkReviewResult(result,path,where) {
     const m=result?.manifest ?? {};
     if(result?.schema_version!=='review-result.v1' || m.schema_version!=='provider-attempt-manifest.v3' ||
@@ -471,7 +576,7 @@ export function inspectRun(directory) {
       (m.reviewer_id || m.provider)!==where[2] || m.provider_attempt_id!==where[3] ||
       !['success','failed'].includes(m.outcome) || (m.outcome==='success')!==(m.classification==='success') ||
       (m.outcome==='success')!==(m.native_output!=null)) throw Error('Review result identity or schema invalid');
-    if(presentFile('providers/'+m.provider+'/review/'+m.provider_attempt_id+'/manifest.json')) throw Error('Both review result layouts exist');
+    if(exists('providers/'+m.provider+'/review/'+m.provider_attempt_id+'/manifest.json')) throw Error('Both review result layouts exist');
     if(m.native_output) {
       const body=base64(result.native_output);
       if(m.native_output.path!==undefined || body.length<1 || body.length>MiB ||
@@ -562,7 +667,7 @@ export function inspectRun(directory) {
     const description=reviewDescription(path,obj);
     if(!description || !manifestRun || manifestRun!==endRun) throw Error('Invalid description identity');
     const ref=description.run_manifest;
-    checked(join(root,ref.path),ref.size_bytes,ref.sha256);
+    if(manifestBytes?.length!==ref.size_bytes || digest(manifestBytes)!==ref.sha256) throw Error('Invalid run manifest binding');
     descriptions.push({description,attempt});
   }
   function referencedIndex(ref, source) {
@@ -750,7 +855,7 @@ export function inspectRun(directory) {
         }
         continue;
       }
-      if(!reviewResult && !stopFile && !endFile && !reconciliationFile && !statusFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
+      if(!reviewResult && !stopFile && !endFile && !reconciliationFile && !statusFile && !['manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
       try {
         const result=reviewResult ? gzipJSON(read(file,24*MiB),32*MiB) : undefined;
         const obj=reviewResult ? checkReviewResult(result,canonicalPath,reviewResult) :
@@ -799,8 +904,6 @@ export function inspectRun(directory) {
           const detail=authoredText(obj.detail);
           if(detail===undefined) report.gaps.push({path,reason:'reconciliation failure detail missing or invalid'});
           report.reconciliations.push({path,provider:obj.provider,reviewer_id:identity(obj.reviewer_id),detail,attempt:obj.provider_attempt_id,launch_attempt:obj.launch_attempt,recorded:timestamp(obj.recorded_at),execution:identity(obj.execution_arn),correlation:obj.correlation_id,workflow_error:identity(obj.workflow_error),phase:identity(obj.phase),code:identity(obj.code),service:identity(obj.service?.service),operation:identity(obj.service?.operation),service_code:identity(obj.service?.code),http_status:number(obj.service?.http_status),request:identity(obj.service?.request_id),transport:identity(obj.service?.transport)});
-        } else if(entry.name==='run-manifest.json') {
-          report.run=identity(obj.run_id); report.head=identity(obj.head_commit); report.prepared=timestamp(obj.prepared_at);
         } else if((entry.name==='manifest.json' || reviewResult) && obj.schema_version) {
           const schema=typeof obj.schema_version==='string' ? obj.schema_version : '';
           const providerAttempt=schema==='provider-attempt-manifest.v3';
@@ -813,7 +916,7 @@ export function inspectRun(directory) {
           const runMatched=!(providerAttempt || normalizationAttempt) || Boolean(runIdentity) && obj.run_id===runIdentity;
           if(!runMatched) report.gaps.push({path,reason:(normalizationAttempt?'extraction':'provider')+' attempt run identity invalid'});
           if(providerAttempt && !reviewResult && legacyReviewKey.test(canonicalPath) &&
-            presentFile('review/'+obj.provider+'/'+(obj.reviewer_id || obj.provider)+'/'+obj.provider_attempt_id+'/result.json.gz')) {
+            exists('review/'+obj.provider+'/'+(obj.reviewer_id || obj.provider)+'/'+obj.provider_attempt_id+'/result.json.gz')) {
             throw Error('Both review result layouts exist');
           }
           if(normalizationAttempt) {
@@ -958,7 +1061,7 @@ export function inspectRun(directory) {
     const original=report.workflows.find(w=>w.generation===0);
     if(original && (original.tasks.length || !legacyWorkflow)) report.workflow={path:original.path,tasks:original.tasks};
   }
-  if(!report.head) report.gaps.push({path:'run-manifest.json',reason:'No verified preparation snapshot in downloaded evidence'});
+  if(!report.head && (!report.admission || report.admission.outcome==='accepted')) report.gaps.push({path:commitPath,reason:'No verified preparation snapshot in downloaded evidence'});
   report.stages.sort((a,b)=>(a.time??'').localeCompare(b.time??''));
   report.calls.sort((a,b)=>(a.started??'').localeCompare(b.started??''));
   // Wall-clock envelopes, not sums of nested/parallel spans. Native vendor

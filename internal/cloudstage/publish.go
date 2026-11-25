@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"strconv"
@@ -226,15 +225,14 @@ func (req PublishRequest) generation() (int64, error) {
 // readRunManifest re-reads the run manifest by the identity resolved earlier,
 // so the publisher is chosen from exactly the bytes publish.Run verifies.
 func readRunManifest(ctx context.Context, store artifacts.Store, bucket string, req publish.Request) (prepare.Manifest, error) {
-	raw, err := getObject(ctx, store, bucket, req.RunID, req.RunManifest, "run manifest")
+	loaded, err := stage.LoadRunManifest(ctx, store, bucket, req.RunID)
 	if err != nil {
-		return prepare.Manifest{}, err
+		return prepare.Manifest{}, failure.Wrap("run manifest could not be re-verified", err)
 	}
-	var run prepare.Manifest
-	if err := jsonUnmarshal(raw, &run); err != nil {
-		return prepare.Manifest{}, err
+	if req.RunManifest.SizeBytes != loaded.Size || req.RunManifest.SHA256 != loaded.SHA256 {
+		return prepare.Manifest{}, failure.Wrap("run manifest could not be re-verified", artifacts.ErrIntegrity)
 	}
-	return run, nil
+	return loaded.Manifest, nil
 }
 
 // publicationOutcome maps a publish.Run result onto the stage outcome. A
@@ -262,20 +260,9 @@ func publicationOutcome(result publish.Result, err error) (Outcome, error) {
 
 func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req PublishRequest) (publish.Request, error) {
 	runID := req.RunID
-	runKey, err := artifacts.ManifestKey(runID)
-	if err != nil {
-		return publish.Request{}, err
-	}
-	runRaw, runSize, runSHA, err := getExactBytes(ctx, store, req.Bucket, runKey)
+	loaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, runID)
 	if err != nil {
 		return publish.Request{}, failure.Wrap("run manifest could not be read", err)
-	}
-	var run prepare.Manifest
-	if err := jsonUnmarshal(runRaw, &run); err != nil {
-		return publish.Request{}, err
-	}
-	if err := prepare.ValidateStandaloneManifest(run); err != nil {
-		return publish.Request{}, err
 	}
 	if len(req.Providers) < 1 {
 		return publish.Request{}, failure.New("provider completion manifest is missing")
@@ -285,8 +272,8 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 		RunID:  runID,
 		RunManifest: manifests.ObjectIdentity{
 			Path:      "run-manifest.json",
-			SizeBytes: runSize,
-			SHA256:    runSHA,
+			SizeBytes: loaded.Size,
+			SHA256:    loaded.SHA256,
 		},
 	}
 	anySuccess := false
@@ -416,13 +403,6 @@ func getObject(ctx context.Context, store artifacts.Store, bucket, runID string,
 		return nil, failure.Wrap(kind+" could not be re-verified", err)
 	}
 	return buf.Bytes(), nil
-}
-
-func jsonUnmarshal(raw []byte, dest any) error {
-	if err := json.Unmarshal(raw, dest); err != nil {
-		return failure.New("run manifest was not valid JSON")
-	}
-	return nil
 }
 
 // publisherFailed records the telemetry phase that failed; describeStage

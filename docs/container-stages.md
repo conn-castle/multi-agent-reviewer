@@ -154,16 +154,17 @@ be committed exits nonzero, and the hosted workflow records the caught task
 failure as a failed normalization. Consolidate's `noop` means all selected
 reviews failed, so there is nothing to group. When a successful review lacks a
 verified normalization, consolidation commits a failed consolidation instead of
-publishing without its findings. Preparation's `noop` with `duplicate_head`
-means another run already claimed that PR head. Preparation also writes
-`runs/<run_id>/preparation.json`; the hosted workflow reads its decision before
-launching any reviewers. Infrastructure/uncommitted-handoff failures exit nonzero.
+publishing without its findings. Admission records the head, checkpoint and any
+duplicate, cap or no-change decision in `runs/<run_id>/admission.json`. Accepted
+Prepare commits `runs/<run_id>/prepare/result.json.gz` after writing the checkout
+to `snapshots/<run_id>/<sha256>.tar.gz`. Infrastructure and uncommitted handoff
+failures exit nonzero.
 Invalid CLI usage also exits nonzero. Errors are written to stderr as JSON
 records without native output or credentials. A failed stage logs one ERROR
 `stage_failure` record and reports status `<stage>_failed` (for example
 `fixture-prepare_failed`; publication reports `finalizer_failed`), carrying the MAR-authored message and, for
-preparation, fixture preparation, and publication, the failing phase. A stage
-that completed but could not store its own timing evidence still succeeds
+preparation, fixture preparation, and publication, the failing phase. Stages
+with separate timing evidence can still succeed when a timing upload fails
 (exit 0) with `diagnostics_incomplete=true` and an ERROR
 `stage_timing_storage_failed` record; see
 [operational logs](review-evidence.md#operational-logs). Find numbered events

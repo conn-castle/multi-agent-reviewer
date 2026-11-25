@@ -172,9 +172,9 @@ func (d *publishTestDB) Close() { d.closed = true }
 // blockingStore holds every read until the caller's context ends.
 type blockingStore struct{ emptyStore }
 
-func (blockingStore) GetVerified(ctx context.Context, _, _ string, _ io.Writer, _ int64, _ string) error {
+func (blockingStore) GetExact(ctx context.Context, _, _ string, _ io.Writer, _ int64) (int64, string, error) {
 	<-ctx.Done()
-	return ctx.Err()
+	return 0, "", ctx.Err()
 }
 
 func TestPublishCommandNamesEachFailureWithItsRun(t *testing.T) {

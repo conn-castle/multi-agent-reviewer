@@ -34,7 +34,7 @@ func TestReviewSnapshotFailureRecordsSafeCause(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	useTaskWorkRoot(t)
 	records := captureStageLogs(t)
-	store := snapshotDeniedStore{&memStore{objects: map[string][]byte{}}}
+	store := snapshotDeniedStore{&memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/run-manifest.json": []byte("requires read")}}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"test-bucket","provider":"antigravity","reviewer_id":"antigravity","provider_attempt_id":"providerattempt1"}`)
 	out, err := Review(context.Background(), raw, Host{Store: store, PrepareRuntime: func() error { return nil }})
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(stage.ClassificationArtifactTransfer) {

@@ -90,7 +90,7 @@ var allocations = map[Unit]Allocation{
 	WebhookReplay:     {Target: 2_470, Observed: 2_245, Lambda: true},
 	Admission:         {Target: 1_680, Observed: 1_526, Lambda: true},
 	PrepareLambda:     {Target: 1_610, Observed: 1_458, Lambda: true},
-	PrepareCapacity:   {Target: 1_330, Observed: 1_206, Lambda: true},
+	PrepareCapacity:   {Target: 1_910, Observed: 1_729, Lambda: true},
 	PrepareTask:       {Target: 1_050, Observed: 946},
 	Review:            {Target: 1_960, Observed: 1_773},
 	Normalize:         {Target: 1_550, Observed: 1_408},

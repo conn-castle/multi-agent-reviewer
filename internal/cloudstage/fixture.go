@@ -34,7 +34,6 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("original_budget", err)
 	}
-	ctx = telemetry.Local(ctx, "fixture-prepare", StageRunID(raw))
 	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
 	defer func() {
@@ -45,6 +44,17 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 		}
 	}()
 	host = host.defaults()
+	ctx, trace := telemetry.Collect(ctx, "fixture-prepare", StageRunID(raw))
+	defer func() {
+		if retErr != nil {
+			logPreparationMeasurements(ctx, outcome.Phase)
+		}
+	}()
+	if err := trace.CaptureTask(ctx); err != nil {
+		out, err := preparationFailed("initialize_timing", preparationOperationError(ctx, err))
+		out.DiagnosticsIncomplete = true
+		return out, err
+	}
 	phase := telemetry.StartStage(ctx, "decode_request")
 	req, err := DecodePrepare(raw)
 	err = preparationOperationError(ctx, err)
@@ -75,6 +85,15 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 		return preparationFailed("load_execution_input", err)
 	}
 	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
+	phase = telemetry.StartStage(ctx, "verify_preparation_replay")
+	replayed, err := replayPreparation(ctx, store, req, nil)
+	phase(err)
+	if err != nil {
+		return preparationFailed("verify_preparation_replay", preparationOperationError(ctx, err))
+	}
+	if replayed {
+		return Outcome{Status: StatusRecorded, Classification: "success"}, nil
+	}
 	phase = telemetry.StartStage(ctx, "create_workspace")
 	root := host.PrepareRoot
 	workDir, err := createPrepareWorkDir(root)
@@ -120,15 +139,8 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		return preparationFailed("build_manifest", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
-	logctx.Phase(ctx, "commit_snapshot")
-	phase = telemetry.StartStage(ctx, "upload_run")
-	if err = host.checkAlive(ctx); err == nil {
-		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
-	}
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("upload_run", err)
+	if commitPhase, err := commitPreparation(ctx, host, store, req.Bucket, prepared, workDir); err != nil {
+		return preparationFailed(commitPhase, err)
 	}
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	return out, nil

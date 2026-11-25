@@ -3,12 +3,23 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"slices"
 	"syscall"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 )
 
-var preparedRunObjects = [...]string{"run-manifest.json", "checkout.tar.gz", "diff.patch"}
+// Keep the commit markers and the legacy partial uploads distinct. A new
+// snapshot is pinned by its digest and can safely survive an interrupted PUT.
+func preparationKeys(runID string) (commits, partials []string, err error) {
+	result, err := artifacts.RunKey(runID, artifacts.PrepareResultPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	prefix := artifacts.RunPrefix(runID) + "/"
+	return []string{result, prefix + "run-manifest.json"},
+		[]string{prefix + "checkout.tar.gz", prefix + "diff.patch"}, nil
+}
 
 // PrepareCapacity is emitted only at local workspace/snapshot boundaries, with
 // trustworthy exhaustion proof and confirmed absence of an immutable run commit.
@@ -29,16 +40,18 @@ func preparationCapacity(ctx context.Context, h Host, store artifacts.Store, req
 	if alive := h.checkAlive(ctx); alive != nil {
 		return errors.Join(alive, ctx.Err(), err)
 	}
-	for _, relative := range preparedRunObjects {
-		key, e := artifacts.RunKey(req.RunID, relative)
-		if e != nil {
-			return err
-		}
+	commits, partials, keyErr := preparationKeys(req.RunID)
+	if keyErr != nil {
+		return err
+	}
+	for _, key := range slices.Concat(commits, partials) {
 		present, probed, e := artifacts.ProbeExists(ctx, store, req.Bucket, key)
 		if e != nil || !probed || present {
 			return err
 		} // partial upload also forbids fallback
 	}
+	// A digest-addressed snapshot does not commit a run. ECS can verify and
+	// reuse it or write another digest key before committing the result.
 	// Object probes can outlive the first liveness check. Preserve cancellation
 	// and the original kernel/operation cause, and never emit fallback after stop.
 	if alive := h.checkAlive(ctx); alive != nil {

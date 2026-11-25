@@ -45,6 +45,13 @@ type Store interface {
 	GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (size int64, sha256hex string, err error)
 }
 
+// ObjectOpener is the optional streaming read boundary. The caller closes the
+// returned body. maxBytes limits the advertised length, and readers also bound
+// how many bytes they consume.
+type ObjectOpener interface {
+	OpenObject(ctx context.Context, bucket, key string, maxBytes int64) (io.ReadCloser, error)
+}
+
 // ReadExact lets the consumer inspect a prefix of a bounded object while
 // returning the size and digest of the entire object. The consumer may be
 // called again on retry and must replace any state from the previous call.

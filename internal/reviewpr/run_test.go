@@ -729,7 +729,7 @@ func TestRunRejectsCorruptS3ObjectInsteadOfLocalCopy(t *testing.T) {
 		},
 		Printer: func(string) {},
 	}
-	corrupt := &corruptAfterUpload{inner: store, key: "runs/abcdefghijklmnop/checkout.tar.gz"}
+	corrupt := &corruptAfterUpload{inner: store, prefix: "snapshots/abcdefghijklmnop/"}
 	env.Store = corrupt
 	env = withHistory(env)
 	result, err := Run(context.Background(), Options{
@@ -1183,8 +1183,8 @@ func missingObject(key string) error {
 }
 
 type corruptAfterUpload struct {
-	inner *memoryStore
-	key   string
+	inner  *memoryStore
+	prefix string
 }
 
 func (c *corruptAfterUpload) HeadBucket(ctx context.Context, bucket string) error {
@@ -1193,7 +1193,7 @@ func (c *corruptAfterUpload) HeadBucket(ctx context.Context, bucket string) erro
 
 func (c *corruptAfterUpload) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error {
 	err := c.inner.PutImmutable(ctx, bucket, key, body, size, sha256hex, contentType)
-	if err == nil && key == c.key {
+	if err == nil && strings.HasPrefix(key, c.prefix) {
 		c.inner.mu.Lock()
 		c.inner.objects[key] = []byte("corrupted")
 		c.inner.mu.Unlock()

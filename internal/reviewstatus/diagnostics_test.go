@@ -84,8 +84,8 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			found := map[string]bool{}
 			for _, e := range postOpen {
 				found[e.Name] = true
-				if e.Name == "read_status_artifact" && e.Phase == "completed" && strings.HasSuffix(e.Resource, "/preparation.json") {
-					found["preparation.json"] = true
+				if e.Name == "read_status_artifact" && e.Phase == "completed" && strings.HasSuffix(e.Resource, "/admission.json") {
+					found["admission.json"] = true
 					wantOutcome := "success"
 					if kind == "artifact failure" {
 						wantOutcome = "failed"
@@ -95,7 +95,7 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 					}
 				}
 			}
-			if !found["preparation.json"] {
+			if !found["admission.json"] {
 				t.Fatal("missing artifact diagnostic")
 			}
 			if kind != "artifact failure" {

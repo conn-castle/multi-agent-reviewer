@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -97,7 +98,7 @@ type fixturePreparationLogStore struct {
 }
 
 func (s fixturePreparationLogStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	if strings.HasSuffix(key, "/run-manifest.json") {
+	if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
 		if err := s.beforeManifest(); err != nil {
 			return err
 		}
@@ -132,7 +133,7 @@ func TestFixturePreparationPhasesInLambda(t *testing.T) {
 			input := inputFor("abcdefghijklmnop")
 			response, err := logctxtest.Invoke(t, ctx, handler, input)
 			if failCommit {
-				if err == nil || bytes.Contains(logs.Bytes(), []byte(`"msg":"preparation_completion"`)) || memory.objects["runs/abcdefghijklmnop/run-manifest.json"] != nil {
+				if err == nil || bytes.Contains(logs.Bytes(), []byte(`"msg":"preparation_completion"`)) || memory.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath] != nil {
 					t.Fatalf("failed manifest write: response=%s err=%v logs=%s", response, err, &logs)
 				}
 				return

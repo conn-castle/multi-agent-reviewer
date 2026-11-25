@@ -14,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 type attempt struct {
@@ -198,10 +199,13 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			if !found {
 				return mismatch
 			}
-			if _, reason = p.linked(p.key(in.Diff.Path), in.Diff.SizeBytes, in.Diff.SHA256, findings.DiffLimitBytes); reason != "" {
-				return reason
+			// Decoding the Prepare result already verified its embedded diff.
+			if p.manifestKey == p.key(stage.LegacyManifestPath) {
+				if _, reason = p.linked(p.key(in.Diff.Path), in.Diff.SizeBytes, in.Diff.SHA256, findings.DiffLimitBytes); reason != "" {
+					return reason
+				}
+				a.sources = append(a.sources, p.key(in.Diff.Path))
 			}
-			a.sources = append(a.sources, p.key(in.Diff.Path))
 			for _, item := range in.Providers {
 				provider, reason := p.providerLink(a, item.AttemptManifest, all)
 				if reason != "" {
@@ -280,8 +284,8 @@ func (p *projection) manifestLink(a *attempt, rel string, size int64, sum string
 	if p.manifestReason != "" {
 		return p.manifestReason
 	}
-	key := p.key(rel)
-	if reason := p.checkLink(key, size, sum); reason != "" {
+	key := p.manifestKey
+	if reason := p.checkManifestLink(rel, size, sum); reason != "" {
 		return p.reject(key, reason)
 	}
 	a.sources = append(a.sources, key)
@@ -376,8 +380,8 @@ func (p *projection) callback(x *execution, l *launch, a *attempt, all map[strin
 	if l.terminal.TaskARN == "" || l.task != l.terminal.TaskARN || p.manifestReason != "" {
 		return false, nil
 	}
-	refs := []manifests.ObjectIdentity{p.identity("run-manifest.json")}
-	sources := []string{p.key("run-manifest.json")}
+	refs := []manifests.ObjectIdentity{{Path: "run-manifest.json", SizeBytes: p.manifest.Size, SHA256: p.manifest.SHA256}}
+	sources := []string{p.manifestKey}
 	addProvider := func(work cloudstage.ProviderWork) (*manifests.ProviderAttempt, bool) {
 		stored := reviewAttempt(all, work)
 		if stored == nil || stored.reason != "" || stored.provider == nil || stored.provider.ReviewerKey() != work.ReviewerKey() {

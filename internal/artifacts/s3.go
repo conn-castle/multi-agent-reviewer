@@ -191,6 +191,28 @@ func (s *S3) GetVerified(ctx context.Context, bucket, key string, dest io.Writer
 	return nil
 }
 
+// OpenObject opens a streaming download. The caller closes the body, which may
+// be closed early when the caller only needs a bounded prefix of the object.
+func (s *S3) OpenObject(ctx context.Context, bucket, key string, maxBytes int64) (io.ReadCloser, error) {
+	if !ValidBucket(bucket) || validObjectKey(key) != nil || maxBytes < 1 || s == nil || s.Client == nil {
+		return nil, failure.New(fmt.Sprintf("S3 download of %s failed", key))
+	}
+	ctx, observe := observeS3(ctx)
+	out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, observe)
+	if err != nil {
+		return nil, storageFailure(ctx, "GetObject", key, err)
+	}
+	if out.ContentLength == nil || *out.ContentLength < 0 {
+		_ = out.Body.Close()
+		return nil, failure.New(fmt.Sprintf("S3 object %s has no valid content length", key))
+	}
+	if *out.ContentLength > maxBytes {
+		_ = out.Body.Close()
+		return nil, failure.Wrap(fmt.Sprintf("S3 object %s exceeded the download limit", key), ErrSizeLimit)
+	}
+	return out.Body, nil
+}
+
 func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
 	var buf bytes.Buffer
 	size, sum, err := s.ReadExact(ctx, bucket, key, maxBytes, func(body io.Reader) {

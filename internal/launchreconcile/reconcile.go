@@ -483,7 +483,8 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 	if err != nil {
 		// A storage failure may be transient; a manifest that was read but
 		// failed validation is deterministic and names the failed check.
-		if _, service := artifacts.ServiceDetails(err); service || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if _, service := artifacts.ServiceDetails(err); reviewer.Classify(err) == reviewer.ArtifactTransfer || service ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return Result{}, outcome{}, failure("canonical_run", "run_manifest_read_failed", "canonical run manifest could not be verified", err)
 		}
 		detail := marfailure.Message(err)

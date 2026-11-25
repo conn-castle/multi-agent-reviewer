@@ -27,6 +27,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 type ReviewHistory interface {
@@ -825,15 +826,13 @@ func publishedAttempt(rec postgres.Record) (postgres.AttemptRow, bool) {
 func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Record) (publishedFindings, error) {
 	id := rec.Run.RunID
 	out := publishedFindings{Findings: []reviewFinding{}}
-	raw, err := s.verified(ctx, id, manifests.ObjectIdentity{Path: rec.Run.RunManifestPath, SizeBytes: rec.Run.RunManifestSize, SHA256: rec.Run.RunManifestSHA256}, artifacts.MaxManifestBytes)
+	loaded, err := stage.LoadRunManifest(ctx, s.Artifacts, s.Bucket, id)
 	if err == nil {
-		err = manifests.DecodeJSON(raw, &out.Manifest)
-	}
-	if err == nil {
-		err = prepare.ValidateStandaloneManifest(out.Manifest)
-	}
-	if err == nil && (out.Manifest.RunID != id || out.Manifest.Repository.ID != rec.Run.RepositoryID) {
-		err = errors.New("run manifest identity differs from history")
+		out.Manifest = loaded.Manifest
+		if rec.Run.RunManifestPath != stage.LegacyManifestPath || loaded.Size != rec.Run.RunManifestSize ||
+			loaded.SHA256 != rec.Run.RunManifestSHA256 || out.Manifest.Repository.ID != rec.Run.RepositoryID {
+			err = errors.New("run manifest identity differs from history")
+		}
 	}
 	if err != nil {
 		return out, errors.Join(errRunUnverified, err)
@@ -842,7 +841,7 @@ func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Recor
 	if !ok {
 		return out, nil
 	}
-	raw, err = s.verified(ctx, id, manifests.ObjectIdentity{Path: attempt.ManifestPath, SizeBytes: attempt.ManifestSize, SHA256: attempt.ManifestSHA256}, artifacts.MaxManifestBytes)
+	raw, err := s.verified(ctx, id, manifests.ObjectIdentity{Path: attempt.ManifestPath, SizeBytes: attempt.ManifestSize, SHA256: attempt.ManifestSHA256}, artifacts.MaxManifestBytes)
 	var norm manifests.ConsolidationAttempt
 	if err == nil {
 		norm, err = manifests.DecodeConsolidationAttempt(raw)

@@ -32,6 +32,16 @@ func TestTaskTimingRetainsTimestampsNotOtherMetadata(t *testing.T) {
 	if strings.Contains(string(body), "secret") || !strings.Contains(string(body), "00:00:12Z") || !strings.Contains(string(body), "00:00:14Z") {
 		t.Fatal("unsafe or missing task timings")
 	}
+	collector := &Trace{measurements: &Measurements{}}
+	if err := collector.captureTaskTiming(t.Context(), server.Client(), server.URL); err != nil {
+		t.Fatal(err)
+	}
+	task := collector.measurements.Task
+	if task == nil || task.PullStartedAt == nil || task.PullStoppedAt == nil ||
+		len(task.Containers) != 1 || task.Containers[0].StartedAt == nil ||
+		task.TaskARN != "arn:aws:ecs:us-east-1:123456789012:task/cluster/task" {
+		t.Fatalf("Prepare measurements lost task startup metadata: %+v", task)
+	}
 	arn, err := readTaskARN(context.Background(), server.Client(), server.URL)
 	if err != nil || arn != "arn:aws:ecs:us-east-1:123456789012:task/cluster/task" {
 		t.Fatalf("task ARN=%q err=%v", arn, err)

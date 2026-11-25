@@ -47,8 +47,6 @@ func packagedCapacity(t *testing.T, mode string) {
 		return strings.TrimSpace(string(out))
 	}
 	git("init", "--quiet", "--initial-branch=main")
-	git("commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "base")
-	base := git("rev-parse", "HEAD")
 	large := make([]byte, 24<<20)
 	if _, err := rand.Read(large); err != nil {
 		t.Fatal(err)
@@ -56,7 +54,15 @@ func packagedCapacity(t *testing.T, mode string) {
 	if err := os.WriteFile(filepath.Join(origin, "large.bin"), large, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the large object in the pinned checkout and fetch, with a small
+	// review diff that stays within the normal Prepare limit.
 	git("add", "large.bin")
+	git("commit", "--quiet", "--no-gpg-sign", "-m", "base")
+	base := git("rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(origin, "README"), []byte("fixture change\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "README")
 	git("commit", "--quiet", "--no-gpg-sign", "-m", "head")
 	head := git("rev-parse", "HEAD")
 	git("update-ref", "refs/pull/3/head", head)
@@ -101,7 +107,7 @@ func packagedCapacity(t *testing.T, mode string) {
 	size, sum := artifacts.HashBytes(encoded)
 	req.Admission = &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
 	raw, _ := json.Marshal(req)
-	store := &probingStore{memStore: &memStore{objects: map[string][]byte{artifacts.RunPrefix(req.RunID) + "/" + admissionPath: encoded}}}
+	store := &probingStore{memStore: &memStore{objects: map[string][]byte{artifacts.RunPrefix(req.RunID) + "/" + AdmissionPath: encoded}}}
 	fetches := 0
 	capacityProof := false
 	runner := func(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
@@ -165,8 +171,10 @@ func packagedCapacity(t *testing.T, mode string) {
 	if !errors.As(err, &capacity) || out.Phase != "prepare_snapshot" || fetches == 0 || !capacityProof {
 		t.Fatalf("real fetch must classify precommit capacity: %+v %v fetches=%d", out, err, fetches)
 	}
-	for _, name := range []string{"run-manifest.json", "checkout.tar.gz", "diff.patch"} {
-		if _, ok := store.objects[artifacts.RunPrefix(req.RunID)+"/"+name]; ok {
+	commits, partials, _ := preparationKeys(req.RunID)
+	keys := append(commits, partials...)
+	for _, name := range keys {
+		if _, ok := store.objects[name]; ok {
 			t.Fatalf("capacity fallback published %s", name)
 		}
 	}
@@ -181,7 +189,7 @@ func packagedCapacity(t *testing.T, mode string) {
 	if err != nil || out.Classification != "success" {
 		t.Fatalf("larger scratch fallback failed: %+v %v", out, err)
 	}
-	if _, ok := store.objects[artifacts.RunPrefix(req.RunID)+"/run-manifest.json"]; !ok {
+	if _, ok := store.objects[artifacts.RunPrefix(req.RunID)+"/"+artifacts.PrepareResultPath]; !ok {
 		t.Fatal("larger fallback failed to commit same run")
 	}
 }

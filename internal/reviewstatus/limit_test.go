@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
 // A capped nonempty head gets one visible skipped Check: it names the cap and
@@ -127,5 +129,28 @@ func TestNoChangesIsSilentOnNewHead(t *testing.T) {
 	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
 	if err != nil || result.Status != "skipped" || result.Conclusion != "" || len(h.checks) != 0 || h.eyes != 0 {
 		t.Fatalf("result=%+v err=%v checks=%+v eyes=%d", result, err, h.checks, h.eyes)
+	}
+}
+
+func TestAdmissionOnlyProducesSameCapCheckAsLegacyPolicy(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	base := strings.Repeat("b", 40)
+	checkpoint := &reviewprogress.Checkpoint{Ordinal: 3, Head: strings.Repeat("c", 40), Base: base}
+	legacy := newHarness(t)
+	legacy.put("head.json", map[string]string{"head_commit": head})
+	legacy.put("preparation.json", map[string]any{"review_limit_reached": true, "checkpoint": checkpoint})
+	want := legacy.report(t)
+	for _, schema := range []string{cloudstage.AdmissionSchema, "admission.v1"} {
+		t.Run(schema, func(t *testing.T) {
+			h := newHarness(t)
+			h.put("admission.json", cloudstage.AdmissionHandoff{
+				Schema: schema, RepositoryID: 1, InputSHA256: strings.Repeat("1", 64),
+				Admission: reviewprogress.Admission{RunID: runID, Rejection: "review_limit_reached",
+					Head: head, Base: base, Checkpoint: checkpoint},
+			})
+			if got := h.report(t); !reflect.DeepEqual(got, want) {
+				t.Fatalf("cap Check changed: got %+v, want %+v", got, want)
+			}
+		})
 	}
 }

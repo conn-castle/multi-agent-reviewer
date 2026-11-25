@@ -101,7 +101,7 @@ func (s *memStore) GetExact(_ context.Context, _, key string, dest io.Writer, ma
 		return 0, "", err
 	}
 	if int64(len(body)) > max {
-		return 0, "", errors.New("too large")
+		return 0, "", artifacts.ErrSizeLimit
 	}
 	size, sum := artifacts.HashBytes(body)
 	_, err = dest.Write(body)
@@ -616,7 +616,9 @@ func TestStageRolesNeedOnlyTheirDeclaredObjects(t *testing.T) {
 		result, _ := path.Match(runKey("review/*/*/*/result.json.gz"), key)
 		return ok || native || result
 	}
-	normalizationRead := func(key string) bool { return key == runKey("run-manifest.json") || providerObject(key) }
+	normalizationRead := func(key string) bool {
+		return key == runKey("run-manifest.json") || key == runKey(artifacts.PrepareResultPath) || providerObject(key)
+	}
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, claudeProse})
 	for _, id := range ids {

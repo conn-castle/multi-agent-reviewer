@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -315,8 +316,16 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	if aws.ToString(execution.Output) == `"duplicate_head"` {
 		return nil
 	}
-	prepared, settled, err := r.preparationPolicy(ctx, req, result)
+	admission, err := r.readAdmission(ctx, req)
+	if err != nil {
+		return err
+	}
+	prepared, settled, err := r.preparationPolicy(ctx, req, result, admission)
 	if settled || err != nil {
+		return err
+	}
+	snapshot, err := r.readRunCommit(ctx, req.RunID)
+	if err != nil {
 		return err
 	}
 	history, err := r.executionHistory(ctx, arn)
@@ -324,12 +333,22 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 		return err
 	}
 	states := taskStates(history, req.Providers)
+	prepareSucceeded := states["Prepare"] == "success"
+	if snapshot.Raw == nil && prepareSucceeded {
+		// Prepare may have committed after the first read, before history
+		// recorded its success. Refresh once before treating it as missing.
+		snapshot, err = r.readRunCommit(ctx, req.RunID)
+		if err != nil {
+			return err
+		}
+	}
+	prepared = prepared || snapshot.Raw != nil
 	// Admission must resolve before any visible Check or reaction. During
 	// preparation there is no completed snapshot yet; its entered task plus
 	// successful admission prove that the workflow took the accepted route.
 	// A retained head alone never proves admission (including capped/no-diff
 	// starts). Task-start events can now show preparation while it is running.
-	if !prepared && execution.Status == types.ExecutionStatusRunning && !failed &&
+	if !prepared && !prepareSucceeded && execution.Status == types.ExecutionStatusRunning && !failed &&
 		(states["Admission"] != "success" || states["Prepare"] != "running") {
 		return nil
 	}
@@ -343,7 +362,10 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	// An omitted details URL defaults to the App's homepage, which can be an
 	// obsolete installation callback. Keep the Check linked to the actual PR.
 	check.DetailsURL = pullRequestURL(req.Repository, req.PullNumber)
-	run, runRaw, head, err := r.reviewSnapshot(ctx, req)
+	if snapshot.Raw == nil && (prepareSucceeded || req.Recovery != nil) {
+		return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: stage.ErrPreparationMissing.Error(), Cause: stage.ErrPreparationMissing}
+	}
+	run, runRaw, head, err := r.reviewSnapshot(ctx, req, admission, snapshot)
 	if err != nil {
 		return err
 	}
@@ -452,12 +474,52 @@ func (r Reporter) readRunArtifact(ctx context.Context, runID, path string) ([]by
 	return body, nil
 }
 
-// preparationPolicy reports whether preparation is recorded and whether its policy settled the report.
-func (r Reporter) preparationPolicy(ctx context.Context, req cloudstage.PrepareRequest, result *Result) (prepared, settled bool, err error) {
-	preparation, err := r.readRunArtifact(ctx, req.RunID, "preparation.json")
-	if err != nil || preparation == nil {
-		return false, false, err
+func (r Reporter) readAdmission(ctx context.Context, req cloudstage.PrepareRequest) (*cloudstage.AdmissionHandoff, error) {
+	raw, err := r.readRunArtifact(ctx, req.RunID, cloudstage.AdmissionPath)
+	if err != nil || raw == nil {
+		return nil, err
 	}
+	admission, err := cloudstage.DecodeAdmissionRecord(raw, req.RunID)
+	if err != nil {
+		return nil, &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "review admission is invalid", Cause: err}
+	}
+	if admission.Admission.Automatic != req.Automatic || req.Settings != nil && admission.RepositoryID != req.Settings.RepositoryID {
+		return nil, &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "review admission differs from the execution input"}
+	}
+	return &admission, nil
+}
+
+// preparationPolicy reports whether preparation is recorded and whether its policy settled the report.
+func (r Reporter) preparationPolicy(ctx context.Context, req cloudstage.PrepareRequest, result *Result, admission *cloudstage.AdmissionHandoff) (prepared, settled bool, err error) {
+	if admission == nil || admission.Schema != cloudstage.AdmissionSchema {
+		preparation, err := r.readRunArtifact(ctx, req.RunID, "preparation.json")
+		if err != nil {
+			return false, false, err
+		}
+		if preparation != nil {
+			return r.legacyPreparationPolicy(ctx, req, result, preparation)
+		}
+	}
+	// An invocation can redrive an old admission whose handoff was committed
+	// before its separate policy file was written.
+	if admission == nil {
+		return false, false, nil
+	}
+	a := admission.Admission
+	switch a.Rejection {
+	case "duplicate_head":
+		return false, true, nil
+	case "no_changes":
+		*result = Result{RunID: req.RunID, Status: "skipped"}
+		return false, true, nil
+	case "review_limit_reached":
+		return false, true, r.reportLimit(ctx, req, a.Head, a.Checkpoint, result)
+	default:
+		return false, false, nil
+	}
+}
+
+func (r Reporter) legacyPreparationPolicy(ctx context.Context, req cloudstage.PrepareRequest, result *Result, preparation []byte) (prepared, settled bool, err error) {
 	var policy struct {
 		Duplicate  bool            `json:"duplicate_head"`
 		Limit      bool            `json:"review_limit_reached"`
@@ -474,7 +536,7 @@ func (r Reporter) preparationPolicy(ctx context.Context, req cloudstage.PrepareR
 		*result = Result{RunID: req.RunID, Status: "skipped"}
 		return true, true, nil
 	case policy.Limit:
-		err := r.reportLimit(ctx, req, policy.Checkpoint, result)
+		err := r.reportLegacyLimit(ctx, req, policy.Checkpoint, result)
 		return true, true, err
 	}
 	return true, false, nil
@@ -498,17 +560,60 @@ func (r Reporter) executionHistory(ctx context.Context, arn string) ([]types.His
 	}
 }
 
-// reviewSnapshot loads the run manifest, or else the head record; head is empty when neither exists.
-func (r Reporter) reviewSnapshot(ctx context.Context, req cloudstage.PrepareRequest) (run prepare.Manifest, runRaw []byte, head string, err error) {
-	runRaw, err = r.readRunArtifact(ctx, req.RunID, "run-manifest.json")
-	if err != nil {
-		return run, nil, "", err
-	}
-	if runRaw != nil {
-		if json.Unmarshal(runRaw, &run) != nil || prepare.ValidateStandaloneManifest(run) != nil || run.RunID != req.RunID || run.PullRequest != req.PullNumber || !strings.EqualFold(run.Repository.Owner+"/"+run.Repository.Name, req.Repository) {
-			return run, runRaw, "", &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "review run manifest is invalid"}
+func (r Reporter) readRunCommit(ctx context.Context, runID string) (stage.LoadedRun, error) {
+	loaded, err := stage.ReadRunCommit(runID, func(path string) (io.ReadCloser, error) {
+		stream, canStream := r.Evidence.(artifacts.ObjectOpener)
+		if path == artifacts.PrepareResultPath && canStream {
+			key, err := artifacts.RunKey(runID, path)
+			if err != nil {
+				return nil, err
+			}
+			finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "open_status_artifact", Resource: key})
+			found, probed, err := artifacts.ProbeExists(ctx, r.Evidence, r.Bucket, key)
+			var body io.ReadCloser
+			if err == nil && (!probed || found) {
+				body, err = stream.OpenObject(ctx, r.Bucket, key, stage.MaxPrepareResultBytes)
+			}
+			finish(telemetry.Event{}, err)
+			if !probed && artifacts.IsNotFound(err) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, evidenceFailure("reporting artifact "+key+" could not be opened", err)
+			}
+			return body, nil
 		}
-		return run, runRaw, run.HeadCommit, nil
+		body, err := r.readRunArtifact(ctx, runID, path)
+		if body == nil || err != nil {
+			return nil, err
+		}
+		return io.NopCloser(bytes.NewReader(body)), nil
+	})
+	if errors.Is(err, stage.ErrPreparationMissing) {
+		return stage.LoadedRun{}, nil
+	}
+	if err != nil {
+		var classified *reviewer.Error
+		if errors.As(err, &classified) {
+			return stage.LoadedRun{}, err
+		}
+		return stage.LoadedRun{}, &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: reviewer.FailureMessage(err), Cause: err}
+	}
+	return loaded, nil
+}
+
+// reviewSnapshot uses the admitted head while preparation is running or failed.
+func (r Reporter) reviewSnapshot(ctx context.Context, req cloudstage.PrepareRequest, admission *cloudstage.AdmissionHandoff, loaded stage.LoadedRun) (run prepare.Manifest, runRaw []byte, head string, err error) {
+	if loaded.Raw != nil {
+		run = loaded.Manifest
+		if run.PullRequest != req.PullNumber || !strings.EqualFold(run.Repository.Owner+"/"+run.Repository.Name, req.Repository) ||
+			admission != nil && (run.HeadCommit != admission.Admission.Head || run.BaseCommit != admission.Admission.Base || run.Repository.ID != admission.RepositoryID) {
+			return run, loaded.Raw, "", &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "review run manifest is invalid"}
+		}
+		return run, loaded.Raw, run.HeadCommit, nil
+	}
+	if admission != nil {
+		return run, nil, admission.Admission.Head, nil
 	}
 	headRaw, err := r.readRunArtifact(ctx, req.RunID, "head.json")
 	if err != nil || headRaw == nil {
@@ -921,10 +1026,8 @@ func (r Reporter) publishCheck(ctx context.Context, req cloudstage.PrepareReques
 
 const limitTitle = "Not reviewed — automatic review limit reached"
 
-// reportLimit makes an automatic-review cap visible on the resolved head
-// without starting review work or offering recovery. Repeated reports and
-// other triggers for the same capped head reuse its one skipped Check.
-func (r Reporter) reportLimit(ctx context.Context, req cloudstage.PrepareRequest, rawCheckpoint json.RawMessage, result *Result) error {
+// reportLegacyLimit verifies the separate head and checkpoint of a legacy cap.
+func (r Reporter) reportLegacyLimit(ctx context.Context, req cloudstage.PrepareRequest, rawCheckpoint json.RawMessage, result *Result) error {
 	invalid := func(message string) error {
 		return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: message}
 	}
@@ -945,6 +1048,11 @@ func (r Reporter) reportLimit(ctx context.Context, req cloudstage.PrepareRequest
 		checkpoint != nil && (checkpoint.Ordinal < 1 || !validHead(checkpoint.Head) || !validHead(checkpoint.Base)) {
 		return invalid("review limit checkpoint record is missing or invalid")
 	}
+	return r.reportLimit(ctx, req, head, checkpoint, result)
+}
+
+// reportLimit makes a cap visible and reuses the skipped Check for the same head.
+func (r Reporter) reportLimit(ctx context.Context, req cloudstage.PrepareRequest, head string, checkpoint *reviewprogress.Checkpoint, result *Result) error {
 	// Statements describe this automatic trigger's admission-time snapshot;
 	// a later manual review of the same commit is reported by its own Check.
 	var summary strings.Builder
@@ -992,7 +1100,7 @@ func evidenceFailure(message string, err error) error {
 	class := reviewer.InvalidOutput
 	_, service := artifacts.ServiceDetails(err)
 	switch {
-	case errors.Is(err, stage.ErrMissing) || artifacts.IsNotFound(err) || errors.Is(err, artifacts.ErrIntegrity):
+	case errors.Is(err, stage.ErrMissing) || artifacts.IsNotFound(err) || errors.Is(err, artifacts.ErrIntegrity) || errors.Is(err, artifacts.ErrSizeLimit):
 	case service || errors.Is(err, reviewprogress.ErrStorage) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 		class = reviewer.ArtifactTransfer
 	}

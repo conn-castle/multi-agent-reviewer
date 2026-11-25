@@ -50,7 +50,7 @@ type TaskMeasurements struct {
 func Collect(ctx context.Context, stage, runID string) (context.Context, *Trace) {
 	ctx = Local(ctx, stage, runID)
 	t := ctx.Value(key{}).(*Trace)
-	t.measurements = &Measurements{}
+	t.measurements = &Measurements{Events: []Event{}}
 	return ctx, t
 }
 
@@ -62,9 +62,7 @@ func (t *Trace) CaptureTask(ctx context.Context) error {
 // Measurements closes an in-memory trace and returns its measurements.
 func (t *Trace) Measurements(ctx context.Context) TaskMeasurements {
 	t.record(ctx, Event{Name: "stage", Phase: "completed"})
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return TaskMeasurements{Events: append([]Event(nil), t.measurements.Events...), Task: t.measurements.Task}
+	return t.collected()
 }
 
 type Event struct {
@@ -154,6 +152,21 @@ func With(ctx context.Context, store artifacts.Store, bucket, prefix string) (co
 		return ctx, nil, err
 	}
 	return context.WithValue(ctx, key{}, t), t, nil
+}
+
+// Collected snapshots the measurements recorded so far.
+func Collected(ctx context.Context) TaskMeasurements {
+	t, _ := ctx.Value(key{}).(*Trace)
+	if t == nil || t.measurements == nil {
+		return TaskMeasurements{Events: []Event{}}
+	}
+	return t.collected()
+}
+
+func (t *Trace) collected() TaskMeasurements {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return TaskMeasurements{Events: append([]Event{}, t.measurements.Events...), Task: t.measurements.Task}
 }
 
 func Start(ctx context.Context, name string) func(error) {

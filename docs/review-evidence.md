@@ -435,6 +435,16 @@ Consolidate's protected warning artifact can be empty; reasons stay private whil
 warning identities are visible. Advisory fidelity warnings do not block otherwise
 valid publication.
 
+Prepare retains phase measurements, screened request timings, and ECS fallback
+startup metadata in `runs/<run_id>/prepare/result.json.gz`. The same result
+contains the original manifest and unified diff bytes. The manifest comes before
+the measurements and diff so readers such as the dashboard can stop after it.
+The manifest pins the diff and `snapshots/<run_id>/<sha256>.tar.gz` by size and
+SHA-256. A retry can reuse an identical snapshot or write a different one before
+committing the result. For a failed Prepare, look for `stage_failure` and
+`prepare_failed_measurements` in the stage logs for the failing phase, measured
+durations, and available ECS task identity.
+
 Publish stores its outcome, phase and request timings, ECS task identity and
 startup timings, resource summary, and known review, marker, finding counts
 and history-row identity in `runs/<run-id>/publish/<generation>-<redrive>/result.json`.
@@ -463,9 +473,10 @@ image-pull and container startup timestamps. It records the MAR process peak
 memory and CPU, sampled task-resource summary, and reasons for unavailable
 measurements.
 
-Other stages store numbered timing events and separate task metadata with
-available image-pull and container lifecycle timestamps. Authentication has its own
-scoped timing. Device and browser approval remain a separate human interval.
+Normalize and Consolidate store numbered timing events and separate
+task metadata with available image-pull and container lifecycle timestamps.
+Authentication has its own scoped timing. Device and browser approval remain
+a separate human interval.
 Canonical timing and capture sources are
 [telemetry](../internal/telemetry/), [process diagnostics](../internal/reviewer/process_diagnostics.go),
 and the [collector](../scripts/review-diagnostics.mjs).
@@ -486,9 +497,8 @@ budget including backoff, listing and readback. Started-event and startup upload
 inherit the stage's earlier deadline/cancellation. Completion events have a
 bounded 20-second diagnostic tail that ends no more than five seconds after the
 stage's work deadline; events recorded after cancellation retain the existing
-five-second tail. Host-provided diagnostic deadlines preserve mandatory
-post-stage work: preparation's final liveness check, the ECS completion callback
-and process-exit time. Reporting leaves one second before its hard stage deadline
+five-second tail. Host-provided diagnostic deadlines preserve the ECS
+completion callback and process-exit time. Reporting leaves one second before its hard stage deadline
 to return the typed result. These caps apply to all timing uploads, including
 both tails, without shortening native work deadlines. For an event reached
 after the host's diagnostic deadline, MAR skips the upload, so the event is not
@@ -620,8 +630,10 @@ still writing after a failed turn. A count that has stopped growing means
 either the agent is quiet or MAR cannot see its output.
 
 Search by run ID for Info `work_phase` operations such as `checkout_snapshot`
-and `commit_snapshot`. Verify preparation and its review range in
-`preparation.json` and `run-manifest.json`. Check writes and consequential skips
+and `commit_snapshot`. Verify Prepare and its review range in
+`prepare/result.json.gz`. The status, recovery, index and offline diagnostics
+readers also support older runs with `run-manifest.json`, `diff.patch` and the
+checkout under the run prefix. Check writes and consequential skips
 emit Info `github_check_receipt`. The Check shows the current status, and the
 attempt manifests and workflow history hold the underlying outcomes.
 
@@ -682,8 +694,9 @@ failure cannot be recorded, Error `review_extraction_branch` names the
 reviewer, provider attempt and ECS `task_arn` when available, and states with
 `failure_recorded` and `record_failure` whether the branch's failure evidence
 was saved. Search the Info Check receipt for the observed write or a superseded skip. A skipped
-automatic review's resolved head is in `head.json`, and the admission checkpoint
-snapshot is in `preparation.json`.
+automatic review's resolved head, policy decision and checkpoint are in
+`admission.json`. Older runs may also have a separate `head.json` and
+`preparation.json`.
 
 The Debug `read_status_artifact` timing event records the run, object key as
 `resource`, outcome and digest of present objects, including empty objects.
@@ -1200,8 +1213,8 @@ valid body wins.
   event causes are omitted.
 - The first saved generation-zero end record that saw a verified Lambda
   Prepare result carries `review_description`. The screened
-  `review-description.v1` observation is bound to the run manifest and
-  captures the pull request's title, author, head and base refs and
+  `review-description.v1` observation is bound to the manifest bytes stored in the Prepare result or
+  the historical run manifest and captures the pull request's title, author, head and base refs and
   repositories as GitHub reported them to Prepare. A later redrive can
   recover the observation when no earlier cut saved it. Readers collapse
   repeated identical observations across retained files.

@@ -97,7 +97,7 @@ func (p *projection) layoutSources(r *row, x *execution) {
 		p.sourceFor(r, x.inputSources...)
 		p.sourceFor(r, x.deploymentKey)
 	case p.manifestV1():
-		p.sourceFor(r, p.key("run-manifest.json"))
+		p.sourceFor(r, p.manifestKey)
 	default:
 		p.sourceFor(r, x.inputSources...)
 	}

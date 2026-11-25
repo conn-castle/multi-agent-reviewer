@@ -29,7 +29,8 @@ type deniedMissStore struct{ *memStore }
 
 func (s deniedMissStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
 	size, sum, err := s.memStore.GetExact(ctx, bucket, key, dest, max)
-	if errors.As(err, new(notFound)) && !strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
+	if errors.As(err, new(notFound)) && !strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) &&
+		!strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
 		return 0, "", accessDenied{}
 	}
 	return size, sum, err
@@ -55,7 +56,8 @@ func (s *conditionedListStore) ExactObjectExists(_ context.Context, _, key strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, ok := s.objects[key]
-	if !ok && s.listDenied && !strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
+	if !ok && s.listDenied && !strings.HasSuffix(key, "/"+manifests.ReviewResultFile) &&
+		!strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) && !strings.HasSuffix(key, "/"+LegacyManifestPath) {
 		return false, accessDenied{}
 	}
 	return ok, nil

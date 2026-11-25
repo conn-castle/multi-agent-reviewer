@@ -1402,6 +1402,123 @@ test('execution ends require a manifest or a matching downloaded run path',()=>{
   assert.deepEqual(inspectRun(downloaded).execution_ends.map(e=>e.attempt),[0]);
 });
 
+function prepareEvidenceFixture() {
+  const {root}=fixture(true), run='abcdefghijklmnop';
+  const head='a'.repeat(40), base='b'.repeat(40);
+  const diff=Buffer.from('diff --git a/readme b/readme\n');
+  const checksum=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const manifest=Buffer.from(JSON.stringify({
+    schema_version:'run-manifest.v2', run_id:run, head_commit:head, base_commit:base, repository:{id:1},
+    artifacts:[{path:'checkout.tar.gz',size_bytes:3,sha256:'c'.repeat(64)},
+      {path:'diff.patch',size_bytes:diff.length,sha256:checksum(diff)}],
+  },null,2)+'\n');
+  const legacy=join(root,'run-manifest.json'), resultPath='prepare/result.json.gz';
+  const result=join(root,resultPath), observed='2026-11-22T12:00:00Z';
+  const task='arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef';
+  const body={schema_version:'prepare-result.v1',run_manifest:manifest.toString('base64'),
+    measurements:{events:[{version:'stage-timing.v1',run_id:run,stage:'prepare',name:'upload_checkout',
+      phase:'completed',time:observed,duration_ms:17,outcome:'success'}],
+    task:{version:'task-timing.v1',TaskARN:task,PullStartedAt:observed,Containers:[{StartedAt:observed}]}},
+    diff:diff.toString('base64')};
+  rmSync(legacy);
+  mkdirSync(join(root,'prepare'));
+  writeFileSync(result,gzipSync(JSON.stringify(body)));
+  return {root, legacy, result, resultPath, observed, task, manifest, checksum, head, body};
+}
+
+test('offline diagnostics verifies the embedded run manifest, diff and Prepare timings',()=>{
+  const {root, legacy, result, resultPath, observed, task, manifest, checksum, head, body}=prepareEvidenceFixture();
+  const description={schema_version:'review-description.v1',source:'github_preparation',observed_at:observed,
+    run_manifest:{path:'run-manifest.json',size_bytes:manifest.length,sha256:checksum(manifest)},
+    title:'Synthetic title',unavailable:{author_id:'not_reported',author_login:'not_reported',
+      head_ref:'not_reported',base_ref:'not_reported',head_repository:'not_reported',base_repository:'not_reported'}};
+  writeFileSync(join(root,'review-description.json'),JSON.stringify(description));
+  writeFileSync(legacy,manifest);
+  assert.ok(inspectRun(root).gaps.some(g=>g.path===resultPath && g.reason.includes('both')));
+  rmSync(legacy);
+
+  const valid=inspectRun(root);
+  assert.deepEqual(valid.gaps,[]);
+  assert.equal(valid.head,head);
+  assert.equal(valid.review_description.title,description.title);
+  assert.equal(valid.stages[0].duration_ms,17);
+  assert.equal(valid.tasks[0].task,task);
+  assert.equal(valid.tasks[0].pull_started,observed);
+
+  rmSync(join(root,'review-description.json'));
+  const endPath='execution-end/0-0.json', run='abcdefghijklmnop';
+  put(root,endPath,{schema_version:'execution-end.v1',run_id:run,generation:0,status:'SUCCEEDED',
+    execution_arn:'arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:'+run,
+    history:[],review_description:description});
+  const recorded=inspectRun(root);
+  assert.deepEqual(recorded.gaps,[]);
+  assert.deepEqual(recorded.review_description,{path:endPath,...description});
+
+  writeFileSync(result,gzipSync(JSON.stringify({...body,diff:Buffer.from('another diff').toString('base64')})));
+  const corrupt=inspectRun(root);
+  assert.equal(corrupt.head,undefined);
+  assert.ok(corrupt.gaps.some(g=>g.path===resultPath && g.reason.includes('invalid')));
+});
+
+test('offline diagnostics requires one complete gzip member for Prepare',()=>{
+  const {root,result,resultPath}=prepareEvidenceFixture();
+  const valid=readFileSync(result);
+  const empty=gzipSync(Buffer.alloc(0));
+  const corrupt=Buffer.from(valid);
+  corrupt[corrupt.length-8]^=1;
+  for(const bytes of [
+    Buffer.concat([valid,empty]),
+    Buffer.concat([empty,valid]),
+    Buffer.concat([valid,Buffer.from([0])]),
+    Buffer.concat([valid,Buffer.from('trailing')]),
+    corrupt,
+  ]) {
+    writeFileSync(result,bytes);
+    const report=inspectRun(root);
+    assert.equal(report.head,undefined);
+    assert.ok(report.gaps.some(g=>g.path===resultPath && g.reason.includes('invalid')));
+  }
+
+  // Optional extra data, filename and comment are valid gzip headers.
+  const header=Buffer.from(valid.subarray(0,10));
+  header[3]=0x04|0x08|0x10;
+  writeFileSync(result,Buffer.concat([header,Buffer.from([1,0,42]),Buffer.from('prepare\0comment\0'),valid.subarray(10)]));
+  assert.deepEqual(inspectRun(root).gaps,[]);
+});
+
+test('offline diagnostics reports malformed Prepare task containers as gaps',()=>{
+  const {root,result,resultPath,body,task}=prepareEvidenceFixture();
+  for(const Containers of [{}, [null], [7], [[]]]) {
+    writeFileSync(result,gzipSync(JSON.stringify({...body,
+      measurements:{...body.measurements,task:{...body.measurements.task,Containers}}})));
+    const report=inspectRun(root);
+    assert.ok(report.gaps.some(g=>g.path===resultPath && g.reason.includes('invalid')));
+    assert.deepEqual(report.tasks,[]);
+  }
+  // Marshal both omitted metadata and a nil Go slice.
+  for(const Containers of [undefined,null]) {
+    writeFileSync(result,gzipSync(JSON.stringify({...body,
+      measurements:{...body.measurements,task:{...body.measurements.task,Containers}}})));
+    const report=inspectRun(root);
+    assert.deepEqual(report.gaps,[]);
+    assert.equal(report.tasks[0].task,task);
+    assert.deepEqual(report.tasks[0].containers,[]);
+  }
+});
+
+test('offline diagnostics projects only validated admission checkpoint fields',()=>{
+  const {root}=fixture(true);
+  rmSync(join(root,'run-manifest.json'));
+  const head='a'.repeat(40), base='b'.repeat(40);
+  const checkpoint={ordinal:2,head:'c'.repeat(40),base};
+  put(root,'admission.json',{schema_version:'admission.v2',input_sha256:'d'.repeat(64),repository_id:1,
+    admission:{run_id:'abcdefghijklmnop',head,base,rejection:'review_limit_reached',
+      checkpoint:{...checkpoint,native_output:'private native transcript',metadata:{token:'private token'}}}});
+  const report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.deepEqual(report.admission,{head,outcome:'review_limit_reached',checkpoint});
+});
+
 test('Review result projects historical facts and discovers an orphaned full part',()=>{
   const run='abcdefghijklmnop', reviewer='codex';
   const oldDir='providers/codex/review/'+attempt, nextDir='review/codex/codex/'+attempt;
@@ -1440,6 +1557,13 @@ test('Review result projects historical facts and discovers an orphaned full par
     captures:report.captures.map(({path,ceiling_discarded_bytes,...facts})=>facts),
   });
   assert.deepEqual(facts(inspectRun(next)),facts(inspectRun(old)));
+  const prepare=prepareEvidenceFixture();
+  rmSync(join(next,'run-manifest.json'));
+  put(next,prepare.resultPath,readFileSync(prepare.result));
+  const combined=inspectRun(next);
+  assert.deepEqual(facts(combined),facts(inspectRun(old)));
+  assert.equal(combined.head,prepare.head);
+  assert.ok(combined.stages.some(event=>event.path===prepare.resultPath));
   put(next,oldDir+'/manifest.json',m);
   const conflicted=inspectRun(next);
   assert.equal(conflicted.attempts.length,0);
