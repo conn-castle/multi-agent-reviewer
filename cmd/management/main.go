@@ -34,6 +34,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/retention"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -210,6 +211,14 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 			_, e := awslambda.NewFromConfig(rawCfg).Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_LIFECYCLE_REPLAY")), InvocationType: "Event", Payload: []byte(`{}`)})
 			return e
 		}
+	}
+	if activated := getenv("MAR_REVIEW_RETENTION_ACTIVATED"); activated != "" {
+		var err error
+		h.RetentionActivated, err = time.Parse(time.RFC3339, activated)
+		if err != nil {
+			return management.Handler{}, &startupError{reason: "retention_activation_invalid", message: "review retention activation time is invalid", cause: err}
+		}
+		h.RetentionCheckpoint = (retention.Store{API: dynamodb.NewFromConfig(rawCfg), Table: getenv("MAR_LIFECYCLE_TABLE")}).Read
 	}
 	h.SetupContext = func(r *http.Request) (branding.Installation, error) {
 		return githubonboarding.SetupInstallation(r, p, time.Now())

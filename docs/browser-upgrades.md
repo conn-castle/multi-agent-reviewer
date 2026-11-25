@@ -344,9 +344,16 @@ checks pass and records the new release only if every stack is at it.
 The page links to the workflow execution in the AWS console. Restore from a
 pre-update backup into new resources; never restore over live data.
 
-The first update to this release creates the review-file vault in `MarAssets`
-and the plan in `MultiAgentReviewer`. After the update, check the first backup
-in AWS Backup. [Check coverage](installation.md#check-coverage)
+Upgrade to alpha.53 before alpha.54. During Update, CloudFormation uses the
+installed application's `AssetsDeploymentRoleArn` to enable Object Lock and
+`snapshots/` expiry on the existing bucket while admission is paused. The
+application change set uses the lifecycle deployment role to update the
+bucket policy, install daily renewal, and retire the `MARReviewFiles` backup
+schedule. Fresh installations create the locked Assets bucket using the
+browser installer's credentials. The review-file vault and any remaining
+recovery points are retained. Object Lock activation and completed S3
+lifecycle actions survive stack rollback.
+See [review-file protection](installation.md#review-file-protection).
 
 ## Requests while paused
 

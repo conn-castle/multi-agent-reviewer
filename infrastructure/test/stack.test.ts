@@ -470,7 +470,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(14);
+  expect(functions).toHaveLength(15);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -762,7 +762,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 14);
+  template.resourceCountIs("AWS::Lambda::Function", 15);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -4886,7 +4886,7 @@ test("artifact bucket policy denies object deletion and insecure transport", () 
       ],
     ],
   };
-  // Exact match: an added statement, principal exemption, or condition fails.
+  // Keep the existing transport and object deletion denies intact.
   const [policy] = Object.values(
     template.findResources("AWS::S3::BucketPolicy"),
   );
@@ -4895,7 +4895,13 @@ test("artifact bucket policy denies object deletion and insecure transport", () 
   // deny-all policy would block an intentional wipe after uninstall.
   expect(policy.DeletionPolicy).toBeUndefined();
   expect(policy.UpdateReplacePolicy).toBeUndefined();
-  expect(policy.Properties).toEqual({
+  expect({
+    ...policy.Properties,
+    PolicyDocument: {
+      ...policy.Properties.PolicyDocument,
+      Statement: policy.Properties.PolicyDocument.Statement.slice(0, 2),
+    },
+  }).toEqual({
     Bucket: "mar-v3-development-artifacts-333344445555",
     PolicyDocument: {
       Version: "2012-10-17",
@@ -4965,6 +4971,7 @@ test("log groups keep their documented retention", () => {
     [/^Webhook/, "Retain"],
     [/^ReviewStatus/, "Retain"],
     [/^ReviewRecorder/, "Retain"],
+    [/^ReviewRetention/, "Retain"],
     [/^ExtractionStatus/, "Retain"],
     [/^ReviewAuthorizer/, "Retain"],
     [/^Management/, "Retain"],
@@ -4978,7 +4985,7 @@ test("log groups keep their documented retention", () => {
     [/Task|^LifecycleSQL|^LifecycleEFS/, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 15);
+  expect(groups).toHaveLength(tasks.length + 16);
   for (const [id, resource] of groups) {
     const rule = removalPolicies.find(([pattern]) => pattern.test(id));
     expect({
@@ -5005,7 +5012,7 @@ test.each([false, true])(
   (canary) => {
     const template = canary ? synthCanary() : synth();
     const groups = template.findResources("AWS::Logs::LogGroup");
-    expect(Object.keys(groups)).toHaveLength(49);
+    expect(Object.keys(groups)).toHaveLength(50);
     const logGroup = (construct: string) => {
       const matches = Object.keys(groups).filter((id) =>
         new RegExp(`^${construct}Logs[A-F0-9]{8}$`).test(id),
@@ -5049,7 +5056,7 @@ test.each([false, true])(
       }
     }
     const functions = template.findResources("AWS::Lambda::Function");
-    expect(Object.keys(functions)).toHaveLength(14);
+    expect(Object.keys(functions)).toHaveLength(15);
     for (const [id, fn] of Object.entries(functions)) {
       // The application stack runs Go images.
       expect(fn.Properties.PackageType).toBe("Image");

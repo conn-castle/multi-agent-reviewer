@@ -252,13 +252,21 @@ test("packages browser metadata and matching checksums without public CLI archiv
   assert.doesNotThrow(() => checkImageParameters(bundle.application_template));
   const starter = browserStarter();
   const assets = bundle.assets_template;
+  const bucket = assets.Resources[assets.Outputs.Bucket.Value.Ref];
+  assert.equal(bucket.Type, "AWS::S3::Bucket");
+  assert.equal(bucket.Properties.ObjectLockEnabled, true);
+  assert.deepEqual(bucket.Properties.ObjectLockConfiguration.Rule.DefaultRetention, { Mode: "COMPLIANCE", Days: 90 });
+  assert.deepEqual(bucket.Properties.LifecycleConfiguration.Rules.map(rule => rule.Prefix), ["snapshots/", "snapshots/"]);
   const [vaultId, vaultAttribute] = assets.Outputs.ReviewBackupVaultName.Value["Fn::GetAtt"];
   assert.equal(vaultAttribute, "BackupVaultName");
   assert.equal(assets.Resources[vaultId].Type, "AWS::Backup::BackupVault");
   const vaultArn = "arn:aws:backup:us-east-1:111122223333:backup-vault:mar-auth-s3-7o4rcrfjwqk0";
   const keyArn = "arn:aws:kms:us-east-1:111122223333:key/74ff8aa3-69e4-4c2f-944d-35243669c705";
+  const artifactsArn = "arn:aws:s3:::marassets-artifacts82dd59a1-7o4rcrfjwqk0";
   const assetsCreation = [
     ["cloudformation:CreateStack", "arn:aws:cloudformation:us-east-1:111122223333:stack/MarAssets/fixture"],
+    ["s3:PutBucketPolicy", artifactsArn],
+    ["s3:PutObject", `${artifactsArn}/releases/fixture/application.json`],
     ...["CreateBackupVault", "DescribeBackupVault", "GetBackupVaultAccessPolicy", "GetBackupVaultNotifications",
       "ListTags", "TagResource"].map(action => [`backup:${action}`, vaultArn]),
     ...["Mount", "MountCapsule"].map(action => [`backup-storage:${action}`, "*"]),

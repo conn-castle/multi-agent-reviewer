@@ -17,6 +17,23 @@ export function releaseStacks(app: cdk.App): {
   });
   const bucket = new s3.Bucket(assets, "Artifacts", {
     versioned: true,
+    objectLockEnabled: true,
+    objectLockDefaultRetention: s3.ObjectLockRetention.compliance(
+      cdk.Duration.days(90),
+    ),
+    lifecycleRules: [
+      {
+        id: "ExpireCodeSnapshots",
+        prefix: "snapshots/",
+        expiration: cdk.Duration.days(14),
+        noncurrentVersionExpiration: cdk.Duration.days(1),
+      },
+      {
+        id: "RemoveExpiredSnapshotDeleteMarkers",
+        prefix: "snapshots/",
+        expiredObjectDeleteMarker: true,
+      },
+    ],
     eventBridgeEnabled: true,
     encryption: s3.BucketEncryption.S3_MANAGED,
     blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,

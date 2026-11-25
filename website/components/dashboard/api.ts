@@ -65,6 +65,7 @@ export type Workspace = {
   accountMessage: string;
   installed: boolean;
   installationMessage: string;
+  retentionWarning?: string;
   ready: boolean;
   githubMessage: string;
   providerMessage: string;

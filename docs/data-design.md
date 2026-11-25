@@ -320,20 +320,28 @@ Where AWS reports too little, the cause is recorded as unknown.
 
 ## Temporary data
 
-- **Code snapshots** of new reviews are written under a new prefix used for
-  nothing else, with a 14-day expiry rule that also removes noncurrent
-  versions. A lifecycle rule applies to every existing object it matches and is
-  not stopped by the bucket's delete-deny policy, so the rule must never match
-  a prefix that holds stored history. Resume and preparation replay verify the
-  original snapshot today; their behavior after expiry must be designed and
-  tested before the rule is enabled.
-- **Duplicate guards and status queue entries** get an expiry set from how long
-  each is really needed, including the queue's redelivery window.
+- **Code snapshots** use `snapshots/` and one day of explicit COMPLIANCE
+  retention. S3 lifecycle expires current versions after 14 days, noncurrent
+  versions after one day, and expired delete markers. The rule covers existing
+  versions under that prefix. If Resume confirms the pinned bundle is missing,
+  the original Check asks the user to start a new review.
+- **Status queue claims and receipts** specify one day of COMPLIANCE retention.
+
+## Review-file protection
+
+The artifacts bucket uses a 90-day COMPLIANCE default. A scheduled worker
+renews current and noncurrent versions under `runs/`, `ecs-stop-reports/` and
+`deployments/` whose timestamps are at or after the installation's cutoff.
+The cutoff uses the retained record of the installation's first alpha.52
+transition when it records a quiesced completion. If that transition is
+ambiguous, renewal uses the first alpha.52 deployment boundary so operator
+updates and interrupted upgrades cannot leave newer history outside renewal.
+The dashboard warns if renewal is overdue or repeatedly fails. The former AWS Backup vault remains available for
+any existing recovery points.
 
 ## Delivery rules
 
-- **Protection first.** The data files get an independent backup with a
-  tested, timed restore before any step changes how it writes.
+- **Protection first.** Verify retention and recovery on the development installation before changing how reviews write durable files.
 - **Never remove the only copy of a fact.** A fact is written to its new home
   before the object or log line that carries it goes away.
 - **Readers ship with writers.** Every reader learns a new layout in the same
@@ -399,12 +407,10 @@ by the loader.
 
 Each is settled in the stage that builds it.
 
-- The backup product, frequency, retention and restore test for the data files.
 - Stage 2 agent output capture: the object layout and naming; when output is
   split and how large each object is; how saving stays off the output pipe;
   behavior when a save fails mid-step; the size of the stop reserve; and the
   measured worst-case output of a step.
-- Resume after a snapshot has expired.
 - How Lambda's platform lines and Step Functions logging are configured.
 - How a free-text author response is classified. Normalization must stay
   mechanical (see the `cheap-mechanical-normalization` decision).
@@ -428,11 +434,13 @@ Agents do not edit the owner's protection rules. The "Protected MAR
 installations" rule in `.agent-layer/instructions/04_conventions.md` says
 "Installation, testing, deployment, upgrade, PR and merge requests do not
 authorize deleting, resetting, truncating or replacing historical data." and
-"Treat new data in both accounts as protected." The 14-day expiry of new code
-snapshots therefore needs the owner to add an explicit exception there before
-the expiry rule ships. No other protection rule changes: agent output is kept
-forever, existing objects are untouched, and updates still never change the
-`public` schema.
+"Treat new data in both accounts as protected." On 2026-11-25 the owner decided
+that expiry designed into the application is outside that rule and needs no
+separate approval. The 14-day snapshot rule is such expiry: snapshots are
+reproducible from Git, and the rule covers snapshots already stored under
+`snapshots/` as well as future snapshots. It never covers review history.
+Agent output is kept indefinitely. Renewal excludes versions predating the
+cutoff, and updates still never change the `public` schema.
 
 [Protected historical review data](historical-review-data.md) says loading the
 recovered corpus into AWS is not authorized. The owner authorized loading it

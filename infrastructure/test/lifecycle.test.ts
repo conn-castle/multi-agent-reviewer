@@ -47,21 +47,6 @@ function deploymentStatements(resources = template().Resources) {
   return policiesFor(resources, role);
 }
 
-function reviewFilesBackup() {
-  const { assets, application } = release();
-  const resources = application.Resources;
-  const [selectionId] = Object.entries<any>(resources).find(
-    ([, r]) =>
-      r.Type === "AWS::Backup::BackupSelection" &&
-      r.Properties.BackupSelection.SelectionName === "MARReviewFiles",
-  )!;
-  const { BackupPlanId, BackupSelection } = resources[selectionId].Properties;
-  const [planId] = BackupPlanId["Fn::GetAtt"];
-  const [roleId] = BackupSelection.IamRoleArn["Fn::GetAtt"];
-  const [vaultId] = assets.Outputs.ReviewBackupVaultName.Value["Fn::GetAtt"];
-  return { assets, selectionId, planId, vaultId, roleId, resources };
-}
-
 test("no release template contains null, which CloudFormation refuses", () => {
   const nulls = (value: any, path: string): string[] =>
     value === null
@@ -528,18 +513,27 @@ const permits = (
   action: string,
   resource: string,
   context: Record<string, string> = {},
+  refs: Record<string, string> = {},
 ) => {
   const matching = (s: any) =>
     actions(s).some((a: string) => matches(a, action)) &&
-    [s.Resource].flat().some((p) => matches(literal(p), resource)) &&
+    [s.Resource ?? s.NotResource]
+      .flat()
+      .some((p) => matches(literal(p, refs), resource)) ===
+      (s.Resource !== undefined) &&
     Object.entries(s.Condition ?? {}).every(([operator, conditions]) =>
       Object.entries(conditions as Record<string, unknown>).every(
         ([key, expected]) => {
           const value = context[key.replace(/^(?:aws|ec2):ResourceTag\//, "")];
           if (operator === "Null")
             return (value === undefined) === (expected === "true");
+          const allowed = [expected].flat().map((item) => literal(item, refs));
+          if (operator === "ArnNotEquals") return !allowed.includes(value);
           if (value === undefined) return false;
-          const allowed = [expected].flat().map((item) => literal(item));
+          if (operator === "Bool")
+            return allowed.some((item) => String(item) === value);
+          if (operator === "NumericLessThanEquals")
+            return allowed.some((item) => Number(value) <= Number(item));
           if (
             ["StringEquals", "ArnEquals", "ForAllValues:StringEquals"].includes(
               operator,
@@ -567,9 +561,31 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
     "s3:PutBucketObjectLockConfiguration",
     "s3:PutLifecycleConfiguration",
   ];
+  // Bucket provider read permissions also cover metadata whose properties
+  // are unchanged or absent in the template.
   const reads = [
-    "s3:GetBucketObjectLockConfiguration",
+    "s3:GetAccelerateConfiguration",
     "s3:GetLifecycleConfiguration",
+    "s3:GetBucketPublicAccessBlock",
+    "s3:GetAnalyticsConfiguration",
+    "s3:GetBucketCORS",
+    "s3:GetEncryptionConfiguration",
+    "s3:GetInventoryConfiguration",
+    "s3:GetBucketLogging",
+    "s3:GetMetricsConfiguration",
+    "s3:GetBucketNotification",
+    "s3:GetBucketVersioning",
+    "s3:GetReplicationConfiguration",
+    "s3:GetBucketWebsite",
+    "s3:GetBucketObjectLockConfiguration",
+    "s3:GetBucketTagging",
+    "s3:ListTagsForResource",
+    "s3:GetBucketAbac",
+    "s3:GetBucketOwnershipControls",
+    "s3:GetIntelligentTieringConfiguration",
+    "s3:GetBucketMetadataTableConfiguration",
+    "s3:GetBucketDefaultStorageClass",
+    "s3:ListBucket",
   ];
   const { application } = release();
   const [role] =
@@ -599,8 +615,20 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
       writes.includes(action),
     ),
   ).toEqual(writes);
-  for (const action of [...writes, ...reads]) {
-    expect(permits(statements, action, bucket)).toBe(true);
+  const refs = { ArtifactsBucket: bucketName };
+  const policy =
+    application.Resources.ArtifactsPolicy.Properties.PolicyDocument.Statement;
+  const physicalRole = `arn:aws:iam::${owner}:role/MultiAgentReviewer-AssetsDeploymentRole0A1B2C3D-abcd`;
+  const secure = { "aws:SecureTransport": "true" };
+  const assetContext = { ...secure, "aws:PrincipalArn": physicalRole };
+  const installerContext = {
+    ...secure,
+    "aws:PrincipalArn": `arn:aws:iam::${owner}:role/MultiAgentReviewerInstallation`,
+  };
+  for (const action of [...writes, ...reads, "s3:PutBucketVersioning"]) {
+    expect(
+      permits([...statements, ...policy], action, bucket, assetContext, refs),
+    ).toBe(true);
     expect(
       permits(
         statements,
@@ -612,11 +640,60 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
   for (const action of ["s3:CreateBucket", "s3:DeleteBucket", ...writes]) {
     expect(permits(deployment, action, bucket)).toBe(false);
   }
+  // ArtifactsPolicy is an application resource, so the application deployment
+  // role updates it. The Assets service role cannot rewrite the bucket policy.
   expect(permits(statements, "s3:CreateBucket", bucket)).toBe(false);
+  expect(permits(statements, "s3:PutBucketPolicy", bucket)).toBe(false);
+  for (const action of ["s3:GetBucketPolicy", "s3:PutBucketPolicy"]) {
+    expect(
+      permits([...deployment, ...policy], action, bucket, secure, refs),
+    ).toBe(true);
+  }
+  // The starter grants s3:* to the installer. Check how the actual bucket
+  // resource policy combines with that grant once the policy is installed.
+  const installerGrant = { Effect: "Allow", Action: "s3:*", Resource: "*" };
+  for (const action of ["s3:CreateBucket", ...writes, "s3:PutBucketPolicy"]) {
+    expect(
+      permits(
+        [installerGrant, ...policy],
+        action,
+        bucket,
+        installerContext,
+        refs,
+      ),
+    ).toBe(true);
+  }
+  const templateObject = `${bucket}/releases/fixture/application.json`;
+  expect(
+    permits(
+      [installerGrant, ...policy],
+      "s3:PutObject",
+      templateObject,
+      installerContext,
+      refs,
+    ),
+  ).toBe(true);
+  for (const context of [installerContext, assetContext]) {
+    for (const key of [
+      "releases/fixture/application.json",
+      "runs/fixture/result.json",
+      "snapshots/fixture/sha.tar.gz",
+      "status-queue/fixture/claim.json",
+    ]) {
+      expect(
+        permits(
+          [installerGrant, ...policy],
+          "s3:PutObjectRetention",
+          `${bucket}/${key}`,
+          context,
+          refs,
+        ),
+      ).toBe(false);
+    }
+  }
   const workerRole =
     template().Resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0];
   const worker = policiesFor(template().Resources, workerRole);
-  const physicalRole = `arn:aws:iam::${owner}:role/MultiAgentReviewer-AssetsDeploymentRole0A1B2C3D-abcd`;
   expect(
     permits(worker, "iam:PassRole", physicalRole, {
       "iam:PassedToService": "cloudformation.amazonaws.com",
@@ -627,22 +704,18 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
       "iam:PassedToService": "lambda.amazonaws.com",
     }),
   ).toBe(false);
-  const assets = release().assets.Resources.Artifacts82DD59A1.Properties;
-  expect(assets.ObjectLockEnabled).toBeUndefined();
-  expect(assets.ObjectLockConfiguration).toBeUndefined();
-  expect(assets.LifecycleConfiguration).toBeUndefined();
 
   const appResource = (service: string, resource: string) =>
     `arn:aws:${service}:us-east-1:${owner}:${resource}`;
   const renewalLambda = appResource(
     "lambda",
-    "function:MultiAgentReviewer-RetentionRenewal-a1b2",
+    "function:MultiAgentReviewer-ReviewRetention-a1b2",
   );
   const renewalRule = appResource(
     "events",
-    "rule/MultiAgentReviewer-RetentionRenewal-a1b2",
+    "rule/MultiAgentReviewer-ReviewRetention-a1b2",
   );
-  const renewalRole = `arn:aws:iam::${owner}:role/MultiAgentReviewer-RetentionRenewalRole-a1b2`;
+  const renewalRole = `arn:aws:iam::${owner}:role/MultiAgentReviewer-ReviewRetentionRole-a1b2`;
   for (const action of [
     "CreateFunction",
     "UpdateFunctionCode",
@@ -703,7 +776,7 @@ test("backups run with the configured backup role into the retained update vault
   const selections = Object.values(app).filter(
     (r: any) => r.Type === "AWS::Backup::BackupSelection",
   ) as any[];
-  expect(selections).toHaveLength(2);
+  expect(selections).toHaveLength(1);
   for (const { Properties } of selections) {
     const [role] = Properties.BackupSelection.IamRoleArn["Fn::GetAtt"];
     named("MultiAgentReviewer", role, app[role]);
@@ -2205,8 +2278,6 @@ test("the deployment role can create the application's credentials backup vault"
   }
 });
 
-const backupRegionAccount = "us-east-1:111122223333";
-const backupUUID = "0a1b2c3d-1111-2222-3333-444455556666";
 const generatedBucket = "marassets-artifacts82dd59a1-7o4rcrfjwqk0";
 const assetsVaultName = (
   assets: any,
@@ -2217,135 +2288,9 @@ const assetsVaultName = (
     [assets.Outputs.Bucket.Value.Ref]: bucket,
   });
 
-test("the installed deployment role can provision and maintain review-file backups", () => {
-  const { assets, roleId, vaultId } = reviewFilesBackup();
-  const vaultArn = `arn:aws:backup:${backupRegionAccount}:backup-vault:${assetsVaultName(assets, vaultId)}`;
-  // AWS Backup returns a UUID as the synthesized selection's BackupPlanId attribute.
-  const planArn = `arn:aws:backup:${backupRegionAccount}:backup-plan:${backupUUID}`;
-  const installedFixture = JSON.parse(
-    readFileSync(
-      resolve(__dirname, "fixtures/alpha50-deployment-backup-permissions.json"),
-      "utf8",
-    ),
-  );
-  // The fixture projects the IAM, Backup, Backup Storage and KMS statements
-  // verbatim from the released Alpha.50 lifecycle template for ordinary CI.
-  const releasedPath = process.env.MAR_ALPHA50_LIFECYCLE_TEMPLATE;
-  const installed = releasedPath
-    ? deploymentStatements(
-        JSON.parse(readFileSync(releasedPath, "utf8")).Resources,
-      )
-    : installedFixture;
-  if (releasedPath) {
-    expect(
-      installed.filter((s: any) =>
-        actions(s).some((a: string) =>
-          ["iam", "backup", "backup-storage", "kms"].some((service) =>
-            matches(a.toLowerCase().split(":")[0], service),
-          ),
-        ),
-      ),
-    ).toEqual(installedFixture);
-  }
-  const backupKeyArn = `arn:aws:kms:${backupRegionAccount}:key/${backupUUID}`;
-  const roleArn = `arn:aws:iam::111122223333:role/MultiAgentReviewer-${roleId}-A1B2C3D4E5F6`;
-  const serviceLinkedRoleArn =
-    "arn:aws:iam::111122223333:role/aws-service-role/backup.amazonaws.com/AWSServiceRoleForBackup";
-  const checks: [string, string[], Record<string, string>?][] = [
-    [
-      vaultArn,
-      [
-        "backup:CreateBackupVault",
-        "backup:DescribeBackupVault",
-        "backup:GetBackupVaultAccessPolicy",
-        "backup:GetBackupVaultNotifications",
-        "backup:ListTags",
-        "backup:TagResource",
-        "backup:UntagResource",
-      ],
-    ],
-    [
-      planArn,
-      [
-        "backup:CreateBackupPlan",
-        "backup:GetBackupPlan",
-        "backup:UpdateBackupPlan",
-        "backup:DeleteBackupPlan",
-        "backup:ListTags",
-        "backup:TagResource",
-        "backup:UntagResource",
-        "backup:CreateBackupSelection",
-        "backup:GetBackupSelection",
-        "backup:DeleteBackupSelection",
-      ],
-    ],
-    ["*", ["backup-storage:Mount", "backup-storage:MountCapsule"]],
-    [backupKeyArn, ["kms:DescribeKey"]],
-    [
-      backupKeyArn,
-      [
-        "kms:CreateGrant",
-        "kms:GenerateDataKey",
-        "kms:Decrypt",
-        "kms:RetireGrant",
-      ],
-      { "kms:ViaService": "backup.us-east-1.amazonaws.com" },
-    ],
-    [
-      roleArn,
-      [
-        "iam:CreateRole",
-        "iam:GetRole",
-        "iam:UpdateRole",
-        "iam:UpdateRoleDescription",
-        "iam:UpdateAssumeRolePolicy",
-        "iam:DeleteRole",
-        "iam:PutRolePolicy",
-        "iam:GetRolePolicy",
-        "iam:DeleteRolePolicy",
-        "iam:ListRolePolicies",
-        "iam:ListAttachedRolePolicies",
-        "iam:ListRoleTags",
-        "iam:TagRole",
-        "iam:UntagRole",
-      ],
-    ],
-    [
-      roleArn,
-      ["iam:PassRole"],
-      { "iam:PassedToService": "backup.amazonaws.com" },
-    ],
-    [
-      serviceLinkedRoleArn,
-      ["iam:CreateServiceLinkedRole"],
-      { "iam:AWSServiceName": "backup.amazonaws.com" },
-    ],
-  ];
-  for (const [version, statements] of [
-    ["current", deploymentStatements()],
-    ["alpha.50", installed],
-  ] as const) {
-    const missing = checks.flatMap(([arn, required, context]) =>
-      required
-        .filter((action) => !permits(statements, action, arn, context))
-        .map((action) => ({ action, arn })),
-    );
-    // Every installation already has the AWS Backup service role because installation creates the credential backup selection.
-    expect({ version, missing }).toEqual({
-      version,
-      missing: [
-        {
-          action: "iam:CreateServiceLinkedRole",
-          arn: serviceLinkedRoleArn,
-        },
-      ],
-    });
-  }
-});
-
-test("the review bucket has a retained vault, 35-day PITR, and a separate monthly snapshot window", () => {
-  const { assets, selectionId, planId, vaultId, roleId, resources } =
-    reviewFilesBackup();
+test("review-file backup scheduling is retired and the existing vault is retained", () => {
+  const { assets, application } = release();
+  const [vaultId] = assets.Outputs.ReviewBackupVaultName.Value["Fn::GetAtt"];
   const vault = assets.Resources[vaultId];
   const vaultName = assetsVaultName(assets, vaultId);
   expect({
@@ -2371,148 +2316,25 @@ test("the review bucket has a retained vault, 35-day PITR, and a separate monthl
   expect(assets.Outputs.ReviewBackupVaultName.Value).toEqual({
     "Fn::GetAtt": [vaultId, "BackupVaultName"],
   });
-  expect(resources[planId].Type).toBe("AWS::Backup::BackupPlan");
-  const plan = resources[planId].Properties.BackupPlan;
-  expect({
-    ...plan,
-    BackupPlanRule: plan.BackupPlanRule.map((rule: any) => ({
-      ...rule,
-      TargetBackupVault: literal(rule.TargetBackupVault, {
-        ArtifactsBucket: generatedBucket,
-      }),
-    })),
-  }).toEqual({
-    BackupPlanName: "MARReviewFiles",
-    AdvancedBackupSettings: [
-      { ResourceType: "S3", BackupOptions: { BackupACLs: "disabled" } },
+  for (const id of Object.keys(application.Resources)) {
+    expect(id).not.toMatch(/^(ReviewFilesBackupPlan|AWSBackupS3Role)/);
+  }
+  for (const [type, action, id] of [
+    ["backup-plan", "DeleteBackupPlan", "0a1b2c3d-1111-2222-3333-444455556666"],
+    [
+      "backup-plan",
+      "DeleteBackupSelection",
+      "0a1b2c3d-1111-2222-3333-444455556666",
     ],
-    BackupPlanRule: [
-      {
-        RuleName: "Continuous",
-        EnableContinuousBackup: true,
-        ScheduleExpression: "cron(0 2 * * ? *)",
-        ScheduleExpressionTimezone: "UTC",
-        StartWindowMinutes: 120,
-        CompletionWindowMinutes: 2880,
-        TargetBackupVault: vaultName,
-        Lifecycle: { DeleteAfterDays: 35 },
-      },
-      {
-        RuleName: "Monthly",
-        EnableContinuousBackup: false,
-        ScheduleExpression: "cron(0 14 1 * ? *)",
-        ScheduleExpressionTimezone: "UTC",
-        StartWindowMinutes: 120,
-        CompletionWindowMinutes: 2880,
-        TargetBackupVault: vaultName,
-        Lifecycle: { DeleteAfterDays: 365 },
-      },
-    ],
-  });
-  const { BackupPlanId, BackupSelection } = resources[selectionId].Properties;
-  expect(BackupPlanId).toEqual({ "Fn::GetAtt": [planId, "BackupPlanId"] });
-  const bucket = "arn:aws:s3:::ArtifactsBucket-native";
-  expect(BackupSelection).toEqual({
-    SelectionName: "MARReviewFiles",
-    IamRoleArn: { "Fn::GetAtt": [roleId, "Arn"] },
-    Resources: [
-      {
-        "Fn::Join": [
-          "",
-          [
-            "arn:",
-            { Ref: "AWS::Partition" },
-            ":s3:::",
-            { Ref: "ArtifactsBucket" },
-          ],
-        ],
-      },
-    ],
-  });
-  const role = resources[roleId].Properties;
-  expect(role.Path ?? "/").toBe("/");
-  expect(role.AssumeRolePolicyDocument.Statement).toEqual([
-    {
-      Action: "sts:AssumeRole",
-      Effect: "Allow",
-      Principal: { Service: "backup.amazonaws.com" },
-    },
-  ]);
-  expect(role.ManagedPolicyArns).toBeUndefined();
-  expect(role.Policies).toHaveLength(1);
-  const statements = role.Policies[0].PolicyDocument.Statement;
-  expect(
-    statements.map((s: any) => ({
-      ...s,
-      Action: actions(s).sort(),
-      Resource: literal(s.Resource),
-    })),
-  ).toEqual([
-    {
-      Action: [
-        "s3:GetBucketAcl",
-        "s3:GetBucketLocation",
-        "s3:GetBucketNotification",
-        "s3:GetBucketTagging",
-        "s3:GetBucketVersioning",
-        "s3:GetInventoryConfiguration",
-        "s3:ListBucket",
-        "s3:ListBucketVersions",
-        "s3:PutBucketNotification",
-        "s3:PutInventoryConfiguration",
-      ],
-      Resource: bucket,
-      Effect: "Allow",
-    },
-    {
-      Action: ["s3:ListTagsForResource"],
-      Resource: bucket,
-      Effect: "Allow",
-      Condition: {
-        StringEquals: { "aws:PrincipalAccount": "${aws:ResourceAccount}" },
-      },
-    },
-    {
-      Action: [
-        "s3:GetObject",
-        "s3:GetObjectAcl",
-        "s3:GetObjectTagging",
-        "s3:GetObjectVersion",
-        "s3:GetObjectVersionAcl",
-        "s3:GetObjectVersionTagging",
-      ],
-      Resource: `${bucket}/*`,
-      Effect: "Allow",
-    },
-    {
-      Action: [
-        "events:DeleteRule",
-        "events:DescribeRule",
-        "events:DisableRule",
-        "events:EnableRule",
-        "events:ListTargetsByRule",
-        "events:PutRule",
-        "events:PutTargets",
-        "events:RemoveTargets",
-      ],
-      Resource: `arn:aws:events:${backupRegionAccount}:rule/AwsBackupManagedRule*`,
-      Effect: "Allow",
-    },
-    {
-      Action: [
-        "cloudwatch:GetMetricData",
-        "events:ListRules",
-        "s3:ListAllMyBuckets",
-      ],
-      Resource: "*",
-      Effect: "Allow",
-    },
-    {
-      Action: ["backup:TagResource"],
-      Resource: `arn:aws:backup:${backupRegionAccount}:recovery-point:*`,
-      Effect: "Allow",
-    },
-  ]);
+  ]) {
+    expect(
+      permits(
+        deploymentStatements(),
+        `backup:${action}`,
+        `arn:aws:backup:us-east-1:111122223333:${type}:${id}`,
+      ),
+    ).toBe(true);
+  }
 });
 
 test("the deployment role can read every setting CloudFormation reads when it updates the login table", () => {
@@ -2761,21 +2583,19 @@ test("settings have point-in-time recovery and saved CLI credentials are backed 
   const plans = Object.values(resources).filter(
     (r: any) => r.Type === "AWS::Backup::BackupPlan",
   ) as any[];
-  expect(plans).toHaveLength(2);
-  const credentialPlan = plans.find(
-    (r) => r.Properties.BackupPlan.BackupPlanName !== "MARReviewFiles",
-  );
+  expect(plans).toHaveLength(1);
+  const [credentialPlan] = plans;
   const rules = credentialPlan.Properties.BackupPlan.BackupPlanRule;
   expect(rules).toHaveLength(1);
   expect(rules[0].Lifecycle).toEqual({ DeleteAfterDays: 30 });
   expect(rules[0].ScheduleExpression).toBe("cron(0 5 * * ? *)");
   const vault = resources[rules[0].TargetBackupVault["Fn::GetAtt"][0]];
   expect(vault.DeletionPolicy).toBe("Retain");
-  const selection = Object.values(resources).find(
-    (r: any) =>
-      r.Type === "AWS::Backup::BackupSelection" &&
-      r.Properties.BackupSelection.SelectionName !== "MARReviewFiles",
-  ) as any;
+  const selections = Object.values(resources).filter(
+    (r: any) => r.Type === "AWS::Backup::BackupSelection",
+  ) as any[];
+  expect(selections).toHaveLength(1);
+  const [selection] = selections;
   const fs = Object.keys(resources).find(
     (id) =>
       id.startsWith("AuthFs") && resources[id].Type === "AWS::EFS::FileSystem",
@@ -2841,4 +2661,252 @@ test("Pause and the Failure function can list, describe and stop only review-clu
       ),
     ).toBe(true);
   }
+});
+
+test("the existing artifacts bucket enables Object Lock and expires only code snapshots", () => {
+  const { assets, application } = release();
+  expect(assets.Outputs.Bucket.Value).toEqual({ Ref: "Artifacts82DD59A1" });
+  expect(assets.Resources.Artifacts82DD59A1).toEqual({
+    Type: "AWS::S3::Bucket",
+    DeletionPolicy: "Retain",
+    UpdateReplacePolicy: "Retain",
+    Properties: {
+      BucketEncryption: {
+        ServerSideEncryptionConfiguration: [
+          { ServerSideEncryptionByDefault: { SSEAlgorithm: "AES256" } },
+        ],
+      },
+      ObjectLockEnabled: true,
+      ObjectLockConfiguration: {
+        ObjectLockEnabled: "Enabled",
+        Rule: { DefaultRetention: { Mode: "COMPLIANCE", Days: 90 } },
+      },
+      OwnershipControls: {
+        Rules: [{ ObjectOwnership: "BucketOwnerEnforced" }],
+      },
+      PublicAccessBlockConfiguration: {
+        BlockPublicAcls: true,
+        IgnorePublicAcls: true,
+        BlockPublicPolicy: true,
+        RestrictPublicBuckets: true,
+      },
+      VersioningConfiguration: { Status: "Enabled" },
+      LifecycleConfiguration: {
+        Rules: [
+          {
+            Id: "ExpireCodeSnapshots",
+            Status: "Enabled",
+            Prefix: "snapshots/",
+            ExpirationInDays: 14,
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 },
+          },
+          {
+            Id: "RemoveExpiredSnapshotDeleteMarkers",
+            Status: "Enabled",
+            Prefix: "snapshots/",
+            ExpiredObjectDeleteMarker: true,
+          },
+        ],
+      },
+    },
+  });
+  expect(assets.Resources.ArtifactsNotificationsD4332B5E).toMatchObject({
+    Type: "Custom::S3BucketNotifications",
+    Properties: {
+      BucketName: { Ref: "Artifacts82DD59A1" },
+      NotificationConfiguration: { EventBridgeConfiguration: {} },
+    },
+  });
+  expect(Buffer.byteLength(JSON.stringify(application))).toBeLessThan(
+    1_000_000,
+  );
+});
+
+test("retention can be set only by the designated writers within their scopes", () => {
+  const { application } = release();
+  const resources = application.Resources;
+  const roleID = (prefix: string) => {
+    const roles = Object.keys(resources).filter(
+      (id) => id.startsWith(prefix) && resources[id].Type === "AWS::IAM::Role",
+    );
+    expect(roles).toHaveLength(1);
+    return roles[0];
+  };
+  const renewal = roleID("ReviewRetentionRole");
+  const prepare = [
+    "PrepareTaskTaskRole",
+    "FixturePrepareTaskTaskRole",
+    "PrepareLambdaServiceRole",
+    "FixturePrepareLambdaServiceRole",
+  ].map(roleID);
+  const status = roleID("ReviewStatusServiceRole");
+  const bucket = "arn:aws:s3:::ArtifactsBucket-native";
+  const history = ["runs/", "ecs-stop-reports/", "deployments/"];
+  const scopes = [
+    {
+      roles: [renewal],
+      patterns: history.map((prefix) => prefix + "*"),
+      days: 90,
+      key: "runs/fixture/result.json",
+    },
+    {
+      roles: prepare,
+      patterns: ["snapshots/*/*.tar.gz"],
+      days: 1,
+      key: "snapshots/fixture/file.tar.gz",
+    },
+    {
+      roles: [status],
+      patterns: ["status-queue/*"],
+      days: 1,
+      key: "status-queue/fixture/claim.json",
+    },
+  ];
+  const allAllowed = new Set(scopes.flatMap(({ roles }) => roles));
+  for (const [id, role] of Object.entries<any>(resources)) {
+    if (role.Type !== "AWS::IAM::Role") continue;
+    const inline = (role.Properties.Policies ?? []).flatMap(
+      (p: any) => p.PolicyDocument.Statement,
+    );
+    const grants = [...inline, ...policiesFor(resources, id)].filter((s) =>
+      actions(s).includes("s3:PutObjectRetention"),
+    );
+    if (!allAllowed.has(id)) {
+      expect(grants).toEqual([]);
+      continue;
+    }
+    const { patterns, days, key } = scopes.find(({ roles }) =>
+      roles.includes(id),
+    )!;
+    expect(
+      grants.map((s) => ({
+        ...s,
+        Resource: [literal(s.Resource)].flat().sort(),
+      })),
+    ).toEqual([
+      {
+        Effect: "Allow",
+        Action: "s3:PutObjectRetention",
+        Resource: patterns.map((p) => `${bucket}/${p}`).sort(),
+        Condition: {
+          StringEquals: { "s3:object-lock-mode": "COMPLIANCE" },
+          NumericLessThanEquals: {
+            "s3:object-lock-remaining-retention-days": days + 1,
+          },
+        },
+      },
+    ]);
+    const allowed = (remainingDays: number) =>
+      permits(grants, "s3:PutObjectRetention", `${bucket}/${key}`, {
+        "s3:object-lock-mode": "COMPLIANCE",
+        "s3:object-lock-remaining-retention-days": String(remainingDays),
+      });
+    // A client one second ahead of S3 can round up one day.
+    expect(allowed(Math.ceil((days * 86400 + 1) / 86400))).toBe(true);
+    expect(allowed(days + 2)).toBe(false);
+  }
+  const [policy] = Object.entries<any>(resources).filter(([id]) =>
+    id.startsWith("ArtifactsPolicy"),
+  );
+  expect(
+    policy[1].Properties.PolicyDocument.Statement.slice(2).map((s: any) => ({
+      ...s,
+      ...(s.Resource ? { Resource: literal(s.Resource) } : {}),
+      ...(s.NotResource ? { NotResource: literal(s.NotResource) } : {}),
+      ...(s.Condition
+        ? {
+            Condition: {
+              ArnNotEquals: {
+                "aws:PrincipalArn": literal(
+                  s.Condition.ArnNotEquals["aws:PrincipalArn"],
+                ),
+              },
+            },
+          }
+        : {}),
+    })),
+  ).toEqual([
+    ...scopes.map(({ roles, patterns }) => ({
+      Effect: "Deny",
+      Principal: "*",
+      Action: "s3:PutObjectRetention",
+      Resource: patterns.map((p) => `${bucket}/${p}`),
+      Condition: {
+        ArnNotEquals: {
+          "aws:PrincipalArn": roles.map((r) => `reference:${r}:Arn`),
+        },
+      },
+    })),
+    {
+      Effect: "Deny",
+      Principal: "*",
+      Action: "s3:PutObjectRetention",
+      NotResource: scopes.flatMap(({ patterns }) =>
+        patterns.map((p) => `${bucket}/${p}`),
+      ),
+    },
+    {
+      Effect: "Deny",
+      Principal: "*",
+      Action: ["s3:BypassGovernanceRetention", "s3:PutObjectLegalHold"],
+      Resource: `${bucket}/*`,
+    },
+  ]);
+  const fnID = Object.keys(resources).find(
+    (id) =>
+      id.startsWith("ReviewRetention") &&
+      resources[id].Type === "AWS::Lambda::Function",
+  )!;
+  expect(resources[fnID].Properties).toMatchObject({
+    ImageConfig: { EntryPoint: ["/var/runtime/review-retention"] },
+    Timeout: 900,
+    Role: { "Fn::GetAtt": [renewal, "Arn"] },
+  });
+  expect(
+    resources[fnID].Properties.ReservedConcurrentExecutions,
+  ).toBeUndefined();
+  const rules = Object.values<any>(resources).filter(
+    (r) =>
+      r.Type === "AWS::Events::Rule" &&
+      r.Properties.Targets?.some(
+        (t: any) => t.Arn?.["Fn::GetAtt"]?.[0] === fnID,
+      ),
+  );
+  expect(rules.map((r) => r.Properties.ScheduleExpression)).toEqual([
+    "rate(1 day)",
+  ]);
+  const statements =
+    resources[renewal].Properties.Policies[0].PolicyDocument.Statement;
+  expect(statements.flatMap(actions).sort()).toEqual([
+    "dynamodb:UpdateItem",
+    "kms:Decrypt",
+    "kms:DescribeKey",
+    "kms:Encrypt",
+    "kms:GenerateDataKey",
+    "logs:CreateLogStream",
+    "logs:PutLogEvents",
+    "s3:GetObjectRetention",
+    "s3:ListBucketVersions",
+    "s3:PutObjectRetention",
+  ]);
+  expect(
+    statements.find((s: any) => actions(s).includes("s3:ListBucketVersions")),
+  ).toMatchObject({
+    Condition: { StringEquals: { "s3:prefix": history } },
+  });
+  const retentionRead = statements.find((s: any) =>
+    actions(s).includes("s3:GetObjectRetention"),
+  );
+  expect(literal(retentionRead.Resource).sort()).toEqual(
+    history.map((prefix) => `${bucket}/${prefix}*`).sort(),
+  );
+  expect(
+    statements.find((s: any) => actions(s).includes("dynamodb:UpdateItem")),
+  ).toMatchObject({
+    Condition: {
+      "ForAllValues:StringEquals": {
+        "dynamodb:LeadingKeys": ["review-retention"],
+      },
+    },
+  });
 });

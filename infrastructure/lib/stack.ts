@@ -22,6 +22,11 @@ import { Construct } from "constructs";
 import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
 import { reviewRecorder } from "./recorder";
 import { reviewBackupVaultName } from "./review-backup";
+import {
+  historyRetentionPrefixes,
+  retentionPolicy,
+  reviewRetention,
+} from "./retention";
 
 export const DROPPED_CAPABILITIES = [
   "AUDIT_WRITE",
@@ -277,35 +282,6 @@ export class ReviewerStack extends cdk.Stack {
       "Artifacts",
       props.artifactBucketName,
     );
-    // Sole CloudFormation owner of this bucket policy; PutBucketPolicy replaces
-    // the complete document. Principal "*" also denies IAM administrators
-    // while the stack exists. The policy keeps CloudFormation's default Delete
-    // policy: removing the stack removes it, and the retained, versioned bucket
-    // then relies on IAM and versioning alone.
-    new s3.CfnBucketPolicy(this, "ArtifactsPolicy", {
-      bucket: props.artifactBucketName,
-      policyDocument: {
-        Version: "2012-10-17",
-        Statement: [
-          {
-            Sid: "DenyInsecureTransport",
-            Effect: "Deny",
-            Principal: "*",
-            Action: "s3:*",
-            Resource: [bucket.bucketArn, bucket.arnForObjects("*")],
-            Condition: { Bool: { "aws:SecureTransport": "false" } },
-          },
-          {
-            Sid: "DenyArtifactDeletion",
-            Effect: "Deny",
-            Principal: "*",
-            Action: ["s3:DeleteObject", "s3:DeleteObjectVersion"],
-            Resource: bucket.arnForObjects("*"),
-          },
-        ],
-      },
-    });
-
     // CloudFormation uses this role only for updates to the already installed
     // Assets stack. The application receives the physical bucket and repository
     // names during install and retains them across updates.
@@ -399,131 +375,6 @@ export class ReviewerStack extends cdk.Stack {
       value: assetsDeployment.roleArn,
     });
 
-    const reviewBackups = new backup.BackupPlan(this, "ReviewFilesBackupPlan", {
-      backupPlanName: "MARReviewFiles",
-      backupVault: backup.BackupVault.fromBackupVaultName(
-        this,
-        "ReviewFilesBackupVault",
-        reviewBackupVaultName(props.artifactBucketName),
-      ),
-      backupPlanRules: [
-        new backup.BackupPlanRule({
-          ruleName: "Continuous",
-          enableContinuousBackup: true,
-          scheduleExpression: events.Schedule.cron({ minute: "0", hour: "2" }),
-          scheduleExpressionTimezone: cdk.TimeZone.of("UTC"),
-          startWindow: cdk.Duration.hours(2),
-          completionWindow: cdk.Duration.days(2),
-          deleteAfter: cdk.Duration.days(35),
-        }),
-        new backup.BackupPlanRule({
-          ruleName: "Monthly",
-          enableContinuousBackup: false,
-          scheduleExpression: events.Schedule.cron({
-            minute: "0",
-            hour: "14",
-            day: "1",
-          }),
-          scheduleExpressionTimezone: cdk.TimeZone.of("UTC"),
-          startWindow: cdk.Duration.hours(2),
-          completionWindow: cdk.Duration.days(2),
-          deleteAfter: cdk.Duration.days(365),
-        }),
-      ],
-    });
-    (
-      reviewBackups.node.defaultChild as backup.CfnBackupPlan
-    ).addPropertyOverride("BackupPlan.AdvancedBackupSettings", [
-      { ResourceType: "S3", BackupOptions: { BackupACLs: "disabled" } },
-    ]);
-    reviewBackups.addSelection("ReviewFiles", {
-      backupSelectionName: "MARReviewFiles",
-      resources: [backup.BackupResource.fromArn(bucket.bucketArn)],
-      disableDefaultBackupPolicy: true,
-      role: new iam.Role(this, "AWSBackupS3Role", {
-        assumedBy: new iam.ServicePrincipal("backup.amazonaws.com"),
-        inlinePolicies: {
-          ReviewFilesBackup: new iam.PolicyDocument({
-            statements: [
-              new iam.PolicyStatement({
-                actions: [
-                  "s3:GetBucketAcl",
-                  "s3:GetBucketLocation",
-                  "s3:GetBucketNotification",
-                  "s3:GetBucketTagging",
-                  "s3:GetBucketVersioning",
-                  "s3:ListBucket",
-                  "s3:ListBucketVersions",
-                  "s3:GetInventoryConfiguration",
-                  "s3:PutInventoryConfiguration",
-                  "s3:PutBucketNotification",
-                ],
-                resources: [bucket.bucketArn],
-              }),
-              new iam.PolicyStatement({
-                actions: ["s3:ListTagsForResource"],
-                resources: [bucket.bucketArn],
-                conditions: {
-                  StringEquals: {
-                    "aws:PrincipalAccount": "${aws:ResourceAccount}",
-                  },
-                },
-              }),
-              new iam.PolicyStatement({
-                actions: [
-                  "s3:GetObject",
-                  "s3:GetObjectAcl",
-                  "s3:GetObjectTagging",
-                  "s3:GetObjectVersion",
-                  "s3:GetObjectVersionAcl",
-                  "s3:GetObjectVersionTagging",
-                ],
-                resources: [bucket.arnForObjects("*")],
-              }),
-              new iam.PolicyStatement({
-                actions: [
-                  "events:DeleteRule",
-                  "events:DescribeRule",
-                  "events:DisableRule",
-                  "events:EnableRule",
-                  "events:ListTargetsByRule",
-                  "events:PutRule",
-                  "events:PutTargets",
-                  "events:RemoveTargets",
-                ],
-                resources: [
-                  this.formatArn({
-                    service: "events",
-                    resource: "rule",
-                    resourceName: "AwsBackupManagedRule*",
-                    arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
-                  }),
-                ],
-              }),
-              new iam.PolicyStatement({
-                actions: [
-                  "cloudwatch:GetMetricData",
-                  "events:ListRules",
-                  "s3:ListAllMyBuckets",
-                ],
-                resources: ["*"],
-              }),
-              new iam.PolicyStatement({
-                actions: ["backup:TagResource"],
-                resources: [
-                  this.formatArn({
-                    service: "backup",
-                    resource: "recovery-point",
-                    resourceName: "*",
-                    arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
-                  }),
-                ],
-              }),
-            ],
-          }),
-        },
-      }),
-    });
     const authFs = new efs.FileSystem(this, "AuthFs", {
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
@@ -694,6 +545,11 @@ export class ReviewerStack extends cdk.Stack {
         bucket,
         task.definition.taskRole,
         LEGACY_PREPARED_RUN_OBJECTS,
+      );
+      retentionGrant(bucket, task.definition.taskRole, SNAPSHOT_OBJECT);
+      task.definition.defaultContainer!.addEnvironment(
+        "MAR_SHORT_RETENTION_PREFIX",
+        "snapshots/",
       );
     }
 
@@ -1223,6 +1079,8 @@ export class ReviewerStack extends cdk.Stack {
       }),
     );
     grantCreateOnly(bucket, reporting.role!, "status-queue/");
+    retentionGrant(bucket, reporting.role!, "status-queue/*");
+    reporting.addEnvironment("MAR_SHORT_RETENTION_PREFIX", "status-queue/");
     grantReadOnly(bucket, reporting.role!, ["status-queue/*"]);
     grantExactListing(bucket, reporting.role!, ["status-queue/*"]);
     githubKey.grantRead(reporting);
@@ -1408,6 +1266,8 @@ export class ReviewerStack extends cdk.Stack {
         "deployments/*.json",
       ]);
       grantVerifiedWrites(bucket, fn.role!, PREPARED_RUN_OBJECTS);
+      retentionGrant(bucket, fn.role!, SNAPSHOT_OBJECT);
+      fn.addEnvironment("MAR_SHORT_RETENTION_PREFIX", "snapshots/");
       grantExactListing(bucket, fn.role!, LEGACY_PREPARED_RUN_OBJECTS);
       return fn;
     };
@@ -2839,6 +2699,71 @@ export class ReviewerStack extends cdk.Stack {
       lifecycleTable,
       lifecycleKey,
     });
+    const cutoff = new cdk.CustomResource(this, "ReviewRetentionCutoff", {
+      resourceType: "Custom::ReviewRetentionCutoff",
+      serviceToken: historyReaderProvisioner.functionArn,
+      serviceTimeout: cdk.Duration.minutes(2),
+    });
+    cutoff.node.addDependency(historyReaderProvisioner);
+    const retention = reviewRetention(this, {
+      bucket,
+      repository,
+      digest: props.imageDigests["review-status"],
+      lifecycleTable,
+      lifecycleKey,
+      cutoff: cutoff.getAttString("Cutoff"),
+    });
+    management.addEnvironment(
+      "MAR_REVIEW_RETENTION_ACTIVATED",
+      cutoff.getAttString("Activated"),
+    );
+    // Sole CloudFormation owner of this bucket policy; PutBucketPolicy replaces
+    // the complete document. Principal "*" also denies IAM administrators
+    // while the stack exists. The policy keeps CloudFormation's default Delete
+    // policy: removing the stack removes it. The retained bucket keeps
+    // versioning and any active Object Lock retention.
+    const artifactsPolicy = new s3.CfnBucketPolicy(this, "ArtifactsPolicy", {
+      bucket: props.artifactBucketName,
+      policyDocument: {
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Sid: "DenyInsecureTransport",
+            Effect: "Deny",
+            Principal: "*",
+            Action: "s3:*",
+            Resource: [bucket.bucketArn, bucket.arnForObjects("*")],
+            Condition: { Bool: { "aws:SecureTransport": "false" } },
+          },
+          {
+            Sid: "DenyArtifactDeletion",
+            Effect: "Deny",
+            Principal: "*",
+            Action: ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+            Resource: bucket.arnForObjects("*"),
+          },
+          ...retentionPolicy(bucket, [
+            {
+              patterns: historyRetentionPrefixes.map((prefix) => prefix + "*"),
+              roles: [retention.role!],
+            },
+            {
+              patterns: [SNAPSHOT_OBJECT],
+              roles: [
+                prepareTask.definition.taskRole,
+                fixturePrepareTask.definition.taskRole,
+                prepareLambda.role!,
+                fixturePrepareLambda.role!,
+              ],
+            },
+            { patterns: ["status-queue/*"], roles: [reporting.role!] },
+          ]),
+        ],
+      },
+    });
+
+    retention.node.addDependency(artifactsPolicy);
+
     catalogMachine.grantStartExecution(management);
     management.addEnvironment(
       "MAR_CATALOG_MACHINE",
@@ -3078,7 +3003,8 @@ export class ReviewerStack extends cdk.Stack {
       if (
         child instanceof lambda.DockerImageFunction &&
         child !== authorizer &&
-        child !== recorder
+        child !== recorder &&
+        child !== retention
       ) {
         child.addEnvironment("MAR_LIFECYCLE_TABLE", lifecycleTable);
         if (child === management) {
@@ -3574,6 +3500,21 @@ function denyDeletes(role: iam.IRole): void {
       effect: iam.Effect.DENY,
       actions: ["s3:DeleteObject", "s3:DeleteObjectVersion"],
       resources: ["*"],
+    }),
+  );
+}
+
+function retentionGrant(bucket: s3.IBucket, role: iam.IRole, pattern: string) {
+  role.addToPrincipalPolicy(
+    new iam.PolicyStatement({
+      actions: ["s3:PutObjectRetention"],
+      resources: [bucket.arnForObjects(pattern)],
+      conditions: {
+        StringEquals: { "s3:object-lock-mode": "COMPLIANCE" },
+        // The request still specifies one day. Allow S3's day rounding
+        // if the writer clock is slightly ahead.
+        NumericLessThanEquals: { "s3:object-lock-remaining-retention-days": 2 },
+      },
     }),
   );
 }

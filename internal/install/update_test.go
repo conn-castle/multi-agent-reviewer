@@ -596,3 +596,18 @@ func TestStackApplyReceiptKeepsALongStackARN(t *testing.T) {
 		t.Fatalf("stack apply receipt: %v", receipts)
 	}
 }
+
+func TestArtifactBucketObjectLockChangeKeepsPhysicalIdentity(t *testing.T) {
+	for _, replacement := range []types.Replacement{types.ReplacementFalse, types.ReplacementConditional, types.ReplacementTrue, ""} {
+		change := resourceChange("Artifacts82DD59A1", "AWS::S3::Bucket", types.ChangeActionModify, replacement)
+		change.ResourceChange.PhysicalResourceId = aws.String("marassets-artifacts82dd59a1-existing")
+		for _, property := range []string{"ObjectLockEnabled", "ObjectLockConfiguration", "LifecycleConfiguration"} {
+			change.ResourceChange.Details = append(change.ResourceChange.Details, types.ResourceChangeDetail{
+				Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeProperties, Name: aws.String(property)},
+			})
+		}
+		if err := safeSetupChanges([]types.Change{change}, false); (err == nil) != (replacement == types.ReplacementFalse) {
+			t.Fatalf("replacement %q: %v", replacement, err)
+		}
+	}
+}

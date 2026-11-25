@@ -163,7 +163,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 	if !ok || env("MAR_STATUS_QUEUE_ARN") == "" {
 		return nil, &startupError{Reason: "status_queue_configuration_invalid"}
 	}
-	worker := statusqueue.Worker{Store: &artifacts.S3{Client: c.S3}, Bucket: env("MAR_BUCKET"), QueueARN: env("MAR_STATUS_QUEUE_ARN"), Callbacks: callbacks, Resolve: report.resolve, Report: report.handle,
+	worker := statusqueue.Worker{Store: &artifacts.S3{Client: c.S3, ShortRetentionPrefix: env("MAR_SHORT_RETENTION_PREFIX")}, Bucket: env("MAR_BUCKET"), QueueARN: env("MAR_STATUS_QUEUE_ARN"), Callbacks: callbacks, Resolve: report.resolve, Report: report.handle,
 		Classify: func(err error) string {
 			var typed messages.InvokeResponse_Error
 			if errors.As(err, &typed) {

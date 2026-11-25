@@ -27,6 +27,9 @@ type provisionTask struct {
 // SchemaProvision is a bounded CloudFormation adapter; the actual SQL executes
 // in the trusted task on the existing Aurora ingress path, never in this Lambda.
 func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map[string]interface{}, error) {
+	if event.ResourceType == retentionCutoffResource {
+		return a.retentionCutoff(ctx, event)
+	}
 	physical := "mar-schema-" + fingerprint(event.StackID)[:24]
 	if event.RequestType == cfn.RequestDelete {
 		return physical, nil, nil

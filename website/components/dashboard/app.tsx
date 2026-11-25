@@ -4719,6 +4719,11 @@ function App({ initial }: { initial: Workspace }) {
               location.hash = "installation";
             }}
           >
+            {snapshot.retentionWarning && (
+              <div className="workspace-error" role="alert">
+                {snapshot.retentionWarning}
+              </div>
+            )}
             {actionError && (
               <div className="workspace-error" role="alert">
                 {actionError}

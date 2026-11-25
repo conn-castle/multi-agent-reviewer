@@ -13,6 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/bootstrap ./cmd/webhook
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/review-status ./cmd/review-status
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/review-recorder ./cmd/review-recorder
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/review-retention ./cmd/review-retention
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/management ./cmd/management
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/trusted-stage ./cmd/trusted-stage
 
@@ -30,6 +31,7 @@ FROM public.ecr.aws/lambda/provided:al2023 AS review-status
 COPY docs/redistribution /usr/share/doc/mar/third-party
 COPY --from=build --chmod=0555 /out/review-status /var/runtime/bootstrap
 COPY --from=build --chmod=0555 /out/review-recorder /var/runtime/review-recorder
+COPY --from=build --chmod=0555 /out/review-retention /var/runtime/review-retention
 CMD ["bootstrap"]
 
 FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps

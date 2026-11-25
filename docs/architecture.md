@@ -373,9 +373,12 @@ atomic.
 Persistent resources are retained on removal/replacement, and Aurora has deletion
 protection and seven-day point-in-time backups. The settings table has
 point-in-time recovery, and saved CLI credentials on EFS have daily AWS Backup
-recovery points kept 30 days. Retention across stack lifecycles
-is distinct from the backup window. Removing the application stack also removes
-its S3 deletion-deny policy; it does not erase the retained bucket.
+recovery points kept 30 days. The artifacts bucket uses S3 Object Lock with a
+90-day COMPLIANCE default and a scheduled renewal of eligible review versions.
+Code snapshots and status queue receipts specify one day of retention. Only
+the `snapshots/` prefix has an expiration rule. Removing the application stack
+stops renewal and removes the bucket deletion-deny policy. The bucket and
+each version's active Object Lock remain in place.
 
 Local Docker/Compose execution uses the same Prepare, Review, Normalize, Consolidate, and Publish
 boundaries with real S3 and GitHub. Deterministic hosted fixtures replace native

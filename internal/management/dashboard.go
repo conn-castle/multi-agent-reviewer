@@ -110,3 +110,17 @@ func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 		}
 	}
 }
+
+func (h Handler) retentionWarning(ctx context.Context) string {
+	if h.RetentionCheckpoint == nil {
+		return ""
+	}
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	checkpoint, err := h.RetentionCheckpoint(bounded)
+	if err != nil {
+		slog.WarnContext(ctx, "review_retention_health_read_failed", "error_type", fmt.Sprintf("%T", err))
+		return "Review history retention health could not be read. Check access to the lifecycle table and the ReviewRetention Lambda logs."
+	}
+	return checkpoint.Warning(h.now(), h.RetentionActivated)
+}

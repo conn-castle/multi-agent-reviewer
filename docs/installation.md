@@ -235,92 +235,28 @@ an older snapshot over current lifecycle control state, reactivate expired
 sessions or revoked permissions, or overwrite live storage. Same-account backups
 are not cross-account disaster recovery.
 
-### Review-file backups
+### Review-file protection
 
-The `MARReviewFiles` plan covers the entire versioned artifacts bucket,
-including review files, shared files outside review folders, object versions,
-and delete markers. AWS Backup captures the objects and supported metadata.
-Keep a separate record of bucket settings and policies. The continuous rule is
-scheduled daily at 02:00 UTC and keeps up to 35 days of point-in-time history
-after coverage begins. A snapshot is scheduled on the first of each month at
-14:00 UTC and is kept for 365 days. [AWS Backup for S3](https://docs.aws.amazon.com/aws-backup/latest/devguide/s3-backups.html)
+The versioned artifacts bucket in `MarAssets` uses S3 Object Lock with a
+90-day COMPLIANCE default. A daily `ReviewRetention` Lambda renews eligible
+versions under `runs/`, `ecs-stop-reports/`, and `deployments/` roughly every
+60 days. The next cycle is due before the previous cycle's earliest lock date
+has fewer than 30 days remaining. A checkpoint lease serializes invocations.
+Older versions predating the installation's cutoff stay in place. Check the
+management dashboard for a renewal warning. If one appears, inspect the
+Lambda logs, the daily EventBridge rule, and the Lambda's access to the bucket
+and lifecycle table.
 
-#### Check coverage
+Code snapshots and status queue claims and receipts specify one day of
+COMPLIANCE retention. S3 lifecycle expires current versions under
+`snapshots/` after 14 days, noncurrent versions after one day, and expired
+delete markers. Processing is asynchronous. A review whose pinned snapshot
+has expired needs a new review of the current pull request. Review findings
+and evidence remain available.
 
-1. In the installation's Region, read `Bucket` and `ReviewBackupVaultName`
-   from the CloudFormation outputs of `MarAssets`.
-2. In AWS Backup **Jobs**, find the S3 jobs for that bucket. Check that the first
-   backup completes and read the job's status message for any skipped objects
-   or other warnings. If the first job is expired or partial, check its status
-   message for a missed start window or the two-day completion limit and
-   confirm coverage once a job completes.
-3. In **Protected resources** or the named vault, check for a continuous
-   recovery point with a recent, advancing latest restorable time. After the
-   monthly window, check for a snapshot with the expected capture and
-   expiration dates. Repeat after changes to backup permissions or bucket
-   notifications.
-4. If the restorable time is stale, check that **Amazon EventBridge** is on
-   under the bucket's **Properties → Event notifications**. Check AWS Backup's
-   managed EventBridge rule and backup role access. Preserve other bucket
-   notifications when repairing the configuration. Verify that the restorable
-   time advances and test a restore. Changes made while EventBridge was
-   disabled are not backfilled into continuous history and can be missing
-   from point-in-time restores to any time after the gap began. Record the
-   interval and use a later monthly snapshot once it includes the affected
-   objects. [S3 backup jobs and EventBridge](https://docs.aws.amazon.com/aws-backup/latest/devguide/s3-backups.html)
-
-If another plan continuously backs up the bucket to a different vault, this
-plan's jobs fail. AWS Backup allows one continuous backup per bucket, so stop
-the other plan's continuous rule for this bucket before using the MAR plan.
-[AWS guidance on using the same vault](https://repost.aws/knowledge-center/backup-s3-backups-fail-errors)
-
-#### Restore to a new bucket
-
-1. Create a new, private, empty general-purpose S3 bucket in the recovery
-   point's Region. Match the source bucket by choosing **Bucket owner
-   enforced**, keeping **Block Public Access** on, and enabling versioning
-   and SSE-S3.
-2. Ask an AWS administrator for a separate role that trusts AWS Backup and
-   has `AWSBackupServiceRolePolicyForS3Restore` or equivalent restore access
-   for the destination. The operator needs access to the recovery point,
-   permission to start and inspect a restore, and permission to pass that role.
-   Keep the restore role available independently of the MAR stacks.
-3. In the named vault, select the continuous recovery point and choose
-   **Actions → Restore → Specify date and time**. Pick a UTC time in the
-   available window. For an older date, select the monthly snapshot with the
-   capture time you need.
-4. For one review, choose **Item level restore** and enter
-   `s3://SOURCE_BUCKET/runs/RUN_ID/`. For another folder, enter its source S3
-   prefix URI with the trailing slash. The console accepts up to five objects
-   or folders per job. Choose **Restore entire bucket** to recover all files,
-   including shared files. Choose the latest versions at the selected time, or
-   include earlier versions when needed.
-5. Choose **Use existing bucket** and select the new destination. Choose
-   **Amazon S3 key (SSE-S3)** and select the separate restore role. The
-   recovery point contains no ACLs. For an API or CLI restore, omit
-   `RestoreACLs` from the restore metadata or set it to `false`.
-   In **Jobs → Restore jobs**, read the status message
-   even if the job says **Completed**. Verify the expected keys, contents or
-   checksums, and absence of files that should be outside the selected prefix
-   or time. Record the restore job ID, time, and destination. [AWS S3 restore guide](https://docs.aws.amazon.com/aws-backup/latest/devguide/restoring-s3.html)
-
-#### Backup costs
-
-Standard warm S3 backup storage in US East (N. Virginia) is $0.05 per GB-month
-at the example rate. AWS bills S3 backup storage by GB-day and applies a
-minimum billable size per backed-up object or delete marker. For planning, count
-each version and marker at 128 KiB or its actual size if larger, then weight by
-days stored. Monthly snapshots in the same vault share data with the continuous
-recovery point. New versions, larger objects, and history held only by an older
-snapshot can increase storage.
-
-For 10,000 reviews with a full month at the 128 KiB floor per file, estimated
-storage is $89.72 at 1,470 files per review or $3.05 at 50 files per review.
-S3 GET and LIST requests and Inventory reports also incur charges. EventBridge
-bills S3 object-change events at AWS's published rate. Restoring incurs charges
-for data volume, destination PUT requests, and destination storage.
-[AWS Backup pricing](https://aws.amazon.com/backup/pricing/) ·
-[EventBridge pricing](https://aws.amazon.com/eventbridge/pricing/)
+The former `MARReviewFiles` AWS Backup plan has been retired. For older
+installations, `ReviewBackupVaultName` still identifies the retained vault
+and any remaining recovery points.
 
 ## Data retention and removal
 
@@ -332,11 +268,10 @@ policy but does not delete the retained bucket. Storage remains billable.
 
 Record `Bucket` and `ReviewBackupVaultName` from `MarAssets` before removing
 it. Keep the lifecycle deployment role available until the application and
-assets stacks are removed. Removing `MultiAgentReviewer` removes the
-review-file backup plan and selection, ending their scheduled protection.
-Removing `MarAssets` retains the source bucket and backup vault. Existing recovery points stay in the vault
-subject to AWS Backup retention and storage charges. Check the vault for
-expiration and restore availability after removal. [Stopping continuous backups](https://docs.aws.amazon.com/aws-backup/latest/devguide/point-in-time-recovery-stopping.html)
+assets stacks are removed. Removing `MultiAgentReviewer` stops renewal.
+Individual locks continue until their retain-until dates. Removing
+`MarAssets` retains the source bucket and backup vault. Any existing recovery
+points remain subject to AWS Backup retention and storage charges.
 
 Removal of retained data is a separate deliberate operation, not an update or
 troubleshooting shortcut. Inspect resource ownership and the data you need to

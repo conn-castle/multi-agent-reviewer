@@ -2143,3 +2143,39 @@ func TestStartKeepsTheEarlierSystemsOperationInTheDynamoDBStore(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateAppliesInPlaceArtifactLockAndRemovesBackupSchedule(t *testing.T) {
+	h := newHarness(t)
+	const assetsRole = "arn:aws:iam::111122223333:role/MultiAgentReviewer-AssetsDeploymentRole12345678-fixture"
+	app := h.cloud.stacks["MultiAgentReviewer"]
+	app.Outputs = append(app.Outputs, ct.Output{OutputKey: aws.String("AssetsDeploymentRoleArn"), OutputValue: aws.String(assetsRole)})
+	h.cloud.planned["MarAssets"] = []ct.Change{{ResourceChange: &ct.ResourceChange{
+		LogicalResourceId: aws.String("Artifacts82DD59A1"), ResourceType: aws.String("AWS::S3::Bucket"),
+		PhysicalResourceId: aws.String("marassets-artifacts82dd59a1-existing"),
+		Action:             ct.ChangeActionModify, Replacement: ct.ReplacementFalse,
+	}}}
+	for _, removed := range [][2]string{
+		{"ReviewFilesBackupPlan", "AWS::Backup::BackupPlan"},
+		{"ReviewFilesSelection", "AWS::Backup::BackupSelection"},
+		{"AWSBackupS3Role", "AWS::IAM::Role"},
+	} {
+		h.cloud.planned["MultiAgentReviewer"] = append(h.cloud.planned["MultiAgentReviewer"], ct.Change{ResourceChange: &ct.ResourceChange{
+			LogicalResourceId: aws.String(removed[0]), ResourceType: aws.String(removed[1]), Action: ct.ChangeActionRemove,
+		}})
+	}
+	h.start(t)
+	h.through(t, "prepare")
+	for _, plan := range h.cloud.changeSets {
+		want := h.updater.DeploymentRole
+		if plan.stack == "MarAssets" {
+			want = assetsRole
+		}
+		if plan.role != want {
+			t.Fatalf("%s planned with role %q, want %q", plan.stack, plan.role, want)
+		}
+	}
+	h.through(t, "pause", "backup", "apply", "check", "resume")
+	if st := h.state(); !st.AdmissionOpen || st.Binding.Installed != h.target.BundleID {
+		t.Fatalf("the in-place upgrade did not complete: %+v", st)
+	}
+}

@@ -391,6 +391,11 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPut {
 		f.calls["PutObject"]++
 		if strings.HasPrefix(r.URL.Path, "/bucket/releases/") {
+			for _, name := range []string{"x-amz-object-lock-mode", "x-amz-object-lock-retain-until-date"} {
+				if r.Header.Get(name) != "" {
+					f.t.Errorf("application template request must use bucket-default retention, got %s", name)
+				}
+			}
 			body, err := io.ReadAll(r.Body)
 			sum := sha256.Sum256(body)
 			for name, want := range map[string]string{
