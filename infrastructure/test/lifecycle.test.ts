@@ -558,6 +558,121 @@ const permits = (
   );
 };
 
+test("updates use an Assets role scoped to the active physical bucket", () => {
+  const deployment = deploymentStatements();
+  const owner = "111122223333";
+  const bucketName = "marassets-artifacts82dd59a1-4ukiglzx4ptw";
+  const bucket = `arn:aws:s3:::${bucketName}`;
+  const writes = [
+    "s3:PutBucketObjectLockConfiguration",
+    "s3:PutLifecycleConfiguration",
+  ];
+  const reads = [
+    "s3:GetBucketObjectLockConfiguration",
+    "s3:GetLifecycleConfiguration",
+  ];
+  const { application } = release();
+  const [role] =
+    application.Outputs.AssetsDeploymentRoleArn.Value["Fn::GetAtt"];
+  expect(
+    application.Resources[role].Properties.AssumeRolePolicyDocument.Statement,
+  ).toEqual([
+    {
+      Effect: "Allow",
+      Principal: { Service: "cloudformation.amazonaws.com" },
+      Action: "sts:AssumeRole",
+    },
+  ]);
+  const statements = policiesFor(application.Resources, role).map(
+    (statement) => ({
+      ...statement,
+      Resource: literal(statement.Resource, { ArtifactsBucket: bucketName }),
+    }),
+  );
+  const configuration = statements.filter((statement) =>
+    actions(statement).some((action) => writes.includes(action)),
+  );
+  expect(configuration).toHaveLength(1);
+  expect(configuration[0].Resource).toBe(bucket);
+  expect(
+    actions(configuration[0]).filter((action: string) =>
+      writes.includes(action),
+    ),
+  ).toEqual(writes);
+  for (const action of [...writes, ...reads]) {
+    expect(permits(statements, action, bucket)).toBe(true);
+    expect(
+      permits(
+        statements,
+        action,
+        "arn:aws:s3:::marassets-artifacts82dd59a1-retained0001",
+      ),
+    ).toBe(false);
+  }
+  for (const action of ["s3:CreateBucket", "s3:DeleteBucket", ...writes]) {
+    expect(permits(deployment, action, bucket)).toBe(false);
+  }
+  expect(permits(statements, "s3:CreateBucket", bucket)).toBe(false);
+  const workerRole =
+    template().Resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0];
+  const worker = policiesFor(template().Resources, workerRole);
+  const physicalRole = `arn:aws:iam::${owner}:role/MultiAgentReviewer-AssetsDeploymentRole0A1B2C3D-abcd`;
+  expect(
+    permits(worker, "iam:PassRole", physicalRole, {
+      "iam:PassedToService": "cloudformation.amazonaws.com",
+    }),
+  ).toBe(true);
+  expect(
+    permits(worker, "iam:PassRole", physicalRole, {
+      "iam:PassedToService": "lambda.amazonaws.com",
+    }),
+  ).toBe(false);
+  const assets = release().assets.Resources.Artifacts82DD59A1.Properties;
+  expect(assets.ObjectLockEnabled).toBeUndefined();
+  expect(assets.ObjectLockConfiguration).toBeUndefined();
+  expect(assets.LifecycleConfiguration).toBeUndefined();
+
+  const appResource = (service: string, resource: string) =>
+    `arn:aws:${service}:us-east-1:${owner}:${resource}`;
+  const renewalLambda = appResource(
+    "lambda",
+    "function:MultiAgentReviewer-RetentionRenewal-a1b2",
+  );
+  const renewalRule = appResource(
+    "events",
+    "rule/MultiAgentReviewer-RetentionRenewal-a1b2",
+  );
+  const renewalRole = `arn:aws:iam::${owner}:role/MultiAgentReviewer-RetentionRenewalRole-a1b2`;
+  for (const action of [
+    "CreateFunction",
+    "UpdateFunctionCode",
+    "UpdateFunctionConfiguration",
+    "PutFunctionConcurrency",
+    "AddPermission",
+    "RemovePermission",
+    "DeleteFunction",
+  ]) {
+    expect(permits(deployment, `lambda:${action}`, renewalLambda)).toBe(true);
+  }
+  for (const action of [
+    "PutRule",
+    "PutTargets",
+    "RemoveTargets",
+    "DeleteRule",
+  ]) {
+    expect(permits(deployment, `events:${action}`, renewalRule)).toBe(true);
+  }
+  for (const action of [
+    "CreateRole",
+    "PutRolePolicy",
+    "DeleteRolePolicy",
+    "PassRole",
+    "DeleteRole",
+  ]) {
+    expect(permits(deployment, `iam:${action}`, renewalRole)).toBe(true);
+  }
+});
+
 test("backups run with the configured backup role into the retained update vault", () => {
   const resources = template().Resources;
   const worker = resources.PhaseWorker.Properties;
@@ -774,11 +889,7 @@ test.each([
       "s3:TagResource",
       "s3:UntagResource",
     ],
-    forbidden: [
-      "s3:PutLifecycleConfiguration",
-      "s3:DeleteBucket",
-      "s3:DeleteBucketLifecycle",
-    ],
+    forbidden: ["s3:DeleteBucket", "s3:DeleteBucketLifecycle"],
   },
   {
     type: "AWS::ECR::Repository",

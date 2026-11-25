@@ -390,6 +390,18 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPut {
 		f.calls["PutObject"]++
+		if strings.HasPrefix(r.URL.Path, "/bucket/releases/") {
+			body, err := io.ReadAll(r.Body)
+			sum := sha256.Sum256(body)
+			for name, want := range map[string]string{
+				"x-amz-sdk-checksum-algorithm": "SHA256",
+				"x-amz-checksum-sha256":        base64.StdEncoding.EncodeToString(sum[:]),
+			} {
+				if err != nil || r.Header.Get(name) != want || !strings.Contains(r.Header.Get("Authorization"), name) {
+					f.t.Errorf("application template request did not sign %s=%q (read error %v)", name, want, err)
+				}
+			}
+		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		f.putPath, f.putOwner = r.URL.Path, r.Header.Get("X-Amz-Expected-Bucket-Owner")
 		if f.putStatus != 0 {
@@ -495,6 +507,9 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.applicationUpdated, f.applicationTemplateURL = true, f.plannedTemplateURL
 		fmt.Fprint(w, `<ExecuteChangeSetResponse><ExecuteChangeSetResult/></ExecuteChangeSetResponse>`)
 	case "CreateStack":
+		if r.Form.Get("StackName") == "MarAssets" && r.Form.Get("RoleARN") != "" {
+			f.t.Error("fresh Assets stack must use the browser installer caller's credentials")
+		}
 		if r.Form.Get("Tags.member.1.Key") != "mar:managed-by" || r.Form.Get("Tags.member.1.Value") != "mar" || r.Form.Get("Tags.member.2.Key") != "" {
 			f.t.Error("new stack must have only the fixed managed-by tag")
 		}

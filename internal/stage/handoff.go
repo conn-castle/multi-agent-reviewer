@@ -2,10 +2,12 @@ package stage
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -24,6 +26,11 @@ type LoadedRun struct {
 }
 
 type ManifestView = prepare.Manifest
+
+// SnapshotUnavailableFailure is the safe Lambda error name in execution history.
+const SnapshotUnavailableFailure = "SnapshotUnavailable"
+
+var ErrSnapshotUnavailable = failure.New("The saved code snapshot is no longer available. Start a new review to review the current pull request.")
 
 func (run LoadedRun) artifactKey(artifact prepare.Artifact) (string, error) {
 	if run.bundled && artifact.Path == "checkout.tar.gz" {
@@ -46,10 +53,50 @@ func (run LoadedRun) VerifyArtifacts(ctx context.Context, store artifacts.Store,
 			return err
 		}
 		if err := store.GetVerified(ctx, bucket, key, io.Discard, artifact.SizeBytes, artifact.SHA256); err != nil {
-			return err
+			return run.snapshotReadError(ctx, store, bucket, key, artifact, err)
 		}
 	}
 	return nil
+}
+
+// CheckSnapshotAvailable probes the current bundled checkout without reading its
+// body. The Prepare replay and reviewer tasks still verify the pinned bytes.
+func (run LoadedRun) CheckSnapshotAvailable(ctx context.Context, store artifacts.Store, bucket string) error {
+	if !run.bundled {
+		return nil
+	}
+	checkout, _ := artifactByPath(run.Manifest.Artifacts, "checkout.tar.gz")
+	key, err := run.artifactKey(checkout)
+	if err != nil {
+		return err
+	}
+	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
+	if err != nil {
+		return err
+	}
+	if !probed {
+		return failure.New("bundled snapshot existence could not be checked")
+	}
+	if !found {
+		return ErrSnapshotUnavailable
+	}
+	return nil
+}
+
+func (run LoadedRun) snapshotReadError(ctx context.Context, store artifacts.Store, bucket, key string, artifact prepare.Artifact, readErr error) error {
+	if !run.bundled || artifact.Path != "checkout.tar.gz" || ctx.Err() != nil {
+		return readErr
+	}
+	var api smithy.APIError
+	if errors.As(readErr, &api) && api.ErrorCode() == "NoSuchBucket" {
+		return readErr
+	}
+	// A not-found GET, including a current delete marker, is authoritative.
+	// A conditioned ListBucket can make an absent GET return a 403 instead.
+	if absent, _ := artifacts.Absent(ctx, store, bucket, key, readErr); absent {
+		return ErrSnapshotUnavailable
+	}
+	return readErr
 }
 
 func (run LoadedRun) loadDiff(ctx context.Context, store artifacts.Store, bucket string, pin LinkedObject) ([]byte, error) {
@@ -116,7 +163,7 @@ func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest str
 		closeErr := file.Close()
 		if getErr != nil {
 			_ = os.Remove(path)
-			return getErr
+			return loaded.snapshotReadError(ctx, store, bucket, artKey, art, getErr)
 		}
 		if closeErr != nil {
 			return failure.New("provider input " + art.Path + " could not be written")

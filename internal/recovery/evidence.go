@@ -83,6 +83,9 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 		return out, failure.New("recovery input differs from original snapshot")
 	}
 	if err := run.VerifyArtifacts(ctx, store, req.Bucket); err != nil {
+		if errors.Is(err, stage.ErrSnapshotUnavailable) {
+			return out, err
+		}
 		return out, failure.Wrap("original prepared input could not be verified", err)
 	}
 	ids := make([]stage.ProviderAttemptIdentity, len(req.Providers))

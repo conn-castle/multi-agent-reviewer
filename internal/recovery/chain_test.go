@@ -30,10 +30,13 @@ import (
 // endpoints MAR uses. It keeps what GitHub would show: Check runs with their
 // actions and outputs, and submitted reviews.
 type githubState struct {
-	mu      sync.Mutex
-	head    string
-	checks  []map[string]any
-	reviews []map[string]any
+	mu             sync.Mutex
+	head           string
+	checks         []map[string]any
+	reviews        []map[string]any
+	patches        int
+	patchStatus    int
+	normalizePatch bool
 }
 
 func (g *githubState) serve(t *testing.T) *httptest.Server {
@@ -72,8 +75,22 @@ func (g *githubState) serve(t *testing.T) *httptest.Server {
 			}
 			c := g.checks[id-100]
 			if r.Method == "PATCH" {
+				g.patches++
+				if g.patchStatus != 0 {
+					w.WriteHeader(g.patchStatus)
+					return
+				}
 				var patch map[string]any
 				json.NewDecoder(r.Body).Decode(&patch)
+				if g.normalizePatch {
+					output := patch["output"].(map[string]any)
+					summary := output["summary"].(string)
+					if len(summary) > 65535 {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						return
+					}
+					output["summary"] = strings.ReplaceAll(summary, "\n\n", "\n")
+				}
 				completed := c["status"] == "completed"
 				for k, v := range patch {
 					// GitHub never reopens a completed Check.
@@ -96,6 +113,18 @@ func (g *githubState) serve(t *testing.T) *httptest.Server {
 			http.Error(w, "unexpected", 400)
 		}
 	}))
+}
+
+func signedResume(t *testing.T, hook webhook.Handler, sender, checkID int64, externalID, head, delivery string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"action":"requested_action","requested_action":{"identifier":"resume_review"},"sender":{"id":%d},"installation":{"id":8},"repository":{"id":42,"full_name":"acme/repo"},"check_run":{"id":%d,"name":"Multi-Agent Review","external_id":%q,"head_sha":%q,"app":{"id":9}}}`, sender, checkID, externalID, head)
+	mac := hmac.New(sha256.New, []byte("synthetic-webhook-secret"))
+	mac.Write([]byte(body))
+	resp, err := hook.Handle(t.Context(), events.LambdaFunctionURLRequest{Body: body, Headers: map[string]string{"x-github-event": "check_run", "x-github-delivery": delivery, "x-hub-signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))},
+		RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST"}}})
+	if err != nil || resp.StatusCode != 202 {
+		t.Fatalf("webhook: %+v %v", resp, err)
+	}
 }
 
 // chainPublisher is the Publish task's GitHub write: one submitted review on the pinned commit.
@@ -179,14 +208,7 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 		}}
 	click := func(sender, checkID int64, externalID, delivery string) {
 		t.Helper()
-		body := fmt.Sprintf(`{"action":"requested_action","requested_action":{"identifier":"resume_review"},"sender":{"id":%d},"installation":{"id":8},"repository":{"id":42,"full_name":"acme/repo"},"check_run":{"id":%d,"name":"Multi-Agent Review","external_id":%q,"head_sha":%q,"app":{"id":9}}}`, sender, checkID, externalID, head)
-		mac := hmac.New(sha256.New, []byte("synthetic-webhook-secret"))
-		mac.Write([]byte(body))
-		resp, err := hook.Handle(ctx, events.LambdaFunctionURLRequest{Body: body, Headers: map[string]string{"x-github-event": "check_run", "x-github-delivery": delivery, "x-hub-signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))},
-			RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST"}}})
-		if err != nil || resp.StatusCode != 202 {
-			t.Fatalf("webhook: %+v %v", resp, err)
-		}
+		signedResume(t, hook, sender, checkID, externalID, head, delivery)
 		for _, a := range queued {
 			reviewStatus(a)
 		}

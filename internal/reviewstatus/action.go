@@ -3,13 +3,19 @@ package reviewstatus
 import (
 	"context"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
+
+const resumeInstructions = "No review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action."
+const checkSummaryLimit = 65535
 
 const ResumeAction = "resume_review"
 
@@ -65,6 +71,40 @@ func (g GitHub) ReadCheck(ctx context.Context, repo string, id int64) (CheckIden
 	}
 	err := g.request(ctx, "GET", fmt.Sprintf("/repos/%s/check-runs/%d", repo, id), nil, &c)
 	return c, err
+}
+
+// MarkSnapshotUnavailable updates a Check whose identity the caller verified.
+func (g GitHub) MarkSnapshotUnavailable(ctx context.Context, repo string, check CheckIdentity) error {
+	message := stage.ErrSnapshotUnavailable.Error()
+	output := check.Output
+	output.Summary = strings.ReplaceAll(output.Summary, resumeInstructions+"\n", "")
+	if !strings.Contains(output.Summary, message) {
+		budget := checkSummaryLimit - len(message) - 2
+		if len(output.Summary) > budget {
+			for !utf8.RuneStart(output.Summary[budget]) {
+				budget--
+			}
+			output.Summary = output.Summary[:budget]
+		}
+		if output.Summary != "" {
+			output.Summary += "\n\n"
+		}
+		output.Summary += message
+	}
+	patch := struct {
+		Actions []Action `json:"actions"`
+		Output  Output   `json:"output"`
+	}{Actions: []Action{}, Output: output}
+	var result CheckIdentity
+	logctx.Phase(ctx, "write_github_check")
+	if err := g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repo, check.ID), patch, &result); err != nil {
+		return err
+	}
+	if result.ID != check.ID || result.App.ID != g.AppID || result.Head != check.Head || result.RunID != check.RunID || !strings.Contains(result.Output.Summary, message) {
+		return failure.New("GitHub Check response did not confirm the snapshot availability update")
+	}
+	checkReceipt(ctx, "updated", result, "")
+	return nil
 }
 
 // Published also reconciles a review accepted before Publish task history was saved.

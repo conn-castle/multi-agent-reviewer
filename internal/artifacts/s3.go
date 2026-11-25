@@ -135,6 +135,7 @@ func (s *S3) putImmutable(ctx context.Context, bucket, key string, body io.Reade
 		Body:                 body,
 		ContentLength:        aws.Int64(size),
 		ContentType:          aws.String(contentType),
+		ChecksumAlgorithm:    types.ChecksumAlgorithmSha256,
 		ChecksumSHA256:       aws.String(base64.StdEncoding.EncodeToString(raw)),
 		ServerSideEncryption: types.ServerSideEncryptionAes256,
 		IfNoneMatch:          aws.String("*"),

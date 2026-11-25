@@ -570,28 +570,43 @@ func TestResumePR31Corpus(t *testing.T) {
 	t.Run("current Prepare with new Review results", func(t *testing.T) { testResumePR31Corpus(t, "", true) })
 }
 
+// Bundle the original manifest and diff without changing existing evidence pins.
+func (f *fixture) bundlePreparation(t *testing.T) string {
+	t.Helper()
+	prefix := artifacts.RunPrefix(runID) + "/"
+	manifest := f.s.objects[prefix+"run-manifest.json"]
+	run, err := stage.DecodeRunManifest(manifest, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var snapshotKey string
+	for _, name := range []string{"checkout.tar.gz", "diff.patch"} {
+		if name == "checkout.tar.gz" {
+			_, hash := artifacts.HashBytes(f.s.objects[prefix+name])
+			snapshotKey, err = artifacts.SnapshotKey(runID, hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), f.s.objects[prefix+name], 0600); err != nil {
+			t.Fatal(err)
+		}
+		delete(f.s.objects, prefix+name)
+	}
+	delete(f.s.objects, prefix+"run-manifest.json")
+	prepared := prepare.Result{Manifest: run.Manifest, ManifestBytes: manifest, ManifestSize: run.Size, ManifestSHA256: run.SHA256}
+	if err := stage.UploadRun(t.Context(), f.s, bucket, prepared, dir); err != nil {
+		t.Fatal(err)
+	}
+	return snapshotKey
+}
+
 func testResumePR31Corpus(t *testing.T, layout string, currentPrepare bool) {
 	f := newFixtureWithCapture(t, layout)
 	ctx := context.Background()
 	if currentPrepare {
-		prefix := artifacts.RunPrefix(runID) + "/"
-		manifest := f.s.objects[prefix+"run-manifest.json"]
-		run, err := stage.DecodeRunManifest(manifest, runID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dir := t.TempDir()
-		for _, name := range []string{"checkout.tar.gz", "diff.patch"} {
-			if err := os.WriteFile(filepath.Join(dir, name), f.s.objects[prefix+name], 0600); err != nil {
-				t.Fatal(err)
-			}
-			delete(f.s.objects, prefix+name)
-		}
-		delete(f.s.objects, prefix+"run-manifest.json")
-		prepared := prepare.Result{Manifest: run.Manifest, ManifestBytes: manifest, ManifestSize: run.Size, ManifestSHA256: run.SHA256}
-		if err := stage.UploadRun(ctx, f.s, bucket, prepared, dir); err != nil {
-			t.Fatal(err)
-		}
+		f.bundlePreparation(t)
 	}
 	original := append([]byte(nil), f.s.objects["runs/"+runID+"/execution-input.json"]...)
 	arn, e := f.controller.Handle(ctx, f.action)

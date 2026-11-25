@@ -1501,7 +1501,6 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
           "runs/*/execution-input.json",
           "runs/*/recovery/*/execution-input.json",
           "runs/*/checkout.tar.gz",
-          "snapshots/*/*.tar.gz",
           "runs/*/diff.patch",
         ].includes(p),
     ),
@@ -4331,14 +4330,17 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       /^(Fixture|Claude|Antigravity|Grok|Muse)?NormalizeTask/,
       [groupingProbes, groupingOwn],
     ],
-    [/^FixtureReviewTask/, [prepareCommit, [...native].sort()]],
+    [
+      /^FixtureReviewTask/,
+      [[...prepareCommit, "snapshots/*/*.tar.gz"], [...native].sort()],
+    ],
     ...["codex", "claude", "antigravity", "grok", "muse"].map(
       (provider): [RegExp, string[][]] => [
         new RegExp(
           `^${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`,
         ),
         [
-          prepareCommit,
+          [...prepareCommit, "snapshots/*/*.tar.gz"],
           native
             .map((p) =>
               p
@@ -4689,6 +4691,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       ],
       probes: [
         "stopped_evidence",
+        "snapshot",
         "head",
         "preparation",
         "admission",
@@ -4748,12 +4751,12 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   };
   roles.FixtureReviewTask = {
     reads: [...prepareCommit, "checkout", "snapshot", ...native],
-    probes: [...prepareCommit, ...native],
+    probes: [...prepareCommit, "snapshot", ...native],
   };
   for (const provider of ["codex", "claude", "antigravity", "grok", "muse"])
     roles[`${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`] = {
       reads: [...prepareCommit, "checkout", "snapshot"],
-      probes: [...prepareCommit],
+      probes: [...prepareCommit, "snapshot"],
     };
   for (const agent of ["Claude", "Antigravity", "Grok", "Muse"]) {
     roles[`${agent}ExtractTask`] = structuredClone(roles.ExtractTask);
@@ -4816,7 +4819,10 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         probed: want.probes.some((key) => iamMatches(pattern, keys[key])),
       }).toEqual({ name, pattern, probed: true });
   }
-  // Every role that can list the bucket is modeled above.
+  // The Assets service role has a separate bucket-level CloudFormation
+  // contract, covered in lifecycle.test.ts. Every runtime role is modeled above.
+  const [assetsDeploymentRole] =
+    template.toJSON().Outputs.AssetsDeploymentRoleArn.Value["Fn::GetAtt"];
   const listing = Object.values(template.findResources("AWS::IAM::Policy"))
     .filter((policy) =>
       policy.Properties.PolicyDocument.Statement.some((statement: any) =>
@@ -4824,7 +4830,10 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       ),
     )
     .flatMap((policy) => policy.Properties.Roles.map((role: any) => role.Ref));
-  const modeled = Object.keys(roles).map((name) => roleIds[name]);
+  const modeled = [
+    ...Object.keys(roles).map((name) => roleIds[name]),
+    assetsDeploymentRole,
+  ];
   for (const role of listing) expect(modeled).toContain(role);
 });
 

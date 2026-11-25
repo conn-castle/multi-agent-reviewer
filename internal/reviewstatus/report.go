@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -437,8 +438,21 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 		check.Output.Title = "Review published"
 		s.WriteString("\nGitHub publication was verified for this original run and pinned commit. No further recovery work will start.\n")
 	}
-	if !published && s.action && !normSuccess && finished && terminal && r.OfferResume != nil {
-		evidenceErr = joinFailures(evidenceErr, r.offerResume(ctx, s, &check, req, arn))
+	if !published && terminal {
+		snapshotUnavailable := slices.ContainsFunc(history, func(event types.HistoryEvent) bool {
+			failed := event.TaskFailedEventDetails
+			return failed != nil && aws.ToString(failed.Error) == stage.SnapshotUnavailableFailure
+		})
+		// ECS reports a generic task failure. Recheck the pinned key only
+		// when Prepare failed and had previously committed its result.
+		if !snapshotUnavailable && states["Prepare"] == "failed" && snapshot.Raw != nil {
+			snapshotUnavailable = errors.Is(snapshot.CheckSnapshotAvailable(ctx, r.Evidence, req.Bucket), stage.ErrSnapshotUnavailable)
+		}
+		if snapshotUnavailable {
+			fmt.Fprintf(s, "\n%s\n", stage.ErrSnapshotUnavailable)
+		} else if s.action && !normSuccess && r.OfferResume != nil {
+			evidenceErr = joinFailures(evidenceErr, r.offerResume(ctx, s, &check, req, arn))
+		}
 	}
 	if r.ManagementURL != "" {
 		s.writeReconnectLinks(r.ManagementURL)
@@ -964,6 +978,10 @@ func conclude(check *Check, s *checkSummary, execution *sfn.DescribeExecutionOut
 func (r Reporter) offerResume(ctx context.Context, s *checkSummary, check *Check, req cloudstage.PrepareRequest, arn string) error {
 	var evidenceErr error
 	eligible, err := r.OfferResume(ctx, req, arn)
+	if errors.Is(err, stage.ErrSnapshotUnavailable) {
+		fmt.Fprintf(s, "\n%s\n", stage.ErrSnapshotUnavailable)
+		return nil
+	}
 	if err != nil {
 		evidenceErr = evidenceFailure("recovery eligibility could not be established", err)
 		slog.WarnContext(ctx, "review_resume_unavailable", "run_id", req.RunID, "execution_arn", arn, "detail", reviewer.FailureMessage(err), "error_type", fmt.Sprintf("%T", err))
@@ -971,7 +989,7 @@ func (r Reporter) offerResume(ctx context.Context, s *checkSummary, check *Check
 	}
 	if eligible {
 		check.Actions = []Action{{Label: "Resume review", Description: "Retry after restoring provider capacity", Identifier: ResumeAction}}
-		s.WriteString("\nNo review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action.\n")
+		s.WriteString("\n" + resumeInstructions + "\n")
 	}
 	return evidenceErr
 }

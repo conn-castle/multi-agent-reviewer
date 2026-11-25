@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/lambda/messages"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -71,7 +72,7 @@ func (s *memoryStore) GetExact(ctx context.Context, _, key string, d io.Writer, 
 		return 0, "", ctx.Err()
 	}
 	if !ok {
-		return 0, "", errors.New("absent")
+		return 0, "", &s3types.NoSuchKey{}
 	}
 	n, h := artifacts.HashBytes(raw)
 	if n > max {
@@ -141,6 +142,16 @@ func TestPreparationHandlerReplaysExactSnapshotAndRetriesPartialCommit(t *testin
 	store.objects[snapshotKey] = []byte("corrupt")
 	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err == nil {
 		t.Fatal("corrupt immutable input accepted")
+	}
+	delete(store.objects, snapshotKey)
+	_, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, func(string) cloudstage.Host {
+		t.Fatal("expired replay attempted to regenerate the checkout")
+		return cloudstage.Host{}
+	})
+	var response messages.InvokeResponse_Error
+	const notice = "The saved code snapshot is no longer available. Start a new review to review the current pull request."
+	if !errors.As(err, &response) || response.Type != "SnapshotUnavailable" || response.Message != notice || store.writes != writes {
+		t.Fatalf("expired replay: %v, writes=%d", err, store.writes)
 	}
 	store.objects[snapshotKey] = snapshot
 	delete(store.objects, "runs/abcdefghijklmnop/"+artifacts.PrepareResultPath)

@@ -72,7 +72,11 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	loaded, err := stage.ConsumeRun(ctx, store, req.Bucket, inputDir, req.RunID)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: stage.ClassificationArtifactTransfer, Phase: "s3-download", Reason: "snapshot_consumption_failed", Message: "verified S3 input could not be consumed", Cause: err}, nil, nil)
+		message := "verified S3 input could not be consumed"
+		if errors.Is(err, stage.ErrSnapshotUnavailable) {
+			message = stage.ErrSnapshotUnavailable.Error()
+		}
+		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: stage.ClassificationArtifactTransfer, Phase: "s3-download", Reason: "snapshot_consumption_failed", Message: message, Cause: err}, nil, nil)
 	}
 	phase = telemetry.StartStage(ctx, "resolve_settings")
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)

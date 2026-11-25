@@ -875,28 +875,41 @@ func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *O
 	for _, p := range install.ImageParameters(bundle) {
 		images[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
 	}
+	application, err := u.stack(ctx, st.Binding.AppStack)
+	if err != nil {
+		return err
+	}
+	appOutputs := outputs(application)
+	o.SchemaReceipt = appOutputs["LifecycleSchemaReceipt"]
+	assetsRole := appOutputs["AssetsDeploymentRoleArn"]
+	if assetsRole == "" {
+		// Installations predating the Assets role continue to use the original
+		// deployment role to reach the release that creates the scoped one.
+		assetsRole = u.DeploymentRole
+	}
 	plans := []struct {
-		stack, name string
-		template    []byte
-		values      map[string]string
+		stack, name, role string
+		template          []byte
+		values            map[string]string
 	}{
-		{st.Binding.AssetsStack, "assets", bundle.AssetsTemplate, nil},
-		{st.Binding.AppStack, "application", bundle.ApplicationTemplate, images},
-		{LifecycleStack, "lifecycle", bundle.LifecycleTemplate, map[string]string{"ControllerDigest": o.Target.ManagementDigest()}},
+		{st.Binding.AssetsStack, "assets", assetsRole, bundle.AssetsTemplate, nil},
+		{st.Binding.AppStack, "application", u.DeploymentRole, bundle.ApplicationTemplate, images},
+		{LifecycleStack, "lifecycle", u.DeploymentRole, bundle.LifecycleTemplate, map[string]string{"ControllerDigest": o.Target.ManagementDigest()}},
 	}
 	for _, p := range plans {
 		if len(p.template) == 0 {
 			return fmt.Errorf("release %s has no %s template", o.Target.Version, p.name)
 		}
-		stack, e := u.stack(ctx, p.stack)
-		if e != nil {
-			return e
+		stack := application
+		if p.name != "application" {
+			var e error
+			stack, e = u.stack(ctx, p.stack)
+			if e != nil {
+				return e
+			}
 		}
 		if !slices.Contains(stable, stack.StackStatus) {
 			return fmt.Errorf("stack %s is %s; wait until CloudFormation finishes or repair it, then start the update again", aws.ToString(stack.StackName), stack.StackStatus)
-		}
-		if p.name == "application" {
-			o.SchemaReceipt = outputs(stack)["LifecycleSchemaReceipt"]
 		}
 		parameters, e := changeParameters(p.template, stack.Parameters, p.values, o.Target.BundleID)
 		if e != nil {
@@ -918,7 +931,7 @@ func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *O
 		if e != nil {
 			return fmt.Errorf("could not upload the %s template: %s", p.name, SafeDiagnostic(e))
 		}
-		created, e := u.Stacks.CreateChangeSet(ctx, &cloudformation.CreateChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(changeSetName(o)), ClientToken: aws.String(changeSetName(o) + "-" + aws.ToString(stack.StackName)), ChangeSetType: ct.ChangeSetTypeUpdate, TemplateURL: aws.String(templateURL), Parameters: parameters, Tags: stack.Tags, Capabilities: []ct.Capability{ct.CapabilityCapabilityIam}, RoleARN: aws.String(u.DeploymentRole), Description: aws.String("MAR update to " + o.Target.Version)})
+		created, e := u.Stacks.CreateChangeSet(ctx, &cloudformation.CreateChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(changeSetName(o)), ClientToken: aws.String(changeSetName(o) + "-" + aws.ToString(stack.StackName)), ChangeSetType: ct.ChangeSetTypeUpdate, TemplateURL: aws.String(templateURL), Parameters: parameters, Tags: stack.Tags, Capabilities: []ct.Capability{ct.CapabilityCapabilityIam}, RoleARN: aws.String(p.role), Description: aws.String("MAR update to " + o.Target.Version)})
 		if e != nil {
 			return fmt.Errorf("could not plan the %s update: %s", aws.ToString(stack.StackName), SafeDiagnostic(e))
 		}

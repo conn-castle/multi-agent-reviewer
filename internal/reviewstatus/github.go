@@ -43,6 +43,7 @@ type Check struct {
 type Output struct {
 	Title   string `json:"title"`
 	Summary string `json:"summary"`
+	Text    string `json:"text,omitempty"`
 }
 
 // Only reads and idempotent Check updates retry. Check/reaction creation is a

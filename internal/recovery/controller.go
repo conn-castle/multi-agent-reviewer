@@ -166,9 +166,9 @@ type resume struct {
 	machine string
 	req     cloudstage.PrepareRequest
 	raw     []byte
-	run     prepare.Manifest
+	run     stage.LoadedRun
 	gh      reviewstatus.GitHub
-	bot     string
+	check   reviewstatus.CheckIdentity
 }
 
 func (c Controller) verify(ctx context.Context, a reviewstatus.CheckActionRequest, root reviewprogress.Recovery) (*resume, error) {
@@ -187,14 +187,14 @@ func (c Controller) verify(ctx context.Context, a reviewstatus.CheckActionReques
 	if err != nil {
 		return nil, err
 	}
-	run, err := stageRun(ctx, c.Store, c.Bucket, a.RunID)
+	run, err := stage.LoadRunManifest(ctx, c.Store, c.Bucket, a.RunID)
 	if err != nil {
 		return nil, err
 	}
 	if a.Generation > root.Generation || (a.Generation == 0 && a.CheckID != root.CheckID) || (a.Generation > 0 && a.Generation == root.Generation && a.CheckID != root.LatestCheckID) {
 		return nil, failure.New("requested Check does not match root Check record")
 	}
-	if a.Repository != req.Repository || a.RepositoryID != run.Repository.ID || a.Head != run.HeadCommit {
+	if a.Repository != req.Repository || a.RepositoryID != run.Manifest.Repository.ID || a.Head != run.Manifest.HeadCommit {
 		return nil, failure.New("resume event differs from canonical run")
 	}
 	gh, err := c.GitHub(ctx, req.Repository)
@@ -205,10 +205,10 @@ func (c Controller) verify(ctx context.Context, a reviewstatus.CheckActionReques
 	if err != nil {
 		return nil, err
 	}
-	if check.ID != a.CheckID || check.App.ID != c.AppID || check.RunID != reviewstatus.CheckExternalID(a.RunID, a.Generation) || check.Head != run.HeadCommit || check.Name != reviewstatus.CheckName {
+	if check.ID != a.CheckID || check.App.ID != c.AppID || check.RunID != reviewstatus.CheckExternalID(a.RunID, a.Generation) || check.Head != run.Manifest.HeadCommit || check.Name != reviewstatus.CheckName {
 		return nil, failure.New("GitHub Check differs from canonical run")
 	}
-	return &resume{c: c, a: a, root: root, machine: machine, req: req, raw: raw, run: run, gh: gh, bot: check.App.Slug + "[bot]"}, nil
+	return &resume{c: c, a: a, root: root, machine: machine, req: req, raw: raw, run: run, gh: gh, check: check}, nil
 }
 
 func (r *resume) handle(ctx context.Context) (string, error) {
@@ -225,26 +225,40 @@ func (r *resume) handle(ctx context.Context) (string, error) {
 		slog.InfoContext(ctx, "review_resume_stale_check", "run_id", r.a.RunID, "check_id", r.a.CheckID, "generation", r.a.Generation, "latest_generation", r.root.Generation)
 		return "", nil
 	}
-	published, err := r.gh.Published(ctx, r.req.Repository, r.req.PullNumber, publish.MarkerLine(r.a.RunID), r.run.HeadCommit, r.bot)
+	published, err := r.gh.Published(ctx, r.req.Repository, r.req.PullNumber, publish.MarkerLine(r.a.RunID), r.check.Head, r.check.App.Slug+"[bot]")
 	if err != nil {
 		return "", err
 	}
 	if published {
 		return r.root.Execution, nil
 	}
-	ex, err := r.c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(r.root.Execution)})
+	ex, describeErr := r.c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(r.root.Execution)})
 	var absent *st.ExecutionDoesNotExist
-	if errors.As(err, &absent) && r.root.Generation > 0 && r.root.LatestCheckID == 0 {
-		return r.relaunch(ctx)
+	missing := errors.As(describeErr, &absent)
+	if describeErr != nil && !missing {
+		return "", artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", r.root.Execution, describeErr)
 	}
-	if err != nil {
-		return "", artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", r.root.Execution, err)
-	}
-	if ex.Status == st.ExecutionStatusRunning {
+	if !missing && ex.Status == st.ExecutionStatusRunning {
 		if err := r.remember(ctx); err != nil {
 			return "", err
 		}
 		return r.root.Execution, nil
+	}
+	expired, err := r.c.Progress.RecoveryDelivery(ctx, r.a.RunID, r.expiryDelivery())
+	if err != nil || expired {
+		return "", err
+	}
+	if missing {
+		if err := r.run.CheckSnapshotAvailable(ctx, r.c.Store, r.c.Bucket); err != nil {
+			if errors.Is(err, stage.ErrSnapshotUnavailable) {
+				return r.snapshotUnavailable(ctx)
+			}
+			return "", err
+		}
+		if r.root.Generation > 0 && r.root.LatestCheckID == 0 {
+			return r.relaunch(ctx)
+		}
+		return "", artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", r.root.Execution, describeErr)
 	}
 	if seen || r.a.Generation < r.root.Generation {
 		return r.root.Execution, nil
@@ -254,6 +268,20 @@ func (r *resume) handle(ctx context.Context) (string, error) {
 
 func (r *resume) remember(ctx context.Context) error {
 	return r.c.Progress.RememberRecoveryDelivery(ctx, r.root, r.a.Delivery)
+}
+
+// Expiry gets a separate receipt because a claim may already have consumed the
+// original delivery before there was any confirmation of snapshot expiry.
+func (r *resume) expiryDelivery() string {
+	sum := sha256.Sum256([]byte("snapshot-unavailable:" + r.a.Delivery))
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *resume) snapshotUnavailable(ctx context.Context) (string, error) {
+	if err := r.gh.MarkSnapshotUnavailable(ctx, r.req.Repository, r.check); err != nil {
+		return "", err
+	}
+	return "", r.c.Progress.RememberRecoveryDelivery(ctx, r.root, r.expiryDelivery())
 }
 
 func (r *resume) relaunch(ctx context.Context) (string, error) {
@@ -271,6 +299,9 @@ func (r *resume) relaunch(ctx context.Context) (string, error) {
 func (r *resume) launchNext(ctx context.Context) (string, error) {
 	evidence, err := Inspect(ctx, r.c.Store, r.req)
 	if err != nil {
+		if errors.Is(err, stage.ErrSnapshotUnavailable) {
+			return r.snapshotUnavailable(ctx)
+		}
 		if errors.Is(err, ErrIneligible) {
 			if e := r.remember(ctx); e != nil {
 				return "", e

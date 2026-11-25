@@ -12,6 +12,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"sort"
@@ -22,6 +24,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -109,6 +112,41 @@ func TestPutImmutableRequestContract(t *testing.T) {
 	}
 	if !fake.usedNopRetryer {
 		t.Fatal("PutObject was allowed to retry")
+	}
+}
+
+func TestPutImmutableSignsRetentionCompatibleChecksum(t *testing.T) {
+	body := []byte("prepared input")
+	sum := sha256.Sum256(body)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		want := map[string]string{
+			"x-amz-sdk-checksum-algorithm": "SHA256",
+			"x-amz-checksum-sha256":        base64.StdEncoding.EncodeToString(sum[:]),
+			"x-amz-server-side-encryption": "AES256",
+			"if-none-match":                "*",
+		}
+		for name, value := range want {
+			if got := req.Header.Get(name); got != value {
+				t.Errorf("%s = %q, want %q", name, got, value)
+			}
+			if !strings.Contains(req.Header.Get("Authorization"), name) {
+				t.Errorf("%s was not signed", name)
+			}
+		}
+		if got, err := io.ReadAll(req.Body); err != nil || !bytes.Equal(got, body) {
+			t.Errorf("request body = %q, err = %v", got, err)
+		}
+	}))
+	defer server.Close()
+	client := s3.New(s3.Options{
+		Region:       "us-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
+		BaseEndpoint: aws.String(server.URL),
+		UsePathStyle: true,
+	})
+	store := &S3{Client: client}
+	if err := store.PutImmutable(t.Context(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), int64(len(body)), hex.EncodeToString(sum[:]), "text/plain"); err != nil {
+		t.Fatal(err)
 	}
 }
 

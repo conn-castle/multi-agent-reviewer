@@ -452,27 +452,45 @@ test("starter can deploy native tasks and a first failed install does not reserv
 
 // Evaluates the starter's installer role policy for one action and resource
 // ARN, using IAM's case-insensitive action and wildcard matching. Statement
-// shapes it cannot evaluate (conditions beyond StringEquals, Not* elements,
-// other intrinsics) fail.
+// shapes it cannot evaluate fail.
 function installerAllows(template,action,arn,{account="111122223333",region="us-east-1",context={}}={}){
  const resolve=value=>{
   if(typeof value==="string")return value;
+  if(value.Ref==="AWS::AccountId")return account;
   assert.ok(Object.keys(value).length===1&&typeof value["Fn::Sub"]==="string",`unsupported installer policy Resource ${JSON.stringify(value)}`);
   return value["Fn::Sub"].replace(/\$\{AWS::Partition\}/g,"aws").replace(/\$\{AWS::AccountId\}/g,account).replace(/\$\{AWS::Region\}/g,region);
  };
  const matches=(pattern,value,flags="")=>new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g,"\\$&").replace(/\*/g,".*").replace(/\?/g,".")}$`,flags).test(value);
- const applies=s=>[s.Action].flat().some(a=>matches(a,action,"i"))&&[s.Resource].flat().map(resolve).some(r=>matches(r,arn))&&Object.entries(s.Condition?.StringEquals??{}).every(([key,value])=>[value].flat().includes(context[key]));
+ const resourcesMatch=s=>[s.Resource??s.NotResource].flat().map(resolve).some(r=>matches(r,arn));
+ const applies=s=>[s.Action].flat().some(a=>matches(a,action,"i"))&&(s.NotResource?!resourcesMatch(s):resourcesMatch(s))&&
+  Object.entries(s.Condition??{}).every(([operator,entries])=>Object.entries(entries).every(([key,value])=>{
+   const found=[value].flat().map(resolve).includes(context[key]);
+   return operator==="StringEquals"?found:!found;
+  }));
  const statements=template.Resources.InstallerRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
  for(const s of statements){
-  assert.deepEqual(Object.keys(s).filter(k=>!["Sid","Effect","Action","Resource","Condition"].includes(k)),[],`unsupported installer policy statement ${JSON.stringify(s)}`);
-  if(s.Condition){
-   assert.deepEqual(Object.keys(s.Condition),["StringEquals"],"unsupported condition operator");
-   for(const value of Object.values(s.Condition.StringEquals))assert.ok([value].flat().every(v=>typeof v==="string"),"unsupported condition value");
+  assert.deepEqual(Object.keys(s).filter(k=>!["Sid","Effect","Action","Resource","NotResource","Condition"].includes(k)),[],`unsupported installer policy statement ${JSON.stringify(s)}`);
+  assert.ok((s.Resource===undefined)!==(s.NotResource===undefined));
+  for(const [operator,entries] of Object.entries(s.Condition??{})){
+   assert.ok(["StringEquals","StringNotEquals"].includes(operator),"unsupported condition operator");
+   for(const value of Object.values(entries))[value].flat().forEach(resolve);
   }
-  [s.Resource].flat().forEach(resolve);
+  [s.Resource??s.NotResource].flat().forEach(resolve);
  }
  return statements.some(s=>s.Effect==="Allow"&&applies(s))&&!statements.some(s=>s.Effect==="Deny"&&applies(s));
 }
+
+test("fresh Assets installs allow Object Lock before the bucket has an owner or a known name",()=>{
+ const template=browserStarter();
+ assert.deepEqual(template.Resources.InstallerProject.Properties.ServiceRole,{'Fn::GetAtt':['InstallerRole','Arn']});
+ assert.deepEqual(template.Resources.InstallerRole.Properties.AssumeRolePolicyDocument.Statement[0].Principal,{Service:'codebuild.amazonaws.com'});
+ for(const name of ["marassets-artifacts82dd59a1-4ukiglzx4ptw","marassets-renamedartifacts0123-abcd"]){
+  const bucket=`arn:aws:s3:::${name}`;
+  for(const action of ["s3:CreateBucket","s3:PutBucketVersioning","s3:PutBucketObjectLockConfiguration","s3:PutLifecycleConfiguration"]){
+   assert.equal(installerAllows(template,action,bucket,{context:{}}),true,`${action} must work before ownership context exists`);
+  }
+ }
+});
 
 test("installer can create, use and clean up the asset notification role within its namespace",()=>{
  const template=browserStarter(),account="111122223333";

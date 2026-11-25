@@ -1323,7 +1323,10 @@ export class LifecycleStack extends cdk.Stack {
     worker.role.addToPolicy(
       new iam.PolicyStatement({
         actions: ["iam:PassRole"],
-        resources: [deploymentRole.roleArn],
+        resources: [
+          deploymentRole.roleArn,
+          arn("iam", "role/MultiAgentReviewer-AssetsDeploymentRole*"),
+        ],
         conditions: {
           StringEquals: {
             "iam:PassedToService": "cloudformation.amazonaws.com",

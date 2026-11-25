@@ -3,11 +3,11 @@ package install
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"regexp"
 	"strings"
 	"time"
@@ -19,8 +19,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/google/go-containerregistry/pkg/authn"
 )
 
@@ -437,7 +439,16 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		key = "releases/" + applicationID + "/bootstrap.json"
 	}
 	store := s3.NewFromConfig(cfg)
-	_, err = store.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(assets["Bucket"]), Key: aws.String(key), ExpectedBucketOwner: aws.String(opts.Account), Body: bytes.NewReader(template), ContentType: aws.String("application/json")})
+	sum := sha256.Sum256(template)
+	_, err = store.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:              aws.String(assets["Bucket"]),
+		Key:                 aws.String(key),
+		ExpectedBucketOwner: aws.String(opts.Account),
+		Body:                bytes.NewReader(template),
+		ContentType:         aws.String("application/json"),
+		ChecksumAlgorithm:   s3types.ChecksumAlgorithmSha256,
+		ChecksumSHA256:      aws.String(base64.StdEncoding.EncodeToString(sum[:])),
+	})
 	if err != nil {
 		return awsFailure(ctx, "template_upload_failed", "upload deployment template", "S3", "PutObject", key, err)
 	}

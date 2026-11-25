@@ -30,6 +30,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
@@ -100,6 +101,9 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		kind := "PreparationFailed"
 		if errors.Is(err, cloudstage.ErrExecutionDeadline) {
 			kind = cloudstage.ExecutionDeadlineFailure
+		}
+		if errors.Is(err, stage.ErrSnapshotUnavailable) {
+			kind = stage.SnapshotUnavailableFailure
 		}
 		var capacity *cloudstage.PrepareCapacity
 		if ctx.Err() == nil && errors.As(err, &capacity) {

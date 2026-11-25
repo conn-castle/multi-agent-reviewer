@@ -68,6 +68,7 @@ type changeSet struct {
 	changes        []ct.Change
 	parameters     []ct.Parameter
 	template       string
+	role           string
 }
 
 // fakeCloud is CloudFormation, AWS Backup and the HTTP endpoints. It records
@@ -133,7 +134,7 @@ func (f *fakeCloud) CreateChangeSet(_ context.Context, in *cloudformation.Create
 			release = aws.ToString(p.ParameterValue)
 		}
 	}
-	cs := &changeSet{stack: name, release: release, status: ct.ChangeSetStatusCreateComplete, execution: ct.ExecutionStatusAvailable, parameters: in.Parameters, template: aws.ToString(in.TemplateURL)}
+	cs := &changeSet{stack: name, release: release, status: ct.ChangeSetStatusCreateComplete, execution: ct.ExecutionStatusAvailable, parameters: in.Parameters, template: aws.ToString(in.TemplateURL), role: aws.ToString(in.RoleARN)}
 	if release == parameter(s, "ReleaseID") && len(f.planned[name]) == 0 {
 		cs.status, cs.reason, cs.execution = ct.ChangeSetStatusFailed, "The submitted information didn't contain changes.", ct.ExecutionStatusUnavailable
 	} else {
@@ -414,6 +415,32 @@ func newHarness(t *testing.T) *harness {
 		Signals: Signals{API: h.signals, Table: "MultiAgentReviewerLifecycle"}, Tasks: h.tasks,
 	}
 	return h
+}
+
+func TestPlanUsesInstalledAssetsRoleOnlyForAssets(t *testing.T) {
+	for _, assetsRole := range []string{"", "arn:aws:iam::111122223333:role/MultiAgentReviewer-AssetsDeploymentRole12345678-fixture"} {
+		t.Run(fmt.Sprintf("scoped=%t", assetsRole != ""), func(t *testing.T) {
+			h := newHarness(t)
+			app := h.cloud.stacks["MultiAgentReviewer"]
+			app.Outputs = append(app.Outputs, ct.Output{OutputKey: aws.String("AssetsDeploymentRoleArn"), OutputValue: aws.String(assetsRole)})
+			h.start(t)
+			if _, err := h.step("prepare"); err != nil {
+				t.Fatal(err)
+			}
+			if len(h.cloud.changeSets) != 3 {
+				t.Fatalf("expected three plans, got %d", len(h.cloud.changeSets))
+			}
+			for _, plan := range h.cloud.changeSets {
+				want := h.updater.DeploymentRole
+				if plan.stack == "MarAssets" && assetsRole != "" {
+					want = assetsRole
+				}
+				if plan.role != want {
+					t.Errorf("%s planned with %s, want %s", plan.stack, plan.role, want)
+				}
+			}
+		})
+	}
 }
 
 func (h *harness) controller() Controller {

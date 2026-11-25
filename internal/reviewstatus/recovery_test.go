@@ -7,18 +7,23 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 type generationExecutions struct {
@@ -84,6 +89,115 @@ func TestResumeActionAndManagementLinkProjection(t *testing.T) {
 		t.Fatalf("summary suggests generic Re-run recovery: %s", check.Output.Summary)
 	}
 }
+func TestExpiredSnapshotReportOmitsResume(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "usage_limit")
+	h.provider(1, "usage_limit")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
+		return false, stage.ErrSnapshotUnavailable
+	}
+	check := h.report(t)
+	const notice = "The saved code snapshot is no longer available. Start a new review to review the current pull request."
+	if check.Conclusion != "action_required" || len(check.Actions) != 0 || strings.Count(check.Output.Summary, notice) != 1 {
+		t.Fatalf("Check did not explain snapshot expiry: %+v", check)
+	}
+}
+
+func TestPrepareReplayExpiryRemainsVisibleOnTerminalRefresh(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.execution.description.Status = types.ExecutionStatusFailed
+	h.execution.history = append(h.execution.history, types.HistoryEvent{
+		Type:                   types.HistoryEventTypeTaskFailed,
+		TaskFailedEventDetails: &types.TaskFailedEventDetails{Error: aws.String("SnapshotUnavailable")},
+	})
+	check := h.report(t)
+	const notice = "The saved code snapshot is no longer available. Start a new review to review the current pull request."
+	if len(check.Actions) != 0 || strings.Count(check.Output.Summary, notice) != 1 {
+		t.Fatalf("terminal Check lost Prepare replay failure: %+v", check)
+	}
+}
+
+type snapshotReportingStore struct {
+	*evidenceStore
+	probeErr error
+}
+
+func (s snapshotReportingStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
+	if strings.HasPrefix(key, "snapshots/") && s.probeErr != nil {
+		return false, s.probeErr
+	}
+	_, exists := s.get(key)
+	return exists, nil
+}
+
+func TestECSPrepareFallbackReportsProvenSnapshotExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		missing  bool
+		probeErr error
+	}{
+		{name: "absent", missing: true},
+		{name: "present"},
+		{name: "denied", missing: true, probeErr: errors.New("AccessDenied")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			var manifest prepare.Manifest
+			if err := json.Unmarshal(h.objects["run-manifest.json"], &manifest); err != nil {
+				t.Fatal(err)
+			}
+			delete(h.objects, "run-manifest.json")
+			dir := t.TempDir()
+			var snapshotKey string
+			for i := range manifest.Artifacts {
+				artifact := &manifest.Artifacts[i]
+				body := []byte("fixture")
+				artifact.SizeBytes, artifact.SHA256 = artifacts.HashBytes(body)
+				if err := os.WriteFile(filepath.Join(dir, artifact.Path), body, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if artifact.Path == "checkout.tar.gz" {
+					var err error
+					snapshotKey, err = artifacts.SnapshotKey(runID, artifact.SHA256)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			raw, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, digest := artifacts.HashBytes(raw)
+			if err := stage.UploadRun(t.Context(), h.store, h.input.Bucket, prepare.Result{Manifest: manifest, ManifestBytes: raw, ManifestSize: n, ManifestSHA256: digest}, dir); err != nil {
+				t.Fatal(err)
+			}
+			commit, _ := h.store.get(artifacts.RunPrefix(runID) + "/" + artifacts.PrepareResultPath)
+			h.objects[artifacts.PrepareResultPath] = commit
+			if tc.missing {
+				delete(h.store.objects, snapshotKey)
+			}
+			h.r.Evidence = snapshotReportingStore{h.store, tc.probeErr}
+			h.execution.description.Status = types.ExecutionStatusFailed
+			h.execution.history = []types.HistoryEvent{
+				entered(1, "PrepareCapacityFallback"),
+				{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed, TaskFailedEventDetails: &types.TaskFailedEventDetails{
+					ResourceType: aws.String("ecs"), Error: aws.String("States.TaskFailed"),
+				}},
+			}
+			check := h.report(t)
+			const notice = "The saved code snapshot is no longer available. Start a new review to review the current pull request."
+			if got := strings.Contains(check.Output.Summary, notice); got != (tc.missing && tc.probeErr == nil) || len(check.Actions) != 0 {
+				t.Fatalf("unexpected Check after ECS Prepare failure: %+v", check)
+			}
+		})
+	}
+}
+
 func TestPublicationReadbackOverridesFailedHistory(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()

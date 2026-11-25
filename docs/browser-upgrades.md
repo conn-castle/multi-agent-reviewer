@@ -236,12 +236,13 @@ serves a version with the new logging configuration. Older entries keep their
 original format. See [Lambda platform logs](review-evidence.md#lambda-platform-logs)
 for request IDs and examples of both formats.
 
-Every change set runs under the lifecycle stack's deployment role, and because
-that stack is updated last, the assets and application stacks change under the
-role as the installed release defined it. A release whose assets or application
-template needs a new deployment-role permission therefore fails in Update and
-rolls back. Ship the permission in one release and the template change that
-uses it in a later one.
+The installed lifecycle deployment role applies the application and lifecycle
+change sets. For `MarAssets`, the updater uses the `AssetsDeploymentRoleArn`
+output from the installed application when it is available. This role grants
+bucket configuration access to the physical artifacts bucket. Installations
+without that output use the lifecycle role to reach the release that creates
+it. Ship new deployment permissions in one release and the resource changes
+that use them in a later release.
 
 ## When something fails
 

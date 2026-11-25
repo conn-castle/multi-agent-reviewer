@@ -306,6 +306,99 @@ export class ReviewerStack extends cdk.Stack {
       },
     });
 
+    // CloudFormation uses this role only for updates to the already installed
+    // Assets stack. The application receives the physical bucket and repository
+    // names during install and retains them across updates.
+    const assetsDeployment = new iam.Role(this, "AssetsDeploymentRole", {
+      assumedBy: new iam.ServicePrincipal("cloudformation.amazonaws.com"),
+    });
+    const assetArn = (service: string, resource: string) =>
+      `arn:${this.partition}:${service}:${service === "iam" ? "" : this.region}:${this.account}:${resource}`;
+    const allowAssetUpdate = (actions: string[], resource: string) =>
+      assetsDeployment.addToPolicy(
+        new iam.PolicyStatement({ actions, resources: [resource] }),
+      );
+    allowAssetUpdate(
+      [
+        "s3:GetBucket*",
+        "s3:GetAccelerateConfiguration",
+        "s3:GetLifecycleConfiguration",
+        "s3:GetAnalyticsConfiguration",
+        "s3:GetEncryptionConfiguration",
+        "s3:GetInventoryConfiguration",
+        "s3:GetMetricsConfiguration",
+        "s3:GetReplicationConfiguration",
+        "s3:GetIntelligentTieringConfiguration",
+        "s3:ListTagsForResource",
+        "s3:ListBucket",
+        "s3:PutBucketTagging",
+        "s3:TagResource",
+        "s3:UntagResource",
+        "s3:PutBucketVersioning",
+        "s3:PutEncryptionConfiguration",
+        "s3:PutBucketNotification",
+        "s3:PutBucketObjectLockConfiguration",
+        "s3:PutLifecycleConfiguration",
+      ],
+      bucket.bucketArn,
+    );
+    allowAssetUpdate(
+      [
+        "ecr:DescribeRepositories",
+        "ecr:GetLifecyclePolicy",
+        "ecr:GetRepositoryPolicy",
+        "ecr:SetRepositoryPolicy",
+        "ecr:PutImageScanningConfiguration",
+        "ecr:PutImageTagMutability",
+        "ecr:TagResource",
+        "ecr:UntagResource",
+        "ecr:ListTagsForResource",
+      ],
+      assetArn("ecr", `repository/${props.imageRepositoryName}`),
+    );
+    allowAssetUpdate(
+      [
+        "backup:DescribeBackupVault",
+        "backup:GetBackupVaultAccessPolicy",
+        "backup:GetBackupVaultNotifications",
+        "backup:ListTags",
+        "backup:TagResource",
+        "backup:UntagResource",
+      ],
+      assetArn(
+        "backup",
+        `backup-vault:${reviewBackupVaultName(props.artifactBucketName)}`,
+      ),
+    );
+    allowAssetUpdate(
+      [
+        "lambda:GetFunction",
+        "lambda:GetFunctionCodeSigningConfig",
+        "lambda:GetFunctionRecursionConfig",
+        "lambda:GetRuntimeManagementConfig",
+        "lambda:GetFunctionScalingConfig",
+        "lambda:ListTags",
+        "lambda:TagResource",
+        "lambda:UntagResource",
+      ],
+      assetArn("lambda", "function:MarAssets-BucketNotificationsHandler*"),
+    );
+    allowAssetUpdate(
+      [
+        "iam:GetRole",
+        "iam:ListRolePolicies",
+        "iam:GetRolePolicy",
+        "iam:ListRoleTags",
+        "iam:ListAttachedRolePolicies",
+        "iam:TagRole",
+        "iam:UntagRole",
+      ],
+      assetArn("iam", "role/MarAssets-BucketNotificationsHandler*"),
+    );
+    new cdk.CfnOutput(this, "AssetsDeploymentRoleArn", {
+      value: assetsDeployment.roleArn,
+    });
+
     const reviewBackups = new backup.BackupPlan(this, "ReviewFilesBackupPlan", {
       backupPlanName: "MARReviewFiles",
       backupVault: backup.BackupVault.fromBackupVaultName(
@@ -723,7 +816,10 @@ export class ReviewerStack extends cdk.Stack {
       s3CreatePatterns: [REVIEW_RESULT],
     });
     for (const task of [...Object.values(reviewTasks), fixtureReviewTask]) {
-      grantExactListing(bucket, task.definition.taskRole, PREPARE_COMMIT_READS);
+      grantExactListing(bucket, task.definition.taskRole, [
+        ...PREPARE_COMMIT_READS,
+        SNAPSHOT_OBJECT,
+      ]);
     }
     const fixtureReviewTasks = Object.fromEntries(
       ["codex", "claude", "antigravity", "grok", "muse"].map((provider) => [
@@ -1147,6 +1243,7 @@ export class ReviewerStack extends cdk.Stack {
     // ListBucket makes S3 answer 403, never 404, for an absent readable key.
     grantExactListing(bucket, reporting.role!, [
       ...REPORTING_READS,
+      SNAPSHOT_OBJECT,
       "ecs-stop-reports/*.json",
       "ecs-stopped/*.json",
     ]);
