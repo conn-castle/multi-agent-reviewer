@@ -359,7 +359,6 @@ func ResultCaptureReference(c *reviewer.SealedEvidence, path string) *reviewer.E
 }
 
 func validateResultCapture(c *reviewer.SealedEvidence, ref *reviewer.EvidenceReference, measurements telemetry.Measurements, path, agent, model, reasoning string, operation findings.Operation) error {
-
 	if c == nil {
 		if ref != nil {
 			return fmt.Errorf("findings result capture is missing")
@@ -369,6 +368,8 @@ func validateResultCapture(c *reviewer.SealedEvidence, ref *reviewer.EvidenceRef
 	if err := c.Validate(); err != nil {
 		return err
 	}
+	// Local Docker captures use a local ID even when the runner records ECS
+	// task telemetry. The released result format permits this pairing.
 	if c.Identity.ECS != "" && measurements.Task != nil && c.Identity.ECS != measurements.Task.TaskARN {
 		return fmt.Errorf("findings result capture task differs from task metadata")
 	}
@@ -691,6 +692,63 @@ func (d findingsDiagnostics) replaceCapture(ctx context.Context, reason string) 
 	*d.ref = ResultCaptureReference(*d.capture, d.path)
 }
 
+// finalizeCallLog binds provisional call references to the drained inventory.
+func (d findingsDiagnostics) finalizeCallLog(ctx context.Context, raw *[]byte, pin *RetainedObject) error {
+	capture := *d.capture
+	if capture == nil || capture.StorageDiscardedBytes == 0 || pin == nil || len(*raw) == 0 {
+		return nil
+	}
+	incomplete := make(map[int]reviewer.EvidenceReference)
+	for _, call := range capture.Calls {
+		if !call.Metadata.Complete {
+			incomplete[call.Call] = call.Reference(d.path)
+		}
+	}
+	if len(incomplete) == 0 {
+		return nil
+	}
+	if err := verifyEmbedded("call log", pin, *raw, findings.CallLogLimitBytes); err != nil {
+		return err
+	}
+	var calls []findings.CallRecord
+	var revised []int
+	if err := findings.ReadCallLog(bytes.NewReader(*raw), func(call findings.CallRecord, _ int) error {
+		if ref, ok := incomplete[call.Sequence]; ok && call.ExecutionEvidence != nil &&
+			call.ExecutionEvidence.Complete && validResultEvidence(d.path, call.ExecutionEvidence) {
+			call.ExecutionEvidence = &ref
+			revised = append(revised, len(calls))
+		}
+		calls = append(calls, call)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(revised) == 0 {
+		return nil
+	}
+	// Use compact JSON so the drained gaps can use the original log's
+	// formatting space without changing the wire format or its size limit.
+	log, err := json.Marshal(calls)
+	if err != nil {
+		return err
+	}
+	if len(log) > findings.CallLogLimitBytes {
+		// The capture inventory still records the affected calls and their
+		// gaps. Omit the duplicate references if the log has no room for them.
+		for _, i := range revised {
+			calls[i].ExecutionEvidence = nil
+		}
+		log, err = json.Marshal(calls)
+		if err != nil {
+			return err
+		}
+		slog.WarnContext(ctx, d.stage+"_call_log_references_omitted", "calls", len(revised))
+	}
+	*raw = log
+	pin.SizeBytes, pin.SHA256 = artifacts.HashBytes(log)
+	return nil
+}
+
 func (d findingsDiagnostics) encode(ctx context.Context, encode func() ([]byte, error)) ([]byte, error) {
 	for {
 		body, err := encode()
@@ -724,6 +782,9 @@ func (r *NormalizeResult) EncodeCommit(ctx context.Context) ([]byte, error) {
 	d := findingsDiagnostics{"normalize", NormalizeResultPath(m.ReviewerKey(), m.ConsolidationAttemptID), m.ConsolidationAttemptID,
 		m.Agent, m.Model, m.Reasoning, findings.OpNormalize, &r.Measurements, &r.Capture, &m.ExecutionEvidence}
 	d.prepare(ctx, m.Outcome == "success")
+	if err := d.finalizeCallLog(ctx, &r.CallLog, m.CallLog); err != nil {
+		return nil, err
+	}
 	return d.encode(ctx, func() ([]byte, error) { return EncodeNormalizeResult(*r) })
 }
 
@@ -732,5 +793,8 @@ func (r *ConsolidateResult) EncodeCommit(ctx context.Context) ([]byte, error) {
 	d := findingsDiagnostics{"consolidate", ConsolidateResultPath(m.ConsolidationAttemptID), m.ConsolidationAttemptID,
 		m.Agent, m.Model, m.Reasoning, findings.OpConsolidate, &r.Measurements, &r.Capture, &m.ExecutionEvidence}
 	d.prepare(ctx, false)
+	if err := d.finalizeCallLog(ctx, &r.CallLog, m.CallLog); err != nil {
+		return nil, err
+	}
 	return d.encode(ctx, func() ([]byte, error) { return EncodeConsolidateResult(*r) })
 }

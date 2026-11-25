@@ -139,6 +139,9 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 		err = classified(reviewer.InvalidOutput, "dispatch", "Agent Layer omitted its conversation or invocation identifier")
 	}
 	if err != nil {
+		if d.invocation == "" {
+			d.sequence.EvidenceGap("Agent Layer launch could not be identified and termination was unconfirmed")
+		}
 		return observation, err
 	}
 	stopFollowing := d.sequence.FollowDispatchCaptures(d.spec.Dir, d.runRelative())

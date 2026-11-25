@@ -360,7 +360,7 @@ func (s *evidenceStream) flush() {
 	if s.c.muse != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "muse-session-")) {
 		s.c.muse.observe(s.name, safe, changed || pemRedacted)
 	}
-	if s.c.sealed != nil && s.c.sealed.discardAfterFailure(len(safe)) {
+	if s.c.sealed != nil && s.c.sealed.discardAfterFailure(s.c.cfg.Sealed.Call, len(safe)) {
 		zero(safe)
 		return
 	}

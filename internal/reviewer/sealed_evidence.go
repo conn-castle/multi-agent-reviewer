@@ -44,12 +44,13 @@ type SealedEvidence struct {
 type sealedCapture struct {
 	// The same spool can receive records from successive calls while the
 	// stage-owned uploader is active.
-	mu      sync.Mutex
-	failed  bool
-	spool   *agentoutput.Spool
-	pending int
-	parts   chan agentoutput.SealedPart
-	result  SealedEvidence
+	mu        sync.Mutex
+	failure   string
+	lostCalls map[int]bool
+	spool     *agentoutput.Spool
+	pending   int
+	parts     chan agentoutput.SealedPart
+	result    SealedEvidence
 }
 
 func (c *evidenceCapture) startSealed() {
@@ -62,19 +63,17 @@ func (c *evidenceCapture) startSealed() {
 	c.sealed = s
 	go func() {
 		defer close(c.uploadDone)
-		failed := false
 		for part := range s.parts {
-			if !failed {
-				if reason := c.uploadSealedPart(part); reason == "" {
+			if s.failure == "" {
+				reason := c.uploadSealedPart(part)
+				if reason == "" {
 					continue
-				} else {
-					c.stopSealedStorage(reason)
-					failed = true
 				}
+				c.stopSealedStorage(reason)
 			}
 			s.mu.Lock()
 			for _, record := range part.Records {
-				s.result.StorageDiscardedBytes += int64(len(record.Data))
+				s.discard(record.Call, len(record.Data))
 				clear(record.Data)
 			}
 			s.mu.Unlock()
@@ -104,8 +103,10 @@ func (c *evidenceCapture) stopSealedStorage(reason string) {
 	c.gap(reason)
 	s := c.sealed
 	s.mu.Lock()
-	s.failed = true
-	s.result.StorageDiscardedBytes += int64(s.spool.DiscardBuffered())
+	s.failure = reason
+	s.spool.DiscardBuffered(func(record agentoutput.ScreenedRecord) {
+		s.discard(record.Call, len(record.Data))
+	})
 	s.mu.Unlock()
 	for _, stream := range c.streams {
 		stream.commit()
@@ -122,13 +123,25 @@ func (c *evidenceCapture) sealPending() {
 	}
 }
 
-func (s *sealedCapture) discardAfterFailure(n int) bool {
+// discard accounts for screened bytes under the spool lock.
+func (s *sealedCapture) discard(call, n int) {
+	s.result.StorageDiscardedBytes += int64(n)
+	if call > 0 && n > 0 {
+		if s.lostCalls == nil {
+			s.lostCalls = make(map[int]bool)
+		}
+		s.lostCalls[call] = true
+	}
+}
+
+func (s *sealedCapture) discardAfterFailure(call, n int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.failed {
-		s.result.StorageDiscardedBytes += int64(n)
+	if s.failure == "" {
+		return false
 	}
-	return s.failed
+	s.discard(call, n)
+	return true
 }
 
 func (s *sealedCapture) trackPending(n int) {
@@ -146,8 +159,8 @@ func (s *sealedCapture) readyToSeal() bool {
 func (s *sealedCapture) add(record agentoutput.ScreenedRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.failed {
-		s.result.StorageDiscardedBytes += int64(len(record.Data))
+	if s.failure != "" {
+		s.discard(record.Call, len(record.Data))
 		return
 	}
 	s.spool.Add(record)

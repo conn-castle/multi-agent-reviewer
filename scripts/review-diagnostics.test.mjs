@@ -1798,7 +1798,9 @@ test('findings results expose calls and measurements and reject ambiguous commit
   };
   for(const changed of [
     {input_sha256:undefined},{input_sha256:sha('wrong input')},
-    {output_sha256:undefined},{output_sha256:sha('wrong output')},
+    {output_sha256:undefined},{output_sha256:sha('wrong output')},{output:undefined},
+    {input:undefined,input_sha256:'invalid'},
+    {input:'replacement \uFFFD',input_sha256:'invalid'},
     {discarded_sha256:callRecord.output_sha256},
     {output:undefined,discarded_sha256:sha('wrong discarded output')},
   ]) {
@@ -1807,6 +1809,18 @@ test('findings results expose calls and measurements and reject ambiguous commit
     assert.deepEqual(invalid.calls,[]);
     assert.ok(!invalid.attempts.some(a=>a.path===conPath));
     assert.ok(invalid.gaps.some(g=>g.path===conPath && g.reason==='Embedded call input or output identity is invalid'));
+  }
+  for(const retainedInput of [
+    {input:undefined},
+    {input:undefined,input_sha256:sha('')},
+    {input:'',input_sha256:sha('')},
+    {input:'source \uFFFD',input_sha256:sha(Buffer.concat([Buffer.from('source '),Buffer.of(0xe9)]))},
+    {input:'source \uFFFD',input_sha256:sha('source \uFFFD')},
+  ]) {
+    setCalls([{...callRecord,...retainedInput}]);
+    const valid=inspectRun(root);
+    assert.deepEqual(valid.calls.map(c=>c.call),['consolidate-call-01']);
+    assert.ok(valid.attempts.some(a=>a.path===conPath));
   }
   setCalls([{...callRecord,output:undefined,discarded_sha256:callRecord.output_sha256}]);
   assert.deepEqual(inspectRun(root).calls.map(c=>c.call),['consolidate-call-01']);
@@ -1824,6 +1838,18 @@ test('findings results expose calls and measurements and reject ambiguous commit
   assert.ok(!invalid.attempts.some(a=>a.path===conPath));
   assert.equal(report.stages.filter(s=>s.name==='verify_inputs').length,2);
   assert.ok(!JSON.stringify(report).includes('private input'));
+  put(root,conPath,encode({...doc,
+    manifest:{...doc.manifest,execution_evidence:{path:conPath,complete:true}},
+    capture:{metadata:{provider:'claude',operation:'group',version:'execution-evidence.v1',complete:true,
+      requested_model:model,requested_reasoning:'low'},parts:[],ceiling_discarded_bytes:0},
+    measurements:{task:{TaskARN:'arn:aws:ecs:us-east-1:123456789012:task/cluster/abc'},
+      events:[{...measurements.events[0],time:'2000-01-01T00:00:00Z'}]}}));
+  invalid=inspectRun(root);
+  assert.ok(invalid.gaps.some(g=>g.path===conPath && g.reason==='Review result capture identity invalid'));
+  for(const entries of [invalid.attempts,invalid.calls,invalid.stages,invalid.tasks,invalid.review_measurements]) {
+    assert.ok(!entries.some(entry=>entry.path===conPath));
+  }
+  assert.ok(!JSON.stringify(invalid.latency).includes('2000-01-01'));
   put(root,conPath,encode({...doc,call_log:Buffer.from('tampered').toString('base64')}));
   report=inspectRun(root);
   assert.ok(report.gaps.some(g=>g.path===conPath && g.reason==='Evidence size/hash mismatch'));

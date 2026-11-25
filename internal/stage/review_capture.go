@@ -97,6 +97,8 @@ func MirrorFindingsCall(ctx context.Context, capture *reviewer.StepCapture, cfg 
 		if m.Complete && err != nil {
 			m.Complete, m.Gap = false, "local findings capture could not be verified"
 		}
+		// Retained bytes come from the shared spool, which never received
+		// these fragments. The private mirror only accounts for its losses.
 		capture.AddLocalDiscarded(result.DiscardedBytes, result.StorageDiscardedBytes+discarded)
 		return capture.RecordLocalCall(ctx, cfg, call, m), err
 	}
@@ -119,10 +121,12 @@ func mirrorLocalCapture(ctx context.Context, dir, id string, drainTimeout time.D
 			name := agentoutput.PartName(info.Sequence)
 			body, err := reviewer.ReadLocalCaptureFile(dir, name, agentoutput.MaxPartBytes)
 			size, sum := artifacts.HashBytes(body)
-			if err != nil || size != info.Size || sum != info.SHA256 {
-				return fmt.Errorf("screened local capture part changed before upload")
+			if err == nil && (size != info.Size || sum != info.SHA256) {
+				err = fmt.Errorf("screened local capture part changed before upload")
 			}
-			err = retain(ctx, name, body, info)
+			if err == nil {
+				err = retain(ctx, name, body, info)
+			}
 			if err != nil {
 				// Only screened parts cleared for upload count as storage loss.
 				storageDiscarded = int64(sequence-len(uploaded)) * agentoutput.SealBytes

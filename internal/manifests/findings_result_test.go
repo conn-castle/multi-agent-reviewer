@@ -112,6 +112,114 @@ func requireMemberSizeError(t *testing.T, err error, field string) {
 	}
 }
 
+func findingsCaptureWithSealedPart(t *testing.T, index reviewer.EvidenceIndex) *reviewer.SealedEvidence {
+	t.Helper()
+	identity := agentoutput.Invocation{Local: "localcapture0001"}
+	capture := &reviewer.SealedEvidence{Identity: identity, Metadata: index,
+		Calls: []reviewer.CallCaptureMetadata{{Call: 1, Metadata: index}}}
+	spool := agentoutput.NewSpool(identity, false, func(part agentoutput.SealedPart) {
+		_, info, err := agentoutput.EncodeSealedPart(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		capture.Parts = append(capture.Parts, info)
+	})
+	spool.Add(agentoutput.ScreenedRecord{Call: 1, Stream: "stdout", Data: bytes.Repeat([]byte{'x'}, agentoutput.SealBytes)})
+	spool.Add(agentoutput.ScreenedRecord{Call: 1, Stream: "stdout", Data: []byte("tail")})
+	final, retained, _ := spool.Finish()
+	body, _, err := agentoutput.EncodeSealedPart(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture.FinalPart, capture.RetainedBytes = body, retained
+	return capture
+}
+
+func TestFindingsReadAndCommitLocalCaptureWithMeasuredTask(t *testing.T) {
+	r := successfulConsolidateFixture()
+	m := &r.Manifest
+	const arn = "arn:aws:ecs:us-east-1:123456789012:task/cluster/d7ddc27c4bae42e6811750a7ee205ee1"
+	measurements := telemetry.UnstartedMeasurements()
+	measurements.TaskUnavailable = ""
+	measurements.Task = &telemetry.TaskTiming{Version: "task-timing.v1", TaskARN: arn}
+	capture := findingsCaptureWithSealedPart(t, reviewer.EvidenceIndex{
+		Version: "execution-evidence.v1", Provider: m.Agent, Model: m.Model,
+		Reasoning: m.Reasoning, Operation: string(findings.OpConsolidate), Complete: true,
+	})
+	path := ConsolidateResultPath(m.ConsolidationAttemptID)
+	m.ExecutionEvidence = ResultCaptureReference(capture, path)
+	r.Measurements, r.Capture = measurements, capture
+	_, inputHash := artifacts.HashBytes([]byte("model input"))
+	ref := capture.Calls[0].Reference(path)
+	log, err := findings.EncodeCallLog([]findings.CallRecord{{Agent: m.Agent, Operation: string(findings.OpConsolidate),
+		Sequence: 1, ExecutionEvidence: &ref, Input: "model input", InputSHA256: inputHash}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.CallLog = log
+	size, sum := artifacts.HashBytes(log)
+	m.CallLog = &RetainedObject{Path: findings.CallLogFileName, SizeBytes: size, SHA256: sum}
+
+	// Alpha.52 writes this envelope when the local Docker runner records ECS
+	// telemetry. Use its wire encoder independently of today's validation.
+	oldBody, err := encodeFindingsResult(ConsolidateResultSchema, r.fields(), r.CallLog, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T, body []byte) {
+		t.Helper()
+		got, err := DecodeConsolidateResult(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Capture, capture) || !reflect.DeepEqual(got.Measurements.Task, measurements.Task) ||
+			!bytes.Equal(got.CallLog, log) || !bytes.Equal(got.Output, r.Output) {
+			t.Fatal("result lost its local capture, part inventory, or ECS measurements")
+		}
+	}
+	t.Run("alpha52 reader", func(t *testing.T) { check(t, oldBody) })
+	t.Run("new commit", func(t *testing.T) {
+		body, err := r.EncodeCommit(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, body)
+	})
+}
+
+func TestFindingsCommitUsesDrainedCallReference(t *testing.T) {
+	m := failedConsolidation()
+	path := ConsolidateResultPath(m.ConsolidationAttemptID)
+	index := reviewer.EvidenceIndex{Version: "execution-evidence.v1", Provider: m.Agent, Model: m.Model,
+		Reasoning: m.Reasoning, Operation: string(findings.OpConsolidate), Gap: "sealed capture part storage failed"}
+	incomplete := reviewer.CallCaptureMetadata{Call: 1, Metadata: index}
+	ref := &reviewer.EvidenceReference{Path: path, Complete: true}
+	_, inputHash := artifacts.HashBytes([]byte("model input"))
+	log, err := findings.EncodeCallLog([]findings.CallRecord{{Agent: m.Agent, Operation: string(findings.OpConsolidate),
+		Sequence: 1, ExecutionEvidence: ref, Input: "model input", InputSHA256: inputHash}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, sum := artifacts.HashBytes(log)
+	m.CallLog = &RetainedObject{Path: findings.CallLogFileName, SizeBytes: size, SHA256: sum}
+	r := ConsolidateResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements(), CallLog: log,
+		Capture: &reviewer.SealedEvidence{Identity: agentoutput.Invocation{Local: m.ConsolidationAttemptID},
+			Metadata: index, Parts: []agentoutput.PartInfo{}, Calls: []reviewer.CallCaptureMetadata{incomplete}, StorageDiscardedBytes: 1},
+	}
+	body, err := r.EncodeCommit(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadConsolidateResult(bytes.NewReader(body), func(c findings.CallRecord) error {
+		if c.ExecutionEvidence == nil || *c.ExecutionEvidence != incomplete.Reference(path) {
+			t.Fatalf("stored call reference does not match the drained inventory: %+v", c.ExecutionEvidence)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNormalizeCommitDropsOversizedMeasurements(t *testing.T) {
 	r := NormalizeResult{
 		Manifest: validNormalization(), Measurements: maximumMeasurements("normalize"),
@@ -153,8 +261,8 @@ func TestNormalizeCommitDropsOversizedMeasurements(t *testing.T) {
 	}
 }
 
-func TestConsolidateCommitDropsOversizedCapture(t *testing.T) {
-	r := ConsolidateResult{Manifest: failedConsolidation(), Measurements: maximumMeasurements("consolidate"),
+func successfulConsolidateFixture() ConsolidateResult {
+	r := ConsolidateResult{Manifest: failedConsolidation(), Measurements: telemetry.UnstartedMeasurements(),
 		Instruction: []byte("consolidate findings"), OutputSchema: []byte("{}"), Output: []byte(`{"overall_markdown":"Review","inline_comments":[]}`),
 		Warnings: []byte("[]"),
 	}
@@ -176,6 +284,71 @@ func TestConsolidateCommitDropsOversizedCapture(t *testing.T) {
 	m.ConsolidatedOutput.SizeBytes, m.ConsolidatedOutput.SHA256 = artifacts.HashBytes(r.Output)
 	m.Warnings.SizeBytes, m.Warnings.SHA256 = artifacts.HashBytes(r.Warnings)
 
+	return r
+}
+
+func TestConsolidateCommitKeepsCaptureWhenDrainedReferenceExceedsLogLimit(t *testing.T) {
+	r := successfulConsolidateFixture()
+	m := &r.Manifest
+	path := ConsolidateResultPath(m.ConsolidationAttemptID)
+	index := reviewer.EvidenceIndex{Version: "execution-evidence.v1", Provider: m.Agent, Model: m.Model,
+		Reasoning: m.Reasoning, Operation: string(findings.OpConsolidate), Gap: "sealed capture part storage failed"}
+	capture := findingsCaptureWithSealedPart(t, index)
+	capture.StorageDiscardedBytes = 1
+	r.Capture = capture
+	call := findings.CallRecord{
+		Agent: m.Agent, Operation: string(findings.OpConsolidate), Sequence: 1,
+		ExecutionEvidence: &reviewer.EvidenceReference{Path: path, Complete: true},
+		Input:             "i",
+		InputSHA256:       strings.Repeat("a", 64),
+	}
+	for number := 1; number <= 22; number++ {
+		call.Turns = append(call.Turns, findings.TurnRecord{Number: number, Output: "x"})
+	}
+	calls := []findings.CallRecord{call}
+	small, err := findings.EncodeCallLog(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("x", findings.OutputLimitBytes)
+	for i := range calls[0].Turns {
+		calls[0].Turns[i].Output = payload
+	}
+	payloadGrowth := len(calls[0].Turns) * (len(payload) - 1)
+	calls[0].Input = strings.Repeat("i", findings.CallLogLimitBytes-len(small)-payloadGrowth+len(call.Input))
+	_, calls[0].InputSHA256 = artifacts.HashBytes([]byte(calls[0].Input))
+	r.CallLog, err = findings.EncodeCallLog(calls)
+	if err != nil || len(r.CallLog) != findings.CallLogLimitBytes {
+		t.Fatalf("fixture call log size = %d, want %d (error %v)", len(r.CallLog), findings.CallLogLimitBytes, err)
+	}
+	m.CallLog = &RetainedObject{Path: findings.CallLogFileName}
+	m.CallLog.SizeBytes, m.CallLog.SHA256 = artifacts.HashBytes(r.CallLog)
+	body, err := r.EncodeCommit(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	visited := 0
+	got, err := ReadConsolidateResult(bytes.NewReader(body), func(c findings.CallRecord) error {
+		visited++
+		want := capture.Calls[0].Reference(path)
+		if c.ExecutionEvidence == nil || *c.ExecutionEvidence != want || c.Input != calls[0].Input ||
+			!reflect.DeepEqual(c.Turns, calls[0].Turns) {
+			t.Fatal("the finalized log lost the drained gap or call payloads")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if visited != 1 || !reflect.DeepEqual(got.Capture, capture) || !bytes.Equal(got.Output, r.Output) || got.Manifest.Outcome != "success" {
+		t.Fatal("the commit lost the sealed inventory or the successful output")
+	}
+}
+
+func TestConsolidateCommitDropsOversizedCapture(t *testing.T) {
+	r := successfulConsolidateFixture()
+	r.Measurements = maximumMeasurements("consolidate")
+	m := &r.Manifest
 	metadata := reviewer.EvidenceIndex{Version: "execution-evidence.v1", Provider: m.Agent, Model: m.Model,
 		Reasoning: m.Reasoning, Operation: string(findings.OpConsolidate), Gap: "fixture gap"}
 	call := reviewer.CallCaptureMetadata{Call: 1, Metadata: metadata}

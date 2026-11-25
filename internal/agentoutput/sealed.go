@@ -130,14 +130,13 @@ func (s *Spool) ReadyToSeal(pending int) bool {
 }
 
 // DiscardBuffered releases the not-yet-sealed part after storage stops.
-func (s *Spool) DiscardBuffered() int {
-	n := s.bytes
+func (s *Spool) DiscardBuffered(discard func(ScreenedRecord)) {
 	for _, record := range s.part.Records {
+		discard(record)
 		clear(record.Data)
 	}
 	s.part.Records = nil
 	s.bytes = 0
-	return n
 }
 
 func (s *Spool) DiscardedBytes() int64 { return s.lost }

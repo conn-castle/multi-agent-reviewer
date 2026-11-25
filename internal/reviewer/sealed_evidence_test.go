@@ -278,14 +278,26 @@ func TestSharedSealedStorageFailureDropsOutputAcrossCalls(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		empty := call(3)
+		if err := empty.finish(ProcessResult{}, nil); err != nil {
+			t.Fatal(err)
+		}
 		result := step.Finish(nil)
 		if err := result.Validate(); err != nil {
 			t.Fatal(err)
 		}
-		if len(result.Calls) != 2 || result.Calls[1].Metadata.Complete || result.Calls[1].Metadata.Gap != "sealed capture part storage failed" {
-			t.Fatal("a call that lost bytes to the failed shared spool was marked complete")
+		if len(result.Calls) != 3 {
+			t.Fatalf("expected three calls, got %d", len(result.Calls))
 		}
-		if len(result.Calls) != 2 || result.Metadata.Complete || result.RetainedBytes != 0 ||
+		for _, call := range result.Calls[:2] {
+			if call.Metadata.Complete || call.Metadata.Gap != "sealed capture part storage failed" {
+				t.Fatalf("call %d lost bytes to the failed spool but has gap %q", call.Call, call.Metadata.Gap)
+			}
+		}
+		if !result.Calls[2].Metadata.Complete {
+			t.Fatal("a call with no lost bytes inherited the storage gap")
+		}
+		if result.Metadata.Complete || result.RetainedBytes != 0 ||
 			result.StorageDiscardedBytes != 4*agentoutput.SealBytes+31 || result.DiscardedBytes != 0 || store.calls != 1 {
 			t.Fatalf("shared storage loss: retained=%d discarded=%d gap=%q uploads=%d",
 				result.RetainedBytes, result.StorageDiscardedBytes, result.Metadata.Gap, store.calls)

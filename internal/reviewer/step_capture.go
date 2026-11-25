@@ -3,6 +3,7 @@ package reviewer
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
@@ -34,26 +35,30 @@ func (s *StepCapture) begin(ctx context.Context, cfg EvidenceConfig) *evidenceCa
 }
 
 func (s *StepCapture) recordCall(call int, index EvidenceIndex) EvidenceReference {
-	if index.Complete {
-		sealed := s.capture.sealed
-		sealed.mu.Lock()
-		switch {
-		case sealed.failed:
-			index.Gap = "sealed capture part storage failed"
-		case sealed.spool.DiscardedBytes() > 0:
-			index.Gap = "capture retained byte ceiling exceeded"
-		}
-		sealed.mu.Unlock()
-		if index.Gap != "" {
-			index.Complete = false
-			index.Gaps = append(index.Gaps, EvidenceGap{Reason: index.Gap})
-		}
+	sealed := s.capture.sealed
+	sealed.mu.Lock()
+	switch {
+	case sealed.lostCalls[call]:
+		markCallCaptureGap(&index, sealed.failure)
+	case index.Complete && sealed.spool.DiscardedBytes() > 0:
+		markCallCaptureGap(&index, "capture retained byte ceiling exceeded")
 	}
+	sealed.mu.Unlock()
 	s.calls = append(s.calls, CallCaptureMetadata{Call: call, Metadata: index})
 	if !index.Complete {
 		s.Gap(index.Gap)
 	}
 	return s.calls[len(s.calls)-1].Reference(s.Path)
+}
+
+func markCallCaptureGap(index *EvidenceIndex, reason string) {
+	if index.Complete {
+		index.Complete, index.Gap = false, reason
+	}
+	gap := EvidenceGap{Reason: reason}
+	if !slices.Contains(index.Gaps, gap) {
+		index.Gaps = append(index.Gaps, gap)
+	}
 }
 
 func (c CallCaptureMetadata) Reference(path string) EvidenceReference {
@@ -93,7 +98,15 @@ func (s *StepCapture) Finish(err error) *SealedEvidence {
 	}
 	c := s.capture
 	_ = c.finish(ProcessResult{}, err)
-	result := &c.sealed.result
+	sealed := c.sealed
+	result := &sealed.result
+	// Uploads can still fail after a call's streams have finished.
+	for i := range s.calls {
+		call := &s.calls[i]
+		if sealed.lostCalls[call.Call] {
+			markCallCaptureGap(&call.Metadata, sealed.failure)
+		}
+	}
 	result.Calls = s.calls
 	if len(s.calls) != 0 {
 		last := s.calls[len(s.calls)-1].Metadata

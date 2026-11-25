@@ -36,12 +36,15 @@ func TestCallLogCompactsArtifactsOnlyWithCompleteEvidence(t *testing.T) {
 	}
 	record.ExecutionEvidence = &reviewer.EvidenceReference{Path: "consolidate/abcdefghijklmnop/result.json.gz", Complete: true}
 	unpinned := PipelineResult{}
-	if err := appendCall(&unpinned, record); err == nil {
-		t.Fatal("aggregate history limit not reported")
+	if err := appendCall(&unpinned, record); err == nil || !strings.Contains(err.Error(), "Turn payloads were dropped") {
+		t.Fatalf("unconfirmed retention was not reported: %v", err)
 	}
+	// A later change to the capture must not rewrite the compaction decision.
+	record.ExecutionEvidence.SHA256 = strings.Repeat("b", 64)
 	if len(unpinned.Log) != 1 || len(unpinned.Log[0].Turns) != len(record.Turns) ||
-		unpinned.Log[0].ValidationFailure == "" || unpinned.Log[0].ExecutionEvidence != record.ExecutionEvidence {
-		t.Fatal("compaction lost the call and its provisional capture reference")
+		!strings.Contains(unpinned.Log[0].ValidationFailure, "without a pinned capture") ||
+		unpinned.Log[0].ExecutionEvidence.SHA256 != "" {
+		t.Fatal("compaction lost the call or its evidence at the time of the drop")
 	}
 	for _, turn := range unpinned.Log[0].Turns {
 		if turn.Artifact != "" || turn.ArtifactInEvidence || turn.ArtifactSHA256 != "retained-hash" {

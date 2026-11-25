@@ -593,17 +593,6 @@ export function inspectRun(directory) {
     if(Boolean(result.capture)!==Boolean(m.execution_evidence)) throw Error('Review result capture identity invalid');
     const measurements=result.measurements;
     if(!measurements || !Array.isArray(measurements.events) || measurements.events.length>2048) throw Error('Review result measurements invalid');
-    const resources=measurements.resources ?? {}, processSummary=measurements.process ?? {};
-    report.review_measurements.push({path,
-      task_unavailable:identity(measurements.task_unavailable),
-      omitted_events:number(measurements.omitted_events),
-      resources:{samples:number(resources.samples),cpu_samples:number(resources.cpu_samples),sample_errors:number(resources.sample_errors),
-        peak_memory_bytes:number(resources.peak_memory_bytes),aggregate_cpu_nanoseconds:number(resources.aggregate_cpu_nanoseconds),
-        sampled_seconds:number(resources.sampled_seconds),unavailable:identity(resources.unavailable),cpu_unavailable:identity(resources.cpu_unavailable)},
-      process:{scope:identity(processSummary.scope),samples:number(processSummary.samples),peak_memory_bytes:number(processSummary.peak_memory_bytes),
-        cpu_microseconds:number(processSummary.cpu_microseconds),unavailable:identity(processSummary.unavailable)}});
-    if(measurements.task) report.tasks.push(taskTiming(path,measurements.task));
-    for(const event of measurements.events) report.stages.push(stageTiming(path,event));
     if(result.capture) {
       const c=result.capture, ref=m.execution_evidence, metadata=c.metadata;
       if(!metadata || metadata.version!=='execution-evidence.v1' || metadata.provider!==agent || metadata.operation!==operation ||
@@ -611,6 +600,11 @@ export function inspectRun(directory) {
         ref.complete!==metadata.complete || ref.complete!==(ref.gap===undefined || ref.gap==='') ||
         ref.size_bytes!==undefined || ref.sha256!==undefined || (ref.gap ?? '')!==(metadata.gap ?? '') || !Array.isArray(c.parts) ||
         c.parts.length>32 || !Number.isSafeInteger(c.ceiling_discarded_bytes) || c.ceiling_discarded_bytes<0) throw Error('Review result capture identity invalid');
+    }
+    const task=measurements.task ? taskTiming(path,measurements.task) : undefined;
+    const stages=measurements.events.map(event=>stageTiming(path,event));
+    if(result.capture) {
+      const c=result.capture, metadata=c.metadata;
       const partDir=dirname(path)+'/output/';
       let partMissingOrInvalid=false;
       const capture=reportCapture(path,metadata,function* () {
@@ -666,6 +660,17 @@ export function inspectRun(directory) {
       capture.ceiling_discarded_bytes=c.ceiling_discarded_bytes;
       if(c.storage_discarded_bytes!==undefined) capture.storage_discarded_bytes=number(c.storage_discarded_bytes);
     }
+    const resources=measurements.resources ?? {}, processSummary=measurements.process ?? {};
+    report.review_measurements.push({path,
+      task_unavailable:identity(measurements.task_unavailable),
+      omitted_events:number(measurements.omitted_events),
+      resources:{samples:number(resources.samples),cpu_samples:number(resources.cpu_samples),sample_errors:number(resources.sample_errors),
+        peak_memory_bytes:number(resources.peak_memory_bytes),aggregate_cpu_nanoseconds:number(resources.aggregate_cpu_nanoseconds),
+        sampled_seconds:number(resources.sampled_seconds),unavailable:identity(resources.unavailable),cpu_unavailable:identity(resources.cpu_unavailable)},
+      process:{scope:identity(processSummary.scope),samples:number(processSummary.samples),peak_memory_bytes:number(processSummary.peak_memory_bytes),
+        cpu_microseconds:number(processSummary.cpu_microseconds),unavailable:identity(processSummary.unavailable)}});
+    if(task) report.tasks.push(task);
+    report.stages.push(...stages);
   }
   const sealedFiles=[], inventoriedSealed=new Set();
   const descriptions=[];
@@ -710,10 +715,14 @@ export function inspectRun(directory) {
     const calls=embedded.call_log ? JSON.parse(embedded.call_log) : [];
     if(!Array.isArray(calls)) throw Error('Findings result call log is invalid');
     for(const [i,c] of calls.entries()) {
-      const output=c.output ?? '', discarded=c.discarded_sha256 ?? '';
-      if(typeof c.input!=='string' || c.input==='' || digest(c.input)!==c.input_sha256 ||
-        typeof output!=='string' || output!=='' && digest(output)!==c.output_sha256 ||
-        discarded!=='' && (!sha256Digest(discarded) || output!=='' || discarded!==c.output_sha256)) {
+      const input=c.input, output=c.output ?? '', discarded=c.discarded_sha256 ?? '', outputSHA=c.output_sha256 ?? '';
+      // Archived input text may contain replacements from Go's JSON encoder.
+      // With a replacement character, only the digest shape is verifiable.
+      if(!sha256Digest(c.input_sha256) ||
+        input!==undefined && (typeof input!=='string' || !input.includes('\uFFFD') && digest(input)!==c.input_sha256) ||
+        typeof output!=='string' || output!=='' && digest(output)!==outputSHA ||
+        discarded!=='' && (!sha256Digest(discarded) || output!=='' || discarded!==outputSHA) ||
+        output==='' && discarded==='' && outputSHA!=='') {
         throw Error('Embedded call input or output identity is invalid');
       }
       if(c.sequence!==i+1 || c.agent!==m.agent || c.operation!==(normalization?'extract':'group') ||
@@ -721,8 +730,8 @@ export function inspectRun(directory) {
         throw Error('Findings result call provenance is invalid');
       }
     }
-    if(embedded.warnings) fidelityWarnings(null,m,path,embedded.warnings);
     checkSealedResult(result,path,m.agent,normalization?'extract':'group');
+    if(embedded.warnings) fidelityWarnings(null,m,path,embedded.warnings);
     if(calls.some(c=>!c.execution_evidence)) {
       report.gaps.push({path,reason:(normalization?'extraction':'normalization')+' call evidence missing'});
     }

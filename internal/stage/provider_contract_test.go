@@ -463,7 +463,10 @@ func TestLoadReviewResultRejectsCorruptionOversizeAndAmbiguousLayout(t *testing.
 	}
 	var zipped bytes.Buffer
 	writer := gzip.NewWriter(&zipped)
-	if _, err := writer.Write(bytes.Repeat([]byte(" "), manifests.MaxExpandedReviewResultBytes+1)); err != nil {
+	// A long string value keeps decoding linear; leading whitespace makes
+	// encoding/json rescan its buffer on every refill.
+	oversize := append([]byte(`{"schema_version":"`), bytes.Repeat([]byte("a"), manifests.MaxExpandedReviewResultBytes)...)
+	if _, err := writer.Write(oversize); err != nil {
 		t.Fatal(err)
 	}
 	if err := writer.Close(); err != nil {

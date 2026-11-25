@@ -21,13 +21,14 @@ import (
 
 func TestMirrorReviewCaptureScreensSplitRecords(t *testing.T) {
 	for _, tc := range []struct {
-		name, record, prefix                           string
-		fullTail, unsafe, missingPrefix, uploadFailure bool
+		name, record, prefix                                        string
+		fullTail, unsafe, missingPrefix, uploadFailure, changedTail bool
 	}{
 		{name: "redaction across full and final parts", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`},
 		{name: "redaction across two full parts", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`, fullTail: true},
 		{name: "missing leading part preserves later records", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`, missingPrefix: true},
 		{name: "failed upload counts as storage loss", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`, fullTail: true, uploadFailure: true},
+		{name: "screened continuation disappears before upload", record: `{"access_token":"[REDACTED]"}`, prefix: `{"access_token":"[RED`, fullTail: true, changedTail: true},
 		{name: "unredacted credential across parts", record: `{"access_token":"synthetic-unsafe"}`, prefix: `{"access_to`, unsafe: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,6 +82,23 @@ func TestMirrorReviewCaptureScreensSplitRecords(t *testing.T) {
 				if err := os.Remove(filepath.Join(dir, agentoutput.PartName(1))); err != nil {
 					t.Fatal(err)
 				}
+			}
+
+			if tc.changedTail {
+				finish := mirrorLocalCapture(t.Context(), dir, identity.Local, reviewer.SealedCaptureDrainTimeout,
+					func(_ context.Context, _ string, _ []byte, info agentoutput.PartInfo) error {
+						if info.Sequence == 1 {
+							return os.Remove(filepath.Join(dir, agentoutput.PartName(2)))
+						}
+						return nil
+					})
+				mirrored, err := finish()
+				if err == nil || mirrored.Metadata.Complete || mirrored.RetainedBytes != agentoutput.SealBytes ||
+					mirrored.StorageDiscardedBytes != agentoutput.SealBytes ||
+					mirrored.RetainedBytes+mirrored.StorageDiscardedBytes != retained {
+					t.Fatalf("screened continuation accounting: retained=%d discarded=%d, err=%v", mirrored.RetainedBytes, mirrored.StorageDiscardedBytes, err)
+				}
+				return
 			}
 
 			var sink artifacts.Store = store
@@ -298,6 +316,32 @@ func TestMirrorFindingsCallResealsVerifiedLocalContinuations(t *testing.T) {
 		len(final.Records) != 2 || final.Records[1].Call != 2 || final.Records[1].Continued || final.Records[1].Continues ||
 		!bytes.Equal(final.Records[1].Data, split) {
 		t.Fatal("re-sealing changed the calls or the record split on the private boundary")
+	}
+
+	// A verified logical record can span multiple seals. The shared spool
+	// should split it at its own boundaries and preserve all of its bytes.
+	large := bytes.Repeat([]byte{'c'}, 2*agentoutput.SealBytes+19)
+	capture = &reviewer.StepCapture{Identity: identity, Path: capture.Path}
+	store = newMemStore()
+	cfg.Store = store
+	ref, err := MirrorFindingsCall(t.Context(), capture, cfg, writeCall(prior, large), 1)()
+	result = capture.Finish(nil)
+	if err != nil || !ref.Complete || result.Validate() != nil || !result.Metadata.Complete ||
+		result.RetainedBytes != int64(len(prior)+len(large)) || len(result.Parts) != 2 {
+		t.Fatalf("large record was not retained: retained=%d parts=%d gap=%q err=%v", result.RetainedBytes, len(result.Parts), result.Metadata.Gap, err)
+	}
+	var reassembled []byte
+	for _, body := range [][]byte{store.objects[prefix+"/"+agentoutput.PartName(1)], store.objects[prefix+"/"+agentoutput.PartName(2)], result.FinalPart} {
+		part, _, err := agentoutput.DecodeSealedPart(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, record := range part.Records {
+			reassembled = append(reassembled, record.Data...)
+		}
+	}
+	if !bytes.Equal(reassembled, append(prior, large...)) {
+		t.Fatal("re-sealing changed the bytes of a record spanning three parts")
 	}
 }
 

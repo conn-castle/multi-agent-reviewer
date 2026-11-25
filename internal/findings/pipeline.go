@@ -263,24 +263,36 @@ func appendCall(result *PipelineResult, record CallRecord) error {
 	if err != nil {
 		// Preserve the call, turn metadata and hashes when payloads exhaust
 		// the log budget. Only a pinned capture can attest payload retention.
-		if ref := record.ExecutionEvidence; ref != nil && ref.Complete && len(record.Turns) > 0 {
-			pinned := ref.SHA256 != ""
+		if ref := record.ExecutionEvidence; ref != nil && len(record.Turns) > 0 {
+			pinned := ref.Complete && ref.SHA256 != ""
+			snapshot := *ref
+			record.ExecutionEvidence = &snapshot
 			record.Turns = append([]TurnRecord(nil), record.Turns...)
+			dropped := false
 			for i := range record.Turns {
-				if record.Turns[i].Artifact != "" {
-					record.Turns[i].Artifact = ""
-					record.Turns[i].ArtifactInEvidence = pinned
+				turn := &record.Turns[i]
+				if turn.Artifact != "" {
+					turn.Artifact = ""
+					turn.ArtifactInEvidence = pinned
+					dropped = true
 				}
-				if record.Turns[i].Output != "" {
-					record.Turns[i].Output = ""
-					record.Turns[i].OutputInEvidence = pinned
+				if turn.Output != "" {
+					turn.Output = ""
+					turn.OutputInEvidence = pinned
+					dropped = true
 				}
 			}
-			record.ValidationFailure = reviewer.FailureMessage(err)
+			compactFailure := err
+			if dropped && !pinned {
+				compactFailure = classified(reviewer.InvalidOutput, "output",
+					"findings call log exceeds the size limit. Turn payloads were dropped from the call log without a pinned capture")
+			}
+			record.ValidationFailure = reviewer.FailureMessage(compactFailure)
 			record.Classification = string(reviewer.InvalidOutput)
 			next[len(next)-1] = record
 			if compact, compactErr := encodeCallLog(next); compactErr == nil {
 				result.Log, result.LogBytes = next, compact
+				return compactFailure
 			}
 		}
 		return err

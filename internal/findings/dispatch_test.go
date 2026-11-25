@@ -210,6 +210,26 @@ func TestDispatchCaptureIsIncompleteWithoutStopProof(t *testing.T) {
 	t.Fatal("available output was lost when stop proof failed")
 }
 
+func TestDispatchCaptureIsIncompleteWhenLaunchCannotBeRecovered(t *testing.T) {
+	cfg, req := correctionFixture(t, agentRunnerFunc(func(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		if spec.Args[1] == "start" {
+			return reviewer.ProcessResult{}, errors.New("dispatch start response lost")
+		}
+		t.Fatalf("unexpected dispatch command: %v", spec.Args)
+		return reviewer.ProcessResult{}, nil
+	}))
+	step := &reviewer.StepCapture{Identity: agentoutput.Invocation{Local: "localcapture0001"}, Path: "consolidate/abcdefghijklmnop/result.json.gz"}
+	ref := &reviewer.EvidenceReference{}
+	cfg.Evidence = &reviewer.EvidenceConfig{Directory: t.TempDir(), Provider: req.Agent, Model: req.Model, Reasoning: req.Reasoning,
+		Operation: string(req.Operation), Sealed: &reviewer.SealedCaptureConfig{Step: step, Call: 1}, Result: ref}
+	runErr := NewDispatch(cfg).Run(t.Context(), req)
+	capture := step.Finish(runErr)
+	const gap = "Agent Layer launch could not be identified and termination was unconfirmed"
+	if runErr == nil || ref.Complete || ref.Gap != gap || capture == nil || capture.Metadata.Complete || capture.Metadata.Gap != gap {
+		t.Fatalf("unrecovered launch did not record its evidence gap: ref=%+v, run error=%v", ref, runErr)
+	}
+}
+
 func TestDispatchRecoveryInspectionFailureStillCancelsExactWorker(t *testing.T) {
 	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
 		return submitConsolidationFixture(t, spec, validSelection), handle
