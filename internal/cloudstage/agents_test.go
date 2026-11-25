@@ -37,7 +37,7 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 				if out.Status != "normalize_failed" || out.RunID != fixtureRunID || out.Message == "" || out.Message != failure.Message {
 					t.Fatalf("failure outcome lost diagnosis: %+v", out)
 				}
-				completion := onlyRecord(t, records(), "normalization_completion")
+				completion := onlyRecord(t, records(), "consolidate_completion")
 				if completion["committed"] != false || completion["diagnostic"] != tc.diagnostic || completion["normalization_attempt_id"] != fixtureNorm {
 					t.Fatalf("uncommitted diagnosis not logged: %v", completion)
 				}
@@ -45,21 +45,10 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 				if failed["message"] != out.Message || failed["run_id"] != fixtureRunID {
 					t.Fatalf("returned diagnosis differs from failure log: %v", failed)
 				}
-				retained := false
-				for key, body := range store.objects {
-					if !strings.Contains(key, "/normalization/"+fixtureNorm+"/timing/") {
-						continue
+				for key := range store.objects {
+					if strings.Contains(key, "/consolidate/") || strings.Contains(key, "/normalization/") {
+						t.Fatalf("unverified selection wrote a Consolidate artifact: %s", key)
 					}
-					var event struct{ Name, Phase, Outcome string }
-					if json.Unmarshal(body, &event) == nil && event.Name == tc.phase && event.Phase == "completed" && event.Outcome == "failed" {
-						retained = true
-					}
-				}
-				if !retained {
-					t.Fatal("early manifest failure has no retained timing diagnostic")
-				}
-				if _, written := store.objects["runs/"+fixtureRunID+"/normalization/"+fixtureNorm+"/manifest.json"]; written {
-					t.Fatal("unverified selection produced a normalization manifest")
 				}
 			})
 		}
@@ -69,7 +58,7 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 type consolidationManifestFailureStore struct{ *memStore }
 
 func (s consolidationManifestFailureStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
-	if strings.Contains(key, "/normalization/") && strings.HasSuffix(key, "/manifest.json") {
+	if strings.Contains(key, "/consolidate/") && strings.HasSuffix(key, "/result.json.gz") {
 		return errors.New("normalization manifest upload unavailable")
 	}
 	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)

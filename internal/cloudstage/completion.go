@@ -70,7 +70,8 @@ func (c Completion) Result(ctx context.Context, store artifacts.Store) (string, 
 		if err != nil {
 			return "", err
 		}
-		if err := publish.VerifyArtifacts(ctx, f, store); err != nil {
+		err = publish.VerifyArtifacts(ctx, f, store)
+		if err != nil {
 			return "", err
 		}
 		refs = append(refs, f.RunManifest)

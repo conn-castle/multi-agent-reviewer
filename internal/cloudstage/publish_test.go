@@ -690,7 +690,7 @@ func TestPublicationManifestFailuresAreAuthored(t *testing.T) {
 			t.Fatal("minted a token for an unverified normalization")
 			return "", nil
 		}}, store, "mar-dev-bucket", run, req)
-		if got := withFailureDetail(Outcome{}, err).Message; got != "consolidation completion manifest could not be re-verified" {
+		if got := withFailureDetail(Outcome{}, err).Message; got != "consolidation completion manifest is invalid" {
 			t.Fatalf("message=%q err=%v", got, err)
 		}
 	})

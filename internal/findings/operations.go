@@ -75,6 +75,17 @@ const (
 	SideRight           Side  = "RIGHT"
 )
 
+func (op Operation) phase() string {
+	switch op {
+	case OpNormalize:
+		return "normalize"
+	case OpConsolidate:
+		return "consolidate"
+	default:
+		return "request"
+	}
+}
+
 // Event is the consolidated GitHub review event.
 type Event string
 
@@ -98,6 +109,7 @@ type InlineComment struct {
 
 // Request is the provider-neutral request for a Normalize or Consolidate call.
 type Request struct {
+	Sequence   int
 	Evidence   *reviewer.EvidenceReference
 	Agent      string
 	InputPath  string
@@ -126,7 +138,7 @@ func InstructionFor(op Operation) (string, string, error) {
 	case OpConsolidate:
 		return consolidationInstruction, ConsolidationInstructionVersion, nil
 	default:
-		return "", "", classified(reviewer.InvalidRequest, "request", "synthesis operation is invalid")
+		return "", "", classified(reviewer.InvalidRequest, "request", "findings operation is invalid")
 	}
 }
 
@@ -138,7 +150,7 @@ func SchemaFileFor(op Operation) (string, string, error) {
 	case OpConsolidate:
 		return ConsolidationSchemaVersion + ".schema.json", ConsolidationSchemaVersion, nil
 	default:
-		return "", "", classified(reviewer.InvalidRequest, "request", "synthesis operation is invalid")
+		return "", "", classified(reviewer.InvalidRequest, "request", "findings operation is invalid")
 	}
 }
 
@@ -173,6 +185,6 @@ func schemaBytesFor(op Operation) ([]byte, error) {
 	case OpConsolidate:
 		return []byte(consolidationSchema), nil
 	default:
-		return nil, classified(reviewer.InvalidRequest, "request", "synthesis operation is invalid")
+		return nil, classified(reviewer.InvalidRequest, "request", "findings operation is invalid")
 	}
 }

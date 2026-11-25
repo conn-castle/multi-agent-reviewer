@@ -81,10 +81,11 @@ func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) 
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" {
 		t.Fatal(out, err)
 	}
-	var normalized manifests.ConsolidationAttempt
-	if err = json.Unmarshal(store.objects["runs/"+run+"/normalization/"+norm+"/manifest.json"], &normalized); err != nil {
+	commit, err := manifests.DecodeConsolidateResult(store.objects["runs/"+run+"/"+manifests.ConsolidateResultPath(norm)])
+	if err != nil {
 		t.Fatal(err)
 	}
+	normalized := commit.Manifest
 	if normalized.Model != "synthesis-model" || normalized.Reasoning != "medium" {
 		t.Fatal(normalized)
 	}

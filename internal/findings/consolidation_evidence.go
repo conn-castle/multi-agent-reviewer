@@ -13,7 +13,7 @@ type GroupSource struct{ ID, Source, Comment string }
 
 func DecodeConsolidationEvidence(input, output []byte) (ConsolidationEvidence, error) {
 	if len(input) > ModelInputLimitBytes || len(output) > OutputLimitBytes {
-		return ConsolidationEvidence{}, classified(reviewer.InvalidOutput, "evidence", "grouping evidence exceeds its limit")
+		return ConsolidationEvidence{}, classified(reviewer.InvalidOutput, "evidence", "Consolidate evidence exceeds its limit")
 	}
 	var in consolidationInput
 	if err := strictFindingJSON(input, &in); err != nil {
@@ -23,7 +23,7 @@ func DecodeConsolidationEvidence(input, output []byte) (ConsolidationEvidence, e
 	sources := map[string]GroupSource{}
 	for i, f := range in.Findings {
 		if f.Source == "" || f.Comment == "" || reviewer.ContainsCredential([]byte(f.Source)) || reviewer.ContainsCredential([]byte(f.Comment)) {
-			return ConsolidationEvidence{}, classified(reviewer.InvalidOutput, "evidence", "grouping source is missing or unsafe")
+			return ConsolidationEvidence{}, classified(reviewer.InvalidOutput, "evidence", "Consolidate source is missing or unsafe")
 		}
 		ids[i] = f.ID
 		sources[f.ID] = GroupSource{f.ID, f.Source, f.Comment}

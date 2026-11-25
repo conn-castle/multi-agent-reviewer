@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
@@ -50,7 +51,9 @@ func (q qualificationFindingsAgent) Run(ctx context.Context, req findings.Reques
 	err := qualificationCall(req)
 	cfg := reviewer.Config{}
 	evidence := q.evidence
-	evidence.Prefix += "/" + string(req.Operation)
+	sealed := *evidence.Sealed
+	sealed.Call = req.Sequence
+	evidence.Sealed = &sealed
 	evidence.Operation, evidence.Model, evidence.Reasoning, evidence.Result = string(req.Operation), req.Model, req.Reasoning, req.Evidence
 	if configErr := cfg.ConfigureEvidence(evidence); configErr != nil {
 		return reviewer.WithSecondary(err, configErr)
@@ -334,6 +337,18 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stepEvidence := func(path string) (qualificationFindingsAgent, *reviewer.StepCapture) {
+		id, err := artifacts.NewID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		capture := &reviewer.StepCapture{Path: path, Identity: agentoutput.Invocation{Local: id}}
+		key, err := artifacts.RunKey(runID, reviewer.StepCapturePath(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return qualificationFindingsAgent{evidence: reviewer.EvidenceConfig{Store: store, Bucket: bucket, Prefix: key, Provider: reviewer.Codex, Sealed: &reviewer.SealedCaptureConfig{Step: capture}}}, capture
+	}
 	started := time.Date(2026, 9, 12, 3, 48, 0, 0, time.UTC)
 	now := func() time.Time { return started.Add(time.Minute) }
 	for _, item := range selected {
@@ -345,16 +360,16 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prefix, _ := artifacts.NormalizationPrefix(runID, id.ReviewerKey(), normID)
-		n := qualificationFindingsAgent{evidence: reviewer.EvidenceConfig{Store: store, Bucket: bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex}}
+		n, capture := stepEvidence(manifests.NormalizeResultPath(id.ReviewerKey(), normID))
 		result, runErr := findings.RunNormalize(ctx, n, findings.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir(), Schemas: schemas}, work.Source)
-		committed := stage.CommitNormalization(ctx, stage.NormalizationCommit{Store: store, Now: now, Work: work, Started: started, Result: result, RunErr: runErr})
+		committed := stage.CommitNormalization(ctx, stage.NormalizationCommit{Store: store, Now: now, Work: work, Started: started, Result: result, Capture: capture.Finish(runErr), RunErr: runErr})
 		if committed.Err != nil || committed.Status != manifests.NormalizationRecorded {
 			t.Fatalf("real Normalize commit failed: %+v", committed)
 		}
 	}
-	consolidation := qualificationFindingsAgent{evidence: reviewer.EvidenceConfig{Store: store, Bucket: bucket, Prefix: artifacts.RunPrefix(runID) + "/normalization/" + normID + "/evidence", Provider: reviewer.Codex}}
-	committed := stage.ExecuteConsolidate(ctx, stage.ConsolidateRequest{Store: store, Now: now, Bucket: bucket, RunID: runID, ConsolidationAttemptID: normID, Providers: selected, Schemas: schemas, FindingsAgent: consolidation, WorkDir: t.TempDir()})
+	normPath := manifests.ConsolidateResultPath(normID)
+	consolidation, capture := stepEvidence(normPath)
+	committed := stage.ExecuteConsolidate(ctx, stage.ConsolidateRequest{Store: store, Now: now, Bucket: bucket, RunID: runID, ConsolidationAttemptID: normID, Providers: selected, Schemas: schemas, FindingsAgent: consolidation, Capture: capture, WorkDir: t.TempDir()})
 	if committed.Err != nil || committed.Manifest.Outcome != "success" {
 		t.Fatalf("real Consolidate commit failed: %+v", committed)
 	}
@@ -367,8 +382,11 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 		refs = append(refs, ProviderAttemptRef{ReviewerID: item.ReviewerID, Provider: item.Provider,
 			Attempt: manifests.ObjectIdentity{Path: attempt.ManifestPath, SizeBytes: attempt.ManifestSize, SHA256: attempt.ManifestSHA256}})
 	}
-	normPath := manifests.ConsolidationAttemptPath(normID)
 	req := Request{Bucket: bucket, RunID: runID, RunManifest: manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: runSize, SHA256: runSHA}, ProviderAttempts: refs, ConsolidationAttempt: &manifests.ObjectIdentity{Path: normPath, SizeBytes: committed.ManifestSize, SHA256: committed.ManifestSHA256}}
+	manifestOnly, identity, err := stage.LoadConsolidateManifest(ctx, store, bucket, runID, normID)
+	if err != nil || identity != *req.ConsolidationAttempt || manifestOnly.Manifest.Outcome != "success" || manifestOnly.CallLog != nil {
+		t.Fatalf("streamed result manifest: identity=%+v error=%v", identity, err)
+	}
 	pub := &partialPublisher{}
 	first, err := Run(ctx, req, Deps{Store: store, DB: db, Publisher: pub})
 	if err != nil {

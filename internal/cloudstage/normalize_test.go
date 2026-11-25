@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -84,7 +85,7 @@ func fixtureRun(t *testing.T, providers ...string) (*memStore, []ProviderWork) {
 	return store, selected
 }
 
-func runStage(t *testing.T, stage func(context.Context, []byte, Host) (Outcome, error), store *memStore, req any) (Outcome, error) {
+func runStage(t *testing.T, stage func(context.Context, []byte, Host) (Outcome, error), store artifacts.Store, req any) (Outcome, error) {
 	t.Helper()
 	raw, err := json.Marshal(req)
 	if err != nil {
@@ -107,20 +108,25 @@ func normalizeRequest(p ProviderWork) NormalizeRequest {
 
 func normalizationManifest(t *testing.T, store *memStore, key string) (manifests.NormalizationAttempt, bool) {
 	t.Helper()
-	raw, ok := store.objects["runs/"+fixtureRunID+"/"+manifests.NormalizationAttemptPath(key, fixtureNorm)]
+	raw, ok := store.objects["runs/"+fixtureRunID+"/"+manifests.NormalizeResultPath(key, fixtureNorm)]
 	if !ok {
 		return manifests.NormalizationAttempt{Agent: "codex"}, false
 	}
-	m, err := manifests.DecodeNormalizationAttempt(raw)
+	result, err := manifests.DecodeNormalizeResult(raw)
 	if err != nil {
 		t.Fatalf("Normalize manifest is invalid: %v", err)
 	}
-	return m, true
+	return result.Manifest, true
 }
 
 func consolidationManifest(t *testing.T, store *memStore) manifests.ConsolidationAttempt {
 	t.Helper()
-	m, err := manifests.DecodeConsolidationAttempt(store.objects["runs/"+fixtureRunID+"/"+manifests.ConsolidationAttemptPath(fixtureNorm)])
+	return storedConsolidate(t, store).Manifest
+}
+
+func storedConsolidate(t *testing.T, store *memStore) manifests.ConsolidateResult {
+	t.Helper()
+	m, err := manifests.DecodeConsolidateResult(store.objects["runs/"+fixtureRunID+"/"+manifests.ConsolidateResultPath(fixtureNorm)])
 	if err != nil {
 		t.Fatalf("normalization manifest is invalid: %v", err)
 	}
@@ -159,7 +165,7 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 		t.Fatalf("normalize: %+v %v", out, err)
 	}
 	for _, record := range records() {
-		if record["msg"] == "normalization_completion" || record["msg"] == "stage_timing" {
+		if record["msg"] == "consolidate_completion" || record["msg"] == "stage_timing" {
 			t.Fatalf("healthy Consolidate summary: %v", record)
 		}
 	}
@@ -172,7 +178,7 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 			t.Fatalf("Consolidate did not link Normalize for %s", p.ReviewerKey())
 		}
 	}
-	published, err := findings.Revalidate(store.objects["runs/"+fixtureRunID+"/normalization/"+fixtureNorm+"/"+norm.ConsolidatedOutput.Path])
+	published, err := findings.Revalidate(storedConsolidate(t, store).Output)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +233,7 @@ func TestNormalizeSkipsFailedNativeWithoutWriting(t *testing.T) {
 		t.Fatal("skipped Normalize wrote a manifest")
 	}
 	lines := records()
-	record := onlyRecord(t, lines, "extraction_completion")
+	record := onlyRecord(t, lines, "normalize_completion")
 	for key, want := range map[string]any{"level": "INFO", "run_id": fixtureRunID, "reviewer_id": providers[0].ReviewerID,
 		"provider": providers[0].Provider, "provider_attempt_id": providers[0].ProviderAttemptID, "normalization_attempt_id": fixtureNorm,
 		"status": "skipped", "skip_reason": string(manifests.NormalizationSkippedNativeFailure)} {
@@ -254,8 +260,7 @@ func TestNormalizeSkipsFailedNativeWithoutWriting(t *testing.T) {
 	if err != nil || out.Classification != string(reviewer.Success) {
 		t.Fatalf("normalize: %+v %v", out, err)
 	}
-	norm := consolidationManifest(t, store)
-	published, err := findings.Revalidate(store.objects["runs/"+fixtureRunID+"/normalization/"+fixtureNorm+"/"+norm.ConsolidatedOutput.Path])
+	published, err := findings.Revalidate(storedConsolidate(t, store).Output)
 	if err != nil || !strings.Contains(published.OverallMarkdown, "1 of 2 reviewers completed") || !strings.Contains(published.OverallMarkdown, "unavailable") {
 		t.Fatalf("published=%+v err=%v", published, err)
 	}
@@ -280,8 +285,8 @@ func TestConsolidateFailsWhenSuccessfulNativeLacksNormalization(t *testing.T) {
 	}
 	// A committed FAILED aggregate outside the model call is an ERROR
 	// completion that names the normalization problem.
-	record := onlyRecord(t, records(), "normalization_completion")
-	for key, want := range map[string]any{"level": "ERROR", "run_id": fixtureRunID, "normalization_attempt_id": fixtureNorm, "committed": true, "outcome": "failed", "classification": norm.Classification, "phase": "extraction", "provider_count": float64(2)} {
+	record := onlyRecord(t, records(), "consolidate_completion")
+	for key, want := range map[string]any{"level": "ERROR", "run_id": fixtureRunID, "normalization_attempt_id": fixtureNorm, "committed": true, "outcome": "failed", "classification": norm.Classification, "phase": "normalize", "provider_count": float64(2)} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 		}
@@ -369,6 +374,9 @@ func TestCanceledNormalizationCommitsFailureAndNamesEndingDeadline(t *testing.T)
 	}
 	if !strings.Contains(logs.String(), `"msg":"stage_deadline_ended_work"`) || !strings.Contains(logs.String(), `"deadline":"task_canceled"`) {
 		t.Fatalf("ending deadline was not logged: %s", logs.String())
+	}
+	if !strings.Contains(logs.String(), `"evidence_status":"not_started"`) {
+		t.Fatalf("Normalize completion missing the capture status string: %s", logs.String())
 	}
 }
 
@@ -538,13 +546,13 @@ func measureConsolidationDeadline(t *testing.T, lifetime time.Duration, overrun 
 			overrun && !strings.Contains(logs.String(), `"deadline":"execution_deadline"`) {
 			t.Fatalf("deadline did not end Consolidate: %+v, %v\n%s", out, err, logs)
 		}
-		if got := strings.Contains(logs.String(), `"reason":"diagnostic_budget_exhausted"`); got != overrun {
-			t.Fatalf("unexpected diagnostic cutoff state for overrun=%t: %s", overrun, logs)
+		if strings.Contains(logs.String(), `"msg":"stage_timing_storage_failed"`) {
+			t.Fatalf("Consolidate still writes standalone timing objects: %s", logs)
 		}
 		// cmd/reviewer's Consolidate deadline budget case writes the overrun outcome.
 		want := Outcome{RunID: fixtureRunID, Stage: "normalize", Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "native work deadline exceeded"}
 		if overrun {
-			want.Phase, want.Message, want.DiagnosticsIncomplete = "", "stage deadline exceeded", true
+			want.Phase, want.Message = "", "stage deadline exceeded"
 		}
 		if out != want || err != nil {
 			t.Fatalf("deadline outcome = %+v, %v, want %+v", out, err, want)

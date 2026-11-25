@@ -78,7 +78,7 @@ func heartbeatRecord(t *testing.T, raw []byte, component string, sequence int, p
 	logctxtest.RequireCommon(t, lines, component)
 	r := lines[0]
 	level := "DEBUG"
-	if component == "review" {
+	if component == "review" || component == "extract" || component == "normalize" {
 		level = "INFO"
 	}
 	if len(lines) != 1 || r["msg"] != "heartbeat" || r["level"] != level || r["sequence"] != float64(sequence) || r["run_id"] != "abcdefghijklmnop" {
@@ -312,14 +312,18 @@ func TestCloudStageHeartbeatTracksOnlyDetachedProviderOutput(t *testing.T) {
 			if r["task_arn"] != "arn:aws:ecs:us-east-1:123456789012:task/cluster/0123456789abcdef" {
 				t.Fatalf("heartbeat lacks the task identity: %v", r)
 			}
-			for _, key := range []string{"provider", "reviewer_id", "provider_attempt_id", "normalization_attempt_id"} {
-				if _, present := r[key]; present {
-					t.Fatalf("non-review heartbeat gained %s: %v", key, r)
+			for key, want := range map[string]any{"provider": "codex", "reviewer_id": "backend", "provider_attempt_id": "codexattempt0001",
+				"normalization_attempt_id": "aggregatenorm000", "phase": "task_start", "agent_output_bytes": float64(0)} {
+				if r[key] != want {
+					t.Fatalf("heartbeat %s=%v, want %v", key, r[key], want)
 				}
+			}
+			if r["elapsed_ms"] == nil {
+				t.Fatal("heartbeat missing elapsed time")
 			}
 			// Each readable turn adds its stdout and stderr (11 bytes), not
 			// its events.
-			for i, want := range []any{nil, float64(22), float64(22), float64(33)} {
+			for i, want := range []any{float64(0), float64(22), float64(22), float64(33)} {
 				awaitHeartbeatTest(t, ready)
 				ticks <- time.Now()
 				got, ok := heartbeatRecord(t, awaitHeartbeatTest(t, lines), stage, i+2, "")["agent_output_bytes"]
@@ -423,7 +427,7 @@ func TestReviewClockLogBudget(t *testing.T) {
 func measureStageClock(t *testing.T, stage string, duration time.Duration, deadline bool) {
 	t.Helper()
 	// The part each stage's longest step marks in production heartbeats.
-	part := map[string]string{"review": "native_review", "extract": "extract_source", "normalize": "group_extractions", "finalize": "finalize"}[stage]
+	part := map[string]string{"review": "native_review", "extract": "normalize_source", "normalize": "consolidate_findings", "finalize": "finalize"}[stage]
 	var logs bytes.Buffer
 	ready, finished := make(chan struct{}), make(chan struct{})
 	ticks, lineWritten, _ := heartbeatStage(t, stage, func(ctx context.Context, _ []byte, _ cloudstage.Host) (cloudstage.Outcome, error) {
@@ -442,8 +446,8 @@ func measureStageClock(t *testing.T, stage string, duration time.Duration, deadl
 			return cloudstage.Outcome{}, context.Cause(ctx)
 		}
 		// The outcome consolidation commits at the execution deadline, asserted by
-		// internal/cloudstage TestGroupingDeadlineLogBudget.
-		return cloudstage.Outcome{RunID: "abcdefghijklmnop", Stage: stage, Status: cloudstage.StatusRecorded, Classification: "timed_out", Message: "stage deadline exceeded", DiagnosticsIncomplete: true}, nil
+		// internal/cloudstage TestConsolidationDeadlineLogBudget.
+		return cloudstage.Outcome{RunID: "abcdefghijklmnop", Stage: stage, Status: cloudstage.StatusRecorded, Classification: "timed_out", Message: "stage deadline exceeded"}, nil
 	}, &logs)
 	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"antigravity","reviewer_id":"antigravity","provider_attempt_id":"providerattempt0","normalization_attempt_id":"normalattempt001"}`)
 	t.Setenv("MAR_ECS_COMPLETION_BROKER", "")
@@ -486,7 +490,7 @@ func measureStageClock(t *testing.T, stage string, duration time.Duration, deadl
 	raw, err := os.ReadFile(out.Name())
 	var got cloudstage.Outcome
 	if err != nil || json.Unmarshal(raw, &got) != nil || got.Status != cloudstage.StatusRecorded ||
-		got.RunID != "abcdefghijklmnop" || got.Stage != stage || deadline != (got.Classification == "timed_out") || deadline != got.DiagnosticsIncomplete {
+		got.RunID != "abcdefghijklmnop" || got.Stage != stage || deadline != (got.Classification == "timed_out") || got.DiagnosticsIncomplete {
 		t.Fatalf("command outcome=%q err=%v", raw, err)
 	}
 	var heartbeats [][]byte
@@ -508,6 +512,9 @@ func measureStageClock(t *testing.T, stage string, duration time.Duration, deadl
 			}
 			if rec.Sequence > 1 && rec.Part != part {
 				t.Fatalf("heartbeat part = %q, want %q", rec.Part, part)
+			}
+			if rec.Level == "INFO" {
+				logbudgettest.Check(t, logbudget.AgentHeartbeat, line)
 			}
 			heartbeats = append(heartbeats, line)
 		} else if rec.Level != "DEBUG" {

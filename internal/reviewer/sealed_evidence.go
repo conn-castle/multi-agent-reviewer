@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,12 +23,15 @@ const CapturePartPutMax = 45 * time.Second
 // SealedCaptureConfig is shared by steps. Prefix ends in /output for a remote
 // capture. Local capture atomically publishes full parts and a private handoff.
 type SealedCaptureConfig struct {
-	Identity agentoutput.Invocation
-	Call     int
-	Result   *SealedEvidence
+	Identity           agentoutput.Invocation
+	Call               int
+	Result             *SealedEvidence
+	Step               *StepCapture
+	embedFirstFullPart bool
 }
 
 type SealedEvidence struct {
+	Calls                 []CallCaptureMetadata  `json:"calls,omitempty"`
 	Metadata              EvidenceIndex          `json:"metadata"`
 	Identity              agentoutput.Invocation `json:"identity"`
 	Parts                 []agentoutput.PartInfo `json:"parts"`
@@ -38,6 +42,10 @@ type SealedEvidence struct {
 }
 
 type sealedCapture struct {
+	// The same spool can receive records from successive calls while the
+	// stage-owned uploader is active.
+	mu      sync.Mutex
+	failed  bool
 	spool   *agentoutput.Spool
 	pending int
 	parts   chan agentoutput.SealedPart
@@ -48,7 +56,7 @@ func (c *evidenceCapture) startSealed() {
 	s := &sealedCapture{parts: make(chan agentoutput.SealedPart, agentoutput.RetainedBytes/agentoutput.SealBytes)}
 	s.result.Identity = c.cfg.Sealed.Identity
 	s.result.Parts = []agentoutput.PartInfo{}
-	s.spool = agentoutput.NewSpool(s.result.Identity, func(part agentoutput.SealedPart) {
+	s.spool = agentoutput.NewSpool(s.result.Identity, c.cfg.Sealed.embedFirstFullPart, func(part agentoutput.SealedPart) {
 		s.parts <- part
 	})
 	c.sealed = s
@@ -64,12 +72,12 @@ func (c *evidenceCapture) startSealed() {
 					failed = true
 				}
 			}
-			c.mu.Lock()
+			s.mu.Lock()
 			for _, record := range part.Records {
 				s.result.StorageDiscardedBytes += int64(len(record.Data))
 				clear(record.Data)
 			}
-			c.mu.Unlock()
+			s.mu.Unlock()
 		}
 	}()
 }
@@ -94,7 +102,11 @@ func (c *evidenceCapture) stopSealedStorage(reason string) {
 	defer c.mu.Unlock()
 	c.storageFailed = true
 	c.gap(reason)
-	c.sealed.result.StorageDiscardedBytes += int64(c.sealed.spool.DiscardBuffered())
+	s := c.sealed
+	s.mu.Lock()
+	s.failed = true
+	s.result.StorageDiscardedBytes += int64(s.spool.DiscardBuffered())
+	s.mu.Unlock()
 	for _, stream := range c.streams {
 		stream.commit()
 	}
@@ -103,11 +115,42 @@ func (c *evidenceCapture) stopSealedStorage(reason string) {
 // sealPending flushes screened stream buffers as soon as their combined
 // size reaches the seal threshold, even when no single stream filled a chunk.
 func (c *evidenceCapture) sealPending() {
-	if c.sealed != nil && c.sealed.spool.Buffered()+c.sealed.pending >= agentoutput.SealBytes {
+	if c.sealed != nil && c.sealed.readyToSeal() {
 		for _, s := range c.streams {
 			s.commit()
 		}
 	}
+}
+
+func (s *sealedCapture) discardAfterFailure(n int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed {
+		s.result.StorageDiscardedBytes += int64(n)
+	}
+	return s.failed
+}
+
+func (s *sealedCapture) trackPending(n int) {
+	s.mu.Lock()
+	s.pending += n
+	s.mu.Unlock()
+}
+
+func (s *sealedCapture) readyToSeal() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.spool.ReadyToSeal(s.pending)
+}
+
+func (s *sealedCapture) add(record agentoutput.ScreenedRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed {
+		s.result.StorageDiscardedBytes += int64(len(record.Data))
+		return
+	}
+	s.spool.Add(record)
 }
 
 func (c *evidenceCapture) writeSealed(ctx context.Context, name string, body []byte, digest string) error {
@@ -165,6 +208,7 @@ func (c *evidenceCapture) retainSealed() {
 func (s SealedEvidence) Validate() error {
 	index := s.Metadata
 	if !s.Identity.Valid() || index.Version != "execution-evidence.v1" || len(index.Chunks) != 0 ||
+		(index.Operation == "review" && len(s.Calls) != 0) ||
 		len(s.Parts) > agentoutput.RetainedBytes/agentoutput.SealBytes ||
 		index.Complete != (index.Gap == "") || s.DiscardedBytes < 0 ||
 		s.StorageDiscardedBytes < 0 || ((s.DiscardedBytes > 0 || s.StorageDiscardedBytes > 0) && index.Complete) {
@@ -180,7 +224,8 @@ func (s SealedEvidence) Validate() error {
 	}
 	if len(s.FinalPart) > 0 {
 		final, info, err := agentoutput.DecodeSealedPart(s.FinalPart)
-		if err != nil || final.Identity != s.Identity || info.Bytes >= agentoutput.SealBytes ||
+		firstFullPart := len(s.Calls) > 0 && len(s.Parts) == 0 && info.Sequence == 1
+		if err != nil || final.Identity != s.Identity || (info.Bytes == agentoutput.SealBytes && !firstFullPart) ||
 			info.Sequence < len(s.Parts)+1 || (index.Complete && info.Sequence != len(s.Parts)+1) {
 			return fmt.Errorf("final capture part is invalid")
 		}

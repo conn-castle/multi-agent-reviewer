@@ -11,9 +11,12 @@ import { pathToFileURL } from 'node:url';
 import { outputStep, inspectOutput, checkOutputReference } from './review-agent-output.mjs';
 
 const MiB = 1024 * 1024;
-const reviewIdentity = '(codex|claude|antigravity|grok|muse)/([a-z][a-z0-9_-]{0,63})/([a-z0-9]{16})';
+const reviewerIdentity = '([a-z][a-z0-9_-]{0,63})/([a-z0-9]{16})';
+const reviewIdentity = '(codex|claude|antigravity|grok|muse)/'+reviewerIdentity;
 const resultKey = new RegExp('^review/' + reviewIdentity + '/result\\.json\\.gz$');
-const sealedKey = new RegExp('^review/' + reviewIdentity + '/output/(\\d{6})\\.gz$');
+const normalizeKey = new RegExp('^normalize/' + reviewerIdentity + '/result\\.json\\.gz$');
+const consolidateKey = /^consolidate\/([a-z0-9]{16})\/result\.json\.gz$/;
+const sealedKey = new RegExp('^(?:review/' + reviewIdentity + '|normalize/' + reviewerIdentity + '|consolidate/[a-z0-9]{16})/output/(\\d{6})\\.gz$');
 const legacyReviewKey = /^providers\/(codex|claude|antigravity|grok|muse)\/review\/([a-z0-9]{16})\/manifest\.json$/;
 const reconciliationKey = new RegExp('^(?:providers/(codex|claude|antigravity|grok|muse)/review/([a-z0-9]{16})|review/' + reviewIdentity + ')/evidence/reconciliation-failures/([0-2])-([a-zA-Z0-9-]{1,128})\\.json$');
 function gzipJSON(body, limit) {
@@ -329,6 +332,7 @@ const reviewDiagnosticErrors = new Set([
   'Invalid sealed capture inventory', 'Invalid sealed capture sequence', 'Invalid sealed capture size',
   'Invalid sealed capture identity', 'Invalid sealed capture record', 'Invalid sealed capture encoding',
   'Invalid final capture part', 'Final capture part missing',
+  'Embedded call input or output identity is invalid',
 ]);
 
 const codexUsageErrors = {
@@ -428,8 +432,8 @@ export function inspectRun(directory) {
     if (!st.isFile() || st.isSymbolicLink() || st.size > limit) throw Error('Evidence is not a bounded regular file');
     return readFileSync(p);
   }
-  function checked(file, size, hash) {
-    const body=read(file, 32*1024*1024);
+  function checked(file, size, hash, limit=32*MiB) {
+    const body=read(file,limit);
     if (body.length!==size || digest(body)!==hash) throw Error('Evidence size/hash mismatch');
     return body;
   }
@@ -584,7 +588,8 @@ export function inspectRun(directory) {
     } else if(result.native_output!==null) throw Error('Review result contains unlinked native output');
     return m;
   }
-  function recordReviewDiagnostics(result,path,m) {
+  function checkSealedResult(result,path,agent,operation) {
+    const m=result.manifest;
     if(Boolean(result.capture)!==Boolean(m.execution_evidence)) throw Error('Review result capture identity invalid');
     const measurements=result.measurements;
     if(!measurements || !Array.isArray(measurements.events) || measurements.events.length>2048) throw Error('Review result measurements invalid');
@@ -601,7 +606,7 @@ export function inspectRun(directory) {
     for(const event of measurements.events) report.stages.push(stageTiming(path,event));
     if(result.capture) {
       const c=result.capture, ref=m.execution_evidence, metadata=c.metadata;
-      if(!metadata || metadata.version!=='execution-evidence.v1' || metadata.provider!==m.provider || metadata.operation!=='review' ||
+      if(!metadata || metadata.version!=='execution-evidence.v1' || metadata.provider!==agent || metadata.operation!==operation ||
         metadata.requested_model!==m.model || metadata.requested_reasoning!==m.reasoning || ref.path!==path ||
         ref.complete!==metadata.complete || ref.complete!==(ref.gap===undefined || ref.gap==='') ||
         ref.size_bytes!==undefined || ref.sha256!==undefined || (ref.gap ?? '')!==(metadata.gap ?? '') || !Array.isArray(c.parts) ||
@@ -640,7 +645,8 @@ export function inspectRun(directory) {
         try {
           if(c.final_part) {
             final=sealedPart(base64(c.final_part), undefined, undefined, c.identity);
-            if(final.total>=4*MiB || final.sequence<c.parts.length+1 || final.sequence>33 ||
+            const firstFullPart=operation!=='review' && c.calls?.length>0 && c.parts.length===0 && final.sequence===1;
+            if((final.total===4*MiB && !firstFullPart) || final.sequence<c.parts.length+1 || final.sequence>33 ||
               metadata.complete && final.sequence!==c.parts.length+1) throw Error('Invalid final capture part');
             finalFollowsGap=final.sequence!==c.parts.length+1 ||
               (nextRecord!==undefined && final.records.length>0 && final.records[0].sequence!==nextRecord);
@@ -669,6 +675,62 @@ export function inspectRun(directory) {
     const ref=description.run_manifest;
     if(manifestBytes?.length!==ref.size_bytes || digest(manifestBytes)!==ref.sha256) throw Error('Invalid run manifest binding');
     descriptions.push({description,attempt});
+  }
+  function checkFindingsResult(result,path,normalization,where) {
+    const m=result?.manifest ?? {}, key=m.reviewer_id ?? m.provider;
+    const stage=normalization ? 'normalize' : 'consolidate';
+    const oldPath=normalization ? 'extraction/'+where[1]+'/'+where[2]+'/manifest.json' : 'normalization/'+where[1]+'/manifest.json';
+    if(exists(oldPath)) throw Error('Both findings result layouts exist');
+    if(result?.schema_version!==stage+'-result.v1' ||
+      m.schema_version!==(normalization ? 'extraction-attempt-manifest.v1' : 'normalization-attempt-manifest.v7') ||
+      !runIdentity || m.run_id!==runIdentity || m.normalization_attempt_id!==(normalization ? where[2] : where[1]) ||
+      normalization && (key!==where[1] || !/^(codex|claude|antigravity|grok|muse)$/.test(m.provider ?? '') ||
+        !/^[a-z0-9]{16}$/.test(m.provider_attempt_id ?? '')) ||
+      !['success','failed'].includes(m.outcome) || (m.outcome==='success')!==(m.classification==='success')) {
+      throw Error('Findings result identity or schema invalid');
+    }
+    const members=normalization ?
+      [['instruction','instruction',MiB],['findings','extraction_output',MiB],['call_log','call_log',32*MiB]] :
+      [['instruction','instruction',MiB],['output_schema','output_schema',MiB],['output','normalized_output',MiB],['warnings','warnings',4*MiB],['call_log','call_log',32*MiB]];
+    const embedded={};
+    for(const [member,name,limit] of members) {
+      const ref=m[name];
+      if(ref) {
+        const body=base64(result[member]);
+        if(body.length<1 || body.length>limit || body.length!==ref.size_bytes || digest(body)!==ref.sha256) {
+          throw Error('Evidence size/hash mismatch');
+        }
+        embedded[member]=body;
+      } else if(result[member]!==null) throw Error('Findings result contains an unlinked member');
+    }
+    if(m.outcome==='success' && (!embedded.instruction || !embedded.call_log ||
+      (normalization ? !embedded.findings || !result.capture : !embedded.warnings || !embedded.output_schema || !embedded.output))) {
+      throw Error('Successful findings result is incomplete');
+    }
+    const calls=embedded.call_log ? JSON.parse(embedded.call_log) : [];
+    if(!Array.isArray(calls)) throw Error('Findings result call log is invalid');
+    for(const [i,c] of calls.entries()) {
+      const output=c.output ?? '', discarded=c.discarded_sha256 ?? '';
+      if(typeof c.input!=='string' || c.input==='' || digest(c.input)!==c.input_sha256 ||
+        typeof output!=='string' || output!=='' && digest(output)!==c.output_sha256 ||
+        discarded!=='' && (!sha256Digest(discarded) || output!=='' || discarded!==c.output_sha256)) {
+        throw Error('Embedded call input or output identity is invalid');
+      }
+      if(c.sequence!==i+1 || c.agent!==m.agent || c.operation!==(normalization?'extract':'group') ||
+        c.execution_evidence && (c.execution_evidence.path!==path || !(result.capture?.calls?.some(call=>call.call===c.sequence) || result.capture?.metadata?.gap==='findings capture could not be retained'))) {
+        throw Error('Findings result call provenance is invalid');
+      }
+    }
+    if(embedded.warnings) fidelityWarnings(null,m,path,embedded.warnings);
+    checkSealedResult(result,path,m.agent,normalization?'extract':'group');
+    if(calls.some(c=>!c.execution_evidence)) {
+      report.gaps.push({path,reason:(normalization?'extraction':'normalization')+' call evidence missing'});
+    }
+    for(const c of calls) recordCall(path,c);
+    return m;
+  }
+  function recordCall(path,c) {
+    report.calls.push({path,call:identity(c.call_id),operation:identity(c.operation),classification:identity(c.classification),started:timestamp(c.started),completed:timestamp(c.completed),elapsed_ms:number(c.elapsed_ms),validation_failure:typeof c.validation_failure==='string'});
   }
   function referencedIndex(ref, source) {
     if (!ref || typeof ref !== 'object') return;
@@ -729,7 +791,7 @@ export function inspectRun(directory) {
     catch(error) { report.gaps.push({path:source,reason:['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file'].includes(error.message)?error.message:'referenced launch evidence missing'}); }
   }
   function normalizationLaunch(ref, source, owner) {
-    const expected='extraction/'+(owner.reviewer_id ?? owner.provider)+'/'+owner.normalization_attempt_id+'/launch-evidence';
+    const expected=dirname(source)+'/launch-evidence';
     if(!ref || ref.path!==expected || !Number.isInteger(ref.size_bytes) || ref.size_bytes<1 || typeof ref.sha256!=='string' || !/^[a-f0-9]{64}$/.test(ref.sha256)) {
       report.gaps.push({path:source,reason:'referenced launch evidence identity invalid'});
       return;
@@ -743,19 +805,21 @@ export function inspectRun(directory) {
   }
   // Warnings are advisory and never gaps. Identities and evidence locations
   // are reported; the model-authored reason stays in the protected artifact.
-  function fidelityWarnings(file, owner, source) {
+  function fidelityWarnings(file, owner, source, embedded) {
     let doc;
-    try { doc=JSON.parse(read(file,32*1024*1024)); } catch { report.gaps.push({path:source,reason:'fidelity warnings missing or invalid'}); return; }
+    try { doc=JSON.parse(embedded ?? read(file,32*MiB)); } catch { report.gaps.push({path:source,reason:'fidelity warnings missing or invalid'}); return; }
     if(doc?.schema_version!=='fidelity-warnings.v1' || !runIdentity || doc.run_id!==runIdentity || doc.normalization_attempt_id!==owner.normalization_attempt_id || !Array.isArray(doc.warnings)) {
       report.gaps.push({path:source,reason:'fidelity warnings identity invalid'});
       return;
     }
-    const path=relative(root,file).split(sep).join('/');
+    const path=file ? relative(root,file).split(sep).join('/') : source;
     for(const w of doc.warnings) {
-      const key=w?.reviewer_id ?? w?.provider, expected='extraction/'+key+'/'+owner.normalization_attempt_id+'/manifest.json';
+      const key=w?.reviewer_id ?? w?.provider, stem=key+'/'+owner.normalization_attempt_id;
+      const oldPath='extraction/'+stem+'/manifest.json', newPath='normalize/'+stem+'/result.json.gz';
+      const expected=w?.extraction?.path===newPath ? newPath : oldPath;
       let extraction='verified';
-      if(w?.extraction?.path!==expected) { extraction='invalid'; report.gaps.push({path,reason:'fidelity warning extraction identity invalid'}); }
-      else try { checked(join(root,expected),w.extraction.size_bytes,w.extraction.sha256); }
+      if(!/^[a-z][a-z0-9_-]{0,63}$/.test(key ?? '') || w?.extraction?.path!==expected || exists(oldPath) && exists(newPath)) { extraction='invalid'; report.gaps.push({path,reason:'fidelity warning extraction identity invalid'}); }
+      else try { checked(join(root,expected),w.extraction.size_bytes,w.extraction.sha256,expected===newPath ? 64*MiB : MiB); }
       catch { extraction='missing'; report.gaps.push({path,reason:'fidelity warning extraction evidence missing'}); }
       report.warnings.push({path,finding_id:identity(w?.finding_id),reviewer_id:identity(key),provider:identity(w?.provider),attempt:identity(w?.provider_attempt_id),normalization_attempt:identity(owner.normalization_attempt_id),group_representative:identity(w?.group_representative),selected:w?.selected===true,extraction:expected,extraction_evidence:extraction,reason_available:typeof w?.reason==='string' && w.reason.trim()!==''});
     }
@@ -840,8 +904,9 @@ export function inspectRun(directory) {
         }
         continue;
       }
-      const reviewResult=resultKey.exec(canonicalPath), sealed=sealedKey.exec(canonicalPath);
-      if(sealed) { sealedFiles.push({path:canonicalPath,n:Number(sealed[4])}); continue; }
+      const reviewResult=resultKey.exec(canonicalPath), normalizeResult=normalizeKey.exec(canonicalPath), consolidateResult=consolidateKey.exec(canonicalPath), sealed=sealedKey.exec(canonicalPath);
+      const findingsResult=normalizeResult ?? consolidateResult;
+      if(sealed) { sealedFiles.push({path:canonicalPath,n:Number(sealed.at(-1))}); continue; }
       const reconciliationFile=reconciliationKey.exec(canonicalPath);
       const statusFile=/^status\/(history|join)\/[a-z0-9]{16}\.json$/.exec(canonicalPath);
       const stopFile=/^ecs-stop(ped|-reports)\/[a-f0-9]{64}\.json$/.test(canonicalPath);
@@ -855,10 +920,11 @@ export function inspectRun(directory) {
         }
         continue;
       }
-      if(!reviewResult && !stopFile && !endFile && !reconciliationFile && !statusFile && !['manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
+      if(!reviewResult && !findingsResult && !stopFile && !endFile && !reconciliationFile && !statusFile && !['manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
       try {
-        const result=reviewResult ? gzipJSON(read(file,24*MiB),32*MiB) : undefined;
+        const result=reviewResult ? gzipJSON(read(file,24*MiB),32*MiB) : findingsResult ? gzipJSON(read(file,64*MiB),80*MiB) : undefined;
         const obj=reviewResult ? checkReviewResult(result,canonicalPath,reviewResult) :
+          findingsResult ? checkFindingsResult(result,canonicalPath,Boolean(normalizeResult),findingsResult) :
           JSON.parse(read(file,stopFile ? 16*1024 : 32*MiB,stopPrefix ? dir : root));
         if(stopFile) {
           const stop=stopReport(canonicalPath,obj);
@@ -904,7 +970,7 @@ export function inspectRun(directory) {
           const detail=authoredText(obj.detail);
           if(detail===undefined) report.gaps.push({path,reason:'reconciliation failure detail missing or invalid'});
           report.reconciliations.push({path,provider:obj.provider,reviewer_id:identity(obj.reviewer_id),detail,attempt:obj.provider_attempt_id,launch_attempt:obj.launch_attempt,recorded:timestamp(obj.recorded_at),execution:identity(obj.execution_arn),correlation:obj.correlation_id,workflow_error:identity(obj.workflow_error),phase:identity(obj.phase),code:identity(obj.code),service:identity(obj.service?.service),operation:identity(obj.service?.operation),service_code:identity(obj.service?.code),http_status:number(obj.service?.http_status),request:identity(obj.service?.request_id),transport:identity(obj.service?.transport)});
-        } else if((entry.name==='manifest.json' || reviewResult) && obj.schema_version) {
+        } else if((entry.name==='manifest.json' || reviewResult || findingsResult) && obj.schema_version) {
           const schema=typeof obj.schema_version==='string' ? obj.schema_version : '';
           const providerAttempt=schema==='provider-attempt-manifest.v3';
           const normalizationAttempt=schema==='extraction-attempt-manifest.v1';
@@ -919,24 +985,30 @@ export function inspectRun(directory) {
             exists('review/'+obj.provider+'/'+(obj.reviewer_id || obj.provider)+'/'+obj.provider_attempt_id+'/result.json.gz')) {
             throw Error('Both review result layouts exist');
           }
+          if(normalizationAttempt && !normalizeResult && exists('normalize/'+(obj.reviewer_id ?? obj.provider)+'/'+obj.normalization_attempt_id+'/result.json.gz') ||
+            consolidationAttempt && !consolidateResult && exists('consolidate/'+obj.normalization_attempt_id+'/result.json.gz')) {
+            report.gaps.push({path,reason:'Both findings result layouts exist'});
+            continue;
+          }
           if(normalizationAttempt) {
-            const where=/^extraction\/([^/]+)\/([a-z0-9]{16})\/manifest\.json$/.exec(canonicalPath);
+            const where=normalizeResult ?? /^extraction\/([^/]+)\/([a-z0-9]{16})\/manifest\.json$/.exec(canonicalPath);
             if(!where || where[1]!==(obj.reviewer_id ?? obj.provider) || where[2]!==obj.normalization_attempt_id) {
               report.gaps.push({path,reason:'extraction attempt identity invalid'});
               continue;
             }
           }
           report.attempts.push({path,stage:providerAttempt?'review':normalizationAttempt?'extraction':consolidationAttempt?'normalization':undefined,schema:identity(obj.schema_version),provider:identity(obj.provider),reviewer_id:identity(obj.reviewer_id ?? obj.provider),review_intensity:identity(obj.review_intensity),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),normalization_attempt:normalizationAttempt?identity(obj.normalization_attempt_id):undefined,outcome:identity(obj.outcome),classification:identity(obj.classification),recorded_by:identity(obj.recorded_by),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string',run:runMatched?identity(obj.run_id):undefined});
-          if(reviewResult) recordReviewDiagnostics(result,canonicalPath,obj);
+          if(reviewResult) checkSealedResult(result,canonicalPath,obj.provider,'review');
           if((consolidationAttempt || normalizationAttempt) && obj.call_log && obj.call_log.path!=='call-log') {
             report.gaps.push({path,reason:(normalizationAttempt?'extraction':'normalization')+' call-log reference invalid'});
             continue;
           }
           for(const key of ['native_output','normalized_output','call_log','instruction','output_schema','extraction_output','warnings']) {
-            const ref=obj[key]; if(ref && !(reviewResult && key==='native_output')) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
+            const ref=obj[key]; if(ref && !findingsResult && !(reviewResult && key==='native_output')) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
           if(schema==='provider-attempt-manifest.v3' && obj.recorded_by==='orchestration') referencedObject(obj.launch_evidence,path,obj);
           else if(normalizationAttempt && obj.recorded_by==='orchestration') normalizationLaunch(obj.launch_evidence,path,obj);
+          else if(findingsResult) { /* Embedded records were verified together. */ }
           else if(consolidationAttempt) {
             // Consolidate retains per-call captures; zero findings make no call.
             // A failure before any model call has no capture to retain.
@@ -968,7 +1040,7 @@ export function inspectRun(directory) {
           });
         } else if(entry.name==='call-log' && Array.isArray(obj)) {
           for(const c of obj) {
-            report.calls.push({path,call:identity(c.call_id),operation:identity(c.operation),classification:identity(c.classification),started:timestamp(c.started),completed:timestamp(c.completed),elapsed_ms:number(c.elapsed_ms),validation_failure:typeof c.validation_failure==='string'});
+            recordCall(path,c);
             referencedIndex(c.execution_evidence, path);
           }
         } else if(obj.version==='stage-timing.v1') {
@@ -976,7 +1048,7 @@ export function inspectRun(directory) {
         } else if(entry.name==='task.json') {
           report.tasks.push(taskTiming(path,obj));
         }
-      } catch(error) {report.gaps.push({path,reason: ['Both review result layouts exist','Review result identity or schema invalid','Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity','Invalid join results',...Object.values(codexUsageErrors),...Object.values(codexUsageErrors).map(value=>value.replace('Codex','Muse'))].includes(error.message) || reviewDiagnosticErrors.has(error.message) ? error.message : inspectionFailure(error)});}
+      } catch(error) {report.gaps.push({path,reason: ['Both review result layouts exist','Both findings result layouts exist','Findings result identity or schema invalid','Review result identity or schema invalid','Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity','Invalid join results',...Object.values(codexUsageErrors),...Object.values(codexUsageErrors).map(value=>value.replace('Codex','Muse'))].includes(error.message) || reviewDiagnosticErrors.has(error.message) ? error.message : inspectionFailure(error)});}
     }
   }
   visit(root, 0);

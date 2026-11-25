@@ -68,9 +68,9 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 	}
 	inputPath, statePath := getenv("MAR_GROUPS_INPUT"), getenv("MAR_GROUPS_STATE")
 	if inputPath == "" || statePath == "" {
-		return rejected("session", "group tool requires a MAR combination session (MAR_GROUPS_INPUT and MAR_GROUPS_STATE)")
+		return rejected("session", "group tool requires a MAR Consolidate session (MAR_GROUPS_INPUT and MAR_GROUPS_STATE)")
 	}
-	input, err := readBoundedFile(inputPath, ModelInputLimitBytes, "combination input")
+	input, err := readBoundedFile(inputPath, ModelInputLimitBytes, "Consolidate input")
 	if err != nil {
 		return rejected("session", "%s", reviewer.FailureMessage(err))
 	}
@@ -171,12 +171,12 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 		return writeToolResponse(stdout, map[string]any{"ok": true, "complete": doc.Complete, "groups": doc.Groups, "warnings": doc.Warnings, "uncovered": uncoveredFindingIDs(ids, doc.Consolidation)})
 	case "finish":
 		if missing := uncoveredFindingIDs(ids, doc.Consolidation); len(missing) != 0 {
-			return rejected("coverage", "grouping omitted a source finding: %v; run reviewer groups list, add the missing groups, then finish", missing)
+			return rejected("coverage", "group selection omitted a source finding: %v; run reviewer groups list, add the missing groups, then finish", missing)
 		}
 	}
 	doc.Complete = args[0] == "finish"
 	if err := validateGroupDocument(ids, inputSHA256, doc, false); err != nil {
-		return rejected("group", "%s; run reviewer groups list and remove a conflicting group with reviewer groups remove --id FINDING_ID before adding its replacement", reviewer.FailureMessage(err))
+		return rejected("consolidate", "%s; run reviewer groups list and remove a conflicting group with reviewer groups remove --id FINDING_ID before adding its replacement", reviewer.FailureMessage(err))
 	}
 	body, err := json.Marshal(doc)
 	if err != nil || len(body) > OutputLimitBytes {
@@ -200,19 +200,19 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 }
 
 func groupInputIDs(input []byte) ([]string, error) {
-	if err := screenModelInput(input, OpConsolidate, "combination input"); err != nil {
+	if err := screenModelInput(input, OpConsolidate, "Consolidate input"); err != nil {
 		return nil, err
 	}
 	var v consolidationInput
 	// Historical inputs may contain host metadata; only identity is needed here.
 	if !utf8.Valid(input) || json.Unmarshal(input, &v) != nil || len(v.Findings) == 0 {
-		return nil, classified(reviewer.InvalidRequest, "group", "grouping input requires findings")
+		return nil, classified(reviewer.InvalidRequest, "consolidate", "Consolidate input requires findings")
 	}
 	ids := make([]string, len(v.Findings))
 	seen := map[string]bool{}
 	for i, f := range v.Findings {
 		if f.ID == "" || seen[f.ID] {
-			return nil, classified(reviewer.InvalidRequest, "group", "missing or duplicate source finding identity")
+			return nil, classified(reviewer.InvalidRequest, "consolidate", "missing or duplicate source finding identity")
 		}
 		seen[f.ID], ids[i] = true, f.ID
 	}
@@ -237,16 +237,16 @@ func uncoveredFindingIDs(ids []string, consolidation Consolidation) []string {
 
 func validateGroupDocument(ids []string, inputSHA256 string, doc GroupDocument, requireComplete bool) error {
 	if doc.Version != ConsolidationToolVersion || doc.InputSHA256 != inputSHA256 {
-		return classified(reviewer.InvalidOutput, "group", "group state does not match this input or tool version")
+		return classified(reviewer.InvalidOutput, "consolidate", "group state does not match this input or tool version")
 	}
 	if doc.Groups == nil || doc.Warnings == nil {
-		return classified(reviewer.InvalidOutput, "group", "group state requires groups and warnings arrays")
+		return classified(reviewer.InvalidOutput, "consolidate", "group state requires groups and warnings arrays")
 	}
 	if err := validateGroupsPartial(ids, doc.Consolidation, doc.Complete); err != nil {
 		return err
 	}
 	if requireComplete && !doc.Complete {
-		return classified(reviewer.InvalidOutput, "group", "combination is incomplete; use reviewer groups list and finish after covering every finding")
+		return classified(reviewer.InvalidOutput, "consolidate", "Consolidate is incomplete; use reviewer groups list and finish after covering every finding")
 	}
 	return nil
 }

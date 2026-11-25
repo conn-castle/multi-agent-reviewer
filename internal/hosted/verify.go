@@ -1,7 +1,6 @@
 package hosted
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -85,7 +84,7 @@ func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, 
 	if opts.ExpectUnreconciledFailure || !expectSuccess {
 		return nil
 	}
-	phase = "verify_normalization"
+	phase = "verify_consolidate"
 	return verifyFixtureConsolidation(ctx, store, started)
 }
 
@@ -158,21 +157,11 @@ func verifyFixtureUncommitted(ctx context.Context, store artifacts.Store, starte
 }
 
 func verifyFixtureConsolidation(ctx context.Context, store artifacts.Store, started Started) error {
-	key, err := artifacts.ConsolidationKey(started.RunID, started.ConsolidationAttemptID, "manifest.json")
-	if err != nil {
-		return failure.Wrap("fixture consolidation identity is invalid", err)
-	}
-	raw, err := readManifest(ctx, store, started.Bucket, key)
+	commit, _, err := stage.LoadConsolidateResult(ctx, store, started.Bucket, started.RunID, started.ConsolidationAttemptID, nil)
 	if err != nil {
 		return manifestReadFailure("fixture consolidation manifest", "", err)
 	}
-	manifest, err := manifests.DecodeConsolidationAttempt(raw)
-	if err != nil {
-		return failure.Wrap("fixture consolidation manifest is invalid", err)
-	}
-	if manifest.RunID != started.RunID || manifest.ConsolidationAttemptID != started.ConsolidationAttemptID {
-		return failure.New("fixture consolidation manifest identity mismatch")
-	}
+	manifest := commit.Manifest
 	expectLimit := false
 	for _, p := range started.Providers {
 		expectLimit = expectLimit || p.ProductOutcome == "extraction_usage_limit"
@@ -189,14 +178,6 @@ func verifyFixtureConsolidation(ctx context.Context, store artifacts.Store, star
 	return nil
 }
 
-func readManifest(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, error) {
-	var buf bytes.Buffer
-	if _, _, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
 // manifestReadFailure distinguishes an authoritative absence from a read that
 // failed; AccessDenied and transport failures are never reported as missing.
 func manifestReadFailure(object, name string, err error) error {
@@ -204,7 +185,7 @@ func manifestReadFailure(object, name string, err error) error {
 	if name != "" {
 		suffix = ": " + name
 	}
-	if errors.Is(err, stage.ErrInvalidProviderCommit) {
+	if errors.Is(err, stage.ErrInvalidProviderCommit) || errors.Is(err, stage.ErrInvalidFindingsCommit) {
 		return failure.Wrap(fmt.Sprintf("%s is invalid%s", object, suffix), err)
 	}
 	if artifacts.IsNotFound(err) || errors.Is(err, stage.ErrMissing) {
@@ -248,22 +229,12 @@ func VerifyReview(ctx context.Context, store artifacts.Store, started Started) (
 	if !succeeded {
 		return outcomes, nil
 	}
-	key, err := artifacts.ConsolidationKey(started.RunID, started.ConsolidationAttemptID, "manifest.json")
-	if err != nil {
-		return outcomes, failure.Wrap("consolidation identity is invalid", err)
-	}
-	raw, err := readManifest(ctx, store, started.Bucket, key)
+	commit, _, err := stage.LoadConsolidateResult(ctx, store, started.Bucket, started.RunID, started.ConsolidationAttemptID, nil)
 	if err != nil {
 		return outcomes, manifestReadFailure("consolidation manifest", "", err)
 	}
-	manifest, err := manifests.DecodeConsolidationAttempt(raw)
-	if err != nil {
-		return outcomes, failure.Wrap("consolidation manifest is invalid", err)
-	}
-	if manifest.RunID != started.RunID || manifest.ConsolidationAttemptID != started.ConsolidationAttemptID {
-		return outcomes, failure.New("consolidation manifest identity mismatch")
-	}
-	return append(outcomes, ReviewOutcome{Component: "normalization", Classification: manifest.Classification, Failure: manifest.Failure}), nil
+	manifest := commit.Manifest
+	return append(outcomes, ReviewOutcome{Component: "consolidate", Classification: manifest.Classification, Failure: manifest.Failure}), nil
 }
 
 func loadReviewAttempt(ctx context.Context, store artifacts.Store, started Started, work cloudstage.ProviderWork) (stage.LoadedProviderAttempt, error) {

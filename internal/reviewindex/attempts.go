@@ -1,6 +1,7 @@
 package reviewindex
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"path"
@@ -22,6 +23,8 @@ type attempt struct {
 	raw                                             map[string]json.RawMessage
 	provider                                        *manifests.ProviderAttempt
 	review                                          *manifests.ReviewResult
+	normalizeResult                                 *manifests.NormalizeResult
+	consolidateResult                               *manifests.ConsolidateResult
 	normalization                                   *manifests.NormalizationAttempt
 	consolidate                                     *manifests.ConsolidationAttempt
 	sources                                         []string
@@ -46,6 +49,19 @@ func (p *projection) loadAttempts(candidates map[string]string) map[string]*atte
 					a.reason = ambiguous
 				}
 			}
+			parts := strings.Split(rel, "/")
+			switch kind {
+			case "extract":
+				if candidates[manifests.NormalizeResultPath(parts[1], parts[2])] != "" &&
+					candidates[manifests.NormalizationAttemptPath(parts[1], parts[2])] != "" {
+					a.reason = ambiguous
+				}
+			case "normalize":
+				if candidates[manifests.ConsolidateResultPath(parts[1])] != "" &&
+					candidates[manifests.ConsolidationAttemptPath(parts[1])] != "" {
+					a.reason = ambiguous
+				}
+			}
 			if a.reason != "" {
 				p.issue(p.key(rel), a.reason)
 			}
@@ -59,8 +75,10 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 	key := p.key(a.rel)
 	var body []byte
 	var reason string
-	sealed := a.kind == "review" && path.Base(a.rel) == manifests.ReviewResultFile
-	if sealed {
+	sealed := path.Base(a.rel) == manifests.ReviewResultFile
+	if sealed && a.kind != "review" {
+		body, reason = p.read(key, manifests.MaxFindingsResultBytes)
+	} else if sealed {
 		body, reason = p.read(key, manifests.MaxReviewResultBytes)
 	} else {
 		body, reason = p.record(key, artifacts.MaxManifestBytes)
@@ -68,7 +86,9 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 	if reason != "" {
 		return reason
 	}
-	a.raw = fields(body)
+	if !sealed {
+		a.raw = fields(body)
+	}
 	switch a.kind {
 	case "review":
 		var m manifests.ProviderAttempt
@@ -128,11 +148,24 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 		}
 		a.provider = &m
 	case "extract":
-		m, captureAgent, reason := decodeNormalizationAttempt(body, a.raw)
+		var m manifests.NormalizationAttempt
+		var captureAgent bool
+		if sealed {
+			result, err := manifests.ReadNormalizeResult(bytes.NewReader(body))
+			if err != nil {
+				return p.reject(key, invalid)
+			}
+			a.normalizeResult = &manifests.NormalizeResult{Findings: result.Findings, Capture: result.Capture}
+			m = result.Manifest
+			manifestBody, _ := json.Marshal(m)
+			a.raw = fields(manifestBody)
+		} else {
+			m, captureAgent, reason = decodeNormalizationAttempt(body, a.raw)
+		}
 		if reason != "" {
 			return reason
 		}
-		if m.RunID != p.run || a.rel != manifests.NormalizationAttemptPath(m.ReviewerKey(), m.ConsolidationAttemptID) ||
+		if m.RunID != p.run || !manifests.IsNormalizeCommit(a.rel, m.ReviewerKey(), m.ConsolidationAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
 			return invalid
 		}
@@ -177,11 +210,24 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 		}
 		a.normalization, a.captureAgent = &m, captureAgent
 	case "normalize":
-		m, aggregate, reason := decodeConsolidationAttempt(body, a.raw)
+		var m manifests.ConsolidationAttempt
+		var aggregate *aggregateConsolidation
+		if sealed {
+			result, err := manifests.ReadConsolidateResult(bytes.NewReader(body), nil)
+			if err != nil {
+				return p.reject(key, invalid)
+			}
+			a.consolidateResult = &manifests.ConsolidateResult{Warnings: result.Warnings, Capture: result.Capture}
+			m = result.Manifest
+			manifestBody, _ := json.Marshal(m)
+			a.raw = fields(manifestBody)
+		} else {
+			m, aggregate, reason = decodeConsolidationAttempt(body, a.raw)
+		}
 		if reason != "" {
 			return reason
 		}
-		if m.RunID != p.run || a.rel != manifests.ConsolidationAttemptPath(m.ConsolidationAttemptID) ||
+		if m.RunID != p.run || !manifests.IsConsolidateCommit(a.rel, m.ConsolidationAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
 			return invalid
 		}
@@ -370,7 +416,20 @@ func launchAttempt(all map[string]*attempt, l *launch) *attempt {
 	if l.kind == "review" {
 		return reviewAttempt(all, l.work)
 	}
-	return all[l.folder+"/manifest.json"]
+	legacy := all[l.folder+"/manifest.json"]
+	folder := l.folder
+	switch l.kind {
+	case "extract":
+		folder = "normalize/" + strings.TrimPrefix(folder, "extraction/")
+	case "normalize":
+		folder = "consolidate/" + strings.TrimPrefix(folder, "normalization/")
+	default:
+		return legacy
+	}
+	if current := all[folder+"/"+manifests.FindingsResultFile]; current != nil {
+		return current
+	}
+	return legacy
 }
 
 func (p *projection) callback(x *execution, l *launch, a *attempt, all map[string]*attempt) (bool, []string) {
@@ -450,7 +509,7 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 	}
 	for _, work := range x.input.Providers {
 		normalizeRel := manifests.NormalizationAttemptPath(work.ReviewerKey(), x.input.ConsolidationAttemptID)
-		if a := all[normalizeRel]; a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
+		if a := launchAttempt(all, &launch{kind: "extract", slot: slot{folder: path.Dir(normalizeRel)}}); a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
 			if x.sameExecution(a.executionARN) && a.matches(x, &launch{work: work}) {
 				p.stop(x, a.taskARN, a.executionARN, a.launchKey)
 			} else {
@@ -735,6 +794,8 @@ func evidenceFor(a *attempt) (*reviewer.EvidenceReference, string, string) {
 		return a.provider.ExecutionEvidence, a.provider.Provider, "review"
 	case a.normalization != nil:
 		return a.normalization.ExecutionEvidence, a.normalization.Agent, string(findings.OpNormalize)
+	case a.consolidate != nil:
+		return a.consolidate.ExecutionEvidence, a.consolidate.Agent, string(findings.OpConsolidate)
 	}
 	return nil, "", ""
 }

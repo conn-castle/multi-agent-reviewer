@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -64,8 +65,8 @@ func TestRunNormalizationDeadlineNamesFrozenAgent(t *testing.T) {
 
 func TestDockerFindingsAgentRejectsInvalidAttemptIdentity(t *testing.T) {
 	d := &dockerFindingsAgent{
-		runID:    "bad",
-		evidence: "normalization/normalize0000001/evidence",
+		runID:   "bad",
+		capture: &reviewer.StepCapture{Identity: agentoutput.Invocation{Local: "localcapture0001"}, Path: manifests.ConsolidateResultPath("normalize0000001")},
 		run: func(context.Context, containerrun.FindingsAgentJob) ([]int, error) {
 			t.Fatal("container must not start with invalid evidence prefix")
 			return nil, nil
@@ -83,25 +84,25 @@ func TestDockerFindingsAgentRejectsInvalidAttemptIdentity(t *testing.T) {
 func TestDockerFindingsAgentNamesEvidenceMirrorCause(t *testing.T) {
 	logs := captureLogs(t)
 	store := newMemoryStore()
-	store.failContains = "/evidence/"
+
 	d := &dockerFindingsAgent{
-		store:    store,
-		bucket:   "mar-dev-bucket",
-		runID:    "abcdefghijklmnop",
-		evidence: "normalization/normalize0000001/evidence",
-		name:     "pr",
+		store:   store,
+		bucket:  "mar-dev-bucket",
+		runID:   "abcdefghijklmnop",
+		capture: &reviewer.StepCapture{Identity: agentoutput.Invocation{Local: "localcapture0001"}, Path: manifests.ConsolidateResultPath("normalize0000001")},
+		name:    "pr",
 		run: func(_ context.Context, job containerrun.FindingsAgentJob) ([]int, error) {
 			if err := os.MkdirAll(filepath.Join(job.OutputDir, "evidence"), 0o700); err != nil {
 				return nil, err
 			}
-			return nil, os.WriteFile(filepath.Join(job.OutputDir, "evidence", "index.json"), []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`), 0o600)
+			return nil, os.WriteFile(filepath.Join(job.OutputDir, "evidence", reviewer.LocalCaptureFile), []byte(`{"invalid":true}`), 0o600)
 		},
 	}
 	callDir := t.TempDir()
 	evidence := &reviewer.EvidenceReference{}
 	// The caller's correlation names the consolidation attempt the call serves.
 	ctx := logctx.With(context.Background(), "normalization_attempt_id", "normalize0000001")
-	if err := d.Run(ctx, findings.Request{Agent: "codex",
+	if err := d.Run(ctx, findings.Request{Agent: "codex", Sequence: 1, Operation: findings.OpConsolidate,
 		Evidence:   evidence,
 		InputPath:  filepath.Join(callDir, "input", "model-input"),
 		SchemaPath: filepath.Join(callDir, "schema", "schema.json"),
@@ -109,11 +110,12 @@ func TestDockerFindingsAgentNamesEvidenceMirrorCause(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("evidence mirror failure replaced a successful normalizer: %v", err)
 	}
-	if evidence.Complete || evidence.Gap != "local evidence mirror failed: local execution evidence upload failed" {
+	defer d.capture.Finish(nil)
+	if evidence.Complete || evidence.Gap != "local findings capture could not be verified" {
 		t.Fatalf("evidence=%+v", evidence)
 	}
 	record := logRecord(t, logs, "evidence_mirror_failed")
-	if record["level"] != "WARN" || record["detail"] != "local execution evidence upload failed" || record["run_id"] != "abcdefghijklmnop" || record["container"] == "" || record["normalization_attempt_id"] != "normalize0000001" {
+	if record["level"] != "WARN" || record["detail"] != "invalid local capture handoff" || record["run_id"] != "abcdefghijklmnop" || record["container"] == "" || record["normalization_attempt_id"] != "normalize0000001" {
 		t.Fatalf("record=%v", record)
 	}
 }
@@ -308,7 +310,7 @@ func TestAllFailedProvidersSkipConsolidationAndStillPublish(t *testing.T) {
 	}
 	store := env.Store.(*memoryStore)
 	for _, key := range []string{
-		"runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json",
+		"runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz",
 		"runs/abcdefghijklmnop/normalization/aggregatenorm000/model-input",
 	} {
 		if _, ok := store.objects[key]; ok {
@@ -363,7 +365,7 @@ func TestConsolidationFailureIsRecordedWithoutPublication(t *testing.T) {
 		t.Fatalf("failed normalization was published: %+v", result.Publish)
 	}
 	store := env.Store.(*memoryStore)
-	decodeStored(t, store, "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json", manifests.DecodeConsolidationAttempt)
+	decodeStored(t, store, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz", manifests.DecodeConsolidateResult)
 	summary := strings.Join(printed, "\n")
 	if !strings.Contains(summary, "codex") || !strings.Contains(summary, "native-output") || !strings.Contains(summary, "recorded") {
 		t.Fatalf("successful artifacts missing from summary:\n%s", summary)
@@ -463,12 +465,12 @@ func TestNormalizationStartsBeforeSlowSiblingFinishes(t *testing.T) {
 	}
 	store := env.Store.(*memoryStore)
 	for _, key := range []string{reviewer.Codex, reviewer.Grok} {
-		m := decodeStored(t, store, "runs/abcdefghijklmnop/extraction/"+key+"/aggregatenorm000/manifest.json", manifests.DecodeNormalizationAttempt)
-		if m.Outcome != "success" || m.ExecutionEvidence == nil || !strings.HasPrefix(m.ExecutionEvidence.Path, "extraction/"+key+"/aggregatenorm000/evidence/") {
+		m := decodeStored(t, store, "runs/abcdefghijklmnop/normalize/"+key+"/aggregatenorm000/result.json.gz", manifests.DecodeNormalizeResult).Manifest
+		if m.Outcome != "success" || m.ExecutionEvidence == nil || !strings.HasPrefix(m.ExecutionEvidence.Path, "normalize/"+key+"/aggregatenorm000/result.json.gz") {
 			t.Fatalf("%s Normalize manifest=%+v", key, m)
 		}
 	}
-	norm := decodeStored(t, store, "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json", manifests.DecodeConsolidationAttempt)
+	norm := decodeStored(t, store, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz", manifests.DecodeConsolidateResult).Manifest
 	if norm.Input == nil || len(norm.Input.Providers) != 2 {
 		t.Fatalf("Consolidate input=%+v", norm.Input)
 	}
@@ -509,7 +511,7 @@ func TestNormalizationFailureBlocksPublicationAndKeepsSibling(t *testing.T) {
 					groupCalled = true
 					return writeApprovedConsolidated(ctx, job)
 				}
-				if strings.HasPrefix(job.Name, "mar-extract-codex-") {
+				if strings.HasPrefix(job.Name, "mar-normalize-codex-") {
 					return failure.normalize(job)
 				}
 				return writeApprovedConsolidated(ctx, job)
@@ -546,11 +548,11 @@ func TestNormalizationFailureBlocksPublicationAndKeepsSibling(t *testing.T) {
 				t.Fatalf("partial Normalize was published: %+v", result.Publish)
 			}
 			store := env.Store.(*memoryStore)
-			m := decodeStored(t, store, "runs/abcdefghijklmnop/extraction/codex/aggregatenorm000/manifest.json", manifests.DecodeNormalizationAttempt)
+			m := decodeStored(t, store, "runs/abcdefghijklmnop/normalize/codex/aggregatenorm000/result.json.gz", manifests.DecodeNormalizeResult).Manifest
 			if m.Outcome != "failed" || m.NormalizationOutput != nil {
 				t.Fatalf("stored codex Normalize=%+v", m)
 			}
-			decodeStored(t, store, "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json", manifests.DecodeConsolidationAttempt)
+			decodeStored(t, store, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz", manifests.DecodeConsolidateResult)
 			var row []string
 			for _, line := range printed {
 				if fields := strings.Fields(line); len(fields) > 0 && fields[0] == reviewer.Codex {
@@ -685,7 +687,8 @@ func TestOffDiffFindingIsRoutedToOverallBody(t *testing.T) {
 	if !ok {
 		t.Fatal("store")
 	}
-	raw := store.objects["runs/abcdefghijklmnop/normalization/aggregatenorm000/normalized-output"]
+	doc := decodeStored(t, store, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz", manifests.DecodeConsolidateResult)
+	raw := doc.Output
 	if bytes.Contains(raw, []byte(`"line": 99`)) {
 		t.Fatalf("canonical artifact kept off-diff inline: %s", raw)
 	}
@@ -732,21 +735,19 @@ func TestConsolidationCredentialIsDiscarded(t *testing.T) {
 	if !ok {
 		t.Fatal("store")
 	}
-	prefix := "runs/abcdefghijklmnop/normalization/aggregatenorm000/"
-	if _, exists := store.objects[prefix+"normalized-output"]; exists {
-		t.Fatal("rejected normalized body was uploaded")
+	doc := decodeStored(t, store, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz", manifests.DecodeConsolidateResult)
+	if doc.Output != nil {
+		t.Fatal("credential-rejected output was retained")
 	}
 	instruction, _, err := findings.InstructionFor(findings.OpConsolidate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(store.objects[prefix+"instruction"]) != instruction {
+	if string(doc.Instruction) != instruction {
 		t.Fatal("credential rejection dropped the retained Consolidate instruction")
 	}
-	for key, body := range store.objects {
-		if strings.HasPrefix(key, prefix) && bytes.Contains(body, []byte("sk-ant-")) {
-			t.Fatalf("%s leaked a credential", key)
-		}
+	if bytes.Contains(doc.CallLog, []byte("sk-ant-")) {
+		t.Fatal("Consolidate call log retained a credential")
 	}
 	if result.Preview != "" || (result.Publish != nil && result.Publish.Publication != nil) {
 		t.Fatal("rejected content was previewed or published")
@@ -779,40 +780,22 @@ func TestConsolidationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	if string(review.NativeOutput) != "useful review\n" {
 		t.Fatalf("native output changed: %q", review.NativeOutput)
 	}
-	extPrefix := "runs/abcdefghijklmnop/extraction/codex/aggregatenorm000/"
-	normPrefix := "runs/abcdefghijklmnop/normalization/aggregatenorm000/"
-	order := []string{
-		reviewKey,
-		extPrefix + "extraction-output",
-		extPrefix + "manifest.json",
-		normPrefix + "normalized-output",
-		normPrefix + "manifest.json",
-	}
-	at := -1
-	for _, key := range order {
-		i := ordered.index(key)
-		if i <= at {
-			t.Fatalf("%s uploaded out of order: %v", key, ordered.keys)
-		}
-		at = i
-	}
+	const extPath = "normalize/codex/aggregatenorm000/result.json.gz"
+	const normPath = "consolidate/aggregatenorm000/result.json.gz"
+	const prefix = "runs/abcdefghijklmnop/"
+	extKey, normKey := prefix+extPath, prefix+normPath
+	var got []string
 	for _, key := range ordered.keys {
-		if strings.HasPrefix(key, extPrefix) && key != extPrefix+"manifest.json" && ordered.index(key) > ordered.index(extPrefix+"manifest.json") {
-			t.Fatalf("Normalize object %s followed its manifest", key)
-		}
-		if strings.HasPrefix(key, normPrefix) && key != normPrefix+"manifest.json" && ordered.index(key) > ordered.index(normPrefix+"manifest.json") {
-			t.Fatalf("normalization object %s followed its manifest", key)
-		}
-		if strings.HasPrefix(key, extPrefix) && strings.HasSuffix(key, "native-output") {
-			t.Fatal("Normalize copied the canonical native source")
+		if key == reviewKey || strings.HasPrefix(key, prefix+"normalize/") || strings.HasPrefix(key, prefix+"consolidate/") ||
+			strings.HasPrefix(key, prefix+"extraction/") || strings.HasPrefix(key, prefix+"normalization/") {
+			got = append(got, key)
 		}
 	}
-	for _, obsolete := range []string{"model-input", "draft-output"} {
-		if _, ok := inner.objects[normPrefix+obsolete]; ok {
-			t.Fatalf("obsolete aggregate object %s was written", obsolete)
-		}
+	if want := []string{reviewKey, extKey, normKey}; !slices.Equal(got, want) {
+		t.Fatalf("stage writes=%v, want %v", got, want)
 	}
-	ext := decodeStored(t, inner, extPrefix+"manifest.json", manifests.DecodeNormalizationAttempt)
+	extDoc := decodeStored(t, inner, extKey, manifests.DecodeNormalizeResult)
+	ext := extDoc.Manifest
 	if ext.Input == nil || ext.Input.Source.Path != reviewPath || ext.Input.ProviderAttempt.Path != reviewPath {
 		t.Fatalf("Normalize input linkage=%+v", ext.Input)
 	}
@@ -820,15 +803,16 @@ func TestConsolidationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ext.Instruction == nil || ext.Instruction.Version != extVersion || string(inner.objects[extPrefix+"instruction"]) != extInstruction {
+	if ext.Instruction == nil || ext.Instruction.Version != extVersion || string(extDoc.Instruction) != extInstruction {
 		t.Fatalf("Normalize instruction identity=%+v", ext.Instruction)
 	}
-	norm := decodeStored(t, inner, normPrefix+"manifest.json", manifests.DecodeConsolidationAttempt)
+	normDoc := decodeStored(t, inner, normKey, manifests.DecodeConsolidateResult)
+	norm := normDoc.Manifest
 	if norm.Input == nil || norm.Input.Diff.Path != "diff.patch" || len(norm.Input.Providers) != 1 {
 		t.Fatalf("input linkage=%+v", norm.Input)
 	}
 	link := norm.Input.Providers[0].Normalization
-	if link == nil || link.Path != "extraction/codex/aggregatenorm000/manifest.json" || link.SHA256 != result.Attempts[0].Normalization.ManifestSHA256 {
+	if link == nil || link.Path != extPath || link.SHA256 != result.Attempts[0].Normalization.ManifestSHA256 {
 		t.Fatalf("Consolidate Normalize link=%+v", link)
 	}
 	if norm.ConsolidatedOutput == nil || norm.CallLog == nil || norm.Warnings == nil {
@@ -838,14 +822,14 @@ func TestConsolidationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if norm.Instruction == nil || norm.Instruction.Version != groupVersion || string(inner.objects[normPrefix+"instruction"]) != groupInstruction {
+	if norm.Instruction == nil || norm.Instruction.Version != groupVersion || string(normDoc.Instruction) != groupInstruction {
 		t.Fatalf("instruction identity=%+v", norm.Instruction)
 	}
 	wantSchema, err := os.ReadFile(filepath.Join(root, "schemas", findings.SchemaFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if norm.OutputSchema == nil || norm.OutputSchema.Version != findings.SchemaVersion || !bytes.Equal(inner.objects[normPrefix+"output-schema"], wantSchema) {
+	if norm.OutputSchema == nil || norm.OutputSchema.Version != findings.SchemaVersion || !bytes.Equal(normDoc.OutputSchema, wantSchema) {
 		t.Fatalf("schema identity=%+v", norm.OutputSchema)
 	}
 }
@@ -925,7 +909,7 @@ func TestUncommittedNormalizationFailsRun(t *testing.T) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, writeApprovedConsolidated)
 	store := env.Store.(*memoryStore)
-	store.failKey = "runs/abcdefghijklmnop/extraction/codex/aggregatenorm000/manifest.json"
+	store.failKey = "runs/abcdefghijklmnop/normalize/codex/aggregatenorm000/result.json.gz"
 	result, err := Run(context.Background(), Options{
 		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
 		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
@@ -940,7 +924,7 @@ func TestUncommittedNormalizationFailsRun(t *testing.T) {
 	if codex.NormalizationStatus != manifests.NormalizationFailed || stage.NormalizationCommitted(codex.Normalization) {
 		t.Fatalf("Normalize=%s committed=%v", codex.NormalizationStatus, stage.NormalizationCommitted(codex.Normalization))
 	}
-	if result.Consolidation == nil || result.Consolidation.Manifest.Outcome != "failed" || !strings.Contains(result.Consolidation.Manifest.Failure, "no committed normalization") {
+	if result.Consolidation == nil || result.Consolidation.Manifest.Outcome != "failed" || !strings.Contains(result.Consolidation.Manifest.Failure, "no committed Normalize result") {
 		t.Fatalf("Consolidate did not record the missing Normalize: %+v", result.Consolidation)
 	}
 	if result.Publish == nil || result.Publish.Publication != nil {
@@ -1068,6 +1052,9 @@ func TestPublicationVerifiesFullPrepareResult(t *testing.T) {
 			if !store.consolidated {
 				t.Fatalf("review did not reach publication: %v", err)
 			}
+			if store.standaloneDiffReads != 0 {
+				t.Fatalf("publication read the standalone diff %d times", store.standaloneDiffReads)
+			}
 			if tc.change == nil {
 				if err != nil || result.Publish == nil || result.Publish.Publication == nil {
 					t.Fatalf("valid Prepare result was not published: %+v %v", result.Publish, err)
@@ -1162,11 +1149,21 @@ func successEnv(t *testing.T, root string, ids []string, run func(context.Contex
 		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 			return writePrepared(t, req)
 		},
-		RunContainer:     run,
-		RunFindingsAgent: runFindings,
-		Printer:          func(string) {},
-		Database:         &testDatabase{},
-		Publisher:        testPublisher{},
+		RunContainer: run,
+		RunFindingsAgent: func(ctx context.Context, job containerrun.FindingsAgentJob) ([]int, error) {
+			codes, err := runFindings(ctx, job)
+			if err == nil {
+				cfg := reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Prefix: "output",
+					Sealed:   &reviewer.SealedCaptureConfig{Identity: agentoutput.Invocation{Local: job.CaptureInvocation}},
+					Provider: job.Provider, Model: job.Model, Reasoning: job.Reasoning, Operation: job.Operation}}
+				sequence := cfg.NewProcessSequence(ctx)
+				_ = sequence.Finish(nil)
+			}
+			return codes, err
+		},
+		Printer:   func(string) {},
+		Database:  &testDatabase{},
+		Publisher: testPublisher{},
 	}
 }
 
@@ -1212,14 +1209,15 @@ func (o *orderStore) GetExact(ctx context.Context, bucket, key string, dest io.W
 // Publish sees the result after consolidation has already verified the original.
 type publishResultStore struct {
 	*memoryStore
-	t            *testing.T
-	modify       func(*testing.T, []byte) []byte
-	consolidated bool
+	t                   *testing.T
+	modify              func(*testing.T, []byte) []byte
+	consolidated        bool
+	standaloneDiffReads int
 }
 
 func (s *publishResultStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error {
 	err := s.memoryStore.PutImmutable(ctx, bucket, key, body, size, sha256hex, contentType)
-	if err == nil && strings.HasSuffix(key, "/"+manifests.ConsolidationAttemptPath("aggregatenorm000")) {
+	if err == nil && strings.HasSuffix(key, "/"+manifests.ConsolidateResultPath("aggregatenorm000")) {
 		s.consolidated = true
 		if s.modify != nil {
 			resultKey := "runs/abcdefghijklmnop/" + artifacts.PrepareResultPath
@@ -1231,7 +1229,24 @@ func (s *publishResultStore) PutImmutable(ctx context.Context, bucket, key strin
 	return err
 }
 
+func (s *publishResultStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sum string) error {
+	s.countStandaloneDiffRead(key)
+	return s.memoryStore.GetVerified(ctx, bucket, key, dest, size, sum)
+}
+
+func (s *publishResultStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
+	s.countStandaloneDiffRead(key)
+	return s.memoryStore.GetExact(ctx, bucket, key, dest, maxBytes)
+}
+
+func (s *publishResultStore) countStandaloneDiffRead(key string) {
+	if s.consolidated && strings.HasSuffix(key, "/diff.patch") {
+		s.standaloneDiffReads++
+	}
+}
+
 func (s *publishResultStore) OpenObject(_ context.Context, _, key string, _ int64) (io.ReadCloser, error) {
+	s.countStandaloneDiffRead(key)
 	s.mu.Lock()
 	raw, ok := s.objects[key]
 	s.mu.Unlock()

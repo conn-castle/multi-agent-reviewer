@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -152,21 +153,22 @@ func callModel(ctx context.Context, n Agent, work PipelineWork, op Operation, in
 	schemaDir := filepath.Join(dir, "schema")
 	outputDir := filepath.Join(dir, "output")
 	if err := os.MkdirAll(inputDir, 0o755); err != nil || os.MkdirAll(schemaDir, 0o755) != nil || os.MkdirAll(outputDir, 0o755) != nil {
-		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "findings work directories could not be created")
 	}
 	inputPath := filepath.Join(inputDir, ModelInputFileName)
 	schemaPath := filepath.Join(schemaDir, schemaName)
 	outputPath := filepath.Join(outputDir, OutputFileName)
 	if err := os.WriteFile(inputPath, input, 0o600); err != nil {
-		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "findings work directories could not be created")
 	}
 	if err := os.WriteFile(schemaPath, schema, 0o600); err != nil {
-		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "findings work directories could not be created")
 	}
 	started := time.Now()
 	record.Started = started.UTC()
 	evidence := &reviewer.EvidenceReference{}
 	runErr := n.Run(nativeCtx, Request{
+		Sequence:   seq,
 		Agent:      work.Agent,
 		Evidence:   evidence,
 		InputPath:  inputPath,
@@ -194,7 +196,7 @@ func callModel(ctx context.Context, n Agent, work PipelineWork, op Operation, in
 			runErr = reviewer.WithSecondary(runErr, historyErr)
 		}
 	} else if !os.IsNotExist(historyErr) {
-		runErr = reviewer.WithSecondary(runErr, classified(reviewer.InvalidOutput, "correction", "normalization correction history could not be read"))
+		runErr = reviewer.WithSecondary(runErr, classified(reviewer.InvalidOutput, "correction", "findings correction history could not be read"))
 	}
 	record.Classification = string(reviewer.Classify(runErr))
 	inspected, inspectErr := InspectRawFile(outputPath)
@@ -250,7 +252,7 @@ func reserveCall(result *PipelineResult, record CallRecord) error {
 		return err
 	}
 	if len(encoded)+reserve > CallLogLimitBytes {
-		return classified(reviewer.InvalidOutput, "output", "normalization call log exceeds the size limit")
+		return classified(reviewer.InvalidOutput, "output", "findings call log exceeds the size limit")
 	}
 	return nil
 }
@@ -259,19 +261,19 @@ func appendCall(result *PipelineResult, record CallRecord) error {
 	next := append(append([]CallRecord{}, result.Log...), record)
 	raw, err := encodeCallLog(next)
 	if err != nil {
-		// Never lose the correlation to native evidence when repeated invalid
-		// responses exhaust the aggregate log budget. Keep all turn metadata
-		// and hashes; the indexed native streams retain the response bytes.
-		if record.ExecutionEvidence != nil && record.ExecutionEvidence.Complete && len(record.Turns) > 0 {
+		// Preserve the call, turn metadata and hashes when payloads exhaust
+		// the log budget. Only a pinned capture can attest payload retention.
+		if ref := record.ExecutionEvidence; ref != nil && ref.Complete && len(record.Turns) > 0 {
+			pinned := ref.SHA256 != ""
 			record.Turns = append([]TurnRecord(nil), record.Turns...)
 			for i := range record.Turns {
 				if record.Turns[i].Artifact != "" {
 					record.Turns[i].Artifact = ""
-					record.Turns[i].ArtifactInEvidence = true
+					record.Turns[i].ArtifactInEvidence = pinned
 				}
 				if record.Turns[i].Output != "" {
 					record.Turns[i].Output = ""
-					record.Turns[i].OutputInEvidence = true
+					record.Turns[i].OutputInEvidence = pinned
 				}
 			}
 			record.ValidationFailure = reviewer.FailureMessage(err)
@@ -294,15 +296,40 @@ func encodeCallLog(log []CallRecord) ([]byte, error) {
 	}
 	raw, err := json.MarshalIndent(log, "", "  ")
 	if err != nil {
-		return nil, classified(reviewer.InvalidOutput, "output", "normalization call log could not be encoded")
+		return nil, classified(reviewer.InvalidOutput, "output", "findings call log could not be encoded")
 	}
 	raw = append(raw, '\n')
 	if len(raw) > CallLogLimitBytes {
-		return nil, classified(reviewer.InvalidOutput, "output", "normalization call log exceeds the size limit")
+		return nil, classified(reviewer.InvalidOutput, "output", "findings call log exceeds the size limit")
 	}
 	return raw, nil
 }
 
 func EncodeCallLog(log []CallRecord) ([]byte, error) {
 	return encodeCallLog(log)
+}
+
+// ReadCallLog visits one bounded log record at a time in chronological order.
+func ReadCallLog(body io.Reader, visit func(CallRecord, int) error) error {
+	d := json.NewDecoder(body)
+	d.DisallowUnknownFields()
+	if tok, err := d.Token(); err != nil || tok != json.Delim('[') {
+		return fmt.Errorf("call log is not a JSON array")
+	}
+	for i := 1; d.More(); i++ {
+		var c CallRecord
+		if err := d.Decode(&c); err != nil {
+			return fmt.Errorf("invalid call log record %d: %w", i, err)
+		}
+		if err := visit(c, i); err != nil {
+			return err
+		}
+	}
+	if tok, err := d.Token(); err != nil || tok != json.Delim(']') {
+		return fmt.Errorf("call log has no closing delimiter")
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return fmt.Errorf("call log contains trailing or corrupt data")
+	}
+	return nil
 }

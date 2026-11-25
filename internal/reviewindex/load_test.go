@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
@@ -447,9 +448,9 @@ func retainDeploymentFor(t *testing.T, s fixtureStore, recorderPresent bool) *ma
 	return ref
 }
 
-type modelWarnings struct{}
+type modelWarnings struct{ evidence reviewer.EvidenceConfig }
 
-func (modelWarnings) Run(ctx context.Context, req findings.Request) error {
+func (m modelWarnings) Run(ctx context.Context, req findings.Request) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -475,6 +476,12 @@ func (modelWarnings) Run(ctx context.Context, req findings.Request) error {
 	if err != nil {
 		return err
 	}
+	cfg := m.evidence
+	cfg.Provider, cfg.Model, cfg.Reasoning, cfg.Operation, cfg.Result = req.Agent, req.Model, req.Reasoning, string(req.Operation), req.Evidence
+	cfg.Sealed.Call = req.Sequence
+	seq := (reviewer.Config{Evidence: &cfg}).NewProcessSequence(ctx)
+	seq.Snapshot("fixture-output", b)
+	_ = seq.Finish(nil)
 	return os.WriteFile(req.OutputPath, b, 0600)
 }
 
@@ -585,8 +592,12 @@ func completeRunMode(t *testing.T, s fixtureStore, mode string, providers ...str
 	if err != nil {
 		t.Fatal(err)
 	}
+	resultPath := manifests.ConsolidateResultPath(i.ConsolidationAttemptID)
+	capture := &reviewer.StepCapture{Path: resultPath, Identity: agentoutput.Invocation{Local: "localcapture0001"}}
+	evidence := reviewer.EvidenceConfig{Store: s, Bucket: testBucket, Prefix: runKey(i.RunID, reviewer.StepCapturePath(resultPath)),
+		Sealed: &reviewer.SealedCaptureConfig{Step: capture}}
 	n := stage.ExecuteConsolidate(t.Context(), stage.ConsolidateRequest{Store: s, Bucket: testBucket, RunID: i.RunID, ConsolidationAttemptID: i.ConsolidationAttemptID,
-		Providers: selected, FindingsAgent: modelWarnings{}, Schemas: schemas, WorkDir: t.TempDir(), Now: func() time.Time { return origin }})
+		Providers: selected, FindingsAgent: modelWarnings{evidence: evidence}, Capture: capture, Schemas: schemas, WorkDir: t.TempDir(), Now: func() time.Time { return origin }})
 	if n.Err != nil || len(n.Warnings) != 1 {
 		t.Fatalf("fixture consolidation: %+v", n)
 	}

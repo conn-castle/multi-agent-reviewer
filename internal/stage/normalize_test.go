@@ -1,9 +1,11 @@
 package stage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -190,11 +193,12 @@ func seedRunWithSettings(t *testing.T, store *memStore, settings *reviewsettings
 type agent struct {
 	comments map[string]string // passage => normalized comment; others are context
 	warn     string            // finding ID suffix to flag
-	evidence string            // run-relative evidence index; defaults to the normalization prefix
+	evidence string            // override the call reference for mismatch tests
+	capture  *reviewer.StepCapture
 	fail     error
 }
 
-func (a agent) Run(_ context.Context, req findings.Request) error {
+func (a agent) Run(ctx context.Context, req findings.Request) error {
 	if a.fail != nil {
 		return a.fail
 	}
@@ -209,9 +213,17 @@ func (a agent) Run(_ context.Context, req findings.Request) error {
 	case findings.OpConsolidate:
 		out = a.group(input)
 	}
-	if req.Evidence != nil {
-		*req.Evidence = reviewer.EvidenceReference{Path: a.evidence, Gap: "controlled agent has no native process"}
+	if a.capture != nil {
+		cfg := reviewer.Config{Evidence: &reviewer.EvidenceConfig{Sealed: &reviewer.SealedCaptureConfig{Step: a.capture, Call: req.Sequence},
+			Provider: req.Agent, Model: req.Model, Reasoning: req.Reasoning, Operation: string(req.Operation), Result: req.Evidence}}
+		sequence := cfg.NewProcessSequence(ctx)
+		sequence.Snapshot("fixture-output", out)
+		_ = sequence.Finish(nil)
 	}
+	if a.evidence != "" && req.Evidence != nil {
+		req.Evidence.Path = a.evidence
+	}
+
 	return os.WriteFile(req.OutputPath, out, 0o600)
 }
 
@@ -270,16 +282,58 @@ var fixedNow = func() time.Time { return time.Date(2026, 9, 22, 12, 5, 0, 0, tim
 func normalize(t *testing.T, store artifacts.Store, id ProviderAttemptIdentity, a agent) NormalizationResult {
 	t.Helper()
 	identity := NormalizationIdentity{RunID: testRun, ReviewerID: id.ReviewerID, Provider: id.Provider, ProviderAttemptID: id.AttemptID, ConsolidationAttemptID: testNorm}
-	if a.evidence == "" {
-		a.evidence = identity.path("evidence/call-01/index.json")
-	}
+	a.capture = fixtureFindingsCapture(manifests.NormalizeResultPath(identity.ReviewerKey(), testNorm))
 	started := fixedNow()
 	work, err := PrepareNormalization(context.Background(), store, testBucket, identity)
 	var piped findings.PipelineResult
 	if err == nil {
 		piped, err = findings.RunNormalize(context.Background(), a, findings.PipelineWork{Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
 	}
-	return CommitNormalization(context.Background(), NormalizationCommit{Store: store, Now: fixedNow, Work: work, Started: started, Result: piped, RunErr: err})
+	return CommitNormalization(context.Background(), NormalizationCommit{Store: store, Now: fixedNow, Work: work, Started: started, Result: piped, Capture: a.capture.Finish(err), RunErr: err})
+}
+
+func fixtureFindingsCapture(path string) *reviewer.StepCapture {
+	return &reviewer.StepCapture{Identity: agentoutput.Invocation{Local: "localcapture0001"}, Path: path}
+}
+
+func storedNormalizeResult(t *testing.T, store *memStore, path string) manifests.NormalizeResult {
+	t.Helper()
+	r, err := manifests.DecodeNormalizeResult(store.objects[store.key(path)])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func storedConsolidateResult(t *testing.T, store *memStore) manifests.ConsolidateResult {
+	t.Helper()
+	r, err := manifests.DecodeConsolidateResult(store.objects[store.key(manifests.ConsolidateResultPath(testNorm))])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// legacyNormalizeFixture lays out a result as separate historical fixture
+// objects so legacy verification still exercises missing and corrupt links.
+func legacyNormalizeFixture(t *testing.T, store *memStore, result NormalizationResult) manifests.NormalizationAttempt {
+	t.Helper()
+	doc := storedNormalizeResult(t, store, result.ManifestPath)
+	delete(store.objects, store.key(result.ManifestPath))
+	m := doc.Manifest
+	write := func(name string, body []byte) (int64, string) {
+		return store.put(t, manifests.NormalizationPath(m.ReviewerKey(), testNorm, name), body)
+	}
+	write(m.Instruction.Path, doc.Instruction)
+	write(m.CallLog.Path, doc.CallLog)
+	write(m.NormalizationOutput.Path, doc.Findings)
+	capture, _ := json.Marshal(doc.Capture.Metadata)
+	ev := "evidence/call-01/index.json"
+	size, hash := write(ev, capture)
+	m.ExecutionEvidence = &reviewer.EvidenceReference{Path: manifests.NormalizationPath(m.ReviewerKey(), testNorm, ev), SizeBytes: size, SHA256: hash, Complete: doc.Capture.Metadata.Complete, Gap: doc.Capture.Metadata.Gap}
+	raw, _ := json.Marshal(m)
+	write("manifest.json", raw)
+	return m
 }
 
 func group(t *testing.T, store artifacts.Store, ids []ProviderAttemptIdentity, a agent) ConsolidateResult {
@@ -292,9 +346,10 @@ func group(t *testing.T, store artifacts.Store, ids []ProviderAttemptIdentity, a
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.capture = fixtureFindingsCapture(manifests.ConsolidateResultPath(testNorm))
 	return ExecuteConsolidate(context.Background(), ConsolidateRequest{
 		Store: store, Now: fixedNow, Bucket: testBucket, RunID: testRun, ConsolidationAttemptID: testNorm,
-		Providers: ids, Schemas: schemas, FindingsAgent: a, WorkDir: t.TempDir(),
+		Providers: ids, Schemas: schemas, FindingsAgent: a, WorkDir: t.TempDir(), Capture: a.capture,
 	})
 }
 
@@ -313,12 +368,7 @@ func loadConsolidation(t *testing.T, store *memStore, result ConsolidateResult) 
 	if !ManifestCommittedConsolidation(result) {
 		t.Fatalf("normalization manifest was not committed: %v", result.Err)
 	}
-	raw := store.objects[store.key(manifests.ConsolidationAttemptPath(testNorm))]
-	m, err := manifests.DecodeConsolidationAttempt(raw)
-	if err != nil {
-		t.Fatalf("committed normalization manifest does not decode: %v", err)
-	}
-	return m
+	return storedConsolidateResult(t, store).Manifest
 }
 
 func TestIndependentNormalizationsFeedOneConsolidationPublication(t *testing.T) {
@@ -350,7 +400,7 @@ func TestIndependentNormalizationsFeedOneConsolidationPublication(t *testing.T) 
 		if m.Input == nil || m.Input.Source.Path != manifests.ProviderOutputPath(m.Provider, m.ProviderAttemptID) {
 			t.Fatalf("Normalize is not linked to its native source: %+v", m.Input)
 		}
-		if _, err := manifests.DecodeNormalizationAttempt(store.objects[store.key(r.ManifestPath)]); err != nil {
+		if _, err := manifests.DecodeNormalizeResult(store.objects[store.key(r.ManifestPath)]); err != nil {
 			t.Fatalf("stored Normalize manifest does not decode: %v", err)
 		}
 	}
@@ -376,7 +426,7 @@ func TestIndependentNormalizationsFeedOneConsolidationPublication(t *testing.T) 
 		}
 	}
 	// The advisory warning is retained with identities and never blocks.
-	warnings, err := manifests.DecodeFidelityWarnings(store.objects[store.key(manifests.ConsolidationWarningsPath(testNorm))])
+	warnings, err := manifests.DecodeFidelityWarnings(storedConsolidateResult(t, store).Warnings)
 	if err != nil || len(warnings.Warnings) != 1 {
 		t.Fatalf("warnings=%+v err=%v", warnings, err)
 	}
@@ -401,35 +451,37 @@ func TestConsolidationBlocksPublicationWithoutVerifiedNormalization(t *testing.T
 		class  reviewer.Classification
 		detail string
 	}{
-		{"missing manifest", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {}, ClassificationArtifactTransfer, "no committed normalization"},
+		{"missing manifest", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {}, ClassificationArtifactTransfer, "no committed Normalize result"},
 		{"failed normalization", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			if r := normalize(t, store, ids[1], agent{fail: &reviewer.Error{Classification: reviewer.TimedOut, Phase: "wait", Message: "normalization deadline exceeded"}}); r.Status != manifests.NormalizationFailed || !NormalizationCommitted(r) {
 				t.Fatalf("failed Normalize was not durably recorded: %+v", r)
 			}
-		}, reviewer.TimedOut, "normalization failed (timed_out)"},
+		}, reviewer.TimedOut, "Normalize result failed (timed_out)"},
 		{"corrupt manifest", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
 			store.objects[store.key(r.ManifestPath)] = []byte("{not json")
 		}, ClassificationArtifactTransfer, "failed verification"},
 		{"corrupt normalization document", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
-			store.objects[store.key(path.Join(path.Dir(r.ManifestPath), manifests.NormalizationOutputName))] = []byte(`{"version":"tampered"}`)
+			m := legacyNormalizeFixture(t, store, r)
+			store.objects[store.key(manifests.NormalizationPath(m.ReviewerKey(), testNorm, m.NormalizationOutput.Path))] = []byte(`{"version":"tampered"}`)
 		}, ClassificationArtifactTransfer, "failed verification"},
 		{"manifest linked to another source", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
-			m := r.Manifest
-			in := *m.Input
-			in.Source.SHA256 = strings.Repeat("e", 64)
-			m.Input = &in
-			raw, _ := json.Marshal(m)
+			doc := storedNormalizeResult(t, store, r.ManifestPath)
+			doc.Manifest.Input.Source.SHA256 = strings.Repeat("e", 64)
+			raw, err := manifests.EncodeNormalizeResult(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
 			store.objects[store.key(r.ManifestPath)] = raw
 		}, ClassificationArtifactTransfer, "not linked to the run, provider attempt and source"},
 		{"manifest from another model", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
-			m := r.Manifest
+			m := legacyNormalizeFixture(t, store, r)
 			m.Model = "other-model"
 			raw, _ := json.Marshal(m)
-			store.objects[store.key(r.ManifestPath)] = raw
+			store.objects[store.key(manifests.NormalizationAttemptPath(m.ReviewerKey(), testNorm))] = raw
 		}, ClassificationArtifactTransfer, "model differs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -447,7 +499,7 @@ func TestConsolidationBlocksPublicationWithoutVerifiedNormalization(t *testing.T
 			if !strings.Contains(m.Failure, "reviewer claude") || !strings.Contains(m.Failure, tc.detail) {
 				t.Fatalf("failure does not explain the missing Normalize: %q", m.Failure)
 			}
-			if len(store.keysUnder(path.Join("normalization", testNorm, findings.OutputFileName))) != 0 {
+			if storedConsolidateResult(t, store).Output != nil {
 				t.Fatal("a review was published despite a missing Normalize")
 			}
 			if m.Input.Providers[0].Normalization == nil || m.Input.Providers[1].Normalization != nil {
@@ -474,7 +526,7 @@ func TestConsolidationNamesEveryFailedNormalization(t *testing.T) {
 		t.Fatalf("outcome=%s class=%s", m.Outcome, m.Classification)
 	}
 	for _, n := range natives {
-		if !strings.Contains(m.Failure, "reviewer "+n.provider+" normalization failed (usage_limit)") {
+		if !strings.Contains(m.Failure, "reviewer "+n.provider+" Normalize result failed (usage_limit)") {
 			t.Fatalf("aggregate failure omits %s: %q", n.provider, m.Failure)
 		}
 	}
@@ -488,7 +540,7 @@ func TestInvalidNativeSourceIsNotAZeroFindingReview(t *testing.T) {
 	if r.Status != manifests.NormalizationFailed || !NormalizationCommitted(r) || reviewer.Classify(r.Err) != ClassificationArtifactTransfer || r.Manifest.Input != nil || r.Findings != nil {
 		t.Fatalf("missing native source did not fail explicitly: status=%s err=%v manifest=%+v", r.Status, r.Err, r.Manifest)
 	}
-	if _, err := manifests.DecodeNormalizationAttempt(store.objects[store.key(r.ManifestPath)]); err != nil {
+	if _, err := manifests.DecodeNormalizeResult(store.objects[store.key(r.ManifestPath)]); err != nil {
 		t.Fatalf("failure manifest is not durable evidence: %v", err)
 	}
 }
@@ -534,6 +586,11 @@ func TestNormalizationLaunchFailureRetainsOrchestrationEvidence(t *testing.T) {
 	}
 	if r.Manifest.RecordedBy != "orchestration" || r.Manifest.Input == nil || r.Manifest.Model == "" {
 		t.Fatalf("launch failure lacks orchestration identity: %+v", r.Manifest)
+	}
+	prefix := manifests.NormalizePrefix(id.ReviewerKey(), id.ConsolidationAttemptID) + "/"
+	keys := store.keysUnder(prefix)
+	if len(keys) != 2 || r.ManifestPath != prefix+"result.json.gz" || r.Manifest.LaunchEvidence.Path != prefix+"launch-evidence" {
+		t.Fatalf("Normalize launch failure wrote %v; result=%s launch=%s", keys, r.ManifestPath, r.Manifest.LaunchEvidence.Path)
 	}
 	raw := store.objects[store.key(r.Manifest.LaunchEvidence.Path)]
 	if err := manifests.VerifyNormalizationLaunchEvidence(raw, r.Manifest); err != nil {
@@ -617,23 +674,24 @@ func TestStageRolesNeedOnlyTheirDeclaredObjects(t *testing.T) {
 		return ok || native || result
 	}
 	normalizationRead := func(key string) bool {
-		return key == runKey("run-manifest.json") || key == runKey(artifacts.PrepareResultPath) || providerObject(key)
+		legacyManifest, _ := path.Match(runKey("extraction/*/"+testNorm+"/manifest.json"), key)
+		return key == runKey("run-manifest.json") || key == runKey(artifacts.PrepareResultPath) || providerObject(key) || legacyManifest
 	}
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, claudeProse})
 	for _, id := range ids {
 		store.canRead = normalizationRead
 		store.canWrite = func(key string) bool {
-			return strings.HasPrefix(key, runKey("extraction/"+id.Provider+"/"+testNorm+"/"))
+			return key == runKey(manifests.NormalizeResultPath(id.Provider, testNorm))
 		}
 		if r := normalize(t, store, id, reviewAgent); r.Status != manifests.NormalizationRecorded {
 			t.Fatalf("Normalize role is missing a dependency: %v (denied reads %v)", r.Err, store.readDenied)
 		}
 	}
 	store.canRead = func(key string) bool {
-		return normalizationRead(key) || key == runKey("diff.patch") || strings.HasPrefix(key, runKey("extraction/"))
+		return normalizationRead(key) || key == runKey("diff.patch") || key == runKey(manifests.ConsolidationAttemptPath(testNorm)) || strings.HasPrefix(key, runKey("extraction/")) || strings.HasPrefix(key, runKey("normalize/"))
 	}
-	store.canWrite = func(key string) bool { return strings.HasPrefix(key, runKey("normalization/"+testNorm+"/")) }
+	store.canWrite = func(key string) bool { return key == runKey(manifests.ConsolidateResultPath(testNorm)) }
 	if result := group(t, store, ids, reviewAgent); result.Err != nil || result.Review == nil {
 		t.Fatalf("Consolidate role is missing a dependency: %v (denied reads %v)", result.Err, store.readDenied)
 	}
@@ -727,7 +785,7 @@ func TestProviderNameAliasCommitsCanonicalReviewerIdentity(t *testing.T) {
 func newMemStoreFrom(src *memStore) *memStore {
 	dst := newMemStore()
 	for k, v := range src.objects {
-		if !strings.Contains(k, "/extraction/") {
+		if !strings.Contains(k, "/normalize/") {
 			dst.objects[k] = v
 		}
 	}
@@ -749,6 +807,7 @@ func TestLoadNormalizationBindsRetainedDocumentToInstructionVersion(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	legacy := legacyNormalizeFixture(t, base, committed)
 	docPath := manifests.NormalizationPath(reviewer.Codex, testNorm, manifests.NormalizationOutputName)
 	var current findings.FindingDocument
 	if err := json.Unmarshal(base.objects[base.key(docPath)], &current); err != nil {
@@ -766,7 +825,7 @@ func TestLoadNormalizationBindsRetainedDocumentToInstructionVersion(t *testing.T
 			for k, v := range base.objects {
 				store.objects[k] = v
 			}
-			m := committed.Manifest
+			m := legacy
 			instruction := *m.Instruction
 			output := *m.NormalizationOutput
 			m.Instruction, m.NormalizationOutput = &instruction, &output
@@ -786,7 +845,7 @@ func TestLoadNormalizationBindsRetainedDocumentToInstructionVersion(t *testing.T
 			raw, _ := json.Marshal(doc)
 			m.NormalizationOutput.SizeBytes, m.NormalizationOutput.SHA256 = store.put(t, docPath, raw)
 			manifest, _ := json.Marshal(m)
-			store.put(t, committed.ManifestPath, manifest)
+			store.put(t, manifests.NormalizationAttemptPath(reviewer.Codex, testNorm), manifest)
 			loaded, err := LoadNormalization(context.Background(), store, testBucket, run, providers[0], testNorm)
 			if tc.valid {
 				if err != nil || len(loaded.Findings) != 2 {
@@ -931,7 +990,7 @@ func TestCredentialBearingSourceCommitsCredentialDetected(t *testing.T) {
 	if d := r.Manifest.DiscardedNormalization; d == nil || d.SHA256 != sha([]byte(body)) || d.Reason != string(reviewer.CredentialDetected) {
 		t.Fatalf("discarded Normalize=%+v", r.Manifest.DiscardedNormalization)
 	}
-	if _, err := manifests.DecodeNormalizationAttempt(store.objects[store.key(r.ManifestPath)]); err != nil {
+	if _, err := manifests.DecodeNormalizeResult(store.objects[store.key(r.ManifestPath)]); err != nil {
 		t.Fatalf("committed manifest is invalid: %v", err)
 	}
 }
@@ -939,9 +998,10 @@ func TestCredentialBearingSourceCommitsCredentialDetected(t *testing.T) {
 // The stage boundary must deliver the frozen tuple for each operation, even
 // when the raw reviewer, Normalize agent and Consolidate agent are different providers.
 type selectedStageAgent struct {
-	t     *testing.T
-	want  map[findings.Operation]reviewsettings.AgentSelection
-	calls map[findings.Operation]int
+	capture *reviewer.StepCapture
+	t       *testing.T
+	want    map[findings.Operation]reviewsettings.AgentSelection
+	calls   map[findings.Operation]int
 }
 
 func (a selectedStageAgent) Run(ctx context.Context, req findings.Request) error {
@@ -955,6 +1015,8 @@ func (a selectedStageAgent) Run(ctx context.Context, req findings.Request) error
 	if req.Operation == findings.OpNormalize {
 		fixture.evidence = manifests.NormalizationPath(reviewer.Grok, testNorm, "evidence/call-01/index.json")
 	}
+	fixture.evidence = ""
+	fixture.capture = a.capture
 	return fixture.Run(ctx, req)
 }
 func TestIndependentStageSelectionsReachNativeBoundaryAndRetainedHistory(t *testing.T) {
@@ -969,8 +1031,9 @@ func TestIndependentStageSelectionsReachNativeBoundaryAndRetainedHistory(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.capture = fixtureFindingsCapture(manifests.NormalizeResultPath(work.Identity.ReviewerKey(), testNorm))
 	piped, runErr := findings.RunNormalize(context.Background(), a, findings.PipelineWork{Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
-	ext := CommitNormalization(context.Background(), NormalizationCommit{Store: store, Now: fixedNow, Work: work, Started: fixedNow(), Result: piped, RunErr: runErr})
+	ext := CommitNormalization(context.Background(), NormalizationCommit{Store: store, Now: fixedNow, Work: work, Started: fixedNow(), Result: piped, Capture: a.capture.Finish(runErr), RunErr: runErr})
 	if ext.Status != manifests.NormalizationRecorded || ext.Manifest.Agent != n.Agent || ext.Manifest.Model != n.Model || ext.Manifest.Reasoning != n.Reasoning || ext.Manifest.Provider != reviewer.Grok {
 		t.Fatalf("Normalize history: %+v %v", ext.Manifest, ext.Err)
 	}
@@ -986,9 +1049,120 @@ func TestIndependentStageSelectionsReachNativeBoundaryAndRetainedHistory(t *test
 	if rejected.Manifest.Outcome != "failed" || rejected.Manifest.Classification != string(reviewer.InvalidRequest) || a.calls[findings.OpConsolidate] != 0 {
 		t.Fatalf("routing mismatch reached native work: %+v %v", rejected.Manifest, rejected.Err)
 	}
+	a.capture = fixtureFindingsCapture(manifests.ConsolidateResultPath(testNorm))
+	req.FindingsAgent, req.Capture = a, a.capture
 	grouped := ExecuteConsolidate(context.Background(), req)
 	m := loadConsolidation(t, store, grouped)
 	if m.Outcome != "success" || m.Agent != c.Agent || m.Model != c.Model || m.Reasoning != c.Reasoning || a.calls[findings.OpNormalize] != 1 || a.calls[findings.OpConsolidate] != 1 {
 		t.Fatalf("Consolidate history: %+v calls=%v error=%v", m, a.calls, grouped.Err)
+	}
+}
+
+type launchResultRaceStore struct {
+	*memStore
+	resultKey string
+	beforePut func()
+}
+
+func (s launchResultRaceStore) PutImmutable(ctx context.Context, bucket, key string, r io.Reader, size int64, sum, contentType string) error {
+	if key == s.resultKey {
+		s.beforePut()
+	}
+	return s.memStore.PutImmutable(ctx, bucket, key, r, size, sum, contentType)
+}
+
+type launchManifestStore struct {
+	*memStore
+	prefixReads int
+}
+
+func (s *launchManifestStore) ReadObjectPrefix(_ context.Context, _, key string, _ int64, parse func(io.Reader) error) (int64, string, error) {
+	raw, err := s.get(key)
+	if err != nil {
+		return 0, "", err
+	}
+	s.prefixReads++
+	end := bytes.Index(raw, []byte{0, 0, 255, 255}) + 4
+	if end <= 4 {
+		return 0, "", errors.New("fixture has no manifest boundary")
+	}
+	size, sum := artifacts.HashBytes(raw)
+	return size, sum, parse(bytes.NewReader(raw[:end]))
+}
+
+func TestLaunchFailureRetryReusesImmutableEvidence(t *testing.T) {
+	for _, mismatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mismatched identity=%t", mismatch), func(t *testing.T) {
+			store := newMemStore()
+			ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview})
+			id := NormalizationIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, ConsolidationAttemptID: testNorm}
+			f := NormalizationLaunchFailure{Identity: id, Bucket: testBucket, Error: "States.Timeout", ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run"}
+			resultKey := store.key(manifests.NormalizeResultPath(id.ReviewerKey(), testNorm))
+			evidenceKey := store.key(manifests.NormalizePrefix(id.ReviewerKey(), testNorm) + "/launch-evidence")
+			store.canWrite = func(key string) bool { return key != resultKey }
+			if result, err := RecordNormalizationLaunchFailure(t.Context(), store, fixedNow, f); err == nil || NormalizationCommitted(result) {
+				t.Fatalf("first write should fail after retaining evidence: %v", err)
+			}
+			retained, err := store.get(evidenceKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mismatch {
+				retained = bytes.Replace(retained, []byte(id.ProviderAttemptID), []byte("otherattempt0001"), 1)
+				store.objects[evidenceKey] = retained
+			}
+			store.canWrite = nil
+			f.Error = "States.TaskFailed"
+			got, err := RecordNormalizationLaunchFailure(t.Context(), store, func() time.Time { return fixedNow().Add(time.Hour) }, f)
+			if mismatch {
+				if reviewer.Classify(err) != reviewer.InvalidOutput || NormalizationCommitted(got) {
+					t.Fatalf("mismatched evidence was linked: %+v, %v", got.Manifest, err)
+				}
+				return
+			}
+			if err != nil || !NormalizationCommitted(got) || got.Manifest.Classification != string(reviewer.TimedOut) ||
+				got.Manifest.StartedAt != fixedNow().Format(time.RFC3339) {
+				t.Fatalf("retry did not use the first evidence: %+v, %v", got.Manifest, err)
+			}
+			size, sum := artifacts.HashBytes(retained)
+			if pin := got.Manifest.LaunchEvidence; pin == nil || pin.SizeBytes != size || pin.SHA256 != sum ||
+				!bytes.Equal(retained, store.objects[evidenceKey]) {
+				t.Fatalf("retry changed the retained evidence: %+v", got.Manifest.LaunchEvidence)
+			}
+		})
+	}
+}
+
+func TestLaunchFailureReturnsWorkerCommitOnPutConflict(t *testing.T) {
+	store := newMemStore()
+	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview})
+	id := NormalizationIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, ConsolidationAttemptID: testNorm}
+	worker := normalize(t, store, ids[0], reviewAgent)
+	resultKey := store.key(manifests.NormalizeResultPath(id.ReviewerKey(), testNorm))
+	winner := store.objects[resultKey]
+	delete(store.objects, resultKey)
+	racing := launchResultRaceStore{memStore: store, resultKey: resultKey, beforePut: func() {
+		store.objects[resultKey] = winner
+	}}
+	f := NormalizationLaunchFailure{Identity: id, Bucket: testBucket, Error: "States.TaskFailed", ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run"}
+	got, err := RecordNormalizationLaunchFailure(t.Context(), racing, fixedNow, f)
+	if err != nil || got.Status != manifests.NormalizationRecorded || !NormalizationCommitted(got) || got.ManifestSHA256 != worker.ManifestSHA256 {
+		t.Fatalf("worker result did not win: %+v, %v", got.Manifest, err)
+	}
+}
+
+func TestLaunchFailureChecksOnlyExistingManifest(t *testing.T) {
+	store := &launchManifestStore{memStore: newMemStore()}
+	ids := seedRun(t, store.memStore, nativeFixture{reviewer.Codex, codexReview})
+	id := NormalizationIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, ConsolidationAttemptID: testNorm}
+	worker := normalize(t, store.memStore, ids[0], reviewAgent)
+	f := NormalizationLaunchFailure{Identity: id, Bucket: testBucket, Error: "States.TaskFailed", ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run"}
+	key := store.key(worker.ManifestPath)
+	// The status writer can recognize the commit even without its gzip trailer.
+	raw := store.objects[key]
+	store.objects[key] = raw[:len(raw)-8]
+	got, err := RecordNormalizationLaunchFailure(t.Context(), store, fixedNow, f)
+	if err != nil || got.Status != manifests.NormalizationRecorded || store.prefixReads != 1 {
+		t.Fatalf("existing result status=%q prefix reads=%d error=%v", got.Status, store.prefixReads, err)
 	}
 }

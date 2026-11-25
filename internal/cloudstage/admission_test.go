@@ -383,16 +383,83 @@ func TestAdmissionRejectsInconsistentStoredDecision(t *testing.T) {
 	}
 }
 
-func TestAdmissionExistingHandoffConflictNamesTheDifference(t *testing.T) {
-	records := captureStageLogs(t)
-	req := admissionRequest()
-	raw, _ := json.Marshal(req)
-	store := &integrityStore{admissionStore{conflict: artifacts.ErrConditionalConflict}}
-	store.objects = map[string][]byte{artifacts.RunPrefix(req.RunID) + "/" + AdmissionPath: []byte("conflicting-writer")}
-	if _, err := Admit(context.Background(), raw, admissionHost(store, &admissionProgress{})); err == nil {
-		t.Fatal("conflicting handoff accepted")
+func TestAdmissionExistingHandoffDistinguishesConflictingAndUnreadableRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name, detail string
+		objects      map[string][]byte
+	}{
+		{name: "conflicting decision", detail: "existing admission handoff differs from this decision",
+			objects: map[string][]byte{"runs/abcdefghijklmnop/admission.json": []byte("conflicting-writer")}},
+		{name: "unreadable decision", detail: "existing admission handoff could not be verified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			raw, err := json.Marshal(admissionRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &failStore{memStore: memStore{objects: tc.objects}, err: artifacts.ErrConditionalConflict}
+			if _, err := Admit(t.Context(), raw, admissionHost(store, &admissionProgress{})); err == nil {
+				t.Fatal("unverified handoff accepted")
+			}
+			assertAdmissionFailure(t, records(), "verify_existing_handoff", tc.detail)
+			for _, record := range records() {
+				if record["msg"] == "service_failure" {
+					t.Fatalf("unexpected duplicate diagnostic: %v", record)
+				}
+			}
+		})
 	}
-	assertAdmissionFailure(t, records(), "verify_existing_handoff", "existing admission handoff differs from this decision")
+}
+
+func TestAdmissionWriteLogsSafeDiagnosis(t *testing.T) {
+	const key = "runs/abcdefghijklmnop/admission.json"
+	for _, tc := range []struct {
+		name, code string
+		status     int
+		serviceLog bool
+	}{
+		{name: "access denied", code: "AccessDenied", status: 403},
+		{name: "already logged", code: "SlowDown", status: 503, serviceLog: true},
+		{name: "unavailable service fields"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			raw, err := json.Marshal(admissionRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cause error = errors.New("PRIVATE_ADMISSION_ERROR")
+			if tc.code != "" {
+				cause = stageServiceError{code: tc.code, status: tc.status}
+			}
+			writeErr := cause
+			if tc.serviceLog {
+				writeErr = artifacts.ServiceFailure(t.Context(), "S3", "PutObject", key, cause)
+			}
+			if _, err := Admit(t.Context(), raw, admissionHost(&failStore{err: writeErr}, &admissionProgress{})); !errors.Is(err, cause) {
+				t.Fatalf("lost write error: %v", err)
+			}
+			rows := records()
+			record := onlyRecord(t, rows, "admission_decision")
+			if record["level"] != "ERROR" || record["run_id"] != "abcdefghijklmnop" || record["operation"] != "write_handoff" {
+				t.Fatalf("admission decision: %v", record)
+			}
+			if tc.code == "" {
+				if record["error_code"] != nil || record["service_request_id"] != nil || record["service_http_status"] != nil {
+					t.Fatalf("unexpected service fields: %v", record)
+				}
+			} else if record["error_code"] != tc.code || record["service_request_id"] != "request-456" || record["service_http_status"] != float64(tc.status) {
+				t.Fatalf("missing service diagnosis: %v", record)
+			}
+			if tc.serviceLog {
+				onlyRecord(t, rows, "service_failure")
+			}
+			if strings.Contains(fmt.Sprint(rows), "PRIVATE_ADMISSION_ERROR") || strings.Contains(fmt.Sprint(rows), "redacted") {
+				t.Fatalf("raw error leaked: %v", rows)
+			}
+		})
+	}
 }
 
 // A stalled dependency ends at admission's own deadline, before the Lambda

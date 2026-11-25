@@ -13,7 +13,7 @@ import (
 func LogHeartbeat(ctx context.Context, progress *stageprogress.Progress, sequence uint64) {
 	level := slog.LevelDebug
 	attrs := []slog.Attr{slog.Uint64("sequence", sequence)}
-	if stageprogress.NativeReview(ctx) == progress {
+	if stageprogress.NativeReview(ctx) == progress || progress.LogAgentHeartbeats {
 		level = slog.LevelInfo
 		attrs = append(attrs, slog.Uint64("agent_output_bytes", progress.AgentOutputBytes.Load()),
 			slog.Int64("elapsed_ms", time.Since(progress.Started).Milliseconds()))

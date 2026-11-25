@@ -18,7 +18,7 @@ import (
 const hunkDiff = "diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+widget\n"
 
 func TestCallLogCompactsArtifactsOnlyWithCompleteEvidence(t *testing.T) {
-	record := CallRecord{ExecutionEvidence: &reviewer.EvidenceReference{Path: "index.json", Complete: true}}
+	record := CallRecord{ExecutionEvidence: &reviewer.EvidenceReference{Path: "index.json", SHA256: strings.Repeat("a", 64), SizeBytes: 1, Complete: true}}
 	for i := 0; i < 40; i++ {
 		record.Turns = append(record.Turns, TurnRecord{Number: i + 1, Artifact: strings.Repeat("x", 1<<20), ArtifactSHA256: "retained-hash"})
 	}
@@ -32,6 +32,20 @@ func TestCallLogCompactsArtifactsOnlyWithCompleteEvidence(t *testing.T) {
 	for _, turn := range result.Log[0].Turns {
 		if turn.Artifact != "" || !turn.ArtifactInEvidence || turn.ArtifactSHA256 != "retained-hash" {
 			t.Fatal("compaction lost artifact correlation")
+		}
+	}
+	record.ExecutionEvidence = &reviewer.EvidenceReference{Path: "consolidate/abcdefghijklmnop/result.json.gz", Complete: true}
+	unpinned := PipelineResult{}
+	if err := appendCall(&unpinned, record); err == nil {
+		t.Fatal("aggregate history limit not reported")
+	}
+	if len(unpinned.Log) != 1 || len(unpinned.Log[0].Turns) != len(record.Turns) ||
+		unpinned.Log[0].ValidationFailure == "" || unpinned.Log[0].ExecutionEvidence != record.ExecutionEvidence {
+		t.Fatal("compaction lost the call and its provisional capture reference")
+	}
+	for _, turn := range unpinned.Log[0].Turns {
+		if turn.Artifact != "" || turn.ArtifactInEvidence || turn.ArtifactSHA256 != "retained-hash" {
+			t.Fatal("compaction lost the hash or promised retention in a provisional capture")
 		}
 	}
 }
@@ -335,7 +349,7 @@ func TestSingletonStillReceivesAdvisoryFidelityCheck(t *testing.T) {
 	if !strings.Contains(result.Final.Review.OverallMarkdown, "\n\n"+overstated+"\n\n") || result.Final.Review.Event != EventComment {
 		t.Fatal("flagged comment was not published unchanged")
 	}
-	if !strings.Contains(logs.String(), `"normalization_fidelity_warning"`) || !strings.Contains(logs.String(), findings[0].ID) {
+	if !strings.Contains(logs.String(), `"consolidation_fidelity_warning"`) || !strings.Contains(logs.String(), findings[0].ID) {
 		t.Fatalf("warning not observable: %s", logs.String())
 	}
 	for _, prose := range []string{"qualifier", "double-charge", "twice"} {

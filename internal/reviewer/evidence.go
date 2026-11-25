@@ -198,7 +198,9 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 	c.ctx = logctx.With(context.WithoutCancel(ctx), append(cfg.correlation(), "provider", cfg.Provider)...)
 	c.uploadCtx, c.uploadCancel = context.WithCancel(c.ctx)
 	c.uploadDone = make(chan struct{})
-	if cfg.Sealed != nil {
+	if cfg.Sealed != nil && cfg.Sealed.Step != nil {
+		c.sealed = cfg.Sealed.Step.begin(ctx, *cfg).sealed
+	} else if cfg.Sealed != nil {
 		c.startSealed()
 	} else {
 		c.uploads = make(chan evidenceUpload, 1024)
@@ -358,14 +360,13 @@ func (s *evidenceStream) flush() {
 	if s.c.muse != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "muse-session-")) {
 		s.c.muse.observe(s.name, safe, changed || pemRedacted)
 	}
-	if s.c.sealed != nil && s.c.storageFailed {
-		s.c.sealed.result.StorageDiscardedBytes += int64(len(safe))
+	if s.c.sealed != nil && s.c.sealed.discardAfterFailure(len(safe)) {
 		zero(safe)
 		return
 	}
 	s.safe = append(s.safe, safe...)
 	if s.c.sealed != nil {
-		s.c.sealed.pending += len(safe)
+		s.c.sealed.trackPending(len(safe))
 	}
 	s.redacted = s.redacted || changed || pemRedacted
 	if len(s.safe) >= evidenceChunkBytes {
@@ -381,7 +382,7 @@ func (s *evidenceStream) commit() {
 		return
 	}
 	if s.c.sealed != nil {
-		s.c.sealed.pending -= len(s.safe)
+		s.c.sealed.trackPending(-len(s.safe))
 	}
 	s.c.putInvocation(s.name, s.safe, s.redacted, s.invocation)
 	zero(s.safe)
@@ -806,11 +807,7 @@ func (c *evidenceCapture) putInvocation(stream string, body []byte, redacted boo
 		return
 	}
 	if c.sealed != nil {
-		if c.storageFailed {
-			c.sealed.result.StorageDiscardedBytes += int64(len(body))
-			return
-		}
-		c.sealed.spool.Add(agentoutput.ScreenedRecord{Stream: stream, Call: c.cfg.Sealed.Call, Invocation: invocation,
+		c.sealed.add(agentoutput.ScreenedRecord{Stream: stream, Call: c.cfg.Sealed.Call, Invocation: invocation,
 			Redacted: redacted, Time: time.Now().UTC(), ElapsedMS: time.Since(c.started).Milliseconds(), Data: body})
 		return
 	}
@@ -923,15 +920,20 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	}
 	c.closed = true
 	c.mu.Unlock()
-	if c.sealed == nil {
+	shared := c.cfg.Sealed != nil && c.cfg.Sealed.Step != nil
+	if shared {
+		c.uploadCancel()
+	} else if c.sealed == nil {
 		close(c.uploads)
 	} else {
 		close(c.sealed.parts)
 	}
-	drain := time.AfterFunc(SealedCaptureDrainTimeout, c.uploadCancel)
-	<-c.uploadDone
-	drain.Stop()
-	defer c.uploadCancel()
+	if !shared {
+		drain := time.AfterFunc(SealedCaptureDrainTimeout, c.uploadCancel)
+		<-c.uploadDone
+		drain.Stop()
+		defer c.uploadCancel()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.index.Finished = nativeFinished.UTC()
@@ -944,7 +946,7 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	}
 	c.index.ExitCode = result.ExitCode
 	c.index.Signal = result.Signal
-	if c.sealed != nil {
+	if c.sealed != nil && !shared {
 		c.finishSealed()
 	}
 	c.index.Complete = c.err == nil
@@ -955,7 +957,12 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 		c.index.CodexReviewUsage = c.codex.report(c.index.Complete, result, runErr)
 	}
 	c.index.Outcome = string(Classify(runErr))
-	if c.sealed != nil {
+	if shared {
+		ref := c.cfg.Sealed.Step.recordCall(c.cfg.Sealed.Call, c.index)
+		if c.cfg.Result != nil {
+			*c.cfg.Result = ref
+		}
+	} else if c.sealed != nil {
 		c.retainSealed()
 	} else {
 		body, _ := json.MarshalIndent(c.index, "", "  ")

@@ -786,7 +786,7 @@ func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if published.AttributionErr != nil {
 		operationFailed(r.Context(), 503, "review_attribution_unavailable", published.AttributionErr, "run_id", id)
-		detail.Message = "The published review is available, but its consolidation evidence could not be verified, so source attribution and the total finding count are unavailable. Some findings may appear only in the review summary. This is expected for older runs or evidence larger than 8 MiB; open GitHub for publication details."
+		detail.Message = "The published review is available, but its consolidation evidence could not be verified, so source attribution and the total finding count are unavailable. Some findings may appear only in the review summary. This is expected for older runs; open GitHub for publication details."
 	} else {
 		detail.Message = "Findings and source agreement come from the run’s verified consolidation evidence. Source panels show the original native reviews. Open GitHub for published inline context and recovery actions."
 	}
@@ -841,17 +841,20 @@ func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Recor
 	if !ok {
 		return out, nil
 	}
-	raw, err := s.verified(ctx, id, manifests.ObjectIdentity{Path: attempt.ManifestPath, SizeBytes: attempt.ManifestSize, SHA256: attempt.ManifestSHA256}, artifacts.MaxManifestBytes)
-	var norm manifests.ConsolidationAttempt
-	if err == nil {
-		norm, err = manifests.DecodeConsolidationAttempt(raw)
-	}
-	if err == nil && (norm.RunID != id || norm.ConsolidationAttemptID != attempt.AttemptID || norm.ConsolidatedOutput == nil) {
+	var calls consolidationCalls
+	commit, ref, err := stage.LoadConsolidateResult(ctx, s.Artifacts, s.Bucket, id, attempt.AttemptID, func() func(findings.CallRecord) error {
+		calls = consolidationCalls{}
+		return calls.visit
+	})
+	norm, raw := commit.Manifest, commit.Output
+	if err == nil && (ref != (manifests.ObjectIdentity{Path: attempt.ManifestPath, SizeBytes: attempt.ManifestSize, SHA256: attempt.ManifestSHA256}) || norm.ConsolidatedOutput == nil) {
 		err = errors.New("consolidation identity mismatch")
 	}
 	if err == nil {
-		output := norm.ConsolidatedOutput
-		raw, err = s.verified(ctx, id, manifests.ObjectIdentity{Path: manifests.ConsolidationOutputPath(attempt.AttemptID), SizeBytes: output.SizeBytes, SHA256: output.SHA256}, findings.OutputLimitBytes)
+		if ref.Path == manifests.ConsolidationAttemptPath(attempt.AttemptID) {
+			output := norm.ConsolidatedOutput
+			raw, err = s.verified(ctx, id, manifests.ObjectIdentity{Path: manifests.ConsolidationOutputPath(attempt.AttemptID), SizeBytes: output.SizeBytes, SHA256: output.SHA256}, findings.OutputLimitBytes)
+		}
 	}
 	var review findings.Review
 	if err == nil {
@@ -860,7 +863,12 @@ func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Recor
 	if err != nil {
 		return out, err
 	}
-	evidence, attributionErr := s.consolidationEvidence(ctx, out.Manifest, norm)
+	if ref.Path == manifests.ConsolidationAttemptPath(attempt.AttemptID) {
+		if err := s.readHistoricalConsolidationCalls(ctx, id, norm, &calls); err != nil {
+			calls.err = err
+		}
+	}
+	evidence, attributionErr := calls.result(norm)
 	if attributionErr == nil {
 		// The verified consolidation evidence holds every finding of the attempt:
 		// a hidden line naming any other is rejected as the Publish task rejects
@@ -966,5 +974,13 @@ func (h Handler) workspaceActiveReview(w http.ResponseWriter, r *http.Request, i
 		}(i, p)
 	}
 	progress.Wait()
+	if commit, _, err := stage.LoadConsolidateManifest(r.Context(), h.Reviews.Artifacts, req.Bucket, req.RunID, req.ConsolidationAttemptID); err == nil {
+		if commit.Manifest.Outcome == "failed" {
+			detail.Message = "Consolidate failed. " + commit.Manifest.Failure
+		}
+	} else if !errors.Is(err, stage.ErrMissing) {
+		operationFailed(r.Context(), 503, "consolidation_progress_invalid", err, "run_id", req.RunID)
+		detail.Message = "Consolidate progress could not be verified. Check GitHub or retry shortly."
+	}
 	workspaceJSON(r.Context(), w, 200, detail)
 }

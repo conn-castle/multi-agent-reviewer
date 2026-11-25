@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -74,8 +75,24 @@ func rowKeys(r *row) []string {
 	return slices.Sorted(maps.Keys(r.sources))
 }
 
+func (a *attempt) sealedCapture() *reviewer.SealedEvidence {
+	switch {
+	case a.review != nil:
+		return a.review.Capture
+	case a.normalizeResult != nil:
+		return a.normalizeResult.Capture
+	case a.consolidateResult != nil:
+		return a.consolidateResult.Capture
+	default:
+		return nil
+	}
+}
+
 func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	ref, provider, operation := evidenceFor(a)
+	if a.consolidate != nil && a.consolidateResult == nil {
+		ref = p.historicalConsolidateCapture(a)
+	}
 	// This layout records the agent only in the capture index, so the agent
 	// carries the capture's reason on every path.
 	agentReason := func(reason string) {
@@ -115,11 +132,11 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	var body []byte
 	var partsReason string
 	var lastRecord int
-	if a.review != nil && a.review.Capture != nil {
-		body, _ = json.Marshal(a.review.Capture.Metadata)
-		for _, part := range a.review.Capture.Parts {
+	if capture := a.sealedCapture(); capture != nil {
+		body, _ = json.Marshal(capture.Metadata)
+		for _, part := range capture.Parts {
 			partKey := p.key(path.Dir(a.rel) + "/output/" + agentoutput.PartName(part.Sequence))
-			decoded, reason := p.checkLinkedSealedPart(partKey, part, a.review.Capture.Identity)
+			decoded, reason := p.checkLinkedSealedPart(partKey, part, capture.Identity)
 			if reason == "" {
 				if partsReason == "" && decoded.Records[0].Sequence != lastRecord+1 {
 					reason = p.reject(partKey, invalid)
@@ -133,7 +150,7 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 				p.sourceFor(r, partKey)
 			}
 		}
-		if final := a.review.Capture.FinalPart; partsReason == "" && a.review.Capture.Metadata.Complete && len(final) != 0 {
+		if final := capture.FinalPart; partsReason == "" && capture.Metadata.Complete && len(final) != 0 {
 			decoded, _, err := agentoutput.DecodeSealedPart(final)
 			if err != nil || len(decoded.Records) > 0 && decoded.Records[0].Sequence != lastRecord+1 {
 				partsReason = invalid
@@ -237,6 +254,41 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	if operation == "review" && (provider == reviewer.Codex || provider == reviewer.Muse) {
 		p.usage(r, g, id, key, provider, c, wire)
 	}
+}
+
+// Consolidate historically recorded capture in the ordered call log.
+func (p *projection) historicalConsolidateCapture(a *attempt) *reviewer.EvidenceReference {
+	m := a.consolidate
+	if m.SchemaVersion != manifests.ConsolidationAttemptSchema || m.CallLog == nil {
+		return nil
+	}
+	key := p.key(manifests.ConsolidationCallLogPath(m.ConsolidationAttemptID))
+	body, reason := p.linkedRecord(key, m.CallLog.SizeBytes, m.CallLog.SHA256, findings.CallLogLimitBytes)
+	if reason != "" {
+		return nil
+	}
+	var calls []findings.CallRecord
+	if err := json.Unmarshal(body, &calls); err != nil {
+		p.issue(key, invalid)
+		return nil
+	}
+	if len(calls) == 0 || calls[len(calls)-1].ExecutionEvidence == nil {
+		return nil
+	}
+	last := calls[len(calls)-1]
+	ref := *last.ExecutionEvidence
+	ref.Path = strings.TrimPrefix(ref.Path, p.prefix)
+	prefix := path.Dir(a.rel) + "/evidence/"
+	if last.Operation != string(findings.OpConsolidate) || !strings.HasPrefix(ref.Path, prefix) ||
+		artifacts.ValidRelativePath(strings.TrimSuffix(ref.Path, "/")) != nil {
+		p.issue(key, invalid)
+		return nil
+	}
+	if !strings.HasSuffix(ref.Path, "/index.json") {
+		p.issue(p.key(ref.Path), layout)
+		return nil
+	}
+	return &ref
 }
 
 func appendGap(gaps []reviewer.EvidenceGap, gap reviewer.EvidenceGap) []reviewer.EvidenceGap {
@@ -376,13 +428,19 @@ func (p *projection) findingDocument(a *attempt, all map[string]*attempt) (findi
 		}
 	}
 	inst := m.Instruction
-	instructionKey := p.key(folder + "/" + inst.Path)
-	if _, reason = p.linked(instructionKey, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes); reason != "" {
-		return findings.FindingDocument{}, nil, false
+	instructionKey, outputKey := p.key(a.rel), p.key(a.rel)
+	var body []byte
+	if a.normalizeResult != nil {
+		body = a.normalizeResult.Findings
+	} else {
+		instructionKey = p.key(folder + "/" + inst.Path)
+		if _, reason = p.linked(instructionKey, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes); reason != "" {
+			return findings.FindingDocument{}, nil, false
+		}
+		out := m.NormalizationOutput
+		outputKey = p.key(folder + "/" + out.Path)
+		body, reason = p.linkedRecord(outputKey, out.SizeBytes, out.SHA256, findings.OutputLimitBytes)
 	}
-	out := m.NormalizationOutput
-	outputKey := p.key(folder + "/" + out.Path)
-	body, reason := p.linkedRecord(outputKey, out.SizeBytes, out.SHA256, findings.OutputLimitBytes)
 	if reason == "" {
 		reason = version(body, "version", normalizationDocumentVersion(inst.Version))
 		if reason != "" {
@@ -427,7 +485,13 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 	if m.Warnings == nil {
 		return
 	}
-	raw, reason := p.linkedRecord(key, m.Warnings.SizeBytes, m.Warnings.SHA256, manifests.MaxWarningsBytes)
+	var raw []byte
+	var reason string
+	if a.consolidateResult != nil {
+		key, raw = p.key(a.rel), a.consolidateResult.Warnings
+	} else {
+		raw, reason = p.linkedRecord(key, m.Warnings.SizeBytes, m.Warnings.SHA256, manifests.MaxWarningsBytes)
+	}
 	if reason == "" {
 		reason = version(raw, "schema_version", manifests.FidelityWarningsSchema)
 		if reason != "" {
@@ -445,7 +509,7 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 	foundBy := map[string]string{}
 	var sources []string
 	// A historical consolidation attempt's warnings follow its pinned instruction.
-	if inst := oldConsolidateInstruction(m); inst != nil {
+	if inst := oldConsolidateInstruction(m); inst != nil && a.consolidateResult == nil {
 		instructionKey := p.key(strings.TrimSuffix(a.rel, "manifest.json") + inst.Path)
 		if _, reason := p.linked(instructionKey, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes); reason != "" {
 			return
@@ -516,12 +580,12 @@ func (p *projection) probeAttemptFiles(a *attempt) {
 		file := a.provider.NativeOutput
 		probe(folder+file.Path, file.SizeBytes, file.SHA256, findings.NativeBodyLimitBytes)
 	}
-	if a.normalization != nil && a.normalization.NormalizationOutput != nil {
+	if a.normalization != nil && a.normalization.NormalizationOutput != nil && a.normalizeResult == nil {
 		out, inst := a.normalization.NormalizationOutput, a.normalization.Instruction
 		probe(folder+out.Path, out.SizeBytes, out.SHA256, findings.OutputLimitBytes)
 		probe(folder+inst.Path, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes)
 	}
-	if a.consolidate != nil && a.consolidate.Warnings != nil {
+	if a.consolidate != nil && a.consolidate.Warnings != nil && a.consolidateResult == nil {
 		file := a.consolidate.Warnings
 		probe(folder+file.Path, file.SizeBytes, file.SHA256, manifests.MaxWarningsBytes)
 		if inst := oldConsolidateInstruction(a.consolidate); inst != nil {

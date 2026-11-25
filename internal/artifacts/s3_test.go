@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -773,5 +774,71 @@ func TestTimedOutReadKeepsTheServiceErrorCode(t *testing.T) {
 	}
 	if strings.Contains(logs(), "PRIVATE") {
 		t.Fatalf("S3 text leaked: %s", logs())
+	}
+}
+
+type prefixReadS3 struct {
+	*memoryS3
+	body           []byte
+	failures, gets int
+}
+
+func (s *prefixReadS3) GetObject(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	s.gets++
+	var body io.Reader = bytes.NewReader(s.body)
+	if s.gets <= s.failures {
+		body = io.MultiReader(bytes.NewReader(s.body[:2]), failingReader{err: io.ErrUnexpectedEOF})
+	}
+	sum := sha256.Sum256(s.body)
+	return &s3.GetObjectOutput{Body: io.NopCloser(body), ContentLength: aws.Int64(int64(len(s.body))), ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(sum[:]))}, nil
+}
+
+func TestReadObjectPrefixDistinguishesBodyAndParserFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		failures, gets int
+		storageErr     bool
+	}{
+		{name: "transient response", failures: 1, gets: 2},
+		{name: "exhausted response", failures: 3, gets: 3, storageErr: true},
+		{name: "invalid content", gets: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				body := []byte("manifest payload")
+				fake := &prefixReadS3{body: body, failures: tc.failures}
+				store := &S3{Client: fake}
+				invalid := errors.New("invalid manifest")
+				size, sum, err := store.ReadObjectPrefix(t.Context(), "mar-dev-bucket", "result.json.gz", 1024, func(r io.Reader) error {
+					buf := make([]byte, len("manifest"))
+					if _, err := io.ReadFull(r, buf); err != nil || tc.failures == 0 {
+						return invalid
+					}
+					if string(buf) != "manifest" {
+						t.Fatalf("bad replayed prefix: %q", buf)
+					}
+					return nil
+				})
+				switch {
+				case tc.storageErr:
+					d, ok := ServiceDetails(err)
+					if !ok || d.Operation != "ReadObject" || errors.Is(err, invalid) {
+						t.Fatalf("transport failure became content corruption: %v", err)
+					}
+				case tc.failures == 0:
+					if !errors.Is(err, invalid) {
+						t.Fatalf("parser error not preserved: %v", err)
+					}
+				default:
+					wantSize, wantSum := HashBytes(body)
+					if err != nil || size != wantSize || sum != wantSum {
+						t.Fatalf("body replay: %d %s %v", size, sum, err)
+					}
+				}
+				if fake.gets != tc.gets {
+					t.Fatalf("GET attempts=%d, want %d", fake.gets, tc.gets)
+				}
+			})
+		})
 	}
 }

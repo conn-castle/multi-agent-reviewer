@@ -55,7 +55,7 @@ func storedOutput(t *testing.T, overall, body string) []byte {
 
 // sentinelMessage is main's failure for stored output carrying the reserved
 // prefix (classified invalid_output), recorded from main.
-const sentinelMessage = "normalizer output: invalid_output: normalized output contains the publication marker sentinel"
+const sentinelMessage = "normalizer output: invalid_output: consolidated output contains the publication marker sentinel"
 
 func TestRevalidateAcceptsOneAttributionLine(t *testing.T) {
 	// The limit is written out so a changed production limit fails here.

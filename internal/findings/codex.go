@@ -96,6 +96,9 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 		observation, runErr := dispatch.turn(ctx, req, prompt, attempt)
 		if runErr != nil {
 			runErr = reviewer.WithSecondary(runErr, dispatch.close(ctx))
+			if dispatch.invocation != "" && !dispatch.stopped {
+				sequence.EvidenceGap("Agent Layer termination was unconfirmed when artifacts were captured")
+			}
 		}
 		evidenceErr := dispatch.retainArtifacts()
 		turn.SessionID, turn.InvocationID, turn.ProviderSessionID = dispatch.handle, dispatch.invocation, dispatch.turnProviderSession

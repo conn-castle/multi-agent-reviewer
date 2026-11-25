@@ -1,7 +1,6 @@
 package stage
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,6 +32,7 @@ type ConsolidateRequest struct {
 	Providers              []ProviderAttemptIdentity
 	Schemas                findings.OperationSchemas
 	FindingsAgent          findings.Agent
+	Capture                *reviewer.StepCapture
 	WorkDir                string
 }
 
@@ -40,6 +40,7 @@ type consolidateWork struct {
 	ConsolidateRequest
 	manifest ConsolidationManifest
 	started  time.Time
+	retained manifests.ConsolidateResult
 }
 
 func aggregateFailure(class reviewer.Classification, phase, message string) error {
@@ -48,7 +49,7 @@ func aggregateFailure(class reviewer.Classification, phase, message string) erro
 
 // ExecuteConsolidate verifies provider attempts and every successful native
 // review's committed normalization, groups the verified findings and commits the
-// v7 consolidation manifest last. A successful native review whose normalization
+// Consolidate result. A successful native review whose normalization
 // is missing, failed or invalid commits a FAILED aggregate: its findings never
 // silently disappear. All-native-failure is Skipped (existing policy).
 // Failures before the run's model selection is verified are uncommitted.
@@ -71,7 +72,7 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 		return result
 	}
 	if AllProvidersFailed(loaded) {
-		slog.InfoContext(ctx, "work_skipped", "operation", "group_findings", "reason", "no_successful_native_reviews", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID)
+		slog.InfoContext(ctx, "work_skipped", "operation", "consolidate_findings", "reason", "no_successful_native_reviews", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID)
 		result.Skipped = true
 		return result
 	}
@@ -122,13 +123,17 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 		input.Providers = append(input.Providers, entry)
 	}
 	work.manifest.Input = &input
-	phase = telemetry.Start(ctx, "download_diff")
+	diffEvent := telemetry.Event{Name: "download_diff"}
+	if !run.bundled {
+		diffEvent.Operation, diffEvent.Resource = "GetObject", "diff.patch"
+	}
+	finishDiff := telemetry.StartRequest(ctx, diffEvent)
 	diff, err := run.loadDiff(ctx, req.Store, req.Bucket, input.Diff)
-	phase(err)
+	finishDiff(telemetry.Event{}, err)
 	if err != nil {
 		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(ClassificationArtifactTransfer, "s3-download", "reviewed diff could not be verified"))
 	}
-	phase = telemetry.Start(ctx, "verify_extractions")
+	phase = telemetry.Start(ctx, "verify_normalize_results")
 	sources := make([]findings.ProviderSource, 0, len(loaded))
 	var sourceFindings []findings.SourceFinding
 	normalizations := map[string]LoadedNormalization{}
@@ -151,14 +156,16 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 	if normalizationErr != nil {
 		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, normalizationAggregateFailure(normalizationErr))
 	}
-	if err := persistConsolidationConfig(ctx, &work); err != nil {
+	if err := freezeConsolidationConfig(&work); err != nil {
 		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, err)
 	}
+	phase = telemetry.Start(ctx, "consolidate_findings")
 	piped, runErr := findings.RunConsolidate(ctx, req.FindingsAgent, findings.PipelineWork{
 		NativeWork: req.NativeWork, Agent: selection.Agent,
 		Model: model, Reasoning: reasoning, Diff: diff, WorkDir: req.WorkDir, Schemas: req.Schemas,
 		RunID: req.RunID, ConsolidationAttemptID: req.ConsolidationAttemptID,
 	}, sources, sourceFindings)
+	phase(runErr)
 	var warnings *manifests.FidelityWarnings
 	if runErr == nil {
 		warnings, runErr = fidelityWarnings(req, piped, normalizations)
@@ -176,7 +183,7 @@ func normalizationAggregateFailure(err error) error {
 	var rejected *reviewer.Error
 	if errors.As(err, &rejected) && rejected.Classification == reviewer.CredentialDetected && artifacts.ValidSHA256(rejected.DiscardedSHA256) {
 		failure := *rejected
-		failure.Phase = "group"
+		failure.Phase = "consolidate"
 		failure.Message = withOtherNormalizationDetail(failure.Message, err, rejected)
 		return reviewer.WithSecondary(&failure, err)
 	}
@@ -196,7 +203,7 @@ func normalizationAggregateFailure(err error) error {
 			}
 		}
 	}
-	return aggregateFailure(class, "extraction", strings.Join(parts, "; "))
+	return aggregateFailure(class, "normalize", strings.Join(parts, "; "))
 }
 
 // normalizationFailurePart renders one joined normalization failure the same way
@@ -208,13 +215,13 @@ func normalizationFailurePart(e error) string {
 	}
 	switch loadErr.Reason {
 	case NormalizationMissing:
-		return fmt.Sprintf("reviewer %s has no committed normalization; a successful native review is not a review without findings", loadErr.ReviewerKey)
+		return fmt.Sprintf("reviewer %s has no committed Normalize result", loadErr.ReviewerKey)
 	case NormalizationTransfer:
-		return fmt.Sprintf("reviewer %s normalization could not be read from storage", loadErr.ReviewerKey)
+		return fmt.Sprintf("reviewer %s Normalize result could not be read from storage", loadErr.ReviewerKey)
 	case NormalizationNotOK:
-		return fmt.Sprintf("reviewer %s normalization failed (%s)", loadErr.ReviewerKey, loadErr.Classification)
+		return fmt.Sprintf("reviewer %s Normalize result failed (%s)", loadErr.ReviewerKey, loadErr.Classification)
 	default:
-		return fmt.Sprintf("reviewer %s normalization failed verification: %v", loadErr.ReviewerKey, loadErr.Err)
+		return fmt.Sprintf("reviewer %s Normalize result failed verification: %v", loadErr.ReviewerKey, loadErr.Err)
 	}
 }
 
@@ -269,37 +276,19 @@ func flattenJoined(err error) []error {
 	return leaves
 }
 
-func persistConsolidationConfig(ctx context.Context, work *consolidateWork) error {
+func freezeConsolidationConfig(work *consolidateWork) error {
 	instruction, version, err := findings.InstructionFor(findings.OpConsolidate)
 	if err != nil {
 		return err
 	}
-	obj, err := putConsolidationObject(ctx, work.ConsolidateRequest, findings.InstructionFileName, []byte(instruction), "text/plain; charset=utf-8")
-	if err != nil {
-		return aggregateFailure(ClassificationArtifactTransfer, "s3-upload", "consolidation instruction could not be uploaded")
-	}
-	work.manifest.Instruction = &VersionedObject{Path: obj.Path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256, Version: version}
+	work.retained.Instruction = []byte(instruction)
+	work.manifest.Instruction = versionedObject(findings.InstructionFileName, version, work.retained.Instruction)
 	if len(work.Schemas.Final) == 0 {
 		return aggregateFailure(reviewer.LaunchFailed, "schema", "consolidated review schema is missing")
 	}
-	obj, err = putConsolidationObject(ctx, work.ConsolidateRequest, findings.SchemaObjectName, work.Schemas.Final, "application/json")
-	if err != nil {
-		return aggregateFailure(ClassificationArtifactTransfer, "s3-upload", "output schema could not be uploaded")
-	}
-	work.manifest.OutputSchema = &VersionedObject{Path: obj.Path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256, Version: findings.SchemaVersion}
+	work.retained.OutputSchema = work.Schemas.Final
+	work.manifest.OutputSchema = versionedObject(findings.SchemaObjectName, findings.SchemaVersion, work.retained.OutputSchema)
 	return nil
-}
-
-func putConsolidationObject(ctx context.Context, req ConsolidateRequest, relative string, body []byte, contentType string) (*RetainedObject, error) {
-	key, err := artifacts.ConsolidationKey(req.RunID, req.ConsolidationAttemptID, relative)
-	if err != nil {
-		return nil, err
-	}
-	size, sum := artifacts.HashBytes(body)
-	if err := req.Store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, contentType); err != nil {
-		return nil, err
-	}
-	return &RetainedObject{Path: relative, SizeBytes: size, SHA256: sum}, nil
 }
 
 // fidelityWarnings binds each advisory warning to its reviewer instance,
@@ -320,7 +309,7 @@ func fidelityWarnings(req ConsolidateRequest, piped findings.PipelineResult, nor
 		f, found := byID[w.FindingID]
 		normalization, linked := normalizations[manifests.ReviewerKey(f.Provider, f.ReviewerID)]
 		if !found || !linked || representative[w.FindingID] == "" {
-			return nil, aggregateFailure(reviewer.InvalidOutput, "group", "fidelity warning does not identify a grouped verified finding")
+			return nil, aggregateFailure(reviewer.InvalidOutput, "consolidate", "fidelity warning does not identify a grouped verified finding")
 		}
 		doc.Warnings = append(doc.Warnings, manifests.FidelityWarningRecord{
 			FindingID: w.FindingID, ReviewerID: f.ReviewerID, Provider: f.Provider, ProviderAttemptID: f.Attempt,
@@ -331,15 +320,15 @@ func fidelityWarnings(req ConsolidateRequest, piped findings.PipelineResult, nor
 		})
 	}
 	if err := manifests.ValidateFidelityWarnings(*doc); err != nil {
-		return nil, aggregateFailure(reviewer.InvalidOutput, "group", err.Error())
+		return nil, aggregateFailure(reviewer.InvalidOutput, "consolidate", err.Error())
 	}
 	return doc, nil
 }
 
-// commitConsolidation uploads the call log, warnings and published review,
-// then the manifest last. Advisory warnings never change the outcome.
+// commitConsolidation writes one result after native work and capture drain.
 func commitConsolidation(ctx context.Context, work consolidateWork, piped findings.PipelineResult, warnings *manifests.FidelityWarnings, runErr error) ConsolidateResult {
-	logctx.Phase(ctx, "commit_grouping_evidence", "provider", work.manifest.Agent)
+	logctx.Phase(ctx, "commit_consolidate_evidence", "provider", work.manifest.Agent)
+	capture := work.Capture.Finish(runErr)
 	if work.BeforeCommit != nil {
 		if err := work.BeforeCommit(); err != nil {
 			return ConsolidateResult{AttemptID: work.ConsolidationAttemptID, Err: err}
@@ -358,40 +347,32 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	if piped.Inspected != nil && artifacts.ValidSHA256(piped.Inspected.SHA256) {
 		manifest.RawModelOutputSHA256 = piped.Inspected.SHA256
 	}
+	doc := work.retained
+	path := manifests.ConsolidateResultPath(work.ConsolidationAttemptID)
+	doc.Capture = capture
 	if len(piped.LogBytes) > 0 {
-		if obj, err := putConsolidationObject(uploadCtx, work.ConsolidateRequest, findings.CallLogFileName, piped.LogBytes, "application/json"); err != nil {
-			fail(ClassificationArtifactTransfer, "s3-upload", "call log could not be uploaded")
-		} else {
-			manifest.CallLog = obj
-		}
+		doc.CallLog = piped.LogBytes
+		manifest.CallLog = retainedObject(findings.CallLogFileName, doc.CallLog)
 	}
 	if runErr == nil {
 		switch {
 		case piped.Final == nil:
 			fail(reviewer.InvalidOutput, "output", "consolidated output is missing")
 		case manifest.CallLog == nil:
-			fail(ClassificationArtifactTransfer, "s3-upload", "consolidation call log is missing")
+			fail(ClassificationArtifactTransfer, "s3-upload", "Consolidate call log is missing")
 		case warnings == nil:
 			fail(reviewer.InvalidOutput, "output", "fidelity warnings are missing")
 		}
 	}
 	if runErr == nil {
 		raw, err := json.Marshal(warnings)
-		if err == nil {
-			var obj *RetainedObject
-			if obj, err = putConsolidationObject(uploadCtx, work.ConsolidateRequest, manifests.ConsolidationWarningsName, append(raw, '\n'), "application/json"); err == nil {
-				manifest.Warnings = obj
-			}
-		}
 		if err != nil {
-			fail(ClassificationArtifactTransfer, "s3-upload", "fidelity warnings could not be uploaded")
-		}
-	}
-	if runErr == nil {
-		if obj, err := putConsolidationObject(uploadCtx, work.ConsolidateRequest, findings.OutputFileName, piped.Final.Canonical, "application/json"); err != nil {
-			fail(ClassificationArtifactTransfer, "s3-upload", "consolidated output could not be uploaded")
+			fail(reviewer.InvalidOutput, "output", "fidelity warnings could not be encoded")
 		} else {
-			manifest.ConsolidatedOutput = obj
+			doc.Warnings = append(raw, '\n')
+			manifest.Warnings = retainedObject(manifests.ConsolidationWarningsName, doc.Warnings)
+			doc.Output = piped.Final.Canonical
+			manifest.ConsolidatedOutput = retainedObject(findings.OutputFileName, doc.Output)
 			review := piped.Final.Review
 			result.Review = &review
 			result.Warnings = warnings.Warnings
@@ -415,6 +396,7 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	}
 	if class != reviewer.Success {
 		manifest.ConsolidatedOutput, manifest.Warnings = nil, nil
+		doc.Output, doc.Warnings = nil, nil
 		result.Review, result.Warnings = nil, nil
 	}
 	completed := work.Now()
@@ -425,21 +407,16 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	manifest.Failure = reviewer.FailureMessage(runErr)
 	result.Manifest = manifest
 	result.Err = runErr
-	raw, err := EncodeConsolidation(manifest)
-	var key string
+	doc.Manifest, doc.Measurements = manifest, telemetry.FinishMeasurements(ctx)
+	raw, err := doc.EncodeCommit(uploadCtx)
+	result.Manifest = doc.Manifest
 	if err == nil {
-		key, err = artifacts.ConsolidationKey(work.RunID, work.ConsolidationAttemptID, "manifest.json")
-	}
-	size, sum := artifacts.HashBytes(raw)
-	if err == nil {
-		err = work.Store.PutImmutable(uploadCtx, work.Bucket, key, bytes.NewReader(raw), size, sum, "application/json")
+		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(uploadCtx, work.Store, work.Bucket, work.RunID, manifests.ConsolidationAttemptPath(work.ConsolidationAttemptID), path, raw)
 	}
 	if err != nil {
 		result.Review, result.Warnings = nil, nil
 		result.Manifest.Outcome, result.Manifest.Classification = "failed", string(ClassificationArtifactTransfer)
-		result.Err = reviewer.WithSecondary(runErr, aggregateFailure(ClassificationArtifactTransfer, "manifest", "consolidation manifest could not be uploaded"))
-		return result
+		result.Err = reviewer.WithSecondary(runErr, &reviewer.Error{Provider: manifests.ScopeAggregate, Classification: ClassificationArtifactTransfer, Phase: "result", Message: "Consolidate result could not be committed", Cause: err})
 	}
-	result.ManifestSHA256, result.ManifestSize = sum, size
 	return result
 }

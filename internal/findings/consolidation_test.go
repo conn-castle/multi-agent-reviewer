@@ -100,7 +100,7 @@ func TestFlaggedUnfaithfulRewritesPublishNormallyAndAuditCatchesThem(t *testing.
 			FindingID string `json:"finding_id"`
 			Selected  bool   `json:"selected"`
 		}
-		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "normalization_fidelity_warning" {
+		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "consolidation_fidelity_warning" {
 			selected[byID[event.FindingID].Comment] = event.Selected
 		}
 	}

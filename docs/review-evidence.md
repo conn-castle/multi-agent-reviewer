@@ -113,10 +113,31 @@ layouts. For new reviews, Normalize and Consolidate source links name the
 Review result key. The source link size and SHA-256 identify its embedded
 native bytes.
 
-Normalize and Consolidate still write screened pieces and a terminal
-`index.json` per capture. The index records the requested selection,
-native version, ordered chunks, usage and gaps. Use the run manifest for the
-intended selection when a failure happens before settings are resolved.
+Normalize commits `normalize/<reviewer>/<attempt>/result.json.gz` with its
+manifest, frozen instruction, findings verified against the native review,
+capture and measurements, and ordered call log. After a caught launch
+failure, status can commit the failed result and retain `launch-evidence`
+in the same attempt folder.
+
+Consolidate commits `consolidate/<attempt>/result.json.gz` with its manifest,
+fidelity warnings, frozen instruction and output schema, validated review,
+capture and measurements, and ordered call log. The schema and manifest lead
+each gzip document. Progress readers stop at the manifest. The completion
+broker verifies all members and their linked inputs before signalling.
+The Check can read through the warnings without downloading the call log.
+The artifacts within these results retain byte lengths and SHA-256 pins.
+
+Normalize and Consolidate capture covers the entire attempt. Its inventory
+is ordered across calls, and its completeness and gaps account for every
+call and any loss that occurs while storing parts. Each call retains its own
+capture metadata. Historical Consolidate manifests pinned the last call's
+capture, so their completeness can differ when an earlier call had a gap.
+Phase and request timings are retained in the result's measurements.
+
+The instructions and schema are fixed before the call and stored with the
+result. An abrupt kill can leave only sealed parts and CloudWatch diagnostics.
+Readers also verify the historical `extraction/` and `normalization/`
+layouts. Both canonical commits for the same attempt constitute an invalid record.
 
 MAR redacts known invocation credentials, high-confidence credential fields/
 token forms, and private-key blocks before durable writes, including split
@@ -128,10 +149,11 @@ no automatic artifact expiration/deletion policy.
 
 ## Agent output parts
 
-Review commits screened records to its in-memory spool every five seconds
-and writes a gzip part whenever it accumulates 4 MiB of screened bytes.
-Full parts live at `review/<provider>/<reviewer>/<attempt>/output/<sequence>.gz`, with
-six-digit sequences starting at `000001`. The Review result carries the
+All three steps commit screened records to memory every five seconds. Review
+seals a gzip part at 4 MiB. Normalize and Consolidate keep captures up to and
+including 4 MiB in the result and seal full parts after that threshold. Full
+parts live at `output/<sequence>.gz` under each attempt folder, starting at
+`000001.gz`. Each result carries the
 ordered part sizes and hashes, capture metadata, and the final gzip member.
 The final member contains the remaining records and can be empty. Each
 `agent-output-part.v2` document identifies its ECS task or local invocation
@@ -216,13 +238,11 @@ diagnostics command then adds a `capture dropped bytes` gap for a terminal
 with dropped bytes, without exposing output.
 An empty listing provides no captured sequence to assess.
 
-The later capture writer will use this format for the reviewer, normalization and
-consolidation tasks. It will seal each part at 4 MiB or after 10 minutes, cap retained
-stream data at 128 MiB and close the sequence on completion or a drained stop. The writer
-logs an error when its bounded attempts to save fail. A missing terminal
+The earlier format allowed parts to seal at 4 MiB or after 10 minutes and
+capped retained stream data at 128 MiB. A missing terminal
 leaves the sequence incomplete and the reader can still inspect verified
 parts. The step's product classification remains visible alongside the capture
-gap. This release only reads these objects.
+gap. Current readers still accept these objects.
 
 ### Capture references and readers
 
@@ -247,11 +267,11 @@ within the same run. Parts references always stay within their own step.
 | Management                                    | Progress reads the provider manifest. Published finding attribution reads the verified consolidation call log, including its existing inline input/output, and has no capture-body dependency.                                                               |
 | Resume and recovery                           | Reuse verified native results independently of the capture format. Normalization outcomes use the shared loader and retained ECS stop proof accepts either stop report.                                                                                     |
 | Launch reconciler                             | Reads the existing attempt manifest and launch evidence where applicable. A capture reference does not replace launch or completion proof.                                                                                                               |
-| Completion broker                             | Uses the shared loaders and publication artifact verification. The committed result digest continues to depend on the manifest identities.                                                                                                              |
+| Completion broker                             | Checks canonical commit identities and input pins. For new Normalize and Consolidate results it reads the manifest prefix.                                                                                                              |
 | Hosted CLI verification                       | Decodes the committed provider manifests. Fixture verification also uses the shared normalization loader to check an injected normalization outcome.                                                                                                           |
-| Offline diagnostics and local mirror          | Diagnostics checks each legacy index and its chunks or discovers and verifies all parts even when no attempt manifest was committed. The local mirror continues to transfer the legacy capture made by its local writer.                                 |
+| Offline diagnostics and local mirror          | Diagnostics checks each legacy index and its chunks or discovers and verifies all parts even when no attempt manifest was committed. The local mirror verifies and transfers full sealed parts.                                 |
 
-Normalization and consolidation AI call logs keep their existing body, lookup and
+Normalize and Consolidate results embed the existing call-log body and
 integrity checks. The offline diagnostics reader understands a part reference
 when one appears in a call log.
 
@@ -431,7 +451,7 @@ Exact safe Normalize and Consolidate instructions, inputs, schemas, outputs, and
 validation results are retained in call logs. Normalization also binds the finding
 CLI help text. Finding source bytes/code quotations are checked mechanically;
 complete coverage does not prove correct interpretation or finding quality.
-Consolidate's protected warning artifact can be empty; reasons stay private while
+Consolidate's protected warning list can be empty; reasons stay private while
 warning identities are visible. Advisory fidelity warnings do not block otherwise
 valid publication.
 
@@ -468,20 +488,18 @@ start without a completion identifies the in-flight phase, including lock
 release, database or sampler cleanup, and the result write. A hard kill can
 leave the result and its in-memory measurements unwritten.
 
-The Review result embeds timings and ECS task metadata, including available
-image-pull and container startup timestamps. It records the MAR process peak
+Review, Normalize, and Consolidate results embed timings and ECS task metadata, including available
+image-pull and container startup timestamps. They record the MAR process peak
 memory and CPU, sampled task-resource summary, and reasons for unavailable
 measurements.
 
-Normalize and Consolidate store numbered timing events and separate
-task metadata with available image-pull and container lifecycle timestamps.
 Authentication has its own scoped timing. Device and browser approval remain
 a separate human interval.
 Canonical timing and capture sources are
 [telemetry](../internal/telemetry/), [process diagnostics](../internal/reviewer/process_diagnostics.go),
 and the [collector](../scripts/review-diagnostics.mjs).
 
-Look under the stage or historical Review attempt's timing prefix for numbered
+Look under the stage or historical Review, Normalize, or Consolidate attempt's timing prefix for numbered
 JSON events. Status worker timing appears as `stage_timing` logs at Debug. Older reviews may still
 have numbered events under `status/timing/`. A sibling `task.json`, when
 present, identifies the ECS task. Order events by their `time` field. At Error,
@@ -593,13 +611,13 @@ heartbeat can also use the ARN from the sampler's own metadata read. Lambda
 startup records and messages bridged from the Lambda runtime library may carry
 only the common fields.
 
-Review emits an INFO `heartbeat` at startup and every 60 seconds while the
-command is alive. It includes elapsed time and the active phase. Other stages
-emit their heartbeat at DEBUG.
+Review, Normalize, and Consolidate emit an INFO `heartbeat` at startup and
+every 60 seconds while the command is alive. It includes elapsed time and the
+active phase. Other stages emit their heartbeat at DEBUG.
 This includes time spent in cleanup and trusted completion. `sequence` starts
 at 1 for each task and advances per scheduled attempt. Join with other task
 records by `task_arn`, or find the run's heartbeats by `run_id` when available.
-A review heartbeat also carries the screened `provider`, `reviewer_id` and
+An agent heartbeat also carries the screened `provider`, `reviewer_id` and
 `provider_attempt_id` available from its request. When the request omits
 `reviewer_id`, it defaults to the provider. Sequence 1 marks command startup.
 A stage attaches `generation` after checking stored recovery input. A missing
@@ -615,15 +633,14 @@ dropped with no such sign, between two delivered heartbeats or after the last
 one, including the lines about how the task ended. How often either happens
 awaits measurement on an installation.
 
-`part` names the active top-level stage timing span. Publication's main work
-and consolidation's durable-timing setup have no such span, so heartbeats name
-them `finalize` and `initialize_durable_timing` without adding timing records
-or lines. `part` is absent between these and for sign-in and catalog tasks.
+`part` names the active top-level stage timing span. Publication uses a `finalize` marker for its main work. `part` is absent between
+spans and for sign-in and catalog tasks.
 `agent_output_bytes` is the number of bytes of agent output MAR has read so
 far in this step, and it only grows. Review counts the stdout and stderr MAR
 reads from the native process, including continuation output. Normalization and
 consolidation count the provider stdout and stderr that the existing follower
-reads from each turn's detached worker. Review starts the counter at zero. Other stages omit it until output is read. For detached workers it is a
+reads from each turn's detached worker. Review, Normalize, and Consolidate emit
+INFO heartbeats and start the counter at zero. For detached workers it is a
 lower bound: output MAR could not read is not in it, such as a file removed
 before it was opened, a capture gap, output past an evidence limit, or a worker
 still writing after a failed turn. A count that has stopped growing means
@@ -638,7 +655,7 @@ emit Info `github_check_receipt`. The Check shows the current status, and the
 attempt manifests and workflow history hold the underlying outcomes.
 
 In task log groups, use the task ARN to find the last phase, failures, memory
-pressure and stop evidence. Include `heartbeat` for Review tasks at the default log level.
+pressure and stop evidence. Include `heartbeat` for Review, Normalize, and Consolidate tasks at the default log level.
 
 ```sql
 fields @timestamp, level, msg, operation, reason, part, memory_bytes, cpu_percent
@@ -653,9 +670,9 @@ expire. Older request records use `request_id` where current records use
 top-level `request_id` name is reserved for a future review request ID.
 
 Search for Error `stage_failure` when a stage could not finish, and Error
-`normalization_completion` when consolidation could not produce a review.
+`consolidate_completion` when consolidation could not produce a review.
 A committed reviewer or normalization failure can appear at Warning in
-`review_completion` or `extraction_completion`. These messages retain Error
+`review_completion` or `normalize_completion`. These messages retain Error
 when required work or evidence could not be retained, and `review_completion`
 is Error when shared credential storage failed (`phase=auth-source`,
 `classification=launch_failed`), as the primary or a secondary failure. Error
@@ -666,11 +683,10 @@ AWS operation and for Debug `service_failure` when tracing expected absence or
 retryable attempts.
 
 A Normalize task that finds its branch's native review failed writes an Info
-`extraction_completion` with `status=skipped` and
+`normalize_completion` with `status=skipped` and
 `skip_reason=skipped_native_failure`. It has no `committed` field, so
-`committed=false` still means only a failed commit. It writes no normalization
-manifest. A branch for which no normalization task ran has no
-`extraction_completion`; the reporter's `review_extraction_branch` carries the
+`committed=false` still means only a failed commit. It writes no Normalize result. A branch for which no Normalize task ran has no
+`normalize_completion`; the reporter's `review_normalize_branch` carries the
 branch's `extraction` status, which can also be `skipped_native_failure`.
 
 On the 64th distinct `execution_evidence_gap`, the Error includes
@@ -690,7 +706,7 @@ step, which runs before the execution ends, does not write it; a retry of the
 later report writes it again. No other missing record is logged: the Check shows
 it, and a step that an interrupted, failed or timed-out execution cut short has
 that execution's own failure records. When a Normalize branch's status cannot be derived, or its launch
-failure cannot be recorded, Error `review_extraction_branch` names the
+failure cannot be recorded, Error `review_normalize_branch` names the
 reviewer, provider attempt and ECS `task_arn` when available, and states with
 `failure_recorded` and `record_failure` whether the branch's failure evidence
 was saved. Search the Info Check receipt for the observed write or a superseded skip. A skipped
@@ -1053,8 +1069,8 @@ as Antigravity declining a continuation with
 `continuation_deadline_insufficient`. A native process's retained `started`
 event records that bound as its deadline. Review records the reason
 `deadline_reserve` in `review_completion`; normalization and consolidation record only
-the phase, which nothing else produces, in `extraction_completion` and
-`normalization_completion`. Work that runs no agent, such as fixture normalization
+the phase, which nothing else produces, in `normalize_completion` and
+`consolidate_completion`. Work that runs no agent, such as fixture normalization
 and consolidation, or consolidation with no findings, completes as usual. A detached
 dispatch launch in flight runs to its existing 30-second bound, which the
 reserve counts, and its agent is then stopped. The reserve covers one successful
@@ -1151,7 +1167,7 @@ memory usage. The working-set peak excludes reclaimable file cache when that
 counter is available. A missing measurement indicates insufficient usable
 samples. An abrupt kill can prevent the final line.
 
-For Review, search for `heartbeat` by `task_arn` at the default INFO level. Its
+Search for `heartbeat` by `task_arn` at the default INFO level for Review, Normalize, and Consolidate. Its
 `memory_bytes` is the latest accepted raw container memory sample, including
 file cache. Its `cpu_percent` is the latest measured interval's percentage of
 allocated CPU. A start, stale sample or CPU counter reset may leave fields

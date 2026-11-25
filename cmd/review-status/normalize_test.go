@@ -160,12 +160,12 @@ func TestNormalizationHandlerRecordsConcurrentCaughtFailures(t *testing.T) {
 		t.Fatal("branch artifact reads did not overlap")
 	}
 	for _, provider := range []string{"codex", "claude"} {
-		key := "runs/" + id + "/" + manifests.NormalizationAttemptPath(provider, "testnorm00000001")
+		key := "runs/" + id + "/" + manifests.NormalizeResultPath(provider, "testnorm00000001")
 		var body bytes.Buffer
-		if _, _, err := store.GetExact(context.Background(), bucket, key, &body, artifacts.MaxManifestBytes); err != nil {
+		if _, _, err := store.GetExact(context.Background(), bucket, key, &body, manifests.MaxFindingsResultBytes); err != nil {
 			t.Fatalf("%s branch manifest not retained: %v", provider, err)
 		}
-		if _, err := manifests.DecodeNormalizationAttempt(body.Bytes()); err != nil {
+		if _, err := manifests.DecodeNormalizeResult(body.Bytes()); err != nil {
 			t.Fatalf("%s branch manifest invalid: %v", provider, err)
 		}
 	}

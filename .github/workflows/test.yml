@@ -111,12 +111,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for attempt in 1 2 3 4; do
-            timeout -k 5s 45s gh release download v1.3.0 --repo conn-castle/agent-layer --pattern al-linux-amd64 --output "$RUNNER_TEMP/al" --clobber && break
+            timeout -k 5s 45s gh release download v1.4.0 --repo conn-castle/agent-layer --pattern al-linux-amd64 --output "$RUNNER_TEMP/al" --clobber && break
             [ "$attempt" -lt 4 ] || exit 1
             sleep "$((1 << (attempt - 1)))"
           done
           unset GH_TOKEN
-          echo "8d19abcac4a24d7a6fbfc01c2f500c8e9517c3e2b82e08a443fa3d86b46f98ac  $RUNNER_TEMP/al" | sha256sum --check
+          echo "bfd7dcab9604cde5c2c2bb3b9ff527171cd3b589349bda2b0f50653ee0a491c5  $RUNNER_TEMP/al" | sha256sum --check
           chmod 0555 "$RUNNER_TEMP/al"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - &verify-rds-ca

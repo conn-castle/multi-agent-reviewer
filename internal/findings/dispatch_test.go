@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -166,6 +167,49 @@ func TestDispatchTransportFailureDoesNotAskModelToCorrect(t *testing.T) {
 	}
 }
 
+func TestDispatchCaptureIsIncompleteWithoutStopProof(t *testing.T) {
+	r := &correctingRunner{t: t, respond: func(_ int, _ reviewer.ProcessSpec, handle string) (string, string) {
+		return "partial provider output", handle
+	}}
+	cfg, req := correctionFixture(t, agentRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		switch spec.Args[1] {
+		case "wait", "inspect", "cancel":
+			return reviewer.ProcessResult{}, errors.New("dispatch stop proof unavailable")
+		default:
+			result, err := r.Run(ctx, spec)
+			if err != nil {
+				return result, err
+			}
+			var observation dispatchObservation
+			if err := json.Unmarshal(result.Stdout, &observation); err != nil {
+				t.Fatal(err)
+			}
+			observation.State, observation.Stopped = "running", false
+			result.Stdout, _ = json.Marshal(observation)
+			return result, nil
+		}
+	}))
+	step := &reviewer.StepCapture{Identity: agentoutput.Invocation{Local: "localcapture0001"}, Path: "consolidate/abcdefghijklmnop/result.json.gz"}
+	ref := &reviewer.EvidenceReference{}
+	cfg.Evidence = &reviewer.EvidenceConfig{Directory: t.TempDir(), Provider: req.Agent, Model: req.Model, Reasoning: req.Reasoning,
+		Operation: string(req.Operation), Sealed: &reviewer.SealedCaptureConfig{Step: step, Call: 1}, Result: ref}
+	runErr := NewDispatch(cfg).Run(t.Context(), req)
+	capture := step.Finish(runErr)
+	if runErr == nil || capture == nil || capture.Validate() != nil || capture.Metadata.Complete || ref.Complete || ref.Gap == "" {
+		t.Fatalf("capture should record the missing stop proof: ref=%+v, run error=%v", ref, runErr)
+	}
+	part, _, err := agentoutput.DecodeSealedPart(capture.FinalPart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range part.Records {
+		if record.Stream == "dispatch-result.md" && bytes.Contains(record.Data, []byte("partial provider output")) {
+			return
+		}
+	}
+	t.Fatal("available output was lost when stop proof failed")
+}
+
 func TestDispatchRecoveryInspectionFailureStillCancelsExactWorker(t *testing.T) {
 	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
 		return submitConsolidationFixture(t, spec, validSelection), handle
@@ -240,7 +284,7 @@ func TestDispatchCompletedWaitPreservesStopProofWhenCallerCancels(t *testing.T) 
 	}
 	turns := readTurns(t, req.OutputPath)
 	for dir := range r.calls {
-		body, err := os.ReadFile(filepath.Join(dir, ".agent-layer/tmp/runs", turns[0].InvocationID, "result.md"))
+		body, err := os.ReadFile(filepath.Join(dir, ".agent-layer/state/runs", turns[0].InvocationID, "result.md"))
 		if err != nil || string(body) != validSelection {
 			t.Fatal("completed answer evidence lost")
 		}
@@ -434,7 +478,7 @@ sleep 60
 	if len(requests) != 1 || requests[0] != turns[0].InvocationID {
 		t.Fatalf("wrong worker cancel request: %v, turn=%+v", requests, turns[0])
 	}
-	body, err := os.ReadFile(filepath.Join(work, ".agent-layer/tmp/runs", turns[0].InvocationID, "dispatch.json"))
+	body, err := os.ReadFile(filepath.Join(work, ".agent-layer/state/runs", turns[0].InvocationID, "dispatch.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -326,32 +326,43 @@ func (h *harness) provider(index int, class string) {
 	h.put(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID), m)
 }
 
-// normalization commits one branch's normalization through the stage boundary the
-// normalization task uses. runErr nil commits a verified one-finding extraction.
+// The Check also reports attempts written by the historical stage layout.
 func (h *harness) normalization(index int, runErr error) stage.NormalizationResult {
 	h.t.Helper()
 	p := h.input.Providers[index]
-	ctx := context.Background()
-	work, err := stage.PrepareNormalization(ctx, h.store, h.input.Bucket, stage.NormalizationIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: normID})
+	id := stage.NormalizationIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: normID}
+	work, err := stage.PrepareNormalization(context.Background(), h.store, h.input.Bucket, id)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	capture := []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`)
-	evidence := "runs/" + runID + "/" + manifests.NormalizationPath(p.ReviewerKey(), normID, "evidence/call-01/index.json")
-	h.store.objects[evidence] = capture
-	size, sum := artifacts.HashBytes(capture)
-	body := nativeBody(p.Provider)
-	doc, _ := json.Marshal(findings.FindingDocument{Version: findings.NormalizationSchemaVersion, SourceSHA256: fmt.Sprintf("%x", sha256.Sum256(body)), NextID: 2, Complete: true,
-		Selections: []findings.FindingSelection{{ID: "entry-1", Kind: "finding", Start: 0, End: len(body) - 1, Comment: "### Empty input panics\n\nThe parser panics on empty input."}}})
-	result := findings.PipelineResult{Log: []findings.CallRecord{{ExecutionEvidence: &reviewer.EvidenceReference{Path: evidence, Complete: true, SizeBytes: size, SHA256: sum}}}, LogBytes: []byte("[]\n")}
+	store := func(name string, raw []byte) *manifests.RetainedObject {
+		h.store.objects["runs/"+runID+"/"+manifests.NormalizationPath(id.ReviewerKey(), normID, name)] = raw
+		size, sum := artifacts.HashBytes(raw)
+		return &manifests.RetainedObject{Path: name, SizeBytes: size, SHA256: sum}
+	}
+	instruction, version, _ := findings.InstructionFor(findings.OpNormalize)
+	inst := store("instruction", []byte(instruction))
+	capture := store("evidence/call-01/index.json", []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`))
+	now := time.Now().UTC().Format(time.RFC3339)
+	m := manifests.NormalizationAttempt{
+		SchemaVersion: manifests.NormalizationAttemptSchema, RunID: runID, ReviewerID: work.Identity.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: normID,
+		Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, Input: work.Input, StartedAt: now, CompletedAt: now,
+		Instruction:       &manifests.VersionedObject{Path: inst.Path, Version: version, SizeBytes: inst.SizeBytes, SHA256: inst.SHA256},
+		CallLog:           store("call-log", []byte("[]\n")),
+		ExecutionEvidence: &reviewer.EvidenceReference{Path: manifests.NormalizationPath(id.ReviewerKey(), normID, capture.Path), SizeBytes: capture.SizeBytes, SHA256: capture.SHA256, Complete: true},
+		Outcome:           "failed", Classification: string(reviewer.Classify(runErr)), Failure: reviewer.FailureMessage(runErr),
+	}
+	status := manifests.NormalizationFailed
 	if runErr == nil {
-		result.Normalization = doc
+		body := nativeBody(p.Provider)
+		doc, _ := json.Marshal(findings.FindingDocument{Version: findings.NormalizationSchemaVersion, SourceSHA256: fmt.Sprintf("%x", sha256.Sum256(body)), NextID: 2, Complete: true,
+			Selections: []findings.FindingSelection{{ID: "entry-1", Kind: "finding", Start: 0, End: len(body) - 1, Comment: "### Empty input panics\n\nThe parser panics on empty input."}}})
+		m.Outcome, status = "success", manifests.NormalizationRecorded
+		m.NormalizationOutput = store(manifests.NormalizationOutputName, doc)
 	}
-	committed := stage.CommitNormalization(ctx, stage.NormalizationCommit{Store: h.store, Work: work, Started: time.Now().Add(-time.Minute), Result: result, RunErr: runErr})
-	if !stage.NormalizationCommitted(committed) || (runErr == nil) != (committed.Status == manifests.NormalizationRecorded) {
-		h.t.Fatalf("Normalize was not committed as requested: %+v", committed)
-	}
-	return committed
+	raw, _ := json.Marshal(m)
+	ref := store("manifest.json", raw)
+	return stage.NormalizationResult{Identity: work.Identity, Manifest: m, Status: status, ManifestPath: manifests.NormalizationAttemptPath(id.ReviewerKey(), normID), ManifestSize: ref.SizeBytes, ManifestSHA256: ref.SHA256}
 }
 
 func (h *harness) normalized(class string, warnings ...manifests.FidelityWarningRecord) {

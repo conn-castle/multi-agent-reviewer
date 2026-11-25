@@ -132,22 +132,11 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 		}
 	}
 	if successes > 0 {
-		var b bytes.Buffer
-		key, _ := artifacts.RunKey(req.RunID, manifests.ConsolidationAttemptPath(req.ConsolidationAttemptID))
-		if _, _, err := store.GetExact(ctx, req.Bucket, key, &b, artifacts.MaxManifestBytes); err != nil {
-			absent, probeErr := artifacts.Absent(ctx, store, req.Bucket, key, err)
-			if probeErr != nil {
-				return out, failure.Wrap("consolidation attempt manifest could not be read", errors.Join(err, probeErr))
-			}
-			if absent {
-				return out, failure.Wrap("consolidation attempt manifest is missing", errors.Join(stage.ErrMissing, err))
-			}
-			return out, err
-		}
-		m, err := manifests.DecodeConsolidationAttempt(b.Bytes())
+		commit, _, err := stage.LoadConsolidateResult(ctx, store, req.Bucket, req.RunID, req.ConsolidationAttemptID, nil)
 		if err != nil {
-			return out, err
+			return out, failure.Wrap("Consolidate result could not be verified", err)
 		}
+		m := commit.Manifest
 		if m.SchemaVersion != manifests.ConsolidationAttemptSchema || m.RunID != req.RunID || m.ConsolidationAttemptID != req.ConsolidationAttemptID || m.Outcome != "failed" || m.Classification != "usage_limit" {
 			return out, ErrIneligible
 		}

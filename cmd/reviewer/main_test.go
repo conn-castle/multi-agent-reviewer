@@ -133,7 +133,7 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 			for _, line := range lines {
 				switch line["msg"] {
 				case "heartbeat":
-					if stage != "review" || line["level"] != "INFO" {
+					if (stage != "review" && stage != "extract" && stage != "normalize") || line["level"] != "INFO" {
 						t.Fatalf("unexpected default heartbeat: %v", line)
 					}
 				case "stage_timing", "task_resource_usage", "task_resource_usage_unavailable":
@@ -940,8 +940,8 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 			"review status: SUCCEEDED",
 			"codex: usage_limit — codex exec-review: usage_limit: subscription usage limit was reached (exit code 1)",
 			"claude-low: success",
-			"normalization: usage_limit",
-			"hosted review incomplete: codex usage_limit, normalization usage_limit",
+			"consolidate: usage_limit",
+			"hosted review incomplete: codex usage_limit, consolidate usage_limit",
 		}},
 		{name: "missing normalization record", codex: reviewer.Success, wantCode: 1, wantReason: "verification_failed", wantLines: []string{"review verification failed: consolidation manifest is missing"}},
 	} {
@@ -1023,7 +1023,7 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 			if json.Unmarshal(line, &record) != nil {
 				t.Fatalf("%s invalid log: %s", stage, line)
 			}
-			if record["msg"] == "work_phase" || stage == "review" && record["msg"] == "heartbeat" {
+			if record["msg"] == "work_phase" || (stage == "review" || stage == "extract" || stage == "normalize") && record["msg"] == "heartbeat" {
 				continue
 			}
 			if record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
@@ -1058,7 +1058,7 @@ func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 				if json.Unmarshal(line, &record) != nil {
 					t.Fatalf("%s invalid log: %s", stage, line)
 				}
-				if record["msg"] == "work_phase" || stage == "review" && record["msg"] == "heartbeat" {
+				if record["msg"] == "work_phase" || (stage == "review" || stage == "extract" || stage == "normalize") && record["msg"] == "heartbeat" {
 					continue
 				}
 				if record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {

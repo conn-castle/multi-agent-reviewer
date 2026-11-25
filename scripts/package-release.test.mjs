@@ -306,7 +306,12 @@ test("packages browser metadata and matching checksums without public CLI archiv
   // completion; the full management function keeps reading that progress.
   const application = bundle.application_template.Resources;
   const fullManagement = application[application[bundle.application_template.Outputs.ManagementUrl.Value["Fn::GetAtt"][0]].Properties.TargetFunctionArn["Fn::GetAtt"][0]];
-  const fullStatements = JSON.stringify(Object.values(application).filter(r=>r.Type==="AWS::IAM::Policy"&&r.Properties.Roles.some(role=>role.Ref===fullManagement.Properties.Role["Fn::GetAtt"][0])).flatMap(r=>r.Properties.PolicyDocument.Statement));
+  const managementRoleId = fullManagement.Properties.Role["Fn::GetAtt"][0];
+  const attached = new Set(application[managementRoleId].Properties.ManagedPolicyArns?.map(policy => policy.Ref));
+  const fullStatements = JSON.stringify(Object.entries(application).filter(([id, r]) =>
+    (r.Type === "AWS::IAM::Policy" || r.Type === "AWS::IAM::ManagedPolicy") &&
+    (r.Properties.Roles?.some(role => role.Ref === managementRoleId) || attached.has(id))
+  ).flatMap(([, r]) => r.Properties.PolicyDocument.Statement));
   for (const key of ["progress", "complete", "attempt", "identity", "selection", "workflow", "execution"])
     assert.ok(fullStatements.includes(`multi-agent-reviewer/setup/${key}"`), `full management cannot read setup ${key}`);
   for (const name of ["MultiAgentReviewerInstaller"])

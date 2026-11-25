@@ -112,26 +112,42 @@ const NATIVE_SOURCE_OBJECTS = [
   REVIEW_LAUNCH,
 ];
 
-// Objects the normalization reader verifies, including the legacy capture index
-// or the referenced terminal agent-output part.
-const NORMALIZATION_OBJECTS = [
-  ...[
-    "manifest.json",
-    "instruction",
-    "extraction-output",
-    "call-log",
-    "launch-evidence",
-  ].map((name) => `runs/*/extraction/*/*/${name}`),
+const NORMALIZE_RESULT = "runs/*/normalize/*/*/result.json.gz";
+const CONSOLIDATE_RESULT = "runs/*/consolidate/*/result.json.gz";
+const NORMALIZE_LAUNCH = "runs/*/normalize/*/*/launch-evidence";
+const NORMALIZE_COMMITS = [
+  "runs/*/extraction/*/*/manifest.json",
+  NORMALIZE_RESULT,
+];
+const CONSOLIDATE_COMMITS = [
+  "runs/*/normalization/*/manifest.json",
+  CONSOLIDATE_RESULT,
+];
+const NORMALIZE_WRITES = [
+  NORMALIZE_RESULT,
+  "runs/*/normalize/*/*/output/??????.gz",
+];
+const CONSOLIDATE_WRITES = [
+  CONSOLIDATE_RESULT,
+  "runs/*/consolidate/*/output/??????.gz",
+];
+
+// Consolidate, branch reporting and Resume still verify historical Normalize
+// payloads and their capture reference. New payloads are inline.
+const HISTORICAL_NORMALIZE_MEMBERS = [
+  ...["instruction", "extraction-output", "call-log", "launch-evidence"].map(
+    (name) => `runs/*/extraction/*/*/${name}`,
+  ),
   "runs/*/extraction/*/*/evidence/*/index.json",
   "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
 ];
-
-// The only normalization objects trusted orchestration records for a branch whose
-// normalization task ended without committing a manifest.
-const NORMALIZATION_FAILURE_OBJECTS = [
-  "runs/*/extraction/*/*/launch-evidence",
-  "runs/*/extraction/*/*/manifest.json",
+const CONSOLIDATE_VERIFICATION = [
+  "runs/*/normalization/*/*",
+  CONSOLIDATE_RESULT,
 ];
+
+// Branch status records orchestration failure at the canonical result key.
+const NORMALIZATION_FAILURE_OBJECTS = [NORMALIZE_LAUNCH, NORMALIZE_RESULT];
 
 const SNAPSHOT_OBJECT = "snapshots/*/*.tar.gz";
 const PREPARE_COMMIT_READS = [
@@ -150,7 +166,8 @@ const LEGACY_PREPARED_RUN_OBJECTS = [
 const PUBLISH_EXACT_OBJECTS = [
   ...PREPARE_COMMIT_READS,
   ...REVIEW_COMMITS,
-  "runs/*/normalization/*/manifest.json",
+  ...NORMALIZE_COMMITS,
+  ...CONSOLIDATE_COMMITS,
 ];
 const PUBLISH_RESULT = "runs/*/publish/*-*/result.json";
 // Every object the Check reporter reads. Its ListBucket is conditioned
@@ -171,15 +188,19 @@ const REPORTING_READS = [
   "runs/*/admission.json",
   ...PREPARE_COMMIT_READS,
   ...NATIVE_SOURCE_OBJECTS,
-  ...NORMALIZATION_OBJECTS,
-  "runs/*/normalization/*/manifest.json",
+  ...NORMALIZE_COMMITS,
+  NORMALIZE_LAUNCH,
+  ...HISTORICAL_NORMALIZE_MEMBERS,
+  ...CONSOLIDATE_COMMITS,
   "runs/*/normalization/*/warnings",
 ];
 
 const NORMALIZATION_STATUS_READS = [
   ...PREPARE_COMMIT_READS,
   ...NATIVE_SOURCE_OBJECTS,
-  ...NORMALIZATION_OBJECTS,
+  ...NORMALIZE_COMMITS,
+  NORMALIZE_LAUNCH,
+  ...HISTORICAL_NORMALIZE_MEMBERS,
 ];
 
 // Highest zero-based review launch attempt: manifests.MaxLaunchAttempt and the
@@ -640,7 +661,9 @@ export class ReviewerStack extends cdk.Stack {
       "runs/*/execution-input.json",
       "runs/*/diff.patch",
       ...NATIVE_SOURCE_OBJECTS,
-      ...NORMALIZATION_OBJECTS,
+      ...NORMALIZE_COMMITS,
+      NORMALIZE_LAUNCH,
+      ...HISTORICAL_NORMALIZE_MEMBERS,
     ];
     const normalizationTasks: Record<string, StageTask> = {};
     const consolidationTasks: Record<string, StageTask> = {};
@@ -652,16 +675,11 @@ export class ReviewerStack extends cdk.Stack {
       "muse",
     ] as const) {
       for (const [stage, reads, writes, targets] of [
-        [
-          "extract",
-          normalizationReads,
-          "runs/*/extraction/",
-          normalizationTasks,
-        ],
+        ["extract", normalizationReads, NORMALIZE_WRITES, normalizationTasks],
         [
           "normalize",
           consolidationReads,
-          "runs/*/normalization/",
+          CONSOLIDATE_WRITES,
           consolidationTasks,
         ],
       ] as const) {
@@ -678,12 +696,7 @@ export class ReviewerStack extends cdk.Stack {
             securityGroup: modelSg,
             bucket,
             s3ReadPatterns: reads,
-            s3WritePrefix: writes,
-            s3VerifiedWrites: [
-              stage === "extract"
-                ? "runs/*/extraction/*/*/timing/*"
-                : "runs/*/normalization/*/timing/*",
-            ],
+            s3CreatePatterns: writes,
             authFs,
             accessPoint: agent === "claude" ? undefined : accessPoints[agent],
             claudeToken: agent === "claude" ? claudeToken : undefined,
@@ -751,8 +764,7 @@ export class ReviewerStack extends cdk.Stack {
       securityGroup: modelSg,
       bucket,
       s3ReadPatterns: normalizationReads,
-      s3WritePrefix: "runs/*/extraction/",
-      s3VerifiedWrites: ["runs/*/extraction/*/*/timing/*"],
+      s3CreatePatterns: [NORMALIZE_RESULT],
     });
     fixtureNormalizationTask.expectedImage = repository.repositoryUriForDigest(
       props.imageDigests.trusted,
@@ -770,8 +782,7 @@ export class ReviewerStack extends cdk.Stack {
         s3ReadPatterns: consolidationReads.filter(
           (p) => p !== "runs/*/recovery/*/execution-input.json",
         ),
-        s3WritePrefix: "runs/*/normalization/",
-        s3VerifiedWrites: ["runs/*/normalization/*/timing/*"],
+        s3CreatePatterns: [CONSOLIDATE_RESULT],
       },
     );
     fixtureConsolidationTask.expectedImage = repository.repositoryUriForDigest(
@@ -799,7 +810,9 @@ export class ReviewerStack extends cdk.Stack {
         ...PREPARE_COMMIT_READS,
         "runs/*/diff.patch",
         ...NATIVE_SOURCE_OBJECTS,
-        ...NORMALIZATION_OBJECTS,
+        ...NORMALIZE_COMMITS,
+        NORMALIZE_LAUNCH,
+        ...HISTORICAL_NORMALIZE_MEMBERS,
       ]);
     }
 
@@ -993,14 +1006,17 @@ export class ReviewerStack extends cdk.Stack {
         (p) => p !== "runs/*/checkout.tar.gz" && p !== SNAPSHOT_OBJECT,
       ),
       ...NATIVE_SOURCE_OBJECTS,
-      ...NORMALIZATION_OBJECTS,
-      "runs/*/normalization/*/*",
+      ...NORMALIZE_COMMITS,
+      ...HISTORICAL_NORMALIZE_MEMBERS,
+      ...CONSOLIDATE_VERIFICATION,
     ];
     grantReadOnly(bucket, completionBroker.role!, completionReads);
     grantExactListing(bucket, completionBroker.role!, [
+      ...PREPARE_COMMIT_READS,
       ...NATIVE_SOURCE_OBJECTS,
-      ...NORMALIZATION_OBJECTS,
-      ...PUBLISH_EXACT_OBJECTS,
+      ...NORMALIZE_COMMITS,
+      ...HISTORICAL_NORMALIZE_MEMBERS,
+      ...CONSOLIDATE_COMMITS,
     ]);
     completionBroker.addToRolePolicy(
       new iam.PolicyStatement({
@@ -1033,16 +1049,14 @@ export class ReviewerStack extends cdk.Stack {
                 : providerReviewPath(path, provider),
             )
           : stage === "extract"
-            ? NORMALIZATION_OBJECTS
-            : ["runs/*/normalization/*/*"];
-      grantReadOnly(bucket, task.definition.taskRole, ownReads);
-      grantExactListing(
+            ? NORMALIZE_COMMITS
+            : CONSOLIDATE_COMMITS;
+      grantReadOnly(
         bucket,
         task.definition.taskRole,
-        stage === "normalize"
-          ? ["runs/*/normalization/*/manifest.json"]
-          : ownReads,
+        stage === "normalize" ? CONSOLIDATE_VERIFICATION : ownReads,
       );
+      grantExactListing(bucket, task.definition.taskRole, ownReads);
     }
 
     const statusDLQ = new sqs.Queue(this, "ReviewStatusDLQ", {
@@ -1129,14 +1143,6 @@ export class ReviewerStack extends cdk.Stack {
         resources: [bucket.arnForObjects("ecs-stop-reports/*.json")],
       }),
     );
-    reporting.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:PutObject"],
-        resources: NORMALIZATION_FAILURE_OBJECTS.map((pattern) =>
-          bucket.arnForObjects(pattern),
-        ),
-      }),
-    );
     // Absence is proven by listing the exact key as a prefix; a conditioned
     // ListBucket makes S3 answer 403, never 404, for an absent readable key.
     grantExactListing(bucket, reporting.role!, [
@@ -1179,7 +1185,9 @@ export class ReviewerStack extends cdk.Stack {
     grantExactListing(bucket, normalizationStatus.role!, [
       ...PREPARE_COMMIT_READS,
       ...NATIVE_SOURCE_OBJECTS,
-      ...NORMALIZATION_OBJECTS,
+      ...NORMALIZE_COMMITS,
+      NORMALIZE_LAUNCH,
+      ...HISTORICAL_NORMALIZE_MEMBERS,
     ]);
     normalizationStatus.addToRolePolicy(
       new iam.PolicyStatement({
@@ -2189,15 +2197,13 @@ export class ReviewerStack extends cdk.Stack {
       "runs/*/execution-input.json",
       "runs/*/recovery/*/execution-input.json",
       ...REVIEW_COMMITS,
-      "runs/*/normalization/*/manifest.json",
+      ...NORMALIZE_COMMITS,
+      ...CONSOLIDATE_COMMITS,
       "runs/*/normalization/*/normalized-output",
       "runs/*/normalization/*/call-log",
       "deployments/*.json",
     ]);
-    grantExactListing(bucket, management.role!, [
-      ...PREPARE_COMMIT_READS,
-      ...REVIEW_COMMITS,
-    ]);
+    grantExactListing(bucket, management.role!, PUBLISH_EXACT_OBJECTS);
     grantCreateOnly(bucket, management.role!, "runs/*/execution-input.json");
     grantCreateOnly(bucket, management.role!, "deployments/");
     management.addToRolePolicy(

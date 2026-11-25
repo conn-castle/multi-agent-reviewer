@@ -187,7 +187,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					}
 					writeHermeticFile(t, binary, []byte("#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi\nsource="+shellFixtureQuote(responsePath)+"\nwhile [ \"$#\" -gt 0 ]; do\n"+resumeFailure+" shift\ndone\n/bin/cat >/dev/null\n"+toolCommands+"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"11111111-1111-4111-8111-111111111111\"}'\nnode -e 'console.log(JSON.stringify({type:\"item.completed\",item:{type:\"agent_message\",text:require(\"fs\").readFileSync(process.argv[1],\"utf8\")}}))' \"$source\"\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"), 0700)
 					cfg := reviewer.Config{AuthSource: job.Auth, Runtime: filepath.Join(job.OutputDir, "runtime")}
-					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: reviewer.Codex, Model: job.Model, Reasoning: job.Reasoning, Operation: job.Operation}); err != nil {
+					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: reviewer.Codex, Model: job.Model, Reasoning: job.Reasoning, Operation: job.Operation, Prefix: "output", Sealed: &reviewer.SealedCaptureConfig{Identity: agentoutput.Invocation{Local: job.CaptureInvocation}}}); err != nil {
 						return nil, err
 					}
 					return nil, findings.NewDispatch(cfg).Run(ctx, findings.Request{Agent: "codex", Operation: findings.Operation(job.Operation), InputPath: filepath.Join(job.InputDir, job.InputFile), SchemaPath: filepath.Join(job.SchemaDir, job.SchemaFile), OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
@@ -274,13 +274,17 @@ func TestHermeticReviewPipeline(t *testing.T) {
 				if a.NormalizationStatus != manifests.NormalizationRecorded || e == nil || !e.Complete {
 					t.Fatalf("Normalize was not recorded with complete evidence: %s %+v %v", a.NormalizationStatus, e, a.Normalization.Err)
 				}
-				indexKey, err := artifacts.RunKey(result.RunID, e.Path)
+				resultKey, err := artifacts.RunKey(result.RunID, a.Normalization.ManifestPath)
 				if err != nil {
 					t.Fatal(err)
 				}
-				var indexBody bytes.Buffer
-				if err := store.GetVerified(ctx, bucket, indexKey, &indexBody, e.SizeBytes, e.SHA256); err != nil {
-					t.Fatalf("Normalize evidence was not retained: %v", err)
+				var resultBody bytes.Buffer
+				if err := store.GetVerified(ctx, bucket, resultKey, &resultBody, a.Normalization.ManifestSize, a.Normalization.ManifestSHA256); err != nil {
+					t.Fatalf("Normalize result was not retained: %v", err)
+				}
+				captured, err := manifests.DecodeNormalizeResult(resultBody.Bytes())
+				if err != nil || captured.Capture == nil || !captured.Capture.Metadata.Complete || len(captured.Capture.FinalPart) == 0 {
+					t.Fatalf("Normalize capture was not retained in the result: %v", err)
 				}
 			}
 			if scenario == "github-rejection" || scenario == "after-publication-crash" {

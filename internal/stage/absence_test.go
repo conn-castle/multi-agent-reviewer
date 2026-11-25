@@ -29,8 +29,7 @@ type deniedMissStore struct{ *memStore }
 
 func (s deniedMissStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
 	size, sum, err := s.memStore.GetExact(ctx, bucket, key, dest, max)
-	if errors.As(err, new(notFound)) && !strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) &&
-		!strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
+	if errors.As(err, new(notFound)) && !probeAllowed(key) {
 		return 0, "", accessDenied{}
 	}
 	return size, sum, err
@@ -56,11 +55,18 @@ func (s *conditionedListStore) ExactObjectExists(_ context.Context, _, key strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, ok := s.objects[key]
-	if !ok && s.listDenied && !strings.HasSuffix(key, "/"+manifests.ReviewResultFile) &&
-		!strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) && !strings.HasSuffix(key, "/"+LegacyManifestPath) {
+	if !ok && s.listDenied && !probeAllowed(key) && !strings.HasSuffix(key, "/"+LegacyManifestPath) {
 		return false, accessDenied{}
 	}
 	return ok, nil
+}
+
+// The Consolidate writer can prove absence at its own old manifest key even
+// when the test denies absence checks for its Normalize inputs.
+func probeAllowed(key string) bool {
+	return strings.HasSuffix(key, "/"+manifests.ReviewResultFile) ||
+		strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) ||
+		key == artifacts.RunPrefix(testRun)+"/"+manifests.ConsolidationAttemptPath(testNorm)
 }
 
 var absenceStores = []struct {
@@ -85,9 +91,9 @@ func TestConditionedListingStillIdentifiesMissingNormalization(t *testing.T) {
 			}
 			result := group(t, tc.wrap(base), ids, reviewAgent)
 			m := loadConsolidation(t, base, result)
-			want := "reviewer claude normalization failed verification"
+			want := "reviewer claude Normalize result could not be read from storage"
 			if tc.absent {
-				want = "reviewer claude has no committed normalization"
+				want = "reviewer claude has no committed Normalize result"
 			}
 			if m.Outcome != "failed" || !strings.Contains(m.Failure, want) {
 				t.Fatalf("outcome=%s failure=%q want %q", m.Outcome, m.Failure, want)
@@ -138,7 +144,7 @@ func TestConditionedListingStillRecordsNormalizationLaunchFailure(t *testing.T) 
 				return
 			}
 			var classified *reviewer.Error
-			if err == nil || !errors.As(err, &classified) || classified.Message != "normalization manifest existence check failed" || reviewer.Classify(err) != ClassificationArtifactTransfer {
+			if err == nil || !errors.As(err, &classified) || classified.Message != "Normalize result existence check failed" || reviewer.Classify(err) != ClassificationArtifactTransfer {
 				t.Fatalf("unproven absence was treated as absent: %+v err=%v", r, err)
 			}
 			if !errors.As(err, new(accessDenied)) {

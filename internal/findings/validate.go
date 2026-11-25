@@ -33,7 +33,7 @@ func Canonicalize(raw []byte) (CanonicalResult, error) {
 		result.InlineComments = []InlineComment{}
 	}
 	if ContainsReservedText(result, Attribution{}) {
-		return CanonicalResult{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
+		return CanonicalResult{}, classified(reviewer.InvalidOutput, "output", "consolidated output contains the publication marker sentinel")
 	}
 	canonical, err := encodeReview(result)
 	if err != nil {
@@ -161,7 +161,7 @@ func RevalidateAttempt(canonical []byte, a Attribution) (Review, error) {
 		return Review{}, err
 	}
 	if ContainsReservedText(decoded, a) {
-		return Review{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
+		return Review{}, classified(reviewer.InvalidOutput, "output", "consolidated output contains the publication marker sentinel")
 	}
 	encoded, err := encodeReview(decoded)
 	if err != nil {

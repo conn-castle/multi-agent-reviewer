@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"slices"
 	"strings"
 	"time"
@@ -37,7 +38,7 @@ func (id NormalizationIdentity) ReviewerKey() string {
 
 func (id NormalizationIdentity) Validate() error {
 	if !artifacts.ValidID(id.RunID) || !artifacts.ValidID(id.ProviderAttemptID) || !artifacts.ValidID(id.ConsolidationAttemptID) || !manifests.ValidReviewerKey(id.Provider, id.ReviewerID) {
-		return fmt.Errorf("normalization identity is invalid")
+		return fmt.Errorf("Normalize identity is invalid")
 	}
 	return nil
 }
@@ -94,7 +95,7 @@ func normalizationFailure(class reviewer.Classification, phase, message string) 
 func PrepareNormalization(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity) (NormalizationWork, error) {
 	work := NormalizationWork{Identity: id, Bucket: bucket}
 	if id.Validate() != nil || !artifacts.ValidBucket(bucket) {
-		return work, normalizationFailure(reviewer.InvalidRequest, "request", "normalization identity is invalid")
+		return work, normalizationFailure(reviewer.InvalidRequest, "request", "Normalize identity is invalid")
 	}
 	run, err := LoadRunManifest(ctx, store, bucket, id.RunID)
 	if err != nil {
@@ -190,6 +191,7 @@ type NormalizationCommit struct {
 	Work              NormalizationWork
 	Started           time.Time
 	Result            findings.PipelineResult
+	Capture           *reviewer.SealedEvidence
 	ContainerExitCode *int
 	RunErr            error
 }
@@ -211,17 +213,15 @@ func NormalizationCommitted(r NormalizationResult) bool {
 	return r.ManifestSHA256 != "" && r.ManifestSize > 0
 }
 
-// CommitNormalization uploads the instruction, call log and verified normalization
-// document, then writes the manifest last. Only a committed success manifest
-// whose document revalidates against the source is recorded.
+// CommitNormalization writes the result after verifying findings against the source.
 func CommitNormalization(ctx context.Context, req NormalizationCommit) NormalizationResult {
 	work, id := req.Work, req.Work.Identity
 	result := NormalizationResult{Identity: id, Status: manifests.NormalizationFailed}
 	if id.Validate() != nil || !artifacts.ValidBucket(work.Bucket) {
-		result.Err = normalizationFailure(reviewer.InvalidRequest, "request", "normalization identity is invalid")
+		result.Err = normalizationFailure(reviewer.InvalidRequest, "request", "Normalize identity is invalid")
 		return result
 	}
-	result.ManifestPath = manifests.NormalizationAttemptPath(id.ReviewerKey(), id.ConsolidationAttemptID)
+	result.ManifestPath = manifests.NormalizeResultPath(id.ReviewerKey(), id.ConsolidationAttemptID)
 	completed := time.Now().UTC()
 	if req.Now != nil {
 		completed = req.Now()
@@ -232,55 +232,40 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	runErr := req.RunErr
 	manifest := newNormalizationManifest(work, req.Started)
 	manifest.ContainerExitCode = req.ContainerExitCode
+	doc := manifests.NormalizeResult{Capture: req.Capture, CallLog: piped.LogBytes}
 	fail := func(class reviewer.Classification, phase, message string) {
 		runErr = reviewer.WithSecondary(runErr, normalizationFailure(class, phase, message))
 	}
 	if work.Input != nil {
 		instruction, version, err := findings.InstructionFor(findings.OpNormalize)
 		if err != nil {
-			fail(reviewer.InvalidRequest, "instruction", "normalization instruction is unavailable")
-		} else if obj, err := putNormalizationObject(uploadCtx, req.Store, work, manifests.NormalizationInstructionName, []byte(instruction), "text/plain; charset=utf-8"); err != nil {
-			fail(ClassificationArtifactTransfer, "s3-upload", "normalization instruction could not be uploaded")
+			fail(reviewer.InvalidRequest, "instruction", "Normalize instruction is unavailable")
 		} else {
-			manifest.Instruction = &VersionedObject{Path: obj.Path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256, Version: version}
+			doc.Instruction = []byte(instruction)
+			manifest.Instruction = versionedObject(manifests.NormalizationInstructionName, version, doc.Instruction)
 		}
 	}
-	if len(piped.LogBytes) > 0 {
-		if obj, err := putNormalizationObject(uploadCtx, req.Store, work, manifests.NormalizationCallLogName, piped.LogBytes, "application/json"); err != nil {
-			fail(ClassificationArtifactTransfer, "s3-upload", "normalization call log could not be uploaded")
-		} else {
-			manifest.CallLog = obj
-		}
-	}
-	if len(piped.Log) > 0 && piped.Log[len(piped.Log)-1].ExecutionEvidence != nil {
-		// Evidence writers reference full object keys; manifests are run-relative.
-		evidence := *piped.Log[len(piped.Log)-1].ExecutionEvidence
-		evidence.Path = strings.TrimPrefix(evidence.Path, artifacts.RunPrefix(id.RunID)+"/")
-		if !strings.HasPrefix(evidence.Path, id.path("evidence/")) {
-			fail(ClassificationArtifactTransfer, "evidence", "execution evidence is outside the normalization prefix")
-		} else {
-			manifest.ExecutionEvidence = &evidence
-		}
+	if len(doc.CallLog) > 0 {
+		manifest.CallLog = retainedObject(manifests.NormalizationCallLogName, doc.CallLog)
 	}
 	if runErr == nil {
 		switch {
 		case work.Input == nil:
-			fail(reviewer.InvalidRequest, "request", "normalization input was not verified")
-		case manifest.CallLog == nil || manifest.ExecutionEvidence == nil:
-			fail(ClassificationArtifactTransfer, "evidence", "normalization call log or execution evidence is missing")
+			fail(reviewer.InvalidRequest, "request", "Normalize input was not verified")
+		case manifest.CallLog == nil:
+			fail(ClassificationArtifactTransfer, "evidence", "Normalize call log is missing")
 		case len(piped.Normalization) == 0:
-			fail(reviewer.InvalidOutput, "output", "normalization document is missing")
+			fail(reviewer.InvalidOutput, "output", "Normalize findings are missing")
 		case reviewer.ContainsCredential(piped.Normalization):
 			_, sum := artifacts.HashBytes(piped.Normalization)
-			runErr = &reviewer.Error{Provider: manifests.ScopeNormalize, Classification: reviewer.CredentialDetected, Phase: "output", Message: "normalization document withheld for credential safety", DiscardedSHA256: sum}
+			runErr = &reviewer.Error{Provider: manifests.ScopeNormalize, Classification: reviewer.CredentialDetected, Phase: "output", Message: "Normalize findings withheld for credential safety", DiscardedSHA256: sum}
 		default:
 			findings, err := findings.ValidateNormalization(work.Source, piped.Normalization)
 			if err != nil {
 				runErr = err
-			} else if obj, err := putNormalizationObject(uploadCtx, req.Store, work, manifests.NormalizationOutputName, piped.Normalization, "application/json"); err != nil {
-				fail(ClassificationArtifactTransfer, "s3-upload", "normalization document could not be uploaded")
 			} else {
-				manifest.NormalizationOutput = obj
+				doc.Findings = piped.Normalization
+				manifest.NormalizationOutput = retainedObject(manifests.NormalizationOutputName, doc.Findings)
 				result.Findings = findings
 			}
 		}
@@ -299,10 +284,10 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	}
 	if class == reviewer.CredentialDetected && manifest.DiscardedNormalization == nil {
 		class = reviewer.InvalidOutput
-		runErr = reviewer.WithSecondary(normalizationFailure(class, "output", "credential-rejected normalization has no discarded output identity"), runErr)
+		runErr = reviewer.WithSecondary(normalizationFailure(class, "output", "credential-rejected Normalize result has no discarded output identity"), runErr)
 	}
 	if class != reviewer.Success {
-		manifest.NormalizationOutput = nil
+		manifest.NormalizationOutput, doc.Findings = nil, nil
 		result.Findings = nil
 	}
 	manifest.CompletedAt = completed.Format(time.RFC3339)
@@ -310,7 +295,8 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	manifest.Classification = string(class)
 	manifest.Outcome = outcomeOf(class)
 	manifest.Failure = reviewer.FailureMessage(runErr)
-	return writeNormalizationManifest(uploadCtx, req.Store, work.Bucket, result, manifest, runErr)
+	doc.Manifest, doc.Measurements = manifest, telemetry.FinishMeasurements(ctx)
+	return writeNormalizationResult(uploadCtx, req.Store, work.Bucket, result, doc, runErr)
 }
 
 func newNormalizationManifest(work NormalizationWork, started time.Time) manifests.NormalizationAttempt {
@@ -332,48 +318,63 @@ func newNormalizationManifest(work NormalizationWork, started time.Time) manifes
 	return m
 }
 
-func putNormalizationObject(ctx context.Context, store artifacts.Store, work NormalizationWork, name string, body []byte, contentType string) (*RetainedObject, error) {
-	id := work.Identity
-	key, err := artifacts.NormalizationKey(id.RunID, id.ReviewerKey(), id.ConsolidationAttemptID, name)
-	if err != nil {
-		return nil, err
-	}
+func retainedObject(name string, body []byte) *RetainedObject {
 	size, sum := artifacts.HashBytes(body)
-	if err := store.PutImmutable(ctx, work.Bucket, key, bytes.NewReader(body), size, sum, contentType); err != nil {
-		return nil, err
-	}
-	return &RetainedObject{Path: name, SizeBytes: size, SHA256: sum}, nil
+	return &RetainedObject{Path: name, SizeBytes: size, SHA256: sum}
 }
 
-func writeNormalizationManifest(ctx context.Context, store artifacts.Store, bucket string, result NormalizationResult, manifest manifests.NormalizationAttempt, runErr error) NormalizationResult {
-	id := result.Identity
-	result.Manifest = manifest
-	result.Err = runErr
-	raw, err := json.MarshalIndent(manifest, "", "  ")
+func versionedObject(name, version string, body []byte) *VersionedObject {
+	obj := retainedObject(name, body)
+	return &VersionedObject{Path: obj.Path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256, Version: version}
+}
+
+func writeNormalizationResult(ctx context.Context, store artifacts.Store, bucket string, result NormalizationResult, doc manifests.NormalizeResult, runErr error) NormalizationResult {
+	raw, err := doc.EncodeCommit(ctx)
+	result.Manifest, result.Err = doc.Manifest, runErr
 	if err == nil {
-		raw = append(raw, '\n')
-		_, err = manifests.DecodeNormalizationAttempt(raw)
+		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(ctx, store, bucket, result.Identity.RunID, manifests.NormalizationAttemptPath(result.Identity.ReviewerKey(), result.Identity.ConsolidationAttemptID), result.ManifestPath, raw)
 	}
 	if err != nil {
 		result.Findings = nil
-		result.Err = reviewer.WithSecondary(runErr, normalizationFailure(ClassificationArtifactTransfer, "manifest", "normalization manifest is invalid: "+err.Error()))
+		result.Manifest.Outcome, result.Manifest.Classification = "failed", string(ClassificationArtifactTransfer)
+		result.Manifest.NormalizationOutput = nil
+		result.Err = reviewer.WithSecondary(runErr, &reviewer.Error{Provider: manifests.ScopeNormalize, Classification: ClassificationArtifactTransfer, Phase: "result", Message: "Normalize result could not be committed", Cause: err})
 		return result
 	}
-	key, err := artifacts.NormalizationKey(id.RunID, id.ReviewerKey(), id.ConsolidationAttemptID, "manifest.json")
-	size, sum := artifacts.HashBytes(raw)
-	if err == nil {
-		err = store.PutImmutable(ctx, bucket, key, bytes.NewReader(raw), size, sum, "application/json")
-	}
-	if err != nil {
-		result.Findings = nil
-		result.Err = reviewer.WithSecondary(runErr, normalizationFailure(ClassificationArtifactTransfer, "manifest", "normalization manifest could not be uploaded"))
-		return result
-	}
-	result.ManifestSHA256, result.ManifestSize = sum, size
-	if manifest.Outcome == "success" {
+	if doc.Manifest.Outcome == "success" {
 		result.Status = manifests.NormalizationRecorded
 	}
 	return result
+}
+
+func putFindingsResult(ctx context.Context, store artifacts.Store, bucket, runID, legacyPath, path string, raw []byte) (int64, string, error) {
+	legacyKey, err := artifacts.RunKey(runID, legacyPath)
+	if err != nil {
+		return 0, "", err
+	}
+	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, legacyKey)
+	if err == nil && !probed {
+		_, err = readProviderCommit(ctx, store, bucket, runID, legacyPath, artifacts.MaxManifestBytes)
+		found = err == nil
+		if errors.Is(err, ErrMissing) {
+			err = nil
+		}
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("check for a historical commit: %w", err)
+	}
+	if found {
+		return 0, "", fmt.Errorf("%w: historical commit already exists at %s", ErrInvalidFindingsCommit, legacyPath)
+	}
+	key, err := artifacts.RunKey(runID, path)
+	if err != nil {
+		return 0, "", err
+	}
+	size, sum := artifacts.HashBytes(raw)
+	if err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(raw), size, sum, "application/gzip"); err != nil {
+		return 0, "", err
+	}
+	return size, sum, nil
 }
 
 // NormalizationLaunchFailure is a caught orchestration failure of a normalization
@@ -397,37 +398,11 @@ func RecordNormalizationLaunchFailure(ctx context.Context, store artifacts.Store
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	if id.Validate() != nil || !artifacts.ValidBucket(f.Bucket) {
-		return NormalizationResult{}, normalizationFailure(reviewer.InvalidRequest, "request", "normalization identity is invalid")
+		return NormalizationResult{}, normalizationFailure(reviewer.InvalidRequest, "request", "Normalize identity is invalid")
 	}
-	manifestKey, _ := artifacts.NormalizationKey(id.RunID, id.ReviewerKey(), id.ConsolidationAttemptID, "manifest.json")
-	// Absence is the normal case here, so probe before reading: under a
-	// conditioned ListBucket an absent key reads as 403, which would log a
-	// misleading access failure. Without a probe only a not-found read proves
-	// absence; a denied probe or read never does.
-	found, probed, err := artifacts.ProbeExists(ctx, store, f.Bucket, manifestKey)
-	var existing bytes.Buffer
-	var size int64
-	var sum string
-	if err == nil && (found || !probed) {
-		size, sum, err = store.GetExact(ctx, f.Bucket, manifestKey, &existing, artifacts.MaxManifestBytes)
-		if found = !artifacts.IsNotFound(err); !found {
-			err = nil
-		}
-	}
-	if err != nil {
-		return NormalizationResult{}, &reviewer.Error{Provider: manifests.ScopeNormalize, Classification: ClassificationArtifactTransfer, Phase: "s3-download", Message: "normalization manifest existence check failed", Cause: err}
-	}
-	if found {
-		m, decodeErr := manifests.DecodeNormalizationAttempt(existing.Bytes())
-		if decodeErr != nil || !sameNormalizationIdentity(m, id) {
-			return NormalizationResult{}, normalizationFailure(reviewer.InvalidOutput, "manifest", "existing normalization manifest is invalid")
-		}
-		status := manifests.NormalizationFailed
-		if m.Outcome == "success" {
-			status = manifests.NormalizationRecorded
-		}
-		id.ReviewerID = m.ReviewerID
-		return NormalizationResult{Identity: id, Status: status, Manifest: m, ManifestPath: manifests.NormalizationAttemptPath(id.ReviewerKey(), id.ConsolidationAttemptID), ManifestSHA256: sum, ManifestSize: size}, nil
+	existing, err := recordedNormalization(ctx, store, f.Bucket, id)
+	if !errors.Is(err, ErrMissing) {
+		return existing, err
 	}
 	work, err := PrepareNormalization(ctx, store, f.Bucket, id)
 	if err != nil {
@@ -444,35 +419,83 @@ func RecordNormalizationLaunchFailure(ctx context.Context, store artifacts.Store
 		evidence.Cause, evidence.CauseWithheld = "", true
 	}
 	if err := manifests.ValidateNormalizationLaunchEvidence(evidence); err != nil {
-		return NormalizationResult{}, normalizationFailure(reviewer.InvalidRequest, "launch", "normalization launch failure details are invalid")
+		return NormalizationResult{}, normalizationFailure(reviewer.InvalidRequest, "launch", "Normalize launch failure details are invalid")
 	}
 	raw, err := json.Marshal(evidence)
 	if err != nil {
-		return NormalizationResult{}, normalizationFailure(reviewer.InvalidRequest, "launch", "normalization launch evidence could not be encoded")
+		return NormalizationResult{}, normalizationFailure(reviewer.InvalidRequest, "launch", "Normalize launch evidence could not be encoded")
 	}
 	uploadCtx, cancel := commitContext(ctx)
 	defer cancel()
-	obj, err := putNormalizationObject(uploadCtx, store, work, manifests.NormalizationLaunchEvidenceName, raw, "application/json")
+	path := manifests.NormalizePrefix(id.ReviewerKey(), id.ConsolidationAttemptID) + "/" + manifests.NormalizationLaunchEvidenceName
+	key, err := artifacts.RunKey(id.RunID, path)
+	size, sum := artifacts.HashBytes(raw)
+	if err == nil {
+		err = store.PutImmutable(uploadCtx, f.Bucket, key, bytes.NewReader(raw), size, sum, "application/json")
+	}
+	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
+		raw, err = readProviderCommit(uploadCtx, store, f.Bucket, id.RunID, path, artifacts.MaxManifestBytes)
+		if err == nil {
+			size, sum = artifacts.HashBytes(raw)
+			evidence = manifests.NormalizationLaunchEvidence{}
+			if err := manifests.DecodeJSON(raw, &evidence); err != nil {
+				return NormalizationResult{}, normalizationFailure(reviewer.InvalidOutput, "launch", "stored Normalize launch evidence is invalid")
+			}
+			recorded, err = time.Parse(time.RFC3339Nano, evidence.RecordedAt)
+			if err != nil {
+				return NormalizationResult{}, normalizationFailure(reviewer.InvalidOutput, "launch", "stored Normalize launch evidence timestamp is invalid")
+			}
+		}
+	}
 	if err != nil {
-		return NormalizationResult{}, normalizationFailure(ClassificationArtifactTransfer, "s3-upload", "normalization launch evidence could not be uploaded")
+		return NormalizationResult{}, &reviewer.Error{Provider: manifests.ScopeNormalize, Classification: ClassificationArtifactTransfer, Phase: "s3-upload", Message: "Normalize launch evidence could not be retained", Cause: err}
 	}
 	manifest := newNormalizationManifest(work, recorded)
 	manifest.RecordedBy = "orchestration"
-	manifest.LaunchEvidence = &LinkedObject{Path: id.path(obj.Path), SizeBytes: obj.SizeBytes, SHA256: obj.SHA256}
+	manifest.LaunchEvidence = &LinkedObject{Path: path, SizeBytes: size, SHA256: sum}
 	manifest.CompletedAt = manifest.StartedAt
 	manifest.Outcome = "failed"
 	classification := reviewer.LaunchFailed
-	if f.Error == "States.Timeout" {
+	if evidence.Error == "States.Timeout" {
 		classification = reviewer.TimedOut
 	}
 	manifest.Classification = string(classification)
-	manifest.Failure = "normalization task ended without committing a manifest; inspect retained launch evidence"
-	result := writeNormalizationManifest(uploadCtx, store, f.Bucket, NormalizationResult{Identity: id, Status: manifests.NormalizationFailed, ManifestPath: manifests.NormalizationAttemptPath(id.ReviewerKey(), id.ConsolidationAttemptID)}, manifest, nil)
+	if err := manifests.VerifyNormalizationLaunchEvidence(raw, manifest); err != nil {
+		return NormalizationResult{}, &reviewer.Error{Provider: manifests.ScopeNormalize, Classification: reviewer.InvalidOutput, Phase: "launch", Message: "stored Normalize launch evidence is invalid", Cause: err}
+	}
+	manifest.Failure = "Normalize task ended without committing a result. Inspect retained launch evidence."
+	result := writeNormalizationResult(uploadCtx, store, f.Bucket, NormalizationResult{Identity: id, Status: manifests.NormalizationFailed, ManifestPath: manifests.NormalizeResultPath(id.ReviewerKey(), id.ConsolidationAttemptID)}, manifests.NormalizeResult{Manifest: manifest, Measurements: telemetry.UnstartedMeasurements()}, nil)
 	if !NormalizationCommitted(result) {
+		if errors.Is(result.Err, artifacts.ErrAlreadyExists) || errors.Is(result.Err, artifacts.ErrConditionalConflict) || errors.Is(result.Err, ErrInvalidFindingsCommit) {
+			existing, err := recordedNormalization(uploadCtx, store, f.Bucket, id)
+			if !errors.Is(err, ErrMissing) {
+				return existing, err
+			}
+		}
 		return result, result.Err
 	}
 	result.Err = normalizationFailure(classification, "orchestration", manifest.Failure)
 	return result, nil
+}
+
+func recordedNormalization(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity) (NormalizationResult, error) {
+	existing, ref, err := LoadNormalizeManifest(ctx, store, bucket, id)
+	if err == nil {
+		m := existing.Manifest
+		status := manifests.NormalizationFailed
+		if m.Outcome == "success" {
+			status = manifests.NormalizationRecorded
+		}
+		id.ReviewerID = m.ReviewerID
+		return NormalizationResult{Identity: id, Status: status, Manifest: m, ManifestPath: ref.Path, ManifestSHA256: ref.SHA256, ManifestSize: ref.SizeBytes}, nil
+	}
+	if errors.Is(err, ErrInvalidFindingsCommit) {
+		return NormalizationResult{}, &reviewer.Error{Provider: manifests.ScopeNormalize, Classification: reviewer.InvalidOutput, Phase: "result", Message: "existing Normalize result is invalid", Cause: err}
+	}
+	if errors.Is(err, ErrMissing) {
+		return NormalizationResult{}, err
+	}
+	return NormalizationResult{}, &reviewer.Error{Provider: manifests.ScopeNormalize, Classification: ClassificationArtifactTransfer, Phase: "s3-download", Message: "Normalize result existence check failed", Cause: err}
 }
 
 // sameNormalizationIdentity compares reviewers by key, so a provider-name alias
@@ -528,7 +551,7 @@ type NormalizationLoadError struct {
 }
 
 func (e *NormalizationLoadError) Error() string {
-	return fmt.Sprintf("normalization for reviewer %s is %s: %v", e.ReviewerKey, e.Reason, e.Err)
+	return fmt.Sprintf("Normalize result for reviewer %s is %s: %v", e.ReviewerKey, e.Reason, e.Err)
 }
 
 func (e *NormalizationLoadError) Unwrap() error { return e.Err }
@@ -538,16 +561,38 @@ func (e *NormalizationLoadError) Unwrap() error { return e.Err }
 // frozen model selection, every referenced object's size and SHA-256, and the
 // normalization document against the immutable source. It trusts no earlier flag.
 func LoadNormalization(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, consolidationAttemptID string) (LoadedNormalization, error) {
-	return loadNormalization(ctx, store, bucket, run, provider, consolidationAttemptID, false)
+	return loadNormalization(ctx, store, bucket, run, provider, consolidationAttemptID, normalizeSuccessResult)
 }
 
 // LoadNormalizationCompletion verifies a committed root-authored failure as well
 // as success. Consolidation and recovery retain LoadNormalization's success requirement.
 func LoadNormalizationCompletion(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, consolidationAttemptID string) (LoadedNormalization, error) {
-	return loadNormalization(ctx, store, bucket, run, provider, consolidationAttemptID, true)
+	return loadNormalization(ctx, store, bucket, run, provider, consolidationAttemptID, normalizeWorkerResult)
 }
 
-func loadNormalization(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, consolidationAttemptID string, completion bool) (LoadedNormalization, error) {
+// LoadNormalizationProgress keeps legacy artifact checks and reads only the
+// manifest prefix of a new result for branch status.
+func LoadNormalizationProgress(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, consolidationAttemptID string) (LoadedNormalization, error) {
+	return loadNormalization(ctx, store, bucket, run, provider, consolidationAttemptID, normalizeProgressManifest)
+}
+
+func loadWorkerNormalizeResult(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity) (manifests.NormalizeResult, manifests.ObjectIdentity, error) {
+	r, ref, err := LoadNormalizeResult(ctx, store, bucket, id)
+	if err == nil && r.Manifest.RecordedBy == "orchestration" {
+		err = fmt.Errorf("%w: Normalize result was recorded by orchestration", ErrInvalidFindingsCommit)
+	}
+	return r, ref, err
+}
+
+type normalizationReadKind int
+
+const (
+	normalizeSuccessResult normalizationReadKind = iota
+	normalizeWorkerResult
+	normalizeProgressManifest
+)
+
+func loadNormalization(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, consolidationAttemptID string, kind normalizationReadKind) (LoadedNormalization, error) {
 	id := NormalizationIdentity{RunID: run.Manifest.RunID, ReviewerID: provider.Manifest.ReviewerID, Provider: provider.Provider, ProviderAttemptID: provider.AttemptID, ConsolidationAttemptID: consolidationAttemptID}
 	invalid := func(err error) (LoadedNormalization, error) {
 		return LoadedNormalization{}, &NormalizationLoadError{ReviewerKey: id.ReviewerKey(), Reason: NormalizationInvalid, Classification: ClassificationArtifactTransfer, Err: err}
@@ -561,92 +606,97 @@ func loadNormalization(ctx context.Context, store artifacts.Store, bucket string
 		return invalid(fmt.Errorf("%s could not be verified: %w", message, err))
 	}
 	if id.Validate() != nil {
-		return invalid(fmt.Errorf("normalization identity is invalid"))
+		return invalid(fmt.Errorf("Normalize identity is invalid"))
 	}
 	if provider.Manifest.Outcome != "success" || provider.Manifest.NativeOutput == nil || len(provider.NativeBody) == 0 {
 		return invalid(fmt.Errorf("native review did not succeed"))
 	}
-	path := manifests.NormalizationAttemptPath(id.ReviewerKey(), consolidationAttemptID)
-	key, err := artifacts.RunKey(id.RunID, path)
-	if err != nil {
-		return invalid(err)
+	read := LoadNormalizeResult
+	switch kind {
+	case normalizeWorkerResult:
+		read = loadWorkerNormalizeResult
+	case normalizeProgressManifest:
+		read = LoadNormalizeManifest
 	}
-	var buf bytes.Buffer
-	size, sum, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes)
+	docResult, ref, err := read(ctx, store, bucket, id)
+	if errors.Is(err, ErrMissing) {
+		return LoadedNormalization{}, &NormalizationLoadError{ReviewerKey: id.ReviewerKey(), Reason: NormalizationMissing, Classification: ClassificationArtifactTransfer, Err: fmt.Errorf("Normalize result is missing")}
+	}
 	if err != nil {
-		absent, probeErr := artifacts.Absent(ctx, store, bucket, key, err)
-		if probeErr != nil {
-			return unreadable("normalization manifest", errors.Join(err, probeErr))
+		if errors.Is(err, ErrInvalidFindingsCommit) || errors.Is(err, artifacts.ErrIntegrity) || errors.Is(err, artifacts.ErrSizeLimit) {
+			return invalid(err)
 		}
-		if absent {
-			return LoadedNormalization{}, &NormalizationLoadError{ReviewerKey: id.ReviewerKey(), Reason: NormalizationMissing, Classification: ClassificationArtifactTransfer, Err: fmt.Errorf("normalization manifest is missing")}
-		}
-		return unreadable("normalization manifest", err)
+		return LoadedNormalization{}, &NormalizationLoadError{ReviewerKey: id.ReviewerKey(), Reason: NormalizationTransfer, Classification: ClassificationArtifactTransfer, Err: failure.Wrap("Normalize result could not be read from storage", err)}
 	}
-	m, err := manifests.DecodeNormalizationAttempt(buf.Bytes())
-	if err != nil {
-		return invalid(fmt.Errorf("normalization manifest is corrupt: %w", err))
-	}
+	path, size, sum := ref.Path, ref.SizeBytes, ref.SHA256
+	m := docResult.Manifest
+	legacy := path == manifests.NormalizationAttemptPath(id.ReviewerKey(), consolidationAttemptID)
 	// A manifest bound to the verified provider attempt carries its canonical
 	// reviewer identity exactly, as downstream readers compare it literally.
 	if !sameNormalizationIdentity(m, id) || m.Input != nil && m.ReviewerID != id.ReviewerID {
-		return invalid(fmt.Errorf("normalization manifest does not match the selected branch"))
+		return invalid(fmt.Errorf("Normalize result does not match the selected branch"))
 	}
 	want := normalizationInput(run, provider)
 	if m.Input != nil && *m.Input != want {
-		return invalid(fmt.Errorf("normalization is not linked to the run, provider attempt and source"))
+		return invalid(fmt.Errorf("Normalize result is not linked to the run, provider attempt and source"))
 	}
 	selection := NormalizeSelection(run.Manifest)
 	agent := m.Agent
 	if m.Model != "" && (agent != selection.Agent || m.Model != selection.Model || m.Reasoning != selection.Reasoning) {
-		return invalid(fmt.Errorf("normalization model differs from frozen run settings"))
+		return invalid(fmt.Errorf("Normalize model differs from frozen run settings"))
 	}
 	if m.RecordedBy == "orchestration" {
 		raw, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, *m.LaunchEvidence, artifacts.MaxManifestBytes)
 		if err != nil {
-			return unreadable("normalization launch evidence", err)
+			return unreadable("Normalize launch evidence", err)
 		}
 		if err := manifests.VerifyNormalizationLaunchEvidence(raw, m); err != nil {
 			return invalid(err)
 		}
 	}
-	for _, obj := range []*RetainedObject{m.CallLog, versionedAsRetained(m.Instruction)} {
-		if obj != nil {
-			if _, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: id.path(obj.Path), SizeBytes: obj.SizeBytes, SHA256: obj.SHA256}, findings.CallLogLimitBytes); err != nil {
-				return unreadable("normalization "+obj.Path, err)
+	if legacy {
+		for _, obj := range []*RetainedObject{m.CallLog, versionedAsRetained(m.Instruction)} {
+			if obj != nil {
+				if _, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: id.path(obj.Path), SizeBytes: obj.SizeBytes, SHA256: obj.SHA256}, findings.CallLogLimitBytes); err != nil {
+					return unreadable("normalization "+obj.Path, err)
+				}
 			}
 		}
-	}
-	if e := m.ExecutionEvidence; e != nil {
-		parts := strings.HasPrefix(e.Path, id.path(agentoutput.Folder))
-		if e.Complete || (parts && e.SHA256 != "") {
-			limit := int64(artifacts.MaxManifestBytes)
-			if parts {
-				limit = agentoutput.MaxObjectBytes
-			}
-			body, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}, limit)
-			if err != nil {
-				return unreadable("normalization execution evidence", err)
-			}
-			if parts {
-				if err := agentoutput.VerifyTerminal(e.Path, body, e.Complete); err != nil {
-					return invalid(err)
+		if e := m.ExecutionEvidence; e != nil {
+			parts := strings.HasPrefix(e.Path, id.path(agentoutput.Folder))
+			if e.Complete || (parts && e.SHA256 != "") {
+				limit := int64(artifacts.MaxManifestBytes)
+				if parts {
+					limit = agentoutput.MaxObjectBytes
+				}
+				body, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}, limit)
+				if err != nil {
+					return unreadable("Normalize execution evidence", err)
+				}
+				if parts {
+					if err := agentoutput.VerifyTerminal(e.Path, body, e.Complete); err != nil {
+						return invalid(err)
+					}
 				}
 			}
 		}
 	}
-	if m.Outcome != "success" {
-		if completion && m.RecordedBy != "orchestration" {
-			return LoadedNormalization{Identity: id, Manifest: m, ManifestPath: path, ManifestSize: size, ManifestSHA256: sum}, nil
-		}
-		return LoadedNormalization{}, &NormalizationLoadError{ReviewerKey: id.ReviewerKey(), Reason: NormalizationNotOK, Classification: reviewer.Classification(m.Classification), Err: fmt.Errorf("normalization failed: %s", m.Classification)}
+	loaded := LoadedNormalization{Identity: id, Manifest: m, ManifestPath: path, ManifestSize: size, ManifestSHA256: sum}
+	if kind != normalizeWorkerResult && m.Outcome != "success" {
+		return loaded, &NormalizationLoadError{ReviewerKey: id.ReviewerKey(), Reason: NormalizationNotOK, Classification: reviewer.Classification(m.Classification), Err: fmt.Errorf("Normalize failed: %s", m.Classification)}
 	}
-	doc, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: id.path(m.NormalizationOutput.Path), SizeBytes: m.NormalizationOutput.SizeBytes, SHA256: m.NormalizationOutput.SHA256}, findings.ModelInputLimitBytes)
-	if err != nil {
-		return unreadable("normalization document", err)
+	if m.Outcome != "success" || (!legacy && kind == normalizeProgressManifest) {
+		return loaded, nil
+	}
+	doc := docResult.Findings
+	if legacy {
+		doc, err = getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: id.path(m.NormalizationOutput.Path), SizeBytes: m.NormalizationOutput.SizeBytes, SHA256: m.NormalizationOutput.SHA256}, findings.ModelInputLimitBytes)
+		if err != nil {
+			return unreadable("Normalize findings", err)
+		}
 	}
 	if reviewer.ContainsCredential(doc) {
-		return invalid(fmt.Errorf("normalization document contains a credential"))
+		return invalid(fmt.Errorf("Normalize findings contain a credential"))
 	}
 	findings, err := findings.ValidateNormalizationForInstruction(providerSource(run.Manifest, provider), doc, m.Instruction.Version)
 	if err != nil {
@@ -657,7 +707,7 @@ func loadNormalization(ctx context.Context, store artifacts.Store, bucket string
 		if errors.As(err, &rejected) && rejected.Classification == reviewer.CredentialDetected && artifacts.ValidSHA256(rejected.DiscardedSHA256) {
 			return LoadedNormalization{}, &NormalizationLoadError{ReviewerKey: id.ReviewerKey(), Reason: NormalizationInvalid, Classification: rejected.Classification, Err: err}
 		}
-		return invalid(fmt.Errorf("normalization document failed revalidation: %w", err))
+		return invalid(fmt.Errorf("Normalize findings failed revalidation: %w", err))
 	}
 	return LoadedNormalization{Identity: id, Manifest: m, ManifestPath: path, ManifestSize: size, ManifestSHA256: sum, Findings: findings}, nil
 }

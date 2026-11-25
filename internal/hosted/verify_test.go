@@ -446,7 +446,7 @@ func TestVerifyReviewReportsCommittedFailuresOfASucceededExecution(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []ReviewOutcome{{"codex", "usage_limit", codex.Failure}, {"claude-low", "success", ""}, {"normalization", "usage_limit", ""}}
+	want := []ReviewOutcome{{"codex", "usage_limit", codex.Failure}, {"claude-low", "success", ""}, {"consolidate", "usage_limit", ""}}
 	if len(outcomes) != len(want) {
 		t.Fatalf("outcomes=%+v", outcomes)
 	}
@@ -487,7 +487,7 @@ func TestVerifyReviewReportsACompleteReview(t *testing.T) {
 	}
 	commitConsolidation(t, store, started, "success", reviewer.Success)
 	outcomes, err := VerifyReview(context.Background(), store, started)
-	if err != nil || len(outcomes) != 3 || outcomes[2] != (ReviewOutcome{Component: "normalization", Classification: "success"}) {
+	if err != nil || len(outcomes) != 3 || outcomes[2] != (ReviewOutcome{Component: "consolidate", Classification: "success"}) {
 		t.Fatalf("outcomes=%+v err=%v", outcomes, err)
 	}
 }

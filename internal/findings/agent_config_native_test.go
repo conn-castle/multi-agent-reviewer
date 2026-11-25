@@ -291,7 +291,7 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("normalizer did not return before fixture cleanup", ctx.Err())
 				}
-				records, err := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer/tmp/runs/*/dispatch.json"))
+				records, err := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer/state/runs/*/dispatch.json"))
 				if err != nil || len(records) != 1 {
 					t.Fatalf("publisher cleanup requires one invocation record: count=%d err=%v", len(records), err)
 				}
@@ -339,7 +339,7 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 				t.Logf("%s (last at most 4096 bytes): %q", label, body)
 			}
 			defer func() {
-				paths, _ := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer", "tmp", "runs", "*", "provider.stderr"))
+				paths, _ := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer", "state", "runs", "*", "provider.stderr"))
 				for _, path := range paths {
 					file, err := os.Open(path)
 					if err != nil {
@@ -465,7 +465,7 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 			if err != nil || before != after {
 				t.Fatal("offline native invocation mutated credentials", err)
 			}
-			records, _ := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer", "tmp", "runs", "*", "dispatch.json"))
+			records, _ := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".agent-layer", "state", "runs", "*", "dispatch.json"))
 			if len(records) != 1 {
 				t.Fatalf("expected one retained AL invocation, got %d", len(records))
 			}

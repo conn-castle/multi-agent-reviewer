@@ -448,9 +448,9 @@ traffic, exact delivery counts, platform logs and log-driver behavior. The
 default tests use fixture preparation in the Lambda wrapper and measure the
 live preparation stage through its snapshot upload and capacity-failure
 paths. They use a fake native CLI for review and retained fixture artifacts
-for normalization and consolidation. Publication combines a measured stage setup
-through a classified database failure with a successful publication and
-history write using fake services. The normal and full-hour ticker tests
+for normalization and consolidation. Publication measures the complete stage
+for a classified database failure and for a successful publication and
+history write using test services. The normal and full-hour ticker tests
 exercise the real command, including its outcome stdout, with controlled
 stage work. Installed qualification covers successful live preparation and
 Publish task setup, native normalization and consolidation, and the complete container

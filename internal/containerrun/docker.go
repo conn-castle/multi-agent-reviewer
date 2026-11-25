@@ -44,6 +44,7 @@ type Job struct {
 
 // FindingsAgentJob is one isolated findings-agent container invocation.
 type FindingsAgentJob struct {
+	CaptureInvocation    string
 	ClaudeSetupTokenFile string
 	Provider             string
 	Name                 string
@@ -736,6 +737,9 @@ func FindingsAgentArgs(job FindingsAgentJob) []string {
 		"--model", job.Model,
 		"--reasoning", job.Reasoning,
 	)
+	if job.CaptureInvocation != "" {
+		args = append(args, "--capture-invocation", job.CaptureInvocation)
+	}
 	if job.Operation != "" {
 		args = append(args, "--operation", job.Operation)
 	}

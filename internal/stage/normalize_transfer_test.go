@@ -75,6 +75,7 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	legacyNormalizeFixture(t, base, committed)
 	manifestKey := manifests.NormalizationAttemptPath(reviewer.Codex, testNorm)
 	documentKey := manifests.NormalizationPath(reviewer.Codex, testNorm, committed.Manifest.NormalizationOutput.Path)
 	for _, tc := range []struct {
@@ -83,9 +84,9 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 		reason       string
 		message      string
 	}{
-		{name: "throttled manifest read", suffix: manifestKey, api: s3APIError{"SlowDown", 503}, reason: NormalizationTransfer, message: "normalization manifest could not be read from storage"},
-		{name: "denied manifest read", suffix: manifestKey, api: s3APIError{"AccessDenied", 403}, reason: NormalizationTransfer, message: "normalization manifest could not be read from storage"},
-		{name: "failed document read", suffix: documentKey, api: s3APIError{"InternalError", 500}, reason: NormalizationTransfer, message: "normalization document could not be read from storage"},
+		{name: "throttled manifest read", suffix: manifestKey, api: s3APIError{"SlowDown", 503}, reason: NormalizationTransfer, message: "Normalize result could not be read from storage"},
+		{name: "denied manifest read", suffix: manifestKey, api: s3APIError{"AccessDenied", 403}, reason: NormalizationTransfer, message: "Normalize result could not be read from storage"},
+		{name: "failed document read", suffix: documentKey, api: s3APIError{"InternalError", 500}, reason: NormalizationTransfer, message: "Normalize findings could not be read from storage"},
 		{name: "missing document", suffix: documentKey, api: s3APIError{"NoSuchKey", 404}, reason: NormalizationInvalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,7 +125,7 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 		store := storageFailureStore{memStore: base, suffix: manifestKey, api: s3APIError{"SlowDown", 503}}
 		result := group(t, store, ids, reviewAgent)
 		m := loadConsolidation(t, base, result)
-		if m.Outcome != "failed" || !strings.Contains(m.Failure, "reviewer codex normalization could not be read from storage") {
+		if m.Outcome != "failed" || !strings.Contains(m.Failure, "reviewer codex Normalize result could not be read from storage") {
 			t.Fatalf("outcome=%s failure=%q", m.Outcome, m.Failure)
 		}
 	})

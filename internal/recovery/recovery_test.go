@@ -22,6 +22,7 @@ import (
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
@@ -345,11 +346,11 @@ func (f *fixture) nativeReview(t *testing.T, p cloudstage.ProviderWork, outcome 
 }
 
 type model struct {
-	evidence *reviewer.EvidenceReference
-	calls    *int
+	capture *reviewer.StepCapture
+	calls   *int
 }
 
-func (m model) Run(_ context.Context, r findings.Request) error {
+func (m model) Run(ctx context.Context, r findings.Request) error {
 	if m.calls != nil {
 		*m.calls++
 	}
@@ -381,8 +382,12 @@ func (m model) Run(_ context.Context, r findings.Request) error {
 		}
 		out = encoded(consolidation)
 	}
-	if r.Evidence != nil {
-		*r.Evidence = *m.evidence
+	if m.capture != nil {
+		cfg := reviewer.Config{Evidence: &reviewer.EvidenceConfig{Sealed: &reviewer.SealedCaptureConfig{Step: m.capture, Call: r.Sequence},
+			Provider: r.Agent, Operation: string(r.Operation), Model: r.Model, Reasoning: r.Reasoning, Result: r.Evidence}}
+		seq := cfg.NewProcessSequence(ctx)
+		seq.Snapshot("fixture-output", out)
+		_ = seq.Finish(nil)
 	}
 	return os.WriteFile(r.OutputPath, out, 0600)
 }
@@ -395,18 +400,31 @@ func (f *fixture) normalizeFixture(t *testing.T, p cloudstage.ProviderWork, norm
 		t.Fatal(e)
 	}
 	var result findings.PipelineResult
+	capture := &reviewer.StepCapture{Identity: agentoutput.Invocation{Local: "localcapture0001"}, Path: manifests.NormalizeResultPath(p.ReviewerKey(), norm)}
 	if limit {
 		e = &reviewer.Error{Classification: reviewer.UsageLimit, Message: "fixture quota exhausted"}
 	} else {
-		ref := f.captureReference(t, manifests.NormalizationPath(p.ReviewerKey(), norm, "manifest.json"), "evidence/index.json")
-		result, e = findings.RunNormalize(ctx, model{evidence: ref}, findings.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
+		result, e = findings.RunNormalize(ctx, model{capture: capture}, findings.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
 	}
-	r := stage.CommitNormalization(ctx, stage.NormalizationCommit{Store: f.s, Work: work, Started: time.Now(), Result: result, RunErr: e})
+	r := stage.CommitNormalization(ctx, stage.NormalizationCommit{Store: f.s, Work: work, Started: time.Now(), Capture: capture.Finish(e), Result: result, RunErr: e})
 	if !stage.NormalizationCommitted(r) {
 		t.Fatal(r.Err)
 	}
 	if !limit && r.Manifest.Outcome != "success" {
 		t.Fatal(r.Err)
+	}
+	if f.capture == "legacy" && norm == "normaloriginal01" {
+		if !limit {
+			t.Fatal("historical fixture expects a pre-call usage limit")
+		}
+		key := "runs/" + runID + "/" + r.ManifestPath
+		result, err := manifests.DecodeNormalizeResult(f.s.objects[key])
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(t, f.s, manifests.NormalizationAttemptPath(p.ReviewerKey(), norm), encoded(result.Manifest))
+		put(t, f.s, manifests.NormalizationPath(p.ReviewerKey(), norm, manifests.NormalizationInstructionName), result.Instruction)
+		delete(f.s.objects, key)
 	}
 }
 func (f *fixture) group(t *testing.T, ps []cloudstage.ProviderWork, norm string) stage.ConsolidateResult {
@@ -419,10 +437,19 @@ func (f *fixture) group(t *testing.T, ps []cloudstage.ProviderWork, norm string)
 	if e != nil {
 		t.Fatal(e)
 	}
-	ref := f.captureReference(t, "normalization/"+norm, "evidence/index.json")
-	r := stage.ExecuteConsolidate(context.Background(), stage.ConsolidateRequest{Store: f.s, Bucket: bucket, RunID: runID, ConsolidationAttemptID: norm, Providers: ids, Schemas: schemas, FindingsAgent: model{evidence: ref}, WorkDir: t.TempDir()})
+	capture := &reviewer.StepCapture{Identity: agentoutput.Invocation{Local: "localcapture0001"}, Path: manifests.ConsolidateResultPath(norm)}
+	r := stage.ExecuteConsolidate(context.Background(), stage.ConsolidateRequest{Store: f.s, Bucket: bucket, RunID: runID, ConsolidationAttemptID: norm, Providers: ids, Schemas: schemas, FindingsAgent: model{capture: capture}, Capture: capture, WorkDir: t.TempDir()})
 	if !stage.ManifestCommittedConsolidation(r) {
 		t.Fatal(r.Err)
+	}
+	if f.capture == "legacy" && norm == "normaloriginal01" {
+		key := "runs/" + runID + "/" + manifests.ConsolidateResultPath(norm)
+		result, err := manifests.DecodeConsolidateResult(f.s.objects[key])
+		if err != nil || result.Manifest.Outcome != "failed" {
+			t.Fatalf("expected historical failed Consolidate fixture: %v", err)
+		}
+		put(t, f.s, manifests.ConsolidationAttemptPath(norm), encoded(result.Manifest))
+		delete(f.s.objects, key)
 	}
 	return r
 }
@@ -506,7 +533,7 @@ func TestOfferTreatsMissingEvidenceAsIneligible(t *testing.T) {
 
 func TestOfferTreatsMissingConsolidationRecordAsIneligible(t *testing.T) {
 	f := newFixture(t)
-	key := "runs/" + runID + "/" + manifests.ConsolidationAttemptPath(f.request.ConsolidationAttemptID)
+	key := "runs/" + runID + "/" + manifests.ConsolidateResultPath(f.request.ConsolidationAttemptID)
 	if _, ok := f.s.objects[key]; !ok {
 		t.Fatalf("Consolidate record absent: %s", key)
 	}
@@ -618,22 +645,13 @@ func testResumePR31Corpus(t *testing.T, layout string, currentPrepare bool) {
 		t.Fatal(e)
 	}
 	if layout == "legacy" {
-		var part string
-		for key := range f.s.objects {
-			if strings.HasPrefix(key, "runs/"+runID+"/extraction/") && strings.Contains(key, "/"+req.ConsolidationAttemptID+"/evidence/agent-output/") {
-				part = key
-				break
-			}
+		path := "runs/" + runID + "/" + manifests.NormalizeResultPath(req.Providers[0].ReviewerKey(), req.ConsolidationAttemptID)
+		body := f.s.objects[path]
+		f.s.objects[path] = []byte("corrupt compressed body")
+		if err := publish.VerifyArtifacts(ctx, finalReq, f.s); !errors.Is(err, stage.ErrInvalidFindingsCommit) {
+			t.Fatalf("Publish accepted the corrupt Normalize result: %v", err)
 		}
-		if part == "" {
-			t.Fatal("resumed Normalize stored no capture")
-		}
-		body := f.s.objects[part]
-		f.s.objects[part] = []byte("corrupt compressed body")
-		if err := publish.VerifyArtifacts(ctx, finalReq, f.s); err == nil || !errors.Is(err, artifacts.ErrIntegrity) {
-			t.Fatalf("Publish task accepted the corrupt Normalize terminal object: %v", err)
-		}
-		f.s.objects[part] = body
+		f.s.objects[path] = body
 	}
 	pub := &publisher{}
 	db := &database{}
@@ -653,7 +671,7 @@ func testResumePR31Corpus(t *testing.T, layout string, currentPrepare bool) {
 	}
 	normalizes := 0
 	for k := range f.s.objects {
-		if strings.Contains(k, "/extraction/") && strings.Contains(k, req.ConsolidationAttemptID) && strings.HasSuffix(k, "/manifest.json") {
+		if strings.Contains(k, "/normalize/") && strings.Contains(k, req.ConsolidationAttemptID) && strings.HasSuffix(k, "/result.json.gz") {
 			normalizes++
 		}
 	}
@@ -1416,5 +1434,34 @@ func TestHandleGenerationTwoRelaunchChecksPredecessor(t *testing.T) {
 	wantNext := executionARN(f.controller.Machine, "resume-"+runID+"-2")
 	if err != nil || arn != wantNext || f.ex.starts != 1 || len(histories) != 1 || histories[0] != wantPrevious {
 		t.Fatalf("arn=%q err=%v starts=%d histories=%v", arn, err, f.ex.starts, histories)
+	}
+}
+
+func TestInspectRejectsCorruptFindingsResultPayloads(t *testing.T) {
+	for _, step := range []string{"normalize", "consolidate"} {
+		t.Run(step, func(t *testing.T) {
+			f := newFixture(t)
+			p := f.request.Providers[0]
+			rel := manifests.NormalizeResultPath(p.ReviewerKey(), f.request.ConsolidationAttemptID)
+			if step == "consolidate" {
+				rel = manifests.ConsolidateResultPath(f.request.ConsolidationAttemptID)
+			}
+			key := "runs/" + runID + "/" + rel
+			if step == "normalize" {
+				delete(f.s.objects, key)
+				f.normalizeFixture(t, p, f.request.ConsolidationAttemptID, false)
+			}
+			if _, err := Inspect(t.Context(), f.s, f.request); err != nil {
+				t.Fatalf("intact result was ineligible: %v", err)
+			}
+			raw := f.s.objects[key]
+			if len(raw) < 8 {
+				t.Fatalf("missing %s fixture", key)
+			}
+			f.s.objects[key] = raw[:len(raw)-8]
+			if _, err := Inspect(t.Context(), f.s, f.request); err == nil {
+				t.Fatalf("Resume accepted %s with a truncated gzip trailer", key)
+			}
+		})
 	}
 }

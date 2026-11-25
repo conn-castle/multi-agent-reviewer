@@ -25,9 +25,16 @@ func consolidationAttemptID(req Request) string {
 	if req.ConsolidationAttempt == nil {
 		return ""
 	}
-	id := strings.TrimSuffix(strings.TrimPrefix(req.ConsolidationAttempt.Path, "normalization/"), "/manifest.json")
-	if artifacts.ValidID(id) && req.ConsolidationAttempt.Path == manifests.ConsolidationAttemptPath(id) {
-		return id
+	path := req.ConsolidationAttempt.Path
+	for _, prefix := range []string{"normalization/", "consolidate/"} {
+		relative, ok := strings.CutPrefix(path, prefix)
+		if !ok {
+			continue
+		}
+		id, _, _ := strings.Cut(relative, "/")
+		if artifacts.ValidID(id) && manifests.IsConsolidateCommit(path, id) {
+			return id
+		}
 	}
 	return ""
 }
@@ -102,10 +109,15 @@ func ValidateRequest(req Request) error {
 		}
 	}
 	if req.ConsolidationAttempt != nil {
-		if !validConsolidationPath(req.ConsolidationAttempt.Path) {
+		attemptID := consolidationAttemptID(req)
+		if attemptID == "" {
 			return fail("request", "consolidation attempt path is invalid")
 		}
-		if err := validateIdentity(*req.ConsolidationAttempt, req.ConsolidationAttempt.Path, maxManifestBytes); err != nil {
+		limit := int64(maxManifestBytes)
+		if req.ConsolidationAttempt.Path == manifests.ConsolidateResultPath(attemptID) {
+			limit = manifests.MaxFindingsResultBytes
+		}
+		if err := validateIdentity(*req.ConsolidationAttempt, req.ConsolidationAttempt.Path, limit); err != nil {
 			return fail("request", "consolidation attempt identity is invalid")
 		}
 	}
@@ -120,14 +132,4 @@ func validateIdentity(id manifests.ObjectIdentity, wantPath string, maxSize int6
 		return fmt.Errorf("identity metadata is invalid")
 	}
 	return nil
-}
-
-func validConsolidationPath(path string) bool {
-	const prefix = "normalization/"
-	const suffix = "/manifest.json"
-	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
-		return false
-	}
-	attemptID := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
-	return artifacts.ValidID(attemptID)
 }

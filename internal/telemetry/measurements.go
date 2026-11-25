@@ -161,17 +161,19 @@ func UnavailableMeasurements(reason string) Measurements {
 		Process:   ProcessSummary{Unavailable: reason}}
 }
 
-func (m Measurements) Validate() error {
+func (m Measurements) Validate() error { return m.ValidateForStage("review") }
+
+func (m Measurements) ValidateForStage(stage string) error {
 	if (m.Task == nil) == (m.TaskUnavailable == "") || m.Events == nil || len(m.Events) > 2048 || m.OmittedEvents < 0 {
-		return fmt.Errorf("review result measurements are invalid")
+		return fmt.Errorf("%s result measurements are invalid", stage)
 	}
 	if m.Task != nil && (m.Task.Version != "task-timing.v1" || logctx.ECSTaskARN(m.Task.TaskARN) == "") {
-		return fmt.Errorf("review result task identity is invalid")
+		return fmt.Errorf("%s result task identity is invalid", stage)
 	}
 	for _, e := range m.Events {
-		if e.Version != "stage-timing.v1" || e.Stage != "review" || e.Time.IsZero() || e.Name == "" || e.ElapsedMS < 0 ||
+		if e.Version != "stage-timing.v1" || e.Stage != stage || e.Time.IsZero() || e.Name == "" || e.ElapsedMS < 0 ||
 			(e.DurationMS != nil && *e.DurationMS < 0) {
-			return fmt.Errorf("review result timing event is invalid")
+			return fmt.Errorf("%s result timing event is invalid", stage)
 		}
 	}
 	return nil

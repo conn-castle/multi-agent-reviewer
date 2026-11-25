@@ -44,8 +44,8 @@ func TestCredentialAggregateNamesOtherNormalizationFailures(t *testing.T) {
 	if classified.Classification != reviewer.CredentialDetected {
 		t.Fatalf("classification=%q want credential_detected", classified.Classification)
 	}
-	if classified.Phase != "group" {
-		t.Fatalf("phase=%q want group", classified.Phase)
+	if classified.Phase != "consolidate" {
+		t.Fatalf("phase=%q want consolidate", classified.Phase)
 	}
 	if classified.DiscardedSHA256 != testDiscardedSHA {
 		t.Fatalf("discarded hash=%q want the rejected source hash", classified.DiscardedSHA256)
@@ -76,7 +76,7 @@ func TestCredentialAggregateAloneNamesReviewer(t *testing.T) {
 	if !errors.As(err, &classified) {
 		t.Fatalf("aggregate is not a classified failure: %v", err)
 	}
-	if classified.Classification != reviewer.CredentialDetected || classified.Phase != "group" || classified.DiscardedSHA256 != testDiscardedSHA {
+	if classified.Classification != reviewer.CredentialDetected || classified.Phase != "consolidate" || classified.DiscardedSHA256 != testDiscardedSHA {
 		t.Fatalf("lost credential identity: %+v", classified)
 	}
 	message := reviewer.FailureMessage(err)

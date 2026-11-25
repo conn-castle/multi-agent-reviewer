@@ -93,7 +93,7 @@ func decodeConsolidationIDs(ids []string, raw []byte) (Consolidation, error) {
 		return Consolidation{}, err
 	}
 	if consolidation.Groups == nil || consolidation.Warnings == nil {
-		return Consolidation{}, classified(reviewer.InvalidOutput, "group", "grouping requires groups and warnings arrays")
+		return Consolidation{}, classified(reviewer.InvalidOutput, "consolidate", "Consolidate requires groups and warnings arrays")
 	}
 	if err := validateGroups(ids, consolidation); err != nil {
 		return Consolidation{}, err
@@ -110,35 +110,35 @@ func validateGroupsPartial(ids []string, consolidation Consolidation, requireCov
 	seen := map[string]bool{}
 	for _, id := range ids {
 		if id == "" || known[id] {
-			return classified(reviewer.InvalidOutput, "group", "missing or duplicate source finding identity")
+			return classified(reviewer.InvalidOutput, "consolidate", "missing or duplicate source finding identity")
 		}
 		known[id] = true
 	}
 	for _, g := range consolidation.Groups {
 		found := false
 		if len(g.Members) == 0 || strings.TrimSpace(g.Rationale) == "" {
-			return classified(reviewer.InvalidOutput, "group", "empty finding group or selection rationale")
+			return classified(reviewer.InvalidOutput, "consolidate", "empty finding group or selection rationale")
 		}
 		for _, id := range g.Members {
 			if !known[id] || seen[id] {
-				return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("unknown or repeated finding %q in grouping", id))
+				return classified(reviewer.InvalidOutput, "consolidate", fmt.Sprintf("unknown or repeated finding %q in Consolidate", id))
 			}
 			seen[id] = true
 			found = found || id == g.Representative
 		}
 		if !found {
-			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("representative %q is not a member of its group", g.Representative))
+			return classified(reviewer.InvalidOutput, "consolidate", fmt.Sprintf("representative %q is not a member of its group", g.Representative))
 		}
 	}
 	if requireCoverage && len(seen) != len(known) {
-		return classified(reviewer.InvalidOutput, "group", "grouping omitted a source finding")
+		return classified(reviewer.InvalidOutput, "consolidate", "Consolidate omitted a source finding")
 	}
 	for _, w := range consolidation.Warnings {
 		if !known[w.FindingID] {
-			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("warning refers to unknown finding %q", w.FindingID))
+			return classified(reviewer.InvalidOutput, "consolidate", fmt.Sprintf("warning refers to unknown finding %q", w.FindingID))
 		}
 		if strings.TrimSpace(w.Reason) == "" {
-			return classified(reviewer.InvalidOutput, "group", "warning requires a reason")
+			return classified(reviewer.InvalidOutput, "consolidate", "warning requires a reason")
 		}
 	}
 	return nil
@@ -149,7 +149,7 @@ func validateGroupsPartial(ids []string, consolidation Consolidation, requireCov
 // call evidence are returned, including on failure.
 func RunNormalize(ctx context.Context, n Agent, work PipelineWork, source ProviderSource) (result PipelineResult, retErr error) {
 	if n == nil || work.WorkDir == "" || work.Model == "" || work.Reasoning == "" {
-		return result, classified(reviewer.InvalidRequest, "request", "normalizer, work directory and model settings are required")
+		return result, classified(reviewer.InvalidRequest, "request", "findings agent, work directory and model settings are required")
 	}
 	if len(source.Body) == 0 {
 		return result, classified(reviewer.InvalidRequest, "input", "native review is empty; a missing review is not a review without findings")
@@ -157,7 +157,7 @@ func RunNormalize(ctx context.Context, n Agent, work PipelineWork, source Provid
 	if err := validateSources([]ProviderSource{source}); err != nil {
 		return result, err
 	}
-	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "extract_source", Resource: "extract", Provider: source.Provider, ReviewerID: source.ReviewerKey(), AttemptID: source.Attempt})
+	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "verify_normalize_source", Resource: "normalize", Provider: source.Provider, ReviewerID: source.ReviewerKey(), AttemptID: source.Attempt})
 	defer func() {
 		if len(result.Log) > 0 {
 			record := &result.Log[len(result.Log)-1]
@@ -198,7 +198,7 @@ func RunNormalize(ctx context.Context, n Agent, work PipelineWork, source Provid
 // single finding still receives the advisory fidelity check.
 func RunConsolidate(ctx context.Context, n Agent, work PipelineWork, sources []ProviderSource, findings []SourceFinding) (result PipelineResult, retErr error) {
 	if n == nil || work.WorkDir == "" || work.Model == "" || work.Reasoning == "" {
-		return result, classified(reviewer.InvalidRequest, "request", "normalizer, work directory and model settings are required")
+		return result, classified(reviewer.InvalidRequest, "request", "findings agent, work directory and model settings are required")
 	}
 	if err := validateSources(sources); err != nil {
 		return result, err
@@ -217,7 +217,7 @@ func RunConsolidate(ctx context.Context, n Agent, work PipelineWork, sources []P
 	for i := range result.Findings {
 		resolveFinding(&result.Findings[i], work.Diff, membership)
 	}
-	finish := telemetry.Start(ctx, "group_findings")
+	finish := telemetry.Start(ctx, "select_consolidated_findings")
 	defer func() {
 		// Native exit success is not success of host validation/rendering.
 		if retErr != nil && len(result.Log) > 0 {
@@ -239,7 +239,7 @@ func RunConsolidate(ctx context.Context, n Agent, work PipelineWork, sources []P
 		if err != nil {
 			return result, err
 		}
-		logctx.Phase(ctx, "launch_combiner", logctx.Provider, work.Agent)
+		logctx.Phase(ctx, "launch_consolidator", logctx.Provider, work.Agent)
 		raw, err := callModel(ctx, n, work, OpConsolidate, input, &result)
 		result.Inspected = &raw
 		if err != nil {
@@ -278,7 +278,7 @@ func validateSourceFindings(sources []ProviderSource, findings []SourceFinding) 
 	seen := map[string]bool{}
 	for _, f := range findings {
 		invalid := func(message string) error {
-			return classified(reviewer.InvalidRequest, "group", fmt.Sprintf("finding %q %s", f.ID, message))
+			return classified(reviewer.InvalidRequest, "consolidate", fmt.Sprintf("finding %q %s", f.ID, message))
 		}
 		if f.ID == "" || seen[f.ID] {
 			return invalid("has a missing or duplicate identity")
@@ -313,7 +313,7 @@ func logFidelityWarnings(ctx context.Context, work PipelineWork, findings []Sour
 	}
 	for _, w := range consolidation.Warnings {
 		f := byID[w.FindingID]
-		slog.WarnContext(ctx, "normalization_fidelity_warning", append(work.correlation(), "work_dir", work.WorkDir, "classification", "suspected_rewrite_infidelity",
+		slog.WarnContext(ctx, "consolidation_fidelity_warning", append(work.correlation(), "work_dir", work.WorkDir, "classification", "suspected_rewrite_infidelity",
 			"finding_id", w.FindingID, "reviewer_id", findingReviewerKey(f), "provider", f.Provider, "attempt", f.Attempt,
 			"group_representative", representative[w.FindingID], "selected", representative[w.FindingID] == w.FindingID)...)
 	}
@@ -357,7 +357,7 @@ func consolidationModelInput(sources []ProviderSource, findings []SourceFinding)
 			return nil, err
 		}
 		if input.Len()+entry.Len()+3 > ModelInputLimitBytes {
-			return nil, classified(reviewer.InvalidRequest, "group", "composed model input exceeds the 13 MiB size limit; complete native reviews cannot be truncated")
+			return nil, classified(reviewer.InvalidRequest, "consolidate", "composed model input exceeds the 13 MiB size limit; complete native reviews cannot be truncated")
 		}
 		if i > 0 {
 			input.WriteByte(',')

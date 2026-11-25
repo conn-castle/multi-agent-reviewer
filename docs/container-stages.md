@@ -148,13 +148,13 @@ docker run --rm --read-only --security-opt no-new-privileges \
 Once a valid stage command starts, stdout contains one JSON outcome. `recorded`
 means the stage committed its result, not necessarily that the model succeeded;
 check `classification`. Normalize's `recorded` covers both a verified
-normalization and a committed failed normalization manifest; its `noop` means the
-native review failed, so there is no source to normalize. A manifest that could not
-be committed exits nonzero, and the hosted workflow records the caught task
-failure as a failed normalization. Consolidate's `noop` means all selected
+Normalize result and a committed failed result. Its `noop` means the native
+review failed and there is no source to normalize. A failed commit exits
+nonzero. On a caught task failure without a commit, the hosted workflow records
+a failed Normalize result and launch evidence. Consolidate's `noop` means all selected
 reviews failed, so there is nothing to group. When a successful review lacks a
-verified normalization, consolidation commits a failed consolidation instead of
-publishing without its findings. Admission records the head, checkpoint and any
+verified Normalize result, Consolidate commits a failed Consolidate result and
+blocks publication. Admission records the head, checkpoint and any
 duplicate, cap or no-change decision in `runs/<run_id>/admission.json`. Accepted
 Prepare commits `runs/<run_id>/prepare/result.json.gz` after writing the checkout
 to `snapshots/<run_id>/<sha256>.tar.gz`. Infrastructure and uncommitted handoff
@@ -167,10 +167,11 @@ preparation, fixture preparation, and publication, the failing phase. Stages
 with separate timing evidence can still succeed when a timing upload fails
 (exit 0) with `diagnostics_incomplete=true` and an ERROR
 `stage_timing_storage_failed` record; see
-[operational logs](review-evidence.md#operational-logs). Find numbered events
-under the private stage timing prefix. Native review, normalization, and
-consolidation each have a 30-minute deadline. Preparation and fixture preparation
-retain their 12-minute work deadline. Hosted preparation now invokes the
+[operational logs](review-evidence.md#operational-logs). Prepare, Review,
+Normalize, and Consolidate retain timing events and task metadata in their
+results. Other stages can retain numbered events under the private stage timing
+prefix. Review, Normalize, and Consolidate each have a 30-minute deadline.
+Preparation and fixture preparation retain their 12-minute work deadline. Hosted preparation now invokes the
 existing trusted image through `/opt/mar/trusted-stage` in a non-VPC Lambda
 with 10 GiB scratch. Each invocation owns its GitHub token, Git/gh environment
 and temporary workspace; a completed immutable snapshot is verified on replay

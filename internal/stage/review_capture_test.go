@@ -43,7 +43,7 @@ func TestMirrorReviewCaptureScreensSplitRecords(t *testing.T) {
 				},
 			}
 			var bodies [][]byte
-			spool := agentoutput.NewSpool(identity, func(part agentoutput.SealedPart) {
+			spool := agentoutput.NewSpool(identity, false, func(part agentoutput.SealedPart) {
 				body, info, err := agentoutput.EncodeSealedPart(part)
 				if err != nil {
 					t.Fatal(err)
@@ -197,7 +197,7 @@ func TestMirrorReviewCaptureGivesHeldPartsFreshDrain(t *testing.T) {
 		capture := reviewer.SealedEvidence{Identity: id, Metadata: reviewer.EvidenceIndex{
 			Version: "execution-evidence.v1", Complete: true, Chunks: []reviewer.EvidenceChunk{}, Unavailable: []string{},
 		}}
-		spool := agentoutput.NewSpool(id, func(part agentoutput.SealedPart) {
+		spool := agentoutput.NewSpool(id, false, func(part agentoutput.SealedPart) {
 			body, info, err := agentoutput.EncodeSealedPart(part)
 			if err != nil {
 				t.Fatal(err)
@@ -234,5 +234,98 @@ func TestMirrorReviewCaptureGivesHeldPartsFreshDrain(t *testing.T) {
 func TestMirrorPartPutTimeoutUsesSharedCap(t *testing.T) {
 	if got := mirrorPutTimeout(128 << 20); got != reviewer.CapturePartPutMax {
 		t.Fatalf("max mirror PUT timeout=%v, want %v", got, reviewer.CapturePartPutMax)
+	}
+}
+
+func TestMirrorFindingsCallResealsVerifiedLocalContinuations(t *testing.T) {
+	store := newMemStore()
+	identity := agentoutput.Invocation{Local: "localcapture0001"}
+	const prefix = "runs/abcdefghijklmnop/consolidate/normalization001/output"
+	capture := &reviewer.StepCapture{Identity: identity, Path: "consolidate/normalization001/result.json.gz"}
+	cfg := reviewer.EvidenceConfig{Store: store, Bucket: testBucket, Prefix: prefix, Provider: "codex", Model: "fixture", Reasoning: "low", Operation: "group"}
+	metadata := reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: cfg.Operation, Provider: cfg.Provider,
+		Model: cfg.Model, Reasoning: cfg.Reasoning, Complete: true, Chunks: []reviewer.EvidenceChunk{}, Unavailable: []string{}}
+	writeCall := func(inputs ...[]byte) string {
+		t.Helper()
+		dir := t.TempDir()
+		result := reviewer.SealedEvidence{Identity: identity, Metadata: metadata, Parts: []agentoutput.PartInfo{}}
+		spool := agentoutput.NewSpool(identity, false, func(p agentoutput.SealedPart) {
+			body, info, err := agentoutput.EncodeSealedPart(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result.Parts = append(result.Parts, info)
+			writeCaptureFixture(t, dir, agentoutput.PartName(info.Sequence), body)
+		})
+		for _, body := range inputs {
+			spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Invocation: 1, Data: body})
+		}
+		p, retained, discarded := spool.Finish()
+		body, _, err := agentoutput.EncodeSealedPart(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result.FinalPart, result.RetainedBytes, result.DiscardedBytes = body, retained, discarded
+		raw, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeCaptureFixture(t, dir, reviewer.LocalCaptureFile, raw)
+		return dir
+	}
+	prior := bytes.Repeat([]byte{'a'}, 32)
+	filler := bytes.Repeat([]byte{'b'}, agentoutput.SealBytes-16)
+	split := []byte("a screened record that crosses the local part boundary")
+	for i, dir := range []string{writeCall(prior), writeCall(filler, split)} {
+		ref, err := MirrorFindingsCall(t.Context(), capture, cfg, dir, i+1)()
+		if err != nil || !ref.Complete {
+			t.Fatalf("call %d capture=%+v, err=%v", i+1, ref, err)
+		}
+	}
+	result := capture.Finish(nil)
+	if err := result.Validate(); err != nil || !result.Metadata.Complete || len(result.Parts) != 1 {
+		t.Fatalf("capture did not seal the verified records: retained=%d parts=%d gap=%q error=%v", result.RetainedBytes, len(result.Parts), result.Metadata.Gap, err)
+	}
+	full, _, err := agentoutput.DecodeSealedPart(store.objects[prefix+"/"+agentoutput.PartName(1)])
+	if err != nil {
+		t.Fatal(err)
+	}
+	final, _, err := agentoutput.DecodeSealedPart(result.FinalPart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.Records) != 2 || full.Records[0].Call != 1 || !bytes.Equal(full.Records[0].Data, prior) ||
+		len(final.Records) != 2 || final.Records[1].Call != 2 || final.Records[1].Continued || final.Records[1].Continues ||
+		!bytes.Equal(final.Records[1].Data, split) {
+		t.Fatal("re-sealing changed the calls or the record split on the private boundary")
+	}
+}
+
+func TestMirrorFindingsCallCountsUnfinishedVerifiedPrefix(t *testing.T) {
+	dir := t.TempDir()
+	identity := agentoutput.Invocation{Local: "localcapture0001"}
+	capture := &reviewer.StepCapture{Identity: identity, Path: "consolidate/normalization001/result.json.gz"}
+	cfg := reviewer.EvidenceConfig{Store: newMemStore(), Provider: "codex", Model: "fixture", Reasoning: "low", Operation: "group"}
+	// Part two verifies the split in part one but ends with another split.
+	// With no terminal handoff, only part one reaches the shared capture.
+	spool := agentoutput.NewSpool(identity, false, func(part agentoutput.SealedPart) {
+		body, info, err := agentoutput.EncodeSealedPart(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeCaptureFixture(t, dir, agentoutput.PartName(info.Sequence), body)
+	})
+	const prefixBytes = 4
+	filler := bytes.Repeat([]byte{'x'}, agentoutput.SealBytes-prefixBytes)
+	for _, data := range [][]byte{filler, []byte("split record"), bytes.Repeat([]byte{'y'}, agentoutput.SealBytes)} {
+		spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Invocation: 1, Data: data})
+	}
+	ref, err := MirrorFindingsCall(t.Context(), capture, cfg, dir, 1)()
+	result := capture.Finish(nil)
+	if ref.Complete || result.Metadata.Complete || result.StorageDiscardedBytes != prefixBytes || result.RetainedBytes != int64(len(filler)) {
+		t.Fatalf("unfinished prefix accounting: ref=%+v, discarded=%d, retained=%d, err=%v", ref, result.StorageDiscardedBytes, result.RetainedBytes, err)
+	}
+	if err := result.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

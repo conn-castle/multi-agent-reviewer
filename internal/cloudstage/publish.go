@@ -1,7 +1,6 @@
 package cloudstage
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -309,16 +308,13 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 		if !artifacts.ValidID(req.ConsolidationAttemptID) {
 			return publish.Request{}, failure.New("consolidation completion manifest was not committed")
 		}
-		normPath := manifests.ConsolidationAttemptPath(req.ConsolidationAttemptID)
-		normKey, err := artifacts.RunKey(runID, normPath)
-		if err != nil {
-			return publish.Request{}, err
+		_, id, err := stage.LoadConsolidateManifest(ctx, store, req.Bucket, runID, req.ConsolidationAttemptID)
+		if errors.Is(err, stage.ErrMissing) {
+			return publish.Request{}, failure.Wrap("consolidation completion manifest was not committed", err)
 		}
-		_, normSize, normSHA, err := getCommittedBytes(ctx, store, req.Bucket, normKey, "consolidation completion manifest")
 		if err != nil {
-			return publish.Request{}, err
+			return publish.Request{}, failure.Wrap("consolidation completion manifest could not be read", err)
 		}
-		id := manifests.ObjectIdentity{Path: normPath, SizeBytes: normSize, SHA256: normSHA}
 		out.ConsolidationAttempt = &id
 	}
 	if err := publish.ValidateRequest(out); err != nil {
@@ -331,15 +327,16 @@ func publicationPublisher(ctx context.Context, host Host, store artifacts.Store,
 	if req.ConsolidationAttempt == nil {
 		return nil, nil
 	}
-	normRaw, err := getObject(ctx, store, bucket, req.RunID, *req.ConsolidationAttempt, "consolidation completion manifest")
-	if err != nil {
-		return nil, err
-	}
-	norm, err := manifests.DecodeConsolidationAttempt(normRaw)
+	_, attemptID, _ := strings.Cut(req.ConsolidationAttempt.Path, "/")
+	attemptID, _, _ = strings.Cut(attemptID, "/")
+	commit, ref, err := stage.LoadConsolidateManifest(ctx, store, bucket, req.RunID, attemptID)
 	if err != nil {
 		return nil, failure.Wrap("consolidation completion manifest is invalid", err)
 	}
-	if norm.Outcome != "success" {
+	if ref != *req.ConsolidationAttempt {
+		return nil, failure.Wrap("consolidation completion manifest changed", artifacts.ErrIntegrity)
+	}
+	if commit.Manifest.Outcome != "success" {
 		return nil, nil
 	}
 	logctx.Phase(ctx, "mint_github_token")
@@ -351,58 +348,6 @@ func publicationPublisher(ctx context.Context, host Host, store artifacts.Store,
 		return nil, err
 	}
 	return publish.NewGitHubPublisher(githubcli.Run), nil
-}
-
-func getExactBytes(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, int64, string, error) {
-	var buf bytes.Buffer
-	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "download_manifest", Resource: key})
-	size, sum, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes)
-	finish(telemetry.Event{ResponseBytes: size, ResponseSHA256: sum}, err)
-	if err != nil {
-		return nil, 0, "", err
-	}
-	return buf.Bytes(), size, sum, nil
-}
-
-// getCommittedBytes reads a completion manifest that an earlier stage must
-// have committed. An absent manifest is reported as not committed, never as
-// the read failure: with s3:ListBucket conditioned, S3 answers a read of an
-// absent key with 403, which would otherwise read as a permission denial. The
-// store's exact-key probe (when it has one) runs first, so an absent manifest
-// logs no failed read; a failed probe is a failure, never evidence of absence.
-// Without a probe only an authoritative not-found means absent.
-func getCommittedBytes(ctx context.Context, store artifacts.Store, bucket, key, kind string) ([]byte, int64, string, error) {
-	notCommitted := failure.New(kind + " was not committed")
-	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
-	if err != nil {
-		return nil, 0, "", failure.Wrap(kind+" could not be read", err)
-	}
-	if probed && !found {
-		return nil, 0, "", notCommitted
-	}
-	raw, size, sum, err := getExactBytes(ctx, store, bucket, key)
-	if err == nil {
-		return raw, size, sum, nil
-	}
-	if !probed && artifacts.IsNotFound(err) {
-		return nil, 0, "", notCommitted
-	}
-	return nil, 0, "", failure.Wrap(kind+" could not be read", err)
-}
-
-func getObject(ctx context.Context, store artifacts.Store, bucket, runID string, id manifests.ObjectIdentity, kind string) ([]byte, error) {
-	key, err := artifacts.RunKey(runID, id.Path)
-	if err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "verify_manifest_download", Resource: key})
-	err = store.GetVerified(ctx, bucket, key, &buf, id.SizeBytes, id.SHA256)
-	finish(telemetry.Event{}, err)
-	if err != nil {
-		return nil, failure.Wrap(kind+" could not be re-verified", err)
-	}
-	return buf.Bytes(), nil
 }
 
 // publisherFailed records the telemetry phase that failed; describeStage

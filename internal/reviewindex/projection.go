@@ -778,6 +778,10 @@ func attemptKind(rel string) string {
 		return "review"
 	case len(parts) == 5 && parts[0] == "providers" && reviewsettings.Known(parts[1]) && parts[2] == "review" && artifacts.ValidID(parts[3]) && parts[4] == "manifest.json":
 		return "review"
+	case len(parts) == 4 && parts[0] == "normalize" && reviewsettings.ValidInstanceID(parts[1]) && artifacts.ValidID(parts[2]) && parts[3] == manifests.FindingsResultFile:
+		return "extract"
+	case len(parts) == 3 && parts[0] == "consolidate" && artifacts.ValidID(parts[1]) && parts[2] == manifests.FindingsResultFile:
+		return "normalize"
 	case len(parts) == 4 && parts[0] == "extraction" && (reviewsettings.ValidInstanceID(parts[1]) || reviewsettings.Known(parts[1])) && artifacts.ValidID(parts[2]) && parts[3] == "manifest.json":
 		return "extract"
 	case len(parts) == 3 && parts[0] == "normalization" && artifacts.ValidID(parts[1]) && parts[2] == "manifest.json":
@@ -788,7 +792,7 @@ func attemptKind(rel string) string {
 
 func malformedAttemptKey(rel string) bool {
 	parts := strings.Split(rel, "/")
-	if len(parts) == 5 && parts[0] == "review" && parts[4] == manifests.ReviewResultFile {
+	if path.Base(rel) == manifests.ReviewResultFile && (parts[0] == "review" || parts[0] == "normalize" || parts[0] == "consolidate") {
 		return attemptKind(rel) == ""
 	}
 	if path.Base(rel) != "manifest.json" {
@@ -820,10 +824,13 @@ func fileKey(key string) bool {
 		strings.HasPrefix(rel, "recovery/") && path.Base(rel) == cloudstage.StoredInputPath:
 		return true
 	}
-	if _, _, ok := sealedReviewPart(rel); ok {
+	if _, _, ok := sealedOutputPart(rel); ok {
 		return true
 	}
 	parent, name := path.Split(rel)
+	if name == manifests.NormalizationLaunchEvidenceName && attemptKind(parent+manifests.FindingsResultFile) == "extract" {
+		return true
+	}
 	if folder, capture, ok := strings.Cut(rel, "/evidence/"); ok && attemptKind(folder+"/manifest.json") != "" {
 		// An attempt's pinned execution evidence index.
 		return path.Base(capture) == "index.json"
@@ -831,10 +838,10 @@ func fileKey(key string) bool {
 	return attemptFiles[name] && attemptKind(parent+"manifest.json") != ""
 }
 
-func sealedReviewPart(rel string) (string, int, bool) {
+func sealedOutputPart(rel string) (string, int, bool) {
 	folder, leaf, ok := strings.Cut(rel, "/output/")
 	n, numbered := agentoutput.PartNumber(leaf)
-	return folder, n, ok && numbered && attemptKind(folder+"/"+manifests.ReviewResultFile) == "review"
+	return folder, n, ok && numbered && attemptKind(folder+"/"+manifests.ReviewResultFile) != ""
 }
 
 var auxiliaryFiles = map[string]bool{"checkout.tar.gz": true, "diff.patch": true, "head.json": true, "preparation.json": true}
@@ -845,6 +852,10 @@ var attemptFiles = map[string]bool{"native-output": true, "instruction": true, "
 
 func auxiliary(rel string) bool {
 	folder, _, evidence := strings.Cut(rel, "/evidence/")
+	if strings.HasPrefix(rel, "normalize/") && path.Base(rel) == manifests.NormalizationLaunchEvidenceName &&
+		attemptKind(path.Dir(rel)+"/"+manifests.FindingsResultFile) == "extract" {
+		return true
+	}
 	if evidence && strings.HasPrefix(folder, "review/") && attemptKind(folder+"/"+manifests.ReviewResultFile) == "review" {
 		return true
 	}
@@ -891,13 +902,13 @@ func (p *projection) checkLinkedSealedPart(key string, info agentoutput.PartInfo
 // Check discovered capture independently of whether a workflow slot uses it.
 func (p *projection) checkSealedParts(keys []string, attempts map[string]*attempt) {
 	for _, key := range keys {
-		folder, n, ok := sealedReviewPart(strings.TrimPrefix(key, p.prefix))
+		folder, n, ok := sealedOutputPart(strings.TrimPrefix(key, p.prefix))
 		if !ok || p.checkedSealedParts[key] {
 			continue
 		}
 		a := attempts[folder+"/"+manifests.ReviewResultFile]
-		if a != nil && a.reason == "" && a.review != nil {
-			if capture := a.review.Capture; capture != nil && n <= len(capture.Parts) {
+		if a != nil && a.reason == "" {
+			if capture := a.sealedCapture(); capture != nil && n <= len(capture.Parts) {
 				p.checkLinkedSealedPart(key, capture.Parts[n-1], capture.Identity)
 				continue
 			}
@@ -960,8 +971,8 @@ func (p *projection) collect(keys []string) map[string]string {
 		case malformedAttemptKey(rel):
 			p.objects[key] = object{reason: invalid}
 			p.issue(key, invalid)
-		case strings.HasPrefix(rel, "review/") && strings.Contains(rel, "/output/"):
-			if _, _, ok := sealedReviewPart(rel); !ok {
+		case (strings.HasPrefix(rel, "review/") || strings.HasPrefix(rel, "normalize/") || strings.HasPrefix(rel, "consolidate/")) && strings.Contains(rel, "/output/"):
+			if _, _, ok := sealedOutputPart(rel); !ok {
 				p.reject(key, invalid)
 			}
 		case publishSource(rel):

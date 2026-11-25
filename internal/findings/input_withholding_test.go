@@ -15,8 +15,12 @@ import (
 
 func assertWithheldInput(t *testing.T, err error, op Operation, input []byte) {
 	t.Helper()
+	wantPhase := "normalize"
+	if op == OpConsolidate {
+		wantPhase = "consolidate"
+	}
 	var rejected *reviewer.Error
-	if !errors.As(err, &rejected) || rejected.Classification != reviewer.CredentialDetected || rejected.Phase != string(op) || rejected.DiscardedSHA256 != sha256Hex(input) {
+	if !errors.As(err, &rejected) || rejected.Classification != reviewer.CredentialDetected || rejected.Phase != wantPhase || rejected.DiscardedSHA256 != sha256Hex(input) {
 		t.Fatalf("withholding lost operation or actual input identity: %v", err)
 	}
 	if strings.Contains(reviewer.FailureMessage(err), "hunter2") || strings.Contains(reviewer.FailureMessage(err), "postgres:") {

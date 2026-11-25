@@ -60,6 +60,7 @@ func (r Reporter) logJoin(ctx context.Context, execution string, req cloudstage.
 	instances := make([]joinInstanceDiagnostic, 0, len(req.Providers))
 	prefix := artifacts.RunPrefix(req.RunID) + "/"
 	var readErr error
+	var normalizeErr error
 	for n, p := range req.Providers {
 		instance := reviewrecord.JoinInstance{ReviewerID: p.ReviewerKey(), Provider: p.Provider, AttemptID: p.ProviderAttemptID,
 			Reconciliation: "missing", Normalization: "missing"}
@@ -78,12 +79,28 @@ func (r Reporter) logJoin(ctx context.Context, execution string, req cloudstage.
 		case !errors.Is(err, stage.ErrMissing):
 			readErr = joinFailures(readErr, evidenceFailure("join evidence Review result path could not be verified", err))
 		}
+		normalizationPath := manifests.NormalizationAttemptPath(p.ReviewerKey(), req.ConsolidationAttemptID)
+		if r.Evidence != nil {
+			id := stage.NormalizationIdentity{RunID: req.RunID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: req.ConsolidationAttemptID}
+			_, ref, err := stage.LoadNormalizeManifest(ctx, r.Evidence, r.Bucket, id)
+			switch {
+			case err == nil:
+				normalizationPath = ref.Path
+			case errors.Is(err, stage.ErrInvalidFindingsCommit), errors.Is(err, artifacts.ErrIntegrity), errors.Is(err, artifacts.ErrSizeLimit):
+				instance.Normalization = "invalid"
+				if instance.InvalidReason == "" {
+					instance.InvalidReason = "invalid_normalize_result"
+				}
+			case !errors.Is(err, stage.ErrMissing):
+				normalizeErr = joinFailures(normalizeErr, evidenceFailure("join evidence Normalize result path could not be verified", err))
+			}
+		}
 		if decision == "passed" && (instance.Reconciliation == "missing" || instance.InvalidReason != "") {
 			level = slog.LevelWarn
 		}
 		instances = append(instances, joinInstanceDiagnostic{
 			JoinInstance: instance, Manifest: prefix + path,
-			NormalizationManifest: prefix + manifests.NormalizationAttemptPath(p.ReviewerKey(), req.ConsolidationAttemptID),
+			NormalizationManifest: prefix + normalizationPath,
 		})
 	}
 	slog.Log(ctx, level, "review_join", "execution_arn", execution, "run_id", req.RunID,
@@ -92,5 +109,8 @@ func (r Reporter) logJoin(ctx context.Context, execution string, req cloudstage.
 	if readErr != nil {
 		logUnretainedJoin(ctx, execution, &observation, "review_result_unverified")
 	}
-	return readErr
+	if normalizeErr != nil {
+		logUnretainedJoin(ctx, execution, &observation, "normalize_result_unverified")
+	}
+	return joinFailures(readErr, normalizeErr)
 }

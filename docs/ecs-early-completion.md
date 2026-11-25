@@ -1,6 +1,6 @@
 # Native ECS early completion
 
-Review, normalization and consolidation retain `ecs:runTask.sync` for launch, prestart
+Review, Normalize, and Consolidate retain `ecs:runTask.sync` for launch, prestart
 reconciliation, branch catches and best-effort cancellation until completion.
 The root host receives `Task.Token` in a separate environment override. After
 the native session finishes, root verifies whole native UID termination,
@@ -14,7 +14,9 @@ schedule, task definition and pinned image digest, and reloads the exact results
 For Review it checks the canonical gzip result or the historical provider
 manifest and its native artifact. The 256 MiB completion Lambda streams the
 compressed Review result and verifies the native digest and gzip trailer.
-The callback digest binds the selected commit.
+It also streams Normalize and Consolidate results, verifies their embedded
+member digests and revalidates the findings and consolidated review before
+signalling. The callback digest binds the selected immutable commits.
 Only then does it send `SendTaskSuccess`, with a small token-free task/result
 identity. Failure and skip are legitimate committed outcomes; missing results,
 a zero native exit, or artifact presence alone are not completion authority.

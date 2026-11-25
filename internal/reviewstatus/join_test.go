@@ -22,6 +22,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 // oneRecord decodes the production handler's JSON log lines and returns the
@@ -87,6 +88,26 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			h.prepared()
 			store := &evidenceStore{objects: map[string][]byte{}}
 			h.r.Evidence = store
+			var committedNormalizeKey string
+			if tc.name == "Normalize failed" {
+				work := h.input.Providers[0]
+				commit := manifests.NormalizeResult{
+					Manifest: manifests.NormalizationAttempt{
+						SchemaVersion: manifests.NormalizationAttemptSchema, RunID: runID,
+						Provider: work.Provider, ProviderAttemptID: work.ProviderAttemptID, ConsolidationAttemptID: normID,
+						Outcome: "failed", Classification: "native_failed",
+						StartedAt: "2026-11-20T00:00:00Z", CompletedAt: "2026-11-20T00:00:00Z",
+					},
+					Measurements: telemetry.UnstartedMeasurements(),
+				}
+				body, err := manifests.EncodeNormalizeResult(commit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				committedNormalizeKey = artifacts.RunPrefix(runID) + "/" + manifests.NormalizeResultPath(work.ReviewerKey(), normID)
+				store.objects[committedNormalizeKey] = body
+			}
+			storedObjects := len(store.objects)
 			logs := captureDebugLogs(t)
 			var event Event
 			if err := json.Unmarshal([]byte(`{"execution_arn":"`+executionARN+`","join":{"decision":"`+tc.decision+`","results":`+tc.results+`}}`), &event); err != nil {
@@ -96,7 +117,7 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), event); err != nil {
 				t.Fatal(err)
 			}
-			if len(store.objects) != 0 || strings.Contains(logs.String(), "PRIVATE_PAYLOAD") {
+			if len(store.objects) != storedObjects || strings.Contains(logs.String(), "PRIVATE_PAYLOAD") {
 				t.Fatalf("status writes=%v or unsafe logs", store.objects)
 			}
 			record := oneRecord(t, logs, "review_join")
@@ -111,11 +132,15 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			for i, want := range tc.want {
 				got := instances[i]
 				work := h.input.Providers[i]
+				normalizeKey := artifacts.RunPrefix(runID) + "/" + manifests.NormalizationAttemptPath(work.ReviewerKey(), normID)
+				if i == 0 && committedNormalizeKey != "" {
+					normalizeKey = committedNormalizeKey
+				}
 				if got.Reconciliation != want[0] || got.Normalization != want[1] || got.InvalidReason != want[2] ||
 					got.ReportError != want[3] || got.UnreconciledError != want[4] || got.ReviewerID != work.ReviewerKey() ||
 					got.Provider != work.Provider || got.AttemptID != work.ProviderAttemptID ||
 					got.Manifest != artifacts.RunPrefix(runID)+"/"+manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID) ||
-					got.NormalizationManifest != artifacts.RunPrefix(runID)+"/"+manifests.NormalizationAttemptPath(work.ReviewerKey(), normID) {
+					got.NormalizationManifest != normalizeKey {
 					t.Fatalf("instance %d=%+v", i, got)
 				}
 			}
@@ -344,5 +369,26 @@ func TestStatusRequiresManifestReader(t *testing.T) {
 	// A literal Reporter must still fail before accessing any dependency.
 	if _, err := config.ReportResult(t.Context(), Event{}); err == nil || !strings.Contains(err.Error(), "provider manifest reader is not configured") {
 		t.Fatalf("missing manifest reader invocation error=%v", err)
+	}
+}
+
+func TestJoinReportsInvalidNormalizeManifestWithoutRetry(t *testing.T) {
+	h := newHarness(t)
+	first := h.input.Providers[0]
+	h.provider(0, "success")
+	h.provider(1, "success")
+	h.objects[manifests.NormalizeResultPath(first.ReviewerKey(), h.input.ConsolidationAttemptID)] = []byte("invalid gzip")
+	observation := JoinObservation{Decision: "passed", Results: []json.RawMessage{
+		json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
+		json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"recorded","extraction":"recorded"}`),
+	}}
+	logs := captureDebugLogs(t)
+	if err := h.r.logJoin(t.Context(), executionARN, h.input, observation); err != nil {
+		t.Fatalf("invalid stored prefix forced a retry: %v", err)
+	}
+	instances := oneRecord(t, logs, "review_join_instances")["instances"].([]any)
+	bad, good := instances[0].(map[string]any), instances[1].(map[string]any)
+	if bad["invalid_reason"] != "invalid_normalize_result" || bad["extraction"] != "invalid" || good["extraction"] != "recorded" {
+		t.Fatalf("unexpected join instances: %+v", instances)
 	}
 }

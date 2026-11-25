@@ -535,6 +535,7 @@ func runFindingsAgentCommand(args []string) int {
 	output := fs.String("output", "", "exclusive normalized output path")
 	model := fs.String("model", "", "normalizer model")
 	reasoning := fs.String("reasoning", "", "normalizer reasoning")
+	invocation := fs.String("capture-invocation", "", "local capture invocation identity")
 	operation := fs.String("operation", "", "extract or group")
 	if err := parseFlags(fs, args); err != nil {
 		return commandInvalid("normalize", err)
@@ -564,7 +565,14 @@ func runFindingsAgentCommand(args []string) int {
 		cfg.ClaudeOAuthToken, err = reviewer.LoadClaudeSetupToken(os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE"))
 	}
 	if err == nil {
-		err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *agent, Model: *model, Reasoning: *reasoning, Operation: *operation})
+		evidence := reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "output", Provider: *agent, Model: *model, Reasoning: *reasoning, Operation: *operation}
+		if *invocation != "" {
+			if !artifacts.ValidID(*invocation) {
+				return commandInvalid("normalize", errors.New("invalid local capture invocation identity"))
+			}
+			evidence.Sealed = &reviewer.SealedCaptureConfig{Identity: agentoutput.Invocation{Local: *invocation}}
+		}
+		err = cfg.ConfigureEvidence(evidence)
 	}
 	if err == nil {
 		err = findings.NewDispatch(cfg).Run(ctx, req)
@@ -708,6 +716,7 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 	var progress *stageprogress.Progress
 	if recognized {
 		ctx, progress = stageprogress.With(ctx, args[0] == "review")
+		progress.LogAgentHeartbeats = args[0] == "extract" || args[0] == "normalize"
 	}
 	stageAttrs := cloudstage.StageLogAttrs(raw)
 	heartbeatBase := ctx
@@ -733,8 +742,8 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 		var heartbeatAttrs []any
 		for i := 0; i < len(stageAttrs); i += 2 {
 			key := stageAttrs[i]
-			if key == logctx.RunID || (args[0] == "review" && err == nil &&
-				(key == logctx.Provider || key == logctx.ReviewerID || key == logctx.ProviderAttemptID)) {
+			if key == logctx.RunID || ((args[0] == "review" || progress.LogAgentHeartbeats) && err == nil &&
+				(key == logctx.Provider || key == logctx.ReviewerID || key == logctx.ProviderAttemptID || key == "normalization_attempt_id")) {
 				heartbeatAttrs = append(heartbeatAttrs, key, stageAttrs[i+1])
 			}
 		}

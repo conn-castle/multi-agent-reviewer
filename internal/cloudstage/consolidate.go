@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -27,7 +29,8 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 		return Outcome{Status: StatusStageFailed}, err
 	}
 	fromStoredInput := req.StoredInput != nil
-	ctx = telemetry.Local(ctx, "normalize", req.RunID)
+	ctx = telemetry.Local(ctx, "consolidate", req.RunID)
+	telemetry.RecordMeasurements(ctx)
 	ctx = logctx.With(ctx, "normalization_attempt_id", req.ConsolidationAttemptID)
 	storePhase := telemetry.StartStage(ctx, "open_store")
 	store, err := host.loadStore(ctx)
@@ -36,7 +39,7 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 		ctx = logctx.With(ctx, "operation", "open_store", slog.Attr{Key: "dependency_cause", Value: logctx.CauseOf(err).Attr().Value})
 		return uncommittedConsolidate(req.Agent, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
-	logctx.Phase(ctx, "hydrate_grouping_input")
+	logctx.Phase(ctx, "hydrate_consolidate_input")
 	hydratePhase := telemetry.StartStage(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	hydratePhase(err)
@@ -47,17 +50,16 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, findings.DefaultTimeout)
 	defer cancel()
-	prefix, _ := artifacts.ConsolidationPrefix(req.RunID, req.ConsolidationAttemptID)
-	ctx, trace, err := func() (context.Context, *telemetry.Trace, error) {
-		defer telemetry.MarkPart(ctx, "initialize_durable_timing")()
-		return telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
-	}()
+	path := manifests.ConsolidateResultPath(req.ConsolidationAttemptID)
+	prefix, err := artifacts.RunKey(req.RunID, reviewer.StepCapturePath(path))
 	if err != nil {
-		out, failure := uncommittedConsolidate(req.Agent, reviewer.LaunchFailed, reviewer.FailureMessage(err))
-		out.DiagnosticsIncomplete = true
-		return out, failure
+		return uncommittedConsolidate(req.Agent, reviewer.InvalidRequest, "invalid Consolidate identity")
 	}
-	defer finishStageTrace(ctx, &outcome, &retErr, trace)
+	telemetry.RecordTaskMetadata(ctx)
+	capture, err := findingsStepCapture(ctx, path)
+	if err != nil {
+		return Outcome{Status: StatusStageFailed}, err
+	}
 	schemas, err := host.Schemas()
 	if err != nil {
 		return Outcome{Status: StatusStageFailed, Classification: string(reviewer.Classify(err))}, err
@@ -68,12 +70,13 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 	}
 	// Model settings are the run's frozen consolidation selection; the consolidation
 	// stage resolves them from the run manifest before the lazy runtime starts.
-	n, workDir, cleanup, err := stageFindingsAgent(req.Fixture, "normalization", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: req.Agent, Operation: string(findings.OpConsolidate), RunID: req.RunID, ConsolidationAttemptID: req.ConsolidationAttemptID})
+	n, workDir, cleanup, err := stageFindingsAgent(req.Fixture, "consolidate", reviewer.EvidenceConfig{Sealed: &reviewer.SealedCaptureConfig{Step: capture}, Store: store, Bucket: req.Bucket, Prefix: prefix, Provider: req.Agent, Operation: string(findings.OpConsolidate), RunID: req.RunID, ConsolidationAttemptID: req.ConsolidationAttemptID})
 	if err != nil {
 		return Outcome{Status: StatusStageFailed, Classification: string(reviewer.Classify(err))}, err
 	}
 	defer cleanup()
-	phase := telemetry.StartStage(ctx, "group_extractions")
+	finish := telemetry.MarkPart(ctx, "consolidate_findings")
+	defer finish()
 	nativeCtx, stopWork := nativeWorkContext(ctx, !req.Fixture)
 	defer stopWork()
 	result := stage.ExecuteConsolidate(ctx, stage.ConsolidateRequest{
@@ -88,9 +91,9 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 		Providers:              selected,
 		Schemas:                schemas,
 		FindingsAgent:          n,
+		Capture:                capture,
 		WorkDir:                workDir,
 	})
-	phase(result.Err)
 	logEndedDeadline(ctx, slog.LevelError, "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID)
 	logConsolidationCompletion(ctx, req, result)
 	if result.Skipped {
@@ -110,14 +113,14 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 			}
 			return out, errors.Join(reviewerClass(agent, reviewer.Classification(out.Classification), "launch", stageDiagnostic(result.Err)), result.Err)
 		}
-		return out, reviewerClass(agent, stage.ClassificationArtifactTransfer, "manifest", "consolidation manifest could not be uploaded")
+		return out, reviewerClass(agent, stage.ClassificationArtifactTransfer, "manifest", "Consolidate result could not be uploaded")
 	}
 	out := Outcome{Status: StatusRecorded, Classification: result.Manifest.Classification}
 	return withFailureDetail(out, result.Err), nil
 }
 
 // logNormalizationCompletion records the consolidation result as one structured
-// record, like review_completion and extraction_completion. A committed FAILED
+// record, like review_completion and normalize_completion. A committed FAILED
 // aggregate (for example a missing normalization or an upload failure outside the
 // model call), an uncommitted attempt, and a run where no native reviewer
 // succeeded are ERROR: each means the review as a whole failed.
@@ -137,7 +140,7 @@ func logConsolidationCompletion(ctx context.Context, req ConsolidateRequest, res
 	if result.Skipped {
 		detail.Message = "no native reviewer completed successfully"
 	}
-	slog.ErrorContext(ctx, "normalization_completion", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID,
+	slog.ErrorContext(ctx, "consolidate_completion", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID,
 		"committed", committed, "outcome", outcome, "classification", classification, "phase", detail.Phase, "diagnostic", detail.Message,
 		"provider_count", len(req.Providers), "warning_count", len(result.Warnings))
 }
@@ -171,7 +174,7 @@ func stageDiagnostic(err error) string {
 	if errors.As(err, &classified) && classified.Message != "" {
 		return classified.Message
 	}
-	return "consolidation manifest could not be committed"
+	return "Consolidate result could not be committed"
 }
 
 // stageFindingsAgent returns the model boundary for one normalization or consolidation
@@ -201,7 +204,7 @@ func stageFindingsAgent(fixture bool, name string, evidence reviewer.EvidenceCon
 }
 
 // hostedFindingsAgent runs each model call as the unprivileged native child with
-// a private runtime and evidence prefix per call.
+// a private runtime per call and step-owned output capture.
 type hostedFindingsAgent struct {
 	evidence reviewer.EvidenceConfig
 	cfg      *reviewer.Config
@@ -266,14 +269,28 @@ func callID(req findings.Request) string {
 	return filepath.Base(filepath.Dir(call)) + "-" + filepath.Base(call)
 }
 
-// callEvidence scopes task evidence to one call and binds the call's model
+// callEvidence labels each call in the step capture and binds its model
 // settings, which come from the run's frozen consolidation selection.
 func callEvidence(e reviewer.EvidenceConfig, req findings.Request) reviewer.EvidenceConfig {
-	e.Prefix += "/" + callID(req)
-	e.Operation = string(req.Operation)
+	cfg := *e.Sealed
+	cfg.Call = req.Sequence
+	e.Sealed = &cfg
+	e.Provider, e.Operation = req.Agent, string(req.Operation)
 	e.Model, e.Reasoning = req.Model, req.Reasoning
 	e.Result = req.Evidence
 	return e
+}
+
+func findingsStepCapture(ctx context.Context, path string) (*reviewer.StepCapture, error) {
+	id := agentoutput.Invocation{ECS: telemetry.MeasurementTaskARN(ctx)}
+	if id.ECS == "" {
+		var err error
+		id.Local, err = artifacts.NewID()
+		if err != nil {
+			return nil, reviewerClass("", reviewer.LaunchFailed, "evidence", "capture invocation identity could not be created")
+		}
+	}
+	return &reviewer.StepCapture{Identity: id, Path: path}, nil
 }
 
 func uncommittedConsolidate(agent string, class reviewer.Classification, message string) (Outcome, error) {

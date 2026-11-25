@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
-	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -60,7 +59,7 @@ func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
 			}
 			return out
 		}},
-		{"Normalize", "extraction_completion", func(t *testing.T) Outcome {
+		{"Normalize", "normalize_completion", func(t *testing.T) Outcome {
 			store, providers := fixtureRun(t, "codex")
 			reviewBranch(t, store, providers[0], "")
 			useTaskWorkRoot(t)
@@ -75,7 +74,7 @@ func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
 			}
 			return out
 		}},
-		{"Consolidate", "normalization_completion", func(t *testing.T) Outcome {
+		{"Consolidate", "consolidate_completion", func(t *testing.T) Outcome {
 			store, providers := fixtureRun(t, "codex")
 			reviewBranch(t, store, providers[0], "")
 			if out, err := runStage(t, Normalize, store, normalizeRequest(providers[0])); err != nil || out.Classification != "success" {
@@ -87,10 +86,8 @@ func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for key := range store.objects {
-				if strings.HasPrefix(key, "runs/"+fixtureRunID+"/normalization/"+fixtureNorm+"/evidence/") {
-					t.Fatalf("Consolidate started an agent: %s", key)
-				}
+			if result := storedConsolidate(t, store); result.Capture != nil {
+				t.Fatal("Consolidate started a model call after the reserve began")
 			}
 			return out
 		}},

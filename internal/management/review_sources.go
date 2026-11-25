@@ -2,9 +2,9 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -14,45 +14,69 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
-// consolidationEvidence reads the attempt's hash-bound consolidation evidence. It is
-// nil, with no error, for an attempt whose normalization results found nothing, so
-// consolidation made no model call.
-func (s *ReviewService) consolidationEvidence(ctx context.Context, run prepare.Manifest, norm manifests.ConsolidationAttempt) (*findings.ConsolidationEvidence, error) {
+// consolidationCalls keeps the grouping facts from a streamed, verified call log.
+type consolidationCalls struct {
+	sawCall    bool
+	outputHash string
+	evidence   *findings.ConsolidationEvidence
+	err        error
+}
+
+func (c *consolidationCalls) visit(call findings.CallRecord) error {
+	c.sawCall = true
+	if call.Operation != string(findings.OpConsolidate) || call.Classification != "success" || c.err != nil {
+		return nil
+	}
+	_, inputHash := artifacts.HashBytes([]byte(call.Input))
+	_, outputHash := artifacts.HashBytes([]byte(call.Output))
+	if inputHash != call.InputSHA256 || outputHash != call.OutputSHA256 || c.outputHash != "" && outputHash != c.outputHash {
+		c.err = errors.New("consolidation evidence hash mismatch")
+		return nil
+	}
+	decoded, err := findings.DecodeConsolidationEvidence([]byte(call.Input), []byte(call.Output))
+	c.err, c.evidence, c.outputHash = err, &decoded, outputHash
+	return nil
+}
+
+func (c *consolidationCalls) result(norm manifests.ConsolidationAttempt) (*findings.ConsolidationEvidence, error) {
 	if norm.CallLog == nil {
 		return nil, errors.New("consolidation evidence is unavailable")
 	}
-	link := norm.CallLog
-	data, err := s.verified(ctx, run.RunID, manifests.ObjectIdentity{Path: manifests.ConsolidationCallLogPath(norm.ConsolidationAttemptID), SizeBytes: link.SizeBytes, SHA256: link.SHA256}, 8<<20)
-	if err != nil {
-		return nil, err
+	if c.err != nil {
+		return nil, c.err
 	}
-	var calls []findings.CallRecord
-	if err := json.Unmarshal(data, &calls); err != nil {
-		return nil, err
-	}
-	var evidence *findings.ConsolidationEvidence
-	for _, call := range calls {
-		if call.Operation != string(findings.OpConsolidate) || call.Classification != "success" {
-			continue
+	if c.evidence == nil {
+		if norm.RawModelOutputSHA256 == "" && !c.sawCall {
+			return nil, nil
 		}
-		_, inputHash := artifacts.HashBytes([]byte(call.Input))
-		_, outputHash := artifacts.HashBytes([]byte(call.Output))
-		if inputHash != call.InputSHA256 || outputHash != call.OutputSHA256 || outputHash != norm.RawModelOutputSHA256 {
-			return nil, errors.New("consolidation evidence hash mismatch")
-		}
-		decoded, err := findings.DecodeConsolidationEvidence([]byte(call.Input), []byte(call.Output))
-		if err != nil {
-			return nil, err
-		}
-		evidence = &decoded
-	}
-	if evidence == nil && norm.RawModelOutputSHA256 == "" && len(calls) == 0 {
-		return nil, nil
-	}
-	if evidence == nil {
 		return nil, errors.New("consolidation selection is unavailable")
 	}
-	return evidence, nil
+	if c.outputHash != norm.RawModelOutputSHA256 {
+		return nil, errors.New("consolidation evidence hash mismatch")
+	}
+	return c.evidence, nil
+}
+
+func (s *ReviewService) readHistoricalConsolidationCalls(ctx context.Context, runID string, norm manifests.ConsolidationAttempt, calls *consolidationCalls) error {
+	if norm.CallLog == nil {
+		return nil
+	}
+	key, err := artifacts.RunKey(runID, manifests.ConsolidationCallLogPath(norm.ConsolidationAttemptID))
+	if err != nil {
+		return err
+	}
+	var decodeErr error
+	size, sum, err := artifacts.ReadExact(ctx, s.Artifacts, s.Bucket, key, findings.CallLogLimitBytes, func(body io.Reader) {
+		*calls = consolidationCalls{}
+		decodeErr = findings.ReadCallLog(body, func(call findings.CallRecord, _ int) error { return calls.visit(call) })
+	})
+	if err != nil {
+		return err
+	}
+	if size != norm.CallLog.SizeBytes || sum != norm.CallLog.SHA256 {
+		return artifacts.ErrIntegrity
+	}
+	return decodeErr
 }
 
 // evidenceAttribution is what the verified consolidation evidence holds about the

@@ -42,6 +42,7 @@ func TestCommittedDocumentsMatchPublishedSchemas(t *testing.T) {
 		}
 	}
 
+	manifestJSON := func(m any) []byte { raw, _ := json.Marshal(m); return raw }
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, claudeProse}, nativeFixture{reviewer.Grok, codexReview})
 	a := reviewAgent
@@ -50,13 +51,13 @@ func TestCommittedDocumentsMatchPublishedSchemas(t *testing.T) {
 	zero := normalize(t, store, ids[1], a)
 	failed := normalize(t, store, ids[2], agent{fail: &reviewer.Error{Classification: reviewer.NativeFailed, Phase: "exit", Message: "normalizer exited"}})
 	for _, r := range []NormalizationResult{recorded, zero, failed} {
-		check(normalization, store.objects[store.key(r.ManifestPath)])
+		check(normalization, manifestJSON(storedNormalizeResult(t, store, r.ManifestPath).Manifest))
 	}
 	failedConsolidation := group(t, store, ids, a)
 	if failedConsolidation.Manifest.Outcome != "failed" {
 		t.Fatal("Consolidate succeeded without a recorded Normalize")
 	}
-	check(consolidation, store.objects[store.key(manifests.ConsolidationAttemptPath(testNorm))])
+	check(consolidation, manifestJSON(storedConsolidateResult(t, store).Manifest))
 
 	published := newMemStore()
 	ids = seedRun(t, published, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, ""})
@@ -64,8 +65,8 @@ func TestCommittedDocumentsMatchPublishedSchemas(t *testing.T) {
 	if result := group(t, published, ids, a); result.Review == nil {
 		t.Fatal(result.Err)
 	}
-	check(consolidation, published.objects[published.key(manifests.ConsolidationAttemptPath(testNorm))])
-	check(warnings, published.objects[published.key(manifests.ConsolidationWarningsPath(testNorm))])
+	check(consolidation, manifestJSON(storedConsolidateResult(t, published).Manifest))
+	check(warnings, storedConsolidateResult(t, published).Warnings)
 
 	launched := newMemStore()
 	ids = seedRun(t, launched, nativeFixture{reviewer.Codex, codexReview})
@@ -76,9 +77,9 @@ func TestCommittedDocumentsMatchPublishedSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check(normalization, launched.objects[launched.key(r.ManifestPath)])
+	check(normalization, manifestJSON(storedNormalizeResult(t, launched, r.ManifestPath).Manifest))
 	check(launch, launched.objects[launched.key(r.Manifest.LaunchEvidence.Path)])
-	if !strings.HasPrefix(r.Manifest.LaunchEvidence.Path, "extraction/codex/"+testNorm+"/") {
+	if !strings.HasPrefix(r.Manifest.LaunchEvidence.Path, "normalize/codex/"+testNorm+"/") {
 		t.Fatalf("launch evidence escaped the Normalize prefix: %s", r.Manifest.LaunchEvidence.Path)
 	}
 }

@@ -9,7 +9,7 @@ const (
 	RunManifestSchema              = "run-manifest.v2"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
-	ScopeNormalize                 = "extraction"
+	ScopeNormalize                 = "normalize"
 	MaxLaunchAttempt               = 2
 	// UnresolvedSelection is the model and reasoning of an attempt that failed
 	// before its snapshot and settings were resolved. It is never a model name.
@@ -87,29 +87,30 @@ type DiscardedObject struct {
 
 // ConsolidationAttempt is the run-scoped normalization-attempt completion marker.
 type ConsolidationAttempt struct {
-	Agent                       string              `json:"agent,omitempty"`
-	Failure                     string              `json:"failure,omitempty"`
-	SchemaVersion               string              `json:"schema_version"`
-	RunID                       string              `json:"run_id"`
-	ConsolidationAttemptID      string              `json:"normalization_attempt_id"`
-	Input                       *ConsolidationInput `json:"input,omitempty"`
-	Model                       string              `json:"model"`
-	Reasoning                   string              `json:"reasoning"`
-	Outcome                     string              `json:"outcome"`
-	Classification              string              `json:"classification"`
-	StartedAt                   string              `json:"started_at"`
-	CompletedAt                 string              `json:"completed_at"`
-	ElapsedMS                   int64               `json:"elapsed_ms"`
-	NativeExitCode              *int                `json:"native_exit_code,omitempty"`
-	NativeSignal                string              `json:"native_signal,omitempty"`
-	ContainerExitCode           *int                `json:"container_exit_code,omitempty"`
-	RawModelOutputSHA256        string              `json:"raw_model_output_sha256,omitempty"`
-	Instruction                 *VersionedObject    `json:"instruction,omitempty"`
-	OutputSchema                *VersionedObject    `json:"output_schema,omitempty"`
-	ConsolidatedOutput          *RetainedObject     `json:"normalized_output,omitempty"`
-	CallLog                     *RetainedObject     `json:"call_log,omitempty"`
-	Warnings                    *RetainedObject     `json:"warnings,omitempty"`
-	DiscardedConsolidatedOutput *DiscardedObject    `json:"discarded_normalized_output,omitempty"`
+	Agent                       string                      `json:"agent,omitempty"`
+	Failure                     string                      `json:"failure,omitempty"`
+	SchemaVersion               string                      `json:"schema_version"`
+	RunID                       string                      `json:"run_id"`
+	ConsolidationAttemptID      string                      `json:"normalization_attempt_id"`
+	Input                       *ConsolidationInput         `json:"input,omitempty"`
+	Model                       string                      `json:"model"`
+	Reasoning                   string                      `json:"reasoning"`
+	Outcome                     string                      `json:"outcome"`
+	Classification              string                      `json:"classification"`
+	StartedAt                   string                      `json:"started_at"`
+	CompletedAt                 string                      `json:"completed_at"`
+	ElapsedMS                   int64                       `json:"elapsed_ms"`
+	NativeExitCode              *int                        `json:"native_exit_code,omitempty"`
+	NativeSignal                string                      `json:"native_signal,omitempty"`
+	ContainerExitCode           *int                        `json:"container_exit_code,omitempty"`
+	RawModelOutputSHA256        string                      `json:"raw_model_output_sha256,omitempty"`
+	Instruction                 *VersionedObject            `json:"instruction,omitempty"`
+	OutputSchema                *VersionedObject            `json:"output_schema,omitempty"`
+	ConsolidatedOutput          *RetainedObject             `json:"normalized_output,omitempty"`
+	CallLog                     *RetainedObject             `json:"call_log,omitempty"`
+	ExecutionEvidence           *reviewer.EvidenceReference `json:"execution_evidence,omitempty"`
+	Warnings                    *RetainedObject             `json:"warnings,omitempty"`
+	DiscardedConsolidatedOutput *DiscardedObject            `json:"discarded_normalized_output,omitempty"`
 }
 
 // ConsolidationInput binds a run-scoped consolidation attempt to immutable

@@ -19,7 +19,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 func TestLocalCeilingLogDoesNotClaimOriginalHour(t *testing.T) {
@@ -173,7 +172,7 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			if err == nil || out.Classification == "success" {
 				t.Fatalf("false success: %+v %v", out, err)
 			}
-			if tc.badMetadata && out.Message != "task timing metadata endpoint is invalid" {
+			if tc.badMetadata && (!out.DiagnosticsIncomplete || out.Message != "task timing metadata endpoint is invalid") {
 				t.Fatalf("timing initialization failure is not specific: %+v", out)
 			}
 			lines := decodeLogRecords(t, logs.Bytes())
@@ -299,7 +298,7 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 	// Each reviewer's own failure is a Warning because its siblings can still
 	// group. When none succeeded the review failed as a whole: this is the one
 	// Error that says so. The skip decision itself is the Info work_skipped.
-	if record := onlyRecord(t, records(), "normalization_completion"); record["level"] != "ERROR" || record["outcome"] != "skipped" || record["committed"] != false || record["run_id"] != "abcdefghijklmnop" {
+	if record := onlyRecord(t, records(), "consolidate_completion"); record["level"] != "ERROR" || record["outcome"] != "skipped" || record["committed"] != false || record["run_id"] != "abcdefghijklmnop" {
 		t.Fatalf("normalization_completion=%v", record)
 	}
 	for key := range store.objects {
@@ -321,25 +320,15 @@ func TestConsolidateMissingCompletionFailsWithoutWriting(t *testing.T) {
 	if err == nil || out.Status != "normalize_failed" || out.Stage != "normalize" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	if !strings.Contains(logs.String(), `"operation":"hydrate_grouping_input"`) || strings.Contains(logs.String(), `"msg":"stage_timing"`) {
+	if !strings.Contains(logs.String(), `"operation":"hydrate_consolidate_input"`) || strings.Contains(logs.String(), `"msg":"stage_timing"`) {
 		t.Fatalf("wrong Consolidate phases: %s", &logs)
 	}
-	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "normalization_completion")
+	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "consolidate_completion")
 	if record["level"] != "ERROR" || record["committed"] != false || record["normalization_attempt_id"] != "aggregatenorm000" || record["classification"] == "" {
 		t.Fatalf("uncommitted normalization_completion=%v", record)
 	}
-	found := false
-	for key, body := range store.objects {
-		if !strings.Contains(key, "/timing/") {
-			t.Fatalf("missing input produced a result: %s", key)
-		}
-		var event telemetry.Event
-		if json.Unmarshal(body, &event) == nil && event.Name == "download_provider_results" && event.Phase == "completed" && event.RunID == "abcdefghijklmnop" && event.Outcome == "failed" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("missing durable download failure correlation")
+	if len(store.objects) != 0 {
+		t.Fatalf("uncommitted Consolidate wrote %d objects", len(store.objects))
 	}
 }
 

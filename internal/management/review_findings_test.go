@@ -1,10 +1,12 @@
 package management
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type publishedRun struct {
@@ -582,4 +585,106 @@ func TestReviewListSkipsExecutionsOlderThanThePeriodBeforeReadingThem(t *testing
 	if err != nil || !strings.Contains(string(cursor), "running-page-2") {
 		t.Fatalf("running cursor lost its token: %s %v", cursor, err)
 	}
+}
+
+type streamingReviewArtifacts struct {
+	*memoryArtifacts
+	key   string
+	reads int
+	first []byte
+}
+
+func (s *streamingReviewArtifacts) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
+	if key == s.key {
+		return 0, "", fmt.Errorf("Consolidate result must be streamed")
+	}
+	return s.memoryArtifacts.GetExact(ctx, bucket, key, dest, maxBytes)
+}
+
+func (s *streamingReviewArtifacts) ReadExact(ctx context.Context, bucket, key string, maxBytes int64, consume func(io.Reader)) (int64, string, error) {
+	if key != s.key {
+		return artifacts.ReadExact(ctx, s.memoryArtifacts, bucket, key, maxBytes, consume)
+	}
+	if s.first != nil {
+		s.reads++
+		consume(bytes.NewReader(s.first))
+	}
+	s.reads++
+	raw := s.objects[key]
+	if int64(len(raw)) > maxBytes {
+		return 0, "", artifacts.ErrSizeLimit
+	}
+	consume(bytes.NewReader(raw))
+	size, sum := artifacts.HashBytes(raw)
+	return size, sum, nil
+}
+
+func TestReviewDetailStreamsNewConsolidationAttribution(t *testing.T) {
+	f, history, _, store, _, detail := findingsFixture(t)
+	const run = "aaaaaaaaaaaaaaaa"
+	rec := publishRun(t, store, run, f.now, publishedReview, twoGroups, false)
+	i := &rec.Attempts[0]
+	prefix := artifacts.RunPrefix(run) + "/"
+	oldKey := prefix + i.ManifestPath
+	m, err := manifests.DecodeConsolidationAttempt(store.objects[oldKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := m.ConsolidationAttemptID
+	c := manifests.ConsolidateResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements(),
+		Instruction: []byte("instruction"), OutputSchema: []byte("schema"), Warnings: []byte("[]"),
+		Output: store.objects[prefix+manifests.ConsolidationOutputPath(attempt)]}
+	var calls []findings.CallRecord
+	if err := json.Unmarshal(store.objects[prefix+manifests.ConsolidationCallLogPath(attempt)], &calls); err != nil {
+		t.Fatal(err)
+	}
+	calls[0].Agent, calls[0].Sequence = m.Agent, 1
+	c.CallLog, err = findings.EncodeCallLog(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Manifest.CallLog.SizeBytes, c.Manifest.CallLog.SHA256 = artifacts.HashBytes(c.CallLog)
+	c.Manifest.Instruction.SizeBytes, c.Manifest.Instruction.SHA256 = artifacts.HashBytes(c.Instruction)
+	c.Manifest.OutputSchema.SizeBytes, c.Manifest.OutputSchema.SHA256 = artifacts.HashBytes(c.OutputSchema)
+	c.Manifest.Warnings.SizeBytes, c.Manifest.Warnings.SHA256 = artifacts.HashBytes(c.Warnings)
+	raw, err := c.EncodeCommit(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(store.objects, oldKey)
+	i.ManifestPath = manifests.ConsolidateResultPath(attempt)
+	i.ManifestSize, i.ManifestSHA256 = publishedRun{store: store}.put(t, run, i.ManifestPath, raw)
+	wrapped := &streamingReviewArtifacts{memoryArtifacts: store, key: prefix + i.ManifestPath}
+	f.h.Reviews.Artifacts = wrapped
+	history.records = []postgres.Record{rec}
+
+	t.Run("complete read", func(t *testing.T) {
+		code, result := detail(run)
+		if code != 200 || wrapped.reads != 1 || result.Review.Findings == nil || *result.Review.Findings != 2 ||
+			len(result.Findings) != 3 || len(result.Findings[1].Sources) != 2 {
+			t.Fatalf("detail status=%d streamed reads=%d detail=%+v", code, wrapped.reads, result)
+		}
+	})
+	t.Run("retry discards attribution from interrupted read", func(t *testing.T) {
+		// The first response yields a verifiable call record whose input
+		// cannot produce attribution. Removing the gzip footer interrupts
+		// the response after the visitor has received the record.
+		calls[0].Input = "incomplete attribution input"
+		_, calls[0].InputSHA256 = artifacts.HashBytes([]byte(calls[0].Input))
+		c.CallLog, err = findings.EncodeCallLog(calls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Manifest.CallLog.SizeBytes, c.Manifest.CallLog.SHA256 = artifacts.HashBytes(c.CallLog)
+		provisional, err := c.EncodeCommit(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapped.first, wrapped.reads = provisional[:len(provisional)-8], 0
+		code, result := detail(run)
+		if code != 200 || wrapped.reads != 2 || result.Review.Findings == nil || *result.Review.Findings != 2 ||
+			len(result.Findings) != 3 || len(result.Findings[1].Sources) != 2 {
+			t.Fatalf("detail after retry status=%d streamed reads=%d detail=%+v", code, wrapped.reads, result)
+		}
+	})
 }

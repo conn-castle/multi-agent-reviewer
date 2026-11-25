@@ -1475,6 +1475,8 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/providers/*/review/*/evidence/launch/*.json",
       "runs/*/review/*/*/*/result.json.gz",
       "runs/*/review/*/*/*/evidence/launch/*.json",
+      "runs/*/normalize/*/*/result.json.gz",
+      "runs/*/normalize/*/*/launch-evidence",
       "runs/*/extraction/*/*/manifest.json",
       "runs/*/extraction/*/*/instruction",
       "runs/*/extraction/*/*/extraction-output",
@@ -1482,6 +1484,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/extraction/*/*/launch-evidence",
       "runs/*/extraction/*/*/evidence/*/index.json",
       "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
+      "runs/*/consolidate/*/result.json.gz",
       "runs/*/normalization/*/manifest.json",
       "runs/*/normalization/*/warnings",
     ].sort(),
@@ -1507,11 +1510,9 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     objectPatterns(reportingStatements, "s3:GetObjectVersion"),
   ).not.toContain("ecs-stop-reports/*.json");
   const reportingWrites = objectPatterns(reportingStatements, "s3:PutObject");
-  // Queue delivery, Resume and caught extraction task failure records.
+  // The dedicated Normalize status function writes launch failures.
   expect(reportingWrites).toEqual([
     "deployments/*",
-    "runs/*/extraction/*/*/launch-evidence",
-    "runs/*/extraction/*/*/manifest.json",
     "runs/*/recovery/*",
 
     "status-queue/*",
@@ -1683,8 +1684,8 @@ test("extraction reports use independent capacity without Check authority", () =
   ))
     expect(JSON.stringify(s.Resource)).toContain("MultiAgentReviewerLifecycle");
   expect(objectPatterns(policies, "s3:PutObject")).toEqual([
-    "runs/*/extraction/*/*/launch-evidence",
-    "runs/*/extraction/*/*/manifest.json",
+    "runs/*/normalize/*/*/launch-evidence",
+    "runs/*/normalize/*/*/result.json.gz",
   ]);
   expect(objectPatterns(policies, "s3:AbortMultipartUpload")).toEqual([]);
 
@@ -3566,50 +3567,55 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
     "runs/*/extraction/*/*/instruction",
     "runs/*/extraction/*/*/launch-evidence",
     "runs/*/extraction/*/*/manifest.json",
+    "runs/*/normalize/*/*/launch-evidence",
+    "runs/*/normalize/*/*/result.json.gz",
   ];
-  // Extraction: its verified native source only, writes only its own prefix;
-  // no checkout, diff, execution input, or other stage outputs.
+  const consolidate = [
+    "runs/*/consolidate/*/result.json.gz",
+    "runs/*/normalization/*/*",
+  ];
+  const normalizeCommits = [
+    "runs/*/extraction/*/*/manifest.json",
+    "runs/*/normalize/*/*/result.json.gz",
+  ];
   for (const prefix of ["ExtractTask", "FixtureExtractTask"]) {
     expect(access(prefix)).toEqual({
       reads: [
         ...native,
-        ...extraction,
+        ...normalizeCommits,
         "runs/*/run-manifest.json",
         "runs/*/prepare/result.json.gz",
-        "runs/*/extraction/*/*/timing/*",
       ].sort(),
-      writes: ["runs/*/extraction/*", "runs/*/extraction/*/*/timing/*"],
+      writes: [
+        ...(prefix === "ExtractTask"
+          ? ["runs/*/normalize/*/*/output/??????.gz"]
+          : []),
+        "runs/*/normalize/*/*/result.json.gz",
+      ],
     });
   }
-  // Grouping reads committed extractions and the diff but cannot write them.
-  expect(access("NormalizeTask")).toEqual({
-    reads: [
-      "runs/*/recovery/*/execution-input.json",
-      "deployments/*.json",
-      "runs/*/diff.patch",
-      "runs/*/execution-input.json",
-      ...native,
-      ...extraction,
-      "runs/*/run-manifest.json",
-      "runs/*/prepare/result.json.gz",
-      "runs/*/normalization/*/*",
-      "runs/*/normalization/*/timing/*",
-    ].sort(),
-    writes: ["runs/*/normalization/*", "runs/*/normalization/*/timing/*"],
-  });
-  expect(access("FixtureNormalizeTask")).toEqual({
-    reads: [
-      "runs/*/diff.patch",
-      "runs/*/execution-input.json",
-      ...native,
-      ...extraction,
-      "runs/*/run-manifest.json",
-      "runs/*/prepare/result.json.gz",
-      "runs/*/normalization/*/*",
-      "runs/*/normalization/*/timing/*",
-    ].sort(),
-    writes: ["runs/*/normalization/*", "runs/*/normalization/*/timing/*"],
-  });
+  for (const prefix of ["NormalizeTask", "FixtureNormalizeTask"]) {
+    expect(access(prefix)).toEqual({
+      reads: [
+        ...(prefix === "NormalizeTask"
+          ? ["runs/*/recovery/*/execution-input.json", "deployments/*.json"]
+          : []),
+        "runs/*/diff.patch",
+        "runs/*/execution-input.json",
+        ...native,
+        ...extraction,
+        ...consolidate,
+        "runs/*/prepare/result.json.gz",
+        "runs/*/run-manifest.json",
+      ].sort(),
+      writes: [
+        ...(prefix === "NormalizeTask"
+          ? ["runs/*/consolidate/*/output/??????.gz"]
+          : []),
+        "runs/*/consolidate/*/result.json.gz",
+      ],
+    });
+  }
   // Native reviewers never see or write normalizer artifacts.
   for (const [id, resource] of tasks) {
     if (!/ReviewTask/.test(id)) continue;
@@ -4264,16 +4270,9 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     "runs/*/review/*/*/*/evidence/launch/*.json",
   ];
   const extractionOwn = [
-    "manifest.json",
-    "instruction",
-    "extraction-output",
-    "call-log",
-    "launch-evidence",
-    "evidence/*/index.json",
-    "evidence/agent-output/*/*/*.gz",
-  ]
-    .map((name) => `runs/*/extraction/*/*/${name}`)
-    .sort();
+    "runs/*/extraction/*/*/manifest.json",
+    "runs/*/normalize/*/*/result.json.gz",
+  ].sort();
   const prepareCommit = [
     "runs/*/prepare/result.json.gz",
     "runs/*/run-manifest.json",
@@ -4292,8 +4291,8 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     ...prepareCommit,
     "runs/*/diff.patch",
     ...native,
+    ...extractionOwn,
     ...[
-      "manifest.json",
       "instruction",
       "extraction-output",
       "call-log",
@@ -4301,12 +4300,19 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       "evidence/*/index.json",
       "evidence/agent-output/*/*/*.gz",
     ].map((name) => `runs/*/extraction/*/*/${name}`),
+    "runs/*/normalize/*/*/launch-evidence",
   ].sort();
+  const groupingOwn = [
+    "runs/*/consolidate/*/result.json.gz",
+    "runs/*/normalization/*/manifest.json",
+  ];
   const finalizeProbes = [
     ...prepareCommit,
     "runs/*/providers/*/review/*/manifest.json",
     "runs/*/review/*/*/*/result.json.gz",
-    "runs/*/normalization/*/manifest.json",
+    "runs/*/extraction/*/*/manifest.json",
+    "runs/*/normalize/*/*/result.json.gz",
+    ...groupingOwn,
   ].sort();
   const byText = (lists: string[][]) =>
     [...lists].sort((a, b) => a.join().localeCompare(b.join()));
@@ -4319,15 +4325,11 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     [/^(Fixture)?FinalizeTask/, [finalizeProbes]],
     [
       /^(Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask/,
-      [extractionProbes, extractionOwn, ["runs/*/extraction/*/*/timing/*"]],
+      [extractionProbes, extractionOwn],
     ],
     [
       /^(Fixture|Claude|Antigravity|Grok|Muse)?NormalizeTask/,
-      [
-        groupingProbes,
-        ["runs/*/normalization/*/manifest.json"],
-        ["runs/*/normalization/*/timing/*"],
-      ],
+      [groupingProbes, groupingOwn],
     ],
     [/^FixtureReviewTask/, [prepareCommit, [...native].sort()]],
     ...["codex", "claude", "antigravity", "grok", "muse"].map(
@@ -4464,7 +4466,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       }
     }
     if (id.startsWith("NormalizeTask")) {
-      expect(puts).toContain("normalization/");
+      expect(puts).toContain("consolidate/");
       expect(puts).not.toContain("providers/");
       expect(reads).toContain("run-manifest.json");
       expect(reads).toContain("diff.patch");
@@ -4484,7 +4486,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(secretNames).toEqual([]);
     }
     if (id.startsWith("FixtureNormalizeTask")) {
-      expect(puts).toContain("normalization/");
+      expect(puts).toContain("consolidate/");
       expect(reads).toContain("providers/");
       expect(reads).not.toContain("checkout.tar.gz");
       expect(secretNames).toEqual([]);
@@ -4539,10 +4541,27 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     "extraction_launch_evidence",
     "extraction_evidence_index",
     "extraction_agent_output",
+    "normalize_result",
+    "normalize_launch_evidence",
   ];
   const prepareCommit = ["run_manifest", "prepare_result"];
   const prepared = ["checkout", "snapshot", "diff", ...prepareCommit];
-  const normalization = ["normalization_manifest", "normalization_warnings"];
+  const consolidateCommits = ["normalization_manifest", "consolidate_result"];
+  const normalizeCommits = ["extraction_manifest", "normalize_result"];
+  const consolidateLegacyMembers = [
+    "normalization_instruction",
+    "normalization_output_schema",
+    "normalization_warnings",
+    "normalization_call_log",
+    "normalization_output",
+  ];
+  const publishProbes = [
+    ...prepareCommit,
+    "provider_manifest",
+    "review_result",
+    ...normalizeCommits,
+    ...consolidateCommits,
+  ];
   // reads: every key the role's code reads. probes: every key it lists by
   // exact prefix (artifacts.ExactObjectExists, ProbeExists, Absent, and
   // PutVerified recovery). Inputs read only by digest are never probed.
@@ -4554,12 +4573,13 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "recovery_input",
         "provider_manifest",
         "review_result",
-        "normalization_manifest",
+        ...normalizeCommits,
+        ...consolidateCommits,
         "normalization_output",
         "normalization_call_log",
         "deployment",
       ],
-      probes: [...prepareCommit, "provider_manifest", "review_result"],
+      probes: [...publishProbes],
     },
     PrepareLambda: {
       reads: [...prepared, "stored_input", "admission", "deployment"],
@@ -4578,12 +4598,12 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       probes: prepared,
     },
     ExtractTask: {
-      reads: [...prepareCommit, ...native, ...extraction],
-      probes: [...prepareCommit, ...native, ...extraction],
+      reads: [...prepareCommit, ...native, ...normalizeCommits],
+      probes: [...prepareCommit, ...native, ...normalizeCommits],
     },
     FixtureExtractTask: {
-      reads: [...prepareCommit, ...native, ...extraction],
-      probes: [...prepareCommit, ...native, ...extraction],
+      reads: [...prepareCommit, ...native, ...normalizeCommits],
+      probes: [...prepareCommit, ...native, ...normalizeCommits],
     },
     NormalizeTask: {
       reads: [
@@ -4594,13 +4614,15 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "diff",
         ...native,
         ...extraction,
+        ...consolidateCommits,
+        ...consolidateLegacyMembers,
       ],
       probes: [
         ...prepareCommit,
         "diff",
         ...native,
         ...extraction,
-        "normalization_manifest",
+        ...consolidateCommits,
       ],
     },
     FixtureNormalizeTask: {
@@ -4610,13 +4632,15 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "diff",
         ...native,
         ...extraction,
+        ...consolidateCommits,
+        ...consolidateLegacyMembers,
       ],
       probes: [
         ...prepareCommit,
         "diff",
         ...native,
         ...extraction,
-        "normalization_manifest",
+        ...consolidateCommits,
       ],
     },
     FinalizeTask: {
@@ -4627,15 +4651,11 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "recovery_input",
         "provider_manifest",
         "review_result",
-        "normalization_manifest",
+        ...normalizeCommits,
+        ...consolidateCommits,
         "publish_result",
       ],
-      probes: [
-        ...prepareCommit,
-        "provider_manifest",
-        "review_result",
-        "normalization_manifest",
-      ],
+      probes: [...publishProbes],
     },
     FixtureFinalizeTask: {
       reads: [
@@ -4643,15 +4663,11 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "stored_input",
         "provider_manifest",
         "review_result",
-        "normalization_manifest",
+        ...normalizeCommits,
+        ...consolidateCommits,
         "publish_result",
       ],
-      probes: [
-        ...prepareCommit,
-        "provider_manifest",
-        "review_result",
-        "normalization_manifest",
-      ],
+      probes: [...publishProbes],
     },
     ReviewStatus: {
       reads: [
@@ -4668,7 +4684,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         ...prepareCommit,
         ...native,
         ...extraction,
-        "normalization_manifest",
+        ...consolidateCommits,
         "normalization_warnings",
       ],
       probes: [
@@ -4679,7 +4695,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         ...prepareCommit,
         ...native,
         ...extraction,
-        "normalization_manifest",
+        ...consolidateCommits,
         "normalization_warnings",
       ],
     },
@@ -4719,14 +4735,15 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       "deployment",
       "diff",
       ...native,
-      ...extraction,
-      ...normalization,
+      ...extraction.filter((key) => key !== "normalize_launch_evidence"),
+      ...consolidateCommits,
+      ...consolidateLegacyMembers,
     ],
     probes: [
       ...prepareCommit,
       ...native,
-      ...extraction,
-      "normalization_manifest",
+      ...extraction.filter((key) => key !== "normalize_launch_evidence"),
+      ...consolidateCommits,
     ],
   };
   roles.FixtureReviewTask = {
@@ -4769,32 +4786,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   keys.queue_result = "status-queue/" + "a".repeat(64) + "/result.json";
   roles.ReviewStatus.reads.push("queue_claim", "queue_result", "stop_report");
   roles.ReviewStatus.probes.push("queue_claim", "queue_result", "stop_report");
-  const timingRoles: Array<[RegExp, string]> = [
-    [
-      /^(?:Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask$/,
-      "extraction_timing",
-    ],
-    [
-      /^(?:Fixture|Claude|Antigravity|Grok|Muse)?NormalizeTask$/,
-      "normalization_timing",
-    ],
-  ];
-  for (const [name, role] of Object.entries(roles)) {
-    const timing = timingRoles.find(([pattern]) => pattern.test(name))?.[1];
-    if (!timing) continue;
-    const key = `${name}_timing`;
-    const provider = ["Codex", "Claude", "Antigravity", "Grok", "Muse"].find(
-      (p) => name === `${p}ReviewTask`,
-    );
-    keys[key] = provider
-      ? keys[timing].replace(
-          "providers/codex/",
-          `providers/${provider.toLowerCase()}/`,
-        )
-      : keys[timing];
-    role.reads.push(key);
-    role.probes.push(key);
-  }
   for (const [name, want] of Object.entries(roles)) {
     for (const key of [...want.reads, ...want.probes])
       expect({ name, key, known: key in keys }).toEqual({
@@ -6279,8 +6270,7 @@ test("resume canary grouping can verify retained deployment and recovery inputs"
     expect(objectPatterns(statements, "s3:PutObject")).not.toContain(pattern);
   }
   expect(objectPatterns(statements, "s3:PutObject")).toEqual([
-    "runs/*/normalization/*",
-    "runs/*/normalization/*/timing/*",
+    "runs/*/consolidate/*/result.json.gz",
   ]);
 });
 

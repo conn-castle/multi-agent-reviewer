@@ -642,6 +642,19 @@ func pullRequestURL(repository string, pullNumber int) string {
 
 // normalizationRecord reads the aggregate record; norm is nil when it is invalid or another attempt's.
 func (r Reporter) consolidationRecord(ctx context.Context, req cloudstage.PrepareRequest) (present bool, norm *manifests.ConsolidationAttempt, err error) {
+	if r.Evidence != nil {
+		commit, _, err := stage.LoadConsolidateManifest(ctx, r.Evidence, req.Bucket, req.RunID, req.ConsolidationAttemptID)
+		switch {
+		case errors.Is(err, stage.ErrMissing):
+			return false, nil, nil
+		case errors.Is(err, stage.ErrInvalidFindingsCommit), errors.Is(err, artifacts.ErrSizeLimit), errors.Is(err, artifacts.ErrIntegrity):
+			return true, nil, nil
+		case err != nil:
+			return false, nil, evidenceFailure("Consolidate result could not be read", err)
+		default:
+			return true, &commit.Manifest, nil
+		}
+	}
 	raw, err := r.readRunArtifact(ctx, req.RunID, manifests.ConsolidationAttemptPath(req.ConsolidationAttemptID))
 	if err != nil || raw == nil {
 		return false, nil, err
@@ -855,6 +868,9 @@ func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req
 func incompleteCapture(ref *reviewer.EvidenceReference) string {
 	if ref == nil || ref.Complete {
 		return ""
+	}
+	if strings.HasPrefix(ref.Path, "normalize/") {
+		return "Normalize result"
 	}
 	if strings.HasSuffix(ref.Path, "/"+manifests.ReviewResultFile) {
 		return "Review result"

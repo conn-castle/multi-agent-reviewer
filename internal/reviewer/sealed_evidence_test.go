@@ -210,8 +210,8 @@ func TestSealedStorageFailureDropsQueuedAndFutureOutput(t *testing.T) {
 		for range 3 {
 			add(block)
 		}
-		if got := len(c.sealed.parts); got != 0 || c.sealed.spool.Buffered() != 0 {
-			t.Fatalf("failed capture kept a queue: %d parts, %d buffered bytes", got, c.sealed.spool.Buffered())
+		if queued := len(c.sealed.parts); queued != 0 || c.sealed.spool.ReadyToSeal(agentoutput.SealBytes-1) {
+			t.Fatalf("failed capture kept output buffered: queued parts=%d", queued)
 		}
 		if err := c.finish(ProcessResult{}, nil); Classify(err) != ArtifactTransfer {
 			t.Fatalf("capture error=%v", err)
@@ -242,4 +242,84 @@ func TestLocalHandoffFailureMarksCaptureIncomplete(t *testing.T) {
 	if result.Metadata.Complete || result.Metadata.Gap != "local sealed capture handoff failed" || result.Validate() != nil {
 		t.Fatalf("returned incorrect handoff status: %+v", result.Metadata)
 	}
+}
+
+func TestSharedSealedStorageFailureDropsOutputAcrossCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &blockedSealedStore{started: make(chan struct{}), release: make(chan struct{})}
+		step := &StepCapture{Path: "consolidate/normalization001/result.json.gz", Identity: agentoutput.Invocation{Local: "localinvocation1"}}
+		call := func(n int) *evidenceCapture {
+			return startEvidence(t.Context(), &EvidenceConfig{
+				Store: store, Provider: "codex", Model: "test", Reasoning: "low", Operation: "group",
+				Sealed: &SealedCaptureConfig{Step: step, Call: n},
+			})
+		}
+		add := func(c *evidenceCapture, body []byte) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.put("stdout", body, false)
+		}
+		block := bytes.Repeat([]byte{'x'}, agentoutput.SealBytes)
+		first := call(1)
+		add(first, block)
+		add(first, block[:1])
+		<-store.started
+		add(first, block)
+		add(first, block[:30])
+		if err := first.finish(ProcessResult{}, nil); err != nil {
+			t.Fatal(err)
+		}
+		next := call(2)
+		close(store.release)
+		synctest.Wait()
+		add(next, block)
+		add(next, block)
+		if err := next.finish(ProcessResult{}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		result := step.Finish(nil)
+		if err := result.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Calls) != 2 || result.Calls[1].Metadata.Complete || result.Calls[1].Metadata.Gap != "sealed capture part storage failed" {
+			t.Fatal("a call that lost bytes to the failed shared spool was marked complete")
+		}
+		if len(result.Calls) != 2 || result.Metadata.Complete || result.RetainedBytes != 0 ||
+			result.StorageDiscardedBytes != 4*agentoutput.SealBytes+31 || result.DiscardedBytes != 0 || store.calls != 1 {
+			t.Fatalf("shared storage loss: retained=%d discarded=%d gap=%q uploads=%d",
+				result.RetainedBytes, result.StorageDiscardedBytes, result.Metadata.Gap, store.calls)
+		}
+	})
+}
+
+func TestSharedSealedCaptureTicksEachCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &testSealedStore{}
+		step := &StepCapture{Path: "consolidate/normalization001/result.json.gz", Identity: agentoutput.Invocation{Local: "localinvocation1"}}
+		var ticks []time.Time
+		for n := 1; n <= 2; n++ {
+			c := startEvidence(t.Context(), &EvidenceConfig{
+				Store: store, Provider: "codex", Model: "test", Reasoning: "low", Operation: "group",
+				Sealed: &SealedCaptureConfig{Step: step, Call: n},
+			})
+			w := c.stream("stderr")
+			const line = "screened line\n"
+			if _, err := io.WriteString(w, line); err != nil {
+				t.Fatal(err)
+			}
+			ticks = append(ticks, time.Now().Add(5*time.Second))
+			time.Sleep(5*time.Second + time.Millisecond)
+			synctest.Wait()
+			if err := c.finish(ProcessResult{}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		result := step.Finish(nil)
+		final, _, err := agentoutput.DecodeSealedPart(result.FinalPart)
+		if err != nil || len(final.Records) != 2 || final.Records[0].Call != 1 || final.Records[1].Call != 2 ||
+			!final.Records[0].Time.Equal(ticks[0]) || !final.Records[1].Time.Equal(ticks[1]) {
+			t.Fatalf("capture records=%+v want flush times=%v error=%v", final.Records, ticks, err)
+		}
+	})
 }

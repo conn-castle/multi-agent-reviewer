@@ -35,7 +35,7 @@ func TestPreviewShowsBodiesWithoutTheirAttributionLine(t *testing.T) {
 		}
 	}
 	// Main's reason for a body carrying the reserved prefix, recorded from main.
-	const rejected = "preview unavailable: publish render: normalized output contains the publication marker sentinel"
+	const rejected = "preview unavailable: publish render: consolidated output contains the publication marker sentinel"
 	for name, line := range map[string]string{
 		"another attempt":     `<!-- mar-review-comment n="otherattempt0000" f="codex-entry-1" -->`,
 		"unknown finding":     `<!-- mar-review-comment n="` + attempt + `" f="codex-entry-3" -->`,

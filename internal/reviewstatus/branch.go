@@ -194,7 +194,7 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 	taskARN := ""
 	if f := report.TaskFailure; f != nil {
 		taskARN = causeTaskARN(f.Cause)
-		logctx.Phase(ctx, "commit_extraction_failure", logctx.TaskARN, logctx.LogTaskARN(taskARN))
+		logctx.Phase(ctx, "commit_normalize_failure", logctx.TaskARN, logctx.LogTaskARN(taskARN))
 		finish := telemetry.Start(ctx, "record_extraction_failure")
 		_, recordErr = stage.RecordNormalizationLaunchFailure(ctx, r.Evidence, nil, stage.NormalizationLaunchFailure{
 			Identity: stage.NormalizationIdentity{RunID: req.RunID, ReviewerID: branch.ReviewerID, Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID, ConsolidationAttemptID: req.ConsolidationAttemptID},
@@ -202,7 +202,7 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 		})
 		finish(recordErr)
 	}
-	logctx.Phase(ctx, "verify_extraction_evidence")
+	logctx.Phase(ctx, "verify_normalize_evidence")
 	finish := telemetry.Start(ctx, "derive_extraction_status")
 	run, err := stage.LoadRunManifest(ctx, r.Evidence, req.Bucket, req.RunID)
 	var state normalizationState
@@ -225,13 +225,13 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 		attrs = append(attrs, "record_failure", reviewer.FailureMessage(recordErr))
 	}
 	if err != nil {
-		slog.ErrorContext(ctx, "review_extraction_branch", append(attrs, "derivation_failed", true)...)
+		slog.ErrorContext(ctx, "review_normalize_branch", append(attrs, "derivation_failed", true)...)
 		return joinFailures(recordErr, err)
 	}
 	// A failed native review has no normalization to record; otherwise an
 	// unrecorded orchestration failure must stay a visible reporting error.
 	if recordErr != nil && state.status != manifests.NormalizationSkippedNativeFailure {
-		slog.ErrorContext(ctx, "review_extraction_branch", attrs...)
+		slog.ErrorContext(ctx, "review_normalize_branch", attrs...)
 		return recordErr
 	}
 	level := slog.LevelDebug
@@ -244,7 +244,7 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 	if state.manifest != nil && state.manifest.Failure != "" {
 		attrs = append(attrs, "failure", state.manifest.Failure)
 	}
-	slog.Log(ctx, level, "review_extraction_branch", attrs...)
+	slog.Log(ctx, level, "review_normalize_branch", attrs...)
 	*result = Result{RunID: req.RunID, Branch: &BranchResult{ReviewerID: report.ReviewerID, Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID, Reconciliation: ReconciliationRecorded, Normalization: state.status}}
 	return nil
 }
@@ -273,22 +273,7 @@ func (r Reporter) deriveNormalization(ctx context.Context, bucket string, run st
 	if loaded[0].Manifest.Outcome != "success" {
 		return normalizationState{status: manifests.NormalizationSkippedNativeFailure, class: string(manifests.NormalizationSkippedNativeFailure)}, nil
 	}
-	key, keyErr := artifacts.RunKey(run.Manifest.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), consolidationAttemptID))
-	if keyErr == nil {
-		// Before Normalize runs, absence is the normal state here. Under the
-		// status role's prefix-conditioned ListBucket grant, S3 answers an
-		// absent key's GetObject with 403, which the store logs as an ERROR
-		// service_failure, so absence is proven by the exact-key probe first.
-		// A denied probe is a failure, never absence.
-		found, probed, err := artifacts.ProbeExists(ctx, r.Evidence, bucket, key)
-		if err != nil {
-			return normalizationState{}, evidenceFailure("normalization manifest existence could not be checked", err)
-		}
-		if probed && !found {
-			return normalizationState{status: manifests.NormalizationFailed, reason: stage.NormalizationMissing, class: "missing"}, nil
-		}
-	}
-	normalization, err := stage.LoadNormalization(ctx, r.Evidence, bucket, run, loaded[0], consolidationAttemptID)
+	normalization, err := stage.LoadNormalizationProgress(ctx, r.Evidence, bucket, run, loaded[0], consolidationAttemptID)
 	if err == nil {
 		return normalizationState{status: manifests.NormalizationRecorded, class: "success", manifest: &normalization.Manifest}, nil
 	}
@@ -299,7 +284,7 @@ func (r Reporter) deriveNormalization(ctx context.Context, bucket string, run st
 	if failed.Reason == stage.NormalizationTransfer {
 		// A storage failure says nothing about the record: it is a
 		// retryable reporting error, never a failed or invalid Normalize attempt.
-		return normalizationState{}, &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "normalization record could not be read from storage", Cause: err}
+		return normalizationState{}, &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "Normalize record could not be read from storage", Cause: err}
 	}
 	state := normalizationState{status: manifests.NormalizationFailed, reason: failed.Reason}
 	switch failed.Reason {
@@ -307,14 +292,7 @@ func (r Reporter) deriveNormalization(ctx context.Context, bucket string, run st
 		state.class = "missing"
 	case stage.NormalizationNotOK:
 		state.class = string(failed.Classification)
-		var raw bytes.Buffer
-		if keyErr == nil {
-			if _, _, err := r.Evidence.GetExact(ctx, bucket, key, &raw, artifacts.MaxManifestBytes); err == nil {
-				if m, err := manifests.DecodeNormalizationAttempt(raw.Bytes()); err == nil {
-					state.manifest = &m
-				}
-			}
-		}
+		state.manifest = &normalization.Manifest
 	default:
 		state.class = "invalid_manifest"
 	}
@@ -345,6 +323,23 @@ func safeName(s string) bool {
 func (r Reporter) fidelityWarnings(ctx context.Context, bucket string, m manifests.ConsolidationAttempt) (manifests.FidelityWarnings, string, error) {
 	if r.Evidence == nil {
 		return manifests.FidelityWarnings{}, "artifact_transfer_failed", failure.New("fidelity warnings could not be read: artifact store is not configured")
+	}
+	commit, ref, err := stage.LoadConsolidateWarnings(ctx, r.Evidence, bucket, m.RunID, m.ConsolidationAttemptID)
+	if errors.Is(err, stage.ErrMissing) {
+		return manifests.FidelityWarnings{}, "missing_outcome", nil
+	}
+	if errors.Is(err, stage.ErrInvalidFindingsCommit) {
+		return manifests.FidelityWarnings{}, "invalid_manifest", nil
+	}
+	if err != nil {
+		return manifests.FidelityWarnings{}, "artifact_transfer_failed", err
+	}
+	if ref.Path == manifests.ConsolidateResultPath(m.ConsolidationAttemptID) {
+		doc, err := manifests.DecodeFidelityWarnings(commit.Warnings)
+		if err != nil || doc.RunID != m.RunID || doc.ConsolidationAttemptID != m.ConsolidationAttemptID {
+			return manifests.FidelityWarnings{}, "invalid_manifest", nil
+		}
+		return doc, "success", nil
 	}
 	key, err := artifacts.RunKey(m.RunID, manifests.ConsolidationWarningsPath(m.ConsolidationAttemptID))
 	if err != nil || m.Warnings.Path != manifests.ConsolidationWarningsName {

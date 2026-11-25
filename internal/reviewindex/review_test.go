@@ -130,6 +130,7 @@ func TestOmittedFactsStayUnknownOrUseMeasuredBounds(t *testing.T) {
 	fullStop(t, s, taskARN(61), w.arn())
 
 	j := completeRun(t, s)
+	historicalFindings(t, s, j)
 	warnings := runKey(j.RunID, manifests.ConsolidationWarningsPath(j.ConsolidationAttemptID))
 	doc := stored[map[string]json.RawMessage](t, s, warnings)
 	var leaves []map[string]json.RawMessage
@@ -187,9 +188,9 @@ func TestCallbackWithWrongDigestWithholdsAttemptFactsAndChildren(t *testing.T) {
 	}
 	r := runLoad(t, url, s, false)
 	for _, p := range i.Providers {
-		hasIssue(t, r, runKey(i.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)), "hash_mismatch")
+		hasIssue(t, r, runKey(i.RunID, manifests.NormalizeResultPath(p.ReviewerKey(), i.ConsolidationAttemptID)), "hash_mismatch")
 	}
-	hasIssue(t, r, runKey(i.RunID, manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)), "hash_mismatch")
+	hasIssue(t, r, runKey(i.RunID, manifests.ConsolidateResultPath(i.ConsolidationAttemptID)), "hash_mismatch")
 	get(t, c, 3, `SELECT count(*) FROM mar_index.steps WHERE kind IN ('extract','normalize')
 		AND task_arn IS NOT NULL AND outcome IS NULL AND unavailable->>'outcome'='hash_mismatch'`)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.findings`)
@@ -255,6 +256,7 @@ func TestRecordedModelOutsideSettingsIsIndexed(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := completeRunMode(t, s, "configured", reviewer.Codex, reviewer.Grok)
+	historicalFindings(t, s, i)
 	if i.Settings == nil {
 		t.Fatal("configured run must store settings")
 	}
@@ -262,6 +264,16 @@ func TestRecordedModelOutsideSettingsIsIndexed(t *testing.T) {
 	normKey := runKey(i.RunID, normRel)
 	n := stored[manifests.ConsolidationAttempt](t, s, normKey)
 	n.Model = "unselected-model"
+	// Simulate a task that consistently recorded the selection it used,
+	// including its retained capture.
+	callKey := runKey(i.RunID, manifests.ConsolidationCallLogPath(i.ConsolidationAttemptID))
+	calls := stored[[]findings.CallRecord](t, s, callKey)
+	ref := calls[0].ExecutionEvidence
+	evidenceKey := runKey(i.RunID, ref.Path)
+	metadata := stored[reviewer.EvidenceIndex](t, s, evidenceKey)
+	metadata.Model = n.Model
+	ref.SizeBytes, ref.SHA256 = artifacts.HashBytes(replaceStored(t, s, evidenceKey, metadata))
+	n.CallLog.SizeBytes, n.CallLog.SHA256 = artifacts.HashBytes(replaceStored(t, s, callKey, calls))
 	raw, err := stage.EncodeConsolidation(n)
 	if err != nil {
 		t.Fatal(err)
@@ -435,6 +447,7 @@ func TestNormalizationOutputUsesPublishStageLimit(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := completeRun(t, s)
+	historicalFindings(t, s, i)
 	p := i.Providers[0]
 	extRel := manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)
 	extKey := runKey(i.RunID, extRel)
@@ -752,7 +765,7 @@ func TestReviewResultProjectsSameFactsAsHistoricalReview(t *testing.T) {
 	native := storedBytes(t, s, runKey(i.RunID, manifests.ProviderOutputPath(work.Provider, work.ProviderAttemptID)))
 	identity := agentoutput.Invocation{ECS: task}
 	var sealed agentoutput.SealedPart
-	spool := agentoutput.NewSpool(identity, func(p agentoutput.SealedPart) { sealed = p })
+	spool := agentoutput.NewSpool(identity, false, func(p agentoutput.SealedPart) { sealed = p })
 	noise := bytes.Repeat([]byte("a"), agentoutput.SealBytes)
 	spool.Add(agentoutput.ScreenedRecord{Stream: "stdout", Invocation: 1, Data: noise})
 	partBody, partInfo, err := agentoutput.EncodeSealedPart(sealed)

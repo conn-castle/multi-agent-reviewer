@@ -591,6 +591,11 @@ func TestReviewRetainsLocalCaptureWithECSTaskMeasurements(t *testing.T) {
 		loaded.Capture == nil || loaded.Capture.Identity.Local != req.Manifest.ProviderAttemptID {
 		t.Fatalf("local capture or ECS host measurements lost: %+v, err=%v", loaded, err)
 	}
+	result.Capture.Calls = []reviewer.CallCaptureMetadata{{Call: 1, Metadata: result.Capture.Metadata}}
+	if _, err := manifests.EncodeReviewResult(result); err == nil {
+		t.Fatal("Review accepted findings call metadata")
+	}
+	result.Capture.Calls = nil
 	result.Capture.Identity = agentoutput.Invocation{ECS: "arn:aws:ecs:us-east-1:123456789012:task/cluster/another"}
 	if _, err := manifests.EncodeReviewResult(result); err == nil {
 		t.Fatal("mismatched ECS capture was accepted")
@@ -614,7 +619,7 @@ func TestReviewMeasurementOverflowPreservesValidCapture(t *testing.T) {
 	m.Outcome, m.Classification, m.CompletedAt = "failed", "native_failed", m.StartedAt
 	id := agentoutput.Invocation{Local: m.ProviderAttemptID}
 	inventory := make([]agentoutput.PartInfo, 0, 1)
-	spool := agentoutput.NewSpool(id, func(p agentoutput.SealedPart) {
+	spool := agentoutput.NewSpool(id, false, func(p agentoutput.SealedPart) {
 		_, info, err := agentoutput.EncodeSealedPart(p)
 		if err != nil {
 			t.Fatal(err)
@@ -660,7 +665,7 @@ func TestReviewCaptureWithMalformedMeasurementTaskARN(t *testing.T) {
 					Provider: m.Provider, Model: m.Model, Reasoning: m.Reasoning, Complete: true},
 			}
 			tail := []byte("intact capture")
-			spool := agentoutput.NewSpool(capture.Identity, nil)
+			spool := agentoutput.NewSpool(capture.Identity, false, nil)
 			spool.Add(agentoutput.ScreenedRecord{Stream: "stderr", Data: tail})
 			final, _, _ := spool.Finish()
 			part, _, err := agentoutput.EncodeSealedPart(final)

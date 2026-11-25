@@ -28,7 +28,7 @@ starts normalization immediately; consolidation waits for every branch to finish
 Repeated configurations of one provider are separate reviewer instances, not
 additional provider types.
 
-Existing runs use `extraction/` for Normalize artifacts, `normalization/`
+Historical runs used `extraction/` for Normalize artifacts, `normalization/`
 for Consolidate artifacts. Publish writes
 `publish/<generation>-<redrive>/result.json` under the run prefix.
 Their recorded Step Functions task names are `Extract`, `Normalize`, and
@@ -171,10 +171,14 @@ manifest, exact native text, measured work, and the capture inventory and final
 part. Full 4 MiB capture parts appear under `output/` alongside the result and
 survive a task kill. Review's INFO heartbeat carries the last sampled task
 state. Normalize, Consolidate, and Resume use verified native bytes from the
-result or the historical provider manifest and native file. Normalize and
-Consolidate still commit their manifests after the objects they bind.
-See [Review evidence](review-evidence.md) for the capture and verification
-contracts and [schemas](../schemas/) for the record formats.
+result or the historical provider manifest and native file. Normalize commits
+`normalize/<reviewer>/<attempt>/result.json.gz`, and Consolidate commits
+`consolidate/<attempt>/result.json.gz`. Each binds the instruction, call log,
+validated findings or review, capture and measurements. Consolidate also retains
+the output schema and warnings. Full capture parts use the same `output/`
+layout as Review. Historical reviews remain usable through their original
+immutable commits. See [Review evidence](review-evidence.md) for the capture
+and verification contracts and [schemas](../schemas/) for the record formats.
 
 ## Triggers, settings, and dashboard
 

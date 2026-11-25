@@ -29,6 +29,9 @@ func TestCurrentRecordsWithCaseVariantMembersAreInvalid(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := fixtureStore{t.TempDir()}
 			i := completeRun(t, s)
+			if name == "extraction" || name == "normalization" {
+				historicalFindings(t, s, i)
+			}
 			p := i.Providers[0]
 			task := taskARN(10)
 			key := map[string]string{

@@ -12,7 +12,7 @@ func TestSpoolSealsAtFourMiBAndReportsCeiling(t *testing.T) {
 	data := bytes.Repeat([]byte{0, 0xff, '\n', 0x05}, block/4)
 	parts := 0
 	identity := agentoutput.Invocation{Local: "localinvocation1"}
-	spool := agentoutput.NewSpool(identity, func(p agentoutput.SealedPart) {
+	spool := agentoutput.NewSpool(identity, false, func(p agentoutput.SealedPart) {
 		parts++
 		if p.Sequence != parts || p.Identity != identity {
 			t.Fatalf("part %d identity: %+v", parts, p.Identity)
@@ -56,7 +56,7 @@ func TestSealedCaptureTaskARNPartitions(t *testing.T) {
 	} {
 		t.Run(task, func(t *testing.T) {
 			identity := agentoutput.Invocation{ECS: task}
-			part, _, _ := agentoutput.NewSpool(identity, nil).Finish()
+			part, _, _ := agentoutput.NewSpool(identity, false, nil).Finish()
 			raw, _, err := agentoutput.EncodeSealedPart(part)
 			if err != nil {
 				t.Fatal(err)
@@ -71,7 +71,7 @@ func TestSealedCaptureTaskARNPartitions(t *testing.T) {
 		"arn:aws:ecs:us-east-1:123456789012:task/0123456789abcdef",
 		"arn:aws-us-gov:ecs:us-gov-west-1:not-an-account:task/review/0123456789abcdef",
 	} {
-		part, _, _ := agentoutput.NewSpool(agentoutput.Invocation{ECS: task}, nil).Finish()
+		part, _, _ := agentoutput.NewSpool(agentoutput.Invocation{ECS: task}, false, nil).Finish()
 		if _, _, err := agentoutput.EncodeSealedPart(part); err == nil {
 			t.Errorf("accepted malformed task ARN %q", task)
 		}

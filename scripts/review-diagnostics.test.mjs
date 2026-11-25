@@ -1402,8 +1402,8 @@ test('execution ends require a manifest or a matching downloaded run path',()=>{
   assert.deepEqual(inspectRun(downloaded).execution_ends.map(e=>e.attempt),[0]);
 });
 
-function prepareEvidenceFixture() {
-  const {root}=fixture(true), run='abcdefghijklmnop';
+function prepareEvidenceFixture({root}=fixture(true)) {
+  const run='abcdefghijklmnop';
   const head='a'.repeat(40), base='b'.repeat(40);
   const diff=Buffer.from('diff --git a/readme b/readme\n');
   const checksum=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -1761,4 +1761,75 @@ test('offline Review keeps intact samples when an incomplete capture ends mid-li
     assert.ok(report.gaps.some(g=>g.path===path && g.reason===gap));
     assert.ok(!report.gaps.some(g=>g.path===path && g.reason==='evidence JSON invalid'));
   }
+});
+
+test('findings results expose calls and measurements and reject ambiguous commits',()=>{
+  const run='abcdefghijklmnop', model='fixture-model';
+  const {root}=fixture();
+  put(root,'run-manifest.json',{schema_version:'run-manifest.v2',run_id:run,head_commit:'a'.repeat(40)});
+  const encode=doc=>gzipSync(JSON.stringify(doc));
+  const base={run_id:run,normalization_attempt_id:attempt,agent:'codex',model,reasoning:'low',outcome:'failed',classification:'native_failed'};
+  const call=Buffer.from(JSON.stringify([{agent:'codex',operation:'group',sequence:1,call_id:'consolidate-call-01',classification:'native_failed',
+    input:'private input',input_sha256:sha('private input'),output:'private output',output_sha256:sha('private output')}]));
+  const normPath='normalize/codex/'+attempt+'/result.json.gz', conPath='consolidate/'+attempt+'/result.json.gz';
+  const measurements={events:[{name:'verify_inputs',stage:'consolidate',elapsed_ms:15}]};
+  put(root,normPath,encode({schema_version:'normalize-result.v1',
+    manifest:{...base,schema_version:'extraction-attempt-manifest.v1',provider:'codex',provider_attempt_id:attempt},
+    instruction:null,findings:null,capture:null,measurements,call_log:null}));
+  const doc={schema_version:'consolidate-result.v1',
+    manifest:{...base,schema_version:'normalization-attempt-manifest.v7',
+      call_log:{path:'call-log',size_bytes:call.length,sha256:createHash('sha256').update(call).digest('hex')}},
+    warnings:null,instruction:null,output_schema:null,output:null,capture:null,measurements,call_log:call.toString('base64')};
+  put(root,conPath,encode(doc));
+  let report=inspectRun(root);
+  assert.deepEqual(report.attempts.map(a=>a.path).sort(),[conPath,normPath]);
+  const {resultPath}=prepareEvidenceFixture({root});
+  report=inspectRun(root);
+  assert.deepEqual(report.attempts.map(a=>a.path).sort(),[conPath,normPath]);
+  assert.ok(report.stages.some(s=>s.path===resultPath && s.stage==='prepare'));
+  assert.deepEqual(report.calls.map(c=>[c.path,c.call]),[[conPath,'consolidate-call-01']]);
+  assert.ok(report.gaps.some(g=>g.path===conPath && g.reason==='normalization call evidence missing'));
+  assert.ok(!report.gaps.some(g=>g.path===normPath && g.reason==='extraction call evidence missing'));
+  const callRecord=JSON.parse(call)[0];
+  const setCalls=calls=>{
+    const bytes=Buffer.from(JSON.stringify(calls));
+    put(root,conPath,encode({...doc,manifest:{...doc.manifest,call_log:{path:'call-log',size_bytes:bytes.length,sha256:sha(bytes)}},
+      call_log:bytes.toString('base64')}));
+  };
+  for(const changed of [
+    {input_sha256:undefined},{input_sha256:sha('wrong input')},
+    {output_sha256:undefined},{output_sha256:sha('wrong output')},
+    {discarded_sha256:callRecord.output_sha256},
+    {output:undefined,discarded_sha256:sha('wrong discarded output')},
+  ]) {
+    setCalls([callRecord,{...callRecord,sequence:2,...changed}]);
+    const invalid=inspectRun(root);
+    assert.deepEqual(invalid.calls,[]);
+    assert.ok(!invalid.attempts.some(a=>a.path===conPath));
+    assert.ok(invalid.gaps.some(g=>g.path===conPath && g.reason==='Embedded call input or output identity is invalid'));
+  }
+  setCalls([{...callRecord,output:undefined,discarded_sha256:callRecord.output_sha256}]);
+  assert.deepEqual(inspectRun(root).calls.map(c=>c.call),['consolidate-call-01']);
+  setCalls([callRecord,{...callRecord,sequence:3,call_id:'consolidate-call-03'}]);
+  let invalid=inspectRun(root);
+  assert.deepEqual(invalid.calls,[]);
+  assert.ok(!invalid.attempts.some(a=>a.path===conPath));
+  setCalls([callRecord,{...callRecord,sequence:2,call_id:'consolidate-call-02'}]);
+  assert.deepEqual(inspectRun(root).calls.map(c=>c.call),['consolidate-call-01','consolidate-call-02']);
+  setCalls([]);
+  assert.ok(!inspectRun(root).gaps.some(g=>g.path===conPath && g.reason==='normalization call evidence missing'));
+  put(root,conPath,encode({...doc,measurements:{}}));
+  invalid=inspectRun(root);
+  assert.deepEqual(invalid.calls,[]);
+  assert.ok(!invalid.attempts.some(a=>a.path===conPath));
+  assert.equal(report.stages.filter(s=>s.name==='verify_inputs').length,2);
+  assert.ok(!JSON.stringify(report).includes('private input'));
+  put(root,conPath,encode({...doc,call_log:Buffer.from('tampered').toString('base64')}));
+  report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.path===conPath && g.reason==='Evidence size/hash mismatch'));
+  put(root,conPath,encode(doc));
+  put(root,'normalization/'+attempt+'/manifest.json',doc.manifest);
+  report=inspectRun(root);
+  assert.ok(!report.attempts.some(a=>a.stage==='normalization'));
+  assert.ok(report.gaps.some(g=>g.reason==='Both findings result layouts exist'));
 });

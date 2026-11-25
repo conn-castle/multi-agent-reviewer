@@ -79,6 +79,9 @@ func DecodeConsolidationAttempt(data []byte) (ConsolidationAttempt, error) {
 	if err := DecodeJSON(data, &manifest); err != nil {
 		return ConsolidationAttempt{}, err
 	}
+	if manifest.ExecutionEvidence != nil {
+		return ConsolidationAttempt{}, fmt.Errorf("legacy consolidation manifest contains inline evidence")
+	}
 	if err := validateConsolidationAttempt(manifest); err != nil {
 		return ConsolidationAttempt{}, err
 	}
@@ -367,6 +370,9 @@ func validateLaunchEvidence(e ProviderLaunchEvidence) error {
 }
 
 func validateConsolidationAttempt(m ConsolidationAttempt) error {
+	if m.ExecutionEvidence != nil && !validResultEvidence(ConsolidateResultPath(m.ConsolidationAttemptID), m.ExecutionEvidence) {
+		return fmt.Errorf("consolidate result evidence identity is invalid")
+	}
 	// Early failures can precede a verified model selection. Completed model work always names its agent.
 	if !reviewsettings.Known(m.Agent) && (m.Agent != "" || m.Model != "" || m.Outcome == "success") {
 		return fmt.Errorf("consolidation agent is invalid")
@@ -477,7 +483,7 @@ func validateConsolidationInput(m ConsolidationAttempt, input ConsolidationInput
 		}
 		if item.Normalization != nil {
 			if err := validateLinked(*item.Normalization); err != nil || item.Normalization.SizeBytes < 1 ||
-				item.Normalization.Path != NormalizationAttemptPath(item.ReviewerKey(), m.ConsolidationAttemptID) {
+				!IsNormalizeCommit(item.Normalization.Path, item.ReviewerKey(), m.ConsolidationAttemptID) {
 				return fmt.Errorf("linked normalization identity is invalid")
 			}
 		}

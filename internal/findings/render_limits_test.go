@@ -147,7 +147,7 @@ func TestPipelineRecordsCarryRunAndConsolidationAttempt(t *testing.T) {
 		switch msg {
 		case "normalization_extract_completed", "normalization_group_completed":
 			t.Fatalf("redundant pipeline log: %v", record)
-		case "normalization_fidelity_warning":
+		case "consolidation_fidelity_warning":
 			seen[msg] = true
 			if record["run_id"] != "abcdefghijklmnop" || record["normalization_attempt_id"] != "normalattempt001" {
 				t.Fatalf("uncorrelated %s: %v", msg, record)

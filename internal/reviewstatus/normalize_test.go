@@ -92,12 +92,14 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 			if string(h.objects[manifests.ProviderAttemptPath("codex", "codexattempt0001")]) != providerBefore {
 				t.Fatal("Normalize reporting changed the native outcome")
 			}
-			if strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") || (tc.want != manifests.NormalizationRecorded) != strings.Contains(logs.String(), `"msg":"review_extraction_branch"`) {
+			if strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") || (tc.want != manifests.NormalizationRecorded) != strings.Contains(logs.String(), `"msg":"review_normalize_branch"`) {
 				t.Fatalf("unsafe or missing branch log: %s", logs.String())
 			}
 			raw, recorded := h.store.objects[normalizationKey("codex")]
 			if tc.name == "launch failure" {
-				m, err := manifests.DecodeNormalizationAttempt(raw)
+				raw = h.store.objects["runs/"+runID+"/"+manifests.NormalizeResultPath("codex", normID)]
+				doc, err := manifests.DecodeNormalizeResult(raw)
+				m := doc.Manifest
 				if err != nil || m.RecordedBy != "orchestration" || m.Classification != string(reviewer.LaunchFailed) {
 					t.Fatalf("launch failure not recorded: %v %s", err, raw)
 				}
@@ -117,7 +119,11 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 			if tc.want == manifests.NormalizationSkippedNativeFailure && recorded {
 				t.Fatal("skipped Normalize wrote a record")
 			}
-			logbudgettest.Check(t, logbudget.NormalizeStatus, logs.Bytes())
+			unit := logbudget.NormalizeStatus
+			if tc.want == manifests.NormalizationRecorded && tc.failure == nil {
+				unit = logbudget.NormalizeRecorded
+			}
+			logbudgettest.Check(t, unit, logs.Bytes())
 		})
 	}
 }
@@ -235,7 +241,7 @@ func TestUnrecordedLaunchFailureIsABranchError(t *testing.T) {
 	if _, err := h.r.ReportResult(context.Background(), branchEvent("codex", "codexattempt0001", &TaskFailure{Error: "States.TaskFailed", Cause: cause})); err == nil {
 		t.Fatal("unrecorded launch failure reported success")
 	}
-	record := oneRecord(t, logs, "review_extraction_branch")
+	record := oneRecord(t, logs, "review_normalize_branch")
 	if record["level"] != "ERROR" || record["task_failure"] != true || record["failure_recorded"] != false ||
 		record["record_failure"] == nil || record["record_failure"] == "" || record["task_arn"] != logbudget.TaskARN ||
 		record["workflow_error"] != "States.TaskFailed" || record["derivation_failed"] != nil || strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") {
@@ -339,7 +345,7 @@ func TestRetainedCredentialSourceReportsInvalidNormalization(t *testing.T) {
 			_, err = stage.LoadNormalization(context.Background(), h.store, h.input.Bucket, run, providers[0], normID)
 			var load *stage.NormalizationLoadError
 			var rejected *reviewer.Error
-			if !errors.As(err, &load) || load.Reason != stage.NormalizationInvalid || load.ReviewerKey != id.ReviewerKey() || load.Classification != reviewer.CredentialDetected || !errors.As(err, &rejected) || rejected.DiscardedSHA256 != provider.NativeOutput.SHA256 || rejected.Phase != "extract" {
+			if !errors.As(err, &load) || load.Reason != stage.NormalizationInvalid || load.ReviewerKey != id.ReviewerKey() || load.Classification != reviewer.CredentialDetected || !errors.As(err, &rejected) || rejected.DiscardedSHA256 != provider.NativeOutput.SHA256 || rejected.Phase != "normalize" {
 				t.Fatalf("retained fixture did not fail through both credential-source contracts: %v", err)
 			}
 			if strings.Contains(err.Error(), "hunter2") {
@@ -491,10 +497,10 @@ func TestNormalizationStorageFailureIsARetryableReportingError(t *testing.T) {
 		logs := captureLogs(t)
 		result, err := h.r.ReportResult(context.Background(), branchEvent("codex", "codexattempt0001", nil))
 		var classified *reviewer.Error
-		if !errors.As(err, &classified) || classified.Classification != reviewer.ArtifactTransfer || classified.Message != "normalization record could not be read from storage" || result.Branch != nil {
+		if !errors.As(err, &classified) || classified.Classification != reviewer.ArtifactTransfer || classified.Message != "Normalize record could not be read from storage" || result.Branch != nil {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
-		record := oneRecord(t, logs, "review_extraction_branch")
+		record := oneRecord(t, logs, "review_normalize_branch")
 		if record["level"] != "ERROR" || record["derivation_failed"] != true || record["extraction"] != "" ||
 			record["reviewer_id"] != "codex" || record["provider_attempt_id"] != "codexattempt0001" || record["task_failure"] != false {
 			t.Fatalf("branch record = %v", record)
@@ -580,7 +586,10 @@ func (forbidden) HTTPStatusCode() int           { return 403 }
 
 type unreadableStore struct{ *evidenceStore }
 
-func (s *unreadableStore) GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error) {
+func (s *unreadableStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
+	if !strings.Contains(key, "/extraction/") && !strings.Contains(key, "/normalize/") {
+		return s.evidenceStore.GetExact(ctx, bucket, key, dest, max)
+	}
 	return 0, "", errors.New("access denied")
 }
 

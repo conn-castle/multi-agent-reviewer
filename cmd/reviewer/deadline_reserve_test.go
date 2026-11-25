@@ -469,7 +469,7 @@ if [ "$1" = exec ]; then
     exit
 fi
 id=01234567-0123-4123-8123-0123456789ab
-dir=".agent-layer/tmp/runs/$id"
+dir=".agent-layer/state/runs/$id"
 if [ "$1" = worker ]; then
     printf '%s\n' 'pre-cutoff agent output' >"$dir/provider.stdout"
     printf 'ready\n' >"$dir/ready"
@@ -484,7 +484,7 @@ case "$2" in
         mkdir -p "$dir"
         touch "$dir/provider.stderr" "$dir/provider.events"
         mkfifo "$dir/ready" "$dir/stop" "$dir/stopped" "$dir/wait"
-        printf '{"id":"%s","name":"fixture","mode":"fresh","state":"running","child_launch_intent":true}\n' "$id" >"$dir/dispatch.json"
+        printf '{"id":"%s","name":"fixture","mode":"fresh","state":"running","provider_launch_intent":true}\n' "$id" >"$dir/dispatch.json"
         "$0" worker </dev/null >/dev/null 2>&1 &
         read -r <"$dir/ready"
         touch /work/observe/started ;;

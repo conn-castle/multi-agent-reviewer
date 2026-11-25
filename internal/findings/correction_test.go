@@ -37,7 +37,7 @@ func fixtureInvocation(attempt int) string {
 // writeInvocationFixture leaves the files a pinned Agent Layer invocation
 // writes: its durable record, final answer and provider streams.
 func writeInvocationFixture(dir string, record map[string]any, answer []byte) (string, error) {
-	run := filepath.Join(dir, ".agent-layer/tmp/runs", record["id"].(string))
+	run := filepath.Join(dir, ".agent-layer/state/runs", record["id"].(string))
 	if err := os.MkdirAll(run, 0700); err != nil {
 		return "", err
 	}
@@ -74,7 +74,7 @@ func (r *correctingRunner) Run(ctx context.Context, spec reviewer.ProcessSpec) (
 	if len(prior) > 0 {
 		observation.Invocation = fixtureInvocation(len(prior))
 	}
-	observation.ResultPath = filepath.Join(spec.Dir, ".agent-layer/tmp/runs", observation.Invocation, "result.md")
+	observation.ResultPath = filepath.Join(spec.Dir, ".agent-layer/state/runs", observation.Invocation, "result.md")
 	if spec.Args[1] == "wait" || spec.Args[1] == "cancel" || spec.Args[1] == "inspect" {
 		body, _ := json.Marshal(observation)
 		return reviewer.ProcessResult{Stdout: body}, nil
@@ -772,7 +772,7 @@ func TestCodexCorrectionMalformedJSONAndCredentialFailure(t *testing.T) {
 					t.Fatal("credential response was not safely discarded")
 				}
 				for dir := range r.calls {
-					if _, err := os.Lstat(filepath.Join(dir, ".agent-layer/tmp/runs", turns[0].InvocationID, "result.md")); !os.IsNotExist(err) {
+					if _, err := os.Lstat(filepath.Join(dir, ".agent-layer/state/runs", turns[0].InvocationID, "result.md")); !os.IsNotExist(err) {
 						t.Fatal("credential output remained in runtime")
 					}
 				}

@@ -109,7 +109,7 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.ConsolidationAttemptPath(testNorm)}
+			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.ConsolidateResultPath(testNorm)}
 			result := ExecuteConsolidate(ctx, ConsolidateRequest{
 				Store: store, Now: fixedNow, Bucket: testBucket, RunID: testRun, ConsolidationAttemptID: testNorm,
 				Providers: ids, Schemas: schemas, FindingsAgent: reviewAgent, WorkDir: t.TempDir(),

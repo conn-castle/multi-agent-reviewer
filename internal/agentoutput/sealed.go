@@ -71,37 +71,44 @@ func PartNumber(name string) (int, bool) {
 // Spool groups screened bytes independently of their arrival time. The caller
 // owns screening and provides a bounded asynchronous destination for full parts.
 type Spool struct {
-	identity   Invocation
-	seal       func(SealedPart)
-	part       SealedPart
-	bytes      int
-	kept, lost int64
-	sequence   int
+	identity           Invocation
+	seal               func(SealedPart)
+	part               SealedPart
+	bytes              int
+	kept, lost         int64
+	sequence           int
+	embedFirstFullPart bool
 }
 
-func NewSpool(identity Invocation, seal func(SealedPart)) *Spool {
-	return &Spool{identity: identity, seal: seal}
+// NewSpool keeps a first full part available for the result when requested.
+// Any additional screened byte seals that part and starts a new one.
+func NewSpool(identity Invocation, embedFirstFullPart bool, seal func(SealedPart)) *Spool {
+	return &Spool{identity: identity, seal: seal, embedFirstFullPart: embedFirstFullPart}
 }
 
 func (s *Spool) Add(record ScreenedRecord) {
 	data := record.Data
+	continued, continues := record.Continued, record.Continues
 	keep := min(int64(len(data)), RetainedBytes-s.kept)
 	s.lost += int64(len(data)) - keep
 	s.kept += keep
 	data = data[:keep]
 	for len(data) > 0 {
+		if s.bytes == SealBytes {
+			s.seal(s.take())
+		}
 		n := min(len(data), SealBytes-s.bytes)
 		s.sequence++
 		record.Sequence = s.sequence
-		record.Continued = len(data) < int(keep)
-		record.Continues = n < len(data)
+		record.Continued = continued || len(data) < int(keep)
+		record.Continues = continues || n < len(data)
 		record.Data = bytes.Clone(data[:n])
 		s.part.Records = append(s.part.Records, record)
 		s.bytes += n
 		data = data[n:]
-		if s.bytes == SealBytes {
-			s.seal(s.take())
-		}
+	}
+	if s.bytes == SealBytes && (!s.embedFirstFullPart || s.part.Sequence != 0) {
+		s.seal(s.take())
 	}
 }
 
@@ -114,7 +121,13 @@ func (s *Spool) take() SealedPart {
 	return part
 }
 
-func (s *Spool) Buffered() int { return s.bytes }
+func (s *Spool) ReadyToSeal(pending int) bool {
+	threshold := SealBytes
+	if s.embedFirstFullPart && s.part.Sequence == 0 {
+		threshold++
+	}
+	return s.bytes+pending >= threshold
+}
 
 // DiscardBuffered releases the not-yet-sealed part after storage stops.
 func (s *Spool) DiscardBuffered() int {
@@ -126,6 +139,8 @@ func (s *Spool) DiscardBuffered() int {
 	s.bytes = 0
 	return n
 }
+
+func (s *Spool) DiscardedBytes() int64 { return s.lost }
 
 func (s *Spool) Finish() (SealedPart, int64, int64) { return s.take(), s.kept, s.lost }
 

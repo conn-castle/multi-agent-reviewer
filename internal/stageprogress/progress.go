@@ -10,8 +10,9 @@ import (
 type contextKey struct{}
 
 type Progress struct {
-	nativeReview bool
-	Started      time.Time
+	nativeReview       bool
+	Started            time.Time
+	LogAgentHeartbeats bool
 
 	Phase      atomic.Pointer[string]
 	Part       atomic.Pointer[string]

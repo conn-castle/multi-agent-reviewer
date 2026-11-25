@@ -80,7 +80,7 @@ func credentialInModelJSONDepth(raw []byte, depth int) bool {
 func screenModelInput(body []byte, op Operation, label string) error {
 	if reviewer.ContainsCredential(body) || credentialInModelJSON(body) {
 		return &reviewer.Error{Provider: "normalizer", Classification: reviewer.CredentialDetected,
-			Phase: string(op), Message: label + " withheld for credential safety",
+			Phase: op.phase(), Message: label + " withheld for credential safety",
 			DiscardedSHA256: sha256Hex(body)}
 	}
 	return nil

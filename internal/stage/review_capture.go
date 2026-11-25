@@ -21,6 +21,88 @@ func MirrorReviewCapture(ctx context.Context, store artifacts.Store, bucket, pre
 }
 
 func mirrorReviewCapture(ctx context.Context, store artifacts.Store, bucket, prefix, dir, id string, drainTimeout time.Duration) func() (*reviewer.SealedEvidence, error) {
+	return mirrorLocalCapture(ctx, dir, id, drainTimeout, func(ctx context.Context, name string, body []byte, info agentoutput.PartInfo) error {
+		put, cancel := context.WithTimeout(ctx, mirrorPutTimeout(info.Size))
+		defer cancel()
+		return store.PutImmutable(put, bucket, prefix+"/"+name, bytes.NewReader(body), info.Size, info.SHA256, "application/gzip")
+	})
+}
+
+func MirrorFindingsCall(ctx context.Context, capture *reviewer.StepCapture, cfg reviewer.EvidenceConfig, dir string, call int) func() (reviewer.EvidenceReference, error) {
+	// The verified handoff's private part boundaries can differ from the
+	// shared spool's boundaries. Pass whole screened records to the spool.
+	var pending agentoutput.ScreenedRecord
+	var lastPart int
+	var discarded int64
+	dropPending := func() {
+		discarded += int64(len(pending.Data))
+		pending = agentoutput.ScreenedRecord{}
+	}
+	add := func(ctx context.Context, part agentoutput.SealedPart) {
+		records := part.Records[:0]
+		for _, record := range part.Records {
+			if len(pending.Data) > 0 && (!record.Continued || part.Sequence != lastPart+1) {
+				dropPending()
+			}
+			if record.Continued {
+				if len(pending.Data) == 0 {
+					discarded += int64(len(record.Data))
+					continue
+				}
+				pending.Data = append(pending.Data, record.Data...)
+				pending.Continues = record.Continues
+				record = pending
+			}
+			if record.Continues {
+				pending = record
+				continue
+			}
+			pending = agentoutput.ScreenedRecord{}
+			record.Call = call
+			records = append(records, record)
+		}
+		lastPart = part.Sequence
+		part.Records = records
+		capture.AddLocalPart(ctx, cfg, part)
+	}
+	finish := mirrorLocalCapture(ctx, dir, capture.Identity.Local, reviewer.SealedCaptureDrainTimeout, func(ctx context.Context, _ string, body []byte, _ agentoutput.PartInfo) error {
+		part, _, err := agentoutput.DecodeSealedPart(body)
+		if err != nil {
+			return err
+		}
+		add(ctx, part)
+		return nil
+	})
+	return func() (reviewer.EvidenceReference, error) {
+		result, err := finish()
+		if len(result.FinalPart) > 0 {
+			part, _, decodeErr := agentoutput.DecodeSealedPart(result.FinalPart)
+			if decodeErr == nil {
+				add(ctx, part)
+			}
+			err = errors.Join(err, decodeErr)
+		}
+		dropPending()
+		if discarded > 0 {
+			err = errors.Join(err, errors.New("local findings capture continuation could not be retained"))
+		}
+		m := result.Metadata
+		if m.Operation != cfg.Operation || m.Provider != cfg.Provider || m.Model != cfg.Model || m.Reasoning != cfg.Reasoning {
+			if m.Operation != "review" || m.Gap == "" {
+				err = errors.Join(err, fmt.Errorf("local capture belongs to another model call"))
+			}
+			m = reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: cfg.Operation, Provider: cfg.Provider, Model: cfg.Model, Reasoning: cfg.Reasoning,
+				Gap: "local findings capture could not be verified"}
+		}
+		if m.Complete && err != nil {
+			m.Complete, m.Gap = false, "local findings capture could not be verified"
+		}
+		capture.AddLocalDiscarded(result.DiscardedBytes, result.StorageDiscardedBytes+discarded)
+		return capture.RecordLocalCall(ctx, cfg, call, m), err
+	}
+}
+
+func mirrorLocalCapture(ctx context.Context, dir, id string, drainTimeout time.Duration, retain func(context.Context, string, []byte, agentoutput.PartInfo) error) func() (*reviewer.SealedEvidence, error) {
 	identity := agentoutput.Invocation{Local: id}
 	parent := context.WithoutCancel(ctx)
 	scanCtx, cancel := context.WithCancel(parent)
@@ -40,9 +122,7 @@ func mirrorReviewCapture(ctx context.Context, store artifacts.Store, bucket, pre
 			if err != nil || size != info.Size || sum != info.SHA256 {
 				return fmt.Errorf("screened local capture part changed before upload")
 			}
-			put, stopPut := context.WithTimeout(ctx, mirrorPutTimeout(info.Size))
-			err = store.PutImmutable(put, bucket, prefix+"/"+name, bytes.NewReader(body), info.Size, info.SHA256, "application/gzip")
-			stopPut()
+			err = retain(ctx, name, body, info)
 			if err != nil {
 				// Only screened parts cleared for upload count as storage loss.
 				storageDiscarded = int64(sequence-len(uploaded)) * agentoutput.SealBytes

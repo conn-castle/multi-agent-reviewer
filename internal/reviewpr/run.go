@@ -674,7 +674,8 @@ func requestFromRun(bucket string, agg Result) (publish.Request, error) {
 			return publish.Request{}, fail("manifest", "provider completion manifest is missing")
 		}
 		req.ProviderAttempts = append(req.ProviderAttempts, publish.ProviderAttemptRef{
-			Provider: attempt.Provider,
+			Provider:   attempt.Provider,
+			ReviewerID: attempt.Manifest.ReviewerID,
 			Attempt: objectID(
 				manifests.ReviewResultPath(attempt.Manifest.Provider, attempt.Manifest.ReviewerKey(), attempt.AttemptID),
 				attempt.ManifestSize,
@@ -690,7 +691,7 @@ func requestFromRun(bucket string, agg Result) (publish.Request, error) {
 			return publish.Request{}, fail("manifest", "consolidation completion manifest was not committed")
 		}
 		id := objectID(
-			"normalization/"+agg.Consolidation.AttemptID+"/manifest.json",
+			manifests.ConsolidateResultPath(agg.Consolidation.AttemptID),
 			agg.Consolidation.ManifestSize,
 			agg.Consolidation.ManifestSHA256,
 		)

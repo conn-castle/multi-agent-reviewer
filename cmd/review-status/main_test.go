@@ -463,13 +463,13 @@ func TestNormalizationFailureLogNamesBranchAndTask(t *testing.T) {
 			got = append(got, record)
 		}
 	}
-	branch := records(t, logs, "review_extraction_branch")
+	branch := records(t, logs, "review_normalize_branch")
 	update := records(t, logs, "review_status_update_failed")
 	if len(got) != 2 || len(branch) != 1 || len(update) != 1 || branch[0]["level"] != "ERROR" || branch[0]["derivation_failed"] != true ||
 		branch[0]["run_id"] != "testrun000000001" || branch[0]["reviewer_id"] != "codex-security" || branch[0]["provider"] != "codex" ||
 		branch[0]["provider_attempt_id"] != "codexattempt0001" || branch[0]["task_arn"] != logbudget.TaskARN ||
 		branch[0]["task_failure"] != true || branch[0]["failure_recorded"] == nil ||
-		update[0]["execution_arn"] != arn || update[0]["failure"] != "extraction s3-download: artifact_transfer_failed: run manifest could not be verified" ||
+		update[0]["execution_arn"] != arn || update[0]["failure"] != "normalize s3-download: artifact_transfer_failed: run manifest could not be verified" ||
 		strings.Contains(logs.String(), "PRIVATE_CAUSE_TEXT") {
 		t.Fatalf("unusable Normalize failure records: %s", logs)
 	}

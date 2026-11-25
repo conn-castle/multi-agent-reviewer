@@ -55,22 +55,24 @@ const (
 	PublishRun        Unit = "publication and history"
 	TaskCommand       Unit = "stage command and stdout"
 	ResourceSample    Unit = "final task resource summary"
+	AgentHeartbeat    Unit = "agent heartbeat"
 
-	Completion      Unit = "completion broker"
-	Recorder        Unit = "recorder delivery"
-	RecorderError   Unit = "recorder failed delivery"
-	TaskStopped     Unit = "ordinary STOPPED"
-	TaskKilled      Unit = "kill STOPPED"
-	KillReplay      Unit = "kill STOPPED redelivery"
-	StopRequest     Unit = "stop request"
-	Report          Unit = "report"
-	Join            Unit = "join report"
-	Queue           Unit = "status queue delivery"
-	QueueFailed     Unit = "failed status callback"
-	QueueReplay     Unit = "status callback redelivery"
-	NormalizeStatus Unit = "normalization status"
-	NormalizeRetry  Unit = "normalization launch retry"
-	Reconcile       Unit = "reviewer launch reconciliation"
+	Completion        Unit = "completion broker"
+	Recorder          Unit = "recorder delivery"
+	RecorderError     Unit = "recorder failed delivery"
+	TaskStopped       Unit = "ordinary STOPPED"
+	TaskKilled        Unit = "kill STOPPED"
+	KillReplay        Unit = "kill STOPPED redelivery"
+	StopRequest       Unit = "stop request"
+	Report            Unit = "report"
+	Join              Unit = "join report"
+	Queue             Unit = "status queue delivery"
+	QueueFailed       Unit = "failed status callback"
+	QueueReplay       Unit = "status callback redelivery"
+	NormalizeStatus   Unit = "normalization status"
+	NormalizeRecorded Unit = "recorded normalization status"
+	NormalizeRetry    Unit = "normalization launch retry"
+	Reconcile         Unit = "reviewer launch reconciliation"
 
 	Wake Unit = "review-caused lifecycle wake"
 )
@@ -101,6 +103,7 @@ var allocations = map[Unit]Allocation{
 	PublishRun:        {Target: 1_680, Observed: 1_524},
 	TaskCommand:       {Target: 570, Observed: 510},
 	ResourceSample:    {Target: 1_260, Observed: 1_137},
+	AgentHeartbeat:    {Target: 650, Observed: 583},
 	Completion:        {Target: 840, Observed: 763, Lambda: true},
 	Recorder:          {Target: 910, Observed: 824, Lambda: true},
 	RecorderError:     {Target: 2_050, Observed: 1_858, Lambda: true},
@@ -114,6 +117,7 @@ var allocations = map[Unit]Allocation{
 	QueueFailed:       {Target: 1_520, Observed: 1_374, Lambda: true},
 	QueueReplay:       {Target: 800, Observed: 720, Lambda: true},
 	NormalizeStatus:   {Target: 2_330, Observed: 2_111, Lambda: true},
+	NormalizeRecorded: {Target: 850, Observed: 743, Lambda: true},
 	NormalizeRetry:    {Target: 380, Observed: 344, Lambda: true},
 	Reconcile:         {Target: 2_960, Observed: 2_689, Lambda: true},
 	Wake:              {Target: 800, Observed: 725, Lambda: true},
@@ -157,6 +161,11 @@ func (w Workload) Counts() map[Unit]int {
 	}
 	for _, task := range w.Tasks {
 		counts[task.Stage] += task.Count
+		switch task.Stage {
+		case Review, Normalize, NormalizeFailed, Consolidate, ConsolidateFailed:
+			// Startup and minute ticks before the modeled task end.
+			counts[AgentHeartbeat] += (1 + int((task.Duration-1)/time.Minute)) * task.Count
+		}
 		if !task.HardKilled {
 			counts[TaskCommand] += task.Count
 			counts[ResourceSample] += task.Count
@@ -201,6 +210,8 @@ func Workloads(reviewers int) []Workload {
 	// Reference normal wall time is about 12.5 minutes and task time about
 	// 17 minutes. Choose integral-minute ticks within those observations;
 	// four 2-minute reviewers and four 1-minute normalization results are parallel.
+	// Healthy branches use the measured recorded-status path. PublishStage
+	// already covers the logs from publish.Run within the stage invocation.
 	normal := func(name string, elapsed, preparationEnd, start time.Duration) Workload {
 		tasks := 2*r + 2                     // reviews, normalization results, consolidation, publication
 		reports := 1 + r + 1 + 1 + tasks + 1 // prepared, providers, normalized, complete, RUNNING, terminal
@@ -210,9 +221,8 @@ func Workloads(reviewers int) []Workload {
 			{Consolidate, 1, start + 4*time.Minute, 4 * time.Minute, false},
 			{PublishStage, 1, start + 8*time.Minute, time.Minute, false},
 		}, review(map[Unit]int{
-			Report: reports, Queue: reports + 1, NormalizeStatus: r,
+			Report: reports, Queue: reports + 1, NormalizeRecorded: r,
 			Completion: tasks - 1, TaskStopped: tasks, Wake: tasks + 1 + 2,
-			PublishRun: 1,
 		})}
 	}
 	typical := normal("normal", 12*time.Minute+30*time.Second, 3*time.Minute, 3*time.Minute)
@@ -237,7 +247,7 @@ func Workloads(reviewers int) []Workload {
 	}, review(map[Unit]int{
 		Report: reports, Queue: reports + 1, NormalizeStatus: r,
 		Completion: tasks - 1, TaskStopped: tasks - 1, TaskKilled: 1, StopRequest: 2,
-		Wake: tasks + 1 + 2, PublishRun: 1,
+		Wake: tasks + 1 + 2,
 	})}
 
 	// One review launch and one normalization launch fail before their containers

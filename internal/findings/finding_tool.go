@@ -176,7 +176,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 	}
 	sourcePath, statePath := getenv("MAR_FINDINGS_SOURCE"), getenv("MAR_FINDINGS_STATE")
 	if sourcePath == "" || statePath == "" {
-		return rejected("session", "finding tool requires a MAR normalization session (MAR_FINDINGS_SOURCE and MAR_FINDINGS_STATE)")
+		return rejected("session", "finding tool requires a MAR Normalize session (MAR_FINDINGS_SOURCE and MAR_FINDINGS_STATE)")
 	}
 	source, err := readBoundedFile(sourcePath, ModelInputLimitBytes, "native review")
 	if err != nil {
@@ -425,10 +425,10 @@ func validateSource(source []byte) error {
 
 func validateSourceForOperation(source []byte, op Operation) error {
 	if strings.TrimSpace(string(source)) == "" {
-		return classified(reviewer.InvalidRequest, string(op), "native review is empty; an empty review is invalid input, not a review without findings")
+		return classified(reviewer.InvalidRequest, op.phase(), "native review is empty; an empty review is invalid input, not a review without findings")
 	}
 	if !utf8.Valid(source) {
-		return classified(reviewer.InvalidRequest, string(op), "native review is not valid UTF-8")
+		return classified(reviewer.InvalidRequest, op.phase(), "native review is not valid UTF-8")
 	}
 	return screenModelInput(source, op, "native review")
 }
@@ -722,7 +722,7 @@ func (v *findingValidator) validateDocument(doc FindingDocument, requireComplete
 func (v *findingValidator) validateDocumentWithEntryCheck(doc FindingDocument, requireComplete bool, version string, checkEntry func(FindingSelection) error) error {
 	source := v.source
 	invalid := func(message string) error {
-		return classified(reviewer.InvalidOutput, "extract", message)
+		return classified(reviewer.InvalidOutput, "normalize", message)
 	}
 	if doc.Version != version || doc.SourceSHA256 != sha256Hex(source) {
 		return invalid("finding artifact does not identify this native review")
@@ -773,7 +773,7 @@ func ValidateNormalization(source ProviderSource, raw []byte) ([]SourceFinding, 
 // Live CLI creation and host end-of-turn acceptance use ValidateNormalization.
 func ValidateNormalizationForInstruction(source ProviderSource, raw []byte, instructionVersion string) ([]SourceFinding, error) {
 	if instructionVersion != NormalizationInstructionVersion {
-		return nil, classified(reviewer.InvalidOutput, "extract", "extraction instruction version is unsupported")
+		return nil, classified(reviewer.InvalidOutput, "normalize", "Normalize instruction version is unsupported")
 	}
 	return ValidateNormalization(source, raw)
 }
@@ -803,7 +803,7 @@ func validateNormalizationVersion(source ProviderSource, raw []byte, version str
 // including context selections, under the current instruction contract.
 func ValidateNormalizationDocumentForInstruction(source ProviderSource, raw []byte, instructionVersion string) (FindingDocument, error) {
 	if instructionVersion != NormalizationInstructionVersion {
-		return FindingDocument{}, classified(reviewer.InvalidOutput, "extract", "extraction instruction version is unsupported")
+		return FindingDocument{}, classified(reviewer.InvalidOutput, "normalize", "Normalize instruction version is unsupported")
 	}
 	return validateNormalizationDocument(source, raw, NormalizationSchemaVersion)
 }
@@ -840,7 +840,7 @@ func decodeNormalizationDocument(source ProviderSource, raw []byte) (FindingDocu
 		return FindingDocument{}, err
 	}
 	if reviewer.ContainsCredential(raw) || credentialInModelJSON(raw) {
-		return FindingDocument{}, classified(reviewer.CredentialDetected, "extract", "extraction result withheld for credential safety")
+		return FindingDocument{}, classified(reviewer.CredentialDetected, "normalize", "Normalize result withheld for credential safety")
 	}
 	var doc FindingDocument
 	if err := strictFindingJSON(raw, &doc); err != nil {

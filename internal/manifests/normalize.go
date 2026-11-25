@@ -105,7 +105,7 @@ func DecodeNormalizationAttempt(data []byte) (NormalizationAttempt, error) {
 	if err := DecodeJSON(data, &m); err != nil {
 		return NormalizationAttempt{}, err
 	}
-	if err := validateNormalizationAttempt(m); err != nil {
+	if err := validateNormalizationAttempt(m, false); err != nil {
 		return NormalizationAttempt{}, err
 	}
 	return m, nil
@@ -119,7 +119,7 @@ func ValidReviewerKey(provider, reviewerID string) bool {
 	return reviewerID == "" || reviewsettings.ValidInstanceID(reviewerID)
 }
 
-func validateNormalizationAttempt(m NormalizationAttempt) error {
+func validateNormalizationAttempt(m NormalizationAttempt, result bool) error {
 	if m.SchemaVersion != NormalizationAttemptSchema {
 		return fmt.Errorf("normalization attempt schema is invalid")
 	}
@@ -162,13 +162,17 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 	if (m.RecordedBy == "") != (m.LaunchEvidence == nil) {
 		return fmt.Errorf("normalization launch provenance is incomplete")
 	}
+	launchPath := NormalizationPath(key, norm, NormalizationLaunchEvidenceName)
+	if result {
+		launchPath = NormalizePrefix(key, norm) + "/" + NormalizationLaunchEvidenceName
+	}
 	if m.RecordedBy != "" {
 		if m.RecordedBy != "orchestration" || m.Outcome != "failed" || (m.Classification != string(reviewer.LaunchFailed) && m.Classification != string(reviewer.TimedOut)) ||
 			m.Instruction != nil || m.NormalizationOutput != nil || m.CallLog != nil || m.ExecutionEvidence != nil || m.DiscardedNormalization != nil {
 			return fmt.Errorf("normalization launch provenance is invalid")
 		}
 		if validateLinked(*m.LaunchEvidence) != nil || m.LaunchEvidence.SizeBytes < 1 || m.LaunchEvidence.SizeBytes > artifacts.MaxManifestBytes ||
-			m.LaunchEvidence.Path != NormalizationPath(key, norm, NormalizationLaunchEvidenceName) {
+			m.LaunchEvidence.Path != launchPath {
 			return fmt.Errorf("normalization launch evidence identity is invalid")
 		}
 	}
@@ -181,7 +185,11 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 	if m.CallLog != nil && (m.CallLog.Path != NormalizationCallLogName || m.CallLog.SizeBytes < 1 || !artifacts.ValidSHA256(m.CallLog.SHA256)) {
 		return fmt.Errorf("normalization call log identity is invalid")
 	}
-	if e := m.ExecutionEvidence; e != nil {
+	if e := m.ExecutionEvidence; e != nil && result {
+		if !validResultEvidence(NormalizeResultPath(key, norm), e) {
+			return fmt.Errorf("normalize result evidence identity is invalid")
+		}
+	} else if e != nil {
 		prefix := NormalizationPath(key, norm, "evidence/")
 		step := strings.TrimSuffix(prefix, "/evidence/")
 		parts, err := agentoutput.ValidateReference(step, e.Path, e.SHA256, e.SizeBytes, e.Complete, e.Gap)
@@ -326,7 +334,7 @@ func ValidateFidelityWarnings(doc FidelityWarnings) error {
 			!ValidReviewerKey(w.Provider, w.ReviewerID) || !artifacts.ValidID(w.ProviderAttemptID) {
 			return fmt.Errorf("fidelity warning identity is invalid")
 		}
-		if validateLinked(w.Normalization) != nil || w.Normalization.Path != NormalizationAttemptPath(ReviewerKey(w.Provider, w.ReviewerID), doc.ConsolidationAttemptID) {
+		if validateLinked(w.Normalization) != nil || !IsNormalizeCommit(w.Normalization.Path, ReviewerKey(w.Provider, w.ReviewerID), doc.ConsolidationAttemptID) {
 			return fmt.Errorf("fidelity warning normalization identity is invalid")
 		}
 		if strings.TrimSpace(w.Reason) == "" || !utf8.ValidString(w.Reason) || reviewer.ContainsCredential([]byte(w.Reason)) {

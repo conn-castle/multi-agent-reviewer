@@ -165,6 +165,12 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 									stored++
 								}
 							}
+							if tc.name == "normalize" {
+								if stored != 0 {
+									t.Fatalf("uncommitted Consolidate wrote %d timing objects", stored)
+								}
+								return
+							}
 							if fallback {
 								if stored != 0 {
 									t.Fatalf("completion objects=%d", stored)

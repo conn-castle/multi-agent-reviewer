@@ -254,10 +254,7 @@ func (s *S3) ReadExact(ctx context.Context, bucket, key string, maxBytes int64, 
 		}
 		size = maxBytes + 1 - limit.N
 		return nil
-	}, func(err error) bool {
-		d, ok := ServiceDetails(err)
-		return ok && d.Operation == "ReadObject" && transientStorageFailure(err)
-	})
+	}, retryReadObject)
 	if err != nil {
 		if ctx.Err() != nil {
 			return 0, "", contextFailure(ctx, "GetObject", key, err)
@@ -268,6 +265,11 @@ func (s *S3) ReadExact(ctx context.Context, bucket, key string, maxBytes int64, 
 		return 0, "", failure.Wrap(fmt.Sprintf("S3 object %s exceeded the download limit", key), ErrSizeLimit)
 	}
 	return size, hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func retryReadObject(err error) bool {
+	d, ok := ServiceDetails(err)
+	return ok && d.Operation == "ReadObject" && transientStorageFailure(err)
 }
 
 // Keep read failures observable even when the consumer stopped on the error.
@@ -342,4 +344,48 @@ func isPreconditionFailure(err error) bool {
 func HashBytes(body []byte) (int64, string) {
 	sum := sha256.Sum256(body)
 	return int64(len(body)), hex.EncodeToString(sum[:])
+}
+
+// ReadObjectPrefix lets a parser stop before the rest of an immutable object.
+// The full-object checksum furnished by S3 identifies the commit without
+// reading through its payload. Full readers verify the actual bytes.
+// The parser may run again after a body read failure and must replace its state.
+func (s *S3) ReadObjectPrefix(ctx context.Context, bucket, key string, maxBytes int64, read func(io.Reader) error) (int64, string, error) {
+	if !ValidBucket(bucket) || validObjectKey(key) != nil || maxBytes < 1 || s == nil || s.Client == nil {
+		return 0, "", failure.New("invalid S3 prefix read")
+	}
+	var size int64
+	var sum string
+	err := retried(ctx, "s3_read_prefix", key, func(ctx context.Context) error {
+		ctx, observe := observeS3(ctx)
+		out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(bucket), Key: aws.String(key), ChecksumMode: types.ChecksumModeEnabled,
+		}, observe)
+		if err != nil {
+			return storageFailure(ctx, "GetObject", key, err)
+		}
+		defer out.Body.Close()
+		size = aws.ToInt64(out.ContentLength)
+		if size < 1 || size > maxBytes {
+			return failure.Wrap("S3 result size is invalid", ErrSizeLimit)
+		}
+		digest, err := base64.StdEncoding.DecodeString(aws.ToString(out.ChecksumSHA256))
+		if err != nil || len(digest) != sha256.Size {
+			return failure.Wrap("S3 result checksum is missing or invalid", ErrIntegrity)
+		}
+		sum = hex.EncodeToString(digest)
+		body := &exactBody{Reader: out.Body}
+		err = read(body)
+		if body.err != nil && body.err != io.EOF {
+			return storageFailure(ctx, "ReadObject", key, body.err)
+		}
+		return err
+	}, retryReadObject)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, "", contextFailure(ctx, "GetObject", key, err)
+		}
+		return 0, "", err
+	}
+	return size, sum, nil
 }

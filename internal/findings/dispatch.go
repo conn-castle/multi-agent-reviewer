@@ -21,7 +21,9 @@ import (
 // agentLayerVersion is the only release the offline findings agent may run.
 // AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
 // CI installer, and generated dispatch project must carry this same release.
-const agentLayerVersion = "1.3.0"
+const agentLayerVersion = "1.4.0"
+
+const dispatchRunsDir = ".agent-layer/state/runs"
 
 // dispatchConversation uses Agent Layer's released CLI protocol. Agent Layer,
 // not MAR, owns the vendor session identifier and continuation command.
@@ -165,7 +167,7 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 }
 
 func (d *dispatchConversation) runIDs() (map[string]bool, error) {
-	entries, err := os.ReadDir(filepath.Join(d.spec.Dir, ".agent-layer", "tmp", "runs"))
+	entries, err := os.ReadDir(filepath.Join(d.spec.Dir, dispatchRunsDir))
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -292,7 +294,7 @@ func writeDispatchFile(path string, body []byte, spec reviewer.ProcessSpec) erro
 }
 
 func (d *dispatchConversation) runRelative() string {
-	return filepath.Join(".agent-layer", "tmp", "runs", d.invocation)
+	return filepath.Join(dispatchRunsDir, d.invocation)
 }
 
 // Read the pinned release's complete retained files, not the 64 KB display

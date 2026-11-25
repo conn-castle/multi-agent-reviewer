@@ -40,7 +40,7 @@ func Render(runID, headCommit string, review findings.Review, manifests ...prepa
 // unchanged.
 func RenderAttempt(runID, headCommit string, a findings.Attribution, review findings.Review, manifests ...prepare.Manifest) (ReviewRequest, error) {
 	if findings.ContainsReservedText(review, a) {
-		return ReviewRequest{}, fail("render", "normalized output contains the publication marker sentinel")
+		return ReviewRequest{}, fail("render", "consolidated output contains the publication marker sentinel")
 	}
 	if !validCommit(headCommit) {
 		return ReviewRequest{}, fail("render", "review commit is invalid")
