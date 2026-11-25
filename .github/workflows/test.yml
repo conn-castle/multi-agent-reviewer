@@ -1,11 +1,11 @@
 name: Tests
 # Branch pushes qualify every PR head. The strict required-check policy merges
 # a PR only when its head contains main, so a pull_request run would repeat the
-# push run on the same tree. The release workflow calls this same workflow for
-# a version tag, so a release is qualified by exactly the jobs that gate main.
+# push run on the same tree. The release workflow calls this workflow when it
+# cannot reuse a successful push run for the tagged tree.
 on:
   push:
-    branches: ["**"]
+    branches-ignore: [main]
   workflow_call:
 permissions:
   contents: read
@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/') }}
 # Local qualification runs as parallel parts of `node scripts/qualify.mjs local`
 # (see `parts` there). Branches run the parts their changes can affect (see
-# `scopes` there); main and release tags run every part. local-integration
+# `scopes` there); release tags run every part. local-integration
 # proves the planned parts covered it exactly.
 jobs:
   native-cloudstage:
@@ -576,8 +576,8 @@ jobs:
       - *retain-service-logs
       - *retain-part
 
-  # Plans the parts this push must run. Branches compare with their merge base
-  # on main; main itself runs every part.
+  # Plans the parts this run needs. Branches compare with their merge base on
+  # main, and release tags run every part.
   changes:
     runs-on: ubuntu-latest
     outputs:

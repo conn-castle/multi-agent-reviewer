@@ -1,6 +1,6 @@
 # Bundled CLI upgrade gate
 
-Every PR, branch push and release checks the Dockerfile and `internal/install/native-tools.json` pins for Codex, Claude, Antigravity,
+Every PR, push to a branch other than `main`, and release checks the Dockerfile and `internal/install/native-tools.json` pins for Codex, Claude, Antigravity,
 Grok, Muse, Agent Layer and GitHub CLI against their official current release feeds.
 Already-current pins pass without an artificial bump. A failed lookup fails the
 gate, rather than treating an unknown version as current. Antigravity's build ID
@@ -40,25 +40,27 @@ ruleset when changing required jobs. New PR CI jobs must also be added to the re
 GitHub does not automatically require newly added jobs. The workflow itself does
 not change repository protection settings.
 
-Only `pull_request` runs earn the required `CLI upgrades` context. Branch pushes
-on every branch use `CLI upgrades (push)`, which is branch qualification, not a
+Only `pull_request` runs earn the required `CLI upgrades` context. Pushes to
+branches other than `main` use `CLI upgrades (push)`, which is branch qualification, not a
 PR CI job. It is intentionally not required and must not be added to the ruleset:
 requiring it would nullify the human PR exception. It cannot satisfy the required
 PR context. Branch pushes still cannot use a waiver and fail for stale or
 unverified CLIs. Those failures remain visible even when the required PR checks pass.
-The Tests workflow runs only on branch pushes, so a PR's required `local-integration`
-context comes from the push run of its head.
+A PR's required `local-integration` context comes from the Tests run for the
+push of its head. Pushes to `main` trigger neither Tests nor CLI upgrades.
 A branch push alone cannot earn all required checks before a direct `main`
 update. PR freshness evaluates the merge ref; its success does not certify a
 different head tree. Direct updates must still satisfy the strict checks and
 fast-forward protection.
 
-Checks run before publishing any
-release image. No installer or upstream executable runs during freshness checks.
-The release workflow also calls the required checks' workflow itself, which
-runs `node scripts/qualify.mjs local` as parallel parts without skipping any
-part, and retains its reports and logs as the `qualification-*` and
-`local-qualification` workflow artifacts.
+Checks run before publishing any release image. No installer or upstream
+executable runs during freshness checks. The release reuses a Tests push run only
+if it passed every qualification part and the combined coverage check in one
+attempt for the same Git tree. Validation records reuse in the job summary and
+a receipt artifact. On the reuse path, the publishing job rechecks the live RDS
+CA bundle before authenticating to AWS. If the lookup cannot prove full
+qualification or the receipt cannot be uploaded, the release calls Tests to run
+every part.
 
 Pins and checksums remain explicit in `docker/Dockerfile` and `internal/install/native-tools.json`; runtime auto-updates
 stay disabled. Verify vendor-published integrity where available (Codex npm

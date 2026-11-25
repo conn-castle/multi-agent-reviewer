@@ -9,16 +9,19 @@ concurrency:
   group: release-public
   cancel-in-progress: false
 jobs:
-  # Fast gates that need no build: the tag is a version, and the bundled CLIs
-  # are current or the merged PR carries the human exception.
+  # Validate the version and CLI freshness before looking for reusable tests.
   validate:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
+      actions: read
+    outputs:
+      reused-run-id: ${{ steps.qualification-receipt.outcome == 'success' && steps.qualification-lookup.outputs.run-id || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -36,17 +39,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/check-cli-upgrades.mjs
-  # The qualification that gates main, called rather than repeated here, so a
-  # directly pushed tag cannot publish without it and both stay the same jobs.
-  # A tag runs every part; see the plan step in test.yml.
+      - name: Look for full passing qualification for the tagged tree
+        id: qualification-lookup
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout -k 5s 60s node scripts/find-release-qualification.mjs
+      - name: Retain reused qualification evidence
+        id: qualification-receipt
+        if: steps.qualification-lookup.outcome == 'success' && steps.qualification-lookup.outputs.run-id != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qualification-reuse-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qualification-reuse.json
+          if-no-files-found: error
+      - name: Record reused qualification
+        if: steps.qualification-receipt.outcome == 'success'
+        env:
+          REUSED_RUN_ID: ${{ steps.qualification-lookup.outputs.run-id }}
+          REUSED_RUN_URL: ${{ steps.qualification-lookup.outputs.run-url }}
+        run: |
+          printf 'Reused [Tests run %s](%s).\n' "$REUSED_RUN_ID" "$REUSED_RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Reused Tests run %s (%s).\n' "$REUSED_RUN_ID" "$REUSED_RUN_URL"
+  # The reusable workflow runs every part for a tag.
   qualify:
     needs: validate
+    if: needs.validate.outputs.reused-run-id == ''
     uses: ./.github/workflows/test.yml
     permissions:
       contents: read
       actions: read
   publish:
     needs: [validate, qualify]
+    if: >-
+      ${{ !cancelled() && needs.validate.result == 'success' &&
+          (needs.qualify.result == 'success' ||
+           (needs.qualify.result == 'skipped' && needs.validate.outputs.reused-run-id != '')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -61,6 +90,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      # Keep this check on publishing retries that reuse successful validation.
+      - name: Recheck the live RDS CA bundle before publishing with reused qualification
+        if: needs.validate.outputs.reused-run-id != ''
+        run: timeout -k 5s 45s node scripts/check-rds-ca.mjs
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
@@ -96,6 +129,7 @@ jobs:
             .agent-layer/tmp/release-images/publisher-inventory/*.txt
   package:
     needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     environment: release-package-reader
     permissions:
@@ -178,6 +212,7 @@ jobs:
             .agent-layer/tmp/browser-release/worker .agent-layer/tmp/browser-release/manifest.json
   publish-artifacts:
     needs: package
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

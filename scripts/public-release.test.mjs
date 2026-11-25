@@ -2,15 +2,133 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { targets, parseImages, validPublicAlias } from './package-release.mjs';
+import { main as lookupQualification } from './find-release-qualification.mjs';
 import { validatePublisher, refuseTagConflict, validatePublished, candidateTag, checkBaseInstructions } from './publish-public-release.mjs';
 const digest = 'sha256:' + 'a'.repeat(64);
 const hash = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const source = fs.readFileSync('docker/Dockerfile', 'utf8');
 const revision = 'c'.repeat(40), release = 'v1.2.3';
 fs.mkdirSync('.agent-layer/tmp', { recursive: true });
+
+const qualificationJobs = ['changes', 'native-cloudstage', 'native-reviewer', 'lifecycle-normalize',
+  'go', 'website', 'scripts', 'browser', 'local-integration'];
+
+function qualificationLookupFixture(t) {
+  const directory = fs.mkdtempSync('.agent-layer/tmp/release-qualification-test-');
+  t.after(() => fs.rmSync(directory, { recursive: true }));
+  const env = {
+    GH_TOKEN: 'test-token',
+    GITHUB_REPOSITORY: 'owner/repo',
+    GITHUB_API_URL: 'https://api.github.com',
+    GITHUB_SERVER_URL: 'https://github.com',
+    GITHUB_OUTPUT: path.join(directory, 'output'),
+    RUNNER_TEMP: directory,
+  };
+  const receipt = path.join(directory, 'qualification-reuse.json');
+  const lines = [];
+  const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
+  const head = 'b'.repeat(40);
+  const releaseSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.notEqual(head, releaseSha);
+  const run = {
+    id: 401, run_attempt: 2, head_branch: 'feature/nested', event: 'push', status: 'completed', conclusion: 'success',
+    head_sha: head, head_commit: { id: head, tree_id: tree },
+  };
+  const jobs = (source = run) => qualificationJobs.map((name, i) => ({
+    id: 501 + i, run_id: source.id, run_attempt: source.run_attempt, head_sha: source.head_sha,
+    name, status: 'completed', conclusion: 'success',
+  }));
+  return { env, lines, run, receipt, jobs, releaseSha, tree,
+    lookup: fetchImpl => lookupQualification({ env, fetchImpl, log: line => lines.push(line) }) };
+}
+
+test('release lookup skips a matching scoped push and reuses a later full attempt for the same tree', async t => {
+  const f = qualificationLookupFixture(t);
+  const scoped = { ...f.run, id: 406, run_attempt: 1 };
+  const pages = [];
+  const checkedAttempts = [];
+  await f.lookup(async (url, request) => {
+    assert.equal(url.origin, 'https://api.github.com');
+    assert.equal(request.headers.Authorization, 'Bearer test-token');
+    if (url.pathname.endsWith('/jobs')) {
+      assert.equal(url.search, '?per_page=100');
+      checkedAttempts.push(url.pathname);
+      const jobs = url.pathname.includes('/406/') ? f.jobs(scoped).map(job =>
+        job.name === 'browser' ? { ...job, conclusion: 'skipped' } : job) : f.jobs();
+      return Response.json({ total_count: jobs.length, jobs });
+    }
+    assert.equal(url.pathname, '/repos/owner/repo/actions/workflows/test.yml/runs');
+    const page = Number(url.searchParams.get('page'));
+    assert.deepEqual(Object.fromEntries(url.searchParams), { event: 'push', status: 'success', per_page: '100', page: String(page) });
+    pages.push(page);
+    if (page === 1) {
+      return Response.json({ workflow_runs: [
+        { ...f.run, id: 402, head_commit: { ...f.run.head_commit, tree_id: 'd'.repeat(40) } },
+        { ...f.run, id: 403, event: 'pull_request' },
+        { ...f.run, id: 404, conclusion: 'failure' },
+        { ...f.run, id: 405, status: 'in_progress' },
+        scoped,
+      ] }, { headers: { Link: '<https://api.github.com/runs?page=2>; rel="next"' } });
+    }
+    assert.equal(page, 2);
+    return Response.json({ workflow_runs: [f.run] });
+  });
+  assert.deepEqual(pages, [1, 2]);
+  assert.deepEqual(checkedAttempts, [
+    '/repos/owner/repo/actions/runs/406/attempts/1/jobs',
+    '/repos/owner/repo/actions/runs/401/attempts/2/jobs',
+  ]);
+  const url = 'https://github.com/owner/repo/actions/runs/401';
+  assert.equal(fs.readFileSync(f.env.GITHUB_OUTPUT, 'utf8'), `run-id=401\nrun-url=${url}\n`);
+  const receipt = JSON.parse(fs.readFileSync(f.receipt, 'utf8'));
+  assert.deepEqual(receipt.source, { run_id: 401, run_attempt: 2, run_url: url, head_sha: f.run.head_sha });
+  assert.equal(receipt.release_sha, f.releaseSha);
+  assert.equal(receipt.tree_sha, f.tree);
+  assert.deepEqual(receipt.jobs, f.jobs().map(({ id, name, conclusion }) => ({ id, name, conclusion })));
+});
+
+test('release lookup requires all parts and the coverage proof to pass in the matching attempt', async t => {
+  const f = qualificationLookupFixture(t);
+  const jobs = f.jobs();
+  for (const evidence of [
+    jobs.map(job => ['changes', 'local-integration'].includes(job.name) ? job : { ...job, conclusion: 'skipped' }),
+    jobs.filter(job => job.name !== 'local-integration'),
+    jobs.map(job => job.name === 'go' ? { ...job, run_attempt: 1 } : job),
+    jobs.map(job => job.name === 'go' ? { ...job, head_sha: f.releaseSha } : job),
+    jobs.map(job => job.name === 'go' ? { ...job, status: 'in_progress' } : job),
+    [...jobs, jobs[0]],
+  ]) {
+    await f.lookup(url => url.pathname.endsWith('/jobs')
+      ? Response.json({ total_count: evidence.length, jobs: evidence })
+      : Response.json({ workflow_runs: [f.run] }));
+    assert.equal(fs.existsSync(f.env.GITHUB_OUTPUT), false);
+    assert.equal(fs.existsSync(f.receipt), false);
+  }
+  assert.match(f.lines.join('\n'), /No fully qualified Tests push run matched tree .* Running full qualification/);
+});
+
+test('release lookup leaves reuse unset for no match or lookup errors', async t => {
+  const f = qualificationLookupFixture(t);
+  await f.lookup(() => Response.json({ workflow_runs: [
+    { ...f.run, head_commit: { id: f.run.head_sha } },
+    { ...f.run, head_commit: { ...f.run.head_commit, id: 'c'.repeat(40) } },
+  ] }));
+  await assert.rejects(f.lookup(() => new Response(null, { status: 403 })), /HTTP 403/);
+  await assert.rejects(f.lookup(() => Response.json({ message: 'unexpected structure' })), /Missing Tests runs/);
+  for (const response of [
+    () => new Response(null, { status: 503 }),
+    () => Response.json({ total_count: f.jobs().length + 1, jobs: f.jobs() }),
+  ]) {
+    await assert.rejects(f.lookup(url => url.pathname.endsWith('/jobs')
+      ? response() : Response.json({ workflow_runs: [f.run] })), /Tests jobs.*HTTP 503|Incomplete Tests job list/);
+  }
+  assert.equal(fs.existsSync(f.env.GITHUB_OUTPUT), false);
+  assert.equal(fs.existsSync(f.receipt), false);
+});
+
 test('canonical aliases use AWS RegistryAlias grammar across publisher and packaging', () => {
   for (const alias of ['ab', 'verifiedalias', 'conn-castle', 'conn.castle', 'conn_castle', 'a'.repeat(50), 'ab-1.c_d']) {
     assert.ok(validPublicAlias(alias));

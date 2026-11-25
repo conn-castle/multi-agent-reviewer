@@ -690,6 +690,57 @@ test("real bounded AWS CLI adapter carries owner/condition/checksum and profile 
     else process.env.ARTIFACT_TEST_CALLS = oldFile;
   }
 });
+test("release publication requires fresh validation and a passing qualification or a verified reuse", () => {
+  const yaml = createRequire(new URL("../infrastructure/package.json", import.meta.url))("js-yaml");
+  const workflow = yaml.load(fs.readFileSync(".github/workflows/release.yml", "utf8"));
+  const { validate, qualify, publish, package: packageJob, "publish-artifacts": artifacts } = workflow.jobs;
+  assert.deepEqual(workflow.on, { push: { tags: ["v*"] } });
+  assert.equal(validate.permissions.actions, "read");
+  const freshness = validate.steps.findIndex(step => step.run === "node scripts/check-cli-upgrades.mjs");
+  const lookup = validate.steps.findIndex(step => step.id === "qualification-lookup");
+  const receipt = validate.steps.findIndex(step => step.id === "qualification-receipt");
+  const summary = validate.steps.findIndex(step => step.run?.includes("GITHUB_STEP_SUMMARY"));
+  assert.ok(freshness >= 0 && freshness < lookup && lookup < receipt && receipt < summary);
+  assert.equal(validate.steps[freshness].if, undefined);
+  assert.equal(validate.steps[lookup]["continue-on-error"], true);
+  assert.match(validate.steps[lookup].run, /node scripts\/find-release-qualification\.mjs$/);
+  const matchingRun = "steps.qualification-lookup.outcome == 'success' && steps.qualification-lookup.outputs.run-id != ''";
+  assert.equal(validate.steps[receipt].if, matchingRun);
+  assert.equal(validate.steps[receipt]["continue-on-error"], true);
+  assert.match(validate.steps[receipt].uses, /^actions\/upload-artifact@/);
+  assert.deepEqual(validate.steps[receipt].with, {
+    name: "qualification-reuse-${{ github.run_attempt }}",
+    path: "${{ runner.temp }}/qualification-reuse.json",
+    "if-no-files-found": "error",
+  });
+  assert.equal(validate.steps[summary].if, "steps.qualification-receipt.outcome == 'success'");
+  assert.equal(validate.steps[summary].env.REUSED_RUN_ID, "${{ steps.qualification-lookup.outputs.run-id }}");
+  assert.equal(validate.steps[summary].env.REUSED_RUN_URL, "${{ steps.qualification-lookup.outputs.run-url }}");
+  assert.equal(validate.outputs["reused-run-id"],
+    "${{ steps.qualification-receipt.outcome == 'success' && steps.qualification-lookup.outputs.run-id || '' }}");
+  assert.equal(qualify.needs, "validate");
+  assert.equal(qualify.uses, "./.github/workflows/test.yml");
+  assert.ok("workflow_call" in yaml.load(fs.readFileSync(".github/workflows/test.yml", "utf8")).on);
+  assert.equal(qualify.if, "needs.validate.outputs.reused-run-id == ''");
+  assert.deepEqual(publish.needs, ["validate", "qualify"]);
+  assert.equal(publish.if.replace(/\s+/g, " "),
+    "${{ !cancelled() && needs.validate.result == 'success' && " +
+    "(needs.qualify.result == 'success' || (needs.qualify.result == 'skipped' && needs.validate.outputs.reused-run-id != '')) }}");
+  const rds = publish.steps.findIndex(step => step.run?.includes("node scripts/check-rds-ca.mjs"));
+  const aws = publish.steps.findIndex(step => step.uses?.startsWith("aws-actions/configure-aws-credentials@"));
+  assert.ok(rds >= 0 && rds < aws);
+  assert.equal(publish.steps[rds].if, "needs.validate.outputs.reused-run-id != ''");
+  assert.equal(publish.steps[rds].run, "timeout -k 5s 45s node scripts/check-rds-ca.mjs");
+  assert.equal(publish.steps[rds]["continue-on-error"], undefined);
+  assert.equal(packageJob.needs, "publish");
+  assert.equal(packageJob.if, "${{ !cancelled() && needs.publish.result == 'success' }}");
+  assert.equal(artifacts.needs, "package");
+  assert.equal(artifacts.if, "${{ !cancelled() && needs.package.result == 'success' }}");
+  for (const [name, job] of Object.entries(workflow.jobs))
+    for (const step of job.steps ?? [])
+      assert.doesNotMatch(step.run ?? "", /scripts\/qualify(-images)?\.mjs/, name + " must not run qualification itself");
+});
+
 test("workflow isolates the environment reader session and preserves immutable artifact lineage", () => {
   const require = createRequire(
     new URL("../infrastructure/package.json", import.meta.url),
@@ -703,15 +754,6 @@ test("workflow isolates the environment reader session and preserves immutable a
     "package",
     "publish-artifacts",
   ]);
-  // A release is qualified by calling the workflow that gates main, never by
-  // a second copy of its commands, and nothing publishes before it passes.
-  assert.equal(w.jobs.qualify.uses, "./.github/workflows/test.yml");
-  assert.deepEqual(w.jobs.publish.needs, ["validate", "qualify"]);
-  assert.ok("workflow_call" in yaml.load(fs.readFileSync(".github/workflows/test.yml", "utf8")).on);
-  for (const [name, job] of Object.entries(w.jobs))
-    for (const step of job.steps ?? [])
-      assert.doesNotMatch(step.run ?? "", /scripts\/qualify(-images)?\.mjs/, name + " must not run qualification itself");
-  assert.equal(w.jobs.qualify.needs, "validate");
   assert.equal(w.jobs.package.permissions["id-token"], "write");
   assert.equal(w.jobs.package.environment, "release-package-reader");
   // Only the two publisher jobs can mint a tag-form subject. Environment jobs

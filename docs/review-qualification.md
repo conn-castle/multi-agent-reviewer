@@ -176,14 +176,14 @@ diagnostics, qualification, CLI-freshness and release-packaging tests
 The release-packaging tests include a real packaging run (CDK synthesis and
 internal browser worker compilation), so run `npm ci --prefix infrastructure` first; the test
 fails with that instruction when the dependencies are missing.
-The Tests workflow runs once for each pushed branch head; a PR's required checks
-come from the push run of its head, because the strict ruleset merges only heads
-that contain `main`. It runs the same qualification as parallel
+The Tests workflow runs on pushes to branches other than `main`. A PR's required
+Tests checks come from the push run of its head because the strict ruleset merges
+only heads that contain `main`. It runs the same qualification as parallel
 parts on separate runners: `node scripts/qualify.mjs local --part <name>`, where
 the `parts` table in `scripts/qualify.mjs` assigns every local step and Go
 package to exactly one part (Go packages not named by a part run in `go`).
-Its `changes` job runs `node scripts/qualify.mjs plan`. On `main` that selects
-every part. Elsewhere `plan --base origin/main` selects the parts whose inputs
+On branch pushes its `changes` job runs `node scripts/qualify.mjs plan --base origin/main`
+to select the parts whose inputs
 differ from the branch's merge base with `main`, using the `scopes` table:
 documentation and agent configuration select no part, `website/` and
 `amplify.yml` select `website` and `browser`, `browser-tests/` selects
@@ -197,10 +197,10 @@ job fails unless the plan and every planned part job succeeded, unplanned jobs
 were skipped, and `node scripts/qualify.mjs combine --base <merge base>`
 recomputes the plan and proves the reports qualified this candidate, ran exactly
 the planned parts and, when Go parts ran, every Go package exactly once. Plain
-`local`, `main` and a release tag still run every part: the release workflow calls
-this same workflow for the tag, so a release is qualified by these jobs, not by
-a second copy of them. Each
-job installs what its part needs (the checksum-pinned Agent Layer CLI for Go
+`local` runs every part. A release reuses a passing same-tree Tests push run only
+if every part and the combined check succeeded in one attempt. Otherwise the
+release calls Tests to run every part for the tag. Each job installs what its part
+needs (the checksum-pinned Agent Layer CLI for Go
 tests, infrastructure dependencies for packaging); the `scripts` job also lints
 the workflows with checksum-pinned actionlint v1.7.12. The `native-cloudstage`
 and `native-reviewer` jobs build the five images (`trusted` plus four provider

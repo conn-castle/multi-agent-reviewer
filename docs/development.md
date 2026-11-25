@@ -287,14 +287,23 @@ serializes publication, but GitHub retains only one pending run: another tag can
 cancel an older pending tag even with `cancel-in-progress: false`.
 
 The release workflow runs when an authorized version tag is pushed. Its validation
-job has no OIDC permission and runs
-the [CLI freshness gate](cli-upgrades.md). Its qualification job calls
-`.github/workflows/test.yml`, the workflow that gates `main`, so a release runs
-the same parallel part jobs and the same `local-integration` proof rather than a
-second copy of them. A tag runs every part; none is skipped as unaffected. The
-reports and logs are retained as that workflow's `qualification-*` and
-`local-qualification` artifacts on the release run. A separate image publishing
-job depends on validation and qualification and receives
+job has no OIDC permission and runs the [CLI freshness gate](cli-upgrades.md).
+It looks for a successful Tests push run with the tagged commit's Git tree.
+Reuse requires every qualification part and the combined `local-integration`
+coverage check to have passed in the same attempt. Before permitting reuse,
+validation links the source run in the job summary and uploads
+`qualification-reuse-<run_attempt>` with the source run ID,
+URL, attempt, tree, and passing job records. Retain the receipt with the release
+provenance before Actions retention expires. Detailed reports and logs remain
+on the source run subject to its retention.
+
+When reuse evidence is unavailable, the release calls
+`.github/workflows/test.yml` to run every part and retains the `qualification-*`
+and `local-qualification` artifacts on the release run. A separate image
+publishing job requires successful validation and either passing or reused
+qualification. With reused qualification it rechecks the live RDS CA bundle
+before authenticating to AWS, including on retries of the publishing job.
+It receives
 `id-token: write`; it runs no npm installs, Playwright or qualification commands.
 Its dependency-free publisher builds and publishes the nine digest-pinned ECR
 Public images using vendor AWS OIDC. A third job without OIDC permission consumes

@@ -606,8 +606,7 @@ CMD ["/unused"]
     for(const run of f.runs) assert.equal(docker(['image','ls','--quiet','--filter','label='+ownerLabel+'='+run.report.owner]),'','fixture images must not accumulate');
   });
 
-// The same workflow gates branches, main and release tags. Only a branch other
-// than main may be narrowed to the parts its changes can affect.
+// Branch pushes use the scoped plan. Release tags use the full plan.
 test('the plan step runs every part for main, release tags and unknown refs and narrows only other branches',()=>{
   const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
   const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
@@ -722,8 +721,18 @@ test('hosted local-integration requires the plan and every planned qualification
   const combine=required.steps.find(step=>step.run?.includes('node scripts/qualify.mjs combine'));
   assert.equal(combine.env.BASE,'${{ needs.changes.outputs.base }}','combine recomputes the plan from the same base');
   assert.ok(required.steps.find(step=>step.uses?.startsWith('actions/checkout@')).with['fetch-depth']===0);
-  assert.deepEqual(Object.keys(workflow.on),['push','workflow_call'],'one run per pushed head, and the release workflow calls it for a tag');
-  assert.deepEqual(workflow.on.push,{branches:['**']},'a tag push starts only the release workflow');
+  assert.deepEqual(Object.keys(workflow.on),['push','workflow_call']);
+  assert.deepEqual(workflow.on.push,{'branches-ignore':['main']},'branch pushes except main start Tests');
+});
+
+test('CLI freshness keeps the required PR context and runs on branch pushes except main',()=>{
+  const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
+  const workflow=yaml.load(readFileSync(join(root,'.github/workflows/cli-upgrades.yml'),'utf8'));
+  assert.deepEqual(workflow.on,{
+    pull_request:{types:['opened','synchronize','reopened','labeled','unlabeled']},
+    push:{'branches-ignore':['main']},
+  });
+  assert.equal(workflow.jobs['cli-upgrades'].name,"${{ github.event_name == 'pull_request' && 'CLI upgrades' || 'CLI upgrades (push)' }}");
 });
 
 // Runs the real gate step with the needs context GitHub would supply.

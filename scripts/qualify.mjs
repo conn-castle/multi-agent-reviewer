@@ -64,7 +64,7 @@ const parts={
   'scripts':{steps:['diagnostics']},
   'browser':{steps:['services','management-browser']},
 };
-// Branch CI runs only the parts a change can affect; main and releases run
+// Branch CI runs only the parts a change can affect. An unscoped plan selects
 // every part. A changed path selects the parts of the first scope naming it,
 // and a path no scope names selects every part. Go discovers packages and
 // embedded files anywhere, so a Go file or module file, or any path in or below
