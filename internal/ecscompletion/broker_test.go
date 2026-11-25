@@ -447,7 +447,7 @@ func TestStoppedObserverLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 			detail["clusterArn"] = "wrong"
 			untrusted, _ := json.Marshal(event)
 			if err := b.ObserveStopped(ctx, untrusted); err == nil || err.Error() != "ECS stop event outside trusted namespace" || len(store.objects) != 0 || logs.Len() != 0 {
-				t.Fatalf("untrusted receipt: err=%v logs=%s", err, logs.String())
+				t.Fatalf("untrusted stop event: err=%v logs=%s", err, logs.String())
 			}
 			detail["clusterArn"] = cluster
 			raw, err := json.Marshal(event)

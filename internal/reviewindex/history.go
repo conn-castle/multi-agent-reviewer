@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -63,7 +64,7 @@ func stateSlot(e recorder.ExecutionHistoryEvent, x *execution) (slot, string, cl
 			return slot{"admission.json", 0}, "admission", cloudstage.ProviderWork{}
 		}
 	case "Prepare", "PrepareCapacityFallback":
-		return slot{"preparation", 0}, "preparation", cloudstage.ProviderWork{}
+		return slot{"prepare", 0}, "prepare", cloudstage.ProviderWork{}
 	}
 	var kind, provider string
 	ordinal := 0
@@ -73,26 +74,34 @@ func stateSlot(e recorder.ExecutionHistoryEvent, x *execution) (slot, string, cl
 			return slot{}, "", cloudstage.ProviderWork{}
 		}
 	} else if match := stageState.FindStringSubmatch(state); match != nil && (match[1] == "" || match[1] == match[3]) {
-		kind = strings.ToLower(match[3])
+		// Deployed state names retain the original names to identify launches.
+		switch match[3] {
+		case "Extract":
+			kind = "normalize"
+		case "Normalize":
+			kind = "consolidate"
+		case "Finalize":
+			kind = "publish"
+		}
 		if match[4] != "" {
 			ordinal = int(match[4][0] - '1')
 		}
 	}
-	if kind == "finalize" {
-		return slot{"finalization", ordinal}, "finalization", cloudstage.ProviderWork{}
+	if kind == "publish" {
+		return slot{"publish", ordinal}, kind, cloudstage.ProviderWork{}
 	}
 	if kind == "" || x.input == nil {
 		return slot{}, kind, cloudstage.ProviderWork{}
 	}
-	if kind == "normalize" {
-		return slot{strings.TrimSuffix(manifests.ConsolidationAttemptPath(x.input.ConsolidationAttemptID), "/manifest.json"), ordinal}, kind, cloudstage.ProviderWork{}
+	if kind == "consolidate" {
+		return slot{path.Dir(manifests.ConsolidateResultPath(x.input.ConsolidationAttemptID)), ordinal}, kind, cloudstage.ProviderWork{}
 	}
 	for _, work := range x.input.Providers {
 		if e.Reviewer != work.ReviewerKey() {
 			continue
 		}
-		if kind == "extract" {
-			return slot{strings.TrimSuffix(manifests.NormalizationAttemptPath(work.ReviewerKey(), x.input.ConsolidationAttemptID), "/manifest.json"), ordinal}, kind, work
+		if kind == "normalize" {
+			return slot{path.Dir(manifests.NormalizeResultPath(work.ReviewerKey(), x.input.ConsolidationAttemptID)), ordinal}, kind, work
 		}
 		if work.Provider == provider && !work.ReuseNative {
 			return slot{strings.TrimSuffix(manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID), "/manifest.json"), ordinal}, kind, work

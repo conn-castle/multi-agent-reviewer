@@ -36,7 +36,7 @@ func (p *projection) projectPublish(keys []string, slots map[int64]map[slot][]*l
 	for generation, groups := range slots {
 		for _, group := range groups {
 			for _, l := range group {
-				if l.kind != "finalization" {
+				if l.kind != "publish" {
 					continue
 				}
 				id := publishAttempt{generation, l.redrive}

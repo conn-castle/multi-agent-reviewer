@@ -996,7 +996,7 @@ export class ReviewerStack extends cdk.Stack {
       "ECSCompletion",
       "ecs-completion",
     );
-    const stoppedWriter = completionFunction(
+    const stoppedObserver = completionFunction(
       "ECSStoppedEvidence",
       "ecs-stopped",
     );
@@ -1451,7 +1451,7 @@ export class ReviewerStack extends cdk.Stack {
         arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
       }),
     );
-    for (const fn of [completionBroker, stoppedWriter])
+    for (const fn of [completionBroker, stoppedObserver])
       fn.addEnvironment(
         "MAR_COMPLETION_EXECUTIONS",
         this.toJsonString(completionPrefixes),
@@ -1504,7 +1504,7 @@ export class ReviewerStack extends cdk.Stack {
             },
           },
           targets: [
-            new targets.LambdaFunction(stoppedWriter, {
+            new targets.LambdaFunction(stoppedObserver, {
               retryAttempts: 3,
               maxEventAge: cdk.Duration.hours(24),
             }),
@@ -2658,14 +2658,14 @@ export class ReviewerStack extends cdk.Stack {
           },
         },
         targets: [
-          new targets.LambdaFunction(stoppedWriter, {
+          new targets.LambdaFunction(stoppedObserver, {
             retryAttempts: 3,
             maxEventAge: cdk.Duration.hours(24),
           }),
         ],
       });
       (rule.node.defaultChild as events.CfnRule).addResourceDependency(
-        stoppedWriter.node.defaultChild as lambda.CfnFunction,
+        stoppedObserver.node.defaultChild as lambda.CfnFunction,
       );
       // Provisioning can run during stack creation and update. Its SQL task
       // needs the rule and its invoke permission before the custom resource runs.
@@ -2700,7 +2700,7 @@ export class ReviewerStack extends cdk.Stack {
     const sql = stopOnlyRule("SQL", [lifecycleSQL], [], {
       stack: this.stackId,
     });
-    stoppedWriter.addEnvironment(
+    stoppedObserver.addEnvironment(
       "MAR_STOP_ONLY_TASKS",
       this.toJsonString({
         prefix: familyPrefix,

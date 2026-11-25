@@ -42,6 +42,17 @@ change during a load, and refuses symlinks, including in the path of
 file provenance, reading the record formats of past releases as well as the
 current ones. `mar_index.executions.gate_join` includes the verdict, expected
 and received counts, and ordered branch results when available.
+The index uses `prepare`, `review`, `normalize`, `consolidate`, and
+`publish` in `mar_index.steps.kind`. Admission remains a separate
+`admission` step. Historical paths retain their original names in row
+provenance. When an issue key uses a current step prefix for a historical
+path, the issue includes the original path as `source_key`. Offline
+diagnostics uses the current step names in its stage labels and reports
+the artifact paths as stored.
+
+When a redrive repeats a launch at the same retry ordinal, the index uses
+the committed result's task identity or a verified workflow result binding
+to select the launch. Without a unique binding, the slot is ambiguous.
 
 A fact the loader cannot supply is blank with a reason: the producer's own, or
 `missing_object`, `invalid_record`, `hash_mismatch`, `unknown_version`,
@@ -62,8 +73,9 @@ writes its report and exits 1. An error that is not confined to one run, such
 as permission denied on a file, a lost connection or a cancelled load, stops
 the sweep with exit 1 and no report.
 
-The index is derived data. An unchanged run keeps its existing rows, and the
-loader refuses a concurrent load. The first load creates `mar_index`. When the
+The index is derived data. The loader refreshes a run's rows when its
+evidence or the projection version changes, and refuses a concurrent load.
+The first load creates `mar_index`. When the
 loader reports that an existing `mar_index` is not the version it needs, run
 it with `--rebuild`, which drops `mar_index` and builds it again from the
 mirror. Rebuild never drops anything outside `mar_index`, and refuses when
@@ -1083,7 +1095,7 @@ cancels it have no deadline of their own and are expected to take well under a
 second on local disk. If shutdown overruns the reserve, the existing hard exit
 ends the process. Saving on a signal follows the existing path.
 
-The `ecs-stopped` Lambda writes `task_killed` when an ECS STOPPED event
+The `ecs-stopped` Lambda logs `task_killed` when an ECS STOPPED event
 establishes that the workload started and was stopped externally or ran out of
 memory. It evaluates every accepted delivery. Count kills by distinct
 `task_arn` because a redelivery can write another line for the same task.
@@ -1153,7 +1165,7 @@ Resume uses `ecs-stop-reports/<sha256(task ARN)>.json` with a valid stop code
 as durable stop proof. If the full report is absent or otherwise verifies but
 lacks a valid stop code, Resume can use an existing `ecs-stopped/` receipt
 with `version:"ecs-stopped.v1"` or `schema_version:"ecs-stopped.v2"`. The
-recorder is the sole stop-proof writer for new tasks. History or live ECS
+recorder writes full stop reports for new tasks. History or live ECS
 can still supply independent proof. Resume checks successful workflow
 termination and the active task inventory for every attempt.
 

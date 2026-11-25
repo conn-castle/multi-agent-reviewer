@@ -41,7 +41,7 @@ func TestStatusStartupWritesJSONInEveryMode(t *testing.T) {
 
 // The STOPPED writer refuses to start, as it does for invalid completion
 // definitions, rather than run with routed kills that it cannot log.
-func TestStoppedWriterStartupRejectsInvalidAllowlist(t *testing.T) {
+func TestStoppedObserverStartupRejectsInvalidAllowlist(t *testing.T) {
 	if os.Getenv("MAR_TEST_STOPPED_STARTUP") == "1" {
 		main()
 		return
@@ -65,7 +65,7 @@ func TestStoppedWriterStartupRejectsInvalidAllowlist(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStoppedWriterStartupRejectsInvalidAllowlist$")
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStoppedObserverStartupRejectsInvalidAllowlist$")
 			for _, entry := range os.Environ() {
 				if !strings.HasPrefix(entry, "AWS_") && !strings.HasPrefix(entry, "MAR_") {
 					cmd.Env = append(cmd.Env, entry)

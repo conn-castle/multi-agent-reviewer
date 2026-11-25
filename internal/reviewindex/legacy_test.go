@@ -433,7 +433,7 @@ func TestPreRecorderV1ProjectAttemptsWithoutInput(t *testing.T) {
 	normPath := manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)
 	historicalPut(t, s, i.RunID, normPath, norm)
 
-	// A failed normalization never had findings to record.
+	// A failed Consolidate attempt never had findings to record.
 	f := historicalInput("v1-failed-normalization")
 	fm, fdiff := historicalRun(t, s, f, 1, "", false)
 	froot := historicalPut(t, s, f.RunID, "run-manifest.json", fm)
@@ -459,15 +459,15 @@ func TestPreRecorderV1ProjectAttemptsWithoutInput(t *testing.T) {
 	historicalPut(t, s, d.RunID, manifests.ConsolidationAttemptPath(d.ConsolidationAttemptID), discarded)
 
 	report := runLoad(t, url, s, false)
-	if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.Key == failedPath }) {
-		t.Fatalf("failed normalization was reported: %+v", report.Issues)
+	if slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool { return i.SourceKey == failedPath }) {
+		t.Fatalf("failed Consolidate attempt was reported: %+v", report.Issues)
 	}
 	if !slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool {
-		return i.Key == discardedPath && i.Reason == "not_recorded_in_layout" && i.Detail == "findings were not recorded"
+		return i.SourceKey == discardedPath && i.Reason == "not_recorded_in_layout" && i.Detail == "findings were not recorded"
 	}) {
-		t.Fatalf("discarded normalization output was not reported: %+v", report.Issues)
+		t.Fatalf("discarded Consolidate output was not reported: %+v", report.Issues)
 	}
-	get(t, c, "failed", `SELECT outcome FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, f.RunID)
+	get(t, c, "failed", `SELECT outcome FROM mar_index.steps WHERE run_id=$1 AND kind='consolidate'`, f.RunID)
 	if len(report.Open) != 0 {
 		t.Fatalf("v1 run stayed open: %+v", report.Open)
 	}
@@ -477,8 +477,8 @@ func TestPreRecorderV1ProjectAttemptsWithoutInput(t *testing.T) {
 		FROM mar_index.executions WHERE run_id=$1`, i.RunID)
 	get(t, c, 2, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND launch_ordinal=-1 AND outcome='success'`, i.RunID)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.findings`)
-	if !slices.ContainsFunc(report.Issues, func(i reviewindex.Issue) bool {
-		return i.Key == runKey(i.RunID, normPath) && i.Reason == "not_recorded_in_layout" && i.Detail == "findings were not recorded"
+	if !slices.ContainsFunc(report.Issues, func(issue reviewindex.Issue) bool {
+		return issue.SourceKey == runKey(i.RunID, normPath) && issue.Reason == "not_recorded_in_layout" && issue.Detail == "findings were not recorded"
 	}) {
 		t.Fatalf("missing finding coverage: %+v", report.Issues)
 	}
@@ -675,7 +675,7 @@ func TestPreRecorderVerifiedLaunchAndReceipt(t *testing.T) {
 	get(t, c, true, `SELECT launch_ordinal=-1 AND workflow_error='States.TaskFailed' AND task_arn=$1
 		AND stop_code='EssentialContainerExited' AND task_definition_arn IS NOT NULL AND outcome='failed'
 		AND unavailable->>'stop_reason'='not_recorded_in_layout'
-		FROM mar_index.steps WHERE kind='extract'`, task)
+		FROM mar_index.steps WHERE kind='normalize'`, task)
 }
 
 func TestPreRecorderLaunchDisagreesWithJoin(t *testing.T) {

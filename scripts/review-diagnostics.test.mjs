@@ -252,7 +252,7 @@ test('Publish diagnostics reads the result and keeps historical timing',()=>{
   put(root,old+'/task.json',{version:'task-timing.v1',TaskARN:taskARN});
   report=inspectRun(root);
   assert.deepEqual(report.publish_results,[]);
-  assert.deepEqual(report.stages.map(s=>s.path),[old+'/0001.json']);
+  assert.deepEqual(report.stages.map(s=>[s.path,s.stage]),[[old+'/0001.json','publish']]);
   assert.deepEqual(report.gaps,[{path,reason:'publish result and legacy timing describe the same task'}]);
   put(root,path,{...body,redrive_count:0});
   report=inspectRun(root);
@@ -384,7 +384,7 @@ test('superseded attempt manifest schemas are explicit gaps, never decoded attem
   assert.deepEqual(report.attempts,[]);
 });
 
-test('normalization verifies Agent Layer call captures without inventing a top-level capture',()=>{
+test('Consolidate verifies Agent Layer call captures without inventing a top-level capture',()=>{
   const {root}=fixture();
   const attempt='normalization/ponmlkjihgfedcba', capture=attempt+'/evidence/extract-0-call-01';
   mkdirSync(join(root,capture),{recursive:true});
@@ -411,7 +411,7 @@ test('normalization verifies Agent Layer call captures without inventing a top-l
   assert.ok(!JSON.stringify(report).includes('private native transcript'));
   // Still reject genuine missing references and corrupt retained content.
   manifest([{call_id:'extract-0-call-01'}]);
-  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='normalization call evidence missing'));
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='consolidate call evidence missing'));
   manifest([{call_id:'extract-0-call-01',execution_evidence:{...ref,path:ref.path.replace('index.json','missing.json')}}]);
   assert.ok(inspectRun(root).gaps.some(g=>g.reason==='referenced evidence index missing'));
   manifest([{call_id:'extract-0-call-01',execution_evidence:ref}]);
@@ -429,7 +429,7 @@ test('invalid normalization call-log identity is rejected before parsing its sib
   writeFileSync(join(root,attempt,'native-output'),body);
   writeFileSync(join(root,attempt,'manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v7',call_log:{path:'native-output',size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}}));
   const gaps=inspectRun(root).gaps.filter(g=>g.path===attempt+'/manifest.json');
-  assert.deepEqual(gaps,[{path:attempt+'/manifest.json',reason:'normalization call-log reference invalid'}]);
+  assert.deepEqual(gaps,[{path:attempt+'/manifest.json',reason:'consolidate call-log reference invalid'}]);
 });
 
 test('dispatch-only and group-only partial captures still report a missing terminal index',()=>{
@@ -531,7 +531,7 @@ test('retained reconciliation failures surface correlation and missing completio
   writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',run_id:'ponmlkjihgfedcba',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed',execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:index.length,sha256:createHash('sha256').update(index).digest('hex')}}));
   report=inspectRun(root);
   assert.equal(report.reconciliations.length,1);
-  assert.ok(report.gaps.some(g=>g.reason==='provider attempt run identity invalid'));
+  assert.ok(report.gaps.some(g=>g.reason==='review attempt run identity invalid'));
   assert.ok(report.gaps.some(g=>g.reason==='provider completion missing after reconciliation failure'));
   record.run_id='ponmlkjihgfedcba';
   writeFileSync(join(root,rel),JSON.stringify(record));
@@ -842,15 +842,15 @@ function extractionRun({extraction=true}={}) {
   return {root,dir,manifest,write:()=>put(root,dir+'/manifest.json',manifest)};
 }
 
-test('successful native review requires its verified extraction record',()=>{
+test('successful native review requires its verified Normalize record',()=>{
   const {root,write,manifest}=extractionRun();
   write();
   let report=inspectRun(root);
   assert.deepEqual(report.gaps,[]);
-  const extraction=report.attempts.find(a=>a.stage==='extraction');
-  assert.equal(extraction.reviewer_id,'codex');
-  assert.equal(extraction.attempt,attempt);
-  assert.equal(extraction.normalization_attempt,norm);
+  const normalize=report.attempts.find(a=>a.stage==='normalize');
+  assert.equal(normalize.reviewer_id,'codex');
+  assert.equal(normalize.attempt,attempt);
+  assert.equal(normalize.normalization_attempt,norm);
   assert.ok(report.calls.some(c=>c.operation==='extract'));
   assert.ok(!JSON.stringify(report).includes('PRIVATE'));
   // Corrupt retained output is never accepted as a verified extraction.
@@ -860,25 +860,25 @@ test('successful native review requires its verified extraction record',()=>{
   const {root:moved}=extractionRun({extraction:false});
   put(moved,'extraction/claude/'+norm+'/manifest.json',manifest);
   report=inspectRun(moved);
-  assert.ok(report.gaps.some(g=>g.reason==='extraction attempt identity invalid'));
-  assert.ok(report.gaps.some(g=>g.reason==='extraction record missing for successful native review'));
+  assert.ok(report.gaps.some(g=>g.reason==='normalize attempt identity invalid'));
+  assert.ok(report.gaps.some(g=>g.reason==='normalize record missing for successful native review'));
 });
 
-test('every successful native review requires an extraction record',()=>{
+test('every successful native review requires a Normalize record',()=>{
   const {root}=extractionRun({extraction:false});
-  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='extraction record missing for successful native review' && g.path==='providers/codex/review/'+attempt+'/manifest.json'));
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='normalize record missing for successful native review' && g.path==='providers/codex/review/'+attempt+'/manifest.json'));
 
 });
 
-test('orchestration-recorded extraction failure retains task identity without its cause',()=>{
+test('orchestration-recorded Normalize failure retains task identity without its cause',()=>{
   const {root,dir}=extractionRun();
   const evidence=put(root,dir+'/launch-evidence',{schema_version:'extraction-launch-evidence.v1',recorded_at:'2026-09-22T12:03:00Z',run_id:run,provider:'codex',provider_attempt_id:attempt,normalization_attempt_id:norm,execution_arn:'arn:aws:states:us-east-1:123456789012:execution:review:x',task_arn:'arn:aws:ecs:us-east-1:123456789012:task/review/abc',error:'States.TaskFailed',cause:'PRIVATE cause'});
   const manifest={schema_version:'extraction-attempt-manifest.v1',run_id:run,provider:'codex',provider_attempt_id:attempt,normalization_attempt_id:norm,outcome:'failed',classification:'launch_failed',started_at:'2026-09-22T12:03:00Z',completed_at:'2026-09-22T12:03:00Z',elapsed_ms:0,recorded_by:'orchestration',launch_evidence:evidence};
   put(root,dir+'/manifest.json',manifest);
   let report=inspectRun(root);
   assert.deepEqual(report.gaps,[]);
-  assert.equal(report.attempts.find(a=>a.stage==='extraction').classification,'launch_failed');
-  assert.deepEqual([report.launches[0].stage,report.launches[0].task,report.launches[0].attempt,report.launches[0].normalization_attempt],['extraction','arn:aws:ecs:us-east-1:123456789012:task/review/abc',attempt,norm]);
+  assert.equal(report.attempts.find(a=>a.stage==='normalize').classification,'launch_failed');
+  assert.deepEqual([report.launches[0].stage,report.launches[0].task,report.launches[0].attempt,report.launches[0].normalization_attempt],['normalize','arn:aws:ecs:us-east-1:123456789012:task/review/abc',attempt,norm]);
   assert.ok(!JSON.stringify(report).includes('PRIVATE'));
   put(root,dir+'/manifest.json',{...manifest,launch_evidence:{...evidence,sha256:'0'.repeat(64)}});
   report=inspectRun(root);
@@ -904,7 +904,7 @@ test('fidelity warnings are listed by identity with evidence, never as gaps or r
   assert.ok(!JSON.stringify(report).includes('PRIVATE'));
   writeGrouping([{...warning,extraction:{...extraction,sha256:'0'.repeat(64)}}]);
   report=inspectRun(root);
-  assert.ok(report.gaps.some(g=>g.reason==='fidelity warning extraction evidence missing'));
+  assert.ok(report.gaps.some(g=>g.reason==='fidelity warning Normalize evidence missing'));
   writeGrouping([]);
   writeFileSync(join(root,dir+'/warnings'),'{"tampered":true}');
   assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Evidence size/hash mismatch'));
@@ -1782,14 +1782,14 @@ test('findings results expose calls and measurements and reject ambiguous commit
     warnings:null,instruction:null,output_schema:null,output:null,capture:null,measurements,call_log:call.toString('base64')};
   put(root,conPath,encode(doc));
   let report=inspectRun(root);
-  assert.deepEqual(report.attempts.map(a=>a.path).sort(),[conPath,normPath]);
+  assert.deepEqual(report.attempts.map(a=>[a.path,a.stage]).sort(),[[conPath,'consolidate'],[normPath,'normalize']]);
   const {resultPath}=prepareEvidenceFixture({root});
   report=inspectRun(root);
-  assert.deepEqual(report.attempts.map(a=>a.path).sort(),[conPath,normPath]);
+  assert.deepEqual(report.attempts.map(a=>[a.path,a.stage]).sort(),[[conPath,'consolidate'],[normPath,'normalize']]);
   assert.ok(report.stages.some(s=>s.path===resultPath && s.stage==='prepare'));
   assert.deepEqual(report.calls.map(c=>[c.path,c.call]),[[conPath,'consolidate-call-01']]);
-  assert.ok(report.gaps.some(g=>g.path===conPath && g.reason==='normalization call evidence missing'));
-  assert.ok(!report.gaps.some(g=>g.path===normPath && g.reason==='extraction call evidence missing'));
+  assert.ok(report.gaps.some(g=>g.path===conPath && g.reason==='consolidate call evidence missing'));
+  assert.ok(!report.gaps.some(g=>g.path===normPath && g.reason==='normalize call evidence missing'));
   const callRecord=JSON.parse(call)[0];
   const setCalls=calls=>{
     const bytes=Buffer.from(JSON.stringify(calls));
@@ -1831,7 +1831,7 @@ test('findings results expose calls and measurements and reject ambiguous commit
   setCalls([callRecord,{...callRecord,sequence:2,call_id:'consolidate-call-02'}]);
   assert.deepEqual(inspectRun(root).calls.map(c=>c.call),['consolidate-call-01','consolidate-call-02']);
   setCalls([]);
-  assert.ok(!inspectRun(root).gaps.some(g=>g.path===conPath && g.reason==='normalization call evidence missing'));
+  assert.ok(!inspectRun(root).gaps.some(g=>g.path===conPath && g.reason==='consolidate call evidence missing'));
   put(root,conPath,encode({...doc,measurements:{}}));
   invalid=inspectRun(root);
   assert.deepEqual(invalid.calls,[]);
@@ -1856,6 +1856,6 @@ test('findings results expose calls and measurements and reject ambiguous commit
   put(root,conPath,encode(doc));
   put(root,'normalization/'+attempt+'/manifest.json',doc.manifest);
   report=inspectRun(root);
-  assert.ok(!report.attempts.some(a=>a.stage==='normalization'));
+  assert.ok(!report.attempts.some(a=>a.stage==='consolidate'));
   assert.ok(report.gaps.some(g=>g.reason==='Both findings result layouts exist'));
 });

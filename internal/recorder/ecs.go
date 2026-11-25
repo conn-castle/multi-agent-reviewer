@@ -55,12 +55,11 @@ type stoppedContainer struct {
 	Reason   json.RawMessage `json:"reason"`
 }
 
-func stopReport(raw json.RawMessage, receipt taskproof.StopReport) taskproof.StopReport {
+func stopReport(raw json.RawMessage, report taskproof.StopReport) taskproof.StopReport {
 	var detail stoppedDetail
 	// The identity and stop time are already verified. A malformed optional
 	// field is named invalid.
 	_ = json.Unmarshal(raw, &detail)
-	report := receipt
 	report.Unavailable = map[string]string{}
 	for name, field := range map[string]struct {
 		raw  json.RawMessage

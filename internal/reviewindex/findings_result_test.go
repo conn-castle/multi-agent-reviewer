@@ -165,7 +165,7 @@ func TestFindingsResultIndexParity(t *testing.T) {
 	put(t, s, partKey, raw)
 	hasIssue(t, runLoad(t, url, s, false), partKey, "sealed_capture_without_verified_inventory")
 	const attempts = `SELECT jsonb_agg(to_jsonb(s) - 'sources' ORDER BY step_folder)::text
-		FROM mar_index.steps s WHERE kind IN ('extract','normalize')`
+		FROM mar_index.steps s WHERE kind IN ('normalize','consolidate')`
 	const findings = `SELECT jsonb_agg(to_jsonb(f) - 'sources' ORDER BY step_folder, selection_id)::text FROM mar_index.findings f`
 	const warnings = `SELECT jsonb_agg(to_jsonb(w) - 'sources' ORDER BY warning_ordinal)::text FROM mar_index.warnings w`
 	const timing = `SELECT jsonb_agg((to_jsonb(t) - 'sources') ORDER BY timing_key)::text

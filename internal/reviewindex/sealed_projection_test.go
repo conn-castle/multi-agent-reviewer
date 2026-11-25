@@ -85,14 +85,14 @@ func TestFindingsProjectionDoesNotRetainCallLogs(t *testing.T) {
 					Outcome: "failed", Classification: "native_failed", StartedAt: timestamp, CompletedAt: timestamp}
 				m.CallLog = pin
 				body, err = manifests.EncodeNormalizeResult(manifests.NormalizeResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements(), CallLog: log})
-				a = attempt{kind: "extract", rel: manifests.NormalizeResultPath("codex", id)}
+				a = attempt{kind: "normalize", rel: manifests.NormalizeResultPath("codex", id)}
 			} else {
 				m := manifests.ConsolidationAttempt{SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: run,
 					Agent: "codex", Model: "fixture", Reasoning: "low", ConsolidationAttemptID: id,
 					Outcome: "failed", Classification: "native_failed", StartedAt: timestamp, CompletedAt: timestamp}
 				m.CallLog = pin
 				body, err = manifests.EncodeConsolidateResult(manifests.ConsolidateResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements(), CallLog: log})
-				a = attempt{kind: "normalize", rel: manifests.ConsolidateResultPath(id)}
+				a = attempt{kind: "consolidate", rel: manifests.ConsolidateResultPath(id)}
 			}
 			if err != nil {
 				t.Fatal(err)

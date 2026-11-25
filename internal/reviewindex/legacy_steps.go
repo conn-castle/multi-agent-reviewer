@@ -82,7 +82,7 @@ func (p *projection) projectStoredAttempt(g int64, x *execution, a *attempt, wor
 	if a.ordinal != nil {
 		ordinal = *a.ordinal // Verified launch evidence recorded it.
 	}
-	l := &launch{slot: slot{path.Dir(a.rel), ordinal}, kind: a.kind, work: work, launchKey: a.launchKey,
+	l := &launch{slot: slot{stepPath(path.Dir(a.rel)), ordinal}, kind: a.kind, work: work, launchKey: a.launchKey,
 		task: a.taskARN, execution: a.executionARN}
 	r := p.newStep(g, x, l)
 	p.layoutSources(r, x)

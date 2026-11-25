@@ -81,10 +81,10 @@ func (r *Report) countRun(group string, unchanged, failed, open bool) {
 
 func (r *Report) normalizeIssues() {
 	slices.SortFunc(r.Issues, func(a, b Issue) int {
-		return cmp.Or(cmp.Compare(a.RunID, b.RunID), cmp.Compare(a.Key, b.Key), cmp.Compare(a.Reason, b.Reason), slices.Compare(a.EventIDs, b.EventIDs))
+		return cmp.Or(cmp.Compare(a.RunID, b.RunID), cmp.Compare(a.Key, b.Key), cmp.Compare(a.SourceKey, b.SourceKey), cmp.Compare(a.Reason, b.Reason), slices.Compare(a.EventIDs, b.EventIDs))
 	})
 	r.Issues = slices.CompactFunc(r.Issues, func(a, b Issue) bool {
-		return a.RunID == b.RunID && a.Key == b.Key && a.Reason == b.Reason && slices.Equal(a.EventIDs, b.EventIDs)
+		return a.RunID == b.RunID && a.Key == b.Key && a.SourceKey == b.SourceKey && a.Reason == b.Reason && slices.Equal(a.EventIDs, b.EventIDs)
 	})
 	r.Unrecognized = []Issue{}
 	for _, i := range r.Issues {
@@ -275,6 +275,9 @@ func printIssue(out *strings.Builder, issue Issue) {
 		fmt.Fprintf(out, "%s ", issue.RunID)
 	}
 	fmt.Fprintf(out, "%s %s", strconv.Quote(issue.Key), strconv.Quote(issue.Reason))
+	if issue.SourceKey != "" {
+		fmt.Fprintf(out, " (source %s)", strconv.Quote(issue.SourceKey))
+	}
 	if issue.Detail != "" {
 		// The detail quotes its own identifiers.
 		fmt.Fprintf(out, " %s", issue.Detail)

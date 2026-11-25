@@ -16,6 +16,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type attempt struct {
@@ -29,13 +30,14 @@ type attempt struct {
 	consolidate                                     *manifests.ConsolidationAttempt
 	sources                                         []string
 	launchKey, executionARN, taskARN, workflowError string
+	resultTaskARN                                   string
 	ordinal                                         *int
 	captureAgent                                    bool
 }
 
 func (p *projection) loadAttempts(candidates map[string]string) map[string]*attempt {
 	result := map[string]*attempt{}
-	for _, kind := range []string{"review", "extract", "normalize"} {
+	for _, kind := range []string{"review", "normalize", "consolidate"} {
 		for _, rel := range slices.Sorted(maps.Keys(candidates)) {
 			if candidates[rel] != kind {
 				continue
@@ -51,12 +53,12 @@ func (p *projection) loadAttempts(candidates map[string]string) map[string]*atte
 			}
 			parts := strings.Split(rel, "/")
 			switch kind {
-			case "extract":
+			case "normalize":
 				if candidates[manifests.NormalizeResultPath(parts[1], parts[2])] != "" &&
 					candidates[manifests.NormalizationAttemptPath(parts[1], parts[2])] != "" {
 					a.reason = ambiguous
 				}
-			case "normalize":
+			case "consolidate":
 				if candidates[manifests.ConsolidateResultPath(parts[1])] != "" &&
 					candidates[manifests.ConsolidationAttemptPath(parts[1])] != "" {
 					a.reason = ambiguous
@@ -98,6 +100,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 				return p.reject(key, invalid)
 			}
 			a.review = &result
+			a.resultTaskARN = resultTask(result.Measurements, result.Capture)
 			m = result.Manifest
 			manifestBody, _ := json.Marshal(m)
 			a.raw = fields(manifestBody)
@@ -147,7 +150,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			a.sources = append(a.sources, a.launchKey)
 		}
 		a.provider = &m
-	case "extract":
+	case "normalize":
 		var m manifests.NormalizationAttempt
 		var captureAgent bool
 		if sealed {
@@ -156,6 +159,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 				return p.reject(key, invalid)
 			}
 			a.normalizeResult = &manifests.NormalizeResult{Findings: result.Findings, Capture: result.Capture}
+			a.resultTaskARN = resultTask(result.Measurements, result.Capture)
 			m = result.Manifest
 			manifestBody, _ := json.Marshal(m)
 			a.raw = fields(manifestBody)
@@ -209,7 +213,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			a.sources = append(a.sources, a.launchKey)
 		}
 		a.normalization, a.captureAgent = &m, captureAgent
-	case "normalize":
+	case "consolidate":
 		var m manifests.ConsolidationAttempt
 		var aggregate *aggregateConsolidation
 		if sealed {
@@ -218,6 +222,7 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 				return p.reject(key, invalid)
 			}
 			a.consolidateResult = &manifests.ConsolidateResult{Warnings: result.Warnings, Capture: result.Capture}
+			a.resultTaskARN = resultTask(result.Measurements, result.Capture)
 			m = result.Manifest
 			manifestBody, _ := json.Marshal(m)
 			a.raw = fields(manifestBody)
@@ -280,6 +285,16 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			}
 		}
 		a.consolidate = &m
+	}
+	return ""
+}
+
+func resultTask(measurements telemetry.Measurements, capture *reviewer.SealedEvidence) string {
+	if measurements.Task != nil {
+		return measurements.Task.TaskARN
+	}
+	if capture != nil {
+		return capture.Identity.ECS
 	}
 	return ""
 }
@@ -416,20 +431,16 @@ func launchAttempt(all map[string]*attempt, l *launch) *attempt {
 	if l.kind == "review" {
 		return reviewAttempt(all, l.work)
 	}
-	legacy := all[l.folder+"/manifest.json"]
-	folder := l.folder
-	switch l.kind {
-	case "extract":
-		folder = "normalize/" + strings.TrimPrefix(folder, "extraction/")
-	case "normalize":
-		folder = "consolidate/" + strings.TrimPrefix(folder, "normalization/")
-	default:
-		return legacy
-	}
-	if current := all[folder+"/"+manifests.FindingsResultFile]; current != nil {
+	if current := all[l.folder+"/"+manifests.FindingsResultFile]; current != nil {
 		return current
 	}
-	return legacy
+	switch l.kind {
+	case "normalize":
+		return all[manifests.NormalizationAttemptPath(l.work.ReviewerKey(), path.Base(l.folder))]
+	case "consolidate":
+		return all[manifests.ConsolidationAttemptPath(path.Base(l.folder))]
+	}
+	return nil
 }
 
 func (p *projection) callback(x *execution, l *launch, a *attempt, all map[string]*attempt) (bool, []string) {
@@ -451,12 +462,12 @@ func (p *projection) callback(x *execution, l *launch, a *attempt, all map[strin
 		return stored.provider, true
 	}
 	switch l.kind {
-	case "review", "extract":
+	case "review", "normalize":
 		m, ok := addProvider(l.work)
 		if !ok || m.RecordedBy == "orchestration" || m.UnverifiedInput() {
 			return false, nil
 		}
-		if l.kind == "extract" {
+		if l.kind == "normalize" {
 			// A failed native review commits a skipped normalization: its result
 			// has no normalization manifest (cloudstage.Normalize).
 			if a == nil {
@@ -469,7 +480,7 @@ func (p *projection) callback(x *execution, l *launch, a *attempt, all map[strin
 				refs = append(refs, p.identity(a.rel))
 			}
 		}
-	case "normalize":
+	case "consolidate":
 		anySuccess := false
 		for _, work := range x.input.Providers {
 			m, ok := addProvider(work)
@@ -508,8 +519,8 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 		return
 	}
 	for _, work := range x.input.Providers {
-		normalizeRel := manifests.NormalizationAttemptPath(work.ReviewerKey(), x.input.ConsolidationAttemptID)
-		if a := launchAttempt(all, &launch{kind: "extract", slot: slot{folder: path.Dir(normalizeRel)}}); a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
+		normalizeRel := manifests.NormalizeResultPath(work.ReviewerKey(), x.input.ConsolidationAttemptID)
+		if a := launchAttempt(all, &launch{kind: "normalize", slot: slot{folder: path.Dir(normalizeRel)}, work: work}); a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
 			if x.sameExecution(a.executionARN) && a.matches(x, &launch{work: work}) {
 				p.stop(x, a.taskARN, a.executionARN, a.launchKey)
 			} else {
@@ -557,7 +568,26 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 	}
 }
 
-func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[string]*attempt, used map[string]bool) map[slot]*attempt {
+type attemptBinding struct {
+	launch  *launch
+	attempt *attempt
+}
+
+// Redrive can repeat a state without consuming a retry ordinal. Only a
+// verified binding can select a launch from such a slot. Multiple launches
+// in any one segment still leave that slot ambiguous.
+func distinctRedrives(group []*launch) bool {
+	seen := make(map[int32]bool, len(group))
+	for _, l := range group {
+		if seen[l.redrive] {
+			return false
+		}
+		seen[l.redrive] = true
+	}
+	return true
+}
+
+func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[string]*attempt, used map[string]bool) map[slot]attemptBinding {
 	type candidate struct {
 		l       *launch
 		bound   bool
@@ -566,15 +596,19 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 	choices := map[string][]candidate{}
 	unverified := map[string]bool{}
 	for _, group := range slots {
+		repeated := len(group) > 1
+		redriven := repeated && distinctRedrives(group)
 		for _, l := range group {
 			a := launchAttempt(all, l)
 			if a == nil || a.reason != "" || !a.matches(x, l) {
 				continue
 			}
 			rel := a.rel
-			if len(group) > 1 {
+			if repeated {
 				used[rel] = true
-				continue
+				if !redriven {
+					continue
+				}
 			}
 			if a.launchKey != "" {
 				if a.executionARN != l.execution || a.ordinal != nil && *a.ordinal != l.ordinal ||
@@ -582,15 +616,15 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 					l.terminal.Error != "" && l.terminal.Error != a.workflowError || l.terminal.Type == "TaskSucceeded" {
 					continue
 				}
-				if a.ordinal != nil || a.taskARN != "" && a.taskARN == l.task {
+				if a.taskARN != "" && a.taskARN == l.task || !repeated && a.ordinal != nil {
 					choices[rel] = append(choices[rel], candidate{l, true, nil})
-				} else if l.terminal.ID != 0 && taskTerminal(l.terminal.Type) {
+				} else if !repeated && l.terminal.ID != 0 && taskTerminal(l.terminal.Type) {
 					choices[rel] = append(choices[rel], candidate{l, false, nil})
 				}
 				continue
 			}
 			if l.terminal.ResultSHA256 != "" {
-				if ok, sources := p.callback(x, l, a, all); ok {
+				if ok, sources := p.callback(x, l, a, all); ok && (!repeated || a.resultTaskARN == "" || a.resultTaskARN == l.task) {
 					choices[rel] = append(choices[rel], candidate{l, true, sources})
 				} else {
 					unverified[rel] = true
@@ -599,12 +633,16 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 				}
 				continue
 			}
-			if l.taskReason != invalid && (l.terminal.Type == "TaskSucceeded" || l.submitted.ID != 0 && l.task != "") {
+			if repeated {
+				if l.task != "" && l.task == a.resultTaskARN {
+					choices[rel] = append(choices[rel], candidate{l, true, nil})
+				}
+			} else if l.taskReason != invalid && (l.terminal.Type == "TaskSucceeded" || l.submitted.ID != 0 && l.task != "") {
 				choices[rel] = append(choices[rel], candidate{l, false, nil})
 			}
 		}
 	}
-	bindings := map[slot]*attempt{}
+	bindings := map[slot]attemptBinding{}
 	for rel, group := range choices {
 		proved := slices.DeleteFunc(slices.Clone(group), func(c candidate) bool { return !c.bound })
 		if len(proved) == 0 {
@@ -625,7 +663,7 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 			c.l.task, c.l.taskReason, c.l.launchKey = a.taskARN, "", a.launchKey
 			p.stop(x, a.taskARN, c.l.execution, a.launchKey)
 		}
-		bindings[c.l.slot] = &a
+		bindings[c.l.slot] = attemptBinding{c.l, &a}
 		used[rel] = true
 	}
 	return bindings
@@ -641,12 +679,16 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 	})
 	for _, id := range ids {
 		group := slots[id]
+		binding := bindings[id]
 		l := group[0]
+		if binding.launch != nil {
+			l = binding.launch
+		}
 		r := p.newStep(g, x, l)
 		for _, candidate := range group {
 			p.sourceFor(r, candidate.endKeys...)
 		}
-		if len(group) > 1 {
+		if len(group) > 1 && binding.launch == nil {
 			p.ambiguousStep(r, group)
 			if task, ok := r.values["task_arn"].(string); ok {
 				p.projectStop(r, g, l, p.stop(x, task, l.execution, firstEnd(l.endKeys)), false)
@@ -663,14 +705,16 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 		}
 		fact(r, "task_arn", nilString(l.task), l.taskReason)
 		fact(r, "workflow_error", nilString(l.terminal.Error), l.terminal.Unavailable["error"])
-		a := bindings[id]
-		if a != nil {
+		if a := binding.attempt; a != nil {
 			p.projectAttempt(r, g, id, a, all)
 			if l.terminal.Error == "" && recorder.SafeExecutionError(a.workflowError) {
 				r.set("workflow_error", a.workflowError)
 			}
-		} else if l.kind == "review" || l.kind == "extract" || l.kind == "normalize" {
+		} else if l.kind == "review" || l.kind == "normalize" || l.kind == "consolidate" {
 			rel := id.folder + "/manifest.json"
+			if l.kind != "review" {
+				rel = id.folder + "/" + manifests.FindingsResultFile
+			}
 			known := launchAttempt(all, l)
 			if known != nil {
 				rel = known.rel
@@ -681,9 +725,9 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 				if l.terminal.ResultSHA256 != "" && known.reason == "" {
 					reason = mismatch
 				}
-			} else if p.skippedNormalization(r, x, l, all) {
+			} else if p.skippedNormalize(r, x, l, all) {
 				// A designed skip leaves no attempt facts to record.
-			} else if l.terminal.Type == "TaskSucceeded" && !(l.kind == "normalize" && l.terminal.ResultSHA256 != "") {
+			} else if l.terminal.Type == "TaskSucceeded" && !(l.kind == "consolidate" && l.terminal.ResultSHA256 != "") {
 				_, reason = p.read(p.key(rel), artifacts.MaxManifestBytes)
 				reason = firstText(reason, invalid)
 				p.issue(p.key(rel), reason)
@@ -718,10 +762,10 @@ func (p *projection) newStep(g int64, x *execution, l *launch) *row {
 	return r
 }
 
-// skippedNormalization reports whether the callback committed a normalization
+// skippedNormalize reports whether the callback committed a normalization
 // skipped after its native review failed.
-func (p *projection) skippedNormalization(r *row, x *execution, l *launch, all map[string]*attempt) bool {
-	if l.kind != "extract" {
+func (p *projection) skippedNormalize(r *row, x *execution, l *launch, all map[string]*attempt) bool {
+	if l.kind != "normalize" {
 		return false
 	}
 	skipped, sources := p.callback(x, l, nil, all)
@@ -750,7 +794,7 @@ func (p *projection) stepFixture(r *row, x *execution, kind string) {
 		return
 	}
 	switch kind {
-	case "review", "extract", "normalize":
+	case "review", "normalize", "consolidate":
 		r.set("fixture", *x.fixture)
 	default:
 		switch x.machine {

@@ -252,7 +252,7 @@ func Workloads(reviewers int) []Workload {
 
 	// One review launch and one normalization launch fail before their containers
 	// start: neither reaches RUNNING, a completion or a report, and a
-	// TaskFailedToStart receipt writes no kill record. The review failure is
+	// TaskFailedToStart event produces no kill log. The review failure is
 	// reconciled once and the normalization failure probed once, each allowing a
 	// retry. One status delivery's callback fails; its redelivery replays only
 	// the callback. Recovered dependency attempts are Debug.

@@ -187,7 +187,7 @@ func TestHistoricalRunAndInputShapes(t *testing.T) {
 			}
 		})
 	}
-	get(t, c, int64(8), "SELECT min(projection_version) FROM mar_index.load_state")
+	get(t, c, int64(9), "SELECT min(projection_version) FROM mar_index.load_state")
 	get(t, c, int64(4), "SELECT version FROM mar_index.schema_version")
 }
 
@@ -376,7 +376,7 @@ func historicalObject(t *testing.T, s fixtureStore, run, folder, name string, bo
 	return manifests.RetainedObject{Path: name, SizeBytes: r.SizeBytes, SHA256: r.SHA256}
 }
 
-func historicalWorkflow(t *testing.T, s fixtureStore, i hosted.ExecutionInput, root, provider, extract, norm manifests.ObjectIdentity) {
+func historicalWorkflow(t *testing.T, s fixtureStore, i hosted.ExecutionInput, root, provider, normalized, consolidated manifests.ObjectIdentity) {
 	t.Helper()
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
@@ -397,11 +397,11 @@ func historicalWorkflow(t *testing.T, s fixtureStore, i hosted.ExecutionInput, r
 		fullStop(t, s, task, w.arn())
 	}
 	add("CodexReview1", "review", digest(root, provider))
-	if extract.Path != "" {
-		add("Extract", "extract", digest(root, provider, extract))
+	if normalized.Path != "" {
+		add("Extract", "extract", digest(root, provider, normalized))
 	}
-	if norm.Path != "" {
-		add("Normalize", "normalize", digest(root, provider, norm))
+	if consolidated.Path != "" {
+		add("Normalize", "normalize", digest(root, provider, consolidated))
 	}
 	w.end(t, s, i, types.ExecutionStatusSucceeded, prev)
 }
@@ -450,11 +450,11 @@ func TestHistoricalProviderAndAggregateNormalization(t *testing.T) {
 		FROM mar_index.steps WHERE run_id=$1 AND kind='review'`, syntheticID("aggregate-v5"))
 	get(t, c, true, `SELECT capture_complete AND native_version='1.2.3'
 		FROM mar_index.steps WHERE run_id=$1 AND kind='review'`, syntheticID("aggregate-v6"))
-	get(t, c, int64(2), `SELECT count(*) FROM mar_index.steps WHERE kind='normalize' AND outcome='success' AND reasoning='high'
+	get(t, c, int64(2), `SELECT count(*) FROM mar_index.steps WHERE kind='consolidate' AND outcome='success' AND reasoning='high'
 		AND agent IS NULL AND unavailable->>'agent'='not_recorded_in_layout'
 		AND sources @> jsonb_build_array(jsonb_build_object('key','runs/' || run_id || '/normalization/' || $1 || '/model-input'))`, historicalNormID)
 	get(t, c, true, `SELECT sources @> jsonb_build_array(jsonb_build_object('key','runs/' || run_id || '/normalization/' || $2 || '/draft-output'))
-		FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, syntheticID("aggregate-v5"), historicalNormID)
+		FROM mar_index.steps WHERE run_id=$1 AND kind='consolidate'`, syntheticID("aggregate-v5"), historicalNormID)
 	get(t, c, int64(4), `SELECT count(*) FROM mar_index.timing WHERE kind='manifest' AND elapsed_ms=1000`)
 	get(t, c, int64(0), `SELECT count(*) FROM mar_index.findings`)
 	get(t, c, int64(0), `SELECT count(*) FROM mar_index.warnings`)
@@ -592,13 +592,13 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 		if tc.consolidation == 7 || tc.defect == "later-agent" {
 			x["agent"] = "claude"
 		}
-		var extract manifests.ObjectIdentity
+		var normalized manifests.ObjectIdentity
 		if tc.defect == "case-variant-member" {
 			// The decoder binds this to schema_version with the same value.
-			extract = put(t, s, runKey(i.RunID, rel), withMember(t, x, "SCHEMA_VERSION", x["schema_version"]))
-			extract.Path = rel
+			normalized = put(t, s, runKey(i.RunID, rel), withMember(t, x, "SCHEMA_VERSION", x["schema_version"]))
+			normalized.Path = rel
 		} else {
-			extract = historicalPut(t, s, i.RunID, rel, x)
+			normalized = historicalPut(t, s, i.RunID, rel, x)
 		}
 		norm := historicalAttemptFacts(manifests.ConsolidationAttemptSchema, i.RunID)
 		folder := "normalization/" + i.ConsolidationAttemptID
@@ -611,7 +611,7 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 				norm["agent"] = ""
 			}
 		} else {
-			work["extraction"] = extract
+			work["extraction"] = normalized
 			norm["instruction"] = historicalVersioned(t, s, i.RunID, folder, "instruction", fmt.Sprintf("duplicate-selection.v%d", tc.consolidation))
 			norm["output_schema"] = historicalVersioned(t, s, i.RunID, folder, "output-schema", "normalized-review.v3")
 			norm["call_log"] = historicalObject(t, s, i.RunID, folder, "call-log", []byte("synthetic"))
@@ -621,11 +621,11 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 			}
 			warnings := wire{"schema_version": "fidelity-warnings.v1", "run_id": i.RunID, "normalization_attempt_id": i.ConsolidationAttemptID,
 				"warnings": []wire{{"finding_id": "codex-entry-1", "provider": "codex", "provider_attempt_id": historicalProviderID,
-					"extraction": extract, "group_representative": "codex-entry-1", "selected": true, "reason": "Synthetic reason."}}}
+					"extraction": normalized, "group_representative": "codex-entry-1", "selected": true, "reason": "Synthetic reason."}}}
 			norm["warnings"] = historicalObject(t, s, i.RunID, folder, "warnings", encode(t, warnings))
 		}
 		n := historicalPut(t, s, i.RunID, folder+"/manifest.json", norm)
-		historicalWorkflow(t, s, i, root, provider, extract, n)
+		historicalWorkflow(t, s, i, root, provider, normalized, n)
 		switch tc.defect {
 		case "grouping-instruction-missing":
 			if err := os.Remove(s.path(runKey(i.RunID, folder+"/instruction"))); err != nil {
@@ -641,7 +641,7 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			run := syntheticID(tc.name)
-			extract := manifests.NormalizationAttemptPath("codex", historicalNormID)
+			normalized := manifests.NormalizationAttemptPath("codex", historicalNormID)
 			norm := manifests.ConsolidationAttemptPath(historicalNormID)
 			switch tc.defect {
 			case "grouping-agent", "grouping-v7-no-agent":
@@ -649,23 +649,23 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 				get(t, c, int64(0), `SELECT count(*) FROM mar_index.warnings WHERE run_id=$1`, run)
 				return
 			case "no-model", "unsafe-failure", "case-variant-member":
-				hasIssue(t, report, runKey(run, extract), "invalid_record")
+				hasIssue(t, report, runKey(run, normalized), "invalid_record")
 				return
 			case "capture-completeness-conflict":
-				capture := strings.TrimSuffix(extract, "manifest.json") + "evidence/index.json"
+				capture := strings.TrimSuffix(normalized, "manifest.json") + "evidence/index.json"
 				hasIssue(t, report, runKey(run, capture), "invalid_record")
 				get(t, c, true, `SELECT agent IS NULL AND unavailable->>'agent'='invalid_record'
 					AND capture_complete IS NULL AND unavailable->>'capture_complete'='invalid_record'
-					FROM mar_index.steps WHERE run_id=$1 AND kind='extract'`, run)
+					FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, run)
 				return
 			case "capture-empty-provider":
-				capture := strings.TrimSuffix(extract, "manifest.json") + "evidence/index.json"
+				capture := strings.TrimSuffix(normalized, "manifest.json") + "evidence/index.json"
 				hasIssue(t, report, runKey(run, capture), "invalid_record")
 				get(t, c, true, `SELECT agent IS NULL AND unavailable->>'agent'='invalid_record'
-					FROM mar_index.steps WHERE run_id=$1 AND kind='extract'`, run)
+					FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, run)
 				return
 			case "uninstructed-agent":
-				hasIssue(t, report, runKey(run, extract), "invalid_record")
+				hasIssue(t, report, runKey(run, normalized), "invalid_record")
 				hasIssue(t, report, runKey(run, norm), "invalid_record")
 				return
 			case "grouping-instruction-missing", "grouping-instruction-altered":
@@ -675,15 +675,15 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 				get(t, c, int64(0), `SELECT count(*) FROM mar_index.warnings WHERE run_id=$1`, run)
 				return
 			case "uninstructed":
-				get(t, c, int64(2), `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND kind IN ('extract','normalize')
+				get(t, c, int64(2), `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND kind IN ('normalize','consolidate')
 					AND outcome='failed' AND classification='native_failed' AND requested_model='invented-observed-model'
 					AND agent IS NULL AND unavailable->>'agent'='not_recorded_in_layout'`, run)
 				return
 			}
 			if tc.defect != "" && tc.defect != "capture-hash" {
-				key := strings.TrimSuffix(extract, "manifest.json") + "extraction-output"
+				key := strings.TrimSuffix(normalized, "manifest.json") + "extraction-output"
 				if tc.defect == "missing-agent" || tc.defect == "later-agent" {
-					key = extract
+					key = normalized
 				}
 				hasIssue(t, report, runKey(run, key), "invalid_record")
 				get(t, c, int64(0), `SELECT count(*) FROM mar_index.findings WHERE run_id=$1`, run)
@@ -691,19 +691,19 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 				return
 			}
 			get(t, c, true, `SELECT outcome='success' AND requested_model='invented-observed-model'
-				FROM mar_index.steps WHERE run_id=$1 AND kind='extract'`, run)
+				FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, run)
 			if tc.defect == "capture-hash" {
-				capture := strings.TrimSuffix(extract, "manifest.json") + "evidence/index.json"
+				capture := strings.TrimSuffix(normalized, "manifest.json") + "evidence/index.json"
 				hasIssue(t, report, runKey(run, capture), "hash_mismatch")
 				get(t, c, true, `SELECT agent IS NULL AND unavailable->>'agent'='hash_mismatch'
-					FROM mar_index.steps WHERE run_id=$1 AND kind='extract'`, run)
+					FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, run)
 			} else if tc.instruction < 8 {
 				// The unpinned capture this layout names is absent.
 				get(t, c, true, `SELECT agent IS NULL AND unavailable->>'agent'='missing_object'
-					FROM mar_index.steps WHERE run_id=$1 AND kind='extract'`, run)
+					FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, run)
 			} else {
 				get(t, c, true, `SELECT agent='claude' AND capture_complete AND native_version='2.3.4'
-					FROM mar_index.steps WHERE run_id=$1 AND kind='extract'`, run)
+					FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, run)
 			}
 			get(t, c, true, `SELECT kind='finding' AND start_byte=0 AND end_byte=13 AND path='example.go' AND line=12 AND side='RIGHT'
 				FROM mar_index.findings WHERE run_id=$1 AND selection_id='entry-1'`, run)
@@ -714,7 +714,7 @@ func TestHistoricalExtractionAndGrouping(t *testing.T) {
 				FROM mar_index.warnings WHERE run_id=$1`, run)
 			if tc.consolidation < 7 {
 				get(t, c, true, `SELECT outcome='success' AND agent IS NULL AND unavailable->>'agent'='not_recorded_in_layout'
-					FROM mar_index.steps WHERE run_id=$1 AND kind='normalize'`, run)
+					FROM mar_index.steps WHERE run_id=$1 AND kind='consolidate'`, run)
 				get(t, c, true, `SELECT sources @> jsonb_build_array(jsonb_build_object('key', $2::text)) FROM mar_index.warnings WHERE run_id=$1`,
 					run, runKey(run, "normalization/"+historicalNormID+"/instruction"))
 			}

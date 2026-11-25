@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	providerV1      = "provider-attempt-manifest.v1"
-	providerV2      = "provider-attempt-manifest.v2"
-	normalizationV5 = "normalization-attempt-manifest.v5"
-	normalizationV6 = "normalization-attempt-manifest.v6"
+	providerV1    = "provider-attempt-manifest.v1"
+	providerV2    = "provider-attempt-manifest.v2"
+	consolidateV5 = "normalization-attempt-manifest.v5"
+	consolidateV6 = "normalization-attempt-manifest.v6"
 )
 
 func decodeProviderAttempt(body []byte, raw map[string]json.RawMessage) (manifests.ProviderAttempt, string) {
@@ -158,8 +158,8 @@ func decodeConsolidationAttempt(body []byte, raw map[string]json.RawMessage) (ma
 		return m, nil, version(body, "schema_version", manifests.ConsolidationAttemptSchema)
 	}
 
-	v5 := version(body, "schema_version", normalizationV5) == ""
-	v6 := version(body, "schema_version", normalizationV6) == ""
+	v5 := version(body, "schema_version", consolidateV5) == ""
+	v6 := version(body, "schema_version", consolidateV6) == ""
 	if v5 || v6 {
 		var old aggregateConsolidation
 		if manifests.DecodeJSON(body, &old) != nil || hasMember(raw, "agent", "warnings") || v5 && hasMember(raw, "failure") {
@@ -262,7 +262,7 @@ func validOldConsolidate(m manifests.ConsolidationAttempt, instruction string, a
 		return m.Warnings != nil
 	}
 	return aggregate.ModelInput != nil && m.RawModelOutputSHA256 != "" &&
-		(m.SchemaVersion != normalizationV5 || aggregate.DraftOutput != nil)
+		(m.SchemaVersion != consolidateV5 || aggregate.DraftOutput != nil)
 }
 
 func validOldConsolidateInput(m manifests.ConsolidationAttempt, consolidation bool) bool {

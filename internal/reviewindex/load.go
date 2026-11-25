@@ -27,7 +27,7 @@ const schemaVersion = 4
 
 // projectionVersion is bumped whenever a merged change can alter rows for
 // unchanged sources, so every run is projected again on the next load.
-const projectionVersion = 8
+const projectionVersion = 9
 
 // Load creates or checks the index, projects each run, and reports committed
 // coverage for this sweep. Each run is committed independently.
@@ -176,6 +176,14 @@ func project(ctx context.Context, source directory, run string, keys []string) *
 	p.checkSealedParts(keys, attempts)
 	p.reportUnindexed(keys)
 	p.projectReview()
+	for i := range p.issues {
+		issue := &p.issues[i]
+		if rel, ok := strings.CutPrefix(issue.Key, p.prefix); ok {
+			if current := stepPath(rel); current != rel {
+				issue.SourceKey, issue.Key = issue.Key, p.key(current)
+			}
+		}
+	}
 	return p
 }
 

@@ -63,10 +63,9 @@ type StopOnlyTask struct {
 }
 
 // DecodeStopOnlyTasks expands the log-only allowlist in the configured cluster's
-// account and Region. A missing allowlist is accepted so that receipts are
-// still stored while a stack update has replaced this function's code but not
-// yet its environment. The infrastructure tests hold the generated allowlist
-// to every check made here.
+// account and Region. A missing allowlist leaves native stop logging enabled
+// while a stack update replaces the function code and configuration. The
+// infrastructure tests hold the generated allowlist to every check made here.
 func DecodeStopOnlyTasks(body []byte, cluster string) (map[string]StopOnlyTask, error) {
 	if len(body) == 0 {
 		return nil, nil

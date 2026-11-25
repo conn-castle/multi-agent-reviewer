@@ -38,6 +38,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -310,7 +311,7 @@ func (w *workflow) entered(kind types.HistoryEventType, name string, previous in
 	e.StateEnteredEventDetails = &types.StateEnteredEventDetails{Name: aws.String(w.machine + name)}
 	return e.Id
 }
-func (w *workflow) task(name string, previous int64, task, digest, mode, fail string) (int64, int64) {
+func (w *workflow) launchTask(name string, previous int64, task string) (int64, int64) {
 	entry := w.entered(types.HistoryEventTypeTaskStateEntered, name, previous)
 	sched := w.event(types.HistoryEventTypeTaskScheduled, entry).Id
 	prev := sched
@@ -319,6 +320,11 @@ func (w *workflow) task(name string, previous int64, task, digest, mode, fail st
 		e.TaskSubmittedEventDetails = &types.TaskSubmittedEventDetails{ResourceType: aws.String("ecs"), Output: aws.String(fmt.Sprintf(`{"TaskArn":%q}`, task))}
 		prev = e.Id
 	}
+	return sched, prev
+}
+
+func (w *workflow) task(name string, previous int64, task, digest, mode, fail string) (int64, int64) {
+	sched, prev := w.launchTask(name, previous, task)
 	if fail != "" {
 		e := w.event(types.HistoryEventTypeTaskSubmitFailed, prev)
 		e.TaskSubmitFailedEventDetails = &types.TaskSubmitFailedEventDetails{Error: &fail}
@@ -352,8 +358,11 @@ func (w *workflow) arn() string {
 func (w *workflow) end(t *testing.T, s fixtureStore, i hosted.ExecutionInput, status types.ExecutionStatus, previous int64) string {
 	t.Helper()
 	end := types.HistoryEventTypeExecutionSucceeded
-	if status == types.ExecutionStatusFailed {
+	switch status {
+	case types.ExecutionStatusFailed:
 		end = types.HistoryEventTypeExecutionFailed
+	case types.ExecutionStatusAborted:
+		end = types.HistoryEventTypeExecutionAborted
 	}
 	terminal := w.event(end, previous)
 	if end == types.HistoryEventTypeExecutionFailed {
@@ -421,7 +430,7 @@ func runLoad(t *testing.T, url string, s fixtureStore, rebuild bool) reviewindex
 
 func hasIssue(t *testing.T, r reviewindex.Report, key, reason string) {
 	t.Helper()
-	if !slices.ContainsFunc(append(slices.Clone(r.Issues), r.Unrecognized...), func(i reviewindex.Issue) bool { return i.Key == key && i.Reason == reason }) {
+	if !slices.ContainsFunc(append(slices.Clone(r.Issues), r.Unrecognized...), func(i reviewindex.Issue) bool { return (i.Key == key || i.SourceKey == key) && i.Reason == reason }) {
 		t.Fatalf("missing %s for %s in %+v %+v", reason, key, r.Issues, r.Unrecognized)
 	}
 }
@@ -612,6 +621,74 @@ func completeRunMode(t *testing.T, s fixtureStore, mode string, providers ...str
 	return i
 }
 
+func TestRedrivenNormalizeLaunchAttribution(t *testing.T) {
+	for _, binding := range []string{"callback", "result task", "none"} {
+		t.Run(binding, func(t *testing.T) {
+			url, c := database(t)
+			s := fixtureStore{t.TempDir()}
+			i := start(t, s, "deployed", reviewer.Codex)
+			m := prepareRun(t, s, i, true)
+			work := i.Providers[0]
+			provider(t, s, i, work, m, true)
+
+			w := workflow{machine: "ReviewMachine", run: i.RunID}
+			branch := w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0)
+			reviewTask, stoppedTask, committedTask := taskARN(10), taskARN(20), taskARN(21)
+			_, reviewed := w.task("CodexReview1", branch, reviewTask, "", "review", "")
+			firstSchedule, submitted := w.launchTask("Extract", reviewed, stoppedTask)
+			firstEnd := w.end(t, s, i, types.ExecutionStatusAborted, submitted)
+
+			redrive := w.event(types.HistoryEventTypeExecutionRedriven, int64(len(w.events))).Id
+			req := normalizeFixture(t, s, i, work)
+			folder := manifests.NormalizePrefix(work.ReviewerKey(), i.ConsolidationAttemptID)
+			key := runKey(i.RunID, manifests.NormalizeResultPath(work.ReviewerKey(), i.ConsolidationAttemptID))
+			var digest string
+			switch binding {
+			case "callback":
+				digest = callDigest(t, s, "extract", req)
+			case "result task":
+				result, err := manifests.DecodeNormalizeResult(storedBytes(t, s, key))
+				if err != nil {
+					t.Fatal(err)
+				}
+				result.Measurements.Task = &telemetry.TaskTiming{Version: "task-timing.v1", TaskARN: committedTask}
+				result.Measurements.TaskUnavailable = ""
+				body, err := result.EncodeCommit(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(s.path(key), body, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			secondSchedule, done := w.task("Extract", w.iteration(redrive, 0), committedTask, digest, "extract", "")
+			secondEnd := w.end(t, s, i, types.ExecutionStatusSucceeded, done)
+			for _, task := range []string{reviewTask, stoppedTask, committedTask} {
+				fullStop(t, s, task, w.arn())
+			}
+			report := runLoad(t, url, s, false)
+			if binding == "none" {
+				hasIssue(t, report, runKey(i.RunID, folder), "ambiguous_attempt")
+				get(t, c, true, `SELECT task_arn IS NULL AND schedule_event_id IS NULL
+					AND unavailable->>'outcome'='ambiguous_attempt'
+					FROM mar_index.steps WHERE kind='normalize'`)
+				return
+			}
+			for _, issue := range report.Issues {
+				if strings.HasPrefix(issue.Key, runKey(i.RunID, folder)) {
+					t.Fatalf("unexpected Normalize coverage issue: %+v", issue)
+				}
+			}
+			get(t, c, true, `SELECT generation=0 AND launch_ordinal=0 AND step_folder=$1
+				AND task_arn=$2 AND schedule_event_id=$3 AND outcome='success'
+				AND sources @> jsonb_build_array(jsonb_build_object('key', $4::text),
+					jsonb_build_object('key', $5::text), jsonb_build_object('key', $6::text))
+				FROM mar_index.steps WHERE kind='normalize'`, folder, committedTask, secondSchedule, firstEnd, secondEnd, key)
+			get(t, c, 0, `SELECT count(*) FROM mar_index.timing WHERE timing_key=$1`, fmt.Sprintf("workflow/%d", firstSchedule))
+		})
+	}
+}
+
 func TestCompleteReviewAndRebuild(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
@@ -705,7 +782,7 @@ func TestLoadProjectsPublishResultAndHistoricalTiming(t *testing.T) {
 		AND events->0->>'duration_ms'='13' AND events->1->>'name'='stage'
 		AND generation IS NULL AND redrive_count IS NULL AND unavailable->>'generation'='unattributed'
 		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$3`, old.RunID, taskARN(71), oldTiming)
-	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND kind='finalization' AND task_arn IS NULL`, old.RunID)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND kind='publish' AND task_arn IS NULL`, old.RunID)
 	if slices.ContainsFunc(r.Issues, func(i reviewindex.Issue) bool {
 		return i.RunID == old.RunID && strings.HasPrefix(i.Key, runKey(old.RunID, "publish/"))
 	}) {
@@ -826,7 +903,8 @@ func TestGenerationsFixtureAndRedrive(t *testing.T) {
 	task := taskARN(41)
 	req := cloudstage.ReviewRequest{RunID: base.RunID, Bucket: testBucket, Provider: p.Provider, ReviewerID: p.ReviewerKey(), ProviderAttemptID: p.ProviderAttemptID}
 	state := strings.ToUpper(p.Provider[:1]) + p.Provider[1:] + "Review1"
-	_, done := w.task(state, w.iteration(prev, 0), task, callDigest(t, s, "review", req), "review", "")
+	reviewSchedule, done := w.task(state, w.iteration(prev, 0), task, callDigest(t, s, "review", req), "review", "")
+	reviewTask := task
 	w.end(t, s, base, types.ExecutionStatusFailed, done)
 	fullStop(t, s, task, w.arn())
 	before := runLoad(t, url, s, false)
@@ -835,9 +913,9 @@ func TestGenerationsFixtureAndRedrive(t *testing.T) {
 	}
 	firstKey := p.ProviderAttemptID
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE generation=0 AND kind='review' AND fixture AND step_folder LIKE '%'||$1`, firstKey)
-	get(t, c, 2, `SELECT count(*) FROM mar_index.steps WHERE generation=0 AND kind IN ('admission','preparation') AND NOT fixture`)
+	get(t, c, 2, `SELECT count(*) FROM mar_index.steps WHERE generation=0 AND kind IN ('admission','prepare') AND NOT fixture`)
 
-	// Redrive retries the same natural slot. Prior waits still belong to it.
+	// Redrive retries the same slot. The commit was bound to the first launch.
 	redrive := w.event(types.HistoryEventTypeExecutionRedriven, int64(len(w.events))).Id
 	_, done = w.task(state, w.iteration(redrive, 0), "", "", "", "ECS.AmazonECSException")
 	w.end(t, s, base, types.ExecutionStatusSucceeded, done)
@@ -874,9 +952,10 @@ func TestGenerationsFixtureAndRedrive(t *testing.T) {
 	get(t, c, 1, `SELECT count(*) FROM mar_index.executions WHERE run_id=$1 AND generation=0 AND redrive_count=1 AND status='SUCCEEDED' AND jsonb_array_length(sources)>=3`, base.RunID)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.timing WHERE run_id=$1 AND scope='execution' AND kind='ResumeCanaryMachineNormalizeRetryWait1'`, base.RunID)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND generation=0 AND kind='review' AND launch_ordinal=0
-		AND task_arn IS NULL AND unavailable->>'task_arn'='ambiguous_attempt' AND step_folder LIKE '%'||$2`, base.RunID, firstKey)
-	get(t, c, 0, `SELECT count(*) FROM mar_index.timing WHERE run_id=$1 AND step_folder LIKE '%'||$2`, base.RunID, firstKey)
-	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND generation=1 AND kind='extract' AND fixture AND step_folder LIKE '%'||$2`, base.RunID, next.ConsolidationAttemptID)
+		AND step_folder LIKE '%'||$2 AND task_arn=$3 AND schedule_event_id=$4`, base.RunID, firstKey, reviewTask, reviewSchedule)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.timing WHERE run_id=$1 AND step_folder LIKE '%'||$2 AND timing_key=$3`,
+		base.RunID, firstKey, fmt.Sprintf("workflow/%d", reviewSchedule))
+	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND generation=1 AND kind='normalize' AND fixture AND step_folder LIKE '%'||$2`, base.RunID, next.ConsolidationAttemptID)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND generation=1 AND kind='review'`, base.RunID)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.executions WHERE run_id=$1 AND generation=1 AND requested_by=21`, base.RunID)
 }

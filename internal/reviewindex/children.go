@@ -61,7 +61,7 @@ func (p *projection) projectAttempt(r *row, g int64, id slot, a *attempt, all ma
 		// Only an attempt that produced output, kept or discarded, had
 		// findings to record.
 		switch a.consolidate.SchemaVersion {
-		case normalizationV5, normalizationV6:
+		case consolidateV5, consolidateV6:
 			if a.consolidate.ConsolidatedOutput == nil && a.consolidate.DiscardedConsolidatedOutput == nil {
 				break
 			}

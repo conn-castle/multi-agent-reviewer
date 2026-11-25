@@ -100,6 +100,7 @@ func (r *row) json() map[string]any {
 type Issue struct {
 	RunID        string `json:"run_id,omitempty"`
 	Key          string `json:"key"`
+	SourceKey    string `json:"source_key,omitempty"`
 	Reason       string `json:"reason"`
 	unrecognized bool
 	EventIDs     []int64 `json:"event_ids,omitempty"`
@@ -163,6 +164,26 @@ func (p *projection) sourceFor(r *row, keys ...string) {
 		if o := p.objects[key]; o.sum != "" && o.reason == "" {
 			r.sources[key] = o.sum
 		}
+	}
+}
+
+// stepPath maps historical artifact prefixes to the current step names.
+func stepPath(rel string) string {
+	step, rest, ok := strings.Cut(rel, "/")
+	if !ok {
+		return rel
+	}
+	switch step {
+	case "preparation":
+		return "prepare/" + rest
+	case "extraction":
+		return "normalize/" + rest
+	case "normalization":
+		return "consolidate/" + rest
+	case "finalization":
+		return "publish/" + rest
+	default:
+		return rel
 	}
 }
 
@@ -779,13 +800,13 @@ func attemptKind(rel string) string {
 	case len(parts) == 5 && parts[0] == "providers" && reviewsettings.Known(parts[1]) && parts[2] == "review" && artifacts.ValidID(parts[3]) && parts[4] == "manifest.json":
 		return "review"
 	case len(parts) == 4 && parts[0] == "normalize" && reviewsettings.ValidInstanceID(parts[1]) && artifacts.ValidID(parts[2]) && parts[3] == manifests.FindingsResultFile:
-		return "extract"
+		return "normalize"
 	case len(parts) == 3 && parts[0] == "consolidate" && artifacts.ValidID(parts[1]) && parts[2] == manifests.FindingsResultFile:
-		return "normalize"
+		return "consolidate"
 	case len(parts) == 4 && parts[0] == "extraction" && (reviewsettings.ValidInstanceID(parts[1]) || reviewsettings.Known(parts[1])) && artifacts.ValidID(parts[2]) && parts[3] == "manifest.json":
-		return "extract"
-	case len(parts) == 3 && parts[0] == "normalization" && artifacts.ValidID(parts[1]) && parts[2] == "manifest.json":
 		return "normalize"
+	case len(parts) == 3 && parts[0] == "normalization" && artifacts.ValidID(parts[1]) && parts[2] == "manifest.json":
+		return "consolidate"
 	}
 	return ""
 }
@@ -828,7 +849,7 @@ func fileKey(key string) bool {
 		return true
 	}
 	parent, name := path.Split(rel)
-	if name == manifests.NormalizationLaunchEvidenceName && attemptKind(parent+manifests.FindingsResultFile) == "extract" {
+	if name == manifests.NormalizationLaunchEvidenceName && attemptKind(parent+manifests.FindingsResultFile) == "normalize" {
 		return true
 	}
 	if folder, capture, ok := strings.Cut(rel, "/evidence/"); ok && attemptKind(folder+"/manifest.json") != "" {
@@ -853,7 +874,7 @@ var attemptFiles = map[string]bool{"native-output": true, "instruction": true, "
 func auxiliary(rel string) bool {
 	folder, _, evidence := strings.Cut(rel, "/evidence/")
 	if strings.HasPrefix(rel, "normalize/") && path.Base(rel) == manifests.NormalizationLaunchEvidenceName &&
-		attemptKind(path.Dir(rel)+"/"+manifests.FindingsResultFile) == "extract" {
+		attemptKind(path.Dir(rel)+"/"+manifests.FindingsResultFile) == "normalize" {
 		return true
 	}
 	if evidence && strings.HasPrefix(folder, "review/") && attemptKind(folder+"/"+manifests.ReviewResultFile) == "review" {

@@ -191,7 +191,7 @@ func TestCallbackWithWrongDigestWithholdsAttemptFactsAndChildren(t *testing.T) {
 		hasIssue(t, r, runKey(i.RunID, manifests.NormalizeResultPath(p.ReviewerKey(), i.ConsolidationAttemptID)), "hash_mismatch")
 	}
 	hasIssue(t, r, runKey(i.RunID, manifests.ConsolidateResultPath(i.ConsolidationAttemptID)), "hash_mismatch")
-	get(t, c, 3, `SELECT count(*) FROM mar_index.steps WHERE kind IN ('extract','normalize')
+	get(t, c, 3, `SELECT count(*) FROM mar_index.steps WHERE kind IN ('normalize','consolidate')
 		AND task_arn IS NOT NULL AND outcome IS NULL AND unavailable->>'outcome'='hash_mismatch'`)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.findings`)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.warnings`)
@@ -299,7 +299,7 @@ func TestRecordedModelOutsideSettingsIsIndexed(t *testing.T) {
 	if len(r.Issues) != 0 {
 		t.Fatalf("recorded model was treated as an issue: %+v", r.Issues)
 	}
-	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE kind='normalize' AND requested_model='unselected-model' AND agent=$1`, n.Agent)
+	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE kind='consolidate' AND requested_model='unselected-model' AND agent=$1`, n.Agent)
 	get(t, c, true, `SELECT count(*) > 0 FROM mar_index.warnings`)
 }
 
@@ -449,18 +449,18 @@ func TestNormalizationOutputUsesPublishStageLimit(t *testing.T) {
 	i := completeRun(t, s)
 	historicalFindings(t, s, i)
 	p := i.Providers[0]
-	extRel := manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)
-	extKey := runKey(i.RunID, extRel)
-	outKey := runKey(i.RunID, strings.TrimSuffix(extRel, "manifest.json")+manifests.NormalizationOutputName)
+	normalizeRel := manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)
+	normalizeKey := runKey(i.RunID, normalizeRel)
+	outKey := runKey(i.RunID, strings.TrimSuffix(normalizeRel, "manifest.json")+manifests.NormalizationOutputName)
 	// Trailing whitespace keeps the document valid while exceeding the limit.
 	body := append(storedBytes(t, s, outKey), bytes.Repeat([]byte(" "), findings.OutputLimitBytes)...)
 	if err := os.WriteFile(s.path(outKey), body, 0600); err != nil {
 		t.Fatal(err)
 	}
 	size, sum := artifacts.HashBytes(body)
-	e := stored[map[string]json.RawMessage](t, s, extKey)
+	e := stored[map[string]json.RawMessage](t, s, normalizeKey)
 	e["extraction_output"] = encode(t, manifests.RetainedObject{Path: manifests.NormalizationOutputName, SizeBytes: size, SHA256: sum})
-	if _, err := manifests.DecodeNormalizationAttempt(replaceStored(t, s, extKey, e)); err != nil {
+	if _, err := manifests.DecodeNormalizationAttempt(replaceStored(t, s, normalizeKey, e)); err != nil {
 		t.Fatal(err)
 	}
 	identity := func(rel string) manifests.ObjectIdentity {
@@ -468,14 +468,20 @@ func TestNormalizationOutputUsesPublishStageLimit(t *testing.T) {
 		return manifests.ObjectIdentity{Path: rel, SizeBytes: n, SHA256: h}
 	}
 	digest, err := cloudstage.CompletionResultDigest([]manifests.ObjectIdentity{identity("run-manifest.json"),
-		identity(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)), identity(extRel)})
+		identity(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)), identity(normalizeRel)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	replaceCallback(t, s, i.RunID, taskARN(20), digest)
 	r := runLoad(t, url, s, false)
-	hasIssue(t, r, outKey, "invalid_record")
-	get(t, c, 0, `SELECT count(*) FROM mar_index.findings WHERE step_folder=$1`, strings.TrimSuffix(extRel, "/manifest.json"))
+	folder := manifests.NormalizePrefix(p.ReviewerKey(), i.ConsolidationAttemptID)
+	issueKey := runKey(i.RunID, folder+"/"+manifests.NormalizationOutputName)
+	if !slices.ContainsFunc(r.Issues, func(issue reviewindex.Issue) bool {
+		return issue.Key == issueKey && issue.SourceKey == outKey && issue.Reason == "invalid_record"
+	}) {
+		t.Fatalf("missing Normalize issue for %s (source %s): %+v", issueKey, outKey, r.Issues)
+	}
+	get(t, c, 0, `SELECT count(*) FROM mar_index.findings WHERE step_folder=$1`, folder)
 	get(t, c, 2, `SELECT count(*) FROM mar_index.findings`)
 }
 
@@ -530,13 +536,13 @@ func TestSkippedNormalizationAfterProviderFailureIsNotMissing(t *testing.T) {
 	fullStop(t, s, reviewTask, w.arn())
 	fullStop(t, s, normalizeTask, w.arn())
 	r := runLoad(t, url, s, false)
-	extKey := runKey(i.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID))
+	normalizeKey := runKey(i.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID))
 	for _, issue := range r.Issues {
-		if issue.Key == extKey {
+		if issue.Key == normalizeKey {
 			t.Fatalf("expected Normalize skip reported: %+v", issue)
 		}
 	}
-	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE kind='extract' AND task_arn=$1 AND outcome IS NULL
+	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE kind='normalize' AND task_arn=$1 AND outcome IS NULL
 		AND unavailable->>'outcome'='not_recorded_in_layout'`, normalizeTask)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE kind='review' AND outcome='failed'`)
 }
