@@ -88,7 +88,7 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		case retErr != nil:
 			record.Outcome = "failed"
 			record.FailurePhase = withFailureDetail(outcome, retErr).Phase
-		case record.GitHubReviewID > 0:
+		case record.GitHubReviewID > 0 && !record.Fixture:
 			record.Outcome = "published"
 		default:
 			record.Outcome = "skipped"
@@ -104,10 +104,14 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		finished(err)
 		if err != nil {
 			outcome.DiagnosticsIncomplete = true
+			reviewID := slog.Int64("github_review_id", record.GitHubReviewID)
+			if record.Fixture {
+				reviewID = slog.String("fixture_review_id", strconv.FormatInt(record.GitHubReviewID, 10))
+			}
 			slog.ErrorContext(writeCtx, "publish_result_storage_failed", "run_id", req.RunID,
 				"key", publish.TaskResultKey(req.RunID, generation, req.RedriveCount),
 				"generation", generation, "redrive_count", req.RedriveCount, "outcome", record.Outcome,
-				"github_review_id", record.GitHubReviewID, "history_run_id", record.HistoryRunID, logctx.CauseOf(err).Attr())
+				"fixture", record.Fixture, reviewID, "history_run_id", record.HistoryRunID, logctx.CauseOf(err).Attr())
 		}
 	}
 	phase = telemetry.StartStage(ctx, "capture_task_metadata")
@@ -191,7 +195,14 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		defer telemetry.MarkPart(ctx, "finalize")()
 		return publish.Run(ctx, finalReq, publish.Deps{Store: store, DB: db, Publisher: publisher, FixturePublication: req.SkipGitHub, Now: host.Now, AuthorizeWrite: authorize})
 	}()
-	if result.Publication != nil && !req.SkipGitHub {
+	if result.HistoryRunID != "" {
+		record.FinalizedAt = &result.Recorded.FinalizedAt
+		if committed := result.Recorded.Publication; committed != nil {
+			record.GitHubReviewID = committed.ReviewID
+			record.GitHubReviewURL = committed.URL
+			record.PublisherLogin = committed.Login
+		}
+	} else if result.Publication != nil && !req.SkipGitHub {
 		record.GitHubReviewID = max(result.Publication.ReviewID, 0)
 	}
 	if result.Rendered != nil {

@@ -164,8 +164,8 @@ type publishTestDB struct{ closed bool }
 func (*publishTestDB) ExistingPublication(context.Context, string) (*postgres.Publication, error) {
 	return nil, nil
 }
-func (*publishTestDB) Record(context.Context, postgres.Record, func(context.Context) error) error {
-	return nil
+func (*publishTestDB) Record(context.Context, postgres.Record, func(context.Context) error) (postgres.RecordedPublication, error) {
+	return postgres.RecordedPublication{}, nil
 }
 func (d *publishTestDB) Close() { d.closed = true }
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -777,6 +778,7 @@ func TestLoadProjectsPublishResultAndHistoricalTiming(t *testing.T) {
 	get(t, c, true, `SELECT generation=1 AND redrive_count=2 AND outcome='published' AND classification='success' AND github_review_id=451
 		AND history_run_id=run_id AND inline_comments=0 AND source_findings=2 AND task->>'TaskARN'=$2
 		AND resources->>'sample_count'='3' AND events->0->>'request_id'='test-request'
+		AND fixture_review_id IS NULL AND github_review_url IS NULL AND publisher_login IS NULL AND finalized_at IS NULL
 		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$3`, current.RunID, taskARN(70), newKey)
 	get(t, c, true, `SELECT outcome IS NULL AND github_review_id IS NULL AND task->>'TaskARN'=$2
 		AND events->0->>'duration_ms'='13' AND events->1->>'name'='stage'
@@ -869,8 +871,10 @@ func TestLoadPublishMatchesEarlierLaunchAndChecksMissingResumeResult(t *testing.
 	}
 
 	result["redrive_count"] = 1
+	result["schema_version"] = "publish-result.v2"
 	result["outcome"], result["classification"] = "published", "success"
-	result["github_review_id"], result["history_run_id"] = 451, i.RunID
+	result["github_review_id"], result["history_run_id"] = "451", i.RunID
+	result["github_review_url"], result["publisher_login"], result["finalized_at"] = "https://example.invalid/reviews/451", "mar-test", "2026-11-22T12:00:00.123456Z"
 	result["marker"] = fmt.Sprintf(`<!-- mar-review run="%s" -->`, i.RunID)
 	delete(result, "failure_phase")
 	task := result["measurements"].(map[string]any)["task"].(map[string]any)
@@ -878,6 +882,8 @@ func TestLoadPublishMatchesEarlierLaunchAndChecksMissingResumeResult(t *testing.
 	put(t, s, runKey(i.RunID, absent), encode(t, result))
 	_ = runLoad(t, url, s, false)
 	get(t, c, true, `SELECT task->>'TaskARN'=$3 AND github_review_id=451 AND history_run_id=run_id
+		AND fixture_review_id IS NULL AND github_review_url='https://example.invalid/reviews/451'
+		AND publisher_login='mar-test' AND finalized_at='2026-11-22T12:00:00.123456Z'::timestamptz
 		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$2`, i.RunID, absent, taskARN(77))
 
 	task["TaskARN"] = taskARN(74)
@@ -886,6 +892,48 @@ func TestLoadPublishMatchesEarlierLaunchAndChecksMissingResumeResult(t *testing.
 	}
 	r = runLoad(t, url, s, false)
 	hasIssue(t, r, runKey(i.RunID, absent), "hash_mismatch")
+}
+
+func TestLoadKeepsValidFixturePublicationWhenOtherResultsAreInvalid(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := start(t, s, "fixture", reviewer.Codex)
+	const path = "publish/0-0/result.json"
+	const id = "4611686018427387905"
+	const at = "2026-11-22T12:00:00.123456Z"
+	reviewURL := "https://example.invalid/reviews/" + i.RunID
+	valid := map[string]any{
+		"schema_version": "publish-result.v2", "run_id": i.RunID, "generation": 0, "redrive_count": 0,
+		"outcome": "skipped", "classification": "success", "fixture": true, "history_run_id": i.RunID,
+		"github_review_id": id, "github_review_url": reviewURL, "publisher_login": "fixture", "finalized_at": at,
+		"marker": fmt.Sprintf(`<!-- mar-review run="%s" -->`, i.RunID),
+		"measurements": map[string]any{"events": []any{map[string]any{
+			"version": "stage-timing.v1", "run_id": i.RunID, "stage": "finalize", "name": "stage",
+			"phase": "completed", "time": origin, "elapsed_ms": 14,
+		}}},
+	}
+	put(t, s, runKey(i.RunID, path), encode(t, valid))
+	var invalidKeys []string
+	for n, bad := range []struct{ key, value string }{
+		{"github_review_url", "https://example.invalid/\x00review"},
+		{"publisher_login", "fixture\x00"},
+		{"finalized_at", "0000-01-01T00:00:00Z"},
+	} {
+		result := maps.Clone(valid)
+		result["redrive_count"], result[bad.key] = n+1, bad.value
+		key := runKey(i.RunID, fmt.Sprintf("publish/0-%d/result.json", n+1))
+		put(t, s, key, encode(t, result))
+		invalidKeys = append(invalidKeys, key)
+	}
+	report := runLoad(t, url, s, false)
+	for _, key := range invalidKeys {
+		hasIssue(t, report, key, "invalid_record")
+	}
+	get(t, c, 1, `SELECT count(*) FROM mar_index.publish_results WHERE run_id=$1`, i.RunID)
+	get(t, c, true, `SELECT fixture AND github_review_id IS NULL AND fixture_review_id::text=$3
+		AND github_review_url IS NULL AND publisher_login IS NULL
+		AND fixture_review_url=$4 AND fixture_publisher_login='fixture' AND finalized_at=$5::text::timestamptz
+		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$2`, i.RunID, path, id, reviewURL, at)
 }
 
 func TestGenerationsFixtureAndRedrive(t *testing.T) {
@@ -1162,7 +1210,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	execSQL(t, c, `CREATE TABLE public.index_sentinel (value integer); INSERT INTO public.index_sentinel VALUES (17);
 		CREATE SCHEMA independent; CREATE TABLE independent.index_sentinel(value integer); INSERT INTO independent.index_sentinel VALUES (27);
 		UPDATE mar_index.schema_version SET version=1`)
-	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 4, use --rebuild" {
+	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 5, use --rebuild" {
 		t.Fatalf("expected version error, got %v", err)
 	}
 	execSQL(t, c, `CREATE VIEW independent.outside AS SELECT run_id FROM mar_index.reviews`)
@@ -1202,7 +1250,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	// Rebuild does not compare definitions: what is attached to the loader's
 	// own tables is dropped with them.
 	runLoad(t, url, s, true)
-	get(t, c, 4, `SELECT version FROM mar_index.schema_version`)
+	get(t, c, 5, `SELECT version FROM mar_index.schema_version`)
 	get(t, c, 0, `SELECT count(*) FROM pg_attribute WHERE attrelid='mar_index.reviews'::regclass AND attname='operator_column'`)
 	get(t, c, 0, `SELECT count(*) FROM pg_statistic_ext WHERE stxname='inside_statistics'`)
 

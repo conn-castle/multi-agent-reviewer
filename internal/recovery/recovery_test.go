@@ -466,16 +466,16 @@ func (d *database) LockPublication(context.Context, string) (func(), error) {
 func (d *database) ExistingPublication(context.Context, string) (*postgres.Publication, error) {
 	return d.publication, nil
 }
-func (d *database) Record(ctx context.Context, r postgres.Record, beforeCommit func(context.Context) error) error {
+func (d *database) Record(ctx context.Context, r postgres.Record, beforeCommit func(context.Context) error) (postgres.RecordedPublication, error) {
 	if beforeCommit != nil {
 		if err := beforeCommit(ctx); err != nil {
-			return err
+			return postgres.RecordedPublication{}, err
 		}
 	}
 	if r.Run.GitHubReviewID != nil {
 		d.publication = &postgres.Publication{ReviewID: *r.Run.GitHubReviewID, URL: r.Run.GitHubReviewURL, Commit: r.Run.GitHubReviewCommit, Login: r.Run.PublisherLogin}
 	}
-	return nil
+	return postgres.RecordedPublication{Publication: d.publication, FinalizedAt: r.Run.PublishCompletedAt}, nil
 }
 
 type publisher struct {

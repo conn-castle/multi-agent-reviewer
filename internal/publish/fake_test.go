@@ -46,25 +46,25 @@ func (db *MemoryDB) ExistingPublication(_ context.Context, runID string) (*postg
 }
 
 // Record implements Database.
-func (db *MemoryDB) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) error {
+func (db *MemoryDB) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) (postgres.RecordedPublication, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	// Nothing is applied until every check passes, as with a rolled-back COMMIT.
 	if beforeCommit != nil {
 		if err := beforeCommit(ctx); err != nil {
-			return err
+			return postgres.RecordedPublication{}, err
 		}
 	}
 	if db.FailCommit {
-		return fmt.Errorf("database transaction could not commit")
+		return postgres.RecordedPublication{}, fmt.Errorf("database transaction could not commit")
 	}
 	if existing, ok := db.Runs[rec.Run.RunID]; ok {
 		if !sameMemoryRunIdentity(existing, rec.Run) {
-			return fmt.Errorf("review run %s already exists with a different identity", rec.Run.RunID)
+			return postgres.RecordedPublication{}, fmt.Errorf("review run %s already exists with a different identity", rec.Run.RunID)
 		}
 		if existing.GitHubReviewID != nil {
 			if rec.Run.GitHubReviewID != nil && *rec.Run.GitHubReviewID != *existing.GitHubReviewID {
-				return fmt.Errorf("review run already has a different GitHub identity")
+				return postgres.RecordedPublication{}, fmt.Errorf("review run already has a different GitHub identity")
 			}
 			rec.Run.GitHubReviewID = existing.GitHubReviewID
 			rec.Run.GitHubReviewURL = existing.GitHubReviewURL
@@ -77,14 +77,21 @@ func (db *MemoryDB) Record(ctx context.Context, rec postgres.Record, beforeCommi
 		key := attemptKey(attempt)
 		if existing, ok := db.Attempts[key]; ok {
 			if existing.Outcome != attempt.Outcome || existing.Classification != attempt.Classification || existing.ManifestSHA256 != attempt.ManifestSHA256 {
-				return fmt.Errorf("stage attempt %s already exists with a different identity", attempt.AttemptID)
+				return postgres.RecordedPublication{}, fmt.Errorf("stage attempt %s already exists with a different identity", attempt.AttemptID)
 			}
 			continue
 		}
 		db.Attempts[key] = attempt
 	}
 	db.Runs[rec.Run.RunID] = rec.Run
-	return nil
+	recorded := postgres.RecordedPublication{FinalizedAt: rec.Run.PublishCompletedAt}
+	if rec.Run.GitHubReviewID != nil {
+		recorded.Publication = &postgres.Publication{
+			ReviewID: *rec.Run.GitHubReviewID, URL: rec.Run.GitHubReviewURL,
+			Commit: rec.Run.GitHubReviewCommit, Login: rec.Run.PublisherLogin,
+		}
+	}
+	return recorded, nil
 }
 
 func sameMemoryRunIdentity(a, b postgres.RunRow) bool {

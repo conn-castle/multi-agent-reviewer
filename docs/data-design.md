@@ -134,6 +134,10 @@ names and schemas are set when each part is built.
   automatic or manual.
 - **Step results.** Each reviewer's review text, each reviewer's extracted
   findings, the combined comments.
+- **Publish result.** Written after the history transaction. A confirmed
+  commit records the row's finalization time and any GitHub review ID, URL,
+  and publisher login, including reuse and synthetic fixture reviews. The
+  prepared head supplies the review commit.
 - **Publication receipt.** Written in the same step as the successful publish.
   After posting, MAR reads the review's comments back from GitHub and binds
   each to its finding by an identity carried in the comment. A finding shown

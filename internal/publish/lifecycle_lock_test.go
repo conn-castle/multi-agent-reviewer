@@ -131,9 +131,9 @@ type retiredMidTransaction struct {
 	retire func() error
 }
 
-func (d retiredMidTransaction) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) error {
+func (d retiredMidTransaction) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) (postgres.RecordedPublication, error) {
 	if err := d.retire(); err != nil {
-		return err
+		return postgres.RecordedPublication{}, err
 	}
 	return d.MemoryDB.Record(ctx, rec, beforeCommit)
 }
@@ -220,7 +220,7 @@ type committingDB struct {
 	log func(string)
 }
 
-func (d committingDB) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) error {
+func (d committingDB) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) (postgres.RecordedPublication, error) {
 	return d.MemoryDB.Record(ctx, rec, func(ctx context.Context) error {
 		if err := beforeCommit(ctx); err != nil {
 			return err
@@ -267,9 +267,9 @@ func (refusalIgnoringPublisher) Create(ctx context.Context, _, _ string, _ int, 
 
 type refusalIgnoringDB struct{ *MemoryDB }
 
-func (refusalIgnoringDB) Record(ctx context.Context, _ postgres.Record, beforeCommit func(context.Context) error) error {
+func (refusalIgnoringDB) Record(ctx context.Context, _ postgres.Record, beforeCommit func(context.Context) error) (postgres.RecordedPublication, error) {
 	_ = beforeCommit(ctx)
-	return nil
+	return postgres.RecordedPublication{}, nil
 }
 
 func TestPublishLogsRefusedWriteAsFailed(t *testing.T) {

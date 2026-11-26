@@ -217,35 +217,89 @@ function taskTiming(path, obj) {
       image:identity(c.Image),digest:identity(c.ImageID)}))};
 }
 
+function validFinalizedAt(value) {
+  if (typeof value!=='string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(value) || value.startsWith('0000-') ||
+      /^0001-01-01T00:00:00(?:\.0{1,6})?Z$/.test(value)) return false;
+  const time=Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0,19)===value.slice(0,19);
+}
+
+const publishResultKeys=new Set([
+  'schema_version','run_id','generation','redrive_count','outcome','classification','failure_phase','fixture',
+  'github_review_id','github_review_url','publisher_login','finalized_at','marker','source_findings',
+  'inline_comments','fidelity_warnings','history_run_id','measurements','resources',
+]);
+const publishMeasurementKeys=new Set(['events','task']);
+const publishEventKeys=new Set([
+  'version','name','phase','time','elapsed_ms','duration_ms','outcome','run_id','stage','operation','resource',
+  'request_id','http_status','response_sha256','response_bytes','lambda_request_id','provider','reviewer_id',
+  'attempt_id','error_type','message','error_code','deadline_exceeded','cancelled',
+]);
+const publishTaskKeys=new Set(['version','TaskARN','Family','Revision','PullStartedAt','PullStoppedAt','Containers']);
+const publishContainerKeys=new Set(['Image','ImageID','KnownStatus','ExitCode','CreatedAt','StartedAt','FinishedAt']);
+
+function onlyKeys(value, keys) {
+  return value!==null && typeof value==='object' && !Array.isArray(value) && Object.keys(value).every(key=>keys.has(key));
+}
+
 function publishResult(path, match, run, obj) {
   const generation=Number(match[1]), redrive=Number(match[2]), marker=`<!-- mar-review run="${run}" -->`;
-  if (!run || obj?.schema_version!=='publish-result.v1' || obj.run_id!==run || obj.generation!==generation ||
+  if (!onlyKeys(obj,publishResultKeys)) return undefined;
+  const v2=obj.schema_version==='publish-result.v2';
+  const historyRunID=obj.history_run_id==='' ? undefined : obj.history_run_id;
+  if (!run || (!v2 && obj?.schema_version!=='publish-result.v1') || obj.run_id!==run || obj.generation!==generation ||
       obj.redrive_count!==redrive || !Number.isSafeInteger(generation) || redrive>0x7fffffff ||
       !identity(obj.classification) || (obj.fixture!==undefined && typeof obj.fixture!=='boolean') ||
       (obj.marker!==undefined && obj.marker!==marker) ||
-      (obj.history_run_id!==undefined && obj.history_run_id!==run) ||
-      (obj.github_review_id!==undefined && (!Number.isSafeInteger(obj.github_review_id) || obj.github_review_id<1 || !obj.marker || obj.fixture))) return undefined;
-  if (obj.outcome==='published' ? !obj.github_review_id || !obj.history_run_id || obj.failure_phase!==undefined :
-      obj.outcome==='skipped' ? obj.github_review_id!==undefined || !obj.history_run_id || obj.failure_phase!==undefined :
-      obj.outcome!=='failed' || !identity(obj.failure_phase) || obj.history_run_id!==undefined) return undefined;
+      (historyRunID!==undefined && historyRunID!==run)) return undefined;
+  const recorded=historyRunID===run, fixtureReview=v2 && obj.fixture && recorded;
+  const id=!v2 && (obj.github_review_id===null || obj.github_review_id===0) ? undefined : obj.github_review_id;
+  const hasReview=id!==undefined;
+  if (hasReview) {
+    if (!obj.marker || (obj.fixture && !fixtureReview)) return undefined;
+    if (v2) {
+      if (typeof id!=='string' || !/^[1-9]\d{0,18}$/.test(id) || BigInt(id)>9223372036854775807n) return undefined;
+    } else if (!Number.isSafeInteger(id) || id<1) return undefined;
+  }
+  if (obj.outcome==='published' ? !hasReview || obj.fixture || !recorded || obj.failure_phase!==undefined :
+      obj.outcome==='skipped' ? (hasReview && !fixtureReview) || !recorded || obj.failure_phase!==undefined :
+      obj.outcome!=='failed' || !identity(obj.failure_phase) || recorded) return undefined;
+  const {github_review_url, publisher_login, finalized_at}=obj;
+  if (v2 && recorded) {
+    if (!validFinalizedAt(finalized_at)) return undefined;
+  } else if (finalized_at!==undefined) return undefined;
+  if (v2 && recorded && hasReview) {
+    if (typeof github_review_url!=='string' || !github_review_url.startsWith('https://') || /[ \t\r\n\0]/.test(github_review_url) ||
+        typeof publisher_login!=='string' || !publisher_login || publisher_login.includes('\0')) return undefined;
+  } else if (github_review_url!==undefined || publisher_login!==undefined) return undefined;
   const counts=['source_findings','inline_comments','fidelity_warnings'];
   if (counts.some(key=>obj[key]!==undefined && (!Number.isSafeInteger(obj[key]) || obj[key]<0))) return undefined;
   const {events,task}=obj.measurements ?? {};
-  if (!Array.isArray(events) || !events.length ||
+  if (!onlyKeys(obj.measurements,publishMeasurementKeys) || !Array.isArray(events) || !events.length ||
       events.some((e,i)=>{
+        if (!onlyKeys(e,publishEventKeys)) return true;
         const final=e?.name==='stage' && e.phase==='completed' && e.duration_ms===undefined;
         return e?.version!=='stage-timing.v1' || e.run_id!==run || e.stage!=='finalize' || !identity(e.name) ||
           !timestamp(e.time) || number(e.elapsed_ms)===undefined || final!==(i===events.length-1) ||
           (!final && !(e.phase==='started' && e.duration_ms===undefined || e.phase==='completed' && number(e.duration_ms)!==undefined));
-      }) || (task!==undefined && (task?.version!=='task-timing.v1' || !ecsTaskARN(task.TaskARN)))) return undefined;
+      })) return undefined;
+  if (task!==undefined) {
+    if (!onlyKeys(task,publishTaskKeys) || task.version!=='task-timing.v1' || !ecsTaskARN(task.TaskARN)) return undefined;
+    if (task.Containers!=null &&
+        (!Array.isArray(task.Containers) || task.Containers.some(container=>!onlyKeys(container,publishContainerKeys)))) return undefined;
+  }
   const resources=obj.resources && Object.fromEntries([
     'duration_seconds','sample_count','cpu_sample_count','sampled_seconds','sample_error_count','allocated_vcpu','allocated_memory_mib',
     'memory_peak_bytes','memory_peak_fraction','memory_working_set_peak_bytes','memory_working_set_peak_fraction',
     'memory_working_set_sample_count','cpu_average_fraction','cpu_p95_fraction','cpu_peak_fraction',
   ].filter(key=>number(obj.resources[key])!==undefined).map(key=>[key,obj.resources[key]]));
+  const reviewID=hasReview ? String(id) : undefined;
+  const publication=obj.fixture
+    ? {fixture_review_id:reviewID,fixture_review_url:github_review_url,fixture_publisher_login:publisher_login}
+    : {github_review_id:reviewID,github_review_url,publisher_login};
   return {path,generation,redrive_count:redrive,outcome:obj.outcome,classification:obj.classification,
-    failure_phase:obj.failure_phase,fixture:obj.fixture===true,github_review_id:obj.github_review_id,marker:obj.marker,
-    history_run_id:obj.history_run_id,...Object.fromEntries(counts.map(key=>[key,obj[key]])),
+    failure_phase:obj.failure_phase,fixture:obj.fixture===true,...publication,finalized_at,marker:obj.marker,
+    history_run_id:historyRunID,...Object.fromEntries(counts.map(key=>[key,obj[key]])),
     resources,task:task ? taskTiming(path,task) : undefined,events:events.map(event=>stageTiming(path,event))};
 }
 
@@ -423,7 +477,7 @@ function validTaskContainers(task) {
 export function inspectRun(directory) {
   const root = resolve(directory);
   if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) throw Error('Run root must be a real directory');
-  const report = { version: 'review-diagnostics.v2', run: basename(root), attempts: [], calls: [], captures: [], review_measurements: [], publish_results: [], launches: [], reconciliations: [], stages: [], tasks: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in Prepare, Review, or Publish results and historical task metadata.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
+  const report = { version: 'review-diagnostics.v3', run: basename(root), attempts: [], calls: [], captures: [], review_measurements: [], publish_results: [], launches: [], reconciliations: [], stages: [], tasks: [], stop_reports: [], unrelated_stop_reports: 0, execution_ends: [], joins: [], warnings: [], gaps: [], limitations: ['Native text, prompts, launch causes and fidelity-warning reasons are not included; warning reasons stay in the referenced protected artifact.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.', 'Workflow task timings come from Step Functions history; ECS provisioning and image pull fall inside started-to-completed and are detailed in Prepare, Review, or Publish results and historical task metadata.', 'A fidelity warning is an advisory model judgment; an empty warning list is not proof of fidelity.'] };
   const published=[], seenPublish=new Set();
   const rejectedLegacy=new Set();
   let legacyWorkflow;

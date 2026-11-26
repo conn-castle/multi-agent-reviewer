@@ -128,8 +128,17 @@ func (p *projection) projectPublish(keys []string, slots map[int64]map[slot][]*l
 		r.text("failure_phase", result.FailurePhase)
 		r.text("marker", result.Marker)
 		r.text("history_run_id", result.HistoryRunID)
+		fact(r, "finalized_at", result.FinalizedAt, "")
 		if result.GitHubReviewID != 0 {
-			r.set("github_review_id", result.GitHubReviewID)
+			if result.Fixture {
+				r.set("fixture_review_id", result.GitHubReviewID)
+				r.text("fixture_review_url", result.GitHubReviewURL)
+				r.text("fixture_publisher_login", result.PublisherLogin)
+			} else {
+				r.set("github_review_id", result.GitHubReviewID)
+				r.text("github_review_url", result.GitHubReviewURL)
+				r.text("publisher_login", result.PublisherLogin)
+			}
 		}
 		fact(r, "source_findings", result.SourceFindings, "")
 		fact(r, "inline_comments", result.InlineComments, "")

@@ -187,8 +187,8 @@ func TestHistoricalRunAndInputShapes(t *testing.T) {
 			}
 		})
 	}
-	get(t, c, int64(10), "SELECT min(projection_version) FROM mar_index.load_state")
-	get(t, c, int64(4), "SELECT version FROM mar_index.schema_version")
+	get(t, c, int64(11), "SELECT min(projection_version) FROM mar_index.load_state")
+	get(t, c, int64(5), "SELECT version FROM mar_index.schema_version")
 }
 
 func historicalResume(i hosted.ExecutionInput, root manifests.ObjectIdentity) hosted.ExecutionInput {

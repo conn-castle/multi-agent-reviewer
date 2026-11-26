@@ -149,7 +149,9 @@ CREATE TABLE mar_index.publish_results (
   run_id text NOT NULL CONSTRAINT publish_results_run_id_fkey REFERENCES mar_index.reviews,
   result_key text NOT NULL,
   generation bigint, redrive_count bigint, outcome text, classification text, failure_phase text,
-  fixture boolean, github_review_id bigint, marker text, history_run_id text,
+  fixture boolean, github_review_id bigint, github_review_url text, publisher_login text,
+  fixture_review_id bigint, fixture_review_url text, fixture_publisher_login text,
+  finalized_at timestamptz, marker text, history_run_id text,
   source_findings bigint, inline_comments bigint, fidelity_warnings bigint,
   task jsonb, resources jsonb, events jsonb NOT NULL,
   unavailable jsonb NOT NULL,
@@ -160,7 +162,7 @@ CREATE TABLE mar_index.publish_results (
 CREATE TABLE mar_index.schema_version (
   singleton boolean CONSTRAINT schema_version_pkey PRIMARY KEY CONSTRAINT schema_version_singleton_check CHECK (singleton), version bigint NOT NULL
 );
-INSERT INTO mar_index.schema_version VALUES (true, 4);
+INSERT INTO mar_index.schema_version VALUES (true, 5);
 
 CREATE TABLE mar_index.load_state (
   run_id text CONSTRAINT load_state_pkey PRIMARY KEY CONSTRAINT load_state_run_id_fkey REFERENCES mar_index.reviews,

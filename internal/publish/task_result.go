@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -16,7 +20,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
-const TaskResultSchema = "publish-result.v1"
+const (
+	TaskResultSchema   = "publish-result.v2"
+	taskResultSchemaV1 = "publish-result.v1"
+)
+
+var finalizedAtFormat = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$`)
 
 // TaskResult records the first orderly exit for one workflow generation and
 // redrive. It is evidence of the work whose decisions were made by Run.
@@ -32,55 +41,165 @@ type TaskResult struct {
 
 // TaskFacts are product facts that can be compared across task retries.
 type TaskFacts struct {
-	Outcome          string `json:"outcome"`
-	Classification   string `json:"classification"`
-	FailurePhase     string `json:"failure_phase,omitempty"`
-	Fixture          bool   `json:"fixture,omitempty"`
-	GitHubReviewID   int64  `json:"github_review_id,omitempty"`
-	Marker           string `json:"marker,omitempty"`
-	SourceFindings   *int   `json:"source_findings,omitempty"`
-	InlineComments   *int   `json:"inline_comments,omitempty"`
-	FidelityWarnings *int   `json:"fidelity_warnings,omitempty"`
-	HistoryRunID     string `json:"history_run_id,omitempty"`
+	Outcome          string     `json:"outcome"`
+	Classification   string     `json:"classification"`
+	FailurePhase     string     `json:"failure_phase,omitempty"`
+	Fixture          bool       `json:"fixture,omitempty"`
+	GitHubReviewID   int64      `json:"github_review_id,omitempty"`
+	GitHubReviewURL  string     `json:"github_review_url,omitempty"`
+	PublisherLogin   string     `json:"publisher_login,omitempty"`
+	FinalizedAt      *time.Time `json:"finalized_at,omitempty"`
+	Marker           string     `json:"marker,omitempty"`
+	SourceFindings   *int       `json:"source_findings,omitempty"`
+	InlineComments   *int       `json:"inline_comments,omitempty"`
+	FidelityWarnings *int       `json:"fidelity_warnings,omitempty"`
+	HistoryRunID     string     `json:"history_run_id,omitempty"`
+}
+
+// V2 encodes IDs as decimal strings so every BIGINT is portable to JavaScript.
+type taskResultV2 struct {
+	TaskResult
+	GitHubReviewID int64 `json:"github_review_id,omitempty,string"`
 }
 
 func TaskResultKey(run string, generation int64, redrive int32) string {
 	return fmt.Sprintf("%s/publish/%d-%d/result.json", artifacts.RunPrefix(run), generation, redrive)
 }
 
+// exactResultFields follows the typed record, including its embedded facts.
+// Free-form resource maps and scalar JSON types such as time.Time have no fields
+// that encoding/json binds by name.
+func exactResultFields(fields map[string]json.RawMessage, typ reflect.Type) bool {
+	matched := 0
+	for _, field := range reflect.VisibleFields(typ) {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if !field.IsExported() || name == "-" || field.Anonymous && name == "" {
+			continue
+		}
+		if name == "" {
+			name = field.Name
+		}
+		if raw, ok := fields[name]; ok {
+			if !exactResultValue(raw, field.Type) {
+				return false
+			}
+			matched++
+		}
+	}
+	return matched == len(fields)
+}
+
+func exactResultValue(raw json.RawMessage, typ reflect.Type) bool {
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	switch typ.Kind() {
+	case reflect.Struct:
+		if typ == reflect.TypeFor[time.Time]() {
+			return true
+		}
+		var fields map[string]json.RawMessage
+		return json.Unmarshal(raw, &fields) == nil && exactResultFields(fields, typ)
+	case reflect.Slice:
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return false
+		}
+		for _, item := range items {
+			if !exactResultValue(item, typ.Elem()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func DecodeTaskResult(body []byte, run string, generation int64, redrive int32) (TaskResult, error) {
 	var r TaskResult
-	if err := manifests.DecodeJSON(body, &r); err != nil {
+	if len(body) > artifacts.MaxManifestBytes {
+		return r, failure.New("publish result exceeds the size limit")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
 		return r, failure.Wrap("publish result JSON is invalid", err)
 	}
-	if !artifacts.ValidID(run) || generation < 0 || redrive < 0 || r.SchemaVersion != TaskResultSchema ||
-		r.RunID != run || r.Generation != generation || r.RedriveCount != redrive {
+	if !exactResultFields(fields, reflect.TypeFor[TaskResult]()) {
+		return r, failure.New("publish result has an unexpected field or object shape")
+	}
+	var schema string
+	if err := json.Unmarshal(fields["schema_version"], &schema); err != nil {
+		return r, failure.New("publish result schema is invalid")
+	}
+	switch schema {
+	case TaskResultSchema:
+		var v2 taskResultV2
+		if err := manifests.DecodeJSON(body, &v2); err != nil {
+			return r, failure.Wrap("publish result JSON is invalid", err)
+		}
+		r = v2.TaskResult
+		r.GitHubReviewID = v2.GitHubReviewID
+		if rawID := fields["github_review_id"]; rawID != nil {
+			var id string
+			if err := json.Unmarshal(rawID, &id); err != nil ||
+				r.GitHubReviewID <= 0 || id != strconv.FormatInt(r.GitHubReviewID, 10) {
+				return r, failure.New("publish result review ID must be a canonical positive decimal string")
+			}
+		}
+	case taskResultSchemaV1:
+		if err := manifests.DecodeJSON(body, &r); err != nil {
+			return r, failure.Wrap("publish result JSON is invalid", err)
+		}
+	default:
 		return r, failure.New("publish result identity or schema is invalid")
 	}
-	// Zero is a valid identity component, but its omission is invalid.
-	var identity struct {
-		Generation   *int64 `json:"generation"`
-		RedriveCount *int32 `json:"redrive_count"`
+	if !artifacts.ValidID(run) || generation < 0 || redrive < 0 ||
+		r.SchemaVersion != schema || r.RunID != run || r.Generation != generation || r.RedriveCount != redrive {
+		return r, failure.New("publish result identity or schema is invalid")
 	}
-	if err := json.Unmarshal(body, &identity); err != nil || identity.Generation == nil || identity.RedriveCount == nil {
-		return r, failure.New("publish result identity is incomplete")
+	// Zero is a valid identity component, but omission and null are invalid.
+	for _, name := range []string{"generation", "redrive_count"} {
+		if field := fields[name]; field == nil || bytes.Equal(field, []byte("null")) {
+			return r, failure.New("publish result identity is incomplete")
+		}
 	}
+	recorded := r.HistoryRunID != ""
+	hasReview := r.GitHubReviewID > 0
+	fixtureReview := schema == TaskResultSchema && r.Fixture && recorded
 	if logctx.Token(r.Classification) == "" || r.GitHubReviewID < 0 ||
-		r.HistoryRunID != "" && r.HistoryRunID != run || r.Marker != "" && r.Marker != MarkerLine(run) ||
-		r.GitHubReviewID > 0 && (r.Marker == "" || r.Fixture) {
+		recorded && r.HistoryRunID != run || r.Marker != "" && r.Marker != MarkerLine(run) ||
+		hasReview && (r.Marker == "" || r.Fixture && !fixtureReview) {
 		return r, failure.New("publish result facts are invalid")
+	}
+	if schema == TaskResultSchema && recorded {
+		var at string
+		if r.FinalizedAt == nil || r.FinalizedAt.IsZero() || r.FinalizedAt.Year() == 0 ||
+			json.Unmarshal(fields["finalized_at"], &at) != nil || !finalizedAtFormat.MatchString(at) {
+			return r, failure.New("publish result requires a UTC finalization time at microsecond precision")
+		}
+	} else if fields["finalized_at"] != nil {
+		return r, failure.New("publish result has an unexpected finalization time")
+	}
+	if schema == TaskResultSchema && recorded && hasReview {
+		if !validPublicationURL(r.GitHubReviewURL) || r.PublisherLogin == "" {
+			return r, failure.New("recorded review identity is incomplete")
+		}
+		if strings.ContainsRune(r.GitHubReviewURL, 0) || strings.ContainsRune(r.PublisherLogin, 0) {
+			return r, failure.New("recorded review identity contains a NUL character")
+		}
+	} else if fields["github_review_url"] != nil || fields["publisher_login"] != nil {
+		return r, failure.New("publish result has unexpected committed values")
 	}
 	switch r.Outcome {
 	case "published":
-		if r.GitHubReviewID < 1 || r.FailurePhase != "" || r.HistoryRunID == "" {
+		if !hasReview || r.Fixture || r.FailurePhase != "" || !recorded {
 			return r, failure.New("published result is incomplete")
 		}
 	case "skipped":
-		if r.GitHubReviewID != 0 || r.FailurePhase != "" || r.HistoryRunID == "" {
+		if hasReview && !fixtureReview || r.FailurePhase != "" || !recorded {
 			return r, failure.New("skipped publish result is inconsistent")
 		}
 	case "failed":
-		if logctx.Token(r.FailurePhase) == "" || r.HistoryRunID != "" {
+		if logctx.Token(r.FailurePhase) == "" || recorded {
 			return r, failure.New("failed publish result is inconsistent")
 		}
 	default:
@@ -112,7 +231,7 @@ func DecodeTaskResult(body []byte, run string, generation int64, redrive int32) 
 // WriteTaskResult conditionally creates the result. The winning invocation's
 // measurements are retained when a retry confirms the same publication facts.
 func WriteTaskResult(ctx context.Context, store artifacts.Store, bucket string, r TaskResult) error {
-	body, err := json.Marshal(r)
+	body, err := json.Marshal(taskResultV2{TaskResult: r, GitHubReviewID: r.GitHubReviewID})
 	if err != nil {
 		return failure.Wrap("publish result could not be encoded", err)
 	}
@@ -143,8 +262,25 @@ func WriteTaskResult(ctx context.Context, store artifacts.Store, bucket string, 
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(existing.TaskFacts, r.TaskFacts) {
+	if !sameTaskFacts(existing, r) {
 		return failure.New("existing publish result disagrees with the publication facts")
 	}
 	return nil
+}
+
+func sameTaskFacts(existing, next TaskResult) bool {
+	prior, current := existing.TaskFacts, next.TaskFacts
+	if existing.SchemaVersion == taskResultSchemaV1 {
+		current.GitHubReviewURL, current.PublisherLogin = "", ""
+		if prior.Fixture {
+			current.GitHubReviewID = 0
+		}
+	} else if prior.FinalizedAt != nil && prior.GitHubReviewID > 0 &&
+		(current.FinalizedAt == nil || !prior.FinalizedAt.Equal(*current.FinalizedAt)) {
+		return false
+	}
+	// Without a saved review, retries can record a new finalization time.
+	// The immutable result describes the invocation that wrote it.
+	prior.FinalizedAt, current.FinalizedAt = nil, nil
+	return reflect.DeepEqual(prior, current)
 }

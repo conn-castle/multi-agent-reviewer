@@ -94,10 +94,10 @@ func (*testDatabase) ExistingPublication(context.Context, string) (*postgres.Pub
 	return nil, nil
 }
 
-func (db *testDatabase) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) error {
+func (db *testDatabase) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) (postgres.RecordedPublication, error) {
 	if beforeCommit != nil {
 		if err := beforeCommit(ctx); err != nil {
-			return err
+			return postgres.RecordedPublication{}, err
 		}
 	}
 	db.mu.Lock()
@@ -106,7 +106,7 @@ func (db *testDatabase) Record(ctx context.Context, rec postgres.Record, beforeC
 		db.sawDeadline = true
 	}
 	db.records = append(db.records, rec)
-	return nil
+	return postgres.RecordedPublication{FinalizedAt: rec.Run.PublishCompletedAt}, nil
 }
 
 type testPublisher struct{}

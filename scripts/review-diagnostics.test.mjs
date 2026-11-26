@@ -245,7 +245,7 @@ test('Publish diagnostics reads the result and keeps historical timing',()=>{
   let report=inspectRun(root);
   assert.deepEqual(report.gaps,[]);
   assert.deepEqual(report.publish_results.map(r=>[r.path,r.outcome,r.github_review_id,r.history_run_id,r.inline_comments,r.resources.sample_count]),
-    [[path,'published',451,run,0,3]]);
+    [[path,'published','451',run,0,3]]);
   assert.deepEqual(report.stages.filter(s=>s.duration_ms!==undefined).map(s=>[s.name,s.duration_ms,s.request_id]),
     [['database_history_write',10,undefined],['github_query',12,'test-request']]);
   assert.deepEqual(report.tasks.map(t=>[t.task,t.pull_started]),[[oldARN,undefined],[taskARN,time]]);
@@ -258,6 +258,74 @@ test('Publish diagnostics reads the result and keeps historical timing',()=>{
   report=inspectRun(root);
   assert.deepEqual(report.publish_results,[]);
   assert.deepEqual(report.gaps,[{path,reason:'publish result identity or schema invalid'}]);
+});
+
+test('Publish diagnostics reads committed fixture facts without rounding the ID or time',()=>{
+  const {root}=fixture(true);
+  const run='abcdefghijklmnop', path='publish/0-0/result.json';
+  const id='4611686018427387905', url='https://example.invalid/reviews/'+run;
+  const time='2026-11-22T12:00:00.123456Z';
+  const body={schema_version:'publish-result.v2',run_id:run,generation:0,redrive_count:0,outcome:'skipped',
+    classification:'success',fixture:true,github_review_id:id,github_review_url:url,publisher_login:'fixture',
+    finalized_at:time,history_run_id:run,marker:`<!-- mar-review run="${run}" -->`,
+    measurements:{events:[{version:'stage-timing.v1',stage:'finalize',run_id:run,name:'stage',phase:'completed',time,elapsed_ms:12}]}};
+  put(root,path,body);
+  put(root,'publish/0-1/result.json',{...body,redrive_count:1,outcome:'published',fixture:false,github_review_id:'451',
+    github_review_url:'https://example.invalid/reviews/451',publisher_login:'mar-test',finalized_at:'2024-02-29T12:00:00Z'});
+  const report=inspectRun(root);
+  assert.equal(report.version,'review-diagnostics.v3');
+  assert.deepEqual(report.gaps,[]);
+  const [synthetic, real]=report.publish_results;
+  assert.deepEqual([synthetic.fixture_review_id,synthetic.fixture_review_url,synthetic.fixture_publisher_login,synthetic.finalized_at],
+    [id,url,'fixture',time]);
+  assert.deepEqual([synthetic.github_review_id,synthetic.github_review_url,synthetic.publisher_login],
+    [undefined,undefined,undefined]);
+  assert.deepEqual([real.github_review_id,real.github_review_url,real.publisher_login,real.finalized_at],
+    ['451','https://example.invalid/reviews/451','mar-test','2024-02-29T12:00:00Z']);
+
+  for (const fields of [
+    ...['2026-02-30T12:00:00Z','2026-11-22T24:00:00Z','2026-11-22T12:00:00+00:00',
+      '2026-11-22T12:00:00.1234567Z','0001-01-01T00:00:00.000000Z','0000-01-01T00:00:00Z'].map(finalized_at=>({finalized_at})),
+    {github_review_url:url+'\0'}, {publisher_login:'fixture\0'}, {GitHub_Review_URL:'x'},
+  ]) {
+    put(root,path,{...body,...fields});
+    const invalid=inspectRun(root);
+    assert.deepEqual(invalid.publish_results.map(r=>r.github_review_id),['451']);
+    assert.deepEqual(invalid.gaps,[{path,reason:'publish result identity or schema invalid'}]);
+  }
+});
+
+test('Publish diagnostics requires exact field names and accepts an empty history ID on failure',()=>{
+  const {root}=fixture(true);
+  const run='abcdefghijklmnop', path='publish/0-0/result.json';
+  const body={schema_version:'publish-result.v2',run_id:run,generation:0,redrive_count:0,outcome:'failed',
+    classification:'finalizer_failed',failure_phase:'database',history_run_id:'',
+    measurements:{events:[{version:'stage-timing.v1',stage:'finalize',run_id:run,name:'stage',phase:'completed',
+      time:'2026-11-22T12:00:00Z',elapsed_ms:12}],
+      task:{version:'task-timing.v1',TaskARN:'arn:aws:ecs:us-east-1:123456789012:task/cluster/publish',
+        Containers:[{KnownStatus:'RUNNING'}]}},
+    resources:{sample_count:3,Fixture:12,nested:{History_Run_ID:'free form'}}};
+  put(root,path,body);
+  const report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.deepEqual(report.publish_results.map(r=>[r.outcome,r.history_run_id,r.resources.sample_count]),
+    [['failed',undefined,3]]);
+  for (const [location,key,value] of [
+    [[], 'Schema_Version','publish-result.v1'],
+    [[], 'Fixture',true],
+    [[], 'History_Run_ID',run],
+    [['measurements'], 'Events',[]],
+    [['measurements','events',0], 'Elapsed_MS',12],
+    [['measurements','task'], 'taskarn','arn:aws:ecs:us-east-1:123456789012:task/cluster/other'],
+    [['measurements','task','Containers',0], 'knownstatus','STOPPED'],
+  ]) {
+    const alias=structuredClone(body);
+    location.reduce((current,member)=>current[member],alias)[key]=value;
+    put(root,path,alias);
+    const invalid=inspectRun(root);
+    assert.deepEqual(invalid.publish_results,[]);
+    assert.deepEqual(invalid.gaps,[{path,reason:'publish result identity or schema invalid'}]);
+  }
 });
 
 test('Publish diagnostics leaves historical timing unattributed when history lacks a task ARN',()=>{
@@ -287,14 +355,17 @@ test('Publish diagnostics leaves historical timing unattributed when history lac
   const expected='arn:aws:ecs:us-east-1:123456789012:task/cluster/publish';
   put(root,'execution-end/0-0.json',{...end,tasks:[{submitted_event_id:4,state:'ReviewMachineFinalize',task_arn:expected}]});
   const resultPath='publish/0-0/result.json';
-  put(root,resultPath,{schema_version:'publish-result.v1',run_id:run,generation:0,redrive_count:0,outcome:'skipped',
+  const legacyResult={schema_version:'publish-result.v1',run_id:run,generation:0,redrive_count:0,outcome:'skipped',
     classification:'no_publishable_review',history_run_id:run,measurements:{
       task:{version:'task-timing.v1',TaskARN:expected+'2'},
       events:[{version:'stage-timing.v1',stage:'finalize',run_id:run,name:'stage',phase:'completed',time,elapsed_ms:12}],
-    }});
-  report=inspectRun(root);
-  assert.deepEqual(report.publish_results.map(r=>r.path),[resultPath]);
-  assert.deepEqual(report.gaps,[]);
+    }};
+  for (const github_review_id of [undefined,0,null]) {
+    put(root,resultPath,{...legacyResult,github_review_id});
+    report=inspectRun(root);
+    assert.deepEqual(report.publish_results.map(r=>[r.path,r.github_review_id]),[[resultPath,undefined]]);
+    assert.deepEqual(report.gaps,[]);
+  }
 });
 
 test('legacy Publish does not hide a missing Resume result and any launch of an attempt can own its result',()=>{
@@ -365,7 +436,7 @@ test('legacy Publish does not hide a missing Resume result and any launch of an 
   report=inspectRun(root);
   assert.deepEqual(report.gaps,[]);
   assert.deepEqual(report.publish_results.map(r=>[r.path,r.github_review_id,r.history_run_id]),
-    [[present,undefined,undefined],[absent,451,run]]);
+    [[present,undefined,undefined],[absent,'451',run]]);
 
   put(root,absent,{...result,redrive_count:1});
   report=inspectRun(root);

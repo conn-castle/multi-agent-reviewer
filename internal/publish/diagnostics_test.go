@@ -32,8 +32,8 @@ type failingHistoryDB struct {
 	cause error
 }
 
-func (d failingHistoryDB) Record(context.Context, postgres.Record, func(context.Context) error) error {
-	return d.cause
+func (d failingHistoryDB) Record(context.Context, postgres.Record, func(context.Context) error) (postgres.RecordedPublication, error) {
+	return postgres.RecordedPublication{}, d.cause
 }
 
 func TestPublicationRetainsHistoryWriteCause(t *testing.T) {

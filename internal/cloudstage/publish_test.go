@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -823,6 +824,7 @@ func TestPublishRecordsHistoryForAllFailedRun(t *testing.T) {
 		result.HistoryRunID != runID || result.GitHubReviewID != 0 || result.Marker != "" {
 		t.Fatalf("skipped result=%+v", result.TaskFacts)
 	}
+	requireResultMatchesHistory(t, result)
 	records := decodeLogRecords(t, logs.Bytes())
 	for _, record := range records {
 		if record["msg"] == "stage_failure" || record["msg"] == "finalization_completed" {
@@ -875,6 +877,30 @@ func requirePublishResult(t *testing.T, store artifacts.Store, run string, gener
 	return result
 }
 
+func requireResultMatchesHistory(t *testing.T, result publish.TaskResult) {
+	t.Helper()
+	conn, err := pgx.Connect(t.Context(), postgres.URLFromEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	var id int64
+	var url, login string
+	var finalizedAt time.Time
+	err = conn.QueryRow(t.Context(), `
+SELECT COALESCE(github_review_id, 0), COALESCE(github_review_url, ''), COALESCE(publisher_login, ''), finalized_at
+  FROM review_runs WHERE run_id = $1`, result.RunID).Scan(&id, &url, &login, &finalizedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.HistoryRunID != result.RunID || result.GitHubReviewID != id ||
+		result.GitHubReviewURL != url || result.PublisherLogin != login ||
+		result.FinalizedAt == nil || !result.FinalizedAt.Equal(finalizedAt) {
+		t.Fatalf("result facts %+v disagree with committed ID %d, URL %q, login %q and finalization time %s",
+			result.TaskFacts, id, url, login, finalizedAt.Format(time.RFC3339Nano))
+	}
+}
+
 func TestPublishRecordsResultAndRecoversWithoutRepublishing(t *testing.T) {
 	requireDatabase(t)
 	for _, loseResult := range []bool{false, true} {
@@ -924,7 +950,9 @@ esac
 			prior := slog.Default()
 			slog.SetDefault(logctx.New(&logs, "finalize").With(logctx.TaskARN, logbudget.TaskARN))
 			t.Cleanup(func() { slog.SetDefault(prior) })
-			host := Host{Store: store, Mint: mintedToken}
+			now := time.Date(2026, 11, 22, 12, 0, 0, 123456789, time.UTC)
+			finalizedAt := now.Truncate(time.Microsecond)
+			host := Host{Store: store, Mint: mintedToken, Now: func() time.Time { return now }}
 			key := "runs/" + runID + "/publish/0-2/result.json"
 			ctx := publishTestWorkContext(t, raw, runID)
 			out, err := Publish(ctx, raw, host)
@@ -935,17 +963,21 @@ esac
 			first := slices.Clone(mem.objects[key])
 			if loseResult {
 				lost := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "publish_result_storage_failed")
-				if lost["key"] != key || lost["run_id"] != runID || lost["outcome"] != "published" || lost["github_review_id"] != float64(reviewID) || lost["history_run_id"] != runID {
+				if lost["key"] != key || lost["run_id"] != runID || lost["outcome"] != "published" || lost["fixture"] != false ||
+					lost["github_review_id"] != float64(reviewID) || lost["history_run_id"] != runID {
 					t.Fatalf("result loss record=%v", lost)
 				}
 				if first != nil {
 					t.Fatal("refused write left a result")
 				}
+			} else {
+				requireResultMatchesHistory(t, requirePublishResult(t, mem, runID, 0, 2))
 			}
 			logbudgettest.Check(t, logbudget.PublishStage, logs.Bytes())
 			logs.Reset()
 			store.refuse = false
 			store.writes = nil
+			now = now.Add(time.Hour)
 			out, err = Publish(ctx, raw, host)
 			wantReads := 1
 			if loseResult {
@@ -964,9 +996,12 @@ esac
 			result := requirePublishResult(t, mem, runID, 0, 2)
 			if result.Outcome != "published" || result.Classification != string(reviewer.Success) ||
 				result.GitHubReviewID != reviewID || result.Marker != publish.MarkerLine(runID) || result.HistoryRunID != runID ||
+				result.GitHubReviewURL != "https://example.invalid/review/72" || result.PublisherLogin != "mar-test" ||
+				result.FinalizedAt == nil || !result.FinalizedAt.Equal(finalizedAt) ||
 				result.InlineComments == nil || result.SourceFindings == nil || result.FidelityWarnings == nil {
 				t.Fatalf("published result=%+v", result.TaskFacts)
 			}
+			requireResultMatchesHistory(t, result)
 			for _, name := range []string{"decode_request", "verify_artifacts", "database_history_write", "github_query"} {
 				if !slices.ContainsFunc(result.Measurements.Events, func(event telemetry.Event) bool {
 					return event.Name == name && event.Phase == "completed" && event.DurationMS != nil
@@ -1014,7 +1049,8 @@ esac
 	result := requirePublishResult(t, mem, runID, 0, 0)
 	if result.Outcome != "failed" || result.FailurePhase != "github" ||
 		result.Marker != publish.MarkerLine(runID) || result.SourceFindings == nil || result.InlineComments == nil ||
-		result.FidelityWarnings == nil || result.GitHubReviewID != 0 || result.HistoryRunID != "" {
+		result.FidelityWarnings == nil || result.GitHubReviewID != 0 || result.HistoryRunID != "" ||
+		result.FinalizedAt != nil || result.GitHubReviewURL != "" || result.PublisherLogin != "" {
 		t.Fatalf("result facts=%+v", result.TaskFacts)
 	}
 	lines := decodeLogRecords(t, logs.Bytes())
@@ -1216,7 +1252,9 @@ func TestPublishRecordsPublishedFixtureReview(t *testing.T) {
 	requireDatabase(t)
 	store, runID, raw := publishedFixtureRun(t)
 	records := captureStageLogs(t)
-	out, err := Publish(context.Background(), raw, Host{Store: store})
+	observed := &publishResultStore{memStore: store}
+	host := Host{Store: observed}
+	out, err := Publish(context.Background(), raw, host)
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) || out.Publication != "skipped_fixture" || out.History != "recorded" || out.DiagnosticsIncomplete {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
@@ -1225,14 +1263,42 @@ func TestPublishRecordsPublishedFixtureReview(t *testing.T) {
 			t.Fatalf("successful Publish logged %v", record)
 		}
 	}
-	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	result := requirePublishResult(t, store, runID, 0, 0)
+	if !result.Fixture || result.Outcome != "skipped" || result.GitHubReviewID != fixtureReviewID(runID) ||
+		result.GitHubReviewURL != "https://example.invalid/reviews/"+runID || result.PublisherLogin != "fixture" {
+		t.Fatalf("fixture result=%+v", result.TaskFacts)
+	}
+	requireResultMatchesHistory(t, result)
+
+	// A deployed writer can encounter a v1 fixture result at the same key.
+	// The retry must accept its original facts and retain the immutable file.
+	key := publish.TaskResultKey(runID, 0, 0)
+	var old map[string]json.RawMessage
+	if err := json.Unmarshal(store.objects[key], &old); err != nil {
+		t.Fatal(err)
+	}
+	old["schema_version"] = json.RawMessage(`"publish-result.v1"`)
+	for _, field := range []string{"github_review_id", "github_review_url", "publisher_login", "finalized_at"} {
+		delete(old, field)
+	}
+	v1, err := json.Marshal(old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	stored, err := db.ExistingPublication(context.Background(), runID)
-	if err != nil || stored == nil || stored.ReviewID != fixtureReviewID(runID) {
-		t.Fatalf("history does not name the publication: %+v err=%v", stored, err)
+	store.objects[key] = v1
+	out, err = Publish(t.Context(), raw, host)
+	if err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || !bytes.Equal(store.objects[key], v1) {
+		t.Fatalf("retry with v1 result: outcome=%+v err=%v", out, err)
+	}
+
+	observed.refuse = true
+	out, err = Publish(t.Context(), raw, host)
+	if err != nil || out.Status != StatusRecorded || !out.DiagnosticsIncomplete {
+		t.Fatalf("fixture result storage failure: outcome=%+v err=%v", out, err)
+	}
+	lost := onlyRecord(t, records(), "publish_result_storage_failed")
+	if lost["fixture"] != true || lost["github_review_id"] != nil || lost["fixture_review_id"] != fmt.Sprint(result.GitHubReviewID) {
+		t.Fatalf("fixture result loss record=%v", lost)
 	}
 }
 
@@ -1298,5 +1364,10 @@ func TestPublishRetiredBeforeHistoryCommitRecordsNothing(t *testing.T) {
 	defer db.Close()
 	if stored, err := db.ExistingPublication(context.Background(), runID); err != nil || stored != nil {
 		t.Fatalf("history committed after the lifecycle refused it: %+v err=%v", stored, err)
+	}
+	result := requirePublishResult(t, store, runID, 0, 0)
+	if result.Outcome != "failed" || result.HistoryRunID != "" || result.FinalizedAt != nil ||
+		result.GitHubReviewID != 0 || result.GitHubReviewURL != "" || result.PublisherLogin != "" {
+		t.Fatalf("rolled-back publication result=%+v", result.TaskFacts)
 	}
 }

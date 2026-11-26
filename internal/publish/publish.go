@@ -27,9 +27,9 @@ const DefaultTimeout = 2 * time.Minute
 type Database interface {
 	LockPublication(context.Context, string) (func(), error)
 	ExistingPublication(ctx context.Context, runID string) (*postgres.Publication, error)
-	// Record calls beforeCommit immediately before COMMIT and rolls back if
-	// it fails, returning its error unchanged.
-	Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) error
+	// Record returns the stored values after COMMIT. It calls beforeCommit
+	// immediately before COMMIT and rolls back if it fails, returning its error unchanged.
+	Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) (postgres.RecordedPublication, error)
 }
 
 // Deps are the injected store, database, and publisher boundaries.
@@ -69,6 +69,8 @@ type Result struct {
 	Rendered                       *ReviewRequest
 	SourceFindings, InlineComments *int
 	HistoryRunID                   string
+	// Recorded holds the database values once HistoryRunID confirms the commit.
+	Recorded postgres.RecordedPublication
 	// FidelityWarnings counts verified advisory warnings. They never change
 	// the outcome or the published review.
 	FidelityWarnings int
@@ -234,7 +236,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	// a review retired while its statements ran records nothing.
 	check, refused, recordCheck := writeCheck(deps)
 	logctx.Phase(ctx, "commit_review_history")
-	err = deps.DB.Record(ctx, rec, check)
+	recorded, err := deps.DB.Record(ctx, rec, check)
 	recordCheck()
 	if *refused != nil {
 		phase(*refused)
@@ -246,6 +248,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	}
 	historyRecorded = true
 	result.HistoryRunID = rec.Run.RunID
+	result.Recorded = recorded
 	return result, nil
 }
 
@@ -465,7 +468,7 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 			RunManifestPath:    req.RunManifest.Path,
 			RunManifestSize:    req.RunManifest.SizeBytes,
 			RunManifestSHA256:  req.RunManifest.SHA256,
-			PublishCompletedAt: now.UTC(),
+			PublishCompletedAt: now.UTC().Truncate(time.Microsecond),
 		},
 	}
 	for i, provider := range v.Providers {

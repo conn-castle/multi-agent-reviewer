@@ -374,6 +374,12 @@ type Publication struct {
 	Login    string
 }
 
+// RecordedPublication holds the publication values committed to review_runs.
+type RecordedPublication struct {
+	Publication *Publication
+	FinalizedAt time.Time
+}
+
 // RunRow is immutable run identity plus the run-scoped terminal outcome.
 type RunRow struct {
 	RunID                       string
@@ -447,36 +453,38 @@ SELECT github_review_id, github_review_url, github_review_commit, publisher_logi
 	return &pub, nil
 }
 
-// Record inserts or verifies one run and every attempt in one transaction.
+// Record inserts or verifies one run and every attempt in one transaction and
+// returns the stored publication values after a successful COMMIT.
 // beforeCommit, when set, runs after every statement and immediately before
 // COMMIT; an error from it rolls the transaction back and is returned
 // unchanged.
-func (db *DB) Record(ctx context.Context, rec Record, beforeCommit func(context.Context) error) error {
+func (db *DB) Record(ctx context.Context, rec Record, beforeCommit func(context.Context) error) (RecordedPublication, error) {
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
-		return databaseError("database transaction could not start", err)
+		return RecordedPublication{}, databaseError("database transaction could not start", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := insertOrVerifyRun(ctx, tx, rec.Run); err != nil {
-		return err
+		return RecordedPublication{}, err
 	}
 	for _, attempt := range rec.Attempts {
 		if err := insertOrVerifyAttempt(ctx, tx, attempt); err != nil {
-			return err
+			return RecordedPublication{}, err
 		}
 	}
-	if err := updateRunOutcome(ctx, tx, rec.Run); err != nil {
-		return err
+	recorded, err := updateRunOutcome(ctx, tx, rec.Run)
+	if err != nil {
+		return RecordedPublication{}, err
 	}
 	if beforeCommit != nil {
 		if err := beforeCommit(ctx); err != nil {
-			return err
+			return RecordedPublication{}, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return databaseError("database transaction could not commit", err)
+		return RecordedPublication{}, databaseError("database transaction could not commit", err)
 	}
-	return nil
+	return recorded, nil
 }
 
 func insertOrVerifyRun(ctx context.Context, tx pgx.Tx, run RunRow) error {
@@ -563,14 +571,14 @@ SELECT run_id, scope, reviewer_id, stage, attempt_id, outcome, classification, m
 	return nil
 }
 
-func updateRunOutcome(ctx context.Context, tx pgx.Tx, run RunRow) error {
+func updateRunOutcome(ctx context.Context, tx pgx.Tx, run RunRow) (RecordedPublication, error) {
 	existing, err := selectRun(ctx, tx, run.RunID)
 	if err != nil {
-		return err
+		return RecordedPublication{}, err
 	}
 	if existing.GitHubReviewID != nil {
 		if run.GitHubReviewID != nil && *run.GitHubReviewID != *existing.GitHubReviewID {
-			return &dbError{message: "review run already has a different GitHub identity", reason: "github_identity_conflict"}
+			return RecordedPublication{}, &dbError{message: "review run already has a different GitHub identity", reason: "github_identity_conflict"}
 		}
 		run.GitHubReviewID = existing.GitHubReviewID
 		run.GitHubReviewURL = existing.GitHubReviewURL
@@ -580,7 +588,10 @@ func updateRunOutcome(ctx context.Context, tx pgx.Tx, run RunRow) error {
 			run.PublishCompletedAt = existing.PublishCompletedAt
 		}
 	}
-	tag, err := tx.Exec(ctx, `
+	var recorded RecordedPublication
+	var id *int64
+	var url, commit, login *string
+	err = tx.QueryRow(ctx, `
 UPDATE review_runs SET
     normalization_attempt_id = $2,
     normalization_outcome = $3,
@@ -591,20 +602,25 @@ UPDATE review_runs SET
     publisher_login = $8,
     finalized_at = $9
  WHERE run_id = $1
-   AND (github_review_id IS NULL OR github_review_id IS NOT DISTINCT FROM $5)`,
+   AND (github_review_id IS NULL OR github_review_id IS NOT DISTINCT FROM $5)
+ RETURNING github_review_id, github_review_url, github_review_commit, publisher_login, finalized_at`,
 		run.RunID,
 		nullIfEmpty(run.ConsolidationAttemptID), nullIfEmpty(run.ConsolidationOutcome),
 		nullIfEmpty(run.ConsolidationClassification),
 		run.GitHubReviewID, nullIfEmpty(run.GitHubReviewURL), nullIfEmpty(run.GitHubReviewCommit),
 		nullIfEmpty(run.PublisherLogin), run.PublishCompletedAt,
-	)
+	).Scan(&id, &url, &commit, &login, &recorded.FinalizedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RecordedPublication{}, &dbError{message: "review run could not be updated", reason: "run_update_conflict"}
+	}
 	if err != nil {
-		return databaseError("review run could not be updated", err)
+		return RecordedPublication{}, databaseError("review run could not be updated", err)
 	}
-	if tag.RowsAffected() != 1 {
-		return &dbError{message: "review run could not be updated", reason: "run_update_conflict"}
+	if id != nil {
+		recorded.Publication = &Publication{ReviewID: *id, URL: deref(url), Commit: deref(commit), Login: deref(login)}
 	}
-	return nil
+	recorded.FinalizedAt = recorded.FinalizedAt.UTC()
+	return recorded, nil
 }
 
 func selectRun(ctx context.Context, tx pgx.Tx, runID string) (RunRow, error) {

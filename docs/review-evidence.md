@@ -485,14 +485,26 @@ committing the result. For a failed Prepare, look for `stage_failure` and
 `prepare_failed_measurements` in the stage logs for the failing phase, measured
 durations, and available ECS task identity.
 
-Publish stores its outcome, phase and request timings, ECS task identity and
-startup timings, resource summary, and known review, marker, finding counts
-and history-row identity in `runs/<run-id>/publish/<generation>-<redrive>/result.json`.
-A retry checks the existing result's identity and publication facts and
-retains the original measurements. Search for `publish_result_storage_failed`
-in CloudWatch when the result is missing. The review index
-(`mar_index.publish_results`) and diagnostics collector also read historical
-`finalization/timing/<invocation>/` events and their sibling `task.json`.
+Publish stores its outcome, timings, ECS task identity, resource summary,
+marker and finding counts in `runs/<run-id>/publish/<generation>-<redrive>/result.json`.
+After a confirmed history commit, `publish-result.v2` records the
+`history_run_id` and the row's UTC `finalized_at` at microsecond precision. When the
+row has a review, it also records `github_review_id` as a decimal string,
+`github_review_url` and `publisher_login`. This includes reused publications
+and synthetic fixture reviews. The review commit is the Prepare manifest's
+`head_commit` whenever the row has a review ID.
+
+The result describes the first orderly invocation that saved the file for its
+generation and redrive. A retry checks the existing file and retains it. A retry
+without a saved review can update the database timestamp, so the result's
+`finalized_at` can be older than the current row's.
+Search for `publish_result_storage_failed` in CloudWatch when the result is
+missing. The review index and diagnostics collector also read v1 results and
+historical `finalization/timing/<invocation>/` events and their sibling
+`task.json`. The index stores committed facts in `mar_index.publish_results`.
+Both the index and the `review-diagnostics.v3` report keep synthetic publication
+facts in `fixture_review_id`, `fixture_review_url`, and `fixture_publisher_login`.
+The report represents all review IDs as decimal strings.
 
 `published` means a GitHub review was created or verified and history was
 recorded. `skipped` retains the review classification when available, or
