@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -17,13 +16,17 @@ import (
 )
 
 const (
-	retentionTerm = 90 * 24 * time.Hour
-	// Start one daily tick ahead of the 30-day margin to absorb schedule alignment.
-	renewalLead     = (30 + 1) * 24 * time.Hour
+	// RetentionTerm is the lock duration applied to versions covered by each cycle.
+	RetentionTerm = 90 * 24 * time.Hour
+	// RenewalLead starts the next cycle one daily tick ahead of the 30-day margin.
+	RenewalLead     = (30 + 1) * 24 * time.Hour
 	deadlineReserve = 20 * time.Second
 	returnReserve   = 2 * time.Second
 	parallelPuts    = 32
 )
+
+// Keep these indices stable for saved checkpoints.
+var historyPrefixes = [...]string{"runs/", "ecs-stop-reports/", "deployments/"}
 
 type ObjectAPI interface {
 	ListObjectVersions(context.Context, *s3.ListObjectVersionsInput, ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error)
@@ -38,15 +41,14 @@ type CheckpointStore interface {
 }
 
 type Worker struct {
-	Objects            ObjectAPI
-	Checkpoints        CheckpointStore
-	ArchiveCheckpoints CheckpointStore
-	Bucket, Owner      string
-	Cutoff             time.Time
-	Now                func() time.Time
+	Objects       ObjectAPI
+	Checkpoints   CheckpointStore
+	Bucket, Owner string
+	Cutoff        time.Time
+	Now           func() time.Time
 }
 
-func (w Worker) Run(ctx context.Context) error {
+func (w Worker) Run(ctx context.Context) (runErr error) {
 	work := ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancelWork, cancelCheckpoint context.CancelFunc
@@ -62,71 +64,57 @@ func (w Worker) Run(ctx context.Context) error {
 	if w.Cutoff.IsZero() || now.Before(w.Cutoff) {
 		return errors.New("review retention cutoff is missing or in the future")
 	}
-	if w.ArchiveCheckpoints == nil {
-		return w.run(ctx, work, now, historyScan, w.Checkpoints)
-	}
-	// Give both scans the full invocation budget. An error or a backlog in
-	// either scan must still let the other make progress.
-	var scans sync.WaitGroup
-	var archiveErr error
-	scans.Go(func() {
-		if err := w.run(ctx, work, now, archiveScan, w.ArchiveCheckpoints); err != nil {
-			archiveErr = fmt.Errorf("renew review archive: %w", err)
-		}
-	})
-	historyErr := w.run(ctx, work, now, historyScan, w.Checkpoints)
-	scans.Wait()
-	return errors.Join(historyErr, archiveErr)
-}
-
-func (w Worker) run(ctx, work context.Context, now time.Time, scan retentionScan, store CheckpointStore) (runErr error) {
-	cp, token, err := store.Acquire(ctx, now)
+	cp, token, err := w.Checkpoints.Acquire(ctx, now)
 	if token != "" {
 		defer func() {
-			runErr = errors.Join(runErr, store.Release(ctx, token))
+			runErr = errors.Join(runErr, w.Checkpoints.Release(ctx, token))
 		}()
 	}
 	if err != nil {
 		return err
 	}
-	if token == "" || (cp.CycleStarted.IsZero() && now.Before(cp.ProtectedUntil.Add(-renewalLead))) {
+	if token == "" || (cp.CycleStarted.IsZero() && now.Before(cp.ProtectedUntil.Add(-RenewalLead))) {
 		return nil
 	}
 	// An abandoned date is no longer accepted by S3. Restart its scan with
 	// a live date while preserving the overdue and failure information.
-	if cp.CycleStarted.IsZero() || !now.Before(cp.CycleStarted.Add(retentionTerm)) {
+	if cp.CycleStarted.IsZero() || !now.Before(cp.CycleStarted.Add(RetentionTerm)) {
 		cp = Checkpoint{CycleStarted: now.Truncate(time.Second), LastCompleted: cp.LastCompleted, ProtectedUntil: cp.ProtectedUntil, Failures: cp.Failures}
-		if err := store.Save(ctx, cp, token); err != nil {
+		if err := w.Checkpoints.Save(ctx, cp, token); err != nil {
 			return err
 		}
 	}
 	pages := 0
 	for work.Err() == nil {
-		next, count, err := w.page(work, cp, scan.prefixes)
+		next, count, err := w.page(work, cp)
 		if err != nil {
 			if work.Err() != nil && errors.Is(err, work.Err()) && pages > 0 {
 				break
 			}
 			cp.Failures++
-			return errors.Join(err, store.Save(ctx, cp, token))
+			return errors.Join(err, w.Checkpoints.Save(ctx, cp, token))
 		}
-		if err := store.Save(ctx, next, token); err != nil {
+		if err := w.Checkpoints.Save(ctx, next, token); err != nil {
 			return err
 		}
 		pages++
-		slog.InfoContext(ctx, "review_retention_page", "prefix", scan.prefixes[cp.Prefix], "versions_covered", count)
+		slog.InfoContext(ctx, "review_retention_page", "prefix", historyPrefixes[cp.Prefix], "versions_covered", count)
 		cp = next
 		if cp.CycleStarted.IsZero() {
-			slog.InfoContext(ctx, "review_retention_complete", "checkpoint", scan.key, "completed_at", cp.LastCompleted)
+			slog.InfoContext(ctx, "review_retention_complete", "completed_at", cp.LastCompleted)
 			return nil
 		}
 	}
-	slog.InfoContext(ctx, "review_retention_paused", "checkpoint", scan.key, "pages_completed", pages, "cycle_started", cp.CycleStarted)
+	slog.InfoContext(ctx, "review_retention_paused", "pages_completed", pages, "cycle_started", cp.CycleStarted)
 	return nil
 }
 
-func (w Worker) page(ctx context.Context, cp Checkpoint, prefixes []string) (Checkpoint, int, error) {
-	prefix := prefixes[cp.Prefix]
+func validMarker(key string, prefix int) bool {
+	return strings.HasPrefix(key, historyPrefixes[prefix])
+}
+
+func (w Worker) page(ctx context.Context, cp Checkpoint) (Checkpoint, int, error) {
+	prefix := historyPrefixes[cp.Prefix]
 	input := &s3.ListObjectVersionsInput{
 		Bucket: aws.String(w.Bucket), ExpectedBucketOwner: aws.String(w.Owner), Prefix: aws.String(prefix),
 	}
@@ -146,7 +134,7 @@ func (w Worker) page(ctx context.Context, cp Checkpoint, prefixes []string) (Che
 	next := cp
 	if aws.ToBool(out.IsTruncated) {
 		next.KeyMarker, next.VersionMarker = aws.ToString(out.NextKeyMarker), aws.ToString(out.NextVersionIdMarker)
-		if !strings.HasPrefix(next.KeyMarker, prefix) || (next.KeyMarker == cp.KeyMarker && next.VersionMarker == cp.VersionMarker) {
+		if !validMarker(next.KeyMarker, cp.Prefix) || (next.KeyMarker == cp.KeyMarker && next.VersionMarker == cp.VersionMarker) {
 			return cp, 0, fmt.Errorf("version listing under %s returned an invalid continuation", prefix)
 		}
 	} else {
@@ -157,7 +145,7 @@ func (w Worker) page(ctx context.Context, cp Checkpoint, prefixes []string) (Che
 	// Delete markers are returned separately. A version written during the
 	// cycle already has a later default lock than the cycle can set.
 	for _, v := range out.Versions {
-		if !strings.HasPrefix(aws.ToString(v.Key), prefix) || v.LastModified == nil || v.LastModified.IsZero() {
+		if !validMarker(aws.ToString(v.Key), cp.Prefix) || v.LastModified == nil || v.LastModified.IsZero() {
 			return cp, 0, fmt.Errorf("invalid object version under %s", prefix)
 		}
 		if v.LastModified.Before(w.Cutoff) || !v.LastModified.Before(cp.CycleStarted) {
@@ -176,7 +164,7 @@ func (w Worker) page(ctx context.Context, cp Checkpoint, prefixes []string) (Che
 				if err := requests.Err(); err != nil {
 					return err
 				}
-				if err := w.renewVersion(requests, due[j], cp.CycleStarted.Add(retentionTerm)); err != nil {
+				if err := w.renewVersion(requests, due[j], cp.CycleStarted.Add(RetentionTerm)); err != nil {
 					return fmt.Errorf("renew review version %s under %s: %w", aws.ToString(due[j].VersionId), prefix, err)
 				}
 			}
@@ -186,8 +174,8 @@ func (w Worker) page(ctx context.Context, cp Checkpoint, prefixes []string) (Che
 	if err := group.Wait(); err != nil {
 		return cp, 0, err
 	}
-	if next.Prefix == len(prefixes) {
-		next = Checkpoint{LastCompleted: w.Now().UTC(), ProtectedUntil: cp.CycleStarted.Add(retentionTerm)}
+	if next.Prefix == len(historyPrefixes) {
+		next = Checkpoint{LastCompleted: w.Now().UTC(), ProtectedUntil: cp.CycleStarted.Add(RetentionTerm)}
 	}
 	return next, len(due), nil
 }

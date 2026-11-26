@@ -2741,12 +2741,7 @@ test("retention can be set only by the designated writers within their scopes", 
   ].map(roleID);
   const status = roleID("ReviewStatusServiceRole");
   const bucket = "arn:aws:s3:::ArtifactsBucket-native";
-  const history = [
-    "runs/",
-    "ecs-stop-reports/",
-    "deployments/",
-    "review-archive/",
-  ];
+  const history = ["runs/", "ecs-stop-reports/", "deployments/"];
   const scopes = [
     {
       roles: [renewal],
@@ -2756,7 +2751,6 @@ test("retention can be set only by the designated writers within their scopes", 
         "runs/fixture/result.json",
         "ecs-stop-reports/fixture.json",
         "deployments/fixture.json",
-        "review-archive/fixture/manifest.json",
       ],
     },
     {
@@ -2917,10 +2911,7 @@ test("retention can be set only by the designated writers within their scopes", 
   ).toMatchObject({
     Condition: {
       "ForAllValues:StringEquals": {
-        "dynamodb:LeadingKeys": [
-          "review-retention",
-          "review-retention-archive",
-        ],
+        "dynamodb:LeadingKeys": ["review-retention"],
       },
     },
   });

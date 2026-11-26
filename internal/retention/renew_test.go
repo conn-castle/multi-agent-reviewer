@@ -176,7 +176,7 @@ func TestRenewalResumesByVersionAndSendsSignedChecksummedComplianceRequests(t *t
 
 func TestRenewalResumesOldDeploymentCheckpoint(t *testing.T) {
 	const saved = `{"cycleStarted":"2026-11-25T12:00:00Z","prefix":2,"keyMarker":"deployments/one.json","versionMarker":"v1"}`
-	cp, err := historyScan.decode(map[string]types.AttributeValue{"data": &types.AttributeValueMemberS{Value: saved}})
+	cp, err := decodeCheckpoint(map[string]types.AttributeValue{"data": &types.AttributeValueMemberS{Value: saved}})
 	if err != nil {
 		t.Fatal(err)
 	}

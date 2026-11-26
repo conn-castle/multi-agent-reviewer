@@ -36,9 +36,8 @@ func main() {
 			r.MaxBackoff = 5 * time.Second
 		})
 	})
-	checkpoints := retention.Store{API: dynamodb.NewFromConfig(cfg), Table: table}
 	worker := retention.Worker{Objects: objects, Bucket: bucket, Owner: owner, Cutoff: cutoff, Now: time.Now,
-		Checkpoints: checkpoints, ArchiveCheckpoints: checkpoints.Archive()}
+		Checkpoints: retention.Store{API: dynamodb.NewFromConfig(cfg), Table: table}}
 	lambda.Start(logctx.LambdaWithStart(func(ctx context.Context) error {
 		err := worker.Run(ctx)
 		if err != nil {

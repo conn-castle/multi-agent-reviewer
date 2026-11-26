@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
-	"github.com/conn-castle/multi-agent-reviewer/internal/retention"
 )
 
 // The workspace summarizes saved connection metadata without creating a link,
@@ -114,25 +112,15 @@ func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 }
 
 func (h Handler) retentionWarning(ctx context.Context) string {
-	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	now := h.now()
-	warning := func(key, scope string, read func(context.Context) (retention.Checkpoint, error)) string {
-		if read == nil {
-			return ""
-		}
-		checkpoint, err := read(bounded)
-		if err != nil {
-			slog.WarnContext(ctx, "review_retention_health_read_failed", "checkpoint", key, "error_type", fmt.Sprintf("%T", err))
-			return "Retention health could not be read for " + scope + "."
-		}
-		return checkpoint.Warning(now, h.RetentionActivated, scope)
-	}
-	history := warning(retention.HistoryCheckpointKey, "review history", h.RetentionCheckpoint)
-	archive := warning(retention.ArchiveCheckpointKey, "archived review copies", h.ArchiveRetentionCheckpoint)
-	warnings := strings.TrimSpace(history + " " + archive)
-	if warnings == "" {
+	if h.RetentionCheckpoint == nil {
 		return ""
 	}
-	return warnings + " Check the ReviewRetention Lambda logs, its daily EventBridge rule, and access to the artifacts bucket and lifecycle table."
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	checkpoint, err := h.RetentionCheckpoint(bounded)
+	if err != nil {
+		slog.WarnContext(ctx, "review_retention_health_read_failed", "error_type", fmt.Sprintf("%T", err))
+		return "Review history retention health could not be read. Check access to the lifecycle table and the ReviewRetention Lambda logs."
+	}
+	return checkpoint.Warning(h.now(), h.RetentionActivated)
 }

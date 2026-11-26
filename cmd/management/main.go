@@ -218,9 +218,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		if err != nil {
 			return management.Handler{}, &startupError{reason: "retention_activation_invalid", message: "review retention activation time is invalid", cause: err}
 		}
-		checkpoints := retention.Store{API: dynamodb.NewFromConfig(rawCfg), Table: getenv("MAR_LIFECYCLE_TABLE")}
-		h.RetentionCheckpoint = checkpoints.Read
-		h.ArchiveRetentionCheckpoint = checkpoints.Archive().Read
+		h.RetentionCheckpoint = (retention.Store{API: dynamodb.NewFromConfig(rawCfg), Table: getenv("MAR_LIFECYCLE_TABLE")}).Read
 	}
 	h.SetupContext = func(r *http.Request) (branding.Installation, error) {
 		return githubonboarding.SetupInstallation(r, p, time.Now())

@@ -11,7 +11,6 @@ export const historyRetentionPrefixes = [
   "runs/",
   "ecs-stop-reports/",
   "deployments/",
-  "review-archive/",
 ];
 
 export function retentionPolicy(
@@ -106,10 +105,7 @@ export function reviewRetention(scope: cdk.Stack, props: RetentionProps) {
             ],
             conditions: {
               "ForAllValues:StringEquals": {
-                "dynamodb:LeadingKeys": [
-                  "review-retention",
-                  "review-retention-archive",
-                ],
+                "dynamodb:LeadingKeys": ["review-retention"],
               },
             },
           }),

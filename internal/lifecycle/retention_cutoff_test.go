@@ -3,18 +3,16 @@ package lifecycle
 import (
 	"context"
 	"errors"
-	"reflect"
+	"fmt"
+	"maps"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-lambda-go/cfn"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	dtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	stypes "github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retention"
 )
 
@@ -93,7 +91,7 @@ func TestReviewRetentionCutoffProvisionsFromRetainedDeploymentRecords(t *testing
 	if err := checkpoint.Save(ctx, want, token); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := checkpoint.Read(ctx); err != nil || got != want {
+	if got, err := checkpoint.Read(ctx); err != nil || !equalRetentionCheckpoints(got, want) {
 		t.Fatalf("saved checkpoint = %+v, want %+v, error %v", got, want, err)
 	}
 	// The first invocation owns the item. A concurrent invocation must return
@@ -102,12 +100,12 @@ func TestReviewRetentionCutoffProvisionsFromRetainedDeploymentRecords(t *testing
 	if err := worker.Run(ctx); err != nil {
 		t.Fatalf("overlapping renewal: %v", err)
 	}
-	if got, err := checkpoint.Read(ctx); err != nil || got != want {
+	if got, err := checkpoint.Read(ctx); err != nil || !equalRetentionCheckpoints(got, want) {
 		t.Fatalf("overlap changed checkpoint: %+v, error %v", got, err)
 	}
 	later := now.Add(16 * time.Minute)
 	got, takeover, err := checkpoint.Acquire(ctx, later)
-	if err != nil || takeover == "" || takeover == token || got != want {
+	if err != nil || takeover == "" || takeover == token || !equalRetentionCheckpoints(got, want) {
 		t.Fatalf("expired lease takeover = %q, checkpoint %+v, error %v", takeover, got, err)
 	}
 	if err := checkpoint.Save(ctx, retention.Checkpoint{}, token); err == nil {
@@ -127,130 +125,173 @@ func TestReviewRetentionCutoffProvisionsFromRetainedDeploymentRecords(t *testing
 	}
 }
 
-func TestArchiveRenewalResumesIndependentlyWithRollbackSafeCheckpoint(t *testing.T) {
+func TestReviewRetentionResumesSavedPageAndRenewsNewVersionNextCycle(t *testing.T) {
 	store, client := localStore(t)
+	checkpoints := retention.Store{API: client, Table: store.Table}
 	ctx := t.Context()
-	history := retention.Store{API: client, Table: store.Table}
-	archive := history.Archive()
 	start := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	now := start
-	// Seed the completed record exactly as alpha.54 would have saved it.
-	legacyKey := map[string]dtypes.AttributeValue{
-		"pk": maintenance.S("review-retention"), "sk": maintenance.S("review-retention"),
+	first := types.ObjectVersion{
+		Key: aws.String("runs/a/manifest.json"), VersionId: aws.String("v1"), LastModified: aws.Time(start.Add(-time.Minute)),
 	}
-	legacy := map[string]dtypes.AttributeValue{
-		"pk": legacyKey["pk"], "sk": legacyKey["sk"],
-		"data": maintenance.S(`{"lastCompleted":"2026-11-25T12:00:00Z","protectedUntil":"2027-02-23T12:00:00Z"}`),
+	fresh := types.ObjectVersion{
+		Key: aws.String("runs/b/manifest.json"), VersionId: aws.String("v2"), LastModified: aws.Time(start.Add(time.Second)),
 	}
-	if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(store.Table), Item: legacy}); err != nil {
-		t.Fatal(err)
+	freshDefaultExpiry := fresh.LastModified.Add(retention.RetentionTerm)
+	pageFailure := errors.New("version listing temporarily unavailable")
+	runsLists := 0
+	type renewal struct {
+		Key, Version string
+		Mode         types.ObjectLockRetentionMode
+		Until        time.Time
 	}
-
-	first := stypes.ObjectVersion{Key: aws.String("review-archive/a/manifest.json"), VersionId: aws.String("v1"), LastModified: aws.Time(start.Add(-30 * time.Minute))}
-	fresh := stypes.ObjectVersion{Key: aws.String("review-archive/b/manifest.json"), VersionId: aws.String("v2"), LastModified: aws.Time(start.Add(time.Second))}
-	pageFailure := errors.New("temporarily unavailable archive page")
-	archiveLists := 0
-	var putsMu sync.Mutex
-	var puts []s3.PutObjectRetentionInput
-	objects := archiveRenewalObjects{
+	var renewalsMu sync.Mutex
+	renewals := make(map[renewal]int)
+	assertRenewals := func(want ...renewal) {
+		t.Helper()
+		expected := make(map[renewal]int, len(want))
+		for _, lock := range want {
+			expected[lock]++
+		}
+		renewalsMu.Lock()
+		defer renewalsMu.Unlock()
+		if !maps.Equal(renewals, expected) {
+			t.Fatalf("renewals = %+v, want %+v", renewals, expected)
+		}
+		clear(renewals)
+	}
+	objects := retentionTestObjects{
 		list: func(in *s3.ListObjectVersionsInput) (*s3.ListObjectVersionsOutput, error) {
-			if aws.ToString(in.Prefix) != "review-archive/" {
-				if now.Equal(start) {
-					t.Errorf("legacy scan was supposed to be sleeping, listed %q", aws.ToString(in.Prefix))
-				}
+			if aws.ToString(in.Prefix) != "runs/" {
 				return &s3.ListObjectVersionsOutput{}, nil
 			}
-			archiveLists++
-			switch archiveLists {
+			runsLists++
+			keyMarker, versionMarker := "", ""
+			if runsLists == 2 || runsLists == 3 {
+				keyMarker, versionMarker = *first.Key, *first.VersionId
+			}
+			if aws.ToString(in.KeyMarker) != keyMarker || aws.ToString(in.VersionIdMarker) != versionMarker {
+				return nil, fmt.Errorf("runs listing %d used cursor %q/%q, want %q/%q",
+					runsLists, aws.ToString(in.KeyMarker), aws.ToString(in.VersionIdMarker), keyMarker, versionMarker)
+			}
+			switch runsLists {
 			case 1:
-				if in.KeyMarker != nil || in.VersionIdMarker != nil {
-					t.Errorf("initial archive list used a cursor: %+v", in)
-				}
 				return &s3.ListObjectVersionsOutput{
 					IsTruncated: aws.Bool(true), NextKeyMarker: first.Key, NextVersionIdMarker: first.VersionId,
-					Versions: []stypes.ObjectVersion{first},
+					Versions: []types.ObjectVersion{first},
 				}, nil
-			case 2, 3:
-				if aws.ToString(in.KeyMarker) != *first.Key || aws.ToString(in.VersionIdMarker) != *first.VersionId {
-					t.Errorf("archive list did not resume at the saved cursor: %+v", in)
-				}
-				if archiveLists == 2 {
-					return nil, pageFailure
-				}
-				return &s3.ListObjectVersionsOutput{Versions: []stypes.ObjectVersion{fresh}}, nil
+			case 2:
+				return nil, pageFailure
+			case 3:
+				return &s3.ListObjectVersionsOutput{Versions: []types.ObjectVersion{fresh}}, nil
+			case 4:
+				return &s3.ListObjectVersionsOutput{Versions: []types.ObjectVersion{first, fresh}}, nil
 			default:
-				if in.KeyMarker != nil || in.VersionIdMarker != nil {
-					t.Errorf("next archive cycle used an old cursor: %+v", in)
-				}
-				return &s3.ListObjectVersionsOutput{Versions: []stypes.ObjectVersion{first, fresh}}, nil
+				return nil, fmt.Errorf("unexpected runs listing %d", runsLists)
 			}
 		},
-		put: func(in *s3.PutObjectRetentionInput) {
-			putsMu.Lock()
-			defer putsMu.Unlock()
-			puts = append(puts, *in)
+		put: func(in *s3.PutObjectRetentionInput) error {
+			if in.Retention == nil {
+				return errors.New("retention request is missing the lock")
+			}
+			lock := renewal{
+				Key: aws.ToString(in.Key), Version: aws.ToString(in.VersionId),
+				Mode: in.Retention.Mode, Until: aws.ToTime(in.Retention.RetainUntilDate).UTC(),
+			}
+			if lock.Key == *fresh.Key && lock.Version == *fresh.VersionId && !lock.Until.After(freshDefaultExpiry) {
+				return fmt.Errorf("requested lock expiry %s does not extend the default expiry %s", lock.Until, freshDefaultExpiry)
+			}
+			renewalsMu.Lock()
+			defer renewalsMu.Unlock()
+			renewals[lock]++
+			return nil
 		},
 	}
 	worker := retention.Worker{
-		Objects: objects, Checkpoints: history, ArchiveCheckpoints: archive,
-		Cutoff: start.Add(-time.Hour), Now: func() time.Time { return now },
+		Objects: objects, Checkpoints: checkpoints, Cutoff: start.Add(-time.Hour),
+		Now: func() time.Time { return now },
 	}
 	if err := worker.Run(ctx); !errors.Is(err, pageFailure) {
-		t.Fatalf("first invocation returned %v, want %v", err, pageFailure)
+		t.Fatalf("first invocation error = %v, want %v", err, pageFailure)
 	}
-	saved, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: legacyKey, ConsistentRead: aws.Bool(true)})
-	if err != nil {
-		t.Fatal(err)
+	firstRenewal := renewal{
+		Key: *first.Key, Version: *first.VersionId, Mode: types.ObjectLockRetentionModeCompliance,
+		Until: start.Add(retention.RetentionTerm),
 	}
-	if !reflect.DeepEqual(saved.Item, legacy) {
-		t.Fatalf("paused archive changed the alpha.54 record: %v", saved.Item)
+	assertRenewals(firstRenewal)
+	// The persisted cycle start is in UTC. Expect the same instant in another zone.
+	paused := retention.Checkpoint{
+		CycleStarted: start.In(time.FixedZone("fixture", -5*60*60)), KeyMarker: *first.Key,
+		VersionMarker: *first.VersionId, Failures: 1,
 	}
-	if cp, err := archive.Read(ctx); err != nil || cp.Prefix != 0 || cp.KeyMarker != *first.Key ||
-		cp.VersionMarker != *first.VersionId || !cp.CycleStarted.Equal(start) || cp.Failures != 1 {
-		t.Fatalf("archive checkpoint = %+v, error %v", cp, err)
+	if got, err := checkpoints.Read(ctx); err != nil || !equalRetentionCheckpoints(got, paused) {
+		t.Fatalf("saved checkpoint = %+v, want %+v, error %v", got, paused, err)
 	}
 
 	now = start.Add(24 * time.Hour)
 	if err := worker.Run(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatalf("resume saved checkpoint: %v", err)
 	}
-	lockTerm := 90 * 24 * time.Hour
-	if cp, err := archive.Read(ctx); err != nil || !cp.CycleStarted.IsZero() ||
-		!cp.ProtectedUntil.Equal(start.Add(lockTerm)) || cp.Failures != 0 {
-		t.Fatalf("completed archive checkpoint = %+v, error %v", cp, err)
+	completed := retention.Checkpoint{LastCompleted: now, ProtectedUntil: start.Add(retention.RetentionTerm)}
+	if got, err := checkpoints.Read(ctx); err != nil || !equalRetentionCheckpoints(got, completed) {
+		t.Fatalf("completed checkpoint = %+v, want %+v, error %v", got, completed, err)
 	}
-	now = start.Add(59*24*time.Hour - time.Second)
-	if err := worker.Run(ctx); err != nil || archiveLists != 3 || len(puts) != 1 ||
-		aws.ToString(puts[0].VersionId) != *first.VersionId {
-		t.Fatalf("before next cycle: archive listings %d, writes %v, error %v", archiveLists, puts, err)
+	if runsLists != 3 {
+		t.Fatalf("resumed cycle made %d runs listings, want 3", runsLists)
 	}
-	// The next daily tick can be just under a day after the cycle becomes due.
+	assertRenewals()
+
+	now = completed.ProtectedUntil.Add(-retention.RenewalLead - time.Second)
+	if err := worker.Run(ctx); err != nil || runsLists != 3 {
+		t.Fatalf("before the next cycle: runs listings %d, error %v", runsLists, err)
+	}
+	if got, err := checkpoints.Read(ctx); err != nil || !equalRetentionCheckpoints(got, completed) {
+		t.Fatalf("checkpoint before the next cycle = %+v, want unchanged %+v, error %v", got, completed, err)
+	}
+	assertRenewals()
+
+	// A daily invocation can arrive just under a day after the cycle is due.
 	now = now.Add(24 * time.Hour)
 	if err := worker.Run(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatalf("next renewal cycle: %v", err)
 	}
-	for _, put := range puts[1:] {
-		if aws.ToString(put.VersionId) == *fresh.VersionId &&
-			put.Retention.Mode == stypes.ObjectLockRetentionModeCompliance &&
-			now.Before(fresh.LastModified.Add(lockTerm)) &&
-			aws.ToTime(put.Retention.RetainUntilDate).Equal(now.Add(lockTerm)) {
-			return
-		}
+	nextUntil := now.Add(retention.RetentionTerm)
+	firstRenewal.Until = nextUntil
+	assertRenewals(firstRenewal, renewal{
+		Key: *fresh.Key, Version: *fresh.VersionId, Mode: types.ObjectLockRetentionModeCompliance, Until: nextUntil,
+	})
+	nextCompleted := retention.Checkpoint{LastCompleted: now, ProtectedUntil: nextUntil}
+	if got, err := checkpoints.Read(ctx); err != nil || !equalRetentionCheckpoints(got, nextCompleted) {
+		t.Fatalf("next completed checkpoint = %+v, want %+v, error %v", got, nextCompleted, err)
 	}
-	t.Fatalf("archive version written during the first cycle was not renewed before its default lock expired: %v", puts)
 }
 
-type archiveRenewalObjects struct {
-	retention.ObjectAPI
+func equalRetentionCheckpoints(got, want retention.Checkpoint) bool {
+	return got.CycleStarted.Equal(want.CycleStarted) &&
+		got.LastCompleted.Equal(want.LastCompleted) &&
+		got.ProtectedUntil.Equal(want.ProtectedUntil) &&
+		got.Prefix == want.Prefix &&
+		got.KeyMarker == want.KeyMarker &&
+		got.VersionMarker == want.VersionMarker &&
+		got.Failures == want.Failures
+}
+
+type retentionTestObjects struct {
 	list func(*s3.ListObjectVersionsInput) (*s3.ListObjectVersionsOutput, error)
-	put  func(*s3.PutObjectRetentionInput)
+	put  func(*s3.PutObjectRetentionInput) error
 }
 
-func (o archiveRenewalObjects) ListObjectVersions(_ context.Context, in *s3.ListObjectVersionsInput, _ ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error) {
+func (o retentionTestObjects) ListObjectVersions(_ context.Context, in *s3.ListObjectVersionsInput, _ ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error) {
 	return o.list(in)
 }
 
-func (o archiveRenewalObjects) PutObjectRetention(_ context.Context, in *s3.PutObjectRetentionInput, _ ...func(*s3.Options)) (*s3.PutObjectRetentionOutput, error) {
-	o.put(in)
+func (o retentionTestObjects) PutObjectRetention(_ context.Context, in *s3.PutObjectRetentionInput, _ ...func(*s3.Options)) (*s3.PutObjectRetentionOutput, error) {
+	if err := o.put(in); err != nil {
+		return nil, err
+	}
 	return &s3.PutObjectRetentionOutput{}, nil
+}
+
+func (o retentionTestObjects) GetObjectRetention(_ context.Context, in *s3.GetObjectRetentionInput, _ ...func(*s3.Options)) (*s3.GetObjectRetentionOutput, error) {
+	return nil, fmt.Errorf("unexpected retention read for %s version %s", aws.ToString(in.Key), aws.ToString(in.VersionId))
 }

@@ -239,15 +239,13 @@ are not cross-account disaster recovery.
 
 The versioned artifacts bucket in `MarAssets` uses S3 Object Lock with a
 90-day COMPLIANCE default. A daily `ReviewRetention` Lambda renews eligible
-versions under `runs/`, `ecs-stop-reports/`, `deployments/`, and
-`review-archive/` roughly every 60 days. The next cycle is due before the
-previous cycle's earliest lock date has fewer than 30 days remaining. The
-archive has its own cycle and checkpoint lease. Objects written before the
-installation's cutoff stay in place. Copies of older reviews written to the
-archive receive the default lock and enter renewal based on the copy's upload
-time. Check the management dashboard for a renewal warning. If one appears,
-inspect the Lambda logs, the daily EventBridge rule, and the Lambda's access
-to the bucket and lifecycle table.
+versions under `runs/`, `ecs-stop-reports/`, and `deployments/` roughly every
+60 days. The next cycle is due before the previous cycle's earliest lock date
+has fewer than 30 days remaining. A checkpoint lease serializes invocations.
+Older versions predating the installation's cutoff stay in place. Check the
+management dashboard for a renewal warning. If one appears, inspect the
+Lambda logs, the daily EventBridge rule, and the Lambda's access to the bucket
+and lifecycle table.
 
 Code snapshots and status queue claims and receipts specify one day of
 COMPLIANCE retention. S3 lifecycle expires current versions under

@@ -463,104 +463,33 @@ func TestWorkspaceAssetsAreCachedOnlyAtTheirExactVersion(t *testing.T) {
 func TestWorkspaceReportsReviewRetentionHealth(t *testing.T) {
 	f, _, cookie, _ := workspaceFixture(t)
 	now := f.h.now()
-	f.h.RetentionActivated = now.Add(-90 * 24 * time.Hour)
 	for _, row := range []struct {
-		checkpoint retention.Checkpoint
-		err        error
-		want       string
+		name           string
+		activationDays int
+		checkpoint     retention.Checkpoint
+		err            error
+		want           string
 	}{
-		{retention.Checkpoint{LastCompleted: now.Add(-43 * 24 * time.Hour), ProtectedUntil: now.Add(16 * 24 * time.Hour), Failures: 2}, nil, ""},
-		{retention.Checkpoint{LastCompleted: now.Add(-44 * 24 * time.Hour), ProtectedUntil: now.Add(15 * 24 * time.Hour)}, nil, "Retention renewal is overdue for review history."},
-		{retention.Checkpoint{}, nil, "Retention renewal is overdue for review history."},
-		{retention.Checkpoint{LastCompleted: now, Failures: 3}, nil, "Retention renewal has failed repeatedly for review history."},
-		{retention.Checkpoint{}, errors.New("private read error"), "Retention health could not be read for review history."},
-	} {
-		f.h.RetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) { return row.checkpoint, row.err }
-		res := f.request("GET", "/api/workspace", nil, cookie)
-		var view workspaceView
-		if err := json.Unmarshal(res.Body.Bytes(), &view); err != nil || res.Code != 200 {
-			t.Fatalf("workspace response %d: %v", res.Code, err)
-		}
-		if row.want == "" && view.RetentionWarning != "" || row.want != "" &&
-			(!strings.Contains(view.RetentionWarning, row.want) || !strings.Contains(view.RetentionWarning, "ReviewRetention Lambda logs")) {
-			t.Fatalf("warning = %q, expected %q", view.RetentionWarning, row.want)
-		}
-	}
-}
-
-func TestWorkspaceReportsArchiveRetentionHealth(t *testing.T) {
-	f, _, cookie, _ := workspaceFixture(t)
-	now := f.h.now()
-	f.h.RetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) {
-		return retention.Checkpoint{ProtectedUntil: now.Add(30 * 24 * time.Hour)}, nil
-	}
-	for _, row := range []struct {
-		name          string
-		activationAge time.Duration
-		checkpoint    retention.Checkpoint
-		want          string
-	}{
-		{"missing during grace period", 74 * 24 * time.Hour, retention.Checkpoint{}, ""},
-		{"missing after grace period", 75 * 24 * time.Hour, retention.Checkpoint{}, "Retention renewal is overdue for archived review copies."},
-		{"first cycle restarted", 91 * 24 * time.Hour, retention.Checkpoint{CycleStarted: now.Add(-time.Hour)}, "Retention renewal is overdue for archived review copies."},
-		{"repeated failures during grace period", 24 * time.Hour, retention.Checkpoint{CycleStarted: now.Add(-time.Hour), Failures: 3}, "Retention renewal has failed repeatedly for archived review copies."},
-		{"completed cycle still protected", 91 * 24 * time.Hour, retention.Checkpoint{ProtectedUntil: now.Add(16 * 24 * time.Hour)}, ""},
-		{"completed cycle overdue", 91 * 24 * time.Hour, retention.Checkpoint{ProtectedUntil: now.Add(15 * 24 * time.Hour)}, "Retention renewal is overdue for archived review copies."},
+		{"completed cycle still protected", 90, retention.Checkpoint{LastCompleted: now.Add(-43 * 24 * time.Hour), ProtectedUntil: now.Add(16 * 24 * time.Hour), Failures: 2}, nil, ""},
+		{"completed cycle overdue", 90, retention.Checkpoint{LastCompleted: now.Add(-44 * 24 * time.Hour), ProtectedUntil: now.Add(15 * 24 * time.Hour)}, nil, "renewal is overdue"},
+		{"missing during grace period", 74, retention.Checkpoint{}, nil, ""},
+		{"missing after grace period", 75, retention.Checkpoint{}, nil, "renewal is overdue"},
+		{"first cycle restarted", 91, retention.Checkpoint{CycleStarted: now.Add(-time.Hour)}, nil, "renewal is overdue"},
+		{"repeated failures during grace period", 24, retention.Checkpoint{CycleStarted: now.Add(-time.Hour), Failures: 3}, nil, "renewal has failed repeatedly"},
+		{"checkpoint read failed", 90, retention.Checkpoint{}, errors.New("private read error"), "health could not be read"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			f.h.RetentionActivated = now.Add(-row.activationAge)
-			f.h.ArchiveRetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) { return row.checkpoint, nil }
+			f.h.RetentionActivated = now.Add(-time.Duration(row.activationDays) * 24 * time.Hour)
+			f.h.RetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) { return row.checkpoint, row.err }
 			res := f.request("GET", "/api/workspace", nil, cookie)
 			var view workspaceView
 			if err := json.Unmarshal(res.Body.Bytes(), &view); err != nil || res.Code != 200 {
 				t.Fatalf("workspace response %d: %v", res.Code, err)
 			}
-			if row.want == "" && view.RetentionWarning != "" || row.want != "" && !strings.Contains(view.RetentionWarning, row.want) {
-				t.Fatalf("archive checkpoint %+v gave warning %q, expected %q", row.checkpoint, view.RetentionWarning, row.want)
+			if row.want == "" && view.RetentionWarning != "" || row.want != "" &&
+				(!strings.Contains(view.RetentionWarning, row.want) || !strings.Contains(view.RetentionWarning, "ReviewRetention Lambda logs")) {
+				t.Fatalf("warning = %q, expected %q", view.RetentionWarning, row.want)
 			}
 		})
-	}
-}
-
-func TestWorkspaceReportsBothRetentionWarningsAndLogsCheckpointReadFailures(t *testing.T) {
-	f, _, cookie, _ := workspaceFixture(t)
-	logs := captureLogs(t)
-	f.h.RetentionActivated = f.h.now().Add(-91 * 24 * time.Hour)
-	checkWarnings := func(history, archive string) {
-		t.Helper()
-		res := f.request("GET", "/api/workspace", nil, cookie)
-		var view workspaceView
-		if err := json.Unmarshal(res.Body.Bytes(), &view); err != nil || res.Code != 200 {
-			t.Fatalf("workspace response %d: %v", res.Code, err)
-		}
-		if !strings.Contains(view.RetentionWarning, history) || !strings.Contains(view.RetentionWarning, archive) ||
-			strings.Count(view.RetentionWarning, "ReviewRetention Lambda logs") != 1 {
-			t.Fatalf("expected both checkpoint warnings with shared guidance, got %q", view.RetentionWarning)
-		}
-	}
-	f.h.RetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) {
-		return retention.Checkpoint{}, nil
-	}
-	f.h.ArchiveRetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) {
-		return retention.Checkpoint{Failures: 3}, nil
-	}
-	checkWarnings("Retention renewal is overdue for review history.", "Retention renewal has failed repeatedly for archived review copies.")
-
-	f.h.RetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) {
-		return retention.Checkpoint{}, errors.New("private history read error")
-	}
-	f.h.ArchiveRetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) {
-		return retention.Checkpoint{}, errors.New("private archive read error")
-	}
-	checkWarnings("Retention health could not be read for review history.", "Retention health could not be read for archived review copies.")
-	checkpoints := map[string]int{}
-	for _, record := range logs.all() {
-		if record["msg"] == "review_retention_health_read_failed" {
-			key, _ := record["checkpoint"].(string)
-			checkpoints[key]++
-		}
-	}
-	if !reflect.DeepEqual(checkpoints, map[string]int{"review-retention": 1, "review-retention-archive": 1}) {
-		t.Fatalf("checkpoint read failures in logs = %v", checkpoints)
 	}
 }
