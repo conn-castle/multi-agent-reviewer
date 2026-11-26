@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -16,9 +17,22 @@ import (
 )
 
 const (
-	checkpointKey = "review-retention"
+	HistoryCheckpointKey = "review-retention"
+	ArchiveCheckpointKey = "review-retention-archive"
+
 	// Longer than the Lambda's 15-minute timeout, including a margin for clock skew.
 	leaseDuration = 16 * time.Minute
+)
+
+type retentionScan struct {
+	key      string
+	prefixes []string
+}
+
+var (
+	// Keep these indices stable for checkpoints shared with older releases.
+	historyScan = retentionScan{HistoryCheckpointKey, []string{"runs/", "ecs-stop-reports/", "deployments/"}}
+	archiveScan = retentionScan{ArchiveCheckpointKey, []string{"review-archive/"}}
 )
 
 type Checkpoint struct {
@@ -37,13 +51,27 @@ type DynamoAPI interface {
 }
 
 type Store struct {
-	API   DynamoAPI
-	Table string
+	API     DynamoAPI
+	Table   string
+	archive bool
+}
+
+// Archive returns a store for the archive scan's separate checkpoint and lease.
+func (s Store) Archive() Store {
+	s.archive = true
+	return s
+}
+
+func (s Store) scan() retentionScan {
+	if s.archive {
+		return archiveScan
+	}
+	return historyScan
 }
 
 func (s Store) Read(ctx context.Context) (Checkpoint, error) {
 	out, err := s.API.GetItem(ctx, &dynamodb.GetItemInput{
-		TableName: aws.String(s.Table), Key: checkpointItem(), ConsistentRead: aws.Bool(true),
+		TableName: aws.String(s.Table), Key: s.scan().item(), ConsistentRead: aws.Bool(true),
 	})
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("read review retention checkpoint: %w", err)
@@ -54,16 +82,16 @@ func (s Store) Read(ctx context.Context) (Checkpoint, error) {
 	if len(out.Item) == 0 {
 		return Checkpoint{}, nil
 	}
-	return decodeCheckpoint(out.Item)
+	return s.scan().decode(out.Item)
 }
 
-func decodeCheckpoint(item map[string]types.AttributeValue) (Checkpoint, error) {
+func (s retentionScan) decode(item map[string]types.AttributeValue) (Checkpoint, error) {
 	var cp Checkpoint
 	raw, ok := item["data"].(*types.AttributeValueMemberS)
 	if !ok || json.Unmarshal([]byte(raw.Value), &cp) != nil ||
-		cp.Failures < 0 || cp.Prefix < 0 || cp.Prefix >= len(historyPrefixes) ||
+		cp.Failures < 0 || cp.Prefix < 0 || cp.Prefix >= len(s.prefixes) ||
 		(cp.CycleStarted.IsZero() && (cp.Prefix != 0 || cp.KeyMarker != "" || cp.VersionMarker != "")) ||
-		(cp.KeyMarker != "" && !validMarker(cp.KeyMarker, cp.Prefix)) ||
+		(cp.KeyMarker != "" && !strings.HasPrefix(cp.KeyMarker, s.prefixes[cp.Prefix])) ||
 		(cp.KeyMarker == "" && cp.VersionMarker != "") {
 		return Checkpoint{}, errors.New("invalid review retention checkpoint")
 	}
@@ -74,7 +102,7 @@ func decodeCheckpoint(item map[string]types.AttributeValue) (Checkpoint, error) 
 func (s Store) Acquire(ctx context.Context, now time.Time) (Checkpoint, string, error) {
 	token := rand.Text()
 	out, err := s.API.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName: aws.String(s.Table), Key: checkpointItem(),
+		TableName: aws.String(s.Table), Key: s.scan().item(),
 		ConditionExpression:      aws.String("attribute_not_exists(leaseUntil) OR leaseUntil <= :now OR leaseToken = :token"),
 		UpdateExpression:         aws.String("SET leaseToken = :token, leaseUntil = :until, #data = if_not_exists(#data, :empty)"),
 		ExpressionAttributeNames: map[string]string{"#data": "data"},
@@ -94,7 +122,7 @@ func (s Store) Acquire(ctx context.Context, now time.Time) (Checkpoint, string, 
 	if out == nil {
 		return Checkpoint{}, token, errors.New("empty review retention lease response")
 	}
-	cp, err := decodeCheckpoint(out.Attributes)
+	cp, err := s.scan().decode(out.Attributes)
 	return cp, token, err
 }
 
@@ -104,7 +132,7 @@ func (s Store) Save(ctx context.Context, cp Checkpoint, token string) error {
 		return err
 	}
 	_, err = s.API.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName: aws.String(s.Table), Key: checkpointItem(),
+		TableName: aws.String(s.Table), Key: s.scan().item(),
 		ConditionExpression:      aws.String("leaseToken = :token"),
 		UpdateExpression:         aws.String("SET #data = :data"),
 		ExpressionAttributeNames: map[string]string{"#data": "data"},
@@ -120,7 +148,7 @@ func (s Store) Save(ctx context.Context, cp Checkpoint, token string) error {
 
 func (s Store) Release(ctx context.Context, token string) error {
 	_, err := s.API.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName: aws.String(s.Table), Key: checkpointItem(),
+		TableName: aws.String(s.Table), Key: s.scan().item(),
 		ConditionExpression:       aws.String("leaseToken = :token"),
 		UpdateExpression:          aws.String("REMOVE leaseToken, leaseUntil"),
 		ExpressionAttributeValues: map[string]types.AttributeValue{":token": maintenance.S(token)},
@@ -132,23 +160,22 @@ func (s Store) Release(ctx context.Context, token string) error {
 	return nil
 }
 
-func checkpointItem() map[string]types.AttributeValue {
-	return map[string]types.AttributeValue{"pk": maintenance.S(checkpointKey), "sk": maintenance.S(checkpointKey)}
+func (s retentionScan) item() map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{"pk": maintenance.S(s.key), "sk": maintenance.S(s.key)}
 }
 
-// Warning reports actionable renewal trouble after repeated failures or if
-// the first or subsequent cycle has missed its completion window.
-func (c Checkpoint) Warning(now, activated time.Time) string {
-	check := " Check the ReviewRetention Lambda logs, its daily EventBridge rule, and access to the artifacts bucket and lifecycle table."
+// Warning describes repeated failures or a missed renewal window for the
+// given scope. Before the first successful cycle, use installation activation.
+func (c Checkpoint) Warning(now, activated time.Time, scope string) string {
 	if c.Failures >= 3 {
-		return "Review history retention renewal has failed repeatedly." + check
+		return "Retention renewal has failed repeatedly for " + scope + "."
 	}
 	until := c.ProtectedUntil
 	if until.IsZero() {
 		until = activated.Add(retentionTerm)
 	}
 	if !now.Before(until.Add(-15 * 24 * time.Hour)) {
-		return "Review history retention renewal is overdue." + check
+		return "Retention renewal is overdue for " + scope + "."
 	}
 	return ""
 }

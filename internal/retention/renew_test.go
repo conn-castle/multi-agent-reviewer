@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -170,6 +171,43 @@ func TestRenewalResumesByVersionAndSendsSignedChecksummedComplianceRequests(t *t
 	defer mu.Unlock()
 	if put["noncurrent"] != 2 || put["fresh"] != 1 || listed["runs/:"] != 2 {
 		t.Fatalf("new cycle did not visit history and the previously fresh version: lists %v, writes %v", listed, put)
+	}
+}
+
+func TestRenewalResumesOldDeploymentCheckpoint(t *testing.T) {
+	const saved = `{"cycleStarted":"2026-11-25T12:00:00Z","prefix":2,"keyMarker":"deployments/one.json","versionMarker":"v1"}`
+	cp, err := historyScan.decode(map[string]types.AttributeValue{"data": &types.AttributeValueMemberS{Value: saved}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		mu.Lock()
+		requests = append(requests, q.Get("prefix")+":"+q.Get("key-marker")+":"+q.Get("version-id-marker"))
+		mu.Unlock()
+		fmt.Fprint(w, "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>")
+	}))
+	defer server.Close()
+	checkpoints := &savedCheckpoint{cp: cp}
+	now := cp.CycleStarted.Add(time.Hour)
+	worker := Worker{
+		Objects: s3.New(s3.Options{
+			Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+			BaseEndpoint: aws.String(server.URL), UsePathStyle: true, Retryer: aws.NopRetryer{},
+		}),
+		Checkpoints: checkpoints, Bucket: "test-artifacts", Owner: "123456789012",
+		Cutoff: cp.CycleStarted.Add(-time.Hour), Now: func() time.Time { return now },
+	}
+	if err := worker.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(requests, ","); got != "deployments/:deployments/one.json:v1" ||
+		!checkpoints.cp.LastCompleted.Equal(now) {
+		t.Fatalf("old checkpoint resumed at %s, final state %+v", got, checkpoints.cp)
 	}
 }
 

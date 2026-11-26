@@ -330,8 +330,13 @@ Where AWS reports too little, the cause is recorded as unknown.
 ## Review-file protection
 
 The artifacts bucket uses a 90-day COMPLIANCE default. A scheduled worker
-renews current and noncurrent versions under `runs/`, `ecs-stop-reports/` and
-`deployments/` whose timestamps are at or after the installation's cutoff.
+renews current and noncurrent versions under `runs/`, `ecs-stop-reports/`,
+`deployments/` and `review-archive/` written at or after the installation's
+cutoff. The archive holds new-layout copies of historical reviews, written
+once by an operator-run conversion outside the product, and has its own
+renewal cycle. The copy's upload time determines its eligibility
+for renewal. The index and dashboard read review history from its original
+locations.
 The cutoff uses the retained record of the installation's first alpha.52
 transition when it records a quiesced completion. If that transition is
 ambiguous, renewal uses the first alpha.52 deployment boundary so operator

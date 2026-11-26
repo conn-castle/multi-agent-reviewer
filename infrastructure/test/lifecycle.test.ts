@@ -2741,25 +2741,35 @@ test("retention can be set only by the designated writers within their scopes", 
   ].map(roleID);
   const status = roleID("ReviewStatusServiceRole");
   const bucket = "arn:aws:s3:::ArtifactsBucket-native";
-  const history = ["runs/", "ecs-stop-reports/", "deployments/"];
+  const history = [
+    "runs/",
+    "ecs-stop-reports/",
+    "deployments/",
+    "review-archive/",
+  ];
   const scopes = [
     {
       roles: [renewal],
       patterns: history.map((prefix) => prefix + "*"),
       days: 90,
-      key: "runs/fixture/result.json",
+      keys: [
+        "runs/fixture/result.json",
+        "ecs-stop-reports/fixture.json",
+        "deployments/fixture.json",
+        "review-archive/fixture/manifest.json",
+      ],
     },
     {
       roles: prepare,
       patterns: ["snapshots/*/*.tar.gz"],
       days: 1,
-      key: "snapshots/fixture/file.tar.gz",
+      keys: ["snapshots/fixture/file.tar.gz"],
     },
     {
       roles: [status],
       patterns: ["status-queue/*"],
       days: 1,
-      key: "status-queue/fixture/claim.json",
+      keys: ["status-queue/fixture/claim.json"],
     },
   ];
   const allAllowed = new Set(scopes.flatMap(({ roles }) => roles));
@@ -2775,7 +2785,7 @@ test("retention can be set only by the designated writers within their scopes", 
       expect(grants).toEqual([]);
       continue;
     }
-    const { patterns, days, key } = scopes.find(({ roles }) =>
+    const { patterns, days, keys } = scopes.find(({ roles }) =>
       roles.includes(id),
     )!;
     expect(
@@ -2796,14 +2806,16 @@ test("retention can be set only by the designated writers within their scopes", 
         },
       },
     ]);
-    const allowed = (remainingDays: number) =>
+    const allowed = (key: string, remainingDays: number) =>
       permits(grants, "s3:PutObjectRetention", `${bucket}/${key}`, {
         "s3:object-lock-mode": "COMPLIANCE",
         "s3:object-lock-remaining-retention-days": String(remainingDays),
       });
     // A client one second ahead of S3 can round up one day.
-    expect(allowed(Math.ceil((days * 86400 + 1) / 86400))).toBe(true);
-    expect(allowed(days + 2)).toBe(false);
+    for (const key of keys) {
+      expect(allowed(key, Math.ceil((days * 86400 + 1) / 86400))).toBe(true);
+      expect(allowed(key, days + 2)).toBe(false);
+    }
   }
   const [policy] = Object.entries<any>(resources).filter(([id]) =>
     id.startsWith("ArtifactsPolicy"),
@@ -2905,7 +2917,10 @@ test("retention can be set only by the designated writers within their scopes", 
   ).toMatchObject({
     Condition: {
       "ForAllValues:StringEquals": {
-        "dynamodb:LeadingKeys": ["review-retention"],
+        "dynamodb:LeadingKeys": [
+          "review-retention",
+          "review-retention-archive",
+        ],
       },
     },
   });
