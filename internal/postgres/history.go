@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -44,16 +45,21 @@ type HistoryQuery struct {
 
 var ErrHistoryUninitialized = errors.New("review history schema has not been initialized")
 
+// historyRunJSON and historyAttemptsJSON project every RunRow and AttemptRow
+// field under its Go name. A test requires each field to be projected, and
+// List rejects keys that match no field.
 const historyRunJSON = `jsonb_build_object(
 'RunID',r.run_id,'RepositoryOwner',r.repository_owner,'RepositoryName',r.repository_name,
 'RepositoryID',r.repository_id,'PullRequest',r.pull_request,'HeadCommit',r.head_commit,
 'BaseCommit',r.base_commit,'MergeBaseCommit',r.merge_base_commit,'SelectedReviewers',r.selected_reviewers,
 'PreparedAt',r.prepared_at,'RunManifestPath',r.run_manifest_path,
 'RunManifestSize',r.run_manifest_size_bytes,'RunManifestSHA256',r.run_manifest_sha256,
-'NormalizationAttemptID',coalesce(r.normalization_attempt_id,''),
-'NormalizationOutcome',coalesce(r.normalization_outcome,''),
-'NormalizationClassification',coalesce(r.normalization_classification,''),
-'GitHubReviewURL',coalesce(r.github_review_url,''),'FinalizedAt',r.finalized_at)`
+'ConsolidationAttemptID',coalesce(r.normalization_attempt_id,''),
+'ConsolidationOutcome',coalesce(r.normalization_outcome,''),
+'ConsolidationClassification',coalesce(r.normalization_classification,''),
+'GitHubReviewID',r.github_review_id,'GitHubReviewURL',coalesce(r.github_review_url,''),
+'GitHubReviewCommit',coalesce(r.github_review_commit,''),'PublisherLogin',coalesce(r.publisher_login,''),
+'PublishCompletedAt',r.finalized_at)`
 
 const historyAttemptsJSON = `coalesce((SELECT jsonb_agg(jsonb_build_object(
 'RunID',a.run_id,'Scope',a.scope,'ReviewerID',coalesce(a.reviewer_id,''),
@@ -61,7 +67,8 @@ const historyAttemptsJSON = `coalesce((SELECT jsonb_agg(jsonb_build_object(
 'Model',a.model,'Reasoning',a.reasoning,'StartedAt',a.started_at,'CompletedAt',a.completed_at,
 'ElapsedMS',a.elapsed_ms,'ManifestPath',a.manifest_path,'ManifestSize',a.manifest_size_bytes,
 'ManifestSHA256',a.manifest_sha256,'RetainedPath',coalesce(a.retained_output_path,''),
-'RetainedSize',a.retained_output_size_bytes,'RetainedSHA256',coalesce(a.retained_output_sha256,''))
+'RetainedSize',a.retained_output_size_bytes,'RetainedSHA256',coalesce(a.retained_output_sha256,''),
+'DiscardedSHA256',coalesce(a.discarded_output_sha256,''),'DiscardedReason',coalesce(a.discarded_output_reason,''))
 ORDER BY a.started_at,a.attempt_id) FROM stage_attempts a WHERE a.run_id=r.run_id AND (
 (a.stage='normalization' AND a.attempt_id=r.normalization_attempt_id) OR
 (a.stage='provider' AND ` + latestAttempt + `))),'[]'::jsonb)`
@@ -143,14 +150,34 @@ func (h *History) List(ctx context.Context, q HistoryQuery) ([]Record, error) {
 		return nil, errors.New("history reader exceeded page size")
 	}
 	result := make([]Record, 0, len(rows))
-	for _, row := range rows {
-		var rec Record
-		if err := json.Unmarshal([]byte(row.Data), &rec); err != nil {
-			return nil, errors.New("history row could not be decoded")
+	for i, row := range rows {
+		rec, err := decodeHistoryRow(row.Data)
+		if err != nil {
+			// The decoder error names only fields and types, never row values.
+			return nil, fmt.Errorf("history row %d could not be decoded: %w", i, err)
 		}
 		result = append(result, rec)
 	}
 	return result, nil
+}
+
+// decodeHistoryRow strictly decodes one projected row and returns its
+// instants in UTC, as Record stores them.
+func decodeHistoryRow(data string) (Record, error) {
+	var rec Record
+	decoder := json.NewDecoder(strings.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&rec); err != nil {
+		return Record{}, err
+	}
+	if decoder.More() {
+		return Record{}, errors.New("trailing data after the row")
+	}
+	rec.Run.PreparedAt, rec.Run.PublishCompletedAt = rec.Run.PreparedAt.UTC(), rec.Run.PublishCompletedAt.UTC()
+	for i := range rec.Attempts {
+		rec.Attempts[i].StartedAt, rec.Attempts[i].CompletedAt = rec.Attempts[i].StartedAt.UTC(), rec.Attempts[i].CompletedAt.UTC()
+	}
+	return rec, nil
 }
 
 // ready confirms the schema exists. A new installation initializes it on its

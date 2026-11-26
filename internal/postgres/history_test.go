@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -136,6 +137,67 @@ func TestHistoryOrdersPagesScopesRepositoriesAndIgnoresSupersededFailures(t *tes
 	matched, err = history.List(ctx, HistoryQuery{Repositories: []int64{repoID}, Search: "' OR true --"})
 	if err != nil || len(matched) != 0 {
 		t.Fatal("search was interpreted as SQL")
+	}
+}
+
+// The dashboard derives a review's state from these rows, so History must
+// return every field exactly as Publish recorded it, for published runs and for
+// failed runs whose output was discarded.
+func TestHistoryReturnsTheRecordedRunAndAttempts(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	published := successfulRecord(uniqueRunID(t), "providerattempt1", "normalizeattemp1", uniqueReviewID(), now)
+	published.Run.PublishCompletedAt = published.Run.PreparedAt.Add(time.Minute)
+	failed := failedRecord(uniqueRunID(t), now)
+	failed.Attempts[0].DiscardedSHA256 = strings.Repeat("e", 64)
+	failed.Attempts[0].DiscardedReason = "credential_detected"
+	failed.Attempts[0].Classification = "credential_detected"
+	history := &History{API: postgresDataAPI{db}, Cluster: "cluster", Secret: "secret"}
+	for _, rec := range []Record{published, failed} {
+		if _, err := db.Record(ctx, rec, nil); err != nil {
+			t.Fatal(err)
+		}
+		got, err := history.List(ctx, HistoryQuery{Repositories: []int64{rec.Run.RepositoryID}, RunID: rec.Run.RunID})
+		if err != nil || len(got) != 1 {
+			t.Fatalf("history: %d %v", len(got), err)
+		}
+		if !reflect.DeepEqual(got[0], rec) {
+			t.Fatalf("history record = %+v\nrecorded %+v", got[0], rec)
+		}
+	}
+}
+
+// A RunRow or AttemptRow field missing from the projection would decode as
+// empty without error, so every field must appear as a projected key.
+func TestHistoryProjectsEveryRecordField(t *testing.T) {
+	for projection, row := range map[string]any{historyRunJSON: RunRow{}, historyAttemptsJSON: AttemptRow{}} {
+		fields := reflect.TypeOf(row)
+		for i := 0; i < fields.NumField(); i++ {
+			if name := fields.Field(i).Name; !strings.Contains(projection, "'"+name+"',") {
+				t.Errorf("%s.%s is not projected", fields.Name(), name)
+			}
+		}
+	}
+}
+
+type rowAPI string
+
+func (r rowAPI) ExecuteStatement(context.Context, *rdsdata.ExecuteStatementInput, ...func(*rdsdata.Options)) (*rdsdata.ExecuteStatementOutput, error) {
+	data, err := json.Marshal([]map[string]string{{"data": string(r)}})
+	return &rdsdata.ExecuteStatementOutput{FormattedRecords: aws.String(string(data))}, err
+}
+
+func TestHistoryRejectsRowsThatDoNotMatchTheRecord(t *testing.T) {
+	for name, row := range map[string]string{
+		"unknown key":   `{"Run":{"RunID":"r","UnknownKey":"x"},"Attempts":[]}`,
+		"trailing data": `{"Run":{"RunID":"r"},"Attempts":[]} {}`,
+	} {
+		history := &History{API: rowAPI(row), Cluster: "cluster", Secret: "secret"}
+		history.initialized.Store(true)
+		if _, err := history.List(context.Background(), HistoryQuery{Repositories: []int64{1}}); err == nil || !strings.Contains(err.Error(), "could not be decoded") {
+			t.Errorf("%s: got %v", name, err)
+		}
 	}
 }
 
