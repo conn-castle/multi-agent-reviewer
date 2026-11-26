@@ -54,6 +54,14 @@ When a redrive repeats a launch at the same retry ordinal, the index uses
 the committed result's task identity or a verified workflow result binding
 to select the launch. Without a unique binding, the slot is ambiguous.
 
+For a task-written result, the index filters a retryable ECS failure with no
+submission or task ARN only when the complete redrive segment has exactly
+one succeeded schedule and every other schedule in the slot failed before
+start. The result must name the surviving schedule's recorded submission
+task ARN, and that ARN must be unique to the schedule. A callback binding
+marked invalid keeps the original schedule group. Each excluded schedule
+stays in timing as `workflow/<schedule event ID>` with the ECS error as its kind.
+
 A fact the loader cannot supply is blank with a reason: the producer's own, or
 `missing_object`, `invalid_record`, `hash_mismatch`, `unknown_version`,
 `ambiguous_attempt` or `not_recorded_in_layout` (the release that stored the

@@ -573,6 +573,11 @@ type attemptBinding struct {
 	attempt *attempt
 }
 
+func (a *attempt) matchesLaunchEvidence(l *launch) bool {
+	return a.launchKey != "" && a.executionARN == l.execution && (a.ordinal == nil || *a.ordinal == l.ordinal) &&
+		!conflictText(a.taskARN, l.task) && (l.terminal.Error == "" || l.terminal.Error == a.workflowError) && l.terminal.Type != "TaskSucceeded"
+}
+
 // Redrive can repeat a state without consuming a retry ordinal. Only a
 // verified binding can select a launch from such a slot. Multiple launches
 // in any one segment still leave that slot ambiguous.
@@ -587,7 +592,41 @@ func distinctRedrives(group []*launch) bool {
 	return true
 }
 
-func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[string]*attempt, used map[string]bool) map[slot]attemptBinding {
+// retrySchedules narrows attribution for task-written results in segments
+// with exactly one succeeded launch and otherwise only pre-start failures.
+func retrySchedules(x *execution, slots map[slot][]*launch, group []*launch, all map[string]*attempt) (remaining, failed []*launch) {
+	if len(group) < 2 {
+		return nil, nil
+	}
+	a := launchAttempt(all, group[0])
+	if a == nil || a.reason != "" || a.launchKey != "" || (a.taskARN == "" && a.resultTaskARN == "") || !a.matches(x, group[0]) {
+		return nil, nil
+	}
+	onlySuccess := map[int32]*launch{}
+	for _, l := range group {
+		if !l.preStartFailed(x) {
+			if _, seen := onlySuccess[l.redrive]; seen || l.terminal.Type != "TaskSucceeded" {
+				onlySuccess[l.redrive] = nil
+			} else {
+				onlySuccess[l.redrive] = l
+			}
+		}
+	}
+	for _, l := range group {
+		if survivor := onlySuccess[l.redrive]; survivor != nil && l.preStartFailed(x) {
+			if a.taskARN != "" && survivor.task != a.taskARN || a.resultTaskARN != "" && survivor.task != a.resultTaskARN ||
+				!survivor.hasUniqueSubmittedTask(x, slots, all) {
+				return nil, nil
+			}
+			failed = append(failed, l)
+		} else {
+			remaining = append(remaining, l)
+		}
+	}
+	return remaining, failed
+}
+
+func (p *projection) attribute(x *execution, slots, filtered map[slot][]*launch, all map[string]*attempt, used map[string]bool) map[slot]attemptBinding {
 	type candidate struct {
 		l       *launch
 		bound   bool
@@ -595,7 +634,11 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 	}
 	choices := map[string][]candidate{}
 	unverified := map[string]bool{}
-	for _, group := range slots {
+	for id, group := range slots {
+		remaining := filtered[id]
+		if remaining != nil {
+			group = remaining
+		}
 		repeated := len(group) > 1
 		redriven := repeated && distinctRedrives(group)
 		for _, l := range group {
@@ -604,16 +647,14 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 				continue
 			}
 			rel := a.rel
-			if repeated {
+			if repeated || remaining != nil {
 				used[rel] = true
-				if !redriven {
+				if repeated && !redriven {
 					continue
 				}
 			}
 			if a.launchKey != "" {
-				if a.executionARN != l.execution || a.ordinal != nil && *a.ordinal != l.ordinal ||
-					a.taskARN != "" && l.task != "" && a.taskARN != l.task ||
-					l.terminal.Error != "" && l.terminal.Error != a.workflowError || l.terminal.Type == "TaskSucceeded" {
+				if !a.matchesLaunchEvidence(l) {
 					continue
 				}
 				if a.taskARN != "" && a.taskARN == l.task || !repeated && a.ordinal != nil {
@@ -670,13 +711,23 @@ func (p *projection) attribute(x *execution, slots map[slot][]*launch, all map[s
 }
 
 func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launch, all map[string]*attempt, used map[string]bool) {
-	bindings := p.attribute(x, slots, all, used)
 	ids := slices.SortedFunc(maps.Keys(slots), func(a, b slot) int {
 		if a.folder != b.folder {
 			return strings.Compare(a.folder, b.folder)
 		}
 		return a.ordinal - b.ordinal
 	})
+	filtered := map[slot][]*launch{}
+	for _, id := range ids {
+		remaining, failed := retrySchedules(x, slots, slots[id], all)
+		if len(failed) != 0 {
+			filtered[id] = remaining
+			for _, l := range failed {
+				p.workflowTiming(g, x, l, l.terminal.Error)
+			}
+		}
+	}
+	bindings := p.attribute(x, slots, filtered, all, used)
 	for _, id := range ids {
 		group := slots[id]
 		binding := bindings[id]
@@ -699,9 +750,7 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 		p.sourceFor(r, l.launchKey)
 		if l.event.ID != 0 {
 			r.set("schedule_event_id", l.event.ID)
-			keys := slices.Clone(l.endKeys)
-			keys = append(keys, x.inputSources...)
-			p.timing(g, &id, "workflow/"+strconv.FormatInt(l.event.ID, 10), "workflow", l.event.Time, l.terminal.Time, nil, l.event.Unavailable["time"], l.terminal.Unavailable["time"], firstEnd(l.endKeys), keys...)
+			p.workflowTiming(g, x, l, "workflow")
 		}
 		fact(r, "task_arn", nilString(l.task), l.taskReason)
 		fact(r, "workflow_error", nilString(l.terminal.Error), l.terminal.Unavailable["error"])
@@ -747,6 +796,12 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 		}
 		p.add("steps", r)
 	}
+}
+
+func (p *projection) workflowTiming(g int64, x *execution, l *launch, kind string) {
+	keys := append(slices.Clone(l.endKeys), x.inputSources...)
+	p.timing(g, &l.slot, "workflow/"+strconv.FormatInt(l.event.ID, 10), kind, l.event.Time, l.terminal.Time, nil,
+		l.event.Unavailable["time"], l.terminal.Unavailable["time"], firstEnd(l.endKeys), keys...)
 }
 
 func (p *projection) newStep(g int64, x *execution, l *launch) *row {

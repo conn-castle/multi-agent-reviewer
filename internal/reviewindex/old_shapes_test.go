@@ -187,7 +187,7 @@ func TestHistoricalRunAndInputShapes(t *testing.T) {
 			}
 		})
 	}
-	get(t, c, int64(9), "SELECT min(projection_version) FROM mar_index.load_state")
+	get(t, c, int64(10), "SELECT min(projection_version) FROM mar_index.load_state")
 	get(t, c, int64(4), "SELECT version FROM mar_index.schema_version")
 }
 

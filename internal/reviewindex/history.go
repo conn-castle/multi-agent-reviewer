@@ -126,6 +126,109 @@ func taskTerminal(kind string) bool {
 	return false
 }
 
+func (l *launch) preStartFailed(x *execution) bool {
+	if l.submitted.ID != 0 || l.task != "" || l.terminal.TaskARN != "" || l.taskReason != "" || x.segmentGaps[l.redrive] != "" {
+		return false
+	}
+	switch l.terminal.Type {
+	case "TaskFailed", "TaskStartFailed", "TaskSubmitFailed":
+		switch l.terminal.Error {
+		case "ECS.AmazonECSException", "ECS.ServerException", "AmazonECS.Unknown":
+			return slices.ContainsFunc(x.ends, func(end endRecord) bool {
+				return end.redrive == l.redrive && end.record.Tasks != nil
+			})
+		}
+	}
+	return false
+}
+
+func (l *launch) hasSingleSubmissionOnSuccess(x *execution) bool {
+	// History is cumulative: use the first retained end that reaches the
+	// terminal event. An end without history cannot prove the lineage.
+	var history []recorder.ExecutionHistoryEvent
+	for _, end := range x.ends {
+		if end.record.History != nil && int64(len(*end.record.History)) >= l.terminal.ID {
+			history = *end.record.History
+			break
+		}
+	}
+	if history == nil || l.event.ID < 1 || l.terminal.ID <= l.event.ID {
+		return false
+	}
+	// Each path carries the schedule ID until it reaches a submission.
+	lineage := make([]int64, len(history)+1)
+	lineage[l.event.ID] = l.event.ID
+	for _, event := range history[l.event.ID:] {
+		parent := lineage[*event.Previous]
+		if parent == 0 || event.Type == "TaskScheduled" || stateEntry(event.Type) {
+			continue
+		}
+		if event.Type == "TaskSubmitted" {
+			if event.ID != l.submitted.ID {
+				return false
+			}
+			parent = event.ID
+		}
+		lineage[event.ID] = parent
+	}
+	return lineage[l.terminal.ID] == l.submitted.ID
+}
+
+// hasUniqueSubmittedTask checks the original submission facts because task
+// may also be supplied by a callback or launch evidence.
+func (l *launch) hasUniqueSubmittedTask(x *execution, slots map[slot][]*launch, all map[string]*attempt) bool {
+	if l.task == "" || l.submitted.ID == 0 || l.terminal.Unavailable["committed_result_sha256"] == "invalid" {
+		return false
+	}
+	if !l.hasSingleSubmissionOnSuccess(x) {
+		return false
+	}
+	submitted := false
+	for _, end := range x.ends {
+		if tasks := end.record.Tasks; tasks != nil {
+			for _, task := range *tasks {
+				if task.TaskARN == nil {
+					continue
+				}
+				switch {
+				case task.SubmittedEventID == l.submitted.ID:
+					if *task.TaskARN != l.task {
+						return false
+					}
+					submitted = true
+				case *task.TaskARN == l.task:
+					return false
+				}
+			}
+		}
+		if slices.ContainsFunc(*end.record.History, func(event recorder.ExecutionHistoryEvent) bool {
+			return event.ID != l.terminal.ID && event.TaskARN == l.task
+		}) {
+			return false
+		}
+	}
+	for _, group := range slots {
+		if slices.ContainsFunc(group, func(other *launch) bool { return other != l && other.task == l.task }) {
+			return false
+		}
+		if len(group) != 1 {
+			continue
+		}
+		// Attribution can fill in a singleton schedule's ARN from its launch evidence.
+		other := group[0]
+		if other == l || other.task != "" || other.taskReason == invalid {
+			continue
+		}
+		claim := launchAttempt(all, other)
+		if claim != nil && claim.reason == "" && claim.taskARN == l.task && claim.executionARN == l.execution &&
+			claim.matches(x, other) && claim.matchesLaunchEvidence(other) &&
+			(claim.ordinal != nil || other.terminal.ID != 0 && taskTerminal(other.terminal.Type)) {
+			return false
+		}
+	}
+	return submitted
+}
+
 func (p *projection) collectHistory(g int64, x *execution) map[slot][]*launch {
 	slots := map[slot][]*launch{}
 	seen := map[int64]*launch{}
