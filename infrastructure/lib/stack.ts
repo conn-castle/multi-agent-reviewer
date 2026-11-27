@@ -1516,11 +1516,6 @@ export class ReviewerStack extends cdk.Stack {
         MAR_BUCKET: bucket.bucketName,
         MAR_GITHUB_INSTALLATION_ID: githubIdString(props.githubInstallationId),
         MAR_WEBHOOK_SECRET_PARAMETER: webhookSecretName,
-        // Unused by this release. They exist only so v0.1.0-alpha.54's webhook
-        // code, which CloudFormation can still invoke with this environment
-        // during the update, starts and keeps saving pull-request deliveries.
-        MAR_DEPLOYMENT_PARAMETER: DEPLOYMENT_PARAMETER,
-        MAR_STATE_MACHINE_ARN: reviewMachine.stateMachineArn,
       },
       logGroup: new logs.LogGroup(this, "WebhookLogs", {
         retention: logs.RetentionDays.ONE_MONTH,

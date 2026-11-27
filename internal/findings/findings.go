@@ -455,7 +455,7 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 	if !fits && len(diagnosed) > 0 && !render(len(diagnosed), true) {
 		render(len(diagnosed), false)
 	}
-	if err := validateReview(review, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
+	if err := validateReview(review); err != nil {
 		return Review{}, err
 	}
 	if ContainsReservedText(review, attribution) {

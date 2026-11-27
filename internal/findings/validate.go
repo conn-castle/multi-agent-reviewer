@@ -25,7 +25,7 @@ func Canonicalize(raw []byte) (CanonicalResult, error) {
 	if err := decodeExactlyOneJSON(raw, &decoded); err != nil {
 		return CanonicalResult{}, err
 	}
-	if err := validateReview(decoded, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
+	if err := validateReview(decoded); err != nil {
 		return CanonicalResult{}, err
 	}
 	result := decoded
@@ -67,14 +67,14 @@ func decodeExactlyOneJSON(data []byte, dest any) error {
 	}
 }
 
-func validateReview(review Review, maxInline, maxOverall int) error {
+func validateReview(review Review) error {
 	if strings.TrimSpace(review.OverallMarkdown) == "" {
 		return classified(reviewer.InvalidOutput, "output", "overall markdown is required")
 	}
 	if err := validateMarkdown(review.OverallMarkdown, "overall markdown"); err != nil {
 		return err
 	}
-	if len(review.OverallMarkdown) > maxOverall {
+	if len(review.OverallMarkdown) > MaxOverallMarkdownBytes {
 		return classified(reviewer.InvalidOutput, "output", "overall markdown exceeds the size limit")
 	}
 	switch review.Event {
@@ -82,7 +82,7 @@ func validateReview(review Review, maxInline, maxOverall int) error {
 	default:
 		return classified(reviewer.InvalidOutput, "output", "review event is invalid")
 	}
-	if len(review.InlineComments) > maxInline {
+	if len(review.InlineComments) > MaxInlineComments {
 		return classified(reviewer.InvalidOutput, "output", "inline comment count exceeds the limit")
 	}
 	for _, comment := range review.InlineComments {
@@ -156,8 +156,7 @@ func RevalidateAttempt(canonical []byte, a Attribution) (Review, error) {
 	if err := decodeExactlyOneJSON(canonical, &decoded); err != nil {
 		return Review{}, err
 	}
-	// Released v3 reviews reserved only 128 bytes; preserve their readability.
-	if err := validateReview(decoded, MaxInlineComments, GitHubReviewBodyLimit-128); err != nil {
+	if err := validateReview(decoded); err != nil {
 		return Review{}, err
 	}
 	if ContainsReservedText(decoded, a) {

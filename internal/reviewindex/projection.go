@@ -528,6 +528,8 @@ func endName(arn, run string, g int64) bool {
 	if g > 0 {
 		return name == "resume-"+run+"-"+strconv.FormatInt(g, 10)
 	}
+	// Runs stored by alpha.1 and alpha.2 have github-<delivery digest>
+	// execution names; the main installation still holds hundreds of them.
 	hash, webhook := strings.CutPrefix(name, "github-")
 	return name == run || webhook && strings.HasPrefix(hash, run) && artifacts.ValidSHA256(hash)
 }

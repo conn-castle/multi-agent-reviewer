@@ -797,17 +797,8 @@ test("webhook scales to zero and durably accepts requests for replay", () => {
   )!;
   const env = webhook.Properties.Environment.Variables;
   expect(env.MAR_BUCKET).toBe("mar-v3-development-artifacts-333344445555");
-  // Kept for one release so v0.1.0-alpha.54's webhook code starts and admits
-  // deliveries during the update; the forbidden actions above show they grant
-  // nothing.
-  expect(env.MAR_DEPLOYMENT_PARAMETER).toBe(
-    "/multi-agent-reviewer/hosted/deployment",
-  );
-  const reviewMachine = Object.keys(
-    template.findResources("AWS::StepFunctions::StateMachine"),
-  ).find((id) => /^ReviewMachine[A-F0-9]{8}$/.test(id));
-  expect(reviewMachine).toBeDefined();
-  expect(env.MAR_STATE_MACHINE_ARN).toEqual({ Ref: reviewMachine });
+  expect(env.MAR_DEPLOYMENT_PARAMETER).toBeUndefined();
+  expect(env.MAR_STATE_MACHINE_ARN).toBeUndefined();
   expect(env.MAR_AUTH_TABLE).toBeUndefined();
   const table = logicalId("ManagementAuth", "AWS::DynamoDB::Table");
   expect(env.MAR_LIFECYCLE_TABLE).toBe("MultiAgentReviewerLifecycle");

@@ -251,3 +251,16 @@ func TestCanonicalizeRescansCanonicalOutput(t *testing.T) {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 	}
 }
+
+func TestRevalidateUsesTheOverallBodyLimit(t *testing.T) {
+	// The limit is written out so a changed production limit fails here:
+	// 65535 GitHub body bytes minus the 2048-byte publication reserve.
+	const limit = 63487
+	if _, err := Revalidate(storedOutput(t, strings.Repeat("x", limit), "Body.")); err != nil {
+		t.Fatalf("stored review at the limit was rejected: %v", err)
+	}
+	_, err := Revalidate(storedOutput(t, strings.Repeat("x", limit+1), "Body."))
+	if reviewer.Classify(err) != reviewer.InvalidOutput {
+		t.Fatalf("stored review over the limit: err=%v, want %s", err, reviewer.InvalidOutput)
+	}
+}
