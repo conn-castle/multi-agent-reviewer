@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -46,9 +45,8 @@ type connectionCloud struct {
 	writes, deletes                    int
 	// startExists answers StartExecution as if an earlier submit had
 	// already started the execution.
-	startExists    bool
-	stoppedAt      *time.Time
-	executionError string
+	startExists bool
+	stoppedAt   *time.Time
 }
 
 func (c *connectionCloud) StartExecution(_ context.Context, in *sfn.StartExecutionInput, _ ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
@@ -77,7 +75,7 @@ func (c *connectionCloud) DescribeExecution(_ context.Context, in *sfn.DescribeE
 	if !ok {
 		return nil, &sfntypes.ExecutionDoesNotExist{}
 	}
-	return &sfn.DescribeExecutionOutput{Status: status, StopDate: c.stoppedAt, Error: aws.String(c.executionError)}, nil
+	return &sfn.DescribeExecutionOutput{Status: status, StopDate: c.stoppedAt}, nil
 }
 func (c *connectionCloud) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	c.mu.Lock()
@@ -349,54 +347,44 @@ func TestConnectionExpiryAndMissingHistoryAreNotSuccess(t *testing.T) {
 	}
 }
 
-func TestReleaseInterruptedConnectionPreservesWriterSafetyAndSavedReceipt(t *testing.T) {
+func TestAbortedSignInWaitsForCleanupWithOrWithoutSavedCredentials(t *testing.T) {
 	for _, saved := range []bool{false, true} {
-		for _, stopped := range []string{"missing", "recent", "safe"} {
-			t.Run(fmt.Sprintf("saved=%v/%s", saved, stopped), func(t *testing.T) {
-				f, cloud := connectionFixture(t)
-				cookie := f.login(t)
-				token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
-				f.request("POST", "/connections/codex", url.Values{"csrf": {token}}, cookie)
-				a := currentAttempt(t, f)
-				cloud.states[a.arn()] = sfntypes.ExecutionStatusAborted
-				cloud.executionError = "ReleaseInterrupted"
-				now := time.Now()
-				f.h.Now = func() time.Time { return now }
-				switch stopped {
-				case "recent":
-					cloud.stoppedAt = aws.Time(now.Add(-16 * time.Minute))
-				case "safe":
-					cloud.stoppedAt = aws.Time(now.Add(-17 * time.Minute))
-				}
-				if saved {
-					handoff, err := f.h.Connections.handoff(a)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := handoff.PublishConnected(context.Background()); err != nil {
-						t.Fatal(err)
-					}
-				}
-				response := f.request("GET", "/connections/codex", nil, cookie)
-				body := response.Body.String()
-				if response.Code != 200 || !strings.Contains(body, "release interrupted") && !strings.Contains(body, "Release interrupted") {
-					t.Fatalf("missing interruption message: %s", body)
-				}
-				if saved && (!strings.Contains(body, "<h2>Connected</h2>") || !strings.Contains(body, "saved connection is intact")) {
-					t.Fatal("saved connection was lost")
-				}
-				if !saved && !strings.Contains(body, "Release interrupted connection") {
-					t.Fatal("aborted connection mislabeled")
-				}
-				f.request("POST", "/connections/codex", url.Values{"csrf": {token}, "attempt": {a.ID}}, cookie)
-				want := 1
-				if stopped == "safe" {
-					want = 2
-				}
-				if len(cloud.starts) != want {
-					t.Fatalf("retry safety changed: starts=%d want=%d", len(cloud.starts), want)
-				}
-			})
+		name := "without saved credentials"
+		if saved {
+			name = "with saved credentials"
 		}
+		t.Run(name, func(t *testing.T) {
+			f, c := connectionFixture(t)
+			ctx := t.Context()
+			if err := f.h.Connections.Start(ctx, "", f.now); err != nil {
+				t.Fatal(err)
+			}
+			a := currentAttempt(t, f)
+			if saved {
+				publishConnectionResult(t, f.h.Connections, a)
+			}
+			c.states[a.arn()] = sfntypes.ExecutionStatusAborted
+			stopped := f.now.Add(time.Minute)
+			c.stoppedAt = &stopped
+			r, err := f.h.Connections.current(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := f.h.Connections.status(ctx, r, stopped.Add(16*time.Minute))
+			if err != nil || before.Connected != saved || before.Start {
+				t.Fatalf("status during cleanup window = %+v, %v", before, err)
+			}
+			if saved {
+				if before.State != "Connected" || before.Disconnect || !strings.Contains(before.Message, "your saved connection is intact") {
+					t.Fatalf("saved connection lost or removable while cleanup can still run: %+v", before)
+				}
+			} else if before.State != "Connection expired" || !before.Refresh || !strings.Contains(before.Message, "Allowing the native task time to stop") {
+				t.Fatalf("unsaved connection lacks a cooldown explanation: %+v", before)
+			}
+			after, err := f.h.Connections.status(ctx, r, stopped.Add(17*time.Minute))
+			if err != nil || !after.Start || after.Connected != saved || (saved && !after.Disconnect) {
+				t.Fatalf("status after cleanup window = %+v, %v", after, err)
+			}
+		})
 	}
 }

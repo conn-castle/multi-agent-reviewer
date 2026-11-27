@@ -14,12 +14,3 @@ func customReviewerBlock(edits map[string]Reviewer) []Instance {
 	}
 	return items
 }
-
-func providerIndex(provider string) int {
-	for i, p := range Providers {
-		if p == provider {
-			return i
-		}
-	}
-	panic("unknown fixture provider")
-}

@@ -192,10 +192,10 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 		appID                                int64
 	}{
 		{name: "setup incomplete", reason: "setup_incomplete", level: "DEBUG", message: "GitHub App setup is incomplete", action: "browser installation page", params: &memoryParameters{values: map[string]string{}}},
-		{name: "key missing", reason: "credentials_missing", level: "ERROR", message: "private key is missing from Parameter Store", action: "GitHub connection recovery", params: &memoryParameters{values: map[string]string{}}, appID: 1},
+		{name: "key missing", reason: "credentials_missing", level: "ERROR", message: "private key is missing from Parameter Store", action: "GitHub connection diagnostics", params: &memoryParameters{values: map[string]string{}}, appID: 1},
 		{name: "key read throttled", reason: "credentials_unreadable", level: "WARN", message: "could not be read (ThrottlingException)", action: "Retry shortly", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "ThrottlingException"}, appID: 1},
 		{name: "key read denied", reason: "credentials_unreadable", level: "ERROR", message: "could not be read (AccessDeniedException)", action: "access to the GitHub App parameters", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "AccessDeniedException"}, appID: 1},
-		{name: "key invalid", reason: "credentials_invalid", level: "ERROR", message: "private key is unusable", action: "GitHub connection recovery", params: &memoryParameters{values: map[string]string{PrivateKeyParameter: "not a key"}}, appID: 1},
+		{name: "key invalid", reason: "credentials_invalid", level: "ERROR", message: "private key is unusable", action: "GitHub connection diagnostics", params: &memoryParameters{values: map[string]string{PrivateKeyParameter: "not a key"}}, appID: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logs := captureLogs(t)
@@ -246,8 +246,8 @@ func TestEveryReadinessStateHasItsLevelAndAction(t *testing.T) {
 		{&Error{Reason: "installation_permissions"}, slog.LevelError, "approve any pending permission request; the App must have exactly checks:write, contents:read, pull_requests:write (plus metadata:read)"},
 		{&Error{Reason: "installation_permissions_extra"}, slog.LevelError, "Permissions & events, set the unexpected permissions to No access"},
 		{&Error{Reason: "repository_list_changed"}, slog.LevelWarn, "Reload this page"},
-		{&Error{Reason: "credentials_missing"}, slog.LevelError, "GitHub connection recovery"},
-		{&Error{Reason: "credentials_invalid"}, slog.LevelError, "GitHub connection recovery"},
+		{&Error{Reason: "credentials_missing"}, slog.LevelError, "GitHub connection diagnostics"},
+		{&Error{Reason: "credentials_invalid"}, slog.LevelError, "GitHub connection diagnostics"},
 		{&Error{Reason: "credentials_unreadable"}, slog.LevelError, "access to the GitHub App parameters"},
 		{&Error{Reason: "github_rejected", Operation: "read_installation", HTTPStatus: 404}, slog.LevelError, "deleted or uninstalled"},
 		{&Error{Reason: "github_rejected", Operation: "read_installation", HTTPStatus: 403}, slog.LevelError, "GitHub did not answer correctly"},

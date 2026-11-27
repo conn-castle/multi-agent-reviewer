@@ -189,6 +189,20 @@ func failurePage(ctx context.Context, w http.ResponseWriter, status int, message
 	render(ctx, w, status, page{Title: "Unable to continue", Message: message})
 }
 
+var (
+	ErrInstallationIdentityMissing = errors.New("Installation identity is missing. Ask the operator to restore /multi-agent-reviewer/setup/identity in Systems Manager Parameter Store.")
+	ErrInstallationProgressMissing = errors.New("Installation progress is missing. Ask the operator to restore /multi-agent-reviewer/setup/progress in Systems Manager Parameter Store.")
+)
+
+func installationIdentityUnavailable(ctx context.Context, w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrInstallationIdentityMissing) {
+		operationFailed(ctx, 503, "installation_identity_missing", err)
+		failurePage(ctx, w, 503, ErrInstallationIdentityMissing.Error())
+		return
+	}
+	unavailable(ctx, w, "installation_identity_failed", err)
+}
+
 // unavailable logs a dependency failure under reason (unless err carries a
 // more specific one) and renders the generic 503 page.
 func unavailable(ctx context.Context, w http.ResponseWriter, reason string, err error, attrs ...any) {
@@ -258,7 +272,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if _, sessionErr := h.session(r, c); sessionErr == nil {
 						identity, identityErr := h.Installation(ctx)
 						if identityErr != nil {
-							unavailable(ctx, w, "installation_identity_failed", identityErr)
+							installationIdentityUnavailable(ctx, w, identityErr)
 							return
 						}
 						r = r.WithContext(branding.WithInstallation(ctx, identity))
@@ -374,7 +388,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.Installation != nil {
 		identity, identityErr := h.Installation(ctx)
 		if identityErr != nil {
-			unavailable(ctx, w, "installation_identity_failed", identityErr)
+			installationIdentityUnavailable(ctx, w, identityErr)
 			return
 		}
 		ctx = branding.WithInstallation(ctx, identity)

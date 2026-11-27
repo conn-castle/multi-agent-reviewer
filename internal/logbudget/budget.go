@@ -26,8 +26,6 @@ const (
 
 	PreparationLimit  = 12 * time.Minute
 	CompletionReserve = reviewer.CompletionReserve
-	// DiagnosticReserve is the existing cutoff for durable timing uploads.
-	DiagnosticReserve = 16 * time.Second
 
 	// Synthetic deployed-width identities for boundary tests.
 	RequestID = "00000000-0000-4000-8000-000000000001"
@@ -41,7 +39,6 @@ type Unit string
 const (
 	WebhookAccepted   Unit = "webhook accepted"
 	WebhookIgnored    Unit = "webhook ignored"
-	WebhookReplay     Unit = "webhook redelivery"
 	Admission         Unit = "admission"
 	PrepareLambda     Unit = "preparation Lambda"
 	PrepareCapacity   Unit = "preparation Lambda capacity failure"
@@ -87,9 +84,8 @@ type Allocation struct {
 }
 
 var allocations = map[Unit]Allocation{
-	WebhookAccepted:   {Target: 3_480, Observed: 3_155, Lambda: true},
+	WebhookAccepted:   {Target: 1_770, Observed: 1_607, Lambda: true},
 	WebhookIgnored:    {Target: 1_240, Observed: 1_120, Lambda: true},
-	WebhookReplay:     {Target: 2_470, Observed: 2_245, Lambda: true},
 	Admission:         {Target: 1_680, Observed: 1_526, Lambda: true},
 	PrepareLambda:     {Target: 1_610, Observed: 1_458, Lambda: true},
 	PrepareCapacity:   {Target: 1_910, Observed: 1_729, Lambda: true},
@@ -184,14 +180,10 @@ func (w Workload) Counts() map[Unit]int {
 // normalized and complete) and every RUNNING and terminal refresh is one
 // status-queue delivery and, at batch size 1, one invocation; each branch that
 // extracts calls the normalization status function once; the completion broker
-// serves review, normalization and consolidation tasks, not publication or
-// preparation; every ECS task's STOPPED event invokes the STOPPED writer once,
-// review, normalization and consolidation through the evidence rules (which store a
-// receipt) and preparation and publication through the log-only rule for the
-// reported machines (which stores none). The STOPPED writer logs the
-// invocation start. The recorder logs the stop-report commit phase.
-// Assumptions only an
-// installation can confirm: one accepted, two ignored and one redelivered
+// serves review, normalization and consolidation tasks. Each task's STOPPED
+// event invokes the log-only observer once, including preparation and
+// publication. The recorder separately commits its stop report and logs the
+// commit phase. These counts assume one accepted, two ignored and one redelivered
 // webhook delivery (reference §7.2); a lifecycle wake for every STOPPED
 // delivery and the terminal execution plus two review-history database
 // events; the task lifetimes below; and no delivery or invocation repeated
@@ -200,7 +192,7 @@ func Workloads(reviewers int) []Workload {
 	r := reviewers
 	review := func(units map[Unit]int) map[Unit]int {
 		for unit, n := range map[Unit]int{
-			WebhookAccepted: 1, WebhookIgnored: 2, WebhookReplay: 1,
+			WebhookAccepted: 2, WebhookIgnored: 2,
 			Admission: 1, PrepareLambda: 1, Join: 1,
 		} {
 			units[unit] += n
@@ -290,7 +282,7 @@ func Workloads(reviewers int) []Workload {
 	// Optional capacity fallback uses the original preparation window. It is
 	// an alternative to a successful preparation Lambda, on a shorter clock
 	// than the slow case above. Its ECS task adds a RUNNING refresh, one
-	// log-only STOPPED writer invocation (no receipt) and a wake; preparation
+	// STOPPED observer invocation and a wake. Preparation
 	// uses .sync without the broker.
 	fallback := normal("slow / preparation fallback", 30*time.Minute, 10*time.Minute, 10*time.Minute)
 	fallback.Tasks = append(fallback.Tasks, TaskGroup{PrepareTask, 1, 2 * time.Minute, 8 * time.Minute, false})

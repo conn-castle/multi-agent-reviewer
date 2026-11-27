@@ -72,7 +72,7 @@ func Attrs(ctx context.Context) []slog.Attr {
 
 // derivableExecution reports whether a phase record's execution ARN is the
 // review workflow execution named by its own run ID and generation, so the
-// record can omit it. Legacy names, other workflows and any mismatch keep it.
+// record can omit it. Other workflows and mismatches keep the ARN.
 func derivableExecution(attrs []slog.Attr) bool {
 	values := map[string]string{}
 	for _, a := range attrs {

@@ -168,8 +168,6 @@ func TestNormalizationHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 	branch := &reviewstatus.NormalizationReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001",
 		TaskFailure: &reviewstatus.TaskFailure{Error: "States.TaskFailed", Cause: "invalid cause"},
 		RetryProbe:  &reviewstatus.NormalizationRetryProbe{ClusterARN: "cluster", TaskDefinitionARN: "task", Image: "image"}}
-	detail := reviewstatus.Event{ExecutionARN: arn, Normalization: branch}
-	detail.Detail.ExecutionARN = "PRIVATE_DETAIL_ARN"
 	events := []reviewstatus.Event{
 		{ExecutionARN: arn},
 		{ExecutionARN: arn, Normalization: branch, Failed: true},
@@ -178,7 +176,6 @@ func TestNormalizationHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 		{ExecutionARN: arn, Normalization: branch, Join: &reviewstatus.JoinObservation{}},
 		{ExecutionARN: arn, Normalization: branch, WorkflowFailure: &reviewstatus.WorkflowFailure{}},
 		{ExecutionARN: arn, Normalization: branch, FixtureJoin: true},
-		detail,
 	}
 	consolidation := &reviewstatus.ConsolidationRetryProbe{TaskFailure: branch.TaskFailure, Task: *branch.RetryProbe}
 	mixedEvents := events[1:]
@@ -353,7 +350,7 @@ func (e apiError) HTTPStatusCode() int           { return e.status }
 // Under the prefix-conditioned ListBucket grant an absent key's GetObject is
 // 403, so only the exact-key listing may report absence.
 func TestStatusReaderProvesAbsenceByExactListing(t *testing.T) {
-	const key = "runs/testrun000000001/preparation.json"
+	const key = "runs/testrun000000001/admission.json"
 	captureLogs(t)
 	t.Run("absent", func(t *testing.T) {
 		stub := &objectStub{listed: []string{key + ".bak"}, getErr: apiError{"AccessDenied", 403}}
@@ -497,7 +494,7 @@ func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
 
 // Storage failures remain final ERROR records joined to the invocation.
 func TestReportServiceFailuresAreFinal(t *testing.T) {
-	const key = "runs/testrun000000001/preparation.json"
+	const key = "runs/testrun000000001/admission.json"
 	logs := captureLogs(t)
 	stub := &objectStub{listed: []string{key}, getErr: apiError{"SlowDown", 503}}
 	event := reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"}
@@ -648,7 +645,7 @@ func TestReporterKeepsADeadlineReserve(t *testing.T) {
 }
 
 func TestJoinedReportKeepsDecisionWhenCheckReadFails(t *testing.T) {
-	const key = "runs/testrun000000001/preparation.json"
+	const key = "runs/testrun000000001/admission.json"
 	logs := captureLogs(t)
 	stub := &objectStub{listed: []string{key}, bodies: map[string][]byte{key: bytes.Repeat([]byte("a"), maxStatusRead+1)}}
 	handler, err := testOperationHandler("", env(githubEnv), awsClients{S3: stub, SFN: executionStub{input: reportInput(t)}})
@@ -657,7 +654,7 @@ func TestJoinedReportKeepsDecisionWhenCheckReadFails(t *testing.T) {
 	}
 	report := handler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))
 	_, err = report(context.Background(), reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run", Join: &reviewstatus.JoinObservation{Decision: "passed"}})
-	const primary = "reviewer evidence: invalid_output: reporting artifact runs/testrun000000001/preparation.json exceeds the status read limit"
+	const primary = "reviewer evidence: invalid_output: reporting artifact runs/testrun000000001/admission.json exceeds the status read limit"
 	if lambdaErr := invokeError(t, err); lambdaErr.Type != "ReportFailed.invalid_output" || lambdaErr.Message != primary {
 		t.Fatalf("err = %#v", lambdaErr)
 	}
@@ -704,7 +701,7 @@ func TestDependencyTimeoutBeforeCleanupRetainsOperationFailure(t *testing.T) {
 		if err == nil || ctx.Err() != nil {
 			t.Fatalf("dependency error=%v work=%v", err, ctx.Err())
 		}
-		// Simulate the existing detached evidence/timing tail outliving work.
+		// Simulate cleanup continuing until the work context ends.
 		<-ctx.Done()
 		return reviewstatus.Result{}, err
 	}}
@@ -861,7 +858,7 @@ func (e *queuedReportExecution) SendTaskFailure(_ context.Context, input *sfn.Se
 func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T) {
 	const queueARN = "arn:aws:sqs:us-east-1:123456789012:status.fifo"
 	const messageID = "queue-message-id"
-	const key = "runs/testrun000000001/preparation.json"
+	const key = "runs/testrun000000001/admission.json"
 	const code = "ReportFailed.artifact_transfer_failed"
 	const cause = "Ordered reporting failed; inspect reporter logs and private queue delivery evidence."
 	logs := captureLogs(t)
@@ -935,8 +932,7 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 		"MAR_COMPLETION_EXECUTIONS":  `["arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"]`,
 		"MAR_STOP_ONLY_TASKS":        `{"prefix":"MultiAgentReviewer","workflows":[{"families":["PrepareTask07F4C9F1","FinalizeTaskC1F747AA"],"machines":["ReviewMachine"]}],"auth":{"CodexConnection":"CodexAuthTask"},"sql":{"family":"multi-agent-reviewer-lifecycle-sql","stack":"arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/a10ca680-74aa-11ed-afa5-12a876543210"}}`,
 		"MAR_CLUSTER_ARN":            cluster,
-		"MAR_BUCKET":                 testBucket,
-	}), awsClients{S3: struct{ objectClient }{}})
+	}), awsClients{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1049,11 +1045,13 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 			"auth":{"CodexConnectionA0BDCA1D":"CodexAuthTaskB8995914","GrokConnection1E2D3C4B":"GrokAuthTaskA5ABA866"},
 			"sql":{"family":"multi-agent-reviewer-lifecycle-sql","stack":"` + stackGroup + `"}}`,
 		"MAR_CLUSTER_ARN": cluster,
-		"MAR_BUCKET":      testBucket,
 	}
-	// An attempted S3 operation panics on the embedded nil client, even if the
-	// handler would swallow an ordinary storage error.
-	handler, err := newHandler("ecs-stopped", env(settings), awsClients{S3: struct{ objectClient }{}})
+	handler, err := newHandler("ecs-stopped", func(name string) string {
+		if name == "MAR_BUCKET" {
+			t.Fatal("STOPPED observer read MAR_BUCKET")
+		}
+		return settings[name]
+	}, awsClients{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1222,9 +1220,9 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 								t.Fatalf("a classified stop got an unexplained warning: %v", warnings)
 							}
 							if reason == "user_initiated" {
-								legacy := records(t, logs, "task_killed")
-								if len(legacy) != 1 || legacy[0]["level"] != "ERROR" {
-									t.Fatalf("lost existing UserInitiated kill diagnostic: %v", legacy)
+								kills := records(t, logs, "task_killed")
+								if len(kills) != 1 || kills[0]["level"] != "ERROR" {
+									t.Fatalf("wrong UserInitiated kill diagnostic: %v", kills)
 								}
 							}
 							continue

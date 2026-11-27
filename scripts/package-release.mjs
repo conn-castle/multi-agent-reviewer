@@ -112,7 +112,7 @@ function main(args) {
   const images = parseImages(text);
   if (fs.existsSync(out)) throw failure("output_exists", `Release output ${out} already exists; choose a new directory`);
   fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.mkdirSync(out); // Refuse to overwrite an earlier release build.
+  fs.mkdirSync(out); // Require an unused output directory.
   // Build ONCE, compute against actual published pins with that exact binary,
   // and retain it for packaging without another Go compilation.
   const worker = values.worker ? path.resolve(values.worker) : path.join(out,"worker");

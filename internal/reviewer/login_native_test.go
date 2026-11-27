@@ -31,7 +31,7 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(version)) != "codex-cli "+pin {
 		t.Fatalf("unexpected pinned Codex version: %q %v", version, err)
 	}
-	for _, mode := range []string{"legacy-link", "first-login", "reconnect"} {
+	for _, mode := range []string{"first-login", "reconnect"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			for _, dir := range []string{filepath.Dir(root), root} {
@@ -59,12 +59,6 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 			home, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(root, "runtime"), Credential: cred}).LoginRuntime(Codex)
 			if err != nil {
 				t.Fatal(err)
-			}
-			if mode == "legacy-link" {
-				// Recreate the exact original defect with a dangling shared link.
-				if err := os.Symlink(filepath.Join(shared, "auth.json"), filepath.Join(auth, "auth.json")); err != nil {
-					t.Fatal(err)
-				}
 			}
 			var requests atomic.Int32
 			issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -103,15 +97,6 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 			}
 			if requests.Load() != 3 {
 				t.Fatalf("device protocol not exercised: %d requests", requests.Load())
-			}
-			if mode == "legacy-link" {
-				if _, err := os.Readlink(filepath.Join(auth, "auth.json")); err == nil {
-					t.Fatal("native login unexpectedly preserved the old symlink")
-				}
-				if _, err := os.Stat(filepath.Join(shared, "auth.json")); !os.IsNotExist(err) {
-					t.Fatal("legacy login unexpectedly saved durable credentials")
-				}
-				return
 			}
 			if err := complete(runErr); err != nil {
 				t.Fatal(err)

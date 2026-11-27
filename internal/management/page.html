@@ -1,9 +1,9 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{.Title}} · Multi-Agent Reviewer</title>
 {{template "brand-head"}}{{template "journey-head"}}
-<style>{{template "management-style" .}}</style>{{if .Settings}}<script src="/assets/settings.js" defer></script>{{end}}{{if .License}}<script src="/assets/connection.js" defer></script>{{if .License.Poll}}<noscript><meta http-equiv="refresh" content="2"></noscript>{{end}}{{end}}{{if .Connection}}<script src="/assets/connection.js" defer></script>{{if and .Connection.Refresh (not .Connection.Response)}}<noscript><meta http-equiv="refresh" content="2"></noscript>{{end}}{{end}}</head><body>{{template "legacy-body" .}}</body></html>
+<style>{{template "management-style" .}}</style>{{if .Settings}}<script src="/assets/settings.js" defer></script>{{end}}{{if .License}}<script src="/assets/connection.js" defer></script>{{if .License.Poll}}<noscript><meta http-equiv="refresh" content="2"></noscript>{{end}}{{end}}{{if .Connection}}<script src="/assets/connection.js" defer></script>{{if and .Connection.Refresh (not .Connection.Response)}}<noscript><meta http-equiv="refresh" content="2"></noscript>{{end}}{{end}}</head><body>{{template "management-body" .}}</body></html>
 
-{{define "legacy-body"}}{{template "journey-header"}}<main>{{template "journey-context" .InstallationContext}}
+{{define "management-body"}}{{template "journey-header"}}<main>{{template "journey-context" .InstallationContext}}
 <h1>{{.Title}}</h1>
 {{if .Message}}<section class="card"><p role="alert">{{.Message}}</p>{{if .Installation.SettingsURL}}<p><a href="{{.Installation.SettingsURL}}" target="_blank" rel="noopener noreferrer">Open GitHub settings</a></p>{{end}}{{if .BackURL}}<a href="{{.BackURL}}">Return to connection status</a>{{else}}<a href="/">Return to workspace</a>{{end}}</section>
 {{else if not .User.ID}}<section class="card"><h2>Welcome back</h2><p>Sign in with your GitHub account. Only the installation owner and explicitly added administrators can access this workspace.</p><form method="post" action="/auth/login"><button type="submit">Sign in with GitHub</button></form><p class="muted">No separate password. Organization membership alone does not grant access.</p></section>

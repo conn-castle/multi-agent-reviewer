@@ -30,7 +30,7 @@ func TestFailureDetailKeepsSafeDiagnosisOnly(t *testing.T) {
 	if out.Phase != "github" || out.Message != "publish github: GitHub review rejected" {
 		t.Fatalf("lost Publish task phase: %+v", out)
 	}
-	service := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/head.json", context.DeadlineExceeded)
+	service := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/prepare/result.json.gz", context.DeadlineExceeded)
 	out = withFailureDetail(Outcome{Status: StatusRecorded}, service)
 	if message, ok := artifacts.ServiceMessage(service); !ok || out.Message != message {
 		t.Fatalf("lost service diagnosis: %+v", out)

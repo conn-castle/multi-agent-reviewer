@@ -20,6 +20,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 type normalizationBranchKey struct{}
@@ -64,8 +66,9 @@ func seedNormalizationService(t *testing.T, store artifacts.Store, bucket, runID
 		}
 		return size, sum
 	}
-	checkoutSize, checkoutHash := put("checkout.tar.gz", []byte("checkout"))
-	diffSize, diffHash := put("diff.patch", []byte("diff"))
+	checkoutSize, checkoutHash := artifacts.HashBytes([]byte("checkout"))
+	diff := []byte("diff")
+	diffSize, diffHash := artifacts.HashBytes(diff)
 	commit := strings.Repeat("a", 40)
 	run := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID,
 		Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 7,
@@ -76,21 +79,22 @@ func seedNormalizationService(t *testing.T, store artifacts.Store, bucket, runID
 	if err != nil {
 		t.Fatal(err)
 	}
-	runSize, runHash := put("run-manifest.json", raw)
+	put(artifacts.PrepareResultPath, testevidence.Preparation(t, raw, diff))
+	runSize, runHash := artifacts.HashBytes(raw)
 	providers := []cloudstage.ProviderWork{}
 	for _, provider := range []string{"codex", "claude"} {
 		attempt := map[string]string{"codex": "codexattempt0001", "claude": "claudeattempt001"}[provider]
 		body := []byte("A native review found an empty input panic.\n")
-		size, sum := put(manifests.ProviderOutputPath(provider, attempt), body)
+		size, sum := artifacts.HashBytes(body)
 		m := stage.NewProviderManifest(runID, provider, attempt, "fixture-model", "high", runHash, runSize, time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC))
 		m.CompletedAt, m.CheckoutIntegrity = "2026-09-22T12:01:00Z", "clean"
 		m.Outcome, m.Classification = "success", "success"
-		m.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: size, SHA256: sum}
-		raw, err := stage.EncodeAttempt(m)
+		m.NativeOutput = &manifests.RetainedObject{SizeBytes: size, SHA256: sum}
+		raw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: m, NativeOutput: body, Measurements: telemetry.UnstartedMeasurements()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		put(manifests.ProviderAttemptPath(provider, attempt), raw)
+		put(manifests.ReviewResultPath(provider, provider, attempt), raw)
 		providers = append(providers, cloudstage.ProviderWork{Provider: provider, ProviderAttemptID: attempt})
 	}
 	input, err := json.Marshal(cloudstage.PrepareRequest{RunID: runID, Repository: "acme/widget", PullNumber: 7,

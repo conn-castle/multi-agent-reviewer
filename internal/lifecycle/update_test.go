@@ -10,7 +10,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -22,14 +21,11 @@ import (
 	bt "github.com/aws/aws-sdk-go-v2/service/backup/types"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	ct "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	dtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	rdsdatatypes "github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfnt "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
 const machineARN = "arn:aws:states:us-east-1:111122223333:stateMachine:MultiAgentReviewerLifecycle"
@@ -99,11 +95,15 @@ type fakeCloud struct {
 	stall       bool   // DescribeChangeSet answers only when its context ends
 }
 
+const fakeAssetsDeploymentRole = "arn:aws:iam::111122223333:role/MultiAgentReviewer-AssetsDeploymentRole12345678-fixture"
+
 func newFakeCloud(installed string) *fakeCloud {
 	f := &fakeCloud{stacks: map[string]*ct.Stack{}, changeSets: map[string]*changeSet{}, planned: map[string][]ct.Change{}, jobs: map[string]bt.BackupJobState{}}
 	for _, name := range []string{"MarAssets", "MultiAgentReviewer", LifecycleStack} {
 		f.stacks[name] = &ct.Stack{StackName: aws.String(name), StackId: aws.String("arn:aws:cloudformation:us-east-1:111122223333:stack/" + name + "/id"), StackStatus: ct.StackStatusUpdateComplete, CreationTime: aws.Time(time.Unix(1, 0)), Parameters: []ct.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(installed)}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}}, Outputs: []ct.Output{{OutputKey: aws.String("RepositoryUri"), OutputValue: aws.String("111122223333.dkr.ecr.us-east-1.amazonaws.com/mar")}, {OutputKey: aws.String("LifecycleSchemaReceipt"), OutputValue: aws.String("initialization/old.json")}}}
 	}
+	app := f.stacks["MultiAgentReviewer"]
+	app.Outputs = append(app.Outputs, ct.Output{OutputKey: aws.String("AssetsDeploymentRoleArn"), OutputValue: aws.String(fakeAssetsDeploymentRole)})
 	return f
 }
 
@@ -382,7 +382,7 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	target := fixtureCandidate()
 	h := &harness{cloud: newFakeCloud(strings.Repeat("c", 64)), sfn: &fakeExecutions{}, target: target, reviews: 41, drained: true, clock: time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC), signals: &fakeSignalTable{}, tasks: &fakeTasks{}}
-	h.store = &memStore{state: State{Revision: 1, AdmissionOpen: true, WritersOpen: true, AdmissionEpoch: 3, Binding: Binding{OwnerID: 1, OwnerLogin: "owner", Account: "111122223333", Region: "us-east-1", AppStack: aws.ToString(h.cloud.stacks["MultiAgentReviewer"].StackId), AssetsStack: aws.ToString(h.cloud.stacks["MarAssets"].StackId), AppTable: "ManagementAuth", Origin: "https://update.test", ManagementOrigin: "https://dashboard.test", WebhookOrigin: "https://webhook.test", Installed: strings.Repeat("c", 64), Version: "v1.0.0", Schema: "schema1"}}}
+	h.store = &memStore{state: State{Revision: 1, AdmissionOpen: true, WritersOpen: true, AdmissionEpoch: 3, Binding: Binding{OwnerID: 1, OwnerLogin: "owner", Account: "111122223333", Region: "us-east-1", AppStack: aws.ToString(h.cloud.stacks["MultiAgentReviewer"].StackId), AssetsStack: aws.ToString(h.cloud.stacks["MarAssets"].StackId), AppTable: "ManagementAuth", Origin: "https://update.test", ManagementOrigin: "https://dashboard.test", WebhookOrigin: "https://webhook.test", Installed: strings.Repeat("c", 64), Version: "v1.0.0", Schema: strings.Repeat("1", 64)}}}
 	h.updater = Updater{
 		Store: h.store, Stacks: h.cloud, Backups: h.cloud,
 		Drain: func(context.Context) (bool, bool, error) {
@@ -418,28 +418,34 @@ func newHarness(t *testing.T) *harness {
 }
 
 func TestPlanUsesInstalledAssetsRoleOnlyForAssets(t *testing.T) {
-	for _, assetsRole := range []string{"", "arn:aws:iam::111122223333:role/MultiAgentReviewer-AssetsDeploymentRole12345678-fixture"} {
-		t.Run(fmt.Sprintf("scoped=%t", assetsRole != ""), func(t *testing.T) {
-			h := newHarness(t)
-			app := h.cloud.stacks["MultiAgentReviewer"]
-			app.Outputs = append(app.Outputs, ct.Output{OutputKey: aws.String("AssetsDeploymentRoleArn"), OutputValue: aws.String(assetsRole)})
-			h.start(t)
-			if _, err := h.step("prepare"); err != nil {
-				t.Fatal(err)
-			}
-			if len(h.cloud.changeSets) != 3 {
-				t.Fatalf("expected three plans, got %d", len(h.cloud.changeSets))
-			}
-			for _, plan := range h.cloud.changeSets {
-				want := h.updater.DeploymentRole
-				if plan.stack == "MarAssets" && assetsRole != "" {
-					want = assetsRole
-				}
-				if plan.role != want {
-					t.Errorf("%s planned with %s, want %s", plan.stack, plan.role, want)
-				}
-			}
-		})
+	h := newHarness(t)
+	h.start(t)
+	if _, err := h.step("prepare"); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.cloud.changeSets) != 3 {
+		t.Fatalf("expected three plans, got %d", len(h.cloud.changeSets))
+	}
+	for _, plan := range h.cloud.changeSets {
+		want := h.updater.DeploymentRole
+		if plan.stack == "MarAssets" {
+			want = fakeAssetsDeploymentRole
+		}
+		if plan.role != want {
+			t.Errorf("%s planned with %s, want %s", plan.stack, plan.role, want)
+		}
+	}
+}
+
+func TestPlanRequiresInstalledAssetsRole(t *testing.T) {
+	h := newHarness(t)
+	app := h.cloud.stacks["MultiAgentReviewer"]
+	app.Outputs = slices.DeleteFunc(app.Outputs, func(output ct.Output) bool {
+		return aws.ToString(output.OutputKey) == "AssetsDeploymentRoleArn"
+	})
+	h.start(t)
+	if _, err := h.step("prepare"); err == nil || !strings.Contains(err.Error(), "AssetsDeploymentRoleArn") || len(h.cloud.changeSets) != 0 {
+		t.Fatalf("prepare with missing Assets deployment role: err=%v plans=%d", err, len(h.cloud.changeSets))
 	}
 }
 
@@ -507,69 +513,55 @@ func (h *harness) input(step string) StepInput {
 	return StepInput{Operation: st.Operation.ID, Execution: st.Operation.Execution, Step: step}
 }
 
-func TestUpdatePlansPreserveStackLogLevelsAndUseTheDefaultForLegacyStacks(t *testing.T) {
-	for _, tc := range []struct {
-		name, app, lifecycle string
-	}{
-		{name: "legacy"},
-		{name: "configured independently", app: "DEBUG", lifecycle: "WARN"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			configured := map[string]string{"MultiAgentReviewer": tc.app, LifecycleStack: tc.lifecycle}
-			// Model a completed parameter-only stack update. The app's stored
-			// revision still describes the last MAR release, and CloudFormation
-			// has moved the lifecycle alias to a newly published version.
-			app := h.cloud.stacks["MultiAgentReviewer"]
-			h.store.state.Binding.AppRevision = install.StackRevision(app)
-			for name, value := range configured {
-				if value == "" {
-					continue
-				}
-				stack := h.cloud.stacks[name]
-				stack.StackStatus = ct.StackStatusUpdateComplete
-				stack.LastUpdatedTime = aws.Time(h.clock.Add(-time.Minute))
-				stack.Parameters = append(stack.Parameters, ct.Parameter{
-					ParameterKey: aws.String("LogLevel"), ParameterValue: aws.String(value),
-				})
-			}
-			if tc.lifecycle != "" {
-				h.cloud.planned[LifecycleStack] = []ct.Change{
-					{ResourceChange: &ct.ResourceChange{LogicalResourceId: aws.String("PhaseWorkerInitialVersion"), ResourceType: aws.String("AWS::Lambda::Version"), Action: ct.ChangeActionModify, Replacement: ct.ReplacementTrue}},
-					{ResourceChange: &ct.ResourceChange{LogicalResourceId: aws.String("PhaseWorkerActive"), ResourceType: aws.String("AWS::Lambda::Alias"), Action: ct.ChangeActionModify, Replacement: ct.ReplacementFalse}},
-				}
-			}
-			h.start(t)
-			h.through(t, "prepare")
-			seen := map[string]bool{}
-			for _, set := range h.cloud.changeSets {
-				seen[set.stack] = true
-				found := false
-				for _, p := range set.parameters {
-					if aws.ToString(p.ParameterKey) != "LogLevel" {
-						continue
-					}
-					found = true
-					if !aws.ToBool(p.UsePreviousValue) || p.ParameterValue != nil {
-						t.Fatalf("%s update overrode its current LogLevel: %+v", set.stack, p)
-					}
-				}
-				if found != (configured[set.stack] != "") {
-					t.Fatalf("%s should send UsePreviousValue only for a deployed LogLevel, leaving the field absent for the template default on legacy stacks", set.stack)
-				}
-			}
-			for name := range configured {
-				if !seen[name] {
-					t.Errorf("update did not plan %s", name)
-				}
-			}
-			if err := h.runFrom(); err != nil {
-				t.Fatal(err)
-			}
-			if st := h.state(); st.Operation.Phase != "complete" || st.Binding.Installed != h.target.BundleID {
-				t.Fatalf("release update following a log level change did not complete: %+v", st.Operation)
-			}
+func TestUpdatePlansPreserveStackLogLevels(t *testing.T) {
+	h := newHarness(t)
+	configured := map[string]string{"MultiAgentReviewer": "DEBUG", LifecycleStack: "WARN"}
+	// Model a completed parameter-only stack update. The app's stored
+	// revision still describes the last MAR release, and CloudFormation
+	// has moved the lifecycle alias to a newly published version.
+	app := h.cloud.stacks["MultiAgentReviewer"]
+	h.store.state.Binding.AppRevision = install.StackRevision(app)
+	for name, value := range configured {
+		stack := h.cloud.stacks[name]
+		stack.StackStatus = ct.StackStatusUpdateComplete
+		stack.LastUpdatedTime = aws.Time(h.clock.Add(-time.Minute))
+		stack.Parameters = append(stack.Parameters, ct.Parameter{
+			ParameterKey: aws.String("LogLevel"), ParameterValue: aws.String(value),
 		})
+	}
+	h.cloud.planned[LifecycleStack] = []ct.Change{
+		{ResourceChange: &ct.ResourceChange{LogicalResourceId: aws.String("PhaseWorkerInitialVersion"), ResourceType: aws.String("AWS::Lambda::Version"), Action: ct.ChangeActionModify, Replacement: ct.ReplacementTrue}},
+		{ResourceChange: &ct.ResourceChange{LogicalResourceId: aws.String("PhaseWorkerActive"), ResourceType: aws.String("AWS::Lambda::Alias"), Action: ct.ChangeActionModify, Replacement: ct.ReplacementFalse}},
+	}
+	h.start(t)
+	h.through(t, "prepare")
+	seen := map[string]bool{}
+	for _, set := range h.cloud.changeSets {
+		seen[set.stack] = true
+		found := false
+		for _, p := range set.parameters {
+			if aws.ToString(p.ParameterKey) != "LogLevel" {
+				continue
+			}
+			found = true
+			if !aws.ToBool(p.UsePreviousValue) || p.ParameterValue != nil {
+				t.Fatalf("%s update overrode its current LogLevel: %+v", set.stack, p)
+			}
+		}
+		if configured[set.stack] != "" && !found {
+			t.Fatalf("%s update did not preserve the deployed LogLevel", set.stack)
+		}
+	}
+	for name := range configured {
+		if !seen[name] {
+			t.Errorf("update did not plan %s", name)
+		}
+	}
+	if err := h.runFrom(); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.state(); st.Operation.Phase != "complete" || st.Binding.Installed != h.target.BundleID {
+		t.Fatalf("release update following a log level change did not complete: %+v", st.Operation)
 	}
 }
 
@@ -931,7 +923,7 @@ func TestStartRequiresOwnerCurrentPageAndSameSchema(t *testing.T) {
 		t.Fatalf("stale page started an update: %v", e)
 	}
 	other := h.target
-	other.Schema = "schema2"
+	other.Schema = strings.Repeat("2", 64)
 	if e := h.controller().Start(context.Background(), 1, Readiness(st, other), other); e == nil || !strings.Contains(e.Error(), "changes the database schema") {
 		t.Fatalf("schema change accepted: %v", e)
 	}
@@ -1978,6 +1970,38 @@ func TestResumeWhileAStackIsChangingNamesResume(t *testing.T) {
 	}
 }
 
+func TestReviewCountCheckDuringResumeOffersRetryChecks(t *testing.T) {
+	h := newHarness(t)
+	page := h.page(nil)
+	h.start(t)
+	h.through(t, "prepare", "pause", "backup", "apply", "check")
+	h.reviews = 40
+	_, cause := h.step("resume")
+	if cause == nil || !strings.Contains(cause.Error(), "Check failed: review history has 40 reviews") {
+		t.Fatalf("resume did not report the failed check: %v", cause)
+	}
+	if _, err := h.fail(cause); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.state(); st.AdmissionOpen || st.WritersOpen || st.Operation.Phase != "checks_failed" || st.Operation.Step != "resume" {
+		t.Fatalf("resume did not hold both review gates closed: %+v", st)
+	}
+	body := h.get(t, page, "/")
+	for _, want := range []string{"Checks need attention.", "Run checks again", "Reviews stay paused because a check failed."} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("page lacks %q: %s", want, body)
+		}
+	}
+	h.reviews = 41
+	if w := h.post(t, page, "retry-checks", 1); w.Code != 303 {
+		t.Fatalf("retry checks: %d %s", w.Code, w.Body.String())
+	}
+	h.through(t, "check", "resume")
+	if st := h.state(); st.Operation.Phase != "complete" || !st.AdmissionOpen || !st.WritersOpen {
+		t.Fatalf("retry did not complete and reopen both gates: %+v", st)
+	}
+}
+
 // A new update cannot start while a stack from an earlier update is still
 // changing; reviews stay paused until the stacks settle.
 func TestStartWaitsUntilEveryStackHasSettled(t *testing.T) {
@@ -2088,67 +2112,8 @@ func TestApplyAcceptsOnlyCompletedChangesButStacksAlreadyAtTheRelease(t *testing
 	}
 }
 
-// The first update after the switch keeps the earlier system's operation,
-// unchanged, under earlier-operation/<id>. An existing operation/<id> item,
-// which the earlier system may have written, neither blocks Start nor changes.
-func TestStartKeepsTheEarlierSystemsOperationInTheDynamoDBStore(t *testing.T) {
-	for _, phase := range []string{"apply_failed", "checks_failed", "complete"} {
-		t.Run(phase, func(t *testing.T) {
-			store, api := localStore(t)
-			ctx := context.Background()
-			h := newHarness(t)
-			raw := legacyRecord(h.state().Binding, phase)
-			var old struct {
-				Revision  int64           `json:"revision"`
-				Operation json.RawMessage `json:"operation"`
-			}
-			_ = json.Unmarshal(raw, &old)
-			control := maintenance.Key(maintenance.Control)
-			control["data"], control["revision"] = maintenance.S(string(raw)), maintenance.N(old.Revision)
-			history := maintenance.Key("operation/" + strings.Repeat("a", 64))
-			history["data"] = maintenance.S(`{"recorded":"by the earlier system"}`)
-			items := []map[string]dtypes.AttributeValue{control}
-			if phase != "apply_failed" {
-				items = append(items, history)
-			}
-			for _, item := range items {
-				if _, e := api.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(store.Table), Item: item}); e != nil {
-					t.Fatal(e)
-				}
-			}
-			st, e := store.Read(ctx)
-			if e != nil {
-				t.Fatal(e)
-			}
-			c := Controller{Store: store, SFN: &fakeExecutions{}, Stacks: h.cloud, Machine: machineARN, Now: h.updater.Now}
-			if e = c.Start(ctx, 1, Readiness(st, h.target), h.target); e != nil {
-				t.Fatalf("start after earlier-system %s: %v", phase, e)
-			}
-			read := func(key string) string {
-				got, e := api.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: maintenance.Key(key), ConsistentRead: aws.Bool(true)})
-				if e != nil || got.Item["data"] == nil {
-					return ""
-				}
-				return got.Item["data"].(*dtypes.AttributeValueMemberS).Value
-			}
-			var a, b any
-			_ = json.Unmarshal([]byte(read("earlier-operation/"+strings.Repeat("a", 64))), &a)
-			_ = json.Unmarshal(old.Operation, &b)
-			if a == nil || !reflect.DeepEqual(a, b) {
-				t.Fatalf("earlier-system %s operation was not kept unchanged: %v", phase, a)
-			}
-			if history := read("operation/" + strings.Repeat("a", 64)); (phase == "apply_failed") != (history == "") || history != "" && history != `{"recorded":"by the earlier system"}` {
-				t.Fatalf("earlier-system %s history record changed: %q", phase, history)
-			}
-		})
-	}
-}
-
 func TestUpdateAppliesInPlaceArtifactLockAndRemovesBackupSchedule(t *testing.T) {
 	h := newHarness(t)
-	const assetsRole = "arn:aws:iam::111122223333:role/MultiAgentReviewer-AssetsDeploymentRole12345678-fixture"
-	app := h.cloud.stacks["MultiAgentReviewer"]
-	app.Outputs = append(app.Outputs, ct.Output{OutputKey: aws.String("AssetsDeploymentRoleArn"), OutputValue: aws.String(assetsRole)})
 	h.cloud.planned["MarAssets"] = []ct.Change{{ResourceChange: &ct.ResourceChange{
 		LogicalResourceId: aws.String("Artifacts82DD59A1"), ResourceType: aws.String("AWS::S3::Bucket"),
 		PhysicalResourceId: aws.String("marassets-artifacts82dd59a1-existing"),
@@ -2168,7 +2133,7 @@ func TestUpdateAppliesInPlaceArtifactLockAndRemovesBackupSchedule(t *testing.T) 
 	for _, plan := range h.cloud.changeSets {
 		want := h.updater.DeploymentRole
 		if plan.stack == "MarAssets" {
-			want = assetsRole
+			want = fakeAssetsDeploymentRole
 		}
 		if plan.role != want {
 			t.Fatalf("%s planned with role %q, want %q", plan.stack, plan.role, want)
@@ -2177,5 +2142,14 @@ func TestUpdateAppliesInPlaceArtifactLockAndRemovesBackupSchedule(t *testing.T) 
 	h.through(t, "pause", "backup", "apply", "check", "resume")
 	if st := h.state(); !st.AdmissionOpen || st.Binding.Installed != h.target.BundleID {
 		t.Fatalf("the in-place upgrade did not complete: %+v", st)
+	}
+}
+
+func TestChangeParametersOmitsUndeployedTemplateParameter(t *testing.T) {
+	template := []byte(`{"Parameters":{"NewOption":{"Default":"safe"},"LogLevel":{"Default":"INFO"}}}`)
+	current := []ct.Parameter{{ParameterKey: aws.String("LogLevel"), ParameterValue: aws.String("DEBUG")}}
+	got, err := changeParameters(template, current, nil, "")
+	if err != nil || len(got) != 1 || aws.ToString(got[0].ParameterKey) != "LogLevel" || !aws.ToBool(got[0].UsePreviousValue) || got[0].ParameterValue != nil {
+		t.Fatalf("parameters = %+v, %v, want only deployed LogLevel carried forward", got, err)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -148,14 +147,11 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if err != nil {
 		return err
 	}
+	bundleID := b.ID()
 	cfnClient := cloudformation.NewFromConfig(cfg)
-	cfn := &bootstrapCloud{updateAPI: cfnClient, resources: cfnClient, release: b.ID(), template: b.BootstrapTemplate}
-	applicationID := b.ID()
+	cfn := &bootstrapCloud{updateAPI: cfnClient, resources: cfnClient, release: bundleID, template: b.BootstrapTemplate}
 	template := b.ApplicationTemplate
 	if bootstrap {
-		if len(b.BootstrapTemplate) == 0 {
-			return fail("bootstrap_unavailable", "release has no browser bootstrap template", nil)
-		}
 		template = b.BootstrapTemplate
 	}
 	var assetsStack, bootstrapBaseline *cfntypes.Stack
@@ -167,14 +163,10 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return err
 		}
 		if stack != nil {
-			expectedID := b.ID()
-			if stackName == "MultiAgentReviewer" {
-				expectedID = applicationID
-			}
-			if err = checkStack(stack, expectedID); err != nil {
+			if err = checkStack(stack, bundleID); err != nil {
 				return err
 			}
-			if err = checkPendingUpdate(ctx, cfn, stack, expectedID); err != nil {
+			if err = checkPendingUpdate(ctx, cfn, stack, bundleID); err != nil {
 				return err
 			}
 		}
@@ -192,10 +184,10 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if err = checkJoinedUpdate(bootstrapBaseline, existing); err != nil {
 		return err
 	}
-	if !bootstrap && existing != nil && releaseID(existing) != b.ID() {
+	if !bootstrap && existing != nil && releaseID(existing) != bundleID {
 		return fail("browser_release_mismatch", "browser completion cannot replace a different installed release; use the guarded update process", nil)
 	}
-	if bootstrap && existing != nil && (releaseID(existing) != applicationID || !isBootstrap(existing) && existing.StackStatus != cfntypes.StackStatusCreateInProgress) {
+	if bootstrap && existing != nil && (releaseID(existing) != bundleID || !isBootstrap(existing) && existing.StackStatus != cfntypes.StackStatusCreateInProgress) {
 		return fail("bootstrap_existing_installation", "browser bootstrap cannot replace an existing installation or another release; use the existing dashboard or guarded update", nil)
 	}
 	if existing != nil {
@@ -203,32 +195,13 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return err
 		}
 	}
-	var selectedTemplate struct{ Parameters map[string]json.RawMessage }
-	if err = json.Unmarshal(template, &selectedTemplate); err != nil {
-		return fail("release_invalid", "selected application template parameters could not be read", err)
-	}
-	_, supportsCatalog := selectedTemplate.Parameters["CatalogURL"]
-	lifecycleSupportsCatalog := false
-	if len(b.LifecycleTemplate) > 0 {
-		var lifecycleTemplate struct{ Parameters map[string]json.RawMessage }
-		if err = json.Unmarshal(b.LifecycleTemplate, &lifecycleTemplate); err != nil {
-			return fail("release_invalid", "lifecycle template parameters could not be read", err)
-		}
-		_, lifecycleSupportsCatalog = lifecycleTemplate.Parameters["CatalogURL"]
-		if supportsCatalog != lifecycleSupportsCatalog {
-			return fail("release_invalid", "selected application and lifecycle templates must declare CatalogURL together", nil)
-		}
-	}
-	if existing == nil && opts.CatalogURL != "" && len(b.LifecycleTemplate) == 0 && !supportsCatalog {
-		return fail("catalog_override_unsupported", "selected application template does not declare CatalogURL; no application stack created", nil)
-	}
 	var initialLogging []cfntypes.Parameter
 	if opts.LogLevel != "" {
 		initialLogging = []cfntypes.Parameter{{ParameterKey: aws.String("LogLevel"), ParameterValue: aws.String(opts.LogLevel)}}
 	}
 	if opts.ApplicationBaseline != nil {
 		baseline := opts.ApplicationBaseline
-		if bootstrap || existing == nil || baseline.ID != aws.ToString(existing.StackId) || baseline.Release != applicationID {
+		if bootstrap || existing == nil || baseline.ID != aws.ToString(existing.StackId) || baseline.Release != bundleID {
 			return fail("bootstrap_baseline_mismatch", "retained setup identity does not match the application stack/release; preserve setup records and inspect the original installation", nil)
 		}
 		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
@@ -258,10 +231,10 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		}
 		return preserveBootstrapOutputs(bootstrapBaseline, outputs)
 	}
-	if existing != nil && assetsStack != nil && releaseID(assetsStack) == b.ID() && (releaseID(existing) == applicationID && (isBootstrap(existing) == bootstrap || existing.StackStatus == cfntypes.StackStatusCreateInProgress) || updating(existing)) {
+	if existing != nil && assetsStack != nil && releaseID(assetsStack) == bundleID && (releaseID(existing) == bundleID && (isBootstrap(existing) == bootstrap || existing.StackStatus == cfntypes.StackStatusCreateInProgress) || updating(existing)) {
 		// Join the current operation first. A bootstrap create/update may finish
 		// during completion; only then can its full template be planned below.
-		outputs, waitErr := ensureStackObserved(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, applicationID, false, bootstrapBaseline)
+		outputs, waitErr := ensureStackObserved(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, bundleID, false, bootstrapBaseline)
 		if waitErr != nil {
 			return waitErr
 		}
@@ -276,7 +249,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		if err != nil {
 			return err
 		}
-		if existing == nil || releaseID(existing) != applicationID || !isBootstrap(existing) {
+		if existing == nil || releaseID(existing) != bundleID || !isBootstrap(existing) {
 			return fail("browser_release_mismatch", "bootstrap changed after its operation completed; rerun to inspect the installation", nil)
 		}
 		if err = checkAssetBindings(assetsStack, existing); err != nil {
@@ -295,7 +268,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return fail("lambda_quota_insufficient", "Lambda needs at least 10 available unreserved concurrency slots; verify regional capacity before retrying (no resources created)", nil)
 		}
 	}
-	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate)), Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID(), false)
+	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate)), Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, bundleID, false)
 	if err != nil {
 		return err
 	}
@@ -373,7 +346,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		}
 	}
 	catalogURL := opts.CatalogURL
-	if len(b.LifecycleTemplate) > 0 && (bootstrap || existing == nil) {
+	if bootstrap || existing == nil {
 		existingLifecycle, inspectErr := findStack(ctx, cfn, "MultiAgentReviewerLifecycle")
 		if inspectErr != nil {
 			return inspectErr
@@ -381,11 +354,11 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		if !bootstrap && existing == nil && existingLifecycle == nil {
 			return fail("lifecycle_catalog_unverified", "independent lifecycle controls are missing; resume the original bootstrap before creating the application", nil)
 		}
-		if existingLifecycle != nil && releaseID(existingLifecycle) != b.ID() {
+		if existingLifecycle != nil && releaseID(existingLifecycle) != bundleID {
 			return fail("lifecycle_exists", "independent lifecycle controls already exist for another release; preserve them and resume the original setup", nil)
 		}
 		if bootstrap {
-			templateURL, e := retainInitialTemplate(ctx, s3.NewFromConfig(cfg), opts.LifecycleTemplateBucket, opts.Account, opts.Region, b.ID(), b.LifecycleTemplate)
+			templateURL, e := retainInitialTemplate(ctx, s3.NewFromConfig(cfg), opts.LifecycleTemplateBucket, opts.Account, opts.Region, bundleID, b.LifecycleTemplate)
 			if e != nil {
 				return e
 			}
@@ -393,7 +366,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			if opts.CatalogURL != "" {
 				parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(opts.CatalogURL)})
 			}
-			if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, b.ID(), false, initialLogging...); err != nil {
+			if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, bundleID, false, initialLogging...); err != nil {
 				return err
 			}
 		}
@@ -408,35 +381,31 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			if e != nil {
 				return e
 			}
-			if retained == nil || existingLifecycle != nil && aws.ToString(retained.StackId) != aws.ToString(existingLifecycle.StackId) || releaseID(retained) != b.ID() || stackOutputs(retained)["ReleaseID"] != b.ID() {
+			if retained == nil || existingLifecycle != nil && aws.ToString(retained.StackId) != aws.ToString(existingLifecycle.StackId) || releaseID(retained) != bundleID || stackOutputs(retained)["ReleaseID"] != bundleID {
 				return fail("lifecycle_catalog_unverified", "retained lifecycle identity changed; preserve setup and inspect the original controls before creating the application", nil)
 			}
-			if e = checkStack(retained, b.ID()); e != nil {
+			if e = checkStack(retained, bundleID); e != nil {
 				return e
 			}
 			if updating(retained) || retained.StackStatus == cfntypes.StackStatusCreateInProgress {
 				return fail("lifecycle_catalog_unverified", "wait for the retained lifecycle stack to finish before creating the application", nil)
 			}
-			// Continuing controls without this parameter retains their original
-			// template behavior, regardless of a newer caller's optional override.
 			catalogURL = ""
-			if lifecycleSupportsCatalog {
-				count := 0
-				for _, p := range retained.Parameters {
-					if aws.ToString(p.ParameterKey) == "CatalogURL" {
-						count++
-						catalogURL = aws.ToString(p.ParameterValue)
-					}
+			count := 0
+			for _, parameter := range retained.Parameters {
+				if aws.ToString(parameter.ParameterKey) == "CatalogURL" {
+					count++
+					catalogURL = aws.ToString(parameter.ParameterValue)
 				}
-				if count != 1 || catalogURL == "" {
-					return fail("lifecycle_catalog_unverified", "retained lifecycle CatalogURL is missing or ambiguous; preserve setup and inspect its native parameters before creating the application", nil)
-				}
+			}
+			if count != 1 || catalogURL == "" {
+				return fail("lifecycle_catalog_unverified", "retained lifecycle CatalogURL is missing or ambiguous; preserve setup and inspect its native parameters before creating the application", nil)
 			}
 		}
 	}
-	key := "releases/" + applicationID + "/application.json"
+	key := "releases/" + bundleID + "/application.json"
 	if bootstrap {
-		key = "releases/" + applicationID + "/bootstrap.json"
+		key = "releases/" + bundleID + "/bootstrap.json"
 	}
 	store := s3.NewFromConfig(cfg)
 	sum := sha256.Sum256(template)
@@ -460,7 +429,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		StackName:   aws.String("MultiAgentReviewer"),
 		TemplateURL: aws.String(fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", assets["Bucket"], opts.Region, key)),
 		Parameters:  parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam},
-	}, applicationID, !bootstrap, initialLogging...)
+	}, bundleID, !bootstrap, initialLogging...)
 	if err != nil {
 		return err
 	}

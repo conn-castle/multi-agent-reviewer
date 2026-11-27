@@ -205,7 +205,7 @@ func phaseOr(named, recorded string) string {
 
 const (
 	StatusRecorded = "recorded"
-	// Stage failures retain the legacy wire value used by the workflow.
+	// Stage failures use the workflow's wire value.
 	StatusStageFailed = "finalizer_failed"
 	StatusNoop        = "noop"
 )

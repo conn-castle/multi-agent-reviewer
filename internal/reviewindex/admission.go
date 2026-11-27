@@ -3,7 +3,6 @@ package reviewindex
 import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 )
 
 type admissionEvidence struct {
@@ -18,10 +17,7 @@ func (p *projection) readAdmission() {
 	key := p.key("admission.json")
 	body, reason := p.record(key, artifacts.MaxManifestBytes)
 	if reason == "" {
-		reason = version(body, "schema_version", "admission.v1")
-		if reason == unknown {
-			reason = version(body, "schema_version", cloudstage.AdmissionSchema)
-		}
+		reason = version(body, "schema_version", cloudstage.AdmissionSchema)
 	}
 	if reason == "" {
 		p.admission = p.decodeAdmission(body)
@@ -33,35 +29,18 @@ func (p *projection) readAdmission() {
 }
 
 func (p *projection) decodeAdmission(body []byte) admissionEvidence {
-	var h cloudstage.AdmissionHandoff
-	if manifests.DecodeJSON(body, &h) != nil || h.RepositoryID < 1 || !artifacts.ValidSHA256(h.InputSHA256) {
+	h, err := cloudstage.DecodeAdmissionRecord(body, p.run)
+	if err != nil {
 		return admissionEvidence{reason: invalid}
-	}
-	if h.Schema == cloudstage.AdmissionSchema {
-		if _, err := cloudstage.DecodeAdmissionRecord(body, p.run); err != nil {
-			return admissionEvidence{reason: invalid}
-		}
 	}
 	a := h.Admission
 	raw := fields(fields(body)["admission"])
-	if !present(raw, "automatic") || !present(raw, "ordinal") || !present(raw, "followups") ||
-		a.Ordinal < 0 || a.Followups < 0 || !runCommit.MatchString(a.Head) || !runCommit.MatchString(a.Base) || a.Head == a.Base ||
-		a.RunID != p.run {
+	if !present(raw, "automatic") || !present(raw, "ordinal") || !present(raw, "followups") {
 		return admissionEvidence{reason: invalid}
 	}
-	outcome := a.Rejection
-	switch outcome {
-	case "":
-		if a.Ordinal < 1 {
-			return admissionEvidence{reason: invalid}
-		}
-		outcome = "accepted"
-	case "duplicate_head", "review_limit_reached", "no_changes":
-	default:
-		return admissionEvidence{reason: invalid}
-	}
+	outcome := firstText(a.Rejection, "accepted")
 	x := p.generations[0]
-	if x.input != nil && (present(x.raw, "automatic") && a.Automatic != x.input.Automatic ||
+	if x.input != nil && (a.Automatic != x.input.Automatic ||
 		x.input.Settings != nil && h.RepositoryID != x.input.Settings.RepositoryID) ||
 		p.manifestReason == "" && (h.RepositoryID != p.manifest.Manifest.Repository.ID ||
 			a.Head != p.manifest.Manifest.HeadCommit || a.Base != p.manifest.Manifest.BaseCommit) {

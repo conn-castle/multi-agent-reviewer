@@ -281,42 +281,36 @@ func (r *closeRig) open(t *testing.T, id string) bool {
 
 // The 2026-11-17 incident: a review whose workflow ended days ago, with no
 // task left in the cluster, kept every update paused because its retained
-// proof had a hole. It is closed from AWS's answer, whatever old receipts the
-// table holds, without reading execution history.
+// proof had a hole. The controller closes it from the execution status and
+// cluster task list without reading execution history.
 func TestEndedWorkflowWithNoTaskIsClosed(t *testing.T) {
 	for _, c := range []struct {
 		name          string
-		oldReceipts   bool
 		event         bool
 		executionGone bool
 	}{
 		{name: "pause"},
-		{name: "pause with old receipts", oldReceipts: true},
 		{name: "end event", event: true},
-		{name: "end event with old receipts", oldReceipts: true, event: true},
 		{name: "past Step Functions retention", executionGone: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newCloseRig(t)
 			execution := executionNamed("x98hptb4xpuqykam")
-			// The registration exactly as v0.1.0-alpha.47's launcher left it
-			// once StartExecution answered; its ID is "sfn-" and the SHA-256
-			// of the execution ARN.
-			const id = "sfn-1b7ab626bb0c27bdb8ed7bebfbdca9525cf597bfcc813674b1a2c607f02343ad"
-			r.put(t, map[string]string{"pk": "lifecycle-writer", "sk": "writer/" + id, "kind": "sfn", "native": execution, "pin": "c89a148be40e6752261e3038609a4b68de22fa3bfdaf32f884edffb8480b9bbe", "token": "", "definition": "", "task_arn": "", "launch_owner": strings.Repeat("0f", 24), "launch_state": "launched", "launch_request": `{"Input":"{}","Name":"x98hptb4xpuqykam","StateMachineArn":"arn:aws:states:us-east-1:111122223333:stateMachine:ReviewMachine49B6703C-local","TraceHeader":null}`, "rejection_code": "", "launch_request_id": "0b7f6c1e-2f0a-4d55-9d0e-5c1f2b6d8a10", "launch_response": `{"ExecutionArn":"` + execution + `","StartDate":"2026-11-17T03:04:00Z","ResultMetadata":{}}`}, map[string]string{"started": "1763348640", "not_before": "0"})
-			w := maintenance.Writer{ID: id}
+			// The launcher records the exact request, response and acceptance time.
+			w := maintenance.Writer{ID: maintenance.ExecutionWriterID(execution)}
+			r.put(t, map[string]string{
+				"pk": "lifecycle-writer", "sk": "writer/" + w.ID, "kind": "sfn", "native": execution,
+				"pin":   "c89a148be40e6752261e3038609a4b68de22fa3bfdaf32f884edffb8480b9bbe",
+				"token": "", "definition": "", "task_arn": "",
+				"launch_owner": strings.Repeat("0f", 24), "launch_state": "launched",
+				"launch_request":    `{"Input":"{}","Name":"x98hptb4xpuqykam","StateMachineArn":"arn:aws:states:us-east-1:111122223333:stateMachine:ReviewMachine49B6703C-local","TraceHeader":null}`,
+				"launch_request_id": "0b7f6c1e-2f0a-4d55-9d0e-5c1f2b6d8a10", "rejection_code": "",
+				"launch_response": `{"ExecutionArn":"` + execution + `","StartDate":"2025-11-17T03:04:00Z","ResultMetadata":{}}`,
+			}, map[string]string{"started": "1763348640", "not_before": "0", "launched_at": "1763348640"})
 			r.fake.executions[execution] = &fakeExecution{status: "SUCCEEDED", gone: c.executionGone}
 			r.fake.deny["GetExecutionHistory"] = true
 			// Another review's task is running in the same cluster.
 			r.fake.task(taskNamed("other"), fakeTask{group: executionNamed("other"), desired: "RUNNING", last: "RUNNING"})
-			if c.oldReceipts {
-				// What v0.1.0-alpha.47 stored for this review, under its keys
-				// ("native/" and the SHA-256 of the JSON-quoted ARN): an
-				// execution receipt with an attempt whose task list ECS never
-				// returned, and the stopped task of its retry.
-				r.put(t, map[string]string{"pk": "lifecycle", "sk": "native/aab4f166121da9816bb1752d6472766a6461cf4fd793d4974d03faa197d9cc46", "data": `{"ARN":"` + execution + `","Cluster":"","Definition":"","StartedBy":"","Status":"SUCCEEDED","Group":"","Attempts":[{"ID":197,"Count":1,"NoTasks":false,"Tasks":null},{"ID":200,"Count":1,"NoTasks":false,"Tasks":["` + taskNamed("retry") + `"]}],"CoverageVersion":1,"Input":"{}","Tasks":["` + taskNamed("retry") + `"],"Scheduled":2,"Succeeded":true}`}, nil)
-				r.put(t, map[string]string{"pk": "lifecycle", "sk": "native/f57f795db977751c0238992ad986691920e48b6a1835bad37d1fad1a22ccf431", "data": `{"ARN":"` + taskNamed("retry") + `","Cluster":"arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-local","Definition":"","StartedBy":"","Status":"STOPPED","Group":"` + execution + `","Attempts":null,"CoverageVersion":0,"Input":"","Tasks":null,"Scheduled":0,"Succeeded":true}`}, nil)
-			}
 			if c.event {
 				end := events.CloudWatchEvent{Source: "aws.states", Detail: mustJSON(map[string]any{"executionArn": execution, "status": "SUCCEEDED", "redriveCount": 0})}
 				if e := r.a.NativeEvent(r.ctx, end); e != nil {
@@ -659,32 +653,27 @@ func TestDirectlyLaunchedTask(t *testing.T) {
 	token := strings.Repeat("7", 64)
 	auth := taskNamed("auth")
 	for _, c := range []struct {
-		name, kind, state, arn string
-		task                   *fakeTask
-		missing                bool
-		done                   bool
-		problem                string
+		name, state, arn string
+		task             *fakeTask
+		missing          bool
+		done             bool
+		problem          string
 	}{
-		{name: "running", kind: "ecs-request", state: "launched", arn: auth, task: &fakeTask{desired: "RUNNING", last: "RUNNING"}},
-		{name: "stopped", kind: "ecs-request", state: "launched", arn: auth, task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, done: true},
-		{name: "forgotten by ECS", kind: "ecs-request", state: "launched", arn: auth, done: true},
-		{name: "missing but still listed", kind: "ecs-request", state: "launched", arn: auth, task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, missing: true, problem: "ECS lists but cannot describe " + auth},
-		{name: "known ARN, reply lost, running", kind: "ecs-request", state: "pending", arn: auth, task: &fakeTask{desired: "RUNNING", last: "RUNNING"}},
-		{name: "known ARN, reply lost, stopped", kind: "ecs-request", state: "uncertain", arn: auth, task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, done: true},
-		{name: "known ARN, reply lost, forgotten by ECS", kind: "ecs-request", state: "pending", arn: auth, done: true},
-		{name: "known ARN, reply uncertain, forgotten by ECS", kind: "ecs-request", state: "uncertain", arn: auth, done: true},
-		{name: "found by token running", kind: "ecs-request", state: "uncertain", task: &fakeTask{desired: "RUNNING", last: "RUNNING"}},
-		{name: "found by token stopped", kind: "ecs-request", state: "uncertain", task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, done: true},
-		{name: "not found by token", kind: "ecs-request", state: "uncertain", problem: "ECS shows no task launched by registration"},
-		{name: "earlier release's task registration stopped", kind: "ecs", task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, done: true},
-		{name: "earlier release's task registration running", kind: "ecs", task: &fakeTask{desired: "RUNNING", last: "RUNNING"}},
+		{name: "running", state: "launched", arn: auth, task: &fakeTask{desired: "RUNNING", last: "RUNNING"}},
+		{name: "stopped", state: "launched", arn: auth, task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, done: true},
+		{name: "forgotten by ECS", state: "launched", arn: auth, done: true},
+		{name: "missing but still listed", state: "launched", arn: auth, task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, missing: true, problem: "ECS lists but cannot describe " + auth},
+		{name: "known ARN, reply lost, running", state: "pending", arn: auth, task: &fakeTask{desired: "RUNNING", last: "RUNNING"}},
+		{name: "known ARN, reply lost, stopped", state: "uncertain", arn: auth, task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, done: true},
+		{name: "known ARN, reply lost, forgotten by ECS", state: "pending", arn: auth, done: true},
+		{name: "known ARN, reply uncertain, forgotten by ECS", state: "uncertain", arn: auth, done: true},
+		{name: "found by token running", state: "uncertain", task: &fakeTask{desired: "RUNNING", last: "RUNNING"}},
+		{name: "found by token stopped", state: "uncertain", task: &fakeTask{desired: "STOPPED", last: "STOPPED"}, done: true},
+		{name: "not found by token", state: "uncertain", problem: "ECS shows no task launched by registration"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newCloseRig(t)
-			w := maintenance.Writer{ID: "ecs-auth", Kind: c.kind, Native: reviewClusterName, Token: token, Definition: authDefinition, TaskARN: c.arn, Request: `{"clientToken":"x"}`, LaunchState: c.state}
-			if c.kind == "ecs" {
-				w = maintenance.Writer{ID: "ecs-auth", Kind: "ecs", Native: auth}
-			}
+			w := maintenance.Writer{ID: "ecs-auth", Kind: "ecs-request", Native: reviewClusterName, Token: token, Definition: authDefinition, TaskARN: c.arn, Request: `{"clientToken":"x"}`, LaunchState: c.state}
 			if e := r.store.Barrier().Register(r.ctx, w, true); e != nil {
 				t.Fatal(e)
 			}
@@ -951,41 +940,6 @@ func TestSignInEventReadsOnlyTaskRegistrations(t *testing.T) {
 	}
 	if rows != 1 {
 		t.Fatalf("the event read %d registration rows, want only the sign-in's", rows)
-	}
-}
-
-// A schema task receipt exactly as v0.1.0-alpha.47 stored it is read by
-// provisioning when the launch reply was lost and ECS has forgotten the task.
-func TestProvisioningReadsAnEarlierReleasesSQLTaskReceipt(t *testing.T) {
-	r := newCloseRig(t)
-	before, _ := r.store.Read(r.ctx)
-	after := before
-	after.Binding.Setup = true
-	if e := r.store.Save(r.ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
-	server := httptest.NewServer(r.fake)
-	defer server.Close()
-	r.a.Cache = Cache{API: s3.NewFromConfig(syntheticConfig(server.URL), func(o *s3.Options) { o.UsePathStyle = true }), Bucket: "lifecycle-cache", Account: "111122223333", KeyARN: "arn:aws:kms:us-east-1:111122223333:key/lifecycle"}
-	sql := SQLTask{Cluster: reviewClusterName, Definition: "arn:aws:ecs:us-east-1:111122223333:task-definition/MultiAgentReviewerLifecycleSQL:2"}
-	event := cfn.Event{RequestType: cfn.RequestCreate, StackID: before.Binding.AppStack, RequestID: "schema-earlier-release", ResourceProperties: map[string]interface{}{"SQLTask": string(mustJSON(sql))}}
-	token := strings.Repeat("5", 64)
-	pending := provisionTask{Request: event.RequestID, Stack: event.StackID, Token: token, Task: sql, Receipt: "initialization/earlier.json"}
-	if e := r.store.Record(r.ctx, "provision/"+fingerprint(event.StackID+event.RequestID), pending, nil); e != nil {
-		t.Fatal(e)
-	}
-	task := taskNamed("schema")
-	receipt := `{"ARN":"` + task + `","Cluster":"arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-local","Definition":"` + sql.Definition + `","StartedBy":"` + token[:36] + `","Status":"STOPPED","Group":"app","Attempts":null,"CoverageVersion":0,"Input":"","Tasks":null,"Scheduled":0,"Succeeded":true}`
-	// Keys: the SHA-256 of the JSON-encoded task ARN, and of the JSON-encoded
-	// cluster, definition and launch token joined by NUL.
-	r.put(t, map[string]string{"pk": "lifecycle", "sk": "native/b639112bf34de1ee9641b5cc05a80e2c97b1d8a88338ffc91863fcfb5db4ea01", "data": receipt}, nil)
-	r.put(t, map[string]string{"pk": "lifecycle", "sk": "native-token/a65bd308a837aa66c242a755483b5e5232d43acb59922522f4e59c45bff6b5d2", "data": receipt}, nil)
-	_, out, e := r.a.SchemaProvision(r.ctx, event)
-	if e != nil || out["SchemaReceipt"] != pending.Receipt {
-		t.Fatalf("provisioning did not read the earlier release's receipt: %v %v", out, e)
-	}
-	if n := r.fake.count("ListTasks") + r.fake.count("DescribeTasks"); n != 0 {
-		t.Fatalf("provisioning asked ECS %d times for a task it has forgotten", n)
 	}
 }
 

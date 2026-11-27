@@ -316,10 +316,10 @@ func TestReviewPhaseOmitsExecutionOnlyWithCompleteReviewIdentity(t *testing.T) {
 }
 
 // A phase keeps the ARN unless its run ID and generation name it exactly in
-// the review workflow: legacy names, other workflows and mismatches keep it.
+// the review workflow. Other workflows and mismatches keep it.
 func TestPhaseKeepsExecutionItsIdentityCannotRebuild(t *testing.T) {
 	const run = "abcdefghijklmnop"
-	legacy := "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:github-" + strings.Repeat("ab", 32)
+	unrecognized := "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:manual-check"
 	fixture := "arn:aws:states:us-east-1:123456789012:execution:FixtureMachine:" + run
 	resume := "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:resume-" + run + "-2"
 	var logs bytes.Buffer
@@ -327,7 +327,7 @@ func TestPhaseKeepsExecutionItsIdentityCannotRebuild(t *testing.T) {
 	slog.SetDefault(logctx.New(&logs, "phase-test"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	logctx.Phase(logctx.ReviewExecution(t.Context(), legacy), "operation")
+	logctx.Phase(logctx.ReviewExecution(t.Context(), unrecognized), "operation")
 	logctx.Phase(logctx.ReviewExecution(t.Context(), fixture), "operation")
 	// A payload run ID that disagrees with the execution name.
 	logctx.Phase(logctx.With(logctx.ReviewExecution(t.Context(), resume), logctx.RunID, "qrstuvwxyz012345"), "operation")
@@ -339,10 +339,13 @@ func TestPhaseKeepsExecutionItsIdentityCannotRebuild(t *testing.T) {
 	if len(lines) != 5 {
 		t.Fatalf("lines=%v", lines)
 	}
-	for i, want := range []any{legacy, fixture, resume, nil, unnumbered} {
+	for i, want := range []any{unrecognized, fixture, resume, nil, unnumbered} {
 		if lines[i]["execution_arn"] != want {
 			t.Errorf("line %d execution_arn=%v, want %v: %v", i, lines[i]["execution_arn"], want, lines[i])
 		}
+	}
+	if lines[0]["run_id"] != nil || lines[0]["generation"] != nil {
+		t.Fatalf("unrecognized execution should retain only its ARN: %v", lines[0])
 	}
 	if lines[3]["run_id"] != run || lines[3]["generation"] != float64(2) {
 		t.Fatalf("resume identity=%v", lines[3])

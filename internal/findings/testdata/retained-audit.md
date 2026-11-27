@@ -24,8 +24,7 @@ verification recaps and verdicts that repeat earlier findings.
 `reviewer findings add` JSON object per audited entry, then `finish`. Its
 comments keep each finding's stated severity and proposed fix and carry the
 native numbering in the heading. `pr24-group.json` keeps the six defects
-distinct; `pr24-extract.json` is the agent's final chat message, which is not
-the saved result. `qualification_test.go` checks live output against the six
+distinct. `qualification_test.go` checks live output against the six
 audited defect sections, permitting splits within a section.
 
 PR38 context regression: `pr38-claude-caveats.txt` and

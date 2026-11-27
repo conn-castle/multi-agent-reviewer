@@ -117,10 +117,9 @@ rejected. Use the same run ID, bucket, and selected attempts across stages.
 Downstream requests may carry `repository` and `pull_number`, but these do not
 override verified S3 identity. Hosted native models and reasoning use the settings
 snapshot in the verified run manifest. Normalize and Consolidate have
-independent agent/model/reasoning selections; absent stage fields preserve the
-older shared Codex selection.
-Legacy runs without a snapshot and credential-free fixtures use the documented
-low-cost development defaults. The `extract` request carries identities and an optional
+independent agent/model/reasoning selections. Runs without a settings snapshot,
+such as fixtures and canaries, use Codex for both stages.
+Credential-free fixtures can use the documented low-cost development defaults. The `extract` request carries identities and an optional
 scheduled-agent hint; the source, selected agent/model/reasoning, and paths come from verified S3
 artifacts. A routing or runtime agent mismatch fails before native work.
 The `normalize` command runs Consolidate over the committed Normalize results. Fixture Normalize and Consolidate tasks
@@ -163,15 +162,11 @@ Invalid CLI usage also exits nonzero. Errors are written to stderr as JSON
 records without native output or credentials. A failed stage logs one ERROR
 `stage_failure` record and reports status `<stage>_failed` (for example
 `fixture-prepare_failed`; publication reports `finalizer_failed`), carrying the MAR-authored message and, for
-preparation, fixture preparation, and publication, the failing phase. Stages
-with separate timing evidence can still succeed when a timing upload fails
-(exit 0) with `diagnostics_incomplete=true` and an ERROR
-`stage_timing_storage_failed` record; see
-[operational logs](review-evidence.md#operational-logs). Prepare, Review,
-Normalize, and Consolidate retain timing events and task metadata in their
-results. Other stages can retain numbered events under the private stage timing
-prefix. Review, Normalize, and Consolidate each have a 30-minute deadline.
-Preparation and fixture preparation retain their 12-minute work deadline. Hosted preparation now invokes the
+preparation, fixture preparation, and publication, the failing phase.
+Prepare, Review, Normalize, and Consolidate retain timing events and any ECS
+task metadata in their results. Review, Normalize, and Consolidate each have
+a 30-minute deadline. Preparation and fixture preparation retain their
+12-minute work deadline. Hosted preparation invokes the
 existing trusted image through `/opt/mar/trusted-stage` in a non-VPC Lambda
 with 10 GiB scratch. Each invocation owns its GitHub token, Git/gh environment
 and temporary workspace; a completed immutable snapshot is verified on replay
@@ -229,7 +224,7 @@ for the same key verifies the first result after a conditional create conflict.
 
 Preparation's Lambda invocation carries `execution_deadline` derived from the
 original Execution.StartTime plus one hour and uses the shared `ExecutionContext`
-validation. The legacy `execution_started_at` field is rejected. Captured stage
+validation. Captured stage
 and physical runtime reserves retain their actual deadline causes; a dependency
 failure remains primary if diagnostic cleanup later crosses the hour cutoff.
 

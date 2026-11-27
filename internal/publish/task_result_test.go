@@ -82,13 +82,6 @@ func TestDecodeTaskResultPublicationFacts(t *testing.T) {
 		"github_review_id": "4611686018427387905", "github_review_url": "https://example.invalid/fixture",
 		"publisher_login": "fixture", "finalized_at": at, "marker": MarkerLine(run), "measurements": trace.Measurements(ctx),
 	}
-	legacy := maps.Clone(current)
-	legacy["schema_version"], legacy["outcome"], legacy["github_review_id"] = "publish-result.v1", "published", 451
-	for _, key := range []string{"fixture", "github_review_url", "publisher_login", "finalized_at"} {
-		delete(legacy, key)
-	}
-	legacyNoReview := maps.Clone(legacy)
-	legacyNoReview["outcome"] = "skipped"
 	unpublished := maps.Clone(current)
 	for _, key := range []string{"github_review_id", "github_review_url", "publisher_login"} {
 		delete(unpublished, key)
@@ -105,10 +98,6 @@ func TestDecodeTaskResultPublicationFacts(t *testing.T) {
 		id   int64
 	}{
 		{name: "exact fixture ID", base: current, ok: true, id: reviewID},
-		{name: "legacy numeric ID", base: legacy, ok: true, id: 451},
-		{name: "legacy zero ID as absent", base: legacyNoReview, edit: map[string]any{"github_review_id": 0}, ok: true},
-		{name: "legacy null ID as absent", base: legacyNoReview, edit: map[string]any{"github_review_id": json.RawMessage("null")}, ok: true},
-		{name: "legacy string ID", base: legacy, edit: map[string]any{"github_review_id": "451"}},
 		{name: "v2 numeric ID", base: current, edit: map[string]any{"github_review_id": reviewID}},
 		{name: "explicit zero ID", base: unpublished, edit: map[string]any{"github_review_id": "0"}},
 		{name: "null ID", base: unpublished, edit: map[string]any{"github_review_id": json.RawMessage("null")}},
@@ -123,7 +112,6 @@ func TestDecodeTaskResultPublicationFacts(t *testing.T) {
 		{name: "URL on unconfirmed write", base: failed, edit: map[string]any{"github_review_url": "https://example.invalid/fixture"}},
 		{name: "mixed case URL on unconfirmed write", base: failed, edit: map[string]any{"GitHub_Review_URL": "x"}},
 		{name: "mixed case login alongside canonical login", base: current, edit: map[string]any{"Publisher_Login": "bad-alias"}},
-		{name: "login on legacy result", base: legacy, edit: map[string]any{"publisher_login": "fixture"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := maps.Clone(tc.base)
@@ -166,7 +154,7 @@ func TestDecodeTaskResultRequiresExactKeys(t *testing.T) {
 		t.Fatalf("exact result returned schema %q, err=%v", valid.SchemaVersion, err)
 	}
 	for _, tc := range []struct{ name, from, to string }{
-		{"schema downgrade", `"finalized_at":"2026-11-22T12:00:01Z"`, `"Schema_Version":"publish-result.v1"`},
+		{"schema downgrade", `"finalized_at":"2026-11-22T12:00:01Z"`, `"Schema_Version":"unexpected-schema"`},
 		{"identity", `"generation"`, `"Generation"`},
 		{"fixture", `"fixture"`, `"Fixture"`},
 		{"history", `"history_run_id"`, `"History_Run_ID"`},

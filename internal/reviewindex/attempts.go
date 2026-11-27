@@ -2,7 +2,6 @@ package reviewindex
 
 import (
 	"bytes"
-	"encoding/json"
 	"maps"
 	"path"
 	"slices"
@@ -15,13 +14,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
-	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type attempt struct {
 	kind, rel, reason                               string
-	raw                                             map[string]json.RawMessage
 	provider                                        *manifests.ProviderAttempt
 	review                                          *manifests.ReviewResult
 	normalizeResult                                 *manifests.NormalizeResult
@@ -32,7 +30,6 @@ type attempt struct {
 	launchKey, executionARN, taskARN, workflowError string
 	resultTaskARN                                   string
 	ordinal                                         *int
-	captureAgent                                    bool
 }
 
 func (p *projection) loadAttempts(candidates map[string]string) map[string]*attempt {
@@ -44,26 +41,6 @@ func (p *projection) loadAttempts(candidates map[string]string) map[string]*atte
 			}
 			a := &attempt{kind: kind, rel: rel, sources: []string{p.key(rel)}}
 			a.reason = p.readAttempt(a, result)
-			if a.provider != nil {
-				old := manifests.ProviderAttemptPath(a.provider.Provider, a.provider.ProviderAttemptID)
-				next := manifests.ReviewResultPath(a.provider.Provider, a.provider.ReviewerKey(), a.provider.ProviderAttemptID)
-				if candidates[old] != "" && candidates[next] != "" {
-					a.reason = ambiguous
-				}
-			}
-			parts := strings.Split(rel, "/")
-			switch kind {
-			case "normalize":
-				if candidates[manifests.NormalizeResultPath(parts[1], parts[2])] != "" &&
-					candidates[manifests.NormalizationAttemptPath(parts[1], parts[2])] != "" {
-					a.reason = ambiguous
-				}
-			case "consolidate":
-				if candidates[manifests.ConsolidateResultPath(parts[1])] != "" &&
-					candidates[manifests.ConsolidationAttemptPath(parts[1])] != "" {
-					a.reason = ambiguous
-				}
-			}
 			if a.reason != "" {
 				p.issue(p.key(rel), a.reason)
 			}
@@ -75,41 +52,23 @@ func (p *projection) loadAttempts(candidates map[string]string) map[string]*atte
 
 func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 	key := p.key(a.rel)
-	var body []byte
-	var reason string
-	sealed := path.Base(a.rel) == manifests.ReviewResultFile
-	if sealed && a.kind != "review" {
-		body, reason = p.read(key, manifests.MaxFindingsResultBytes)
-	} else if sealed {
-		body, reason = p.read(key, manifests.MaxReviewResultBytes)
-	} else {
-		body, reason = p.record(key, artifacts.MaxManifestBytes)
+	limit := int64(manifests.MaxFindingsResultBytes)
+	if a.kind == "review" {
+		limit = manifests.MaxReviewResultBytes
 	}
+	body, reason := p.read(key, limit)
 	if reason != "" {
 		return reason
 	}
-	if !sealed {
-		a.raw = fields(body)
-	}
 	switch a.kind {
 	case "review":
-		var m manifests.ProviderAttempt
-		if sealed {
-			result, err := manifests.DecodeReviewResult(body)
-			if err != nil {
-				return p.reject(key, invalid)
-			}
-			a.review = &result
-			a.resultTaskARN = resultTask(result.Measurements, result.Capture)
-			m = result.Manifest
-			manifestBody, _ := json.Marshal(m)
-			a.raw = fields(manifestBody)
-		} else {
-			m, reason = decodeProviderAttempt(body, a.raw)
+		result, err := manifests.DecodeReviewResult(body)
+		if err != nil {
+			return p.reject(key, invalid)
 		}
-		if reason != "" {
-			return reason
-		}
+		a.review = &result
+		a.resultTaskARN = resultTask(result.Measurements, result.Capture)
+		m := result.Manifest
 		id, ok := manifests.ReviewAttemptID(a.rel, m.Provider, m.ReviewerKey())
 		if m.RunID != p.run || !ok || id != m.ProviderAttemptID ||
 			containsNUL(m.Model, m.Reasoning, m.ReviewIntensity, m.NativeSignal) {
@@ -151,25 +110,14 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 		}
 		a.provider = &m
 	case "normalize":
-		var m manifests.NormalizationAttempt
-		var captureAgent bool
-		if sealed {
-			result, err := manifests.ReadNormalizeResult(bytes.NewReader(body))
-			if err != nil {
-				return p.reject(key, invalid)
-			}
-			a.normalizeResult = &manifests.NormalizeResult{Findings: result.Findings, Capture: result.Capture}
-			a.resultTaskARN = resultTask(result.Measurements, result.Capture)
-			m = result.Manifest
-			manifestBody, _ := json.Marshal(m)
-			a.raw = fields(manifestBody)
-		} else {
-			m, captureAgent, reason = decodeNormalizationAttempt(body, a.raw)
+		result, err := manifests.ReadNormalizeResult(bytes.NewReader(body))
+		if err != nil {
+			return p.reject(key, invalid)
 		}
-		if reason != "" {
-			return reason
-		}
-		if m.RunID != p.run || !manifests.IsNormalizeCommit(a.rel, m.ReviewerKey(), m.ConsolidationAttemptID) ||
+		a.normalizeResult = &manifests.NormalizeResult{Findings: result.Findings, Capture: result.Capture}
+		a.resultTaskARN = resultTask(result.Measurements, result.Capture)
+		m := result.Manifest
+		if m.RunID != p.run || a.rel != manifests.NormalizeResultPath(m.ReviewerKey(), m.ConsolidationAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
 			return invalid
 		}
@@ -212,27 +160,16 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			a.executionARN, a.taskARN, a.workflowError = e.ExecutionARN, e.TaskARN, e.Error
 			a.sources = append(a.sources, a.launchKey)
 		}
-		a.normalization, a.captureAgent = &m, captureAgent
+		a.normalization = &m
 	case "consolidate":
-		var m manifests.ConsolidationAttempt
-		var aggregate *aggregateConsolidation
-		if sealed {
-			result, err := manifests.ReadConsolidateResult(bytes.NewReader(body), nil)
-			if err != nil {
-				return p.reject(key, invalid)
-			}
-			a.consolidateResult = &manifests.ConsolidateResult{Warnings: result.Warnings, Capture: result.Capture}
-			a.resultTaskARN = resultTask(result.Measurements, result.Capture)
-			m = result.Manifest
-			manifestBody, _ := json.Marshal(m)
-			a.raw = fields(manifestBody)
-		} else {
-			m, aggregate, reason = decodeConsolidationAttempt(body, a.raw)
+		result, err := manifests.ReadConsolidateResult(bytes.NewReader(body), nil)
+		if err != nil {
+			return p.reject(key, invalid)
 		}
-		if reason != "" {
-			return reason
-		}
-		if m.RunID != p.run || !manifests.IsConsolidateCommit(a.rel, m.ConsolidationAttemptID) ||
+		a.consolidateResult = &manifests.ConsolidateResult{Warnings: result.Warnings, Capture: result.Capture}
+		a.resultTaskARN = resultTask(result.Measurements, result.Capture)
+		m := result.Manifest
+		if m.RunID != p.run || a.rel != manifests.ConsolidateResultPath(m.ConsolidationAttemptID) ||
 			containsNUL(m.Model, m.Reasoning, m.NativeSignal) {
 			return invalid
 		}
@@ -249,13 +186,6 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 			}
 			if !found {
 				return mismatch
-			}
-			// Decoding the Prepare result already verified its embedded diff.
-			if p.manifestKey == p.key(stage.LegacyManifestPath) {
-				if _, reason = p.linked(p.key(in.Diff.Path), in.Diff.SizeBytes, in.Diff.SHA256, findings.DiffLimitBytes); reason != "" {
-					return reason
-				}
-				a.sources = append(a.sources, p.key(in.Diff.Path))
 			}
 			for _, item := range in.Providers {
 				provider, reason := p.providerLink(a, item.AttemptManifest, all)
@@ -279,11 +209,6 @@ func (p *projection) readAttempt(a *attempt, all map[string]*attempt) string {
 				}
 			}
 		}
-		if aggregate != nil {
-			if reason := p.verifyAggregateInput(a, aggregate); reason != "" {
-				return reason
-			}
-		}
 		a.consolidate = &m
 	}
 	return ""
@@ -299,43 +224,9 @@ func resultTask(measurements telemetry.Measurements, capture *reviewer.SealedEvi
 	return ""
 }
 
-func (p *projection) verifyAggregateInput(a *attempt, aggregate *aggregateConsolidation) string {
-	folder := strings.TrimSuffix(a.rel, "/manifest.json") + "/"
-	// Failure can precede the model-input write, even after the writer
-	// constructed its consumed-input descriptor.
-	if pin := aggregate.ModelInput; pin != nil {
-		key := p.key(folder + findings.ModelInputFileName)
-		if aggregate.Input != nil && (aggregate.Input.ModelInput.SHA256 != pin.SHA256 || aggregate.Input.ModelInput.SizeBytes != pin.SizeBytes) {
-			return p.reject(key, mismatch)
-		}
-		if _, reason := p.linked(key, pin.SizeBytes, pin.SHA256, findings.ModelInputLimitBytes); reason != "" {
-			return reason
-		}
-		a.sources = append(a.sources, key)
-	}
-	if pin := aggregate.DraftOutput; pin != nil {
-		key := p.key(folder + pin.Path)
-		// The writer stored the draft re-encoded, so it can exceed the raw
-		// model-output limit; it shares the model input's bound.
-		if _, reason := p.linked(key, pin.SizeBytes, pin.SHA256, findings.ModelInputLimitBytes); reason != "" {
-			return reason
-		}
-		a.sources = append(a.sources, key)
-	}
-	return ""
-}
-
-// inRoster requires an attempt's reviewer to be in the verified run
-// manifest's roster with this provider, whenever that manifest is available.
-// What model ran is recorded as stored; whether it matches the run's settings
-// is the Publish task's publish gate.
 func (p *projection) inRoster(reviewer, provider string) bool {
 	if p.manifestReason != "" {
 		return true
-	}
-	if p.manifestRoster != nil {
-		listed, ok := p.manifestRoster[reviewer]
-		return ok && listed == provider
 	}
 	_, err := cloudstage.RunSelection(p.manifest.Manifest, reviewer, provider)
 	return err == nil
@@ -380,7 +271,7 @@ func (p *projection) providerLink(a *attempt, ref manifests.LinkedObject, all ma
 }
 
 func nativeLink(m *manifests.ProviderAttempt, commitPath string, ref manifests.LinkedObject) bool {
-	return m.NativeOutput != nil && ref.Path == manifests.NativeSourcePath(commitPath, m.Provider, m.ProviderAttemptID) &&
+	return m.NativeOutput != nil && ref.Path == commitPath &&
 		ref.SizeBytes == m.NativeOutput.SizeBytes && ref.SHA256 == m.NativeOutput.SHA256
 }
 
@@ -421,26 +312,14 @@ func (a *attempt) matches(x *execution, l *launch) bool {
 }
 
 func reviewAttempt(all map[string]*attempt, work cloudstage.ProviderWork) *attempt {
-	if a := all[manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)]; a != nil {
-		return a
-	}
-	return all[manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)]
+	return all[manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)]
 }
 
 func launchAttempt(all map[string]*attempt, l *launch) *attempt {
 	if l.kind == "review" {
 		return reviewAttempt(all, l.work)
 	}
-	if current := all[l.folder+"/"+manifests.FindingsResultFile]; current != nil {
-		return current
-	}
-	switch l.kind {
-	case "normalize":
-		return all[manifests.NormalizationAttemptPath(l.work.ReviewerKey(), path.Base(l.folder))]
-	case "consolidate":
-		return all[manifests.ConsolidationAttemptPath(path.Base(l.folder))]
-	}
-	return nil
+	return all[l.folder+"/"+manifests.FindingsResultFile]
 }
 
 func (p *projection) callback(x *execution, l *launch, a *attempt, all map[string]*attempt) (bool, []string) {
@@ -499,19 +378,9 @@ func (p *projection) callback(x *execution, l *launch, a *attempt, all map[strin
 	return err == nil && digest == l.terminal.ResultSHA256, sources
 }
 
-// sameExecution reports whether a launch's execution agrees with the
-// generation's end record or, without one, its verified join. A stored join
-// that did not verify or agree leaves no execution a launch can agree with.
+// When an end record is present, launches must name its execution.
 func (x *execution) sameExecution(arn string) bool {
-	switch {
-	case len(x.ends) > 0:
-		return x.ends[0].record.ExecutionARN == arn
-	case x.legacy.joinBlocked:
-		return false
-	case x.legacy.arn != "":
-		return x.legacy.arn == arn
-	}
-	return true
+	return len(x.ends) == 0 || x.ends[0].record.ExecutionARN == arn
 }
 
 func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*launch, all map[string]*attempt) {
@@ -522,7 +391,7 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 		normalizeRel := manifests.NormalizeResultPath(work.ReviewerKey(), x.input.ConsolidationAttemptID)
 		if a := launchAttempt(all, &launch{kind: "normalize", slot: slot{folder: path.Dir(normalizeRel)}, work: work}); a != nil && a.reason == "" && a.taskARN != "" && endName(a.executionARN, p.run, g) {
 			if x.sameExecution(a.executionARN) && a.matches(x, &launch{work: work}) {
-				p.stop(x, a.taskARN, a.executionARN, a.launchKey)
+				p.stop(a.taskARN, a.executionARN, a.launchKey)
 			} else {
 				p.issue(a.launchKey, invalid)
 			}
@@ -530,7 +399,7 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 		if work.ReuseNative {
 			continue
 		}
-		rel := manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)
+		rel := manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)
 		a := reviewAttempt(all, work)
 		if a == nil || a.reason != "" || a.ordinal == nil || !endName(a.executionARN, p.run, g) {
 			continue
@@ -548,7 +417,7 @@ func (p *projection) addLaunchEvidence(g int64, x *execution, slots map[slot][]*
 		if a.taskARN != "" {
 			if taskBelongs(a.taskARN, a.executionARN) {
 				l.task = a.taskARN
-				p.stop(x, l.task, l.execution, a.launchKey)
+				p.stop(l.task, l.execution, a.launchKey)
 			} else {
 				p.issue(a.launchKey, invalid)
 			}
@@ -702,7 +571,7 @@ func (p *projection) attribute(x *execution, slots, filtered map[slot][]*launch,
 		a.sources = append(slices.Clone(a.sources), c.sources...)
 		if a.taskARN != "" && c.l.task == "" && c.l.taskReason != invalid && taskBelongs(a.taskARN, c.l.execution) {
 			c.l.task, c.l.taskReason, c.l.launchKey = a.taskARN, "", a.launchKey
-			p.stop(x, a.taskARN, c.l.execution, a.launchKey)
+			p.stop(a.taskARN, c.l.execution, a.launchKey)
 		}
 		bindings[c.l.slot] = attemptBinding{c.l, &a}
 		used[rel] = true
@@ -742,7 +611,7 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 		if len(group) > 1 && binding.launch == nil {
 			p.ambiguousStep(r, group)
 			if task, ok := r.values["task_arn"].(string); ok {
-				p.projectStop(r, g, l, p.stop(x, task, l.execution, firstEnd(l.endKeys)), false)
+				p.projectStop(r, g, l, p.stop(task, l.execution, firstEnd(l.endKeys)), false)
 			}
 			p.add("steps", r)
 			continue
@@ -760,7 +629,7 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 				r.set("workflow_error", a.workflowError)
 			}
 		} else if l.kind == "review" || l.kind == "normalize" || l.kind == "consolidate" {
-			rel := id.folder + "/manifest.json"
+			rel := id.folder + "/" + manifests.ReviewResultFile
 			if l.kind != "review" {
 				rel = id.folder + "/" + manifests.FindingsResultFile
 			}
@@ -787,7 +656,7 @@ func (p *projection) projectSteps(g int64, x *execution, slots map[slot][]*launc
 			}
 		}
 		if l.task != "" {
-			p.projectStop(r, g, l, p.stop(x, l.task, l.execution, firstText(l.launchKey, firstEnd(l.endKeys))), true)
+			p.projectStop(r, g, l, p.stop(l.task, l.execution, firstText(l.launchKey, firstEnd(l.endKeys))), true)
 		} else if l.taskReason == missing {
 			r.mark(missing, "task_definition_arn stop_code stop_reason container_reason")
 			if _, known := r.values["container_exit_code"]; !known {

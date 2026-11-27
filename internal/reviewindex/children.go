@@ -8,13 +8,12 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func (p *projection) projectAttempt(r *row, g int64, id slot, a *attempt, all map[string]*attempt) {
@@ -48,25 +47,13 @@ func (p *projection) projectAttempt(r *row, g int64, id slot, a *attempt, all ma
 	fact(r, "native_exit_code", nativeExit, "")
 	fact(r, "container_exit_code", containerExit, "")
 	sources := rowKeys(r)
-	var measured *int64
-	if present(a.raw, "elapsed_ms") {
-		measured = &elapsed
-	}
-	p.timing(g, &id, spanKey("manifest", id), "manifest", timestamp(start), timestamp(end), measured, "", "", p.key(a.rel), sources...)
+	p.timing(g, &id, spanKey("manifest", id), "manifest", timestamp(start), timestamp(end), &elapsed, "", "", p.key(a.rel), sources...)
 	if a.normalization != nil && a.normalization.NormalizationOutput != nil {
 		p.findings(r, g, id, a, all)
 	}
 	if a.consolidate != nil {
 		p.warnings(r, g, id, a, all)
-		// Only an attempt that produced output, kept or discarded, had
-		// findings to record.
-		switch a.consolidate.SchemaVersion {
-		case consolidateV5, consolidateV6:
-			if a.consolidate.ConsolidatedOutput == nil && a.consolidate.DiscardedConsolidatedOutput == nil {
-				break
-			}
-			p.issues = append(p.issues, Issue{RunID: p.run, Key: p.key(a.rel), Reason: layout, Detail: "findings were not recorded"})
-		}
+
 	}
 	p.capture(r, g, id, a)
 }
@@ -90,26 +77,11 @@ func (a *attempt) sealedCapture() *reviewer.SealedEvidence {
 
 func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 	ref, provider, operation := evidenceFor(a)
-	if a.consolidate != nil && a.consolidateResult == nil {
-		ref = p.historicalConsolidateCapture(a)
-	}
-	// This layout records the agent only in the capture index, so the agent
-	// carries the capture's reason on every path.
-	agentReason := func(reason string) {
-		if a.captureAgent {
-			r.mark(reason, "agent")
-		}
-	}
-	agentReason(layout)
+	capture := a.sealedCapture()
 	if ref == nil {
-		if a.provider != nil && a.provider.RecordedBy == "" && (provider == reviewer.Codex || provider == reviewer.Muse) && r.values["fixture"] != true {
-			p.issue(p.key(a.rel), layout)
-		}
 		return
 	}
-	if present(fields(a.raw["execution_evidence"]), "complete") {
-		r.set("capture_complete", ref.Complete)
-	}
+	r.set("capture_complete", ref.Complete)
 	var gaps []reviewer.EvidenceGap
 	// Each recorded gap is a coverage issue with the producer's reason, named
 	// against the verified index when it is used and the manifest otherwise.
@@ -129,87 +101,48 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 		r.set("capture_gaps", gaps)
 	}
 	key := p.key(ref.Path)
-	var body []byte
 	var partsReason string
 	var lastRecord int
-	if capture := a.sealedCapture(); capture != nil {
-		body, _ = json.Marshal(capture.Metadata)
-		for _, part := range capture.Parts {
-			partKey := p.key(path.Dir(a.rel) + "/output/" + agentoutput.PartName(part.Sequence))
-			decoded, reason := p.checkLinkedSealedPart(partKey, part, capture.Identity)
-			if reason == "" {
-				if partsReason == "" && decoded.Records[0].Sequence != lastRecord+1 {
-					reason = p.reject(partKey, invalid)
-				} else {
-					lastRecord = decoded.Records[len(decoded.Records)-1].Sequence
-				}
-			}
-			if reason != "" {
-				partsReason = firstText(partsReason, reason)
-			} else {
-				p.sourceFor(r, partKey)
-			}
-		}
-		if final := capture.FinalPart; partsReason == "" && capture.Metadata.Complete && len(final) != 0 {
-			decoded, _, err := agentoutput.DecodeSealedPart(final)
-			if err != nil || len(decoded.Records) > 0 && decoded.Records[0].Sequence != lastRecord+1 {
-				partsReason = invalid
-				p.issue(key, invalid)
-			}
-		}
-	} else {
-		if !strings.HasSuffix(ref.Path, "/index.json") {
-			// The manifest's gap remains a recorded fact for an unindexed capture.
-			p.issue(key, layout)
-			return
-		}
-		if ref.SHA256 == "" || ref.SizeBytes < 1 {
-			_, reason := p.read(key, 8<<20)
-			reason = firstText(reason, layout)
-			p.issue(key, reason)
-			agentReason(reason)
-			return
-		}
-		var reason string
-		body, reason = p.linkedRecord(key, ref.SizeBytes, ref.SHA256, 8<<20)
+	if capture == nil {
+		return
+	}
+	body, _ := json.Marshal(capture.Metadata)
+	for _, part := range capture.Parts {
+		partKey := p.key(path.Dir(a.rel) + "/output/" + agentoutput.PartName(part.Sequence))
+		decoded, reason := p.checkLinkedSealedPart(partKey, part, capture.Identity)
 		if reason == "" {
-			reason = version(body, "version", "execution-evidence.v1")
-			if reason != "" {
-				p.issue(key, reason)
+			if partsReason == "" && decoded.Records[0].Sequence != lastRecord+1 {
+				reason = p.reject(partKey, invalid)
+			} else {
+				lastRecord = decoded.Records[len(decoded.Records)-1].Sequence
 			}
 		}
 		if reason != "" {
-			r.mark(reason, "native_version")
-			agentReason(reason)
-			for _, column := range []string{"capture_complete", "capture_gaps", "requested_model", "reasoning", "review_intensity"} {
-				if _, known := r.values[column]; !known {
-					r.mark(reason, column)
-				}
-			}
-			return
+			partsReason = firstText(partsReason, reason)
+		} else {
+			p.sourceFor(r, partKey)
+		}
+	}
+	if final := capture.FinalPart; partsReason == "" && capture.Metadata.Complete && len(final) != 0 {
+		decoded, _, err := agentoutput.DecodeSealedPart(final)
+		if err != nil || len(decoded.Records) > 0 && decoded.Records[0].Sequence != lastRecord+1 {
+			partsReason = invalid
+			p.issue(key, invalid)
 		}
 	}
 	c, err := reviewer.DecodeEvidenceIndex(body)
-	wire := fields(body)
-	providerMatches := c.Provider == provider
-	if a.captureAgent {
-		providerMatches = reviewsettings.Known(c.Provider)
-	}
-	if err != nil || !providerMatches || c.Operation != operation || !present(wire, "complete") ||
+	if err != nil || c.Provider != provider || c.Operation != operation ||
 		containsNUL(c.Model, c.Reasoning, c.ReviewIntensity, c.NativeVersion, c.Gap) ||
 		conflictingText(r, "requested_model", c.Model) || conflictingText(r, "reasoning", c.Reasoning) ||
 		conflictingText(r, "review_intensity", c.ReviewIntensity) {
 		p.issue(key, invalid)
 		r.mark(invalid, "native_version")
-		agentReason(invalid)
 		return
 	}
 	gapKey = key
-	contradicted := false
 	if value, known := r.values["capture_complete"]; known && value != c.Complete {
 		p.issue(key, invalid)
 		r.mark(invalid, "capture_complete")
-		contradicted = true
 	} else {
 		r.set("capture_complete", c.Complete)
 	}
@@ -234,14 +167,8 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 		r.mark(invalid, "capture_complete capture_gaps")
 	} else if len(gaps) > 0 {
 		r.set("capture_gaps", gaps)
-	} else if c.Complete || present(wire, "gaps") {
+	} else if c.Complete {
 		r.set("capture_gaps", []reviewer.EvidenceGap{})
-	}
-	// An index that contradicts its manifest cannot name the agent either.
-	if a.captureAgent && contradicted {
-		agentReason(invalid)
-	} else if a.captureAgent {
-		r.set("agent", c.Provider)
 	}
 	r.text("native_version", c.NativeVersion)
 	r.text("requested_model", c.Model)
@@ -252,43 +179,8 @@ func (p *projection) capture(r *row, g int64, id slot, a *attempt) {
 		p.timing(g, &id, spanKey("native", id), "native", c.NativeStarted, c.NativeFinished, c.NativeElapsedMS, "", "", key, rowKeys(r)...)
 	}
 	if operation == "review" && (provider == reviewer.Codex || provider == reviewer.Muse) {
-		p.usage(r, g, id, key, provider, c, wire)
+		p.usage(r, g, id, key, provider, c)
 	}
-}
-
-// Consolidate historically recorded capture in the ordered call log.
-func (p *projection) historicalConsolidateCapture(a *attempt) *reviewer.EvidenceReference {
-	m := a.consolidate
-	if m.SchemaVersion != manifests.ConsolidationAttemptSchema || m.CallLog == nil {
-		return nil
-	}
-	key := p.key(manifests.ConsolidationCallLogPath(m.ConsolidationAttemptID))
-	body, reason := p.linkedRecord(key, m.CallLog.SizeBytes, m.CallLog.SHA256, findings.CallLogLimitBytes)
-	if reason != "" {
-		return nil
-	}
-	var calls []findings.CallRecord
-	if err := json.Unmarshal(body, &calls); err != nil {
-		p.issue(key, invalid)
-		return nil
-	}
-	if len(calls) == 0 || calls[len(calls)-1].ExecutionEvidence == nil {
-		return nil
-	}
-	last := calls[len(calls)-1]
-	ref := *last.ExecutionEvidence
-	ref.Path = strings.TrimPrefix(ref.Path, p.prefix)
-	prefix := path.Dir(a.rel) + "/evidence/"
-	if last.Operation != string(findings.OpConsolidate) || !strings.HasPrefix(ref.Path, prefix) ||
-		artifacts.ValidRelativePath(strings.TrimSuffix(ref.Path, "/")) != nil {
-		p.issue(key, invalid)
-		return nil
-	}
-	if !strings.HasSuffix(ref.Path, "/index.json") {
-		p.issue(p.key(ref.Path), layout)
-		return nil
-	}
-	return &ref
 }
 
 func appendGap(gaps []reviewer.EvidenceGap, gap reviewer.EvidenceGap) []reviewer.EvidenceGap {
@@ -305,15 +197,9 @@ func conflictingText(r *row, column, value string) bool {
 	return ok && value != "" && known != value
 }
 
-func counters(raw json.RawMessage, value *reviewer.CodexTokenUsage) bool {
+func counters(value *reviewer.CodexTokenUsage) bool {
 	if value == nil {
 		return true
-	}
-	wire := fields(raw)
-	for _, name := range []string{"input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"} {
-		if !present(wire, name) {
-			return false
-		}
 	}
 	return min(value.InputTokens, value.CachedInputTokens, value.CacheWriteInputTokens,
 		value.OutputTokens, value.ReasoningOutputTokens, value.TotalTokens) >= 0
@@ -326,17 +212,17 @@ func newChild(p *projection, g int64, id slot, step *row, keys map[string]any) *
 	return r
 }
 
-func (p *projection) usage(step *row, g int64, id slot, key, provider string, c reviewer.EvidenceIndex, wire map[string]json.RawMessage) {
-	var modelField, status string
+func (p *projection) usage(step *row, g int64, id slot, key, provider string, c reviewer.EvidenceIndex) {
+	var status string
 	var reasons []string
 	var count int
 	var observed, total *reviewer.CodexTokenUsage
 	if provider == reviewer.Codex && c.CodexReviewUsage != nil && c.MuseReviewUsage == nil {
 		u := c.CodexReviewUsage
-		modelField, status, reasons, count, observed, total = "codex_review_usage", u.Status, u.Reasons, u.RequestCount, u.Observed, u.Total
+		status, reasons, count, observed, total = u.Status, u.Reasons, u.RequestCount, u.Observed, u.Total
 	} else if provider == reviewer.Muse && c.MuseReviewUsage != nil && c.CodexReviewUsage == nil {
 		u := c.MuseReviewUsage
-		modelField, status, reasons, count, observed, total = "muse_review_usage", u.Status, u.Reasons, u.RequestCount, u.Observed, u.Total
+		status, reasons, count, observed, total = u.Status, u.Reasons, u.RequestCount, u.Observed, u.Total
 	} else {
 		reason := layout
 		if c.CodexReviewUsage != nil || c.MuseReviewUsage != nil {
@@ -345,14 +231,13 @@ func (p *projection) usage(step *row, g int64, id slot, key, provider string, c 
 		p.issue(key, reason)
 		return
 	}
-	doc := fields(wire[modelField])
 	switch status {
 	case "complete", "partial", "invalid", "unavailable":
 	default:
 		p.issue(key, invalid)
 		return
 	}
-	if count < 0 || !counters(doc["observed"], observed) || !counters(doc["total"], total) ||
+	if count < 0 || !counters(observed) || !counters(total) ||
 		(status == "complete") != (total != nil) || total != nil && observed == nil {
 		p.issue(key, invalid)
 		return
@@ -366,15 +251,10 @@ func (p *projection) usage(step *row, g int64, id slot, key, provider string, c 
 	}
 	var modelRows []*row
 	if provider == reviewer.Muse {
-		var items []map[string]json.RawMessage
-		if json.Unmarshal(doc["models"], &items) != nil && present(doc, "models") {
-			p.issue(key, invalid)
-			return
-		}
 		seen := map[string]bool{}
-		for i, m := range c.MuseReviewUsage.Models {
+		for _, m := range c.MuseReviewUsage.Models {
 			if m.Model == "" || containsNUL(m.Model) || seen[m.Model] || m.RequestCount < 0 ||
-				!present(items[i], "request_count") || !counters(items[i]["observed"], &m.Observed) {
+				!counters(&m.Observed) {
 				p.issue(key, invalid)
 				return
 			}
@@ -391,9 +271,7 @@ func (p *projection) usage(step *row, g int64, id slot, key, provider string, c 
 		reason = reasons[0]
 	}
 	r.mark(reason, "request_count observed total")
-	if present(doc, "request_count") {
-		r.set("request_count", count)
-	}
+	r.set("request_count", count)
 	fact(r, "observed", observed, "")
 	fact(r, "total", total, "")
 	p.add("token_use", r)
@@ -413,51 +291,23 @@ func containsNUL(values ...string) bool {
 
 func (p *projection) findingDocument(a *attempt, all map[string]*attempt) (findings.FindingDocument, []string, bool) {
 	m := a.normalization
-	folder := strings.TrimSuffix(a.rel, "/manifest.json")
-	in := m.Input.Source
-	key := p.key(in.Path)
-	var native []byte
-	var reason string
+	key := p.key(m.Input.Source.Path)
 	provider := all[m.Input.ProviderAttempt.Path]
-	if provider.review != nil {
-		native = provider.review.NativeOutput
-	} else {
-		native, reason = p.linked(key, in.SizeBytes, in.SHA256, findings.NativeBodyLimitBytes)
-		if reason != "" {
-			return findings.FindingDocument{}, nil, false
-		}
-	}
-	inst := m.Instruction
-	instructionKey, outputKey := p.key(a.rel), p.key(a.rel)
-	var body []byte
-	if a.normalizeResult != nil {
-		body = a.normalizeResult.Findings
-	} else {
-		instructionKey = p.key(folder + "/" + inst.Path)
-		if _, reason = p.linked(instructionKey, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes); reason != "" {
-			return findings.FindingDocument{}, nil, false
-		}
-		out := m.NormalizationOutput
-		outputKey = p.key(folder + "/" + out.Path)
-		body, reason = p.linkedRecord(outputKey, out.SizeBytes, out.SHA256, findings.OutputLimitBytes)
-	}
-	if reason == "" {
-		reason = version(body, "version", normalizationDocumentVersion(inst.Version))
-		if reason != "" {
-			p.issue(outputKey, reason)
-		}
-	}
-	if reason != "" {
+	native := provider.review.NativeOutput
+	outputKey := p.key(a.rel)
+	body := a.normalizeResult.Findings
+	if reason := version(body, "version", findings.NormalizationSchemaVersion); reason != "" {
+		p.issue(outputKey, reason)
 		return findings.FindingDocument{}, nil, false
 	}
 	matched := provider.provider
 	source := findings.ProviderSource{Body: native, Provider: matched.Provider, ReviewerID: matched.ReviewerID, Model: matched.Model, Attempt: matched.ProviderAttemptID}
-	doc, err := validateFindingDocument(source, body, inst.Version)
+	doc, err := findings.ValidateNormalizationDocumentForInstruction(source, body, m.Instruction.Version)
 	if err != nil {
 		p.issue(outputKey, invalid)
 		return findings.FindingDocument{}, nil, false
 	}
-	return doc, []string{key, instructionKey, outputKey}, true
+	return doc, []string{key, outputKey}, true
 }
 
 func (p *projection) findings(step *row, g int64, id slot, a *attempt, all map[string]*attempt) {
@@ -481,24 +331,12 @@ func (p *projection) findings(step *row, g int64, id slot, a *attempt, all map[s
 
 func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[string]*attempt) {
 	m := a.consolidate
-	key := p.key(manifests.ConsolidationWarningsPath(m.ConsolidationAttemptID))
 	if m.Warnings == nil {
 		return
 	}
-	var raw []byte
-	var reason string
-	if a.consolidateResult != nil {
-		key, raw = p.key(a.rel), a.consolidateResult.Warnings
-	} else {
-		raw, reason = p.linkedRecord(key, m.Warnings.SizeBytes, m.Warnings.SHA256, manifests.MaxWarningsBytes)
-	}
-	if reason == "" {
-		reason = version(raw, "schema_version", manifests.FidelityWarningsSchema)
-		if reason != "" {
-			p.issue(key, reason)
-		}
-	}
-	if reason != "" {
+	key, raw := p.key(a.rel), a.consolidateResult.Warnings
+	if reason := version(raw, "schema_version", manifests.FidelityWarningsSchema); reason != "" {
+		p.issue(key, reason)
 		return
 	}
 	w, err := manifests.DecodeFidelityWarnings(raw)
@@ -508,14 +346,6 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 	}
 	foundBy := map[string]string{}
 	var sources []string
-	// A historical consolidation attempt's warnings follow its pinned instruction.
-	if inst := oldConsolidateInstruction(m); inst != nil && a.consolidateResult == nil {
-		instructionKey := p.key(strings.TrimSuffix(a.rel, "manifest.json") + inst.Path)
-		if _, reason := p.linked(instructionKey, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes); reason != "" {
-			return
-		}
-		sources = append(sources, instructionKey)
-	}
 	if len(w.Warnings) > 0 {
 		for _, item := range m.Input.Providers {
 			if item.Normalization == nil {
@@ -537,13 +367,6 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 			}
 		}
 	}
-	var leaves struct {
-		Warnings []map[string]json.RawMessage `json:"warnings"`
-	}
-	if json.Unmarshal(raw, &leaves) != nil {
-		p.issue(key, invalid)
-		return
-	}
 	normalizations := map[string]manifests.ConsolidationProviderInput{}
 	for _, item := range m.Input.Providers {
 		if item.Normalization != nil {
@@ -556,43 +379,9 @@ func (p *projection) warnings(step *row, g int64, id slot, a *attempt, all map[s
 			continue
 		}
 		r := newChild(p, g, id, step, map[string]any{"warning_ordinal": i, "finding_id": item.FindingID, "group_representative": item.GroupRepresentative})
-		r.mark(layout, "selected")
-		if present(leaves.Warnings[i], "selected") {
-			r.set("selected", item.Selected)
-		}
+		r.set("selected", item.Selected)
 		p.sourceFor(r, key)
 		p.sourceFor(r, sources...)
 		p.add("warnings", r)
-	}
-}
-
-// These exact links contribute to the source set even without a proved slot.
-// Reading their bytes does not attribute a fact to a step.
-func (p *projection) probeAttemptFiles(a *attempt) {
-	probe := func(rel string, size int64, sum string, limit int64) {
-		key := p.key(rel)
-		if _, read := p.objects[key]; !read {
-			_, _ = p.linked(key, size, sum, limit)
-		}
-	}
-	folder := strings.TrimSuffix(a.rel, "/manifest.json") + "/"
-	if a.review == nil && a.provider != nil && a.provider.NativeOutput != nil {
-		file := a.provider.NativeOutput
-		probe(folder+file.Path, file.SizeBytes, file.SHA256, findings.NativeBodyLimitBytes)
-	}
-	if a.normalization != nil && a.normalization.NormalizationOutput != nil && a.normalizeResult == nil {
-		out, inst := a.normalization.NormalizationOutput, a.normalization.Instruction
-		probe(folder+out.Path, out.SizeBytes, out.SHA256, findings.OutputLimitBytes)
-		probe(folder+inst.Path, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes)
-	}
-	if a.consolidate != nil && a.consolidate.Warnings != nil && a.consolidateResult == nil {
-		file := a.consolidate.Warnings
-		probe(folder+file.Path, file.SizeBytes, file.SHA256, manifests.MaxWarningsBytes)
-		if inst := oldConsolidateInstruction(a.consolidate); inst != nil {
-			probe(folder+inst.Path, inst.SizeBytes, inst.SHA256, findings.CallLogLimitBytes)
-		}
-	}
-	if e, _, _ := evidenceFor(a); e != nil && strings.HasSuffix(e.Path, "/index.json") && e.SizeBytes > 0 {
-		probe(e.Path, e.SizeBytes, e.SHA256, 8<<20)
 	}
 }

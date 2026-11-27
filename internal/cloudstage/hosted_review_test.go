@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"io"
 	"os"
 	"os/exec"
@@ -88,13 +89,10 @@ func hostedSnapshotFor(t *testing.T, provider, attempt string) *memStore {
 		t.Fatal(err)
 	}
 	store := &memStore{objects: map[string][]byte{}}
-	put(store, "runs/abcdefghijklmnop/run-manifest.json", raw)
-	for _, name := range []string{"checkout.tar.gz", "diff.patch"} {
-		body, err := os.ReadFile(filepath.Join(work, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		put(store, "runs/abcdefghijklmnop/"+name, body)
+	size, sum := artifacts.HashBytes(raw)
+	result = prepare.Result{Manifest: manifest, ManifestBytes: raw, ManifestSize: size, ManifestSHA256: sum}
+	if err := stage.UploadRun(t.Context(), store, "mar-dev-bucket", result, work); err != nil {
+		t.Fatal(err)
 	}
 	return store
 }
@@ -270,7 +268,7 @@ func TestHostedReviewSealsOnlyFullPartsBesideResult(t *testing.T) {
 func reviewObjectKeys(store *memStore) []string {
 	var keys []string
 	for k := range store.objects {
-		if strings.HasPrefix(k, "runs/abcdefghijklmnop/review/") || strings.HasPrefix(k, "runs/abcdefghijklmnop/providers/") {
+		if strings.HasPrefix(k, "runs/abcdefghijklmnop/review/") {
 			keys = append(keys, k)
 		}
 	}

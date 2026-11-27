@@ -189,7 +189,7 @@ func TestConnectionUpdatePreservesEveryOtherParameter(t *testing.T) {
 }
 
 func TestRolledBackOwnedStackCanResume(t *testing.T) {
-	f := &fakeCloudFormation{stack: types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusUpdateRollbackComplete, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}}, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(strings.Repeat("a", 64))}}}}
+	f := &fakeCloudFormation{stack: types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusUpdateRollbackComplete, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}}, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}}}
 	if _, err := loadOwnedStack(context.Background(), f, strings.Repeat("a", 64)); err != nil {
 		t.Fatalf("rollback blocked retry: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	// The owner chose a different App name on GitHub. Connection must use
 	// the returned identity rather than requiring the suggested name.
-	req := Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
@@ -340,9 +340,9 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(strings.Repeat("a", 64))}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String(req.ManagementURL)}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String(req.WebhookURL)}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
+	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String(req.ManagementURL)}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String(req.WebhookURL)}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
 	cfn := &fakeCloudFormation{stack: stack}
-	err = Connect(context.Background(), ConnectOptions{Owner: req.Owner, OwnerID: req.OwnerID, OwnerType: req.OwnerType, Admin: req.Admin, AdminID: req.AdminID, BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: cfn, HTTP: server.Client(), GitHubAPI: server.URL})
+	err = Connect(context.Background(), ConnectOptions{LifecycleURL: req.LifecycleURL, Owner: req.Owner, OwnerID: req.OwnerID, OwnerType: req.OwnerType, Admin: req.Admin, AdminID: req.AdminID, BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: cfn, HTTP: server.Client(), GitHubAPI: server.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +369,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 		t.Fatal(err)
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
-	req := Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle test", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle test", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
@@ -386,8 +386,8 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 		}
 	}))
 	defer server.Close()
-	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(strings.Repeat("a", 64))}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String(req.ManagementURL)}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String(req.WebhookURL)}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
-	err = Connect(context.Background(), ConnectOptions{Owner: req.Owner, OwnerID: req.OwnerID, OwnerType: req.OwnerType, Admin: req.Admin, AdminID: req.AdminID, BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}, HTTP: server.Client(), GitHubAPI: server.URL})
+	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String(req.ManagementURL)}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String(req.WebhookURL)}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
+	err = Connect(context.Background(), ConnectOptions{LifecycleURL: req.LifecycleURL, Owner: req.Owner, OwnerID: req.OwnerID, OwnerType: req.OwnerType, Admin: req.Admin, AdminID: req.AdminID, BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}, HTTP: server.Client(), GitHubAPI: server.URL})
 	if err == nil {
 		t.Fatal("verification failure accepted")
 	}
@@ -401,8 +401,8 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 func TestConnectValidatesAdminBeforeCreatingAttempt(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	params := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
-	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(strings.Repeat("a", 64))}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://management.example")}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String("https://webhook.example/")}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
-	err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "misspelled", BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}})
+	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://management.example")}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String("https://webhook.example/")}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
+	err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "misspelled", BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}})
 	if typed := wantReason(t, err, "admin_invalid"); !strings.Contains(typed.Message, "approved numeric GitHub administrator") {
 		t.Fatal("missing approved administrator identity accepted")
 	}
@@ -423,7 +423,8 @@ func TestConnectSuggestsReadableAppNamesWithinGitHubLimit(t *testing.T) {
 			stop := errors.New("test captured the GitHub setup request")
 			var offered *Request
 			err := Connect(context.Background(), ConnectOptions{
-				Owner: test.owner, OwnerType: "Organization", OwnerID: 1,
+				LifecycleURL: "https://lifecycle.example",
+				Owner:        test.owner, OwnerType: "Organization", OwnerID: 1,
 				Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64),
 				OnRequest: func(req Request) error { offered = &req; return stop },
 			}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack("0", "0")}})
@@ -457,7 +458,7 @@ func wantReason(t *testing.T, err error, reason string) *Error {
 }
 
 func connectionStack(appID, installationID string) types.Stack {
-	return types.Stack{StackName: aws.String("MultiAgentReviewer"), StackId: aws.String("stack-id"), StackStatus: types.StackStatusUpdateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(strings.Repeat("a", 64))}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://management.example")}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String("https://webhook.example/")}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String(appID)}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String(installationID)}}}
+	return types.Stack{StackName: aws.String("MultiAgentReviewer"), StackId: aws.String("stack-id"), StackStatus: types.StackStatusUpdateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://management.example")}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String("https://webhook.example/")}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String(appID)}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String(installationID)}}}
 }
 
 func TestUpdateConnectionFailureStatesAreNotSuccess(t *testing.T) {
@@ -523,7 +524,7 @@ func TestConnectCredentialReadFailuresAreRetryableNotRecovery(t *testing.T) {
 				installationID = "456"
 			}
 			params := &connectSSM{values: map[string]string{}, failGet: map[string]string{PrivateKeyParameter: test.code}}
-			err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, installationID)}})
+			err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, installationID)}})
 			typed := wantReason(t, err, test.reason)
 			if !strings.Contains(typed.Message, test.code) || !strings.Contains(typed.Message, "resume the saved browser setup") || strings.Contains(typed.Message, "recovery") || strings.Contains(typed.Message, "inconsistent") {
 				t.Fatalf("read failure misreported: %q", typed.Message)
@@ -580,7 +581,7 @@ func newConnectEnv(t *testing.T, state string, expiresIn time.Duration) *connect
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	e := &connectEnv{now: time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC), state: state}
-	e.req = Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle " + state[:6], ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: e.now.Add(expiresIn)}
+	e.req = Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle " + state[:6], LifecycleURL: "https://lifecycle.example", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: e.now.Add(expiresIn)}
 	e.result = Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(e.req)
 	e.params = &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
@@ -635,7 +636,7 @@ func (e *connectEnv) storeResult(t *testing.T) {
 }
 
 func (e *connectEnv) connect(ctx context.Context, now time.Time, admin string) error {
-	return Connect(ctx, ConnectOptions{Owner: e.req.Owner, OwnerID: e.req.OwnerID, OwnerType: e.req.OwnerType, Admin: admin, AdminID: e.req.AdminID, BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: e.params, CFN: e.cfn, HTTP: e.server.Client(), GitHubAPI: e.server.URL})
+	return Connect(ctx, ConnectOptions{LifecycleURL: e.req.LifecycleURL, Owner: e.req.Owner, OwnerID: e.req.OwnerID, OwnerType: e.req.OwnerType, Admin: admin, AdminID: e.req.AdminID, BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: e.params, CFN: e.cfn, HTTP: e.server.Client(), GitHubAPI: e.server.URL})
 }
 
 func (e *connectEnv) requestPuts() []string {
@@ -1116,21 +1117,21 @@ func TestConnectConnectionStateRefusalsNameTheExactRecovery(t *testing.T) {
 		want                                []string
 	}{
 		{name: "one stack identifier", appID: "123", installationID: "0", reason: "connection_partial", values: map[string]string{},
-			want: []string{"sets only GitHubAppId", "Preserve the connected App", AppParameterPrefix, management.ConfigParameter, "GitHub connection recovery"}},
+			want: []string{"sets only GitHubAppId", "Preserve the connected App", AppParameterPrefix, management.ConfigParameter}},
 		{name: "connected without webhook secret", appID: "123", installationID: "456", reason: "connection_inconsistent", values: map[string]string{PrivateKeyParameter: "stored-key", management.ConfigParameter: "{}"},
-			want: []string{"missing " + WebhookSecretParameter + ";", "set a new webhook secret in the App's GitHub settings", "GitHub connection recovery"}},
+			want: []string{"missing " + WebhookSecretParameter + ";", "set a new webhook secret in the App's GitHub settings"}},
 		{name: "connected without management sign-in", appID: "123", installationID: "456", reason: "connection_inconsistent", values: map[string]string{PrivateKeyParameter: "stored-key", WebhookSecretParameter: "stored-secret"},
 			want: []string{"missing " + management.ConfigParameter + ";", "have the AWS operator repair"}},
 		{name: "connected with an unusable private key", appID: "123", installationID: "456", reason: "connection_inconsistent", values: canonicalValues(map[string]string{}, "not a private key"),
-			want: []string{PrivateKeyParameter + " is unusable", "generate a private key in the App's GitHub settings and store it as SecureString " + PrivateKeyParameter, "GitHub connection recovery"}},
+			want: []string{PrivateKeyParameter + " is unusable", "generate a private key in the App's GitHub settings and store it as SecureString " + PrivateKeyParameter}},
 		{name: "unconnected with only management sign-in", appID: "0", installationID: "0", reason: "credentials_without_attempt", values: map[string]string{management.ConfigParameter: "{}"},
 			want: []string{"management OAuth alone", "Preserve it and inspect browser setup diagnostics"}},
 		{name: "unconnected with App credentials", appID: "0", installationID: "0", reason: "credentials_without_attempt", values: map[string]string{PrivateKeyParameter: "stored-key"},
-			want: []string{"GitHub credentials (" + PrivateKeyParameter + ")", "Preserve the App, stored credentials and stack", "GitHub connection recovery"}},
+			want: []string{"GitHub credentials (" + PrivateKeyParameter + ")", "Preserve the App, stored credentials and stack"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			params := &connectSSM{values: test.values}
-			err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, test.installationID)}})
+			err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, test.installationID)}})
 			typed := wantReason(t, err, test.reason)
 			for _, want := range test.want {
 				if !strings.Contains(typed.Message, want) {
@@ -1289,7 +1290,7 @@ func TestConnectUsesAttemptAdministratorIDWithoutResolvingHandleAgain(t *testing
 
 func TestConnectRequiresNumericOwnerBeforeCreatingAttempt(t *testing.T) {
 	params := &connectSSM{values: map[string]string{}}
-	err := Connect(context.Background(), ConnectOptions{Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack("0", "0")}})
+	err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack("0", "0")}})
 	wantReason(t, err, "owner_invalid")
 	for name := range params.values {
 		if strings.HasPrefix(name, Prefix) {
@@ -1304,7 +1305,7 @@ func TestConnectRequiresApprovedIdentitiesWhenResuming(t *testing.T) {
 			e := newConnectEnv(t, strings.Repeat("i", 43), time.Hour)
 			e.storeResult(t)
 			e.installed = true
-			opts := ConnectOptions{Owner: e.req.Owner, OwnerID: e.req.OwnerID, OwnerType: e.req.OwnerType, Admin: e.req.Admin, AdminID: e.req.AdminID, BundleID: strings.Repeat("a", 64)}
+			opts := ConnectOptions{LifecycleURL: e.req.LifecycleURL, Owner: e.req.Owner, OwnerID: e.req.OwnerID, OwnerType: e.req.OwnerType, Admin: e.req.Admin, AdminID: e.req.AdminID, BundleID: strings.Repeat("a", 64)}
 			if missing == "owner" {
 				opts.OwnerID = 0
 			} else {
@@ -1347,12 +1348,11 @@ func TestConnectInstallationUsesImmutableOwnerID(t *testing.T) {
 	}
 }
 
-func TestConnectRejectsInvalidReleaseParameterDespiteValidLegacyTag(t *testing.T) {
+func TestConnectRejectsInvalidReleaseParameter(t *testing.T) {
 	for _, defect := range []string{"missing", "malformed", "duplicate", "conflicting", "wrong"} {
 		t.Run(defect, func(t *testing.T) {
 			e := newConnectEnv(t, strings.Repeat("e", 43), time.Hour)
-			// The historical tag matches the requested release and must not rescue any
-			// invalid native parameter during bootstrap onboarding.
+
 			e.cfn.stack.Outputs = append(e.cfn.stack.Outputs, types.Output{OutputKey: aws.String("InstallPhase"), OutputValue: aws.String("bootstrap")})
 			switch defect {
 			case "missing":
@@ -1379,7 +1379,6 @@ func TestConnectBootstrapAndCompletedRetryUseSameReleaseIdentity(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("e", 43), time.Hour)
 	e.storeResult(t)
 	e.installed = true
-	e.cfn.stack.Tags[1].Value = aws.String(strings.Repeat("c", 64))
 	e.cfn.stack.Outputs = append(e.cfn.stack.Outputs, types.Output{OutputKey: aws.String("InstallPhase"), OutputValue: aws.String("bootstrap")})
 	if err := e.connect(context.Background(), e.now, e.req.Admin); err != nil {
 		t.Fatalf("bootstrap connection: %v", err)

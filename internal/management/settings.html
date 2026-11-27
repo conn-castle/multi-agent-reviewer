@@ -44,7 +44,6 @@
     <button class="danger" name="remove_all" value="on">Remove all repository overrides</button>
     <p class="muted">Return every setting, including reviewer membership and order, to installation inheritance.</p>
   </form>{{end}}
-  {{if not .Settings.ResolutionFailed}}
   {{if .Settings.Catalog}}<section class="card" id="model-catalog-panel" aria-labelledby="model-catalog-heading" data-csrf="{{.CSRF}}">
     <div class="reviewer-heading"><h2 id="model-catalog-heading">Available models</h2><button type="button" class="secondary" id="refresh-models">Refresh models</button></div>
     <p class="muted">Connected providers refresh daily and after a reconnect or CLI upgrade. Refreshing queries model metadata and preserves your selections.</p>
@@ -86,7 +85,6 @@
     </div>
   </form>
   {{if .Settings.Repository.ID}}<template id="installation-reviewer-rows">{{range .Settings.InstallationRows}}{{template "settings-row" .}}{{end}}</template>{{end}}
-  {{end}}
 </div>
 {{end}}
 

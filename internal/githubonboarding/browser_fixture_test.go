@@ -103,7 +103,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		if name != "preparing" {
 			_ = WriteSetup(context.Background(), p, "onboarding", strings.Repeat("a", 43), true)
 			state := strings.Repeat("a", 43)
-			request := Request{State: state, Owner: selectedOwner.Login, OwnerType: selectedOwner.Type, OwnerID: selectedOwner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, AppName: "MAR " + selectedOwner.Login, ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+			request := Request{State: state, Owner: selectedOwner.Login, OwnerType: selectedOwner.Type, OwnerID: selectedOwner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, AppName: "MAR " + selectedOwner.Login, LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
 			raw, _ := json.Marshal(request)
 			p.values[path(state, "request")] = string(raw)
 		}
@@ -197,7 +197,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		delete(p.values, SetupPrefix+"complete")
 		state := strings.Repeat("a", 43)
 		saved := p.values[path(state, "request")]
-		request := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 43, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, AppName: "MAR " + selectedOwner.Login, ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+		request := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 43, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, AppName: "MAR " + selectedOwner.Login, LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
 		raw, _ := json.Marshal(request)
 		p.values[path(state, "request")] = string(raw)
 		h.Status = func(context.Context) (BuildStatus, error) { return BuildStatus{State: "RUNNING"}, nil }

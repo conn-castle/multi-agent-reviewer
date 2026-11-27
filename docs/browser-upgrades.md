@@ -32,8 +32,8 @@ Updates only install a release with the same database schema. A release's
 `schema` is the SHA-256 of `internal/postgres/schema.sql`, written by
 `scripts/package-release.mjs`. The installed schema comes from the database's
 schema ledger at installation. If the newest release has another schema, or
-declares none, the page says why and offers nothing; there is no schema
-migration and no fallback to an older release.
+declares none, the page explains why Update is unavailable. Update requires
+the newest release to declare the installed database schema.
 
 ## The six steps
 
@@ -231,18 +231,13 @@ installed release's workflow: its steps, their inputs and outputs, and the
 waiter record in the lifecycle table stay compatible. The Check step confirms
 the lifecycle stack reached the release too.
 
-In CloudWatch, the lifecycle functions' system events use JSON once `active`
-serves a version with the new logging configuration. Older entries keep their
-original format. See [Lambda platform logs](review-evidence.md#lambda-platform-logs)
-for request IDs and examples of both formats.
-
+In CloudWatch, lifecycle functions use JSON system events.
+See [Lambda platform logs](review-evidence.md#lambda-platform-logs) for request IDs.
 The installed lifecycle deployment role applies the application and lifecycle
 change sets. For `MarAssets`, the updater uses the `AssetsDeploymentRoleArn`
-output from the installed application when it is available. This role grants
-bucket configuration access to the physical artifacts bucket. Installations
-without that output use the lifecycle role to reach the release that creates
-it. Ship new deployment permissions in one release and the resource changes
-that use them in a later release.
+output from the installed application. This role grants access to configure the
+physical artifacts bucket. Ship new deployment permissions in one release and
+the resource changes that use them in a later release.
 
 ## When something fails
 
@@ -344,17 +339,6 @@ checks pass and records the new release only if every stack is at it.
 The page links to the workflow execution in the AWS console. Restore from a
 pre-update backup into new resources; never restore over live data.
 
-Upgrade to alpha.53 before alpha.54. During Update, CloudFormation uses the
-installed application's `AssetsDeploymentRoleArn` to enable Object Lock and
-`snapshots/` expiry on the existing bucket while admission is paused. The
-application change set uses the lifecycle deployment role to update the
-bucket policy, install daily renewal, and retire the `MARReviewFiles` backup
-schedule. Fresh installations create the locked Assets bucket using the
-browser installer's credentials. The review-file vault and any remaining
-recovery points are retained. Object Lock activation and completed S3
-lifecycle actions survive stack rollback.
-See [review-file protection](installation.md#review-file-protection).
-
 ## Requests while paused
 
 New review requests are acknowledged only after durable storage in the
@@ -370,63 +354,6 @@ and saved review-tool credentials on EFS are backed up daily by AWS Backup into
 the application's retained vault, named `mar-auth-` followed by the last part
 of the application stack's ID, and kept for 30 days. AWS backup
 and storage charges apply.
-
-## Switching an older installation to this update system
-
-Installations whose update page predates this system (catalog protocol
-`mar-lifecycle/1`) cannot read the new catalog. An operator switches them once
-with plain CloudFormation updates, using credentials for the customer account:
-
-The switch also removes the unused `/multi-agent-reviewer/lifecycle/configuration-role`
-SSM parameter, which only named a role the new system no longer has.
-
-1. Make sure every stack is `*_COMPLETE` and no update workflow is running.
-   Choose a time without running reviews.
-2. Download the release metadata (`release.json`) and worker from the catalog
-   entry and check both SHA-256 values.
-3. Prepare the images: run the worker with `MAR_BROWSER_PHASE=lifecycle` and the
-   variables `MAR_RELEASE_URL`, `MAR_RELEASE_SHA256`, `MAR_RELEASE_BYTES`,
-   `MAR_WORKER_URL`, `MAR_WORKER_SHA256`, `MAR_WORKER_BYTES`,
-   `MAR_RELEASE_VERSION`, `MAR_BUNDLE_ID` and `MAR_REPOSITORY` (the `MarAssets`
-   `RepositoryUri` output), with permission to push to that repository. The
-   existing `MultiAgentReviewerLifecycle` CodeBuild project can run it with a
-   buildspec override.
-4. Write `assets_template`, `application_template` and `lifecycle_template` from
-   `release.json` to files, upload them to an S3 bucket in the account, and update
-   `MultiAgentReviewerLifecycle` first, then `MarAssets`, then
-   `MultiAgentReviewer`, with `--capabilities CAPABILITY_IAM`. The lifecycle
-   stack goes first here, unlike in an update, because of its deployment role.
-   On an installation that has been updated from its update page, the other two
-   stacks have that role attached and change under it, and the earlier role
-   lacks permissions this release's application template needs. Do not pass
-   `--role-arn`: a stack with no role attached updates with the operator's
-   credentials, and the order then makes no difference. Set `ReleaseID` to the catalog bundle
-   ID; set each application `*Digest` parameter to `prepared_images.<target>`
-   for review-tool images and to the digest after `@` in `images.<target>` for
-   the others; set the lifecycle `ControllerDigest` to the management digest;
-   keep every other parameter's previous value. Do not continue if a change set
-   removes or replaces a data store.
-   Finish all three updates before using the update page: until the
-   application stack is at this release, the new page cannot count reviews or
-   back up. If the application update fails, CloudFormation rolls it back and
-   the installation keeps running its earlier release; correct the cause and
-   update that stack again. If the stack ends `UPDATE_ROLLBACK_FAILED`, finish
-   the rollback with CloudFormation's `continue-update-rollback` first. The
-   rollback keeps the new, empty backup vault if it had been created, and the
-   next attempt cannot create a vault of the same name. The credentials
-   vault is `mar-auth-` followed by the last part of the application stack's
-   ID (the `mar-auth-s3-` review-file vault belongs to `MarAssets`). Delete
-   the empty credentials vault first, with the operator's credentials, using
-   `aws backup delete-backup-vault`, which AWS refuses for a vault that holds
-   recovery points.
-5. Open the update page. It may offer the release just installed; starting it
-   runs no-op change sets and records it as installed. An update the earlier
-   update page left unfinished (any of its phases, with reviews possibly still
-   paused) counts as ended: the page offers **Start update**, not **Run checks
-   again**, and that update pauses reviews if they are open, counts them, backs
-   up and reopens reviews when its checks pass. Starting it keeps the earlier
-   update's record, unchanged, as `earlier-operation/<id>` in the lifecycle
-   table, and leaves any `operation/<id>` record as it is.
 
 ## Release publication and local verification
 

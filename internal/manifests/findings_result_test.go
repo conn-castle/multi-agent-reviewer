@@ -160,9 +160,9 @@ func TestFindingsReadAndCommitLocalCaptureWithMeasuredTask(t *testing.T) {
 	size, sum := artifacts.HashBytes(log)
 	m.CallLog = &RetainedObject{Path: findings.CallLogFileName, SizeBytes: size, SHA256: sum}
 
-	// Alpha.52 writes this envelope when the local Docker runner records ECS
-	// telemetry. Use its wire encoder independently of today's validation.
-	oldBody, err := encodeFindingsResult(ConsolidateResultSchema, r.fields(), r.CallLog, func() error { return nil })
+	// The local Docker runner can record ECS telemetry in this envelope. Use
+	// the wire encoder independently of commit validation.
+	wireBody, err := encodeFindingsResult(ConsolidateResultSchema, r.fields(), r.CallLog, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestFindingsReadAndCommitLocalCaptureWithMeasuredTask(t *testing.T) {
 			t.Fatal("result lost its local capture, part inventory, or ECS measurements")
 		}
 	}
-	t.Run("alpha52 reader", func(t *testing.T) { check(t, oldBody) })
+	t.Run("wire decode", func(t *testing.T) { check(t, wireBody) })
 	t.Run("new commit", func(t *testing.T) {
 		body, err := r.EncodeCommit(t.Context())
 		if err != nil {
@@ -217,6 +217,53 @@ func TestFindingsCommitUsesDrainedCallReference(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDecodeNormalizeResultRejectsOversizedFindings(t *testing.T) {
+	r := NormalizeResult{
+		SchemaVersion: NormalizeResultSchema, Manifest: validNormalization(),
+		Measurements: telemetry.UnstartedMeasurements(), Instruction: []byte("extract findings"), CallLog: []byte("[]"),
+	}
+	m := &r.Manifest
+	m.Instruction.SizeBytes, m.Instruction.SHA256 = artifacts.HashBytes(r.Instruction)
+	m.CallLog.SizeBytes, m.CallLog.SHA256 = artifacts.HashBytes(r.CallLog)
+	r.Capture = &reviewer.SealedEvidence{
+		Identity: agentoutput.Invocation{Local: m.ConsolidationAttemptID},
+		Metadata: reviewer.EvidenceIndex{Version: "execution-evidence.v1", Provider: m.Agent, Model: m.Model,
+			Reasoning: m.Reasoning, Operation: string(findings.OpNormalize), Gap: "fixture gap"},
+	}
+	m.ExecutionEvidence = ResultCaptureReference(r.Capture, NormalizeResultPath(m.ReviewerKey(), m.ConsolidationAttemptID))
+	r.Findings = bytes.Repeat([]byte{'x'}, findings.OutputLimitBytes)
+	m.NormalizationOutput.SizeBytes, m.NormalizationOutput.SHA256 = artifacts.HashBytes(r.Findings)
+	if _, err := DecodeNormalizeResult(uncheckedFindingsResult(t, r)); err != nil {
+		t.Fatalf("findings at the byte limit rejected: %v", err)
+	}
+	r.Findings = append(r.Findings, 'x')
+	m.NormalizationOutput.SizeBytes, m.NormalizationOutput.SHA256 = artifacts.HashBytes(r.Findings)
+	_, err := DecodeNormalizeResult(uncheckedFindingsResult(t, r))
+	if err == nil || !strings.Contains(err.Error(), "embedded findings failed size or checksum verification") {
+		t.Fatalf("oversized findings rejected with %v", err)
+	}
+}
+
+func TestDecodeConsolidateResultRejectsOversizedFindings(t *testing.T) {
+	r := successfulConsolidateFixture()
+	r.SchemaVersion = ConsolidateResultSchema
+	m := &r.Manifest
+	r.CallLog = []byte("[]")
+	size, hash := artifacts.HashBytes(r.CallLog)
+	m.CallLog = &RetainedObject{Path: "call-log", SizeBytes: size, SHA256: hash}
+	r.Output = bytes.Repeat([]byte{'x'}, findings.OutputLimitBytes)
+	m.ConsolidatedOutput.SizeBytes, m.ConsolidatedOutput.SHA256 = artifacts.HashBytes(r.Output)
+	if _, err := DecodeConsolidateResult(uncheckedFindingsResult(t, r)); err != nil {
+		t.Fatalf("findings at the byte limit rejected: %v", err)
+	}
+	r.Output = append(r.Output, 'x')
+	m.ConsolidatedOutput.SizeBytes, m.ConsolidatedOutput.SHA256 = artifacts.HashBytes(r.Output)
+	_, err := DecodeConsolidateResult(uncheckedFindingsResult(t, r))
+	if err == nil || !strings.Contains(err.Error(), "embedded output failed size or checksum verification") {
+		t.Fatalf("oversized findings rejected with %v", err)
 	}
 }
 
@@ -412,7 +459,7 @@ func TestConsolidateCommitDropsOversizedCapture(t *testing.T) {
 
 func rejectOversizedConsolidate(t *testing.T, r ConsolidateResult, field string) {
 	t.Helper()
-	raw := uncheckedConsolidateResult(t, r)
+	raw := uncheckedFindingsResult(t, r)
 	_, streamErr := ReadConsolidateResult(bytes.NewReader(raw), nil)
 	_, decodeErr := DecodeConsolidateResult(raw)
 	for _, err := range []error{streamErr, decodeErr} {
@@ -422,7 +469,7 @@ func rejectOversizedConsolidate(t *testing.T, r ConsolidateResult, field string)
 	}
 }
 
-func uncheckedConsolidateResult(t *testing.T, r ConsolidateResult) []byte {
+func uncheckedFindingsResult(t *testing.T, r any) []byte {
 	t.Helper()
 	var out bytes.Buffer
 	z := gzip.NewWriter(&out)
@@ -454,7 +501,7 @@ func TestConsolidateManifestMemberLimit(t *testing.T) {
 	_, err = EncodeConsolidateResult(r)
 	requireMemberSizeError(t, err, "manifest")
 	rejectOversizedConsolidate(t, r, "manifest")
-	_, err = ReadConsolidateManifest(bytes.NewReader(uncheckedConsolidateResult(t, r)))
+	_, err = ReadConsolidateManifest(bytes.NewReader(uncheckedFindingsResult(t, r)))
 	requireMemberSizeError(t, err, "manifest")
 }
 
@@ -483,7 +530,7 @@ func TestConsolidateWarningsMemberLimit(t *testing.T) {
 		t.Fatalf("oversized warnings returned %v", err)
 	}
 	rejectOversizedConsolidate(t, r, "warnings")
-	if _, _, err := ReadConsolidateWarnings(bytes.NewReader(uncheckedConsolidateResult(t, r))); err == nil {
+	if _, _, err := ReadConsolidateWarnings(bytes.NewReader(uncheckedFindingsResult(t, r))); err == nil {
 		t.Fatal("warnings prefix accepted oversized warnings")
 	}
 }
@@ -583,7 +630,7 @@ func TestConsolidateRejectsCallEvidenceWithoutCaptureEntry(t *testing.T) {
 	size, sum := artifacts.HashBytes(log)
 	m.CallLog = &RetainedObject{Path: "call-log", SizeBytes: size, SHA256: sum}
 	result := ConsolidateResult{SchemaVersion: ConsolidateResultSchema, Manifest: m, CallLog: log, Measurements: telemetry.UnstartedMeasurements()}
-	raw := uncheckedConsolidateResult(t, result)
+	raw := uncheckedFindingsResult(t, result)
 	if _, err := ReadConsolidateResult(bytes.NewReader(raw), nil); err == nil || !strings.Contains(err.Error(), "call evidence reference is invalid") {
 		t.Fatalf("result accepted empty call capture reference without a matching call: %v", err)
 	}

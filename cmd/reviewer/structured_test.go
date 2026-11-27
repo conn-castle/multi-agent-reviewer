@@ -135,7 +135,7 @@ func TestFixtureVerdictLogsAWSMetadataOfAServiceFailure(t *testing.T) {
 	logs := captureLogs(t)
 	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:fixture:abcdefghijklmnop", RunID: "abcdefghijklmnop", Fixture: true}
 	verify := func(ctx context.Context, _ hosted.WaitResult) error {
-		return failure.Wrap("fixture provider manifest could not be read: codex", artifacts.ServiceFailure(ctx, "S3", "GetObject", "runs/abcdefghijklmnop/manifest.json", deniedRead{}))
+		return failure.Wrap("fixture provider manifest could not be read: codex", artifacts.ServiceFailure(ctx, "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", deniedRead{}))
 	}
 	var out bytes.Buffer
 	if code := fixtureVerdict(context.Background(), execution(sfntypes.ExecutionStatusSucceeded, ""), verify, started, false, &out); code != 1 {
@@ -157,7 +157,7 @@ func TestFixtureVerdictLogsAWSMetadataOfAServiceFailure(t *testing.T) {
 
 const publishRequestJSON = `{"bucket":"mar-dev-bucket","run_id":"abcdefghijklmnop",
 "run_manifest":{"path":"run-manifest.json","size_bytes":10,"sha256":"0000000000000000000000000000000000000000000000000000000000000001"},
-"provider_attempts":[{"provider":"codex","attempt":{"path":"providers/codex/review/codexattempt0001/manifest.json","size_bytes":10,"sha256":"0000000000000000000000000000000000000000000000000000000000000002"}}]}`
+"provider_attempts":[{"provider":"codex","attempt":{"path":"review/codex/codex/codexattempt0001/result.json.gz","size_bytes":10,"sha256":"0000000000000000000000000000000000000000000000000000000000000002"}}]}`
 
 type publishTestDB struct{ closed bool }
 

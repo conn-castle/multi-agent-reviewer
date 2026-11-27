@@ -102,7 +102,7 @@ func packagedCapacity(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	handoff := AdmissionHandoff{Schema: "admission.v1", InputSHA256: admissionInputHash(req), RepositoryID: 42, Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: head, Base: base}}
+	handoff := AdmissionHandoff{Schema: "admission.v2", InputSHA256: admissionInputHash(req), RepositoryID: 42, Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: head, Base: base}}
 	encoded, _ := json.Marshal(handoff)
 	size, sum := artifacts.HashBytes(encoded)
 	req.Admission = &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
@@ -171,12 +171,12 @@ func packagedCapacity(t *testing.T, mode string) {
 	if !errors.As(err, &capacity) || out.Phase != "prepare_snapshot" || fetches == 0 || !capacityProof {
 		t.Fatalf("real fetch must classify precommit capacity: %+v %v fetches=%d", out, err, fetches)
 	}
-	commits, partials, _ := preparationKeys(req.RunID)
-	keys := append(commits, partials...)
-	for _, name := range keys {
-		if _, ok := store.objects[name]; ok {
-			t.Fatalf("capacity fallback published %s", name)
-		}
+	key, err := artifacts.RunKey(req.RunID, artifacts.PrepareResultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.objects[key]; ok {
+		t.Fatalf("capacity fallback published %s", key)
 	}
 	// Re-run the existing production preparer on larger scratch with the same
 	// admission/run identity and original deadline, as the ECS fallback does.

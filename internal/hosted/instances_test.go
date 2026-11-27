@@ -24,11 +24,7 @@ func identicalOpusRoster(t *testing.T, count int) reviewsettings.Snapshot {
 	for i := 0; i < count; i++ {
 		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("opus-%d", i), Label: "Opus", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
 	}
-	snapshot, err := d.Resolve(42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return snapshot
+	return reviewsettings.Snapshot{RepositoryID: 42, Settings: d.Defaults}
 }
 
 func TestHostedMaximumIdenticalReviewersHaveIndependentAttempts(t *testing.T) {

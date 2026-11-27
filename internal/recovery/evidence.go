@@ -28,9 +28,10 @@ type Evidence struct {
 // is never interpreted as downstream blocking.
 func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareRequest) (Evidence, error) {
 	var out Evidence
+	// Recovery needs the stored input to verify the execution identity.
 	if req.StoredInput == nil {
 		return out, ErrIneligible
-	} // no migration of historical inputs
+	}
 	if err := cloudstage.HydrateExecution(ctx, store, &req); err != nil {
 		return out, err
 	}

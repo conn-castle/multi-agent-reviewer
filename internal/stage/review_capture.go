@@ -28,6 +28,17 @@ func mirrorReviewCapture(ctx context.Context, store artifacts.Store, bucket, pre
 	})
 }
 
+func mirrorPutTimeout(size int64) time.Duration {
+	timeout := 5 * time.Second
+	if size > 0 {
+		timeout += time.Duration(size/(1<<20)) * time.Second
+	}
+	if timeout > reviewer.CapturePartPutMax {
+		return reviewer.CapturePartPutMax
+	}
+	return timeout
+}
+
 func MirrorFindingsCall(ctx context.Context, capture *reviewer.StepCapture, cfg reviewer.EvidenceConfig, dir string, call int) func() (reviewer.EvidenceReference, error) {
 	// The verified handoff's private part boundaries can differ from the
 	// shared spool's boundaries. Pass whole screened records to the spool.

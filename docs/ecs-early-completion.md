@@ -11,9 +11,8 @@ the completion broker in the existing review-status image.
 The broker independently reads canonical ECS overrides, checks the task,
 cluster, execution Group and request/attempt against the verified execution
 schedule, task definition and pinned image digest, and reloads the exact results.
-For Review it checks the canonical gzip result or the historical provider
-manifest and its native artifact. The 256 MiB completion Lambda streams the
-compressed Review result and verifies the native digest and gzip trailer.
+For Review, the 256 MiB completion Lambda streams the gzip result and verifies
+the embedded native artifact digest and gzip trailer.
 It also streams Normalize and Consolidate results, verifies their embedded
 member digests and revalidates the findings and consolidated review before
 signalling. The callback digest binds the selected immutable commits.
@@ -30,8 +29,8 @@ native sandbox. The existing credential and outbound-network boundary remains.
 
 After callback acceptance, AWS stops monitoring the job. Native descendants
 must already be dead; the remaining root exits under a hard timer bounded by
-the original stage entry and original execution start plus 3,600 seconds. When
-stacked with PR1 it also honors `MAR_EXECUTION_DEADLINE`. Model work retains its
+the original stage entry and original execution start plus 3,600 seconds.
+It also honors `MAR_EXECUTION_DEADLINE`. Model work retains its
 30-minute bound. Missing or failed broker delivery is explicit and exits nonzero
 through the existing finite `.sync` failure/fallback path. No launch controller,
 callback registry, token generation, ownership mirror or sweeper is introduced.
@@ -40,8 +39,7 @@ Early `TaskSucceeded` contains the callback payload, which can arrive before
 the task stops. The independent review recorder validates the ECS STOPPED
 event and writes `ecs-stop-reports/<sha256(task ARN)>.json`. The EventBridge
 `ecs-stopped` handler independently logs qualifying kills. Recovery checks
-the full report with a valid stop code, or a legacy `ecs-stopped/` receipt
-when the full report is absent or lacks a valid code. It also checks workflow
+the retained stop report for a valid stop code. It also checks workflow
 termination and the active task inventory. A fresh task can be confirmed by
 live ECS while its report is queued. When ECS returns `MISSING`, missing or
 invalid durable proof can leave Resume blocked.
@@ -51,14 +49,15 @@ invalid durable proof can leave Resume blocked.
 The broker accepts only the exact task-definition revisions and pinned images
 in its deployed configuration. Registering a revision alone does not authorize
 completion: update the stack and its broker configuration together. The STOPPED
-writer deliberately accepts older revisions within the configured native
-families so delayed events can still establish retained evidence.
+observer accepts delayed events from older revisions of the configured task
+families and emits screened stop diagnostics.
 
-STOPPED evidence accepts the six known ECS stop codes and rejects unknown codes.
-If AWS adds a code, the writer fails explicitly and recovery continues to require
-historical/live proof; missing retained evidence plus live `MISSING` is not proof
-of termination. Inspect the correlated writer error and update the validated
-allowlist and its tests before relying on that new code.
+The recorder separately writes stop reports keyed by the task ARN's SHA-256.
+`taskproof.ValidReportStopCode` recognizes seven codes: `TaskFailedToStart`,
+`EssentialContainerExited`, `UserInitiated`, `ServiceSchedulerInitiated`,
+`SpotInterruption`, `TerminationNotice`, and `InfrastructureHealth`. The
+recorder marks any other code `invalid` in the report's unavailable fields.
+Recovery cannot use a report with an invalid code as stop proof.
 
 The hard hour cutoff has no extra runtime or commit grace. A late-starting task
 reports the classified original execution deadline before callback setup. A hard

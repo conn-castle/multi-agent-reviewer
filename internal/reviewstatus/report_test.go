@@ -5,10 +5,11 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -242,6 +243,101 @@ func newHarness(t *testing.T) *harness {
 
 func (h *harness) put(path string, value any) { h.objects[path], _ = json.Marshal(value) }
 
+func (h *harness) preparedManifest() stage.LoadedRun {
+	h.t.Helper()
+	loaded, _, err := stage.DecodePrepareResult(h.objects[artifacts.PrepareResultPath], runID)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return loaded
+}
+
+func (h *harness) putPrepare(run prepare.Manifest) {
+	h.t.Helper()
+	if run.Settings != nil {
+		run.Repository.ID = run.Settings.RepositoryID
+	}
+	diff := []byte("d")
+	for i := range run.Artifacts {
+		if run.Artifacts[i].Path == "diff.patch" {
+			run.Artifacts[i].SizeBytes, run.Artifacts[i].SHA256 = artifacts.HashBytes(diff)
+		}
+	}
+	raw, err := json.Marshal(run)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.objects[artifacts.PrepareResultPath] = testevidence.Preparation(h.t, raw, diff)
+}
+
+func (h *harness) admit(run, head, outcome string, checkpoint *reviewprogress.Checkpoint) {
+	h.put(cloudstage.AdmissionPath, cloudstage.AdmissionHandoff{
+		Schema: cloudstage.AdmissionSchema, RepositoryID: 1, InputSHA256: strings.Repeat("1", 64),
+		Admission: reviewprogress.Admission{RunID: run, Rejection: outcome, Ordinal: 1,
+			Automatic: h.input.Automatic, Head: head, Base: strings.Repeat("e", 40), Checkpoint: checkpoint},
+	})
+}
+
+func (h *harness) reviewResult(path string) (manifests.ProviderAttempt, error) {
+	loaded, err := manifests.DecodeReviewResult(h.objects[path])
+	return loaded.Manifest, err
+}
+
+func (h *harness) putReview(m manifests.ProviderAttempt, native []byte, capture *reviewer.SealedEvidence) {
+	h.t.Helper()
+	if capture != nil {
+		m.ExecutionEvidence = nil
+	}
+	result := manifests.ReviewResult{SchemaVersion: manifests.ReviewResultSchema, Manifest: m,
+		NativeOutput: native, Capture: capture, Measurements: telemetry.UnstartedMeasurements()}
+	if capture != nil {
+		result.Manifest.ExecutionEvidence = result.CaptureReference()
+	}
+	h.objects[manifests.ReviewResultPath(m.Provider, m.ReviewerKey(), m.ProviderAttemptID)] = testevidence.Gzip(h.t, result)
+}
+
+func TestIncompleteEvidenceNotesFollowReviewAndNormalizeStatus(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "success")
+	p := h.input.Providers[0]
+	path := manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+	review, err := manifests.DecodeReviewResult(h.objects[path])
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.putReview(review.Manifest, review.NativeOutput, &reviewer.SealedEvidence{
+		Identity: agentoutput.Invocation{Local: "localcapture0001"},
+		Metadata: reviewer.EvidenceIndex{
+			Version: "execution-evidence.v1", Operation: "review", Provider: p.Provider,
+			Model: review.Manifest.Model, Reasoning: review.Manifest.Reasoning, Gap: "capture interrupted",
+		},
+	})
+
+	normalized := h.normalization(0, nil)
+	doc, err := manifests.DecodeNormalizeResult(h.objects[normalized.ManifestPath])
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.Capture.Metadata.Complete = false
+	doc.Capture.Metadata.Gap = "capture interrupted"
+	doc.Manifest.ExecutionEvidence = manifests.ResultCaptureReference(doc.Capture, normalized.ManifestPath)
+	raw, err := manifests.EncodeNormalizeResult(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.objects[normalized.ManifestPath] = raw
+
+	got := h.report(t).Output.Summary
+	want := "- **codex:** finished successfully\n" +
+		"- **codex diagnostics:** incomplete capture; inspect the private Review result for this attempt.\n" +
+		"- **codex Normalize:** finished successfully\n" +
+		"- **codex Normalize diagnostics:** incomplete capture; inspect the private Normalize result for this attempt."
+	if !strings.Contains(got, want) {
+		t.Fatalf("diagnostics notes must follow their stage status:\n%s", got)
+	}
+}
+
 func TestTerminalResultCannotConfuseOrchestrationWithReviewSuccess(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
@@ -280,16 +376,13 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			var run prepare.Manifest
-			if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
-				t.Fatal(err)
-			}
+			run := h.preparedManifest().Manifest
 			run.Admission = &reviewprogress.Admission{RunID: run.RunID, Ordinal: 1, Head: run.HeadCommit, Base: run.BaseCommit}
 			if tc.wantNote {
 				run.Admission.Checkpoint = &reviewprogress.Checkpoint{Ordinal: 1, Head: strings.Repeat("d", 40), Base: run.BaseCommit}
 			}
 			run.ReviewRange = tc.ranges
-			h.put("run-manifest.json", run)
+			h.putPrepare(run)
 			check := h.report(t)
 			// A shared checkpoint must not read as every reviewer's coverage.
 			if strings.Contains(check.Output.Summary, "earlier findings are not reassessed") != tc.wantNote ||
@@ -304,29 +397,28 @@ func (h *harness) prepared() {
 	for _, p := range []string{"checkout.tar.gz", "diff.patch"} {
 		arts = append(arts, prepare.Artifact{Path: p, SizeBytes: 1, SHA256: strings.Repeat("a", 64)})
 	}
-	h.put("run-manifest.json", prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 7, BaseCommit: strings.Repeat("c", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("c", 40), SelectedReviewers: []string{"codex", "claude"}, PreparedAt: "2026-09-07T00:00:00Z", Artifacts: arts})
-	h.put("preparation.json", map[string]bool{"duplicate_head": false})
+	h.putPrepare(prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 7, BaseCommit: strings.Repeat("c", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("c", 40), SelectedReviewers: []string{"codex", "claude"}, PreparedAt: "2026-09-07T00:00:00Z", Artifacts: arts})
 }
 func nativeBody(provider string) []byte {
 	return []byte("The " + provider + " review found that the parser panics on empty input.\n")
 }
 func (h *harness) provider(index int, class string) {
 	p := h.input.Providers[index]
-	m := manifests.ProviderAttempt{SchemaVersion: manifests.ProviderAttemptSchema, RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1}, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
+	m := manifests.ProviderAttempt{CheckoutIntegrity: "unknown", SchemaVersion: manifests.ProviderAttemptSchema, RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1}, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
+	var body []byte
 	if class == "success" {
-		body := nativeBody(p.Provider)
+		body = nativeBody(p.Provider)
 		m.Outcome = "success"
 		size, sum := artifacts.HashBytes(body)
-		m.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: size, SHA256: sum}
-		h.objects[manifests.ProviderOutputPath(p.Provider, p.ProviderAttemptID)] = body
+		m.NativeOutput = &manifests.RetainedObject{SizeBytes: size, SHA256: sum}
 	}
-	if raw := h.objects["run-manifest.json"]; raw != nil {
-		m.Input.RunManifestSizeBytes, m.Input.RunManifestSHA256 = artifacts.HashBytes(raw)
+	if len(h.objects[artifacts.PrepareResultPath]) > 0 {
+		loaded := h.preparedManifest()
+		m.Input.RunManifestSizeBytes, m.Input.RunManifestSHA256 = loaded.Size, loaded.SHA256
 	}
-	h.put(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID), m)
+	h.putReview(m, body, nil)
 }
 
-// The Check also reports attempts written by the historical stage layout.
 func (h *harness) normalization(index int, runErr error) stage.NormalizationResult {
 	h.t.Helper()
 	p := h.input.Providers[index]
@@ -336,33 +428,46 @@ func (h *harness) normalization(index int, runErr error) stage.NormalizationResu
 		h.t.Fatal(err)
 	}
 	store := func(name string, raw []byte) *manifests.RetainedObject {
-		h.store.objects["runs/"+runID+"/"+manifests.NormalizationPath(id.ReviewerKey(), normID, name)] = raw
 		size, sum := artifacts.HashBytes(raw)
 		return &manifests.RetainedObject{Path: name, SizeBytes: size, SHA256: sum}
 	}
 	instruction, version, _ := findings.InstructionFor(findings.OpNormalize)
 	inst := store("instruction", []byte(instruction))
-	capture := store("evidence/call-01/index.json", []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`))
 	now := time.Now().UTC().Format(time.RFC3339)
 	m := manifests.NormalizationAttempt{
 		SchemaVersion: manifests.NormalizationAttemptSchema, RunID: runID, ReviewerID: work.Identity.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: normID,
 		Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, Input: work.Input, StartedAt: now, CompletedAt: now,
-		Instruction:       &manifests.VersionedObject{Path: inst.Path, Version: version, SizeBytes: inst.SizeBytes, SHA256: inst.SHA256},
-		CallLog:           store("call-log", []byte("[]\n")),
-		ExecutionEvidence: &reviewer.EvidenceReference{Path: manifests.NormalizationPath(id.ReviewerKey(), normID, capture.Path), SizeBytes: capture.SizeBytes, SHA256: capture.SHA256, Complete: true},
-		Outcome:           "failed", Classification: string(reviewer.Classify(runErr)), Failure: reviewer.FailureMessage(runErr),
+		Instruction: &manifests.VersionedObject{Path: inst.Path, Version: version, SizeBytes: inst.SizeBytes, SHA256: inst.SHA256},
+		CallLog:     store("call-log", []byte("[]\n")),
+		Outcome:     "failed", Classification: string(reviewer.Classify(runErr)), Failure: reviewer.FailureMessage(runErr),
 	}
 	status := manifests.NormalizationFailed
+	var doc []byte
 	if runErr == nil {
 		body := nativeBody(p.Provider)
-		doc, _ := json.Marshal(findings.FindingDocument{Version: findings.NormalizationSchemaVersion, SourceSHA256: fmt.Sprintf("%x", sha256.Sum256(body)), NextID: 2, Complete: true,
+		doc, _ = json.Marshal(findings.FindingDocument{Version: findings.NormalizationSchemaVersion, SourceSHA256: fmt.Sprintf("%x", sha256.Sum256(body)), NextID: 2, Complete: true,
 			Selections: []findings.FindingSelection{{ID: "entry-1", Kind: "finding", Start: 0, End: len(body) - 1, Comment: "### Empty input panics\n\nThe parser panics on empty input."}}})
 		m.Outcome, status = "success", manifests.NormalizationRecorded
 		m.NormalizationOutput = store(manifests.NormalizationOutputName, doc)
 	}
-	raw, _ := json.Marshal(m)
-	ref := store("manifest.json", raw)
-	return stage.NormalizationResult{Identity: work.Identity, Manifest: m, Status: status, ManifestPath: manifests.NormalizationAttemptPath(id.ReviewerKey(), normID), ManifestSize: ref.SizeBytes, ManifestSHA256: ref.SHA256}
+	path := manifests.NormalizeResultPath(id.ReviewerKey(), normID)
+	identity := agentoutput.Invocation{Local: "localcapture0001"}
+	spool := agentoutput.NewSpool(identity, false, nil)
+	part, _, _ := spool.Finish()
+	final, _, err := agentoutput.EncodeSealedPart(part)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	capture := &reviewer.SealedEvidence{Identity: identity, Parts: []agentoutput.PartInfo{}, FinalPart: final,
+		Metadata: reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: string(findings.OpNormalize),
+			Provider: m.Agent, Model: m.Model, Reasoning: m.Reasoning, Complete: true}}
+	m.ExecutionEvidence = &reviewer.EvidenceReference{Path: path, Complete: true}
+	result := manifests.NormalizeResult{SchemaVersion: manifests.NormalizeResultSchema, Manifest: m, Instruction: []byte(instruction),
+		Findings: doc, Capture: capture, CallLog: []byte("[]\n"), Measurements: telemetry.UnstartedMeasurements()}
+	raw := testevidence.Gzip(h.t, result)
+	h.objects[path] = raw
+	size, sum := artifacts.HashBytes(raw)
+	return stage.NormalizationResult{Identity: work.Identity, Manifest: m, Status: status, ManifestPath: path, ManifestSize: size, ManifestSHA256: sum}
 }
 
 func (h *harness) normalized(class string, warnings ...manifests.FidelityWarningRecord) {
@@ -374,6 +479,7 @@ func (h *harness) normalized(class string, warnings ...manifests.FidelityWarning
 		return manifests.LinkedObject{Path: path, SizeBytes: 1, SHA256: sha}
 	}
 	m := manifests.ConsolidationAttempt{Agent: "codex", SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: runID, ConsolidationAttemptID: normID, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
+	var warningsRaw []byte
 	if class == "success" {
 		_, groupVersion, _ := findings.InstructionFor(findings.OpConsolidate)
 		m.Outcome = "success"
@@ -381,16 +487,16 @@ func (h *harness) normalized(class string, warnings ...manifests.FidelityWarning
 		m.CallLog = retained("call-log")
 		m.Instruction = &manifests.VersionedObject{Path: "instruction", SizeBytes: 1, SHA256: sha, Version: groupVersion}
 		m.OutputSchema = &manifests.VersionedObject{Path: "output-schema", SizeBytes: 1, SHA256: sha, Version: findings.SchemaVersion}
-		m.Input = &manifests.ConsolidationInput{RunManifest: linked("run-manifest.json"), Diff: linked("diff.patch"), Providers: []manifests.ConsolidationProviderInput{{Provider: "codex", ProviderAttemptID: h.input.Providers[0].ProviderAttemptID, AttemptManifest: linked(manifests.ProviderAttemptPath("codex", h.input.Providers[0].ProviderAttemptID))}}}
+		m.Input = &manifests.ConsolidationInput{RunManifest: linked("run-manifest.json"), Diff: linked("diff.patch"), Providers: []manifests.ConsolidationProviderInput{{Provider: "codex", ProviderAttemptID: h.input.Providers[0].ProviderAttemptID, AttemptManifest: linked(manifests.ReviewResultPath("codex", "codex", h.input.Providers[0].ProviderAttemptID))}}}
 		if warnings == nil {
 			warnings = []manifests.FidelityWarningRecord{}
 		}
-		raw, _ := json.Marshal(manifests.FidelityWarnings{SchemaVersion: manifests.FidelityWarningsSchema, RunID: runID, ConsolidationAttemptID: normID, Warnings: warnings})
-		h.objects[manifests.ConsolidationWarningsPath(normID)] = raw
-		size, sum := artifacts.HashBytes(raw)
+		warningsRaw, _ = json.Marshal(manifests.FidelityWarnings{SchemaVersion: manifests.FidelityWarningsSchema, RunID: runID, ConsolidationAttemptID: normID, Warnings: warnings})
+		size, sum := artifacts.HashBytes(warningsRaw)
 		m.Warnings = &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: size, SHA256: sum}
 	}
-	h.put(manifests.ConsolidationAttemptPath(normID), m)
+	result := manifests.ConsolidateResult{SchemaVersion: manifests.ConsolidateResultSchema, Manifest: m, Warnings: warningsRaw}
+	h.objects[manifests.ConsolidateResultPath(normID)] = testevidence.Gzip(h.t, result)
 }
 func entered(id int64, name string) types.HistoryEvent {
 	return types.HistoryEvent{Id: id, Type: types.HistoryEventTypeTaskStateEntered, StateEnteredEventDetails: &types.StateEnteredEventDetails{Name: aws.String("ReviewMachine" + name)}}
@@ -412,50 +518,10 @@ func (h *harness) report(t *testing.T) Check {
 	return h.checks[0]
 }
 
-func TestIncompleteEvidenceNoteFollowsProviderStatus(t *testing.T) {
-	task := base64.RawURLEncoding.EncodeToString([]byte("arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef"))
-	for _, tc := range []struct{ path, location string }{
-		{"evidence/native/index.json", "evidence index"},
-		{"evidence/agent-output/0/" + task + "/", "agent output parts"},
-	} {
-		t.Run(tc.location, func(t *testing.T) { checkIncompleteEvidenceNote(t, tc.path, tc.location) })
-	}
-}
-
-func checkIncompleteEvidenceNote(t *testing.T, evidencePath, location string) {
-	t.Helper()
-	h := newHarness(t)
-	h.prepared()
-	h.provider(0, "success")
-	h.provider(1, "success")
-	p := h.input.Providers[0]
-	path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
-	var m manifests.ProviderAttempt
-	if err := json.Unmarshal(h.objects[path], &m); err != nil {
-		t.Fatal(err)
-	}
-	m.ExecutionEvidence = &reviewer.EvidenceReference{
-		Path:     strings.TrimSuffix(path, "manifest.json") + evidencePath,
-		Complete: false,
-		Gap:      "capture incomplete",
-	}
-	h.put(path, m)
-	h.normalized("success")
-	h.execution.description.Status = types.ExecutionStatusSucceeded
-	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
-	c := h.report(t)
-	status := "**" + p.Provider + ":**"
-	note := "**" + p.Provider + " diagnostics:**"
-	i, j := strings.Index(c.Output.Summary, status), strings.Index(c.Output.Summary, note)
-	if i < 0 || j < 0 || j < i || !strings.Contains(c.Output.Summary, "inspect the private "+location+" for this attempt") {
-		t.Fatalf("diagnostics note must follow provider status:\n%s", c.Output.Summary)
-	}
-}
-
 func TestProgressThenPartialCompletionUpdatesOnePinnedCheck(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
-	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview"), entered(2, "ClaudeReview")}
+	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview1"), entered(2, "ClaudeReview1")}
 	c := h.report(t)
 	if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**codex:** running") || h.eyes != 1 {
 		t.Fatalf("progress = %+v eyes=%d", c, h.eyes)
@@ -540,12 +606,9 @@ func TestFourReviewerCompletedReportLogBudget(t *testing.T) {
 	if len(h.input.Providers) != 4 {
 		t.Fatalf("qualification specifies four default reviewers, got %d", len(h.input.Providers))
 	}
-	var run prepare.Manifest
-	if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
-		t.Fatal(err)
-	}
+	run := h.preparedManifest().Manifest
 	run.SelectedReviewers = selected
-	h.put("run-manifest.json", run)
+	h.putPrepare(run)
 	input, err := json.Marshal(h.input)
 	if err != nil {
 		t.Fatal(err)
@@ -583,15 +646,12 @@ func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
 			h := newHarness(t)
 			h.r.ManagementURL = "https://management.example.test"
 			h.prepared()
-			var run prepare.Manifest
-			if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
-				t.Fatal(err)
-			}
+			run := h.preparedManifest().Manifest
 			settings := reviewsettings.Defaults()
 			settings.Normalize = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
 			settings.Consolidate = &reviewsettings.AgentSelection{Agent: reviewer.Grok, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}
 			run.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: run.Repository.ID, Settings: settings}
-			h.put("run-manifest.json", run)
+			h.putPrepare(run)
 			for i := range h.input.Providers {
 				h.provider(i, "success")
 				var err error
@@ -603,12 +663,9 @@ func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
 			want := reviewer.Claude
 			if operation == "combination" {
 				h.normalized("authentication_required")
-				var m manifests.ConsolidationAttempt
-				if err := json.Unmarshal(h.objects[manifests.ConsolidationAttemptPath(normID)], &m); err != nil {
-					t.Fatal(err)
-				}
-				m.Agent = reviewer.Grok
-				h.put(manifests.ConsolidationAttemptPath(normID), m)
+				result := h.consolidationResult()
+				result.Manifest.Agent = reviewer.Grok
+				h.objects[manifests.ConsolidateResultPath(normID)] = testevidence.Gzip(h.t, result)
 				want = reviewer.Grok
 			}
 			h.execution.description.Status = types.ExecutionStatusSucceeded
@@ -672,18 +729,15 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 			h.execution.description.Input = aws.String(string(raw))
 			h.execution.description.Status = types.ExecutionStatusSucceeded
 			h.prepared()
-			var run prepare.Manifest
-			if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
-				t.Fatal(err)
-			}
+			run := h.preparedManifest().Manifest
 			run.SelectedReviewers = []string{h.input.Providers[0].Provider, tc.provider}
-			h.put("run-manifest.json", run)
+			h.putPrepare(run)
 			h.provider(0, "success")
 			h.normalization(0, nil)
 			h.provider(1, string(tc.class))
 			p := h.input.Providers[1]
-			path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
-			m, err := manifests.DecodeProviderAttempt(h.objects[path])
+			path := manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+			m, err := h.reviewResult(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -809,8 +863,8 @@ func TestReportUsesDecodedManifestAfterReadAheadError(t *testing.T) {
 		t.Run(readErr.Error(), func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			manifest := h.objects["run-manifest.json"]
-			delete(h.objects, "run-manifest.json")
+			manifest := h.preparedManifest().Raw
+			delete(h.objects, artifacts.PrepareResultPath)
 			var compressed bytes.Buffer
 			writer := gzip.NewWriter(&compressed)
 			record := struct {
@@ -833,8 +887,8 @@ func TestReportTreatsUnprobedStreamingNotFoundAsAbsent(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
 	h.r.Evidence = streamingEvidence{evidenceStore: h.store, err: &smithy.GenericAPIError{Code: "NoSuchKey"}}
-	if check := h.report(t); check.Head != strings.Repeat("a", 40) {
-		t.Fatalf("legacy commit was not used: %+v", check)
+	if _, err := h.r.ReportResult(t.Context(), Event{ExecutionARN: executionARN}); err != nil || len(h.checks) != 0 {
+		t.Fatalf("absent commit: checks=%v err=%v", h.checks, err)
 	}
 }
 
@@ -849,9 +903,9 @@ func TestReportRefreshesMissingCommitAfterPrepareSucceeded(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			manifest := h.objects["run-manifest.json"]
-			delete(h.objects, "run-manifest.json")
-			delete(h.objects, "preparation.json")
+			manifest := h.objects[artifacts.PrepareResultPath]
+			delete(h.objects, artifacts.PrepareResultPath)
+			delete(h.objects, cloudstage.AdmissionPath)
 
 			h.execution.history = []types.HistoryEvent{
 				entered(1, "Prepare"), ended(2, 1, types.HistoryEventTypeTaskSucceeded),
@@ -859,7 +913,7 @@ func TestReportRefreshesMissingCommitAfterPrepareSucceeded(t *testing.T) {
 			reads := 0
 			read := h.r.Read
 			h.r.Read = func(ctx context.Context, key string) ([]byte, error) {
-				if key == "runs/"+runID+"/run-manifest.json" {
+				if key == "runs/"+runID+"/"+artifacts.PrepareResultPath {
 					reads++
 				}
 				return read(ctx, key)
@@ -869,7 +923,7 @@ func TestReportRefreshesMissingCommitAfterPrepareSucceeded(t *testing.T) {
 					t.Fatalf("read commit %d times before history", reads)
 				}
 				if tc.appears {
-					h.objects["run-manifest.json"] = manifest
+					h.objects[artifacts.PrepareResultPath] = manifest
 				}
 			}
 
@@ -897,7 +951,7 @@ func TestPreparationFailureBeforeAndAfterHeadResolution(t *testing.T) {
 			h := newHarness(t)
 			h.execution.description.Status = types.ExecutionStatusFailed
 			if resolved {
-				h.put("head.json", map[string]string{"head_commit": strings.Repeat("a", 40)})
+				h.admit(runID, strings.Repeat("a", 40), "", nil)
 			}
 			c := h.report(t)
 			wantHead := strings.Repeat("b", 40)
@@ -974,7 +1028,7 @@ func TestNoCheckForUnresolvedRunningOrDuplicateHead(t *testing.T) {
 			h := newHarness(t)
 			if duplicate {
 				h.prepared()
-				h.put("preparation.json", map[string]bool{"duplicate_head": true})
+				h.admit(runID, strings.Repeat("a", 40), "duplicate_head", nil)
 			}
 			if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
 				t.Fatal(err)
@@ -1003,7 +1057,7 @@ func TestPreparationProgressRequiresEnteredTaskAfterSuccessfulAdmission(t *testi
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.put("head.json", map[string]string{"head_commit": strings.Repeat("a", 40)})
+			h.admit(runID, strings.Repeat("a", 40), "", nil)
 			h.execution.history = tc.history
 			if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
 				t.Fatal(err)
@@ -1088,7 +1142,7 @@ func TestInvalidCompletionRecordIsAnExplicitStageFailure(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
 	h.provider(0, "success")
-	h.objects[manifests.ProviderAttemptPath("claude", h.input.Providers[1].ProviderAttemptID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
+	h.objects[manifests.ReviewResultPath("claude", "claude", h.input.Providers[1].ProviderAttemptID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
 	logs := captureLogs(t)
 	// The workflow's own failure report runs before the execution ends: it
 	// shows the record but does not log it.
@@ -1114,15 +1168,14 @@ func TestInvalidCompletionRecordIsAnExplicitStageFailure(t *testing.T) {
 
 // Steps that a stopped execution cut short are not lost evidence; the
 // interruption has its own record.
-func TestInterruptedExecutionLogsNoEvidenceLoss(t *testing.T) {
+func TestStoppedExecutionLogsNoEvidenceLoss(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
-	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview"), entered(2, "ClaudeReview")}
+	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview1"), entered(2, "ClaudeReview1")}
 	h.execution.description.Status = types.ExecutionStatusAborted
-	h.execution.description.Error = aws.String("ReleaseInterrupted")
 	logs := captureLogs(t)
 	c := h.report(t)
-	if c.Output.Title != "Release interrupted review" || !strings.Contains(c.Output.Summary, "failed to record a completion outcome") {
+	if c.Conclusion != "cancelled" || !strings.Contains(c.Output.Summary, "The workflow was stopped.") || !strings.Contains(c.Output.Summary, "failed to record a completion outcome") {
 		t.Fatalf("check=%+v", c)
 	}
 	if strings.Contains(logs.String(), "review_evidence_unavailable") {
@@ -1134,7 +1187,7 @@ func TestInterleavedProviderLaunchFailureDoesNotHideSibling(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
 	h.provider(0, "success")
-	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview"), entered(2, "ClaudeReview"), ended(3, 1, types.HistoryEventTypeTaskSucceeded), ended(4, 2, types.HistoryEventTypeTaskStartFailed)}
+	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview1"), entered(2, "ClaudeReview1"), ended(3, 1, types.HistoryEventTypeTaskSucceeded), ended(4, 2, types.HistoryEventTypeTaskStartFailed)}
 	c := h.report(t)
 	if !strings.Contains(c.Output.Summary, "**codex:** finished successfully") || !strings.Contains(c.Output.Summary, "**claude:** failed") {
 		t.Fatalf("check = %+v", c)
@@ -1161,58 +1214,10 @@ func TestFixtureLaunchAttemptStageNamesPopulateProviderState(t *testing.T) {
 	}
 }
 
-func TestReleaseInterruptionUsesOnlyCanonicalAbortMarker(t *testing.T) {
-	for _, tc := range []struct {
-		name                string
-		status              types.ExecutionStatus
-		marker, cause, want string
-		interrupted         bool
-	}{
-		{"release", types.ExecutionStatusAborted, "ReleaseInterrupted", "untrusted cause must not be shown", "failure", true},
-		{"generic abort", types.ExecutionStatusAborted, "", "ReleaseInterrupted", "cancelled", false},
-		{"similar marker", types.ExecutionStatusAborted, "ReleaseInterruptedOther", "", "cancelled", false},
-		{"non-aborted marker", types.ExecutionStatusFailed, "ReleaseInterrupted", "", "action_required", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			h.prepared()
-			h.provider(0, "authentication_required") // Release failure takes precedence.
-			h.execution.description.Status = tc.status
-			h.execution.description.Error = aws.String(tc.marker)
-			h.execution.description.Cause = aws.String(tc.cause)
-			c := h.report(t)
-			if c.Status != "completed" || c.Conclusion != tc.want {
-				t.Fatalf("unexpected Check: %+v", c)
-			}
-			if (c.Output.Title == "Release interrupted review") != tc.interrupted || strings.Contains(c.Output.Summary, "untrusted cause") {
-				t.Fatalf("incorrect release marker projection: %+v", c.Output)
-			}
-			if tc.interrupted && (!strings.Contains(c.Output.Summary, "Release interrupted review") || !strings.Contains(c.Output.Summary, "**claude:**")) {
-				t.Fatal("release reason or incomplete artifact accounting lost")
-			}
-			// Delayed notifications reload canonical state and update the same Check.
-			h.report(t)
-			if len(h.checks) != 1 {
-				t.Fatal("duplicate Check on re-report")
-			}
-		})
-	}
-}
-
-func TestReleaseInterruptedBeforePreparationStillReportsFailure(t *testing.T) {
-	h := newHarness(t)
-	h.execution.description.Status = types.ExecutionStatusAborted
-	h.execution.description.Error = aws.String("ReleaseInterrupted")
-	c := h.report(t)
-	if c.Output.Title != "Release interrupted review" || c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "does not indicate that this commit was reviewed") {
-		t.Fatalf("interruption before snapshot: %+v", c)
-	}
-}
-
 func TestWholeExecutionTimeoutPreservesCompletedSiblingAndMissingTail(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
-	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview"), entered(2, "ClaudeReview")}
+	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview1"), entered(2, "ClaudeReview1")}
 	progress := h.report(t)
 	if progress.Status != "in_progress" {
 		t.Fatalf("progress=%+v", progress)
@@ -1427,14 +1432,14 @@ func TestSupersededReportCompletionCarriesBothExecutions(t *testing.T) {
 }
 
 func TestStatusArtifactReadFactsAreLogged(t *testing.T) {
-	const key = "runs/" + runID + "/preparation.json"
+	const key = "runs/" + runID + "/" + cloudstage.AdmissionPath
 	dependencyErr := errors.New("PRIVATE_RESPONSE")
 	for _, tc := range []struct {
 		name    string
 		body    []byte
 		readErr error
 	}{
-		{"stored read", []byte(`{"duplicate_head":true}`), nil},
+		{"stored read", []byte(`{"schema_version":"admission.v2","repository_id":1,"input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","admission":{"run_id":"testrun000000001","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","rejection":"duplicate_head"}}`), nil},
 		{"empty object is present", []byte{}, nil},
 		{"missing object", nil, nil},
 		{"failed read", nil, dependencyErr},
@@ -1501,7 +1506,7 @@ func TestStatusArtifactReadFactsAreLogged(t *testing.T) {
 func TestInvalidConsolidationRecordIsAnExplicitStageFailure(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
-	h.objects[manifests.ConsolidationAttemptPath(normID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
+	h.objects[manifests.ConsolidateResultPath(normID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
 	h.execution.description.Status = types.ExecutionStatusFailed
 	logs := captureLogs(t)
 	c := h.report(t)
@@ -1521,4 +1526,18 @@ func TestCheckIsReportedWithoutAnEvidenceStore(t *testing.T) {
 	if c.Status != "in_progress" || strings.Contains(c.Output.Summary, "Diagnostics incomplete") {
 		t.Fatalf("check=%+v", c)
 	}
+}
+
+func (h *harness) consolidationResult() manifests.ConsolidateResult {
+	h.t.Helper()
+	reader, err := gzip.NewReader(bytes.NewReader(h.objects[manifests.ConsolidateResultPath(normID)]))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer reader.Close()
+	var result manifests.ConsolidateResult
+	if err := json.NewDecoder(reader).Decode(&result); err != nil {
+		h.t.Fatal(err)
+	}
+	return result
 }

@@ -119,7 +119,7 @@ func (c Catalog) Document(ctx context.Context) (CatalogDocument, error) {
 		return doc, e
 	}
 	if json.Unmarshal(raw, &doc) != nil || doc.Protocol != Protocol {
-		return doc, errors.New("release catalog format is not supported by this version; update manually as described in docs/browser-upgrades.md")
+		return doc, errors.New("release catalog format is not supported by this version")
 	}
 	return doc, nil
 }
@@ -176,9 +176,6 @@ func (c Catalog) Bundle(ctx context.Context, target Candidate) (install.Bundle, 
 
 // Compatible enforces the same-schema rule: updates never migrate the database.
 func (c Candidate) Compatible(installedSchema string) error {
-	if c.Schema == "" {
-		return fmt.Errorf("release %s does not declare its database schema and cannot be installed by an update", c.Version)
-	}
 	if installedSchema == "" || c.Schema != installedSchema {
 		return fmt.Errorf("release %s changes the database schema; updates only install releases with the same schema", c.Version)
 	}

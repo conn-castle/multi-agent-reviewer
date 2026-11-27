@@ -3,7 +3,6 @@
 package telemetry
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,8 +14,6 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/smithy-go"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
@@ -27,17 +24,11 @@ type phaseLogKey struct{}
 type Trace struct {
 	mu                              sync.Mutex
 	measurements                    *Measurements
-	store                           artifacts.Store
 	logOnly                         bool
-	bucket, prefix                  string
 	start                           time.Time
-	seq                             int
-	err                             error
 	runID, stage                    string
 	invocationID                    string
 	provider, reviewerID, attemptID string
-	// ctx retains the original stage deadline for the bounded diagnostic tail.
-	ctx context.Context
 }
 
 // TaskMeasurements holds the timing evidence for a stage that commits one result.
@@ -133,31 +124,9 @@ func Reviewer(ctx context.Context, provider, reviewerID, attemptID string) conte
 	return logctx.With(ctx, logctx.Provider, provider, logctx.ReviewerID, reviewerID, logctx.ProviderAttemptID, attemptID)
 }
 
-// With creates a unique stage attempt so retries cannot overwrite
-// previous timing evidence. The prefix carries run/provider/attempt identity.
-func With(ctx context.Context, store artifacts.Store, bucket, prefix string) (context.Context, *Trace, error) {
-	id, err := artifacts.NewID()
-	if err != nil {
-		return ctx, nil, failure.Wrap("timing identity could not be created", err)
-	}
-	t := &Trace{store: store, bucket: bucket, prefix: prefix + "/" + id, start: time.Now(), ctx: ctx}
-	if prior, _ := ctx.Value(key{}).(*Trace); prior != nil {
-		prior.mu.Lock()
-		t.start, t.runID, t.stage = prior.start, prior.runID, prior.stage
-		t.invocationID = prior.invocationID
-		t.provider, t.reviewerID, t.attemptID = prior.provider, prior.reviewerID, prior.attemptID
-		prior.mu.Unlock()
-	}
-	if err := t.captureTask(ctx); err != nil {
-		return ctx, nil, err
-	}
-	return context.WithValue(ctx, key{}, t), t, nil
-}
-
-// Collected snapshots the measurements recorded so far.
 func Collected(ctx context.Context) TaskMeasurements {
 	t, _ := ctx.Value(key{}).(*Trace)
-	if t == nil || t.measurements == nil {
+	if t == nil {
 		return TaskMeasurements{Events: []Event{}}
 	}
 	return t.collected()
@@ -166,6 +135,9 @@ func Collected(ctx context.Context) TaskMeasurements {
 func (t *Trace) collected() TaskMeasurements {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.measurements == nil {
+		return TaskMeasurements{Events: []Event{}}
+	}
 	return TaskMeasurements{Events: append([]Event{}, t.measurements.Events...), Task: t.measurements.Task}
 }
 
@@ -253,7 +225,7 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 		return func(Event, error) {}
 	}
 	t.mu.Lock()
-	recording := t.store != nil || t.measurements != nil || t.logOnly && slog.Default().Enabled(ctx, slog.LevelDebug)
+	recording := t.measurements != nil || t.logOnly && slog.Default().Enabled(ctx, slog.LevelDebug)
 	t.mu.Unlock()
 	if !recording {
 		return func(Event, error) {}
@@ -300,16 +272,10 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	}
 }
 
-// record writes private timing evidence and reports its first storage failure.
-// Ordinary uploads respect the stage deadline. Completion events and
-// already-ended work have diagnostic tails.
+// record collects a timing event or emits a debug log.
 func (t *Trace) record(ctx context.Context, event Event) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.err != nil {
-		return
-	}
-	t.seq++
 	event.Version = "stage-timing.v1"
 	event.Time = time.Now().UTC()
 	event.ElapsedMS = time.Since(t.start).Milliseconds()
@@ -332,9 +298,11 @@ func (t *Trace) record(ctx context.Context, event Event) {
 		}
 		return
 	}
+	if !t.logOnly {
+		return
+	}
 	body, err := json.Marshal(event)
 	if err != nil {
-		t.err = failure.Wrap("stage timing event could not be encoded", err)
 		return
 	}
 	if ctx == nil {
@@ -342,79 +310,17 @@ func (t *Trace) record(ctx context.Context, event Event) {
 	}
 	ctx = logctx.With(ctx, logctx.RunID, t.runID,
 		logctx.Provider, t.provider, logctx.ReviewerID, t.reviewerID, logctx.ProviderAttemptID, t.attemptID)
-	if t.logOnly {
-		slog.DebugContext(ctx, "stage_timing", "event", json.RawMessage(body))
-		return
-	}
-	if t.store != nil {
-		// Completion is diagnostic work after the operation has returned. Keep its
-		// separate bounded tail even when the caller's deadline expires mid-upload;
-		// never detach a live operation's started event or its retries. A live
-		// completion never outlasts the stage deadline by more than the cancelled
-		// tail, so hosts without a diagnostic deadline keep their exit margin.
-		if ctx.Err() != nil || event.Phase == "completed" {
-			end := time.Now().Add(20 * time.Second)
-			if ctx.Err() != nil {
-				end = time.Now().Add(cancelledTail)
-			} else if stage, ok := t.stageDeadline(); ok && stage.Add(cancelledTail).Before(end) {
-				end = stage.Add(cancelledTail)
-			}
-			tailCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
-			defer cancel()
-			ctx = tailCtx
-		}
-		err := t.putTiming(artifacts.WithExpectedFailureLevel(ctx, slog.LevelDebug), fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), body)
-		if err == nil {
-			return
-		}
-		t.err = failure.Wrap("stage timing evidence could not be retained", err)
-		attrs := []any{"prefix", t.prefix, "sequence", t.seq, "operation", event.Name, "error_type", fmt.Sprintf("%T", err), logctx.CauseOf(err).Attr()}
-		if errors.Is(err, errDiagnosticBudgetExhausted) {
-			attrs = append(attrs, "reason", "diagnostic_budget_exhausted")
-		}
-		if detail, ok := artifacts.ServiceMessage(err); ok {
-			attrs = append(attrs, "service_failure", detail)
-		}
-		slog.ErrorContext(context.WithoutCancel(ctx), "stage_timing_storage_failed", attrs...)
-	}
+	slog.DebugContext(ctx, "stage_timing", "event", json.RawMessage(body))
 }
 
-// All attempts, readback and backoff share this budget. Each network phase gets
-// a fresh child deadline so an ambiguous timeout can be reconciled safely.
-func (t *Trace) putTiming(ctx context.Context, key string, body []byte) error {
-	deadline := time.Now().Add(20 * time.Second)
-	if host, ok := ctx.Value(diagnosticDeadlineKey{}).(time.Time); ok && host.Before(deadline) {
-		if !time.Now().Before(host) {
-			// The host's mandatory completion work owns the remaining time.
-			return errDiagnosticBudgetExhausted
-		}
-		deadline = host
-	}
-	ctx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	size, sum := artifacts.HashBytes(body)
-	return artifacts.PutVerifiedWithAttemptTimeout(ctx, t.store, t.bucket, key, bytes.NewReader(body), size, sum, "application/json", 5*time.Second)
-}
-
-// cancelledTail bounds timing uploads after the stage's work has ended.
-const cancelledTail = 5 * time.Second
-
-// diagnosticBudgetExhausted means the host's completion reserve had begun, so
-// no timing upload was attempted. It is not the work or stage deadline.
+// diagnosticBudgetExhausted marks the host completion reserve.
 type diagnosticBudgetExhausted struct{}
 
 func (diagnosticBudgetExhausted) Error() string {
-	return "host diagnostic budget exhausted before timing upload"
+	return "host completion reserve began before task metadata was read"
 }
 
 var errDiagnosticBudgetExhausted error = diagnosticBudgetExhausted{}
-
-func (t *Trace) stageDeadline() (time.Time, bool) {
-	if t.ctx == nil {
-		return time.Time{}, false
-	}
-	return t.ctx.Deadline()
-}
 
 func safeIdentifier(s string) bool {
 	if len(s) == 0 || len(s) > 128 {
@@ -426,13 +332,4 @@ func safeIdentifier(s string) bool {
 		}
 	}
 	return true
-}
-
-// Finish uses the stage's current context so a storage failure carries
-// correlation discovered after the trace was created.
-func (t *Trace) Finish(ctx context.Context) error {
-	t.record(ctx, Event{Name: "stage", Phase: "completed"})
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.err
 }

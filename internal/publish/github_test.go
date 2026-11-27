@@ -17,7 +17,7 @@ import (
 
 func TestCreateInlineOnlyKeepsSingleCall(t *testing.T) {
 	t.Parallel()
-	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventApprove, InlineComments: []findings.InlineComment{{Path: "README", Line: 1, Side: findings.SideRight, Body: "Rename this."}}}
+	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment, InlineComments: []findings.InlineComment{{Path: "README", Line: 1, Side: findings.SideRight, Body: "Rename this."}}}
 	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
 	if err != nil {
 		t.Fatal(err)
@@ -33,9 +33,6 @@ func TestCreateInlineOnlyKeepsSingleCall(t *testing.T) {
 	if !bytes.Contains(gh.lastCreate, []byte(`"event":"COMMENT"`)) || !bytes.Contains(gh.lastCreate, []byte(`"path":"README"`)) {
 		t.Fatalf("payload=%s", gh.lastCreate)
 	}
-	if bytes.Contains(gh.lastCreate, []byte("file_comments")) {
-		t.Fatalf("file comments leaked into REST payload: %s", gh.lastCreate)
-	}
 	found, err := gh.publisher().FindMarker(context.Background(), "acme", "widget", 3, MarkerLine("abcdefghijklmnop"))
 	if err != nil || found == nil || found.ReviewID != created.ReviewID {
 		t.Fatalf("direct review not recoverable: %v %v", found, err)
@@ -46,7 +43,7 @@ func TestCreateReportsStringArrayDiagnostics(t *testing.T) {
 	t.Parallel()
 	review := findings.Review{
 		OverallMarkdown: "Looks good.",
-		Event:           findings.EventApprove,
+		Event:           findings.EventComment,
 		InlineComments:  []findings.InlineComment{{Body: "x", Path: "file.go", Line: 1, Side: findings.SideRight}},
 	}
 	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
@@ -67,29 +64,6 @@ func TestCreateReportsStringArrayDiagnostics(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "ghp_") {
 		t.Fatalf("leaked secret: %v", err)
-	}
-}
-
-func TestPublicationIsAdvisoryForEveryConsolidatedVerdict(t *testing.T) {
-	for _, event := range []findings.Event{findings.EventApprove, findings.EventRequestChanges, findings.EventComment} {
-		t.Run(string(event), func(t *testing.T) {
-			review := findings.Review{OverallMarkdown: "Please fix the defect.", Event: event, InlineComments: []findings.InlineComment{{Path: "README", Line: 1, Side: findings.SideRight, Body: "Original finding."}}}
-			request, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
-			if err != nil {
-				t.Fatal(err)
-			}
-			gh := newPublicationGitHub(t)
-			if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, request, nil); err != nil {
-				t.Fatal(err)
-			}
-			var payload ReviewRequest
-			if err := json.Unmarshal(gh.lastCreate, &payload); err != nil {
-				t.Fatal(err)
-			}
-			if payload.Event != "COMMENT" || !strings.Contains(payload.Body, "Please fix the defect.") || len(payload.Comments) != 1 || payload.Comments[0].Body != "Original finding." {
-				t.Fatalf("advisory publication lost findings or changed verdict: %s", gh.lastCreate)
-			}
-		})
 	}
 }
 
@@ -400,7 +374,7 @@ func (g *publicationGitHub) run(ctx context.Context, _ string, args []string, op
 }
 
 func reviewStateForEvent(event string) string {
-	return map[string]string{"COMMENT": "COMMENTED", "APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}[event]
+	return map[string]string{"COMMENT": "COMMENTED"}[event]
 }
 
 func methodOf(args []string) string {

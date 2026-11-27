@@ -356,12 +356,6 @@ export async function handleInstallationDownload(
         message:
           "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup) is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration. If retained controls report work or cannot prove the prior execution absent, preserve them and ask MAR support to inspect /multi-agent-reviewer/setup/control.execution plus identity/cache/build/selection and MultiAgentReviewer/MarAssets; do not delete setup/*.",
       });
-    if (saved.release?.installer_interface !== 5)
-      throw new AccountError(
-        409,
-        "unsupported_installer_interface",
-        "This saved authorization uses an unsupported installer. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; its release cannot be repinned.",
-      );
     if (!validRelease(saved.release))
       throw new Error("Saved installation release is invalid.");
     if (profile) {

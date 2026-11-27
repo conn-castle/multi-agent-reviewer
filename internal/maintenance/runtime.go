@@ -393,13 +393,6 @@ func (s Store) Ensure(ctx context.Context, w Writer, admission bool) error {
 		if native == nil || pin == nil || native.Value != w.Native {
 			return errors.New("native writer identity was reused with different work")
 		}
-		if pin.Value == "" && w.Pin != "" {
-			_, e := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Update: &types.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET pin=:new"), ConditionExpression: aws.String("#native=:native AND pin=:old"), ExpressionAttributeNames: map[string]string{"#native": "native"}, ExpressionAttributeValues: map[string]types.AttributeValue{":new": S(w.Pin), ":old": S(""), ":native": S(w.Native)}}}}})
-			if Conflict(e) {
-				return s.Ensure(ctx, w, admission)
-			}
-			return e
-		}
 		if w.Pin != "" && pin.Value != w.Pin {
 			return errors.New("native writer identity was reused with different work")
 		}

@@ -15,7 +15,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
@@ -24,9 +23,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
-// EvidenceConfig belongs to the trusted host, never the native child. Prefix
-// identifies one invocation; callers must not reuse it. No credential is stored
-// in metadata. A nil Store retains the same immutable chunks locally.
+// EvidenceConfig selects local capture or sealed storage for the trusted host.
+// Prefix identifies one invocation. Credential values are screened from capture
+// and omitted from metadata.
 type EvidenceConfig struct {
 	Store                                 artifacts.Store
 	Bucket, Prefix, Directory             string
@@ -51,9 +50,8 @@ func (c EvidenceConfig) correlation() []any {
 	return attrs
 }
 
-// EvidenceReference binds capture to its caller by a terminal index, a
-// terminal agent-output part, or an incomplete agent-output launch folder.
-// Path is run-relative or an exact private object key.
+// EvidenceReference identifies captured evidence by the step's result key or
+// the path to a local terminal index.json.
 type EvidenceReference struct {
 	Path      string `json:"path"`
 	SHA256    string `json:"sha256,omitempty"`
@@ -107,8 +105,7 @@ type EvidenceIndex struct {
 }
 
 // EvidenceInvocation identifies each process in a related native sequence.
-// Older captures omit this optional detail. Chunk invocation numbers bind the
-// original command, output and diagnostics to the corresponding terminal state.
+// Invocation numbers link the command, output and diagnostics to the terminal state.
 type EvidenceInvocation struct {
 	Number         int        `json:"number"`
 	Started        *time.Time `json:"started,omitempty"`
@@ -501,37 +498,6 @@ func SafeDiagnostic(body []byte) bool {
 	return true
 }
 
-// LocalEvidenceReference reads only the host-owned terminal index. A missing
-// index is explicit incomplete capture, including after abrupt container loss.
-func LocalEvidenceReference(dir, key string) *EvidenceReference {
-	ref := &EvidenceReference{Path: key, Gap: "terminal evidence index unavailable"}
-	f, err := os.OpenFile(filepath.Join(dir, "index.json"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return ref
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 8<<20 {
-		return ref
-	}
-	body, err := io.ReadAll(io.LimitReader(f, (8<<20)+1))
-	if err != nil {
-		return ref
-	}
-	index, err := DecodeEvidenceIndex(body)
-	if err != nil {
-		return ref
-	}
-	ref.SHA256 = sha256Hex(body)
-	ref.SizeBytes = int64(len(body))
-	ref.Complete = index.Complete
-	ref.Gap = index.Gap
-	if !ref.Complete && ref.Gap == "" {
-		ref.Gap = "capture incomplete"
-	}
-	return ref
-}
-
 // DecodeEvidenceIndex reads the host-owned terminal evidence summary.
 func DecodeEvidenceIndex(body []byte) (EvidenceIndex, error) {
 	var index EvidenceIndex
@@ -674,6 +640,9 @@ func redactEvidenceText(raw []byte, secrets []string) ([]byte, bool) {
 // ConfigureEvidence reads only this provider's existing credential files and
 // registers known token fields in memory. It never serializes the registry.
 func (cfg *Config) ConfigureEvidence(e EvidenceConfig) error {
+	if e.Store != nil && e.Sealed == nil {
+		return errors.New("remote evidence storage requires sealed capture")
+	}
 	if cfg.ClaudeOAuthToken != "" {
 		e.Secrets = append(e.Secrets, cfg.ClaudeOAuthToken)
 	}
@@ -842,7 +811,7 @@ func (c *evidenceCapture) upload() {
 	for item := range c.uploads {
 		if !failed {
 			started := time.Now()
-			err := c.write(item.chunk.Key, item.body, item.chunk.SHA256)
+			err := c.writeLocal(item.chunk.Key, item.body)
 			c.mu.Lock()
 			if err != nil {
 				failed, c.storageFailed = true, true
@@ -861,10 +830,6 @@ func (c *evidenceCapture) upload() {
 	}
 }
 
-func (c *evidenceCapture) write(key string, body []byte, hash string) error {
-	return c.writeContext(c.uploadCtx, key, body, hash)
-}
-
 func evidencePutTimeout(size int) time.Duration {
 	timeout := 10 * time.Second
 	if size > 0 {
@@ -876,12 +841,7 @@ func evidencePutTimeout(size int) time.Duration {
 	return timeout
 }
 
-func (c *evidenceCapture) writeContext(parent context.Context, key string, body []byte, hash string) error {
-	if c.cfg.Store != nil {
-		ctx, cancel := context.WithTimeout(parent, evidencePutTimeout(len(body)))
-		defer cancel()
-		return c.cfg.Store.PutImmutable(ctx, c.cfg.Bucket, key, bytes.NewReader(body), int64(len(body)), hash, "application/octet-stream")
-	}
+func (c *evidenceCapture) writeLocal(key string, body []byte) error {
 	if c.cfg.Directory == "" {
 		return errors.New("evidence destination absent")
 	}
@@ -967,7 +927,7 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	} else {
 		body, _ := json.MarshalIndent(c.index, "", "  ")
 		sum := sha256.Sum256(body)
-		err := c.writeContext(c.ctx, strings.TrimSuffix(c.cfg.Prefix, "/")+"/index.json", body, hex.EncodeToString(sum[:]))
+		err := c.writeLocal(strings.TrimSuffix(c.cfg.Prefix, "/")+"/index.json", body)
 		if err != nil {
 			c.gap("execution evidence index storage failed")
 		}

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"sync"
@@ -138,9 +137,8 @@ func (d retiredMidTransaction) Record(ctx context.Context, rec postgres.Record, 
 	return d.MemoryDB.Record(ctx, rec, beforeCommit)
 }
 
-// A passed lifecycle check must be followed directly by the write it allows:
-// no timing upload or other I/O may run between them, before the GitHub POST
-// or before the history COMMIT. The check's own timing is still recorded.
+// The GitHub POST and history COMMIT must follow their lifecycle checks
+// directly. The trace records the time spent on each check.
 func TestPublishWritesRightAfterItsLifecycleCheck(t *testing.T) {
 	var mu sync.Mutex
 	var calls []string
@@ -149,10 +147,7 @@ func TestPublishWritesRightAfterItsLifecycleCheck(t *testing.T) {
 		defer mu.Unlock()
 		calls = append(calls, call)
 	}
-	ctx, _, err := telemetry.With(context.Background(), timingLog{memStore: &memStore{objects: map[string][]byte{}}, log: log}, "bucket", "runs/abcdefghijklmnop/finalize/timing")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx, trace := telemetry.Collect(t.Context(), "finalize", "abcdefghijklmnop")
 	gh := newPublicationGitHub(t)
 	publisher := &GitHubPublisher{Client: githubcli.Client{Run: func(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
 		if opts.Before != nil {
@@ -189,28 +184,15 @@ func TestPublishWritesRightAfterItsLifecycleCheck(t *testing.T) {
 	if strings.Join(checks, ",") != "POST,COMMIT" {
 		t.Fatalf("each passed check must be followed directly by its write; after each check came %v; calls %v", checks, calls)
 	}
-	if recorded := strings.Count(strings.Join(calls, ","), "upload lifecycle_write_check completed"); recorded != 2 {
+	recorded := 0
+	for _, event := range trace.Measurements(ctx).Events {
+		if event.Name == "lifecycle_write_check" && event.Phase == "completed" {
+			recorded++
+		}
+	}
+	if recorded != 2 {
 		t.Fatalf("the check's timing was recorded %d times, want 2; calls %v", recorded, calls)
 	}
-}
-
-// timingLog logs each stage-timing upload by event name and phase.
-type timingLog struct {
-	*memStore
-	log func(string)
-}
-
-func (s timingLog) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error {
-	raw, err := io.ReadAll(body)
-	if err != nil {
-		return err
-	}
-	var event struct{ Name, Phase string }
-	if err := json.Unmarshal(raw, &event); err != nil {
-		return err
-	}
-	s.log("upload " + event.Name + " " + event.Phase)
-	return s.memStore.PutImmutable(ctx, bucket, key, bytes.NewReader(raw), size, sha256hex, contentType)
 }
 
 // committingDB logs COMMIT as soon as the commit-time check passes, as

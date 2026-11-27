@@ -77,9 +77,7 @@ func (s DynamoStore) Load(ctx context.Context) (Document, error) {
 	if !ok || rev.Value != strconv.FormatInt(d.Revision, 10) || d.Revision < 1 {
 		return Document{}, failure.New("invalid stored settings revision")
 	}
-	// A document saved before the roster limit still loads (see
-	// validateStored); Save and review execution enforce the limit.
-	if err := d.validateStored(); err != nil {
+	if err := d.Validate(); err != nil {
 		return Document{}, err
 	}
 	if d.Repositories == nil {

@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/aws/smithy-go"
 
@@ -17,51 +16,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
-
-// A committed result stays successful when only its timing evidence is lost:
-// the outcome is flagged diagnostics_incomplete and no stage_failure is logged.
-func TestPostCommitTelemetryFailureKeepsCommittedResult(t *testing.T) {
-	records := captureStageLogs(t)
-	ctx, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("storage unavailable")}, "bucket", "runs/abcdefghijklmnop/review/timing")
-	if err != nil {
-		t.Fatal(err)
-	}
-	code := 2
-	var primary error
-	out := Outcome{Status: StatusRecorded, Classification: "native_failed", Phase: "review", Message: "native failed", ExitCode: &code, Signal: "SIGTERM"}
-	finishStageTrace(ctx, &out, &primary, trace)
-	describeStage(context.Background(), "review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
-	if primary != nil || out.Status != StatusRecorded || !out.DiagnosticsIncomplete || out.CommittedStatus != "" {
-		t.Fatalf("committed result was failed by lost timing: %+v %v", out, primary)
-	}
-	if out.Message != "native failed" || out.Phase != "review" || out.ExitCode == nil || *out.ExitCode != 2 || out.Signal != "SIGTERM" {
-		t.Fatalf("replaced committed diagnosis: %+v", out)
-	}
-	for _, record := range records() {
-		if record["msg"] == "stage_failure" {
-			t.Fatalf("committed stage logged stage_failure: %v", record)
-		}
-	}
-	if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" {
-		t.Fatalf("timing loss was not an ERROR: %v", record)
-	}
-}
-
-func TestPostCommitTimingFailurePreservesCommittedFactAndPrimaryCause(t *testing.T) {
-	ctx, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("storage unavailable")}, "bucket", "runs/abcdefghijklmnop/review/timing")
-	if err != nil {
-		t.Fatal(err)
-	}
-	primary := context.DeadlineExceeded
-	out := Outcome{Status: StatusRecorded, Classification: "success"}
-	finishStageTrace(ctx, &out, &primary, trace)
-	describeStage(context.Background(), "review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
-	if out.CommittedStatus != StatusRecorded || !out.DiagnosticsIncomplete || out.Status != "review_failed" || out.RunID != "abcdefghijklmnop" || !errors.Is(primary, context.DeadlineExceeded) || reviewer.Classify(primary) != reviewer.TimedOut {
-		t.Fatalf("lost outcome/cause: %+v %v", out, primary)
-	}
-}
 
 func TestFixturePublicationNeverReportsRealPublication(t *testing.T) {
 	t.Setenv("MAR_FIXTURE_MODE", "1")
@@ -271,26 +226,6 @@ func TestStageFailureCarriesBranchIdentity(t *testing.T) {
 	}
 }
 
-func TestTimingLossKeepsAuthoredPrimaryMessageAndStagePhase(t *testing.T) {
-	records := captureStageLogs(t)
-	ctx, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("timing unavailable")}, "bucket", "runs/abcdefghijklmnop/preparation/timing")
-	if err != nil {
-		t.Fatal(err)
-	}
-	primary := failure.New("independent token permission failure")
-	out := Outcome{Status: StatusStageFailed, Phase: "acquire_github_credentials"}
-	finishStageTrace(ctx, &out, &primary, trace)
-	describeStage(context.Background(), "prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
-	if !out.DiagnosticsIncomplete || out.Phase != "acquire_github_credentials" || out.Message != "independent token permission failure" || !strings.Contains(reviewer.FailureSummary(primary), out.Message) || reviewer.Classify(primary) != reviewer.NativeFailed {
-		t.Fatalf("primary diagnosis lost: %+v %v", out, primary)
-	}
-	record := onlyRecord(t, records(), "stage_failure")
-	if record["phase"] != out.Phase || record["message"] != out.Message {
-		t.Fatalf("primary diagnosis not logged: %v", record)
-	}
-}
-
-// deniedRequest is a permanent S3 denial with a distinguishing request ID.
 type deniedRequest string
 
 func (e deniedRequest) Error() string                 { return "redacted" }
@@ -300,64 +235,6 @@ func (e deniedRequest) ErrorFault() smithy.ErrorFault { return smithy.FaultClien
 func (e deniedRequest) HTTPStatusCode() int           { return 403 }
 func (e deniedRequest) ServiceRequestID() string      { return string(e) }
 
-// timingStoreError is a permanent timing write failure that matches target.
-type timingStoreError struct{ target error }
-
-func (e timingStoreError) Error() string        { return "timing write ended" }
-func (e timingStoreError) Is(target error) bool { return target == e.target }
-
-func TestSecondaryTimingFailureDoesNotRelabelPrimary(t *testing.T) {
-	storage := func(operation, request string) error {
-		return artifacts.ServiceFailure(context.Background(), "S3", operation, "runs/abcdefghijklmnop/key", deniedRequest(request))
-	}
-	for _, tc := range []struct {
-		name     string
-		primary  func() error
-		timing   error
-		reason   string
-		deadline bool
-		request  string
-	}{
-		{name: "typed primary with timing deadline", primary: func() error {
-			return &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
-		}, timing: timingStoreError{context.DeadlineExceeded}, reason: "output_failed"},
-		{name: "typed primary with timing cancellation", primary: func() error {
-			return &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
-		}, timing: timingStoreError{context.Canceled}, reason: "output_failed"},
-		{name: "joined primary keeps its storage cause", primary: func() error {
-			// normalize joins a cause-free classification with the raw failure.
-			return errors.Join(&reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "launch", Message: "provider completion manifest is missing"}, storage("GetObject", "primary-request"))
-		}, timing: storage("PutObject", "timing-request"), reason: "launch_failed", request: "primary-request"},
-		{name: "untyped deadline around classified cause", primary: func() error {
-			return fmt.Errorf("stage ended: %w", errors.Join(context.DeadlineExceeded, &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution", Message: "native work timed out"}))
-		}, timing: storage("PutObject", "timing-request"), reason: "stage_deadline", deadline: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, trace, err := telemetry.With(context.Background(), &failStore{err: tc.timing}, "bucket", "runs/abcdefghijklmnop/extract/timing")
-			if err != nil {
-				t.Fatal(err)
-			}
-			records := captureStageLogs(t)
-			runErr := tc.primary()
-			out := Outcome{Status: StatusStageFailed}
-			finishStageTrace(ctx, &out, &runErr, trace)
-			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
-			if !errors.Is(runErr, tc.timing) || !out.DiagnosticsIncomplete {
-				t.Fatalf("timing failure was not retained as secondary: %+v %v", out, runErr)
-			}
-			record := onlyRecord(t, records(), "stage_failure")
-			if record["reason"] != tc.reason || record["deadline_exceeded"] != tc.deadline || record["cancelled"] != false {
-				t.Fatalf("timing failure relabeled primary: %v", record)
-			}
-			if request, _ := record["service_request_id"].(string); request != tc.request {
-				t.Fatalf("service metadata = %q, want primary %q: %v", request, tc.request, record)
-			}
-		})
-	}
-}
-
-// Any secondary that WithSecondary declares, not only timing, is excluded from
-// the primary's labels, however the join is wrapped or combined later.
 func TestDeclaredSecondaryDoesNotRelabelPrimary(t *testing.T) {
 	typed := func() error {
 		return &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
@@ -378,41 +255,6 @@ func TestDeclaredSecondaryDoesNotRelabelPrimary(t *testing.T) {
 			record := onlyRecord(t, records(), "stage_failure")
 			if record["reason"] != "output_failed" || record["deadline_exceeded"] != false || record["cancelled"] != false || record["service_request_id"] != nil {
 				t.Fatalf("declared secondary relabeled primary: %v", record)
-			}
-		})
-	}
-}
-
-// The documented exhausted-budget contract through the stage boundary: no
-// upload, diagnostics_incomplete, and no deadline label on the stage.
-func TestExhaustedTimingBudgetLeavesStageLabelsIntact(t *testing.T) {
-	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
-	for _, committed := range []bool{false, true} {
-		t.Run(map[bool]string{false: "failed stage", true: "committed stage"}[committed], func(t *testing.T) {
-			store := &memStore{objects: map[string][]byte{}}
-			ctx := telemetry.WithDiagnosticDeadline(context.Background(), time.Now().Add(-time.Second))
-			_, trace, err := telemetry.With(ctx, store, "bucket", "runs/abcdefghijklmnop/extract/timing")
-			if err != nil {
-				t.Fatal(err)
-			}
-			records := captureStageLogs(t)
-			var runErr error
-			out := Outcome{Status: StatusRecorded, Classification: "success"}
-			if !committed {
-				runErr = &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
-				out = Outcome{Status: StatusStageFailed}
-			}
-			finishStageTrace(ctx, &out, &runErr, trace)
-			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
-			if !out.DiagnosticsIncomplete || len(store.objects) != 0 || (runErr == nil) != committed {
-				t.Fatalf("outcome=%+v err=%v uploads=%d", out, runErr, len(store.objects))
-			}
-			if committed {
-				return
-			}
-			record := onlyRecord(t, records(), "stage_failure")
-			if record["reason"] != "output_failed" || record["deadline_exceeded"] != false || record["diagnostics_incomplete"] != true {
-				t.Fatalf("exhausted timing budget relabeled the stage: %v", record)
 			}
 		})
 	}

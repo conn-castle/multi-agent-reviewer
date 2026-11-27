@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"os"
 	"strings"
@@ -29,13 +32,18 @@ import (
 )
 
 func TestDecodeRequestRejectsBodiesAndUnknownFields(t *testing.T) {
-	if _, err := DecodeRequest([]byte(`{"bucket":"mar-dev-bucket","run_id":"abcdefghijklmnop","run_manifest":{"path":"run-manifest.json","size_bytes":1,"sha256":"` + strings.Repeat("a", 64) + `"},"provider_attempts":[{"provider":"codex","attempt":{"path":"providers/codex/review/codexattempt0001/manifest.json","size_bytes":1,"sha256":"` + strings.Repeat("b", 64) + `"}}],"body":"nope"}`)); err == nil {
+	valid := `{"bucket":"mar-dev-bucket","run_id":"abcdefghijklmnop","run_manifest":{"path":"run-manifest.json","size_bytes":1,"sha256":"` + strings.Repeat("a", 64) + `"},"provider_attempts":[{"provider":"codex","attempt":{"path":"review/codex/codex/codexattempt0001/result.json.gz","size_bytes":1,"sha256":"` + strings.Repeat("b", 64) + `"}}]}`
+	if _, err := DecodeRequest([]byte(valid)); err != nil {
+		t.Fatalf("valid request rejected: %v", err)
+	}
+	withBody := strings.TrimSuffix(valid, "}") + `,"body":"nope"}`
+	if _, err := DecodeRequest([]byte(withBody)); err == nil {
 		t.Fatal("request with a body field was accepted")
 	}
 }
 
 func TestRenderRejectsMarkerSentinelAndSharesPreviewBody(t *testing.T) {
-	review := findings.Review{OverallMarkdown: "Looks good.\n" + MarkerLine("abcdefghijklmnop"), Event: findings.EventApprove}
+	review := findings.Review{OverallMarkdown: "Looks good.\n" + MarkerLine("abcdefghijklmnop"), Event: findings.EventComment}
 	if _, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review); err == nil {
 		t.Fatal("sentinel in overall markdown was rendered")
 	}
@@ -94,7 +102,7 @@ func TestFindMarkerIgnoresPendingDraftBeforeSubmittedReview(t *testing.T) {
 }
 
 func TestCreatePostsExactRenderedPayload(t *testing.T) {
-	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventApprove, InlineComments: []findings.InlineComment{{Path: "src/components/human/ReviewDetail.tsx", Line: 149, Side: findings.SideRight, Body: "Check navigation."}}}
+	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment, InlineComments: []findings.InlineComment{{Path: "src/components/human/ReviewDetail.tsx", Line: 149, Side: findings.SideRight, Body: "Check navigation."}}}
 	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +139,7 @@ func TestPublishRecordsFailureWithoutGitHub(t *testing.T) {
 	fx.provider.Outcome = "failed"
 	fx.provider.Classification = string(reviewer.NativeFailed)
 	fx.provider.NativeOutput = nil
-	fx.putJSON(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID), fx.provider)
+	fx.putReview(fx.provider, fx.native)
 	req := fx.request(false)
 	pub := &FakePublisher{}
 	result, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub})
@@ -157,17 +165,21 @@ func TestPublishOmitsClassificationWhenAllProvidersFailed(t *testing.T) {
 	grok.Provider = reviewer.Grok
 	grok.ProviderAttemptID = grokID
 	grok.Classification = string(reviewer.TimedOut)
-	runRaw := fx.putJSON("run-manifest.json", fx.run)
+	runRaw, err := json.Marshal(fx.run)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	fx.putBytes(artifacts.PrepareResultPath, testevidence.Preparation(fx.t, runRaw, fx.diff))
 	size, sum := artifacts.HashBytes(runRaw)
 	fx.provider.Input.RunManifestSizeBytes = size
 	fx.provider.Input.RunManifestSHA256 = sum
 	grok.Input.RunManifestSizeBytes = size
 	grok.Input.RunManifestSHA256 = sum
-	fx.putJSON(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID), fx.provider)
-	fx.putJSON(manifests.ProviderAttemptPath(reviewer.Grok, grokID), grok)
+	fx.putReview(fx.provider, fx.native)
+	fx.putReview(grok, nil)
 
 	req := fx.request(false)
-	grokPath := manifests.ProviderAttemptPath(reviewer.Grok, grokID)
+	grokPath := manifests.ReviewResultPath(reviewer.Grok, reviewer.Grok, grokID)
 	graw := fx.store.objects[fx.key(grokPath)]
 	gsize, gsum := artifacts.HashBytes(graw)
 	req.ProviderAttempts = append(req.ProviderAttempts, ProviderAttemptRef{
@@ -206,7 +218,11 @@ func TestPublishPersistsReviewerKeysForRepeatedInstances(t *testing.T) {
 
 	settings.Instances = []reviewsettings.Instance{{ID: "opus-low", Label: "Opus low", Provider: reviewer.Claude, Reviewer: claude}, {ID: "opus-medium", Label: "Opus medium", Provider: reviewer.Claude, Reviewer: claude}}
 	fx.run.Settings = &reviewsettings.Snapshot{RepositoryID: fx.run.Repository.ID, Revision: 1, Settings: settings}
-	runRaw := fx.putJSON("run-manifest.json", fx.run)
+	runRaw, err := json.Marshal(fx.run)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	fx.putBytes(artifacts.PrepareResultPath, testevidence.Preparation(fx.t, runRaw, fx.diff))
 	size, sum := artifacts.HashBytes(runRaw)
 	ids := []string{"opus-low", "opus-medium"}
 	req := Request{
@@ -225,12 +241,12 @@ func TestPublishPersistsReviewerKeysForRepeatedInstances(t *testing.T) {
 		item.NativeOutput = nil
 		item.Input.RunManifestSizeBytes = size
 		item.Input.RunManifestSHA256 = sum
-		raw := fx.putJSON(manifests.ProviderAttemptPath(reviewer.Claude, attemptID), item)
+		raw := fx.putReview(item, nil)
 		asize, asum := artifacts.HashBytes(raw)
 		req.ProviderAttempts = append(req.ProviderAttempts, ProviderAttemptRef{
 			Provider:   reviewer.Claude,
 			ReviewerID: id,
-			Attempt:    manifests.ObjectIdentity{Path: manifests.ProviderAttemptPath(reviewer.Claude, attemptID), SizeBytes: asize, SHA256: asum},
+			Attempt:    manifests.ObjectIdentity{Path: manifests.ReviewResultPath(reviewer.Claude, id, attemptID), SizeBytes: asize, SHA256: asum},
 		})
 	}
 	db := NewMemoryDB()
@@ -329,7 +345,7 @@ func TestExistingPublicationStillRecordsAttempts(t *testing.T) {
 
 func TestVerifyFailureDoesNotWrite(t *testing.T) {
 	fx := newFixture(t)
-	fx.store.objects[fx.key("run-manifest.json")] = []byte("{")
+	fx.store.objects[fx.key(artifacts.PrepareResultPath)] = []byte("{")
 	db := NewMemoryDB()
 	pub := &FakePublisher{Login: "publisher"}
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub}); err == nil {
@@ -345,7 +361,7 @@ func TestImpossibleStageCombinationIsRejected(t *testing.T) {
 	fx.provider.Outcome = "failed"
 	fx.provider.Classification = string(reviewer.NativeFailed)
 	fx.provider.NativeOutput = nil
-	fx.putJSON(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID), fx.provider)
+	fx.putReview(fx.provider, fx.native)
 	req := fx.request(true)
 	if _, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
 		t.Fatal("failed provider with normalization was accepted")
@@ -355,7 +371,7 @@ func TestImpossibleStageCombinationIsRejected(t *testing.T) {
 func TestMissingProviderManifestFailsPublishStage(t *testing.T) {
 	fx := newFixture(t)
 	req := fx.request(true)
-	delete(fx.store.objects, fx.key(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID)))
+	delete(fx.store.objects, fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)))
 	if _, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil || !strings.Contains(err.Error(), "provider completion manifest could not be verified") {
 		t.Fatalf("err=%v", err)
 	}
@@ -371,7 +387,7 @@ func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)
-			store := &providerReadFailureStore{memStore: fx.store, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", fx.key(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID)), publisherServiceError{code: tc.code, status: tc.status})}
+			store := &providerReadFailureStore{memStore: fx.store, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)), publisherServiceError{code: tc.code, status: tc.status})}
 			_, err := Run(context.Background(), fx.request(true), Deps{Store: store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
 			if err == nil || !strings.Contains(err.Error(), "code="+tc.code) || !strings.Contains(err.Error(), "request_id=request-789") {
 				t.Fatalf("diagnosis was erased: %v", err)
@@ -382,18 +398,18 @@ func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.
 		fx := newFixture(t)
 		req := fx.request(true)
 		corrupt := []byte("not-json")
-		path := manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID)
+		path := manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)
 		fx.store.objects[fx.key(path)] = corrupt
 		req.ProviderAttempts[0].Attempt.SizeBytes, req.ProviderAttempts[0].Attempt.SHA256 = artifacts.HashBytes(corrupt)
 		_, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
-		if err == nil || !strings.Contains(err.Error(), "manifest is not JSON") || strings.Contains(err.Error(), "missing") {
+		if err == nil || !strings.Contains(err.Error(), "review result is invalid") || strings.Contains(err.Error(), "missing") {
 			t.Fatalf("corruption was misdiagnosed: %v", err)
 		}
 	})
 }
 
 func TestCreateRejectsDifferentCommit(t *testing.T) {
-	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventApprove}
+	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment}
 	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
 	if err != nil {
 		t.Fatal(err)
@@ -426,7 +442,7 @@ func TestPublishRejectsCreatedDifferentCommit(t *testing.T) {
 
 func TestPublishRejectsMarkerOnDifferentCommitWithoutDuplicate(t *testing.T) {
 	fx := newFixture(t)
-	rendered, err := Render(fx.runID, strings.Repeat("b", 40), findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventApprove})
+	rendered, err := Render(fx.runID, strings.Repeat("b", 40), findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +496,7 @@ func TestVerifyRejectsCredentialBearingCanonicalOutput(t *testing.T) {
 func TestVerifyRejectsInvalidCrossManifestLinkage(t *testing.T) {
 	fx := newFixture(t)
 	fx.norm.Input.Providers[0].NativeOutput.SHA256 = strings.Repeat("e", 64)
-	fx.putJSON(manifests.ConsolidationAttemptPath(fx.normID), fx.norm)
+	fx.putConsolidation()
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
 		t.Fatal("invalid native output linkage was accepted")
 	}
@@ -492,7 +508,7 @@ func TestVerifyRejectsFailedConsolidationWithMismatchedOptionalInput(t *testing.
 	fx.norm.Classification = string(reviewer.InvalidOutput)
 	fx.norm.ConsolidatedOutput = nil
 	fx.norm.Input.Providers[0].NativeOutput.SHA256 = strings.Repeat("e", 64)
-	fx.putJSON(manifests.ConsolidationAttemptPath(fx.normID), fx.norm)
+	fx.putConsolidation()
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
 		t.Fatal("failed normalization with mismatched input was accepted")
 	}
@@ -571,22 +587,6 @@ func TestPublishReportsPublisherRejectionWithoutSubstitute(t *testing.T) {
 	}
 }
 
-func TestVerifyRejectsMissingNativeOutput(t *testing.T) {
-	fx := newFixture(t)
-	delete(fx.store.objects, fx.key(manifests.ProviderOutputPath(reviewer.Codex, fx.providerID)))
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
-		t.Fatal("missing native output was accepted")
-	}
-}
-
-func TestVerifyRejectsTamperedInstruction(t *testing.T) {
-	fx := newFixture(t)
-	fx.store.objects[fx.key(manifests.ConsolidationInstructionPath(fx.normID))] = []byte("tampered instruction")
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
-		t.Fatal("tampered instruction was accepted")
-	}
-}
-
 type fixture struct {
 	t             *testing.T
 	store         *memStore
@@ -602,7 +602,6 @@ type fixture struct {
 	warnings      manifests.FidelityWarnings
 	diff          []byte
 	normalized    []byte
-	evidence      []byte
 	canonical     []byte
 }
 
@@ -619,7 +618,6 @@ func newFixture(t *testing.T) *fixture {
 		providerID: "codexattempt0001",
 		normID:     "aggregatenorm000",
 		native:     []byte("useful review"),
-		evidence:   []byte(`{"calls":[]}` + "\n"),
 		diff: []byte(`diff --git a/README b/README
 --- a/README
 +++ b/README
@@ -650,6 +648,7 @@ func newFixture(t *testing.T) *fixture {
 		},
 	}
 	fx.provider = manifests.ProviderAttempt{
+		CheckoutIntegrity: "unknown",
 		SchemaVersion:     manifests.ProviderAttemptSchema,
 		RunID:             fx.runID,
 		ProviderAttemptID: fx.providerID,
@@ -666,7 +665,7 @@ func newFixture(t *testing.T) *fixture {
 		StartedAt:      "2026-09-04T04:00:00Z",
 		CompletedAt:    "2026-09-04T04:01:00Z",
 		ElapsedMS:      1000,
-		NativeOutput:   &manifests.RetainedObject{Path: "native-output", SizeBytes: int64(len(fx.native)), SHA256: sumOf(fx.native)},
+		NativeOutput:   &manifests.RetainedObject{SizeBytes: int64(len(fx.native)), SHA256: sumOf(fx.native)},
 	}
 	normalizeInstruction, normalizeVersion, _ := findings.InstructionFor(findings.OpNormalize)
 	fx.normalization = manifests.NormalizationAttempt{Agent: "codex",
@@ -685,7 +684,7 @@ func newFixture(t *testing.T) *fixture {
 		Instruction:            &manifests.VersionedObject{Path: "instruction", SizeBytes: int64(len(normalizeInstruction)), SHA256: sumOf([]byte(normalizeInstruction)), Version: normalizeVersion},
 		NormalizationOutput:    &manifests.RetainedObject{Path: "extraction-output", SizeBytes: int64(len(fx.normalized)), SHA256: sumOf(fx.normalized)},
 		CallLog:                &manifests.RetainedObject{Path: "call-log", SizeBytes: 3, SHA256: sumOf([]byte("[]\n"))},
-		ExecutionEvidence:      &reviewer.EvidenceReference{Path: manifests.NormalizationPath(reviewer.Codex, fx.normID, "evidence/call-1/index.json"), SizeBytes: int64(len(fx.evidence)), SHA256: sumOf(fx.evidence), Complete: true},
+		ExecutionEvidence:      &reviewer.EvidenceReference{Path: manifests.NormalizeResultPath(reviewer.Codex, fx.normID), Complete: true},
 	}
 	groupInstruction, groupVersion, _ := findings.InstructionFor(findings.OpConsolidate)
 	fx.norm = manifests.ConsolidationAttempt{Agent: "codex",
@@ -705,6 +704,7 @@ func newFixture(t *testing.T) *fixture {
 		Instruction:            &manifests.VersionedObject{Path: "instruction", SizeBytes: int64(len(groupInstruction)), SHA256: sumOf([]byte(groupInstruction)), Version: groupVersion},
 		OutputSchema:           &manifests.VersionedObject{Path: "output-schema", SizeBytes: 2, SHA256: sumOf([]byte("{}")), Version: findings.SchemaVersion},
 	}
+	fx.norm.Warnings = &manifests.RetainedObject{}
 	fx.warnings = manifests.FidelityWarnings{SchemaVersion: manifests.FidelityWarningsSchema, RunID: fx.runID, ConsolidationAttemptID: fx.normID, Warnings: []manifests.FidelityWarningRecord{}}
 	fx.putAll()
 	return fx
@@ -744,21 +744,21 @@ func normalizeFindings(t *testing.T, native []byte, entries ...string) []byte {
 	return raw
 }
 
-// putAll writes every object and then each manifest after the objects it
-// links, mirroring the stages' manifest-last commit order.
+// putAll seeds the committed stage results and their content links.
 func (fx *fixture) putAll() {
-	fx.putBytes("checkout.tar.gz", []byte("checkout"))
-	fx.putBytes("diff.patch", fx.diff)
-	runRaw := fx.putJSON("run-manifest.json", fx.run)
+	runRaw, err := json.Marshal(fx.run)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	fx.putBytes(artifacts.PrepareResultPath, testevidence.Preparation(fx.t, runRaw, fx.diff))
 	size, sum := artifacts.HashBytes(runRaw)
 	runLink := manifests.LinkedObject{Path: "run-manifest.json", SizeBytes: size, SHA256: sum}
 	fx.provider.Input.RunManifestSizeBytes = size
 	fx.provider.Input.RunManifestSHA256 = sum
-	providerPath := manifests.ProviderAttemptPath(fx.provider.Provider, fx.provider.ProviderAttemptID)
-	providerRaw := fx.putJSON(providerPath, fx.provider)
+	providerPath := manifests.ReviewResultPath(fx.provider.Provider, fx.provider.ReviewerKey(), fx.provider.ProviderAttemptID)
+	providerRaw := fx.putReview(fx.provider, fx.native)
 	psize, psum := artifacts.HashBytes(providerRaw)
 	native := LinkedNative(fx)
-	fx.putBytes(manifests.ProviderOutputPath(fx.provider.Provider, fx.provider.ProviderAttemptID), fx.native)
 
 	providers := []manifests.ConsolidationProviderInput{{
 		Provider:          fx.provider.Provider,
@@ -772,8 +772,8 @@ func (fx *fixture) putAll() {
 			fx.failed[i].Input.RunManifestSizeBytes = size
 			fx.failed[i].Input.RunManifestSHA256 = sum
 		}
-		path := manifests.ProviderAttemptPath(fx.failed[i].Provider, fx.failed[i].ProviderAttemptID)
-		fsize, fsum := artifacts.HashBytes(fx.putJSON(path, fx.failed[i]))
+		path := manifests.ReviewResultPath(fx.failed[i].Provider, fx.failed[i].ReviewerKey(), fx.failed[i].ProviderAttemptID)
+		fsize, fsum := artifacts.HashBytes(fx.putReview(fx.failed[i], nil))
 		providers = append(providers, manifests.ConsolidationProviderInput{
 			ReviewerID:        fx.failed[i].ReviewerID,
 			Provider:          fx.failed[i].Provider,
@@ -782,59 +782,114 @@ func (fx *fixture) putAll() {
 		})
 	}
 
-	key := fx.normalization.ReviewerKey()
 	fx.normalization.Input = &manifests.NormalizationInput{
 		RunManifest:     runLink,
 		ProviderAttempt: manifests.LinkedObject{Path: providerPath, SizeBytes: psize, SHA256: psum},
 		Source:          native,
 	}
-	normalizeInstruction, _, _ := findings.InstructionFor(findings.OpNormalize)
-	fx.putBytes(manifests.NormalizationPath(key, fx.normID, "instruction"), []byte(normalizeInstruction))
-	fx.putBytes(manifests.NormalizationPath(key, fx.normID, "extraction-output"), fx.normalized)
-	fx.putBytes(manifests.NormalizationPath(key, fx.normID, "call-log"), []byte("[]\n"))
-	fx.putBytes(fx.normalization.ExecutionEvidence.Path, fx.evidence)
 
 	fx.norm.Input = &manifests.ConsolidationInput{
 		RunManifest: runLink,
 		Diff:        manifests.LinkedObject{Path: "diff.patch", SizeBytes: int64(len(fx.diff)), SHA256: sumOf(fx.diff)},
 		Providers:   providers,
 	}
-	groupInstruction, _, _ := findings.InstructionFor(findings.OpConsolidate)
-	fx.putBytes(manifests.ConsolidationInstructionPath(fx.normID), []byte(groupInstruction))
-	fx.putBytes(manifests.ConsolidationSchemaPath(fx.normID), []byte("{}"))
-	fx.putBytes(manifests.ConsolidationOutputPath(fx.normID), fx.canonical)
-	fx.putBytes(manifests.ConsolidationCallLogPath(fx.normID), []byte("[]\n"))
 	fx.putManifests()
 }
 
 // putManifests commits the normalization manifest, then the warnings and
 // consolidation manifest that link it, after a test changes any of them.
 func (fx *fixture) putManifests() {
-	key := fx.normalization.ReviewerKey()
-	path := manifests.NormalizationAttemptPath(key, fx.normID)
-	esize, esum := artifacts.HashBytes(fx.putJSON(path, fx.normalization))
+	m := fx.normalization
+	path := manifests.NormalizeResultPath(m.ReviewerKey(), fx.normID)
+	instruction, _, _ := findings.InstructionFor(findings.OpNormalize)
+	capture := normalizeFixtureCapture(fx.t, m)
+	m.ExecutionEvidence = &reviewer.EvidenceReference{Path: path, Complete: true}
+	n := manifests.NormalizeResult{SchemaVersion: manifests.NormalizeResultSchema, Manifest: m,
+		Instruction: []byte(instruction), Findings: fx.normalized, CallLog: []byte("[]\n"),
+		Measurements: telemetry.UnstartedMeasurements(), Capture: capture}
+	if m.NormalizationOutput == nil {
+		n.Findings = nil
+	}
+	raw := testevidence.Gzip(fx.t, n)
+	fx.putBytes(path, raw)
+	esize, esum := artifacts.HashBytes(raw)
 	normalization := manifests.LinkedObject{Path: path, SizeBytes: esize, SHA256: esum}
 	fx.norm.Input.Providers[0].Normalization = &normalization
 	for i := range fx.warnings.Warnings {
 		fx.warnings.Warnings[i].Normalization = normalization
 	}
-	wsize, wsum := artifacts.HashBytes(fx.putJSON(manifests.ConsolidationWarningsPath(fx.normID), fx.warnings))
-	fx.norm.Warnings = &manifests.RetainedObject{Path: "warnings", SizeBytes: wsize, SHA256: wsum}
-	fx.putJSON(manifests.ConsolidationAttemptPath(fx.normID), fx.norm)
+	fx.putConsolidation()
+}
+
+func normalizeFixtureCapture(t testing.TB, m manifests.NormalizationAttempt) *reviewer.SealedEvidence {
+	t.Helper()
+	identity := agentoutput.Invocation{Local: "localcapture0001"}
+	spool := agentoutput.NewSpool(identity, false, nil)
+	part, _, _ := spool.Finish()
+	final, _, err := agentoutput.EncodeSealedPart(part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &reviewer.SealedEvidence{Identity: identity, FinalPart: final, Parts: []agentoutput.PartInfo{},
+		Metadata: reviewer.EvidenceIndex{Version: "execution-evidence.v1", Operation: string(findings.OpNormalize),
+			Provider: m.Agent, Model: m.Model, Reasoning: m.Reasoning, Complete: true},
+	}
+}
+
+func (fx *fixture) putReview(m manifests.ProviderAttempt, native []byte) []byte {
+	if m.NativeOutput == nil {
+		native = nil
+	}
+	result := manifests.ReviewResult{SchemaVersion: manifests.ReviewResultSchema, Manifest: m, NativeOutput: native, Measurements: telemetry.UnstartedMeasurements()}
+	body := testevidence.Gzip(fx.t, result)
+	fx.putBytes(manifests.ReviewResultPath(m.Provider, m.ReviewerKey(), m.ProviderAttemptID), body)
+	return body
+}
+
+func (fx *fixture) putConsolidation() {
+	warnings, err := json.Marshal(fx.warnings)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	wsize, wsum := artifacts.HashBytes(warnings)
+	if fx.norm.Warnings != nil {
+		fx.norm.Warnings = &manifests.RetainedObject{Path: "warnings", SizeBytes: wsize, SHA256: wsum}
+	} else {
+		warnings = nil
+	}
+	groupInstruction, _, _ := findings.InstructionFor(findings.OpConsolidate)
+	result := manifests.ConsolidateResult{SchemaVersion: manifests.ConsolidateResultSchema, Manifest: fx.norm,
+		Measurements: telemetry.UnstartedMeasurements(), Warnings: warnings}
+	if fx.norm.Instruction != nil {
+		result.Instruction = []byte(groupInstruction)
+	}
+	if fx.norm.OutputSchema != nil {
+		result.OutputSchema = []byte("{}")
+	}
+	if fx.norm.CallLog != nil {
+		result.CallLog = []byte("[]\n")
+	}
+	if fx.norm.ConsolidatedOutput != nil {
+		result.Output = fx.canonical
+	}
+	fx.putBytes(manifests.ConsolidateResultPath(fx.normID), testevidence.Gzip(fx.t, result))
 }
 
 func LinkedNative(fx *fixture) manifests.LinkedObject {
 	return manifests.LinkedObject{
-		Path:      manifests.ProviderOutputPath(fx.provider.Provider, fx.provider.ProviderAttemptID),
+		Path:      manifests.ReviewResultPath(fx.provider.Provider, fx.provider.ReviewerKey(), fx.provider.ProviderAttemptID),
 		SizeBytes: int64(len(fx.native)),
 		SHA256:    sumOf(fx.native),
 	}
 }
 
 func (fx *fixture) request(withNorm bool) Request {
-	runRaw := fx.store.objects[fx.key("run-manifest.json")]
+	runRaw, err := json.Marshal(fx.run)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
 	rsize, rsum := artifacts.HashBytes(runRaw)
-	providerPath := manifests.ProviderAttemptPath(fx.provider.Provider, fx.provider.ProviderAttemptID)
+	providerPath := manifests.ReviewResultPath(fx.provider.Provider, fx.provider.ReviewerKey(), fx.provider.ProviderAttemptID)
 	praw := fx.store.objects[fx.key(providerPath)]
 	psize, psum := artifacts.HashBytes(praw)
 	req := Request{
@@ -847,12 +902,12 @@ func (fx *fixture) request(withNorm bool) Request {
 		}},
 	}
 	for _, failed := range fx.failed {
-		path := manifests.ProviderAttemptPath(failed.Provider, failed.ProviderAttemptID)
+		path := manifests.ReviewResultPath(failed.Provider, failed.ReviewerKey(), failed.ProviderAttemptID)
 		fsize, fsum := artifacts.HashBytes(fx.store.objects[fx.key(path)])
 		req.ProviderAttempts = append(req.ProviderAttempts, ProviderAttemptRef{Provider: failed.Provider, ReviewerID: failed.ReviewerID, Attempt: manifests.ObjectIdentity{Path: path, SizeBytes: fsize, SHA256: fsum}})
 	}
 	if withNorm {
-		npath := manifests.ConsolidationAttemptPath(fx.norm.ConsolidationAttemptID)
+		npath := manifests.ConsolidateResultPath(fx.norm.ConsolidationAttemptID)
 		nraw := fx.store.objects[fx.key(npath)]
 		nsize, nsum := artifacts.HashBytes(nraw)
 		id := manifests.ObjectIdentity{Path: npath, SizeBytes: nsize, SHA256: nsum}
@@ -877,18 +932,7 @@ func (fx *fixture) replaceConsolidated(body []byte) {
 	fx.canonical = append([]byte(nil), body...)
 	fx.norm.ConsolidatedOutput.SizeBytes = int64(len(body))
 	fx.norm.ConsolidatedOutput.SHA256 = sumOf(body)
-	fx.putBytes(manifests.ConsolidationOutputPath(fx.norm.ConsolidationAttemptID), body)
-	fx.putJSON(manifests.ConsolidationAttemptPath(fx.norm.ConsolidationAttemptID), fx.norm)
-}
-
-func (fx *fixture) putJSON(rel string, value any) []byte {
-	raw, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		fx.t.Fatal(err)
-	}
-	raw = append(raw, '\n')
-	fx.putBytes(rel, raw)
-	return raw
+	fx.putConsolidation()
 }
 
 type countingStore struct {
@@ -923,7 +967,7 @@ type providerReadFailureStore struct {
 }
 
 func (s *providerReadFailureStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if strings.Contains(key, "/providers/") && strings.HasSuffix(key, "/manifest.json") {
+	if strings.Contains(key, "/review/") && strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
 		return 0, "", s.err
 	}
 	return s.memStore.GetExact(ctx, bucket, key, dest, max)
@@ -1012,4 +1056,24 @@ func TestPublicationLogBudget(t *testing.T) {
 		t.Fatalf("publication=%+v created=%d history=%d err=%v", result, pub.Creates, len(db.Runs), err)
 	}
 	logbudgettest.Check(t, logbudget.PublishRun, logs.Bytes())
+}
+
+func TestVerifiedArtifactIntegrityFailureNamesResultPath(t *testing.T) {
+	for _, isReview := range []bool{true, false} {
+		fx := newFixture(t)
+		req := fx.request(true)
+		ref, message := req.ConsolidationAttempt, "consolidation attempt manifest could not be verified"
+		if isReview {
+			ref, message = &req.ProviderAttempts[0].Attempt, "provider completion manifest could not be verified"
+		}
+		path := ref.Path
+		ref.SHA256 = strings.Repeat("f", 64)
+		t.Run(path, func(t *testing.T) {
+			var detail *Error
+			_, err := Run(t.Context(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "mar[bot]"}})
+			if !errors.Is(err, artifacts.ErrIntegrity) || !errors.As(err, &detail) || detail.Phase != "s3" || detail.Message != message+": "+path {
+				t.Fatalf("wrong integrity diagnosis for %s: %v", path, err)
+			}
+		})
+	}
 }

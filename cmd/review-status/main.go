@@ -47,7 +47,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const (
@@ -105,10 +104,14 @@ func main() {
 	}
 	rawConfig := cfg
 	cfg = maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))
-	handler, err := newHandler(mode, os.Getenv, awsClients{
-		S3: s3.NewFromConfig(cfg), ECR: ecr.NewFromConfig(cfg), DynamoDB: dynamodb.NewFromConfig(cfg),
+	clients := awsClients{
+		ECR: ecr.NewFromConfig(cfg), DynamoDB: dynamodb.NewFromConfig(cfg),
 		SFN: sfn.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Lambda: awslambda.NewFromConfig(cfg),
-	})
+	}
+	if mode != "ecs-stopped" {
+		clients.S3 = s3.NewFromConfig(cfg)
+	}
+	handler, err := newHandler(mode, os.Getenv, clients)
 	if err != nil {
 		logStartupFailure(mode, err)
 		os.Exit(1)
@@ -203,7 +206,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 				return nil, &startupError{Reason: "ecs_completion_canary_execution_invalid"}
 			}
 		}
-		b := ecscompletion.Broker{Tasks: c.ECS, Store: &artifacts.S3{Client: c.S3}, Cluster: env("MAR_CLUSTER_ARN"), Bucket: env("MAR_BUCKET"), Definitions: definitions, ExecutionPrefixes: prefixes, CanaryPrefix: canaryPrefix}
+		b := ecscompletion.Broker{Cluster: env("MAR_CLUSTER_ARN"), Definitions: definitions, ExecutionPrefixes: prefixes, CanaryPrefix: canaryPrefix}
 		if mode == "ecs-stopped" {
 			b.StopOnlyTasks, err = ecscompletion.DecodeStopOnlyTasks([]byte(env("MAR_STOP_ONLY_TASKS")), b.Cluster)
 			if err != nil {
@@ -226,7 +229,8 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		if !ok {
 			return nil, &startupError{Reason: "ecs_callback_client_unavailable"}
 		}
-		b.States = states
+		b.States, b.Tasks = states, c.ECS
+		b.Store, b.Bucket = &artifacts.S3{Client: c.S3}, env("MAR_BUCKET")
 		return func(ctx context.Context, raw json.RawMessage) (ecscompletion.Result, error) {
 			var req ecscompletion.Request
 			if len(raw) > 4096 || json.Unmarshal(raw, &req) != nil {
@@ -283,7 +287,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 					modes++
 				}
 			}
-			if modes != 1 || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "" {
+			if modes != 1 || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin {
 				slog.ErrorContext(ctx, "review_extraction_request_rejected", "handler_mode", "extraction", "classification", string(reviewer.InvalidRequest), "reason", "mixed_or_missing_extraction")
 				return reviewstatus.Result{}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "Normalize handler accepts only a Normalize report or an aggregate retry probe"}
 			}
@@ -606,9 +610,6 @@ func rawStageContext(ctx context.Context, raw json.RawMessage, budget time.Durat
 // deadline. Without a deadline (direct callers) it only adds cancellation.
 func workContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if deadline, ok := ctx.Deadline(); ok {
-		// Reporter completion has no further workflow check, but must return its
-		// typed response before the stage/runtime's hard deadline.
-		ctx = telemetry.WithDiagnosticDeadline(ctx, deadline.Add(-time.Second))
 		if original, ok := cloudstage.ExecutionBound(ctx); ok && original.Equal(deadline) {
 			return context.WithDeadlineCause(ctx, deadline.Add(-reportReserve), cloudstage.ErrExecutionDeadline)
 		}
@@ -621,9 +622,6 @@ func workContext(ctx context.Context) (context.Context, context.CancelFunc) {
 // one; the reporter itself verifies it belongs to the configured workflow.
 func reportedExecution(event reviewstatus.Event) string {
 	arn := event.ExecutionARN
-	if arn == "" {
-		arn = event.Detail.ExecutionARN
-	}
 	if !strings.HasPrefix(arn, "arn:") || len(arn) > 2048 || strings.ContainsFunc(arn, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
 		return ""
 	}
@@ -686,7 +684,7 @@ func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result revi
 	}
 	classification, phase := reportClassification(err)
 	primary := reviewstatus.PrimaryFailure(err)
-	attrs := []any{"run_id", result.RunID, "execution_arn", event.ExecutionARN, "event_execution_arn", event.Detail.ExecutionARN,
+	attrs := []any{"run_id", result.RunID, "execution_arn", event.ExecutionARN,
 		"attempt", 1, "max_attempts", 1, "will_retry", false, "workflow_will_retry", false, "reason", "report_failed",
 		"classification", classification, "phase", phase, "failure", reviewer.FailureMessage(primary), "error_type", fmt.Sprintf("%T", primary)}
 	if others := reviewstatus.Failures(err)[1:]; len(others) > 0 {

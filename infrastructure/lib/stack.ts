@@ -93,41 +93,24 @@ const WORKFLOW_RUNTIME = {
   platform_version: "LATEST",
 };
 
-const LEGACY_REVIEW_MANIFEST = "runs/*/providers/*/review/*/manifest.json";
-const LEGACY_REVIEW_LAUNCH =
-  "runs/*/providers/*/review/*/evidence/launch/*.json";
+// Matches deployment.Parameter in Go.
+const DEPLOYMENT_PARAMETER = "/multi-agent-reviewer/hosted/deployment";
+
 const REVIEW_RESULT = "runs/*/review/*/*/*/result.json.gz";
 const REVIEW_LAUNCH = "runs/*/review/*/*/*/evidence/launch/*.json";
 const REVIEW_RECONCILIATION_FAILURE =
   "runs/*/review/*/*/*/evidence/reconciliation-failures/*.json";
 function providerReviewPath(pattern: string, provider: string): string {
-  return pattern
-    .replace("runs/*/providers/*/", `runs/*/providers/${provider}/`)
-    .replace("runs/*/review/*/", `runs/*/review/${provider}/`);
+  return pattern.replace("runs/*/review/*/", `runs/*/review/${provider}/`);
 }
 
-const REVIEW_COMMITS = [LEGACY_REVIEW_MANIFEST, REVIEW_RESULT];
 const REVIEW_WRITES = [REVIEW_RESULT, "runs/*/review/*/*/*/output/*.gz"];
 
-// Review attempts can be reused from before the result layout shipped.
-const NATIVE_SOURCE_OBJECTS = [
-  ...REVIEW_COMMITS,
-  "runs/*/providers/*/review/*/native-output",
-  LEGACY_REVIEW_LAUNCH,
-  REVIEW_LAUNCH,
-];
+const NATIVE_SOURCE_OBJECTS = [REVIEW_RESULT, REVIEW_LAUNCH];
 
 const NORMALIZE_RESULT = "runs/*/normalize/*/*/result.json.gz";
 const CONSOLIDATE_RESULT = "runs/*/consolidate/*/result.json.gz";
 const NORMALIZE_LAUNCH = "runs/*/normalize/*/*/launch-evidence";
-const NORMALIZE_COMMITS = [
-  "runs/*/extraction/*/*/manifest.json",
-  NORMALIZE_RESULT,
-];
-const CONSOLIDATE_COMMITS = [
-  "runs/*/normalization/*/manifest.json",
-  CONSOLIDATE_RESULT,
-];
 const NORMALIZE_WRITES = [
   NORMALIZE_RESULT,
   "runs/*/normalize/*/*/output/??????.gz",
@@ -137,42 +120,19 @@ const CONSOLIDATE_WRITES = [
   "runs/*/consolidate/*/output/??????.gz",
 ];
 
-// Consolidate, branch reporting and Resume still verify historical Normalize
-// payloads and their capture reference. New payloads are inline.
-const HISTORICAL_NORMALIZE_MEMBERS = [
-  ...["instruction", "extraction-output", "call-log", "launch-evidence"].map(
-    (name) => `runs/*/extraction/*/*/${name}`,
-  ),
-  "runs/*/extraction/*/*/evidence/*/index.json",
-  "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
-];
-const CONSOLIDATE_VERIFICATION = [
-  "runs/*/normalization/*/*",
-  CONSOLIDATE_RESULT,
-];
-
 // Branch status records orchestration failure at the canonical result key.
 const NORMALIZATION_FAILURE_OBJECTS = [NORMALIZE_LAUNCH, NORMALIZE_RESULT];
 
 const SNAPSHOT_OBJECT = "snapshots/*/*.tar.gz";
-const PREPARE_COMMIT_READS = [
-  "runs/*/run-manifest.json",
-  "runs/*/prepare/result.json.gz",
-];
-const PREPARED_RUN_OBJECTS = [PREPARE_COMMIT_READS[1], SNAPSHOT_OBJECT];
-// Replay and capacity fallback protect partial uploads from either layout.
-const LEGACY_PREPARED_RUN_OBJECTS = [
-  PREPARE_COMMIT_READS[0],
-  "runs/*/checkout.tar.gz",
-  "runs/*/diff.patch",
-];
+const PREPARE_RESULT = "runs/*/prepare/result.json.gz";
+const PREPARED_RUN_OBJECTS = [PREPARE_RESULT, SNAPSHOT_OBJECT];
 
 // The objects Publish probes by exact key before reading.
 const PUBLISH_EXACT_OBJECTS = [
-  ...PREPARE_COMMIT_READS,
-  ...REVIEW_COMMITS,
-  ...NORMALIZE_COMMITS,
-  ...CONSOLIDATE_COMMITS,
+  PREPARE_RESULT,
+  REVIEW_RESULT,
+  NORMALIZE_RESULT,
+  CONSOLIDATE_RESULT,
 ];
 const PUBLISH_RESULT = "runs/*/publish/*-*/result.json";
 // Every object the Check reporter reads. Its ListBucket is conditioned
@@ -181,31 +141,24 @@ const PUBLISH_RESULT = "runs/*/publish/*-*/result.json";
 const RECOVERY_READS = [
   "runs/*/execution-input.json",
   "runs/*/recovery/*/execution-input.json",
-  "runs/*/checkout.tar.gz",
   SNAPSHOT_OBJECT,
-  "runs/*/diff.patch",
   "deployments/*.json",
 ];
 
 const REPORTING_READS = [
-  "runs/*/head.json",
-  "runs/*/preparation.json",
   "runs/*/admission.json",
-  ...PREPARE_COMMIT_READS,
+  PREPARE_RESULT,
   ...NATIVE_SOURCE_OBJECTS,
-  ...NORMALIZE_COMMITS,
+  NORMALIZE_RESULT,
   NORMALIZE_LAUNCH,
-  ...HISTORICAL_NORMALIZE_MEMBERS,
-  ...CONSOLIDATE_COMMITS,
-  "runs/*/normalization/*/warnings",
+  CONSOLIDATE_RESULT,
 ];
 
 const NORMALIZATION_STATUS_READS = [
-  ...PREPARE_COMMIT_READS,
+  PREPARE_RESULT,
   ...NATIVE_SOURCE_OBJECTS,
-  ...NORMALIZE_COMMITS,
+  NORMALIZE_RESULT,
   NORMALIZE_LAUNCH,
-  ...HISTORICAL_NORMALIZE_MEMBERS,
 ];
 
 // Highest zero-based review launch attempt: manifests.MaxLaunchAttempt and the
@@ -521,10 +474,7 @@ export class ReviewerStack extends cdk.Stack {
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
       s3VerifiedWrites: PREPARED_RUN_OBJECTS,
-      s3ReadPatterns: [
-        "runs/*/execution-input.json",
-        ...LEGACY_PREPARED_RUN_OBJECTS,
-      ],
+      s3ReadPatterns: ["runs/*/execution-input.json"],
     });
     const fixturePrepareTask = trustedStage(this, "FixturePrepareTask", {
       cpu: 256,
@@ -534,18 +484,10 @@ export class ReviewerStack extends cdk.Stack {
       securityGroup: prepareSg,
       bucket,
       s3VerifiedWrites: PREPARED_RUN_OBJECTS,
-      s3ReadPatterns: [
-        "runs/*/execution-input.json",
-        ...LEGACY_PREPARED_RUN_OBJECTS,
-      ],
+      s3ReadPatterns: ["runs/*/execution-input.json"],
     });
 
     for (const task of [prepareTask, fixturePrepareTask]) {
-      grantExactListing(
-        bucket,
-        task.definition.taskRole,
-        LEGACY_PREPARED_RUN_OBJECTS,
-      );
       retentionGrant(bucket, task.definition.taskRole, SNAPSHOT_OBJECT);
       task.definition.defaultContainer!.addEnvironment(
         "MAR_SHORT_RETENTION_PREFIX",
@@ -553,11 +495,7 @@ export class ReviewerStack extends cdk.Stack {
       );
     }
 
-    const reviewReads = [
-      ...PREPARE_COMMIT_READS,
-      "runs/*/checkout.tar.gz",
-      SNAPSHOT_OBJECT,
-    ];
+    const reviewReads = PREPARED_RUN_OBJECTS;
 
     const reviewTasks: Record<string, StageTask> = {};
     for (const provider of [
@@ -597,22 +535,15 @@ export class ReviewerStack extends cdk.Stack {
       reviewTasks[provider].imageDigest = props.imageDigests[provider];
     }
 
-    // Normalize reads only its verified run/native source and writes only its
-    // own prefix. Consolidate reads committed Normalize results
-    // and the diff. Neither reads the checkout; the normalizer image is shared.
-    const normalizationReads = [
-      ...PREPARE_COMMIT_READS,
-      ...NATIVE_SOURCE_OBJECTS,
-    ];
+    // Normalize and Consolidate read committed results and native evidence.
+    const normalizationReads = [PREPARE_RESULT, ...NATIVE_SOURCE_OBJECTS];
     const consolidationReads = [
       "runs/*/recovery/*/execution-input.json",
-      ...PREPARE_COMMIT_READS,
+      PREPARE_RESULT,
       "runs/*/execution-input.json",
-      "runs/*/diff.patch",
       ...NATIVE_SOURCE_OBJECTS,
-      ...NORMALIZE_COMMITS,
+      NORMALIZE_RESULT,
       NORMALIZE_LAUNCH,
-      ...HISTORICAL_NORMALIZE_MEMBERS,
     ];
     const normalizationTasks: Record<string, StageTask> = {};
     const consolidationTasks: Record<string, StageTask> = {};
@@ -673,7 +604,7 @@ export class ReviewerStack extends cdk.Stack {
     });
     for (const task of [...Object.values(reviewTasks), fixtureReviewTask]) {
       grantExactListing(bucket, task.definition.taskRole, [
-        ...PREPARE_COMMIT_READS,
+        PREPARE_RESULT,
         SNAPSHOT_OBJECT,
       ]);
     }
@@ -740,17 +671,13 @@ export class ReviewerStack extends cdk.Stack {
     fixtureConsolidationTask.expectedImage = repository.repositoryUriForDigest(
       props.imageDigests.trusted,
     );
-    // Loaders tell a missing provider manifest, native source, diff, or
-    // normalization from denied access with an exact-key list probe. The two
-    // Prepare commit keys are probed to reject an ambiguous layout.
-    // Fixture stages get the same grants so fixture runs exercise the same
-    // absence path.
+    // Exact-key probes distinguish missing stage results from denied access.
     for (const task of [
       ...Object.values(normalizationTasks),
       fixtureNormalizationTask,
     ]) {
       grantExactListing(bucket, task.definition.taskRole, [
-        ...PREPARE_COMMIT_READS,
+        PREPARE_RESULT,
         ...NATIVE_SOURCE_OBJECTS,
       ]);
     }
@@ -759,12 +686,10 @@ export class ReviewerStack extends cdk.Stack {
       fixtureConsolidationTask,
     ]) {
       grantExactListing(bucket, task.definition.taskRole, [
-        ...PREPARE_COMMIT_READS,
-        "runs/*/diff.patch",
+        PREPARE_RESULT,
         ...NATIVE_SOURCE_OBJECTS,
-        ...NORMALIZE_COMMITS,
+        NORMALIZE_RESULT,
         NORMALIZE_LAUNCH,
-        ...HISTORICAL_NORMALIZE_MEMBERS,
       ]);
     }
 
@@ -856,8 +781,8 @@ export class ReviewerStack extends cdk.Stack {
     const reportingCode = lambda.DockerImageCode.fromEcr(repository, {
       tagOrDigest: props.imageDigests["review-status"],
     });
-    // Keep launch ownership in runTask.sync. These functions only complete
-    // verified native work and retain separate STOPPED recovery evidence.
+    // runTask.sync owns launches. The broker completes verified native work.
+    // The STOPPED observer logs diagnostics. The recorder retains stop reports.
     const nativeStages = [
       ...Object.values(reviewTasks).map((task) => ({
         task,
@@ -919,10 +844,12 @@ export class ReviewerStack extends cdk.Stack {
         retryAttempts: mode === "ecs-stopped" ? 2 : 0,
         environment: {
           MAR_HANDLER_MODE: mode,
-          MAR_BUCKET: bucket.bucketName,
+          ...(mode === "ecs-completion"
+            ? { MAR_BUCKET: bucket.bucketName }
+            : {}),
           MAR_CLUSTER_ARN: cluster.clusterArn,
-          // The STOPPED writer uses only family identity. Keep its legacy
-          // configuration readable during an update with digest-only images.
+          // The STOPPED observer uses task definition families to identify
+          // tasks while their images change during an update.
           MAR_COMPLETION_DEFINITIONS: this.toJsonString(
             mode === "ecs-stopped"
               ? {
@@ -953,22 +880,18 @@ export class ReviewerStack extends cdk.Stack {
       "ecs-stopped",
     );
     const completionReads = [
-      ...PREPARE_COMMIT_READS,
-      ...RECOVERY_READS.filter(
-        (p) => p !== "runs/*/checkout.tar.gz" && p !== SNAPSHOT_OBJECT,
-      ),
+      PREPARE_RESULT,
+      ...RECOVERY_READS.filter((p) => p !== SNAPSHOT_OBJECT),
       ...NATIVE_SOURCE_OBJECTS,
-      ...NORMALIZE_COMMITS,
-      ...HISTORICAL_NORMALIZE_MEMBERS,
-      ...CONSOLIDATE_VERIFICATION,
+      NORMALIZE_RESULT,
+      CONSOLIDATE_RESULT,
     ];
     grantReadOnly(bucket, completionBroker.role!, completionReads);
     grantExactListing(bucket, completionBroker.role!, [
-      ...PREPARE_COMMIT_READS,
+      PREPARE_RESULT,
       ...NATIVE_SOURCE_OBJECTS,
-      ...NORMALIZE_COMMITS,
-      ...HISTORICAL_NORMALIZE_MEMBERS,
-      ...CONSOLIDATE_COMMITS,
+      NORMALIZE_RESULT,
+      CONSOLIDATE_RESULT,
     ]);
     completionBroker.addToRolePolicy(
       new iam.PolicyStatement({
@@ -1001,13 +924,9 @@ export class ReviewerStack extends cdk.Stack {
                 : providerReviewPath(path, provider),
             )
           : stage === "extract"
-            ? NORMALIZE_COMMITS
-            : CONSOLIDATE_COMMITS;
-      grantReadOnly(
-        bucket,
-        task.definition.taskRole,
-        stage === "normalize" ? CONSOLIDATE_VERIFICATION : ownReads,
-      );
+            ? [NORMALIZE_RESULT]
+            : [CONSOLIDATE_RESULT];
+      grantReadOnly(bucket, task.definition.taskRole, ownReads);
       grantExactListing(bucket, task.definition.taskRole, ownReads);
     }
 
@@ -1089,7 +1008,6 @@ export class ReviewerStack extends cdk.Stack {
     grantReadOnly(bucket, reporting.role!, [
       ...REPORTING_READS,
       ...RECOVERY_READS,
-      "ecs-stopped/*.json",
     ]);
     reporting.addToRolePolicy(
       new iam.PolicyStatement({
@@ -1103,7 +1021,6 @@ export class ReviewerStack extends cdk.Stack {
       ...REPORTING_READS,
       SNAPSHOT_OBJECT,
       "ecs-stop-reports/*.json",
-      "ecs-stopped/*.json",
     ]);
     // Branch normalization bookkeeping uses the reporting image, but has its
     // own capacity and no GitHub identity or Check-writing permissions.
@@ -1138,11 +1055,10 @@ export class ReviewerStack extends cdk.Stack {
       NORMALIZATION_STATUS_READS,
     );
     grantExactListing(bucket, normalizationStatus.role!, [
-      ...PREPARE_COMMIT_READS,
+      PREPARE_RESULT,
       ...NATIVE_SOURCE_OBJECTS,
-      ...NORMALIZE_COMMITS,
+      NORMALIZE_RESULT,
       NORMALIZE_LAUNCH,
-      ...HISTORICAL_NORMALIZE_MEMBERS,
     ]);
     normalizationStatus.addToRolePolicy(
       new iam.PolicyStatement({
@@ -1180,9 +1096,8 @@ export class ReviewerStack extends cdk.Stack {
       reconciliation.role!.roleArn,
     );
     grantReadOnly(bucket, reconciliation.role!, [
-      ...PREPARE_COMMIT_READS,
-      ...REVIEW_COMMITS,
-      LEGACY_REVIEW_LAUNCH,
+      PREPARE_RESULT,
+      REVIEW_RESULT,
       REVIEW_LAUNCH,
     ]);
     grantCreatePatterns(bucket, reconciliation.role!, [
@@ -1191,8 +1106,8 @@ export class ReviewerStack extends cdk.Stack {
       REVIEW_RECONCILIATION_FAILURE,
     ]);
     grantExactListing(bucket, reconciliation.role!, [
-      ...PREPARE_COMMIT_READS,
-      ...REVIEW_COMMITS,
+      PREPARE_RESULT,
+      REVIEW_RESULT,
       REVIEW_LAUNCH,
     ]);
     reconciliation.addToRolePolicy(
@@ -1260,7 +1175,6 @@ export class ReviewerStack extends cdk.Stack {
         repository.repositoryUriForDigest(props.imageDigests.trusted),
       );
       grantReadOnly(bucket, fn.role!, [
-        ...LEGACY_PREPARED_RUN_OBJECTS,
         "runs/*/execution-input.json",
         "runs/*/admission.json",
         "deployments/*.json",
@@ -1268,7 +1182,6 @@ export class ReviewerStack extends cdk.Stack {
       grantVerifiedWrites(bucket, fn.role!, PREPARED_RUN_OBJECTS);
       retentionGrant(bucket, fn.role!, SNAPSHOT_OBJECT);
       fn.addEnvironment("MAR_SHORT_RETENTION_PREFIX", "snapshots/");
-      grantExactListing(bucket, fn.role!, LEGACY_PREPARED_RUN_OBJECTS);
       return fn;
     };
     const prepareLambda = prepareFunction("PrepareLambda", "prepare");
@@ -1600,11 +1513,14 @@ export class ReviewerStack extends cdk.Stack {
       memorySize: 128,
       timeout: cdk.Duration.seconds(8),
       environment: {
-        MAR_STATE_MACHINE_ARN: reviewMachine.stateMachineArn,
         MAR_BUCKET: bucket.bucketName,
         MAR_GITHUB_INSTALLATION_ID: githubIdString(props.githubInstallationId),
         MAR_WEBHOOK_SECRET_PARAMETER: webhookSecretName,
-        MAR_DEPLOYMENT_PARAMETER: "/multi-agent-reviewer/hosted/deployment",
+        // Unused by this release. They exist only so v0.1.0-alpha.54's webhook
+        // code, which CloudFormation can still invoke with this environment
+        // during the update, starts and keeps saving pull-request deliveries.
+        MAR_DEPLOYMENT_PARAMETER: DEPLOYMENT_PARAMETER,
+        MAR_STATE_MACHINE_ARN: reviewMachine.stateMachineArn,
       },
       logGroup: new logs.LogGroup(this, "WebhookLogs", {
         retention: logs.RetentionDays.ONE_MONTH,
@@ -1617,23 +1533,11 @@ export class ReviewerStack extends cdk.Stack {
     webhookSecret.grantRead(webhook);
     statusQueue.grantSendMessages(webhook);
     webhook.addEnvironment("MAR_STATUS_QUEUE_URL", statusQueue.queueUrl);
+    // Paused Resume reads the original immutable execution input.
     webhook.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ["s3:PutObject", "s3:GetObject"],
-        resources: [
-          bucket.arnForObjects("runs/*/execution-input.json"),
-          bucket.arnForObjects("deployments/*.json"),
-        ],
-      }),
-    );
-    reviewMachine.grantStartExecution(webhook);
-    webhook.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:ListBucket"],
-        resources: [bucket.bucketArn],
-        conditions: {
-          StringLike: { "s3:prefix": "runs/*/execution-input.json" },
-        },
+        actions: ["s3:GetObject"],
+        resources: [bucket.arnForObjects("runs/*/execution-input.json")],
       }),
     );
     const webhookUrl = webhook.addFunctionUrl({
@@ -1735,7 +1639,6 @@ export class ReviewerStack extends cdk.Stack {
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
-    webhook.addEnvironment("MAR_AUTH_TABLE", authTable.tableName);
     reporting.addEnvironment("MAR_REVIEW_PROGRESS_TABLE", authTable.tableName);
     reporting.addToRolePolicy(
       new iam.PolicyStatement({
@@ -1764,17 +1667,6 @@ export class ReviewerStack extends cdk.Stack {
         conditions: {
           "ForAllValues:StringEquals": {
             "dynamodb:LeadingKeys": ["review-progress"],
-          },
-        },
-      }),
-    );
-    webhook.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["dynamodb:GetItem"],
-        resources: [authTable.tableArn],
-        conditions: {
-          "ForAllValues:StringEquals": {
-            "dynamodb:LeadingKeys": ["review-settings"],
           },
         },
       }),
@@ -1923,7 +1815,6 @@ export class ReviewerStack extends cdk.Stack {
       new iam.PolicyStatement({
         actions: ["s3:GetObject", "s3:PutObject"],
         resources: [
-          `arn:${this.partition}:s3:::${lifecycleCache}/operations/*`,
           `arn:${this.partition}:s3:::${lifecycleCache}/initialization/*`,
         ],
       }),
@@ -2044,11 +1935,7 @@ export class ReviewerStack extends cdk.Stack {
     );
     historyReaderProvisioner.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: [
-          "dynamodb:GetItem",
-          "dynamodb:Query",
-          "dynamodb:TransactWriteItems",
-        ],
+        actions: ["dynamodb:GetItem", "dynamodb:TransactWriteItems"],
         resources: [
           this.formatArn({
             service: "dynamodb",
@@ -2063,7 +1950,6 @@ export class ReviewerStack extends cdk.Stack {
         actions: ["s3:GetObject"],
         resources: [
           `arn:${this.partition}:s3:::${lifecycleCache}/initialization/*`,
-          `arn:${this.partition}:s3:::${lifecycleCache}/operations/*/source.json`,
         ],
       }),
     );
@@ -2082,7 +1968,6 @@ export class ReviewerStack extends cdk.Stack {
       timeout: cdk.Duration.seconds(30),
       environment: {
         MAR_AUTH_TABLE: authTable.tableName,
-        MAR_AWS_ACCOUNT: this.account,
         MAR_REVIEW_MACHINE: reviewMachine.stateMachineArn,
         MAR_REVIEW_BUCKET: bucket.bucketName,
         MAR_HISTORY_CLUSTER_ARN: aurora.clusterArn,
@@ -2150,14 +2035,12 @@ export class ReviewerStack extends cdk.Stack {
       }),
     );
     grantReadOnly(bucket, management.role!, [
-      ...PREPARE_COMMIT_READS,
+      PREPARE_RESULT,
       "runs/*/execution-input.json",
       "runs/*/recovery/*/execution-input.json",
-      ...REVIEW_COMMITS,
-      ...NORMALIZE_COMMITS,
-      ...CONSOLIDATE_COMMITS,
-      "runs/*/normalization/*/normalized-output",
-      "runs/*/normalization/*/call-log",
+      REVIEW_RESULT,
+      NORMALIZE_RESULT,
+      CONSOLIDATE_RESULT,
       "deployments/*.json",
     ]);
     grantExactListing(bucket, management.role!, PUBLISH_EXACT_OBJECTS);
@@ -2271,7 +2154,6 @@ export class ReviewerStack extends cdk.Stack {
           "progress",
           "complete",
           "attempt",
-          "cache",
           "identity",
           "selection",
           "onboarding",
@@ -2563,7 +2445,7 @@ export class ReviewerStack extends cdk.Stack {
       timeout: cdk.Duration.minutes(12),
     });
     // Use the same family/group bindings for EventBridge and the log-only
-    // writer. Keep each sign-in family paired with its own connection machine
+    // observer. Keep each sign-in family paired with its own connection machine
     // and ECS default group so no cross-provider combinations can match.
     const familyPrefix = cdk.Names.uniqueId(this);
     const stopOnlyRule = (
@@ -2899,7 +2781,6 @@ export class ReviewerStack extends cdk.Stack {
             {
               memory_mib: resource.memorySize,
               timeout_seconds: resource.timeout,
-              reserved_concurrency: resource.reservedConcurrentExecutions,
             },
           ];
         }),
@@ -2910,12 +2791,11 @@ export class ReviewerStack extends cdk.Stack {
       this,
       "DeploymentSnapshot",
       {
-        parameterName: "/multi-agent-reviewer/hosted/deployment",
+        parameterName: DEPLOYMENT_PARAMETER,
         tier: ssm.ParameterTier.ADVANCED,
         stringValue: JSON.stringify(deployment),
       },
     );
-    deploymentParameter.grantRead(webhook);
     deploymentParameter.grantRead(reporting);
     management.addToRolePolicy(
       new iam.PolicyStatement({
@@ -2954,7 +2834,6 @@ export class ReviewerStack extends cdk.Stack {
         }),
       );
     const outputs = {
-      lifecycleSQL: lifecycleSQLBinding,
       historyCluster: aurora.clusterArn,
       historyReaderSecret: historyReaderSecret.secretArn,
       lifecycleReplayFunction: management.functionArn,
@@ -3015,8 +2894,6 @@ export class ReviewerStack extends cdk.Stack {
               "/multi-agent-reviewer/lifecycle/url",
             ),
           );
-          child.addEnvironment("MAR_LIFECYCLE_CACHE", lifecycleCache);
-          child.addEnvironment("MAR_LIFECYCLE_KEY", lifecycleKey);
           child.addEnvironment("MAR_CATALOG_URL", catalogURL.valueAsString);
         }
         if (child === management || child === webhook)
@@ -3047,7 +2924,7 @@ export class ReviewerStack extends cdk.Stack {
           new iam.PolicyStatement({
             actions: [
               "dynamodb:GetItem",
-              "dynamodb:Query",
+              ...(child === historyReaderProvisioner ? [] : ["dynamodb:Query"]),
               "dynamodb:ConditionCheckItem",
             ],
             resources: [
@@ -3167,18 +3044,6 @@ export class ReviewerStack extends cdk.Stack {
           ],
         }),
       );
-    management.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetObject", "s3:PutObject"],
-        resources: [`arn:${this.partition}:s3:::${lifecycleCache}/releases/*`],
-      }),
-    );
-    management.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"],
-        resources: [lifecycleKey],
-      }),
-    );
     new cdk.CfnOutput(this, "HostedOutputsParameter", {
       value: "/multi-agent-reviewer/hosted/outputs",
     });
@@ -3224,7 +3089,6 @@ interface TrustedOpts {
   githubKey?: ssm.IStringParameter;
   githubAppId?: number;
   githubInstallationId?: number;
-  s3WritePrefix?: string;
   s3CreatePatterns?: string[];
   // Exact keys written through artifacts.PutVerified: create, read back, and
   // list as an exact prefix to reconcile an ambiguous write.
@@ -3243,7 +3107,6 @@ interface ProviderOpts {
   securityGroup: ec2.ISecurityGroup;
   bucket?: s3.IBucket;
   s3ReadPatterns?: string[];
-  s3WritePrefix?: string;
   s3CreatePatterns?: string[];
   s3VerifiedWrites?: string[];
   authFs?: efs.FileSystem;
@@ -3320,9 +3183,6 @@ function trustedStage(
   denyLicenseReads(scope, task.taskRole);
   if (opts.bucket) {
     grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
-  }
-  if (opts.bucket && opts.s3WritePrefix) {
-    grantCreateOnly(opts.bucket, task.taskRole, opts.s3WritePrefix);
   }
   if (opts.bucket && opts.s3CreatePatterns) {
     grantCreatePatterns(opts.bucket, task.taskRole, opts.s3CreatePatterns);
@@ -3438,9 +3298,6 @@ function providerStage(
   denyLicenseReads(scope, task.taskRole);
   if (opts.bucket) {
     grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
-  }
-  if (opts.bucket && opts.s3WritePrefix) {
-    grantCreateOnly(opts.bucket, task.taskRole, opts.s3WritePrefix);
   }
   if (opts.bucket && opts.s3CreatePatterns) {
     grantCreatePatterns(opts.bucket, task.taskRole, opts.s3CreatePatterns);
@@ -3966,11 +3823,11 @@ function itemSelector(fixture: boolean, canary = false): string {
     "repository": $states.input.repository,
     "pull_number": $states.input.pull_number,
     "provider": $states.context.Map.Item.Value.provider,
-    "reviewer_id": $exists($states.context.Map.Item.Value.reviewer_id) ? $states.context.Map.Item.Value.reviewer_id : $states.context.Map.Item.Value.provider,
+    "reviewer_id": $states.context.Map.Item.Value.reviewer_id,
     "provider_attempt_id": $states.context.Map.Item.Value.provider_attempt_id,
  "reuse_native": $exists($states.context.Map.Item.Value.reuse_native) ? $states.context.Map.Item.Value.reuse_native : false,
     "normalization_attempt_id": $states.input.normalization_attempt_id,
-    "normalizer_agent": ${stageAgentExpression("normalization")},
+    "normalizer_agent": $states.input.stage_agents.normalization,
     "product_outcome": ${productOutcome},
     "fixture": ${fixture}
   } %}`;
@@ -4212,13 +4069,6 @@ function reportNormalization(
   return captureLambdaStart(scope, id, report);
 }
 
-// Only a trusted pre-start pull verdict admits another launch. Both model
-// stages share the normalization policy: three launches, 15/30-second waits, and
-// removal of the old failure before recovery. Started work is never retried.
-function stageAgentExpression(stage: "normalization" | "combination"): string {
-  return `$exists($states.input.stage_agents.${stage}) ? $states.input.stage_agents.${stage} : ($exists($states.input.settings.settings.${stage}.agent) ? $states.input.settings.settings.${stage}.agent : "codex")`;
-}
-
 function agentStageFlow(
   scope: Construct,
   id: string,
@@ -4240,7 +4090,7 @@ function agentStageFlow(
   const selected =
     stage === "Extract"
       ? "$states.input.normalizer_agent"
-      : `(${stageAgentExpression("combination")})`;
+      : "$states.input.stage_agents.combination";
   for (const [agent, task] of Object.entries(tasks)) {
     const taskId =
       agent === "codex" ? id : `${id}${stage}Agent${capitalize(agent)}`;
@@ -4257,6 +4107,9 @@ function agentStageFlow(
   );
 }
 
+// Only a trusted pre-start pull verdict admits another launch. Both model
+// stages share the normalization policy: three launches, 15/30-second waits, and
+// removal of the old failure before recovery. Started work is never retried.
 function guardedPullFlow(
   scope: Construct,
   id: string,
@@ -4530,8 +4383,7 @@ function reconcileLaunch(
           run_id: "{% $states.input.run_id %}",
           bucket: "{% $states.input.bucket %}",
           provider: "{% $states.input.provider %}",
-          reviewer_id:
-            "{% $exists($states.input.reviewer_id) ? $states.input.reviewer_id : $states.input.provider %}",
+          reviewer_id: "{% $states.input.reviewer_id %}",
           provider_attempt_id: "{% $states.input.provider_attempt_id %}",
           stage_started_at: lambdaStartedAt(id),
           execution_deadline: executionDeadline(),
@@ -4775,7 +4627,7 @@ function reviewRequest(fixture: boolean): string {
 		"pull_number": $states.input.pull_number,
 		"bucket": $states.input.bucket,
 		"provider": $states.input.provider,
-		"reviewer_id": $exists($states.input.reviewer_id) ? $states.input.reviewer_id : $states.input.provider,
+		"reviewer_id": $states.input.reviewer_id,
 		"provider_attempt_id": $states.input.provider_attempt_id,
 		"product_outcome": $states.input.product_outcome,
 		"fixture": ${fixture}
@@ -4789,7 +4641,7 @@ function normalizationRequest(fixture: boolean): string {
     : "";
   return `{% $string({
     "run_id": $states.input.run_id,
-    "agent": $exists($states.input.normalizer_agent) ? $states.input.normalizer_agent : "codex",
+    "agent": $states.input.normalizer_agent,
  ${injected}
     "bucket": $states.input.bucket,
     "reviewer_id": $states.input.reviewer_id,
@@ -4809,7 +4661,7 @@ function aggregateRequest(
     "run_id": $states.input.run_id,
     ${
       consolidate
-        ? `"agent": ${stageAgentExpression("combination")},`
+        ? '"agent": $states.input.stage_agents.combination,'
         : '"redrive_count": $exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0,'
     }
     "repository": $states.input.repository,

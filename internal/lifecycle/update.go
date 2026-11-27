@@ -127,8 +127,7 @@ type StepError struct {
 
 // StepOutput tells the workflow whether the step finished. If not, the
 // workflow waits for the next AWS event, or at most Wait seconds; Seq is the
-// event counter read before the step looked at AWS. Workflows of earlier
-// releases read only Done and call the step again after 10 seconds.
+// event counter read before the step looked at AWS.
 type StepOutput struct {
 	Done  bool            `json:"done"`
 	Wait  int64           `json:"wait"`
@@ -631,11 +630,8 @@ func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error)
 			return StepOutput{}, fmt.Errorf("the %s backup ended %s (AWS Backup job %s). %s", backupLabel(kind), out.State, job.Job, unchanged(o))
 		}
 	}
-	// Back up finishes only once Prepare, which runs beside it, has recorded
-	// all three plans and each is checked, so a refusal comes before or during
-	// Back up, never in Update. Only this release's workflow runs this step:
-	// an earlier release's workflow runs its own code until the lifecycle
-	// stack, the last, has updated.
+	// Prepare runs alongside Back up. Wait for all three checked plans before
+	// starting Update so an invalid change set cannot reach execution.
 	unplanned := len(o.Changes) == 0
 	if !complete || o.Reviews == nil || planning || unplanned {
 		waiting, again := "The backups were still running", "later"
@@ -730,8 +726,8 @@ func backupLabel(kind string) string {
 // updater's own stack, one at a time. Each stack's status events end its wait.
 func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) {
 	o := next.Operation
-	// Update never plans: an earlier release's workflow can still be driving
-	// this update, and it planned every stack before updating any.
+	// Prepare records all plans before any change set executes. Update uses
+	// those plans even when the workflow switches to an updated worker.
 	if len(o.Changes) == 0 {
 		return StepOutput{}, errors.New("Update failed: the stack updates were not planned. " + unchanged(o))
 	}
@@ -762,10 +758,7 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 		case "noop", "updated":
 			continue
 		case "ready":
-			// Images before any change set runs, as both backups before
-			// Update. Earlier releases' workflows never record Prepared, but
-			// this code drives them only after the lifecycle stack, the last,
-			// has started updating, so no change set of theirs is still ready.
+			// Prepare the images before executing any change set.
 			if !o.Prepared {
 				return StepOutput{}, errors.New("Update failed: the new version's images were not recorded as prepared, so no stack was updated. " + unchanged(o))
 			}
@@ -883,9 +876,7 @@ func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *O
 	o.SchemaReceipt = appOutputs["LifecycleSchemaReceipt"]
 	assetsRole := appOutputs["AssetsDeploymentRoleArn"]
 	if assetsRole == "" {
-		// Installations predating the Assets role continue to use the original
-		// deployment role to reach the release that creates the scoped one.
-		assetsRole = u.DeploymentRole
+		return errors.New("application stack output AssetsDeploymentRoleArn is missing; check the deployed application stack before retrying Update")
 	}
 	plans := []struct {
 		stack, name, role string
@@ -897,9 +888,6 @@ func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *O
 		{LifecycleStack, "lifecycle", u.DeploymentRole, bundle.LifecycleTemplate, map[string]string{"ControllerDigest": o.Target.ManagementDigest()}},
 	}
 	for _, p := range plans {
-		if len(p.template) == 0 {
-			return fmt.Errorf("release %s has no %s template", o.Target.Version, p.name)
-		}
 		stack := application
 		if p.name != "application" {
 			var e error
@@ -1369,7 +1357,7 @@ func (u Updater) interruptedOnce(ctx context.Context, execution, status string) 
 		return e
 	}
 	o := st.Operation
-	if o == nil || o.Execution != execution || o.Phase == "running" || o.earlier != nil {
+	if o == nil || o.Execution != execution || o.Phase == "running" {
 		return nil
 	}
 	if status == string(sfnt.ExecutionStatusSucceeded) || o.Step == "check" || o.Step == "resume" {
@@ -1392,7 +1380,7 @@ func (u Updater) interruptedOnce(ctx context.Context, execution, status string) 
 
 func (u Updater) interrupted(ctx context.Context, execution, cause string) error {
 	st, e := u.Store.Read(ctx)
-	if e != nil || st.Operation == nil || st.Operation.Execution != execution || st.Operation.Phase != "running" || st.Operation.Terminal() {
+	if e != nil || st.Operation == nil || st.Operation.Execution != execution || st.Operation.Phase != "running" {
 		return e
 	}
 	next := st
@@ -1601,7 +1589,7 @@ func (c Controller) RetryChecks(ctx context.Context, owner, revision int64) erro
 	if owner != st.Binding.OwnerID {
 		return errors.New("only the installation owner can control updates")
 	}
-	if st.Revision != revision || st.Operation == nil || st.Operation.Phase != "checks_failed" || st.Operation.Terminal() {
+	if st.Revision != revision || st.Operation == nil || st.Operation.Phase != "checks_failed" {
 		return ErrStale
 	}
 	next := st
@@ -1655,7 +1643,7 @@ func (c Controller) run(ctx context.Context, st, next State, checks bool) error 
 // the state changed; an error means the execution could not be read.
 func (c Controller) Launched(ctx context.Context, st State) (bool, error) {
 	o := st.Operation
-	if o == nil || o.Phase != "running" || o.Terminal() || c.now().Sub(o.Updated) < launchGrace || c.SFN == nil {
+	if o == nil || o.Phase != "running" || c.now().Sub(o.Updated) < launchGrace || c.SFN == nil {
 		return false, nil
 	}
 	out, e := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})

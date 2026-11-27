@@ -20,38 +20,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
-// timingLossStore loses every stage timing write and keeps every result.
-type timingLossStore struct{ *memStore }
-
-func (s timingLossStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
-	if strings.Contains(key, "/timing/") {
-		return errors.New("timing storage unavailable")
-	}
-	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
-}
-
-// A committed Prepare result carries its measurements even when the old timing
-// keys are unavailable.
-func TestCommittedPreparationSucceedsWhenTimingStorageFails(t *testing.T) {
-	usePrepareWorkRoot(t)
-	records := captureStageLogs(t)
-	store := &memStore{objects: map[string][]byte{}}
-	raw := storeAdmission(t, store.objects, nil)
-	out, err := Prepare(t.Context(), raw, Host{Store: timingLossStore{store}, Mint: mintedToken, Prepare: stubSnapshot})
-	if err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || out.Classification != "success" {
-		t.Fatalf("outcome=%+v err=%v", out, err)
-	}
-	_, measurements, err := stage.DecodePrepareResult(store.objects["runs/"+fixtureRunID+"/"+artifacts.PrepareResultPath], fixtureRunID)
-	if err != nil || len(measurements.Events) == 0 {
-		t.Fatalf("Prepare result missing measurements: %v", err)
-	}
-	for _, record := range records() {
-		if record["msg"] == "stage_timing_storage_failed" || record["msg"] == "stage_failure" {
-			t.Fatalf("unexpected Prepare failure: %v", record)
-		}
-	}
-}
-
 // The fixture's uncommitted outcome proves the no-manifest failure path: the
 // review fails loudly and leaves no completion manifest.
 func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
@@ -62,7 +30,8 @@ func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
 	if err == nil || out.Status != "review_failed" || out.Classification != "artifact_transfer_failed" || out.Message != "completion manifest was not committed" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	if _, ok := store.objects["runs/"+fixtureRunID+"/"+manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)]; ok {
+	key := artifacts.RunPrefix(fixtureRunID) + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+	if _, ok := store.objects[key]; ok {
 		t.Fatal("uncommitted fixture wrote a completion manifest")
 	}
 	record := onlyRecord(t, records(), "stage_failure")
@@ -100,7 +69,7 @@ func TestNormalizationCompletionAndSkipRecords(t *testing.T) {
 	t.Run("failed", func(t *testing.T) {
 		store, providers := fixtureRun(t, "codex")
 		reviewBranch(t, store, providers[0], "")
-		delete(store.objects, "runs/"+fixtureRunID+"/run-manifest.json")
+		delete(store.objects, "runs/"+fixtureRunID+"/"+artifacts.PrepareResultPath)
 		records := captureStageLogs(t)
 		if out, err := runStage(t, Normalize, store, normalizeRequest(providers[0])); err != nil || out.Status != StatusRecorded || out.Classification == "success" {
 			t.Fatalf("outcome=%+v err=%v", out, err)
@@ -251,21 +220,19 @@ func TestEvidenceGapRecordsCarryTheStageBranchIdentity(t *testing.T) {
 	}
 }
 
-// Both fixture stages commit one file each and retain timing with the result
-// when the historical timing keys are unavailable.
+// Each fixture Normalize and Consolidate attempt commits one result with timing evidence.
 func TestFindingsFixturesWriteExactKeys(t *testing.T) {
 	for _, roster := range [][]string{{"codex"}, {"codex", "claude"}} {
 		t.Run(strings.Join(roster, "+"), func(t *testing.T) {
 			store, providers := fixtureRun(t, roster...)
-			lossy := timingLossStore{store}
 			for _, p := range providers {
 				reviewBranch(t, store, p, "success")
-				if out, err := runStage(t, Normalize, lossy, normalizeRequest(p)); err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || out.Classification != "success" {
+				if out, err := runStage(t, Normalize, store, normalizeRequest(p)); err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || out.Classification != "success" {
 					t.Fatalf("Normalize: %+v %v", out, err)
 				}
 			}
 			req := ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true}
-			if out, err := runStage(t, Consolidate, lossy, req); err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || out.Classification != "success" {
+			if out, err := runStage(t, Consolidate, store, req); err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || out.Classification != "success" {
 				t.Fatalf("Consolidate: %+v %v", out, err)
 			}
 			want := []string{"consolidate/" + fixtureNorm + "/result.json.gz"}
@@ -286,7 +253,7 @@ func TestFindingsFixturesWriteExactKeys(t *testing.T) {
 			var got []string
 			for key := range store.objects {
 				path := strings.TrimPrefix(key, "runs/"+fixtureRunID+"/")
-				for _, prefix := range []string{"normalize/", "consolidate/", "extraction/", "normalization/"} {
+				for _, prefix := range []string{"normalize/", "consolidate/"} {
 					if strings.HasPrefix(path, prefix) {
 						got = append(got, path)
 					}
@@ -301,7 +268,12 @@ func TestFindingsFixturesWriteExactKeys(t *testing.T) {
 			if c.Capture == nil || len(c.Capture.Parts) != 0 || len(c.Capture.FinalPart) == 0 {
 				t.Fatal("Consolidate lost capture")
 			}
-			assertMeasurements(t, c.Measurements, "download_provider_results", "download_run_manifest", "download_diff", "verify_normalize_results", "consolidate_findings", "select_consolidated_findings")
+			assertMeasurements(t, c.Measurements, "download_provider_results", "download_run_manifest", "verify_normalize_results", "consolidate_findings", "select_consolidated_findings")
+			for _, event := range c.Measurements.Events {
+				if event.Name == "download_diff" {
+					t.Fatalf("Consolidate timed a diff download it does not make: %+v", event)
+				}
+			}
 		})
 	}
 }
@@ -316,8 +288,7 @@ func assertMeasurements(t *testing.T, m telemetry.Measurements, names ...string)
 			}
 			started = started || event.Phase == "started"
 			completed = completed || event.Phase == "completed"
-			if name == "verify_normalize_source" && (event.Resource != "normalize" || event.Provider == "") ||
-				name == "download_diff" && (event.Resource != "diff.patch" || event.Operation != "GetObject") {
+			if name == "verify_normalize_source" && (event.Resource != "normalize" || event.Provider == "") {
 				t.Fatalf("request event lacks identity: %+v", event)
 			}
 		}
@@ -383,34 +354,6 @@ func TestFindingsCaptureSealsAcrossCalls(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestFindingsCommitRefusesHistoricalManifest(t *testing.T) {
-	store, providers := fixtureRun(t, "codex")
-	p := providers[0]
-	reviewBranch(t, store, p, "")
-	n := normalizeRequest(p)
-	const bucket = "mar-dev-bucket"
-	prefix := "runs/" + fixtureRunID + "/"
-	oldNormalize := prefix + manifests.NormalizationAttemptPath(p.ReviewerKey(), fixtureNorm)
-	newNormalize := prefix + manifests.NormalizeResultPath(p.ReviewerKey(), fixtureNorm)
-	oldConsolidate := prefix + manifests.ConsolidationAttemptPath(fixtureNorm)
-	newConsolidate := prefix + manifests.ConsolidateResultPath(fixtureNorm)
-	// The existence of an old commit alone rules out a second canonical
-	// commit. Its contents are immaterial to a writer's collision check.
-	store.objects[oldNormalize] = []byte("historical Normalize")
-	if _, err := runStage(t, Normalize, store, n); err == nil || store.objects[newNormalize] != nil || string(store.objects[oldNormalize]) != "historical Normalize" {
-		t.Fatalf("Normalize accepted both layouts: %v", err)
-	}
-	delete(store.objects, oldNormalize)
-	if _, err := runStage(t, Normalize, store, n); err != nil {
-		t.Fatal(err)
-	}
-	store.objects[oldConsolidate] = []byte("historical Consolidate")
-	req := ConsolidateRequest{RunID: fixtureRunID, Bucket: bucket, Providers: providers, ConsolidationAttemptID: fixtureNorm, Fixture: true}
-	if _, err := runStage(t, Consolidate, store, req); err == nil || store.objects[newConsolidate] != nil || string(store.objects[oldConsolidate]) != "historical Consolidate" {
-		t.Fatalf("Consolidate accepted both layouts: %v", err)
 	}
 }
 

@@ -1,3 +1,4 @@
+// Package agentoutput seals and verifies screened output parts.
 package agentoutput
 
 import (
@@ -7,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,8 @@ const (
 	MaxPartBytes  = 16 << 20
 	sealedSchema  = "agent-output-part.v2"
 )
+
+var streamName = regexp.MustCompile(`^[a-z][a-z0-9.-]{0,63}$`)
 
 // Invocation identifies the process that owns a step's capture. Call and
 // Invocation on each record identify work within that process.

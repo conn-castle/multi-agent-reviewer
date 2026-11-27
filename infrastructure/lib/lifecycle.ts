@@ -487,7 +487,7 @@ export class LifecycleStack extends cdk.Stack {
     for (const f of [worker, failure])
       f.role.addToPolicy(
         new iam.PolicyStatement({
-          actions: ["states:DescribeExecution", "states:GetExecutionHistory"],
+          actions: ["states:DescribeExecution"],
           resources: [
             arn("states", "execution:MultiAgentReviewerLifecycle:*"),
             ...executionArns,
@@ -582,28 +582,6 @@ export class LifecycleStack extends cdk.Stack {
         }),
       );
 
-    // Kept for an earlier release's Pause, which reads review stop proofs and
-    // execution history and can still run while an update replaces it. This
-    // release's Pause and Failure function read neither.
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetObject", "s3:GetObjectVersion"],
-        resources: ["arn:aws:s3:::marassets-*/runs/*"],
-      }),
-    );
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetObject"],
-        resources: ["arn:aws:s3:::marassets-*/ecs-stopped/*.json"],
-      }),
-    );
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:ListBucket"],
-        resources: ["arn:aws:s3:::marassets-*"],
-        conditions: { StringLike: { "s3:prefix": "ecs-stopped/*.json" } },
-      }),
-    );
     worker.role.addToPolicy(
       new iam.PolicyStatement({
         actions: ["ecs:ListTasks"],
@@ -838,14 +816,14 @@ export class LifecycleStack extends cdk.Stack {
     );
     replay.role.addToPolicy(
       new iam.PolicyStatement({
-        actions: ["dynamodb:GetItem", "dynamodb:Scan"],
+        actions: ["dynamodb:GetItem"],
         resources: [appTables],
       }),
     );
     const deploymentRole = new iam.Role(this, "DeploymentRole", {
       assumedBy: new iam.ServicePrincipal("cloudformation.amazonaws.com"),
       description:
-        "MAR updates of the existing assets, application and lifecycle stacks",
+        "MAR updates of the existing application and lifecycle stacks",
     });
     cache.grantRead(deploymentRole, "operations/*/templates/*");
     // Generated names start with the stack name, which CloudFormation shortens
@@ -881,7 +859,6 @@ export class LifecycleStack extends cdk.Stack {
       [
         arn("iam", "role/MultiAgentReviewer-*"),
         ...lifecycleNames("iam", "role/"),
-        arn("iam", "role/MarAssets-BucketNotificationsHandler*"),
       ],
     );
     allow(
@@ -922,7 +899,6 @@ export class LifecycleStack extends cdk.Stack {
         parameter("lifecycle/key"),
         parameter("lifecycle/url"),
         parameter("lifecycle/replay"),
-        parameter("lifecycle/configuration-role"),
       ],
     );
     allow(
@@ -931,20 +907,6 @@ export class LifecycleStack extends cdk.Stack {
         arn("lambda", "function:MultiAgentReviewer-*"),
         ...lifecycleNames("lambda", "function:"),
       ],
-    );
-    // Stack-tag updates also read/tag the assets notification handler.
-    allow(
-      [
-        "lambda:GetFunction",
-        "lambda:GetFunctionCodeSigningConfig",
-        "lambda:GetFunctionRecursionConfig",
-        "lambda:GetRuntimeManagementConfig",
-        "lambda:GetFunctionScalingConfig",
-        "lambda:ListTags",
-        "lambda:TagResource",
-        "lambda:UntagResource",
-      ],
-      [arn("lambda", "function:MarAssets-BucketNotificationsHandler*")],
     );
     // CreateEventSourceMapping has no resource-level IAM support. The native
     // FunctionArn condition restricts creation to the actual app namespace.
@@ -1125,20 +1087,16 @@ export class LifecycleStack extends cdk.Stack {
         "s3:PutEncryptionConfiguration",
         "s3:PutBucketNotification",
       ],
-      ["arn:aws:s3:::marassets-*", cache.bucketArn],
+      [cache.bucketArn],
     );
+    // The application owns the policy on the imported artifacts bucket.
     allow(
-      [
-        "ecr:DescribeRepositories",
-        "ecr:GetLifecyclePolicy",
-        "ecr:GetRepositoryPolicy",
-        "ecr:SetRepositoryPolicy",
-        "ecr:PutImageScanningConfiguration",
-        "ecr:PutImageTagMutability",
-        "ecr:TagResource",
-        "ecr:UntagResource",
-        "ecr:ListTagsForResource",
-      ],
+      ["s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"],
+      ["arn:aws:s3:::marassets-artifacts*"],
+    );
+    // Lambda image deployment may check or add its retrieval policy.
+    allow(
+      ["ecr:GetRepositoryPolicy", "ecr:SetRepositoryPolicy"],
       [arn("ecr", "repository/marassets-*")],
     );
     allow(

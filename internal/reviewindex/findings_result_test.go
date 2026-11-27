@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"path"
 	"testing"
 	"time"
 
@@ -16,93 +15,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
-
-// Lay out the same synthetic attempts using the historical storage format.
-// Rebind the warning and callback pins to the exact fixture bytes.
-func historicalFindings(t *testing.T, s fixtureStore, i hosted.ExecutionInput) {
-	t.Helper()
-	refs := map[string]manifests.LinkedObject{}
-	replace := func(key string) {
-		t.Helper()
-		if err := os.Remove(s.path(key)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for pos, p := range i.Providers {
-		rel := manifests.NormalizeResultPath(p.ReviewerKey(), i.ConsolidationAttemptID)
-		key := runKey(i.RunID, rel)
-		doc, err := manifests.DecodeNormalizeResult(storedBytes(t, s, key))
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := doc.Manifest
-		path := func(name string) string {
-			return manifests.NormalizationPath(p.ReviewerKey(), i.ConsolidationAttemptID, name)
-		}
-		for name, body := range map[string][]byte{m.Instruction.Path: doc.Instruction, m.CallLog.Path: doc.CallLog, m.NormalizationOutput.Path: doc.Findings} {
-			put(t, s, runKey(i.RunID, path(name)), body)
-		}
-		evidence := path("evidence/call-01/index.json")
-		pin := put(t, s, runKey(i.RunID, evidence), encode(t, doc.Capture.Metadata))
-		m.ExecutionEvidence = &reviewer.EvidenceReference{Path: evidence, SizeBytes: pin.SizeBytes, SHA256: pin.SHA256, Complete: doc.Capture.Metadata.Complete, Gap: doc.Capture.Metadata.Gap}
-		rel = manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)
-		pin = put(t, s, runKey(i.RunID, rel), encode(t, m))
-		refs[p.ReviewerKey()] = manifests.LinkedObject{Path: rel, SizeBytes: pin.SizeBytes, SHA256: pin.SHA256}
-		replace(key)
-		req := cloudstage.NormalizeRequest{RunID: i.RunID, Bucket: testBucket, ReviewerID: p.ReviewerKey(), Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: i.ConsolidationAttemptID, Fixture: true}
-		replaceCallback(t, s, i.RunID, taskARN(20+pos), callDigest(t, s, "extract", req))
-	}
-	key := runKey(i.RunID, manifests.ConsolidateResultPath(i.ConsolidationAttemptID))
-	doc, err := manifests.DecodeConsolidateResult(storedBytes(t, s, key))
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := doc.Manifest
-	m.ExecutionEvidence = nil
-	for pos := range m.Input.Providers {
-		p := &m.Input.Providers[pos]
-		pin := refs[p.ReviewerKey()]
-		p.Normalization = &pin
-	}
-	warnings, err := manifests.DecodeFidelityWarnings(doc.Warnings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for pos := range warnings.Warnings {
-		w := &warnings.Warnings[pos]
-		w.Normalization = refs[manifests.ReviewerKey(w.Provider, w.ReviewerID)]
-	}
-	var calls []findings.CallRecord
-	if err := json.Unmarshal(doc.CallLog, &calls); err != nil || len(calls) == 0 || doc.Capture == nil || len(doc.Capture.Calls) != len(calls) {
-		t.Fatalf("expected captured Consolidate calls: %v", err)
-	}
-	rel := manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)
-	for n, c := range doc.Capture.Calls {
-		evidence := path.Dir(rel) + "/evidence/" + calls[n].CallID + "/index.json"
-		pin := put(t, s, runKey(i.RunID, evidence), encode(t, c.Metadata))
-		calls[n].ExecutionEvidence = &reviewer.EvidenceReference{Path: evidence, SizeBytes: pin.SizeBytes,
-			SHA256: pin.SHA256, Complete: c.Metadata.Complete, Gap: c.Metadata.Gap}
-	}
-
-	doc.CallLog = encode(t, calls)
-	logPin := put(t, s, runKey(i.RunID, manifests.ConsolidationCallLogPath(i.ConsolidationAttemptID)), doc.CallLog)
-	m.CallLog.SizeBytes, m.CallLog.SHA256 = logPin.SizeBytes, logPin.SHA256
-	legacy := map[string][]byte{
-		manifests.ConsolidationInstructionPath(i.ConsolidationAttemptID): doc.Instruction,
-		manifests.ConsolidationSchemaPath(i.ConsolidationAttemptID):      doc.OutputSchema,
-		manifests.ConsolidationOutputPath(i.ConsolidationAttemptID):      doc.Output,
-	}
-	for path, body := range legacy {
-		put(t, s, runKey(i.RunID, path), body)
-	}
-	warningsPin := put(t, s, runKey(i.RunID, manifests.ConsolidationWarningsPath(i.ConsolidationAttemptID)), encode(t, warnings))
-	m.Warnings.SizeBytes, m.Warnings.SHA256 = warningsPin.SizeBytes, warningsPin.SHA256
-	put(t, s, runKey(i.RunID, manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)), encode(t, m))
-	replace(key)
-	req := cloudstage.ConsolidateRequest{RunID: i.RunID, Bucket: testBucket, Repository: i.Repository, PullNumber: i.PullNumber,
-		ConsolidationAttemptID: i.ConsolidationAttemptID, Providers: i.Providers}
-	replaceCallback(t, s, i.RunID, taskARN(30), callDigest(t, s, "normalize", req))
-}
 
 func addConsolidateRetry(t *testing.T, s fixtureStore, i hosted.ExecutionInput) {
 	t.Helper()
@@ -147,7 +59,7 @@ func addConsolidateRetry(t *testing.T, s fixtureStore, i hosted.ExecutionInput) 
 	replaceCallback(t, s, i.RunID, taskARN(30), callDigest(t, s, "normalize", req))
 }
 
-func TestFindingsResultIndexParity(t *testing.T) {
+func TestFindingsResultIndexesVerifiedFacts(t *testing.T) {
 	url, conn := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := completeRun(t, s)
@@ -177,9 +89,4 @@ func TestFindingsResultIndexParity(t *testing.T) {
 		}
 	}
 	get(t, conn, true, `SELECT EXISTS (SELECT 1 FROM mar_index.timing WHERE kind='native' AND elapsed_ms=2000)`)
-	historicalFindings(t, s, i)
-	runLoad(t, url, s, true)
-	for n, q := range []string{attempts, findings, warnings, timing} {
-		get(t, conn, current[n], q)
-	}
 }

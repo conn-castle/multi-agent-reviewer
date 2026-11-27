@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"strings"
 	"sync"
@@ -48,63 +49,68 @@ func (p publishedRun) put(t *testing.T, run, path string, body []byte) (int64, s
 // manifest, consolidation manifest, canonical published review and, unless
 // withoutAttribution, its consolidation call log. Empty groups is a run whose
 // normalization results found nothing, so consolidation made no model call.
-func publishRun(t *testing.T, store *memoryArtifacts, run string, prepared time.Time, review findings.Review, groups string, withoutAttribution bool, capture ...reviewer.EvidenceReference) postgres.Record {
+func publishRun(t *testing.T, store *memoryArtifacts, run string, prepared time.Time, review findings.Review, groups string, withoutAttribution bool) postgres.Record {
 	t.Helper()
 	p := publishedRun{store: store}
 	hash := func(seed string) string { return strings.Repeat(seed, 64) }
+	diff := []byte("d")
+	diffSize, diffHash := artifacts.HashBytes(diff)
 	manifest, _ := json.Marshal(prepare.Manifest{
 		SelectedReviewers: []string{reviewer.Codex, reviewer.Claude}, SchemaVersion: prepare.RunManifestSchema, RunID: run,
 		Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 42}, PullRequest: 7,
 		BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40),
-		PreparedAt: prepared.Format(time.RFC3339), Artifacts: []prepare.Artifact{{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: hash("c")}, {Path: "diff.patch", SizeBytes: 1, SHA256: hash("d")}},
+		PreparedAt: prepared.Format(time.RFC3339), Artifacts: []prepare.Artifact{{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: hash("c")}, {Path: "diff.patch", SizeBytes: diffSize, SHA256: diffHash}},
 	})
-	runSize, runSum := p.put(t, run, "run-manifest.json", manifest)
+	runSize, runSum := artifacts.HashBytes(manifest)
+	p.put(t, run, artifacts.PrepareResultPath, testevidence.Preparation(t, manifest, diff))
 	canonical, err := findings.Canonicalize(mustJSON(t, review))
 	if err != nil {
 		t.Fatal(err)
 	}
 	attempt := "normattempt" + run[:5]
-	outSize, outSum := p.put(t, run, manifests.ConsolidationOutputPath(attempt), canonical.Canonical)
+	outSize, outSum := artifacts.HashBytes(canonical.Canonical)
 	input := `{"findings":[{"id":"codex-entry-1","source":"The session survives revocation.","comment":"Expire revoked sessions."},{"id":"claude-entry-1","source":"Revoked administrators keep their session.","comment":"Recheck access for existing sessions."},{"id":"claude-entry-2","source":"The logout button is unlabeled.","comment":"Label the logout button."}]}`
 	_, outputSum := artifacts.HashBytes([]byte(groups))
 	_, inputSum := artifacts.HashBytes([]byte(input))
-	call := findings.CallRecord{Operation: string(findings.OpConsolidate), Classification: "success", Input: input, InputSHA256: inputSum, Output: groups, OutputSHA256: outputSum}
-	if len(capture) != 0 {
-		call.ExecutionEvidence = &capture[0]
-	}
+	call := findings.CallRecord{Agent: reviewer.Codex, Sequence: 1, Operation: string(findings.OpConsolidate), Classification: "success", Input: input, InputSHA256: inputSum, Output: groups, OutputSHA256: outputSum}
 	calls, _ := json.Marshal([]findings.CallRecord{call})
 	if groups == "" {
-		outputSum, calls = "", []byte("[]")
+		outputSum = ""
 	}
-	logSize, logSum := int64(len(calls)), ""
-	if withoutAttribution {
-		_, logSum = artifacts.HashBytes(calls)
-	} else {
-		logSize, logSum = p.put(t, run, manifests.ConsolidationCallLogPath(attempt), calls)
+	if groups == "" || withoutAttribution {
+		calls = []byte("[]")
 	}
+	logSize, logSum := artifacts.HashBytes(calls)
+	instruction, schema, warnings := []byte("instruction"), []byte("schema"), []byte("[]")
+	instructionSize, instructionHash := artifacts.HashBytes(instruction)
+	schemaSize, schemaHash := artifacts.HashBytes(schema)
+	warningSize, warningHash := artifacts.HashBytes(warnings)
 	linked := manifests.LinkedObject{Path: "run-manifest.json", SizeBytes: runSize, SHA256: runSum}
-	norm, _ := json.Marshal(manifests.ConsolidationAttempt{
+	norm := manifests.ConsolidationAttempt{
 		Agent: reviewer.Codex, SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: run, ConsolidationAttemptID: attempt,
-		Input: &manifests.ConsolidationInput{RunManifest: linked, Diff: manifests.LinkedObject{Path: "diff.patch", SizeBytes: 1, SHA256: hash("d")}, Providers: []manifests.ConsolidationProviderInput{
-			{Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001", AttemptManifest: manifests.LinkedObject{Path: manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), SizeBytes: 1, SHA256: hash("e")}},
+		Input: &manifests.ConsolidationInput{RunManifest: linked, Diff: manifests.LinkedObject{Path: "diff.patch", SizeBytes: diffSize, SHA256: diffHash}, Providers: []manifests.ConsolidationProviderInput{
+			{Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001", AttemptManifest: manifests.LinkedObject{Path: manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, "codexattempt0001"), SizeBytes: 1, SHA256: hash("e")}},
 		}},
 		Model: "gpt-5", Reasoning: "low", Outcome: "success", Classification: "success",
 		StartedAt: prepared.Format(time.RFC3339), CompletedAt: prepared.Add(time.Minute).Format(time.RFC3339), ElapsedMS: 60000,
 		RawModelOutputSHA256: outputSum,
-		Instruction:          &manifests.VersionedObject{Path: "instruction", SizeBytes: 1, SHA256: hash("f"), Version: findings.ConsolidationInstructionVersion},
-		OutputSchema:         &manifests.VersionedObject{Path: findings.SchemaObjectName, SizeBytes: 1, SHA256: hash("f"), Version: findings.SchemaVersion},
+		Instruction:          &manifests.VersionedObject{Path: "instruction", SizeBytes: instructionSize, SHA256: instructionHash, Version: findings.ConsolidationInstructionVersion},
+		OutputSchema:         &manifests.VersionedObject{Path: findings.SchemaObjectName, SizeBytes: schemaSize, SHA256: schemaHash, Version: findings.SchemaVersion},
 		ConsolidatedOutput:   &manifests.RetainedObject{Path: findings.OutputFileName, SizeBytes: outSize, SHA256: outSum},
 		CallLog:              &manifests.RetainedObject{Path: findings.CallLogFileName, SizeBytes: logSize, SHA256: logSum},
-		Warnings:             &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: 2, SHA256: hash("f")},
-	})
-	normSize, normSum := p.put(t, run, manifests.ConsolidationAttemptPath(attempt), norm)
-	if _, err := manifests.DecodeConsolidationAttempt(norm); err != nil {
-		t.Fatalf("fixture normalization manifest is invalid: %v", err)
+		Warnings:             &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: warningSize, SHA256: warningHash},
 	}
+	result := manifests.ConsolidateResult{Manifest: norm, Measurements: telemetry.UnstartedMeasurements(),
+		Instruction: instruction, OutputSchema: schema, Warnings: warnings, Output: canonical.Canonical, CallLog: calls}
+	body, err := manifests.EncodeConsolidateResult(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normSize, normSum := p.put(t, run, manifests.ConsolidateResultPath(attempt), body)
 	return postgres.Record{
 		Run: postgres.RunRow{RunID: run, RepositoryOwner: "acme", RepositoryName: "widget", RepositoryID: 42, PullRequest: 7, PreparedAt: prepared, PublishCompletedAt: prepared.Add(2 * time.Minute),
 			RunManifestPath: "run-manifest.json", RunManifestSize: runSize, RunManifestSHA256: runSum, ConsolidationAttemptID: attempt, ConsolidationOutcome: "success", GitHubReviewURL: "https://github.com/acme/widget/pull/7#pullrequestreview-1"},
-		Attempts: []postgres.AttemptRow{{RunID: run, Scope: "normalization", Stage: "normalization", AttemptID: attempt, Outcome: "success", Classification: "success", Model: "gpt-5", Reasoning: "low", ManifestPath: manifests.ConsolidationAttemptPath(attempt), ManifestSize: normSize, ManifestSHA256: normSum}},
+		Attempts: []postgres.AttemptRow{{RunID: run, Scope: "normalization", Stage: "normalization", AttemptID: attempt, Outcome: "success", Classification: "success", Model: "gpt-5", Reasoning: "low", ManifestPath: manifests.ConsolidateResultPath(attempt), ManifestSize: normSize, ManifestSHA256: normSum}},
 	}
 }
 
@@ -201,26 +207,6 @@ func TestReviewDetailLocatesFindingsOnlyFromTheirOwnInlineComment(t *testing.T) 
 	}
 }
 
-func TestReviewDetailAttributesConsolidationWithEitherCaptureLayout(t *testing.T) {
-	task := base64.RawURLEncoding.EncodeToString([]byte("arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef"))
-	for _, path := range []string{"evidence/call-01/index.json", "evidence/agent-output/0/" + task + "/"} {
-		t.Run(path, func(t *testing.T) {
-			f, history, _, store, _, detail := findingsFixture(t)
-			const run = "aaaaaaaaaaaaaaaa"
-			ref := reviewer.EvidenceReference{
-				Path: "runs/" + run + "/normalization/normattemptaaaaa/" + path,
-				Gap:  "terminal capture unavailable",
-			}
-			history.records = []postgres.Record{publishRun(t, store, run, f.now, publishedReview, twoGroups, false, ref)}
-			code, result := detail(run)
-			if code != 200 || result.Review.Findings == nil || *result.Review.Findings != 2 ||
-				len(result.Findings) != 3 || len(result.Findings[1].Sources) != 2 {
-				t.Fatalf("status = %d, detail = %+v", code, result)
-			}
-		})
-	}
-}
-
 func TestCompletedReviewCountsMatchDetailAndKeepPublishedSummary(t *testing.T) {
 	f, history, _, store, list, detail := findingsFixture(t)
 	grouped := publishRun(t, store, "aaaaaaaaaaaaaaaa", f.now.Add(-time.Hour), publishedReview, twoGroups, false)
@@ -228,11 +214,11 @@ func TestCompletedReviewCountsMatchDetailAndKeepPublishedSummary(t *testing.T) {
 	fallback := publishRun(t, store, "cccccccccccccccc", f.now.Add(-3*time.Hour), publishedReview, twoGroups, true)
 	unpublished := postgres.Record{Run: postgres.RunRow{RunID: "dddddddddddddddd", RepositoryOwner: "acme", RepositoryName: "widget", RepositoryID: 42, PullRequest: 7, PreparedAt: f.now.Add(-4 * time.Hour)}}
 	// General findings live only in the summary. With consolidation evidence the
-	// total is verified; without it (a legacy run) zero inline comments must
+	// total is verified; without it zero inline comments must
 	// not be reported as zero findings.
 	general := publishRun(t, store, "eeeeeeeeeeeeeeee", f.now.Add(-5*time.Hour), generalOnlyReview, twoGroups, false)
-	legacyGeneral := publishRun(t, store, "ffffffffffffffff", f.now.Add(-6*time.Hour), generalOnlyReview, twoGroups, true)
-	all := []postgres.Record{grouped, clean, fallback, unpublished, general, legacyGeneral}
+	unattributedGeneral := publishRun(t, store, "ffffffffffffffff", f.now.Add(-6*time.Hour), generalOnlyReview, twoGroups, true)
+	all := []postgres.Record{grouped, clean, fallback, unpublished, general, unattributedGeneral}
 	history.records = all
 	code, page := list("period=all")
 	if code != 200 || len(page.Reviews) != 6 {
@@ -241,7 +227,7 @@ func TestCompletedReviewCountsMatchDetailAndKeepPublishedSummary(t *testing.T) {
 	if !strings.Contains(page.Message, "2 published reviews have no verified consolidation evidence") {
 		t.Fatalf("unavailable counts were not explained: %q", page.Message)
 	}
-	want := map[string]*int{grouped.Run.RunID: aws.Int(2), clean.Run.RunID: aws.Int(0), fallback.Run.RunID: nil, unpublished.Run.RunID: nil, general.Run.RunID: aws.Int(2), legacyGeneral.Run.RunID: nil}
+	want := map[string]*int{grouped.Run.RunID: aws.Int(2), clean.Run.RunID: aws.Int(0), fallback.Run.RunID: nil, unpublished.Run.RunID: nil, general.Run.RunID: aws.Int(2), unattributedGeneral.Run.RunID: nil}
 	for _, row := range page.Reviews {
 		expected := want[row.ID]
 		if (expected == nil) != (row.Findings == nil) || expected != nil && *expected != *row.Findings {
@@ -273,28 +259,27 @@ func TestCompletedReviewCountsMatchDetailAndKeepPublishedSummary(t *testing.T) {
 		if row.ID == fallback.Run.RunID && (len(value.Findings) != 4 || !strings.Contains(value.Message, "total finding count are unavailable")) {
 			t.Fatalf("fallback detail: %+v %q", value.Findings, value.Message)
 		}
-		if row.ID == legacyGeneral.Run.RunID && (len(value.Findings) != 1 || value.Findings[0].Body != generalOnlyReview.OverallMarkdown || !strings.Contains(value.Message, "may appear only in the review summary")) {
-			t.Fatalf("general-only legacy detail: %+v %q", value.Findings, value.Message)
+		if row.ID == unattributedGeneral.Run.RunID && (len(value.Findings) != 1 || value.Findings[0].Body != generalOnlyReview.OverallMarkdown || !strings.Contains(value.Message, "may appear only in the review summary")) {
+			t.Fatalf("general-only unattributed detail: %+v %q", value.Findings, value.Message)
 		}
 		if row.ID == general.Run.RunID && (len(value.Findings) != 3 || value.Findings[0].ID != "overall") {
 			t.Fatalf("general-only grouped detail: %+v", value.Findings)
 		}
 	}
 	// An unavailable count is never memoized as a value: polling rereads the
-	// legacy rows' artifacts and still reports null.
+	// unattributed rows' artifacts and still reports null.
 	history.records = all
 	before := store.reads
 	if code, page = list("period=all"); code != 200 {
 		t.Fatal(code)
 	}
 	for _, row := range page.Reviews {
-		if (row.ID == legacyGeneral.Run.RunID || row.ID == fallback.Run.RunID) && row.Findings != nil {
+		if (row.ID == unattributedGeneral.Run.RunID || row.ID == fallback.Run.RunID) && row.Findings != nil {
 			t.Fatalf("unavailable count became %d on a later poll", *row.Findings)
 		}
 	}
-	// Two legacy rows: run manifest, consolidation manifest, output and the
-	// absent consolidation call log each; the verified rows read nothing.
-	if reads := store.reads - before; reads != 8 {
+	// Each unattributed row rereads Prepare and Consolidate; verified counts are cached.
+	if reads := store.reads - before; reads != 4 {
 		t.Fatalf("poll artifact reads %d; verified totals should be memoized and unavailable ones reread", reads)
 	}
 }
@@ -303,7 +288,7 @@ func TestCompletedReviewCountFailureDegradesOnlyThatRow(t *testing.T) {
 	f, history, _, store, list, _ := findingsFixture(t)
 	good := publishRun(t, store, "aaaaaaaaaaaaaaaa", f.now.Add(-time.Hour), publishedReview, twoGroups, false)
 	bad := publishRun(t, store, "bbbbbbbbbbbbbbbb", f.now.Add(-2*time.Hour), publishedReview, twoGroups, false)
-	key, _ := artifacts.RunKey(bad.Run.RunID, manifests.ConsolidationOutputPath(bad.Run.ConsolidationAttemptID))
+	key, _ := artifacts.RunKey(bad.Run.RunID, manifests.ConsolidateResultPath(bad.Run.ConsolidationAttemptID))
 	store.objects[key] = append([]byte(nil), store.objects[key]...)
 	store.objects[key][0] = ' '
 	history.records = []postgres.Record{good, bad}
@@ -322,9 +307,8 @@ func TestCompletedReviewCountFailureDegradesOnlyThatRow(t *testing.T) {
 	if code, _ := list("period=all"); code != 200 {
 		t.Fatal(code)
 	}
-	// Only the unverified row is retried: run manifest, consolidation
-	// manifest, then its corrupt output.
-	if reads := store.reads - before; reads != 3 {
+	// Only the unverified row rereads its Prepare and Consolidate results.
+	if reads := store.reads - before; reads != 2 {
 		t.Fatalf("poll reread verified artifacts: %d reads", reads)
 	}
 }
@@ -494,7 +478,7 @@ func TestActiveRowsAreAuthorizedByFrozenRepositoryID(t *testing.T) {
 	f.h.Reviews.Executions = &activeCloud{reviewCloud: cloud, inputs: map[string]string{
 		"authorized": executionInput(t, "aaaaaaaaaaaaaaaa", 42),
 		"samename":   executionInput(t, "bbbbbbbbbbbbbbbb", 43),
-		"legacy":     executionInput(t, "cccccccccccccccc", 0),
+		"withoutID":  executionInput(t, "cccccccccccccccc", 0),
 	}}
 	code, page := list("period=all&tab=running")
 	ids := map[string]bool{}
@@ -625,35 +609,14 @@ func TestReviewDetailStreamsNewConsolidationAttribution(t *testing.T) {
 	rec := publishRun(t, store, run, f.now, publishedReview, twoGroups, false)
 	i := &rec.Attempts[0]
 	prefix := artifacts.RunPrefix(run) + "/"
-	oldKey := prefix + i.ManifestPath
-	m, err := manifests.DecodeConsolidationAttempt(store.objects[oldKey])
+	c, err := manifests.DecodeConsolidateResult(store.objects[prefix+i.ManifestPath])
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempt := m.ConsolidationAttemptID
-	c := manifests.ConsolidateResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements(),
-		Instruction: []byte("instruction"), OutputSchema: []byte("schema"), Warnings: []byte("[]"),
-		Output: store.objects[prefix+manifests.ConsolidationOutputPath(attempt)]}
 	var calls []findings.CallRecord
-	if err := json.Unmarshal(store.objects[prefix+manifests.ConsolidationCallLogPath(attempt)], &calls); err != nil {
+	if err := json.Unmarshal(c.CallLog, &calls); err != nil {
 		t.Fatal(err)
 	}
-	calls[0].Agent, calls[0].Sequence = m.Agent, 1
-	c.CallLog, err = findings.EncodeCallLog(calls)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.Manifest.CallLog.SizeBytes, c.Manifest.CallLog.SHA256 = artifacts.HashBytes(c.CallLog)
-	c.Manifest.Instruction.SizeBytes, c.Manifest.Instruction.SHA256 = artifacts.HashBytes(c.Instruction)
-	c.Manifest.OutputSchema.SizeBytes, c.Manifest.OutputSchema.SHA256 = artifacts.HashBytes(c.OutputSchema)
-	c.Manifest.Warnings.SizeBytes, c.Manifest.Warnings.SHA256 = artifacts.HashBytes(c.Warnings)
-	raw, err := c.EncodeCommit(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	delete(store.objects, oldKey)
-	i.ManifestPath = manifests.ConsolidateResultPath(attempt)
-	i.ManifestSize, i.ManifestSHA256 = publishedRun{store: store}.put(t, run, i.ManifestPath, raw)
 	wrapped := &streamingReviewArtifacts{memoryArtifacts: store, key: prefix + i.ManifestPath}
 	f.h.Reviews.Artifacts = wrapped
 	history.records = []postgres.Record{rec}

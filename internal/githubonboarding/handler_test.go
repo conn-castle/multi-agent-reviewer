@@ -55,7 +55,7 @@ func fixture(t *testing.T) (Handler, *memoryParameters, *fakeConverter, string, 
 	t.Helper()
 	state := strings.Repeat("a", 43)
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	req := Request{State: state, Owner: "conn-castle", OwnerID: 9, OwnerType: "Organization", Admin: "nicholasjconn", AdminID: 77, AppName: "MAR conn-castle abc123", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "conn-castle", OwnerID: 9, OwnerType: "Organization", Admin: "nicholasjconn", AdminID: 77, AppName: "MAR conn-castle abc123", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	raw, _ := json.Marshal(req)
 	params := &memoryParameters{values: map[string]string{path(state, "request"): string(raw)}}
 	convert := &fakeConverter{result: Result{ID: 123, Slug: "mar-test", ClientID: "Iv1.test", ClientSecret: "secret", WebhookSecret: "hook", PEM: "-----BEGIN RSA PRIVATE KEY-----\nkey\n-----END RSA PRIVATE KEY-----", Owner: Owner{Login: "conn-castle", ID: 9, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}}
@@ -92,7 +92,8 @@ func TestSetupRendersExactNoScriptManifest(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(body, `action="/setup/create-app?state=`+state+`"`) {
 		t.Fatalf("unexpected setup: %d %s", w.Code, body)
 	}
-	for _, want := range []string{"github/manifest/callback", "github/install/callback", "auth/callback", "pull_request", "check_run", "checks", "webhook.example"} {
+	for _, want := range []string{"github/manifest/callback", "github/install/callback",
+		"https://management.example/auth/callback", "https://lifecycle.example/auth/callback", "pull_request", "check_run", "checks", "webhook.example"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("manifest missing %q", want)
 		}
@@ -246,8 +247,8 @@ func TestBrowserApprovalOffersOptionalIconOnlyAfterCredentialsAreReady(t *testin
 			t.Fatalf("A late GitHub return did not reach the installation status: %d", w.Code)
 		}
 	}
-	// An old browser link after cleanup returns to canonical progress rather
-	// than retired installer-command guidance, with or without a flow query.
+	// After cleanup, a saved browser link returns to installation progress
+	// with or without a flow query.
 	if w = get(continuation); w.Code != 303 || w.Header().Get("Location") != "/setup" {
 		t.Fatalf("A cleaned-up browser link did not return to the installation status: %d", w.Code)
 	}

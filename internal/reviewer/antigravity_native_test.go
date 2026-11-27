@@ -69,7 +69,7 @@ func TestAntigravityNativeOfflineDeadline(t *testing.T) {
 				t.Fatal(err)
 			}
 			evidence := filepath.Join(root, "evidence")
-			adapter := AntigravityReviewer{Config{Binary: binary, AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Credential: &syscall.Credential{Uid: 65532, Gid: 65532}, Evidence: &EvidenceConfig{Directory: evidence, Prefix: "native", Provider: Antigravity, Operation: "review", Secrets: []string{"synthetic-access", "synthetic-refresh"}}}}
+			adapter := AntigravityReviewer{Config{Binary: binary, AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Credential: &syscall.Credential{Uid: 65532, Gid: 65532}, Evidence: &EvidenceConfig{Directory: evidence, Prefix: "output", Provider: Antigravity, Operation: "review", Secrets: []string{"synthetic-access", "synthetic-refresh"}}}}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			err = adapter.Review(ctx, req)

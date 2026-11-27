@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,7 +51,9 @@ func applicationTemplate(parameters []string) json.RawMessage {
 }
 
 func testBundle() Bundle {
-	b := Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: EmbeddedNativeRecipe(), NativeRecipe: EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(releaseParameters)}
+	b := Bundle{Schema: strings.Repeat("a", 64), NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: EmbeddedNativeRecipe(), NativeRecipe: EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))}
+	b.BootstrapTemplate = b.ApplicationTemplate
+	b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
 	for _, target := range Targets {
 		b.Images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
 	}
@@ -60,6 +61,43 @@ func testBundle() Bundle {
 		b.PreparedImages[target] = "sha256:" + strings.Repeat("a", 64)
 	}
 	return b
+}
+
+// Alpha.54 decodes and re-marshals the incoming bundle before checking its ID
+// during an update. Keep its field order and JSON tags in this test.
+func TestBundleIDMatchesAlpha54Update(t *testing.T) {
+	type alpha54Bundle struct {
+		NativeWorkerSHA     string            `json:"native_worker_sha256,omitempty"`
+		NativeTools         NativeRecipe      `json:"native_tools,omitzero"`
+		NativeRecipe        string            `json:"native_recipe,omitempty"`
+		PreparedImages      map[string]string `json:"prepared_images,omitempty"`
+		Version             string            `json:"version"`
+		Images              map[string]string `json:"images"`
+		AssetsTemplate      json.RawMessage   `json:"assets_template"`
+		ApplicationTemplate json.RawMessage   `json:"application_template"`
+		BootstrapTemplate   json.RawMessage   `json:"bootstrap_template,omitempty"`
+		LifecycleTemplate   json.RawMessage   `json:"lifecycle_template,omitempty"`
+		Schema              string            `json:"schema,omitempty"`
+	}
+	b := testBundle()
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeBundle(raw); err != nil {
+		t.Fatalf("invalid release fixture: %v", err)
+	}
+	var previous alpha54Bundle
+	if err := json.Unmarshal(raw, &previous); err != nil {
+		t.Fatalf("alpha.54 cannot decode bundle: %v", err)
+	}
+	raw, err = json.Marshal(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprintf("%x", sha256.Sum256(raw)), b.ID(); got != want {
+		t.Fatalf("alpha.54 computes bundle ID %s, current release computes %s", got, want)
+	}
 }
 
 func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
@@ -74,17 +112,22 @@ func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 		"uppercase alias": func(b *Bundle) {
 			b.Images["grok"] = "public.ecr.aws/Example/mar/grok@sha256:" + strings.Repeat("a", 64)
 		},
-		"old registry":               func(b *Bundle) { b.Images["grok"] = "ghcr.io/example/mar/grok@sha256:" + strings.Repeat("a", 64) },
-		"mutable tag":                func(b *Bundle) { b.Images["grok"] = "ghcr.io/example/grok:latest" },
-		"other registry":             func(b *Bundle) { b.Images["grok"] = "evil.example/grok@sha256:" + strings.Repeat("a", 64) },
-		"empty template":             func(b *Bundle) { b.ApplicationTemplate = json.RawMessage(`{}`) },
-		"invalid optional bootstrap": func(b *Bundle) { b.BootstrapTemplate = json.RawMessage(`{}`) },
-		"unversioned":                func(b *Bundle) { b.Version = "latest" },
+		"old registry":                func(b *Bundle) { b.Images["grok"] = "ghcr.io/example/mar/grok@sha256:" + strings.Repeat("a", 64) },
+		"mutable tag":                 func(b *Bundle) { b.Images["grok"] = "ghcr.io/example/grok:latest" },
+		"other registry":              func(b *Bundle) { b.Images["grok"] = "evil.example/grok@sha256:" + strings.Repeat("a", 64) },
+		"missing lifecycle":           func(b *Bundle) { b.LifecycleTemplate = nil },
+		"missing bootstrap":           func(b *Bundle) { b.BootstrapTemplate = nil },
+		"missing catalog":             func(b *Bundle) { b.LifecycleTemplate = applicationTemplate(nil) },
+		"missing application catalog": func(b *Bundle) { b.ApplicationTemplate = applicationTemplate(releaseParameters) },
+		"missing bootstrap catalog":   func(b *Bundle) { b.BootstrapTemplate = applicationTemplate(releaseParameters) },
+		"empty template":              func(b *Bundle) { b.ApplicationTemplate = json.RawMessage(`{}`) },
+		"invalid bootstrap":           func(b *Bundle) { b.BootstrapTemplate = json.RawMessage(`{}`) },
+		"unversioned":                 func(b *Bundle) { b.Version = "latest" },
 		"undeclared digest parameter": func(b *Bundle) {
-			b.ApplicationTemplate = applicationTemplate(slices.DeleteFunc(slices.Clone(releaseParameters), func(name string) bool { return name == "ReviewStatusDigest" }))
+			b.ApplicationTemplate = applicationTemplate(slices.DeleteFunc(append(slices.Clone(releaseParameters), "CatalogURL"), func(name string) bool { return name == "ReviewStatusDigest" }))
 		},
 		"undeclared bootstrap digest parameter": func(b *Bundle) {
-			b.BootstrapTemplate = applicationTemplate(slices.DeleteFunc(slices.Clone(releaseParameters), func(name string) bool { return name == "ReviewStatusDigest" }))
+			b.BootstrapTemplate = applicationTemplate(slices.DeleteFunc(append(slices.Clone(releaseParameters), "CatalogURL"), func(name string) bool { return name == "ReviewStatusDigest" }))
 		},
 	}
 	for label, change := range cases {
@@ -96,6 +139,12 @@ func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 			if _, err := DecodeBundle(raw); !errors.As(err, &typed) || typed.Reason != "release_invalid" {
 				t.Fatalf("invalid release accepted or unclassified: %v", err)
 			}
+			if label == "missing application catalog" || label == "missing bootstrap catalog" {
+				template := strings.Fields(label)[1]
+				if want := "release " + template + " template does not declare CatalogURL"; typed.Message != want {
+					t.Fatalf("missing CatalogURL rejection: %q, want %q", typed.Message, want)
+				}
+			}
 		})
 	}
 	b := testBundle()
@@ -103,11 +152,6 @@ func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 	got, err := DecodeBundle(raw)
 	if err != nil || got.ID() != b.ID() {
 		t.Fatalf("valid release: %v", err)
-	}
-	b.BootstrapTemplate = applicationTemplate(releaseParameters)
-	raw, _ = json.Marshal(b)
-	if _, err := DecodeBundle(raw); err != nil {
-		t.Fatalf("valid browser bootstrap: %v", err)
 	}
 	b.Version = "v0.1.1"
 	if b.ID() == got.ID() {
@@ -160,7 +204,7 @@ func TestStackCreationAndRepeat(t *testing.T) {
 func TestStackRefusesAdoptionAndFailedDeployment(t *testing.T) {
 	for _, scenario := range []string{"unowned", "failed", "describe denied"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), Parameters: []types.Parameter{releaseParameter(testOld)}, StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(testOld)}}}}
+			f := &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), Parameters: []types.Parameter{releaseParameter(testOld)}, StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}}}
 			switch scenario {
 			case "unowned":
 				f.stack.Tags = nil
@@ -409,7 +453,7 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		f.putPath, f.putOwner = r.URL.Path, r.Header.Get("X-Amz-Expected-Bucket-Owner")
-		if f.putStatus != 0 {
+		if f.putStatus != 0 && strings.Contains(r.URL.Path, "/releases/") {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(f.putStatus)
 			fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>raw s3 service text</Message><RequestId>S3REQ1</RequestId></Error>`)
@@ -468,6 +512,7 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "MultiAgentReviewerLifecycle":
 			nativeParameters = f.lifecycleParameters
 		}
+
 		if name == "MultiAgentReviewerLifecycle" && f.lifecycleCatalogDefault != "" {
 			if _, present := nativeParameters["CatalogURL"]; !present {
 				parameters += fmt.Sprintf("<member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>%s</ParameterValue></member>", f.lifecycleCatalogDefault)
@@ -710,7 +755,7 @@ func TestStackFailuresCarryReasonAndAllowlistedServiceMetadata(t *testing.T) {
 	if !errors.As(err, &typed) || typed.Reason != "stack_inspect_failed" || !strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "secret-name") {
 		t.Fatalf("describe failure: %v", err)
 	}
-	f = &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), StackId: aws.String("stack-id"), Parameters: []types.Parameter{releaseParameter(testOld)}, StackStatus: types.StackStatusRollbackComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(testOld)}}}}
+	f = &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), StackId: aws.String("stack-id"), Parameters: []types.Parameter{releaseParameter(testOld)}, StackStatus: types.StackStatusRollbackComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}}}
 	_, err = ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, testOld, false)
 	if !errors.As(err, &typed) || typed.Reason != "stack_failed_state" || typed.StackID != "stack-id" {
 		t.Fatalf("failed stack: %+v", err)
@@ -832,114 +877,6 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 	}
 }
 
-func TestBrowserPhaseRejectsUnsupportedCatalogOverrideBeforePreparation(t *testing.T) {
-	for _, bootstrap := range []bool{true, false} {
-		for _, catalogURL := range []string{"", "https://custom.example/releases"} {
-			t.Run(fmt.Sprintf("bootstrap=%t/catalog=%q", bootstrap, catalogURL), func(t *testing.T) {
-				b := localRelease(t)
-				// Only the selected phase lacks the optional parameter. Checking
-				// the other phase instead would miss the unsupported override.
-				supported := applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
-				if bootstrap {
-					b.ApplicationTemplate = supported
-				} else {
-					b.BootstrapTemplate = supported
-				}
-				routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
-				seedPrivateProviders(t, &b)
-				cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
-				useAWS(t, cloud)
-				opts := Options{Account: "123456789012", Region: "us-east-1"}
-				if !bootstrap {
-					// Prepare the existing cache through the public setup path, then
-					// model the absent application for a direct full-template create.
-					if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
-						t.Fatalf("prepare asset cache: %v", err)
-					}
-					cloud.applicationRelease = ""
-					cloud.calls = map[string]int{}
-				}
-				opts.CatalogURL = catalogURL
-				err := BrowserPhase(context.Background(), b, opts, bootstrap)
-				if catalogURL == "" {
-					if err != nil || cloud.applicationRelease != b.ID() {
-						t.Fatalf("original template without override must install: %v", err)
-					}
-					if _, present := cloud.applicationParameters["CatalogURL"]; present {
-						t.Fatalf("original template received unsupported parameter: %v", cloud.applicationParameters)
-					}
-					return
-				}
-				var typed *Error
-				if !errors.As(err, &typed) || typed.Reason != "catalog_override_unsupported" {
-					t.Fatalf("unsupported selected-template override: want catalog_override_unsupported, got %v; calls=%v parameters=%v", err, cloud.calls, cloud.applicationParameters)
-				}
-				if cloud.calls["CreateStack"] != 0 || cloud.calls["GetAuthorizationToken"] != 0 || cloud.calls["PutObject"] != 0 {
-					t.Fatalf("unsupported override performed avoidable preparation: %v", cloud.calls)
-				}
-			})
-		}
-	}
-}
-
-func TestBrowserPhaseRejectsIncoherentCatalogTemplatesBeforePreparation(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		bootstrap        bool
-		lifecycleCatalog bool
-		catalogURL       string
-	}{
-		{"bootstrap lifecycle only default", true, true, ""},
-		{"bootstrap lifecycle only custom", true, true, "https://custom.example/releases"},
-		{"full lifecycle only default", false, true, ""},
-		{"full lifecycle only custom", false, true, "https://custom.example/releases"},
-		{"bootstrap application only default", true, false, ""},
-		{"full application only custom", false, false, "https://custom.example/releases"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := localRelease(t)
-			original := applicationTemplate(releaseParameters)
-			supported := applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
-			selected, coherent := supported, original
-			b.LifecycleTemplate = applicationTemplate(nil)
-			if tc.lifecycleCatalog {
-				selected, coherent = original, supported
-				b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
-			}
-			b.ApplicationTemplate, b.BootstrapTemplate = coherent, selected
-			if !tc.bootstrap {
-				b.ApplicationTemplate, b.BootstrapTemplate = selected, coherent
-			}
-			routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
-			seedPrivateProviders(t, &b)
-			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
-			if tc.lifecycleCatalog {
-				cloud.lifecycleCatalogDefault = "https://multiagentreviewer.com/api/releases"
-			}
-			useAWS(t, cloud)
-			opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
-			if !tc.bootstrap {
-				// Prepare through the coherent bootstrap of the same immutable bundle;
-				// the full selected template is already incoherent, never rewritten.
-				if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
-					t.Fatalf("prepare same-bundle asset cache: %v", err)
-				}
-				cloud.applicationRelease = ""
-				cloud.calls = map[string]int{}
-			}
-			opts.CatalogURL = tc.catalogURL
-			err := BrowserPhase(context.Background(), b, opts, tc.bootstrap)
-			var typed *Error
-			if !errors.As(err, &typed) || typed.Reason != "release_invalid" {
-				t.Errorf("incoherent selected/lifecycle CatalogURL declarations: want release_invalid, got %v", err)
-			}
-			if cloud.calls["GetAuthorizationToken"] != 0 || cloud.calls["PutObject"] != 0 || cloud.calls["CreateStack"] != 0 {
-				t.Errorf("incoherent templates performed avoidable preparation: %v", cloud.calls)
-			}
-		})
-	}
-}
-
 func TestBrowserPhaseFullCreateRequiresLifecycle(t *testing.T) {
 	b := localRelease(t)
 	b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
@@ -1009,25 +946,18 @@ func TestBrowserPhaseRetryRetainsLifecycleCatalogBeforeApplicationCreation(t *te
 	for _, bootstrap := range []bool{true, false} {
 		for _, tc := range []struct {
 			name, retryCatalog, nativeCatalog, wantCatalog, wantReason string
-			nativePresent, legacy                                      bool
+			nativePresent                                              bool
 		}{
 			{name: "changed option", retryCatalog: "https://changed.example/releases", nativePresent: true, nativeCatalog: retained, wantCatalog: retained},
 			{name: "omitted option", nativePresent: true, nativeCatalog: retained, wantCatalog: retained},
 			{name: "missing native parameter", retryCatalog: retained, wantReason: "lifecycle_catalog_unverified"},
 			{name: "empty native parameter", retryCatalog: retained, nativePresent: true, wantReason: "lifecycle_catalog_unverified"},
-			{name: "older bundle without catalog parameter", legacy: true},
-			{name: "older bundle with nonempty retry option", legacy: true, retryCatalog: "https://changed.example/releases"},
 		} {
 			t.Run(fmt.Sprintf("bootstrap=%t/%s", bootstrap, tc.name), func(t *testing.T) {
 				b := localRelease(t)
 				b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))
 				b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
 				initialCatalog := retained
-				if tc.legacy {
-					b.ApplicationTemplate = applicationTemplate(releaseParameters)
-					b.LifecycleTemplate = applicationTemplate(nil)
-					initialCatalog = ""
-				}
 				b.BootstrapTemplate = b.ApplicationTemplate
 				routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 				seedPrivateProviders(t, &b)
@@ -1079,9 +1009,9 @@ func TestInstallTemplateUploadFailureStopsBeforeApplicationStack(t *testing.T) {
 	b := localRelease(t)
 	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 	seedPrivateProviders(t, &b)
-	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password")), putStatus: http.StatusForbidden}
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password")), putStatus: http.StatusForbidden, lifecycleCatalogDefault: "https://multiagentreviewer.com/api/releases"}
 	useAWS(t, cloud)
-	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
+	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}, true)
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "template_upload_failed" || !strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "raw s3 service text") {
 		t.Fatalf("upload failure: %v", err)
@@ -1137,7 +1067,7 @@ func TestBrowserSetupRefusesDifferentInstallationBeforeAssetOrImageWrites(t *tes
 						w.WriteHeader(400)
 						return
 					}
-					fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>old-release</Value></member></Tags><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>owned-artifacts</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>owned-artifacts</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, name, name)
+					fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>owned-artifacts</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>owned-artifacts</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, name, name)
 				case "ListStackResources":
 					inventoryReads++
 					fmt.Fprint(w, `<ListStackResourcesResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><ListStackResourcesResult><StackResourceSummaries/></ListStackResourcesResult></ListStackResourcesResponse>`)
@@ -1157,38 +1087,6 @@ func TestBrowserSetupRefusesDifferentInstallationBeforeAssetOrImageWrites(t *tes
 				t.Fatalf("unexpected work before refusal: inventory=%d other=%d", inventoryReads, unexpectedCalls)
 			}
 		})
-	}
-}
-
-func TestBundleIdentityRemainsStableForHistoricalFields(t *testing.T) {
-	b := Bundle{Version: "v1.2.3", Images: map[string]string{"trusted": "ghcr.io/owner/mar/trusted@sha256:" + strings.Repeat("a", 64)}, AssetsTemplate: json.RawMessage(`{"Resources":{}}`), ApplicationTemplate: json.RawMessage(`{"Resources":{}}`)}
-	if b.ID() != "c1593b24757396840811494f47f3f35b1dcde6a65236bfe68a1793669d5e5e05" {
-		t.Fatal("historical Bundle.ID changed; fields and JSON order must be preserved")
-	}
-}
-
-func TestOldBundleProjectionCannotAcceptNewReleaseIdentity(t *testing.T) {
-	b := testBundle()
-	// The pre-cutover worker drops unknown native fields before computing ID.
-	var old struct {
-		Version             string            `json:"version"`
-		Images              map[string]string `json:"images"`
-		AssetsTemplate      json.RawMessage   `json:"assets_template"`
-		ApplicationTemplate json.RawMessage   `json:"application_template"`
-		BootstrapTemplate   json.RawMessage   `json:"bootstrap_template,omitempty"`
-		LifecycleTemplate   json.RawMessage   `json:"lifecycle_template,omitempty"`
-	}
-	raw, _ := json.Marshal(b)
-	if err := json.Unmarshal(raw, &old); err != nil {
-		t.Fatal(err)
-	}
-	projection, _ := json.Marshal(old)
-	sum := sha256.Sum256(projection)
-	if hex.EncodeToString(sum[:]) == b.ID() {
-		t.Fatal("old catalog worker accepted a new release ID")
-	}
-	if _, err := DecodeBundle(projection); err == nil {
-		t.Fatal("new worker accepted incomplete legacy native inputs")
 	}
 }
 

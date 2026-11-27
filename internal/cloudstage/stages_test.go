@@ -3,7 +3,6 @@ package cloudstage
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -213,7 +212,7 @@ func (s *exactFailureStore) GetExact(context.Context, string, string, io.Writer,
 	return 0, "", s.err
 }
 func (s *exactFailureStore) ExactObjectExists(ctx context.Context, bucket, key string) (bool, error) {
-	if strings.Contains(key, "/providers/") {
+	if strings.Contains(key, "/review/") {
 		if artifacts.IsNotFound(s.err) {
 			return false, nil
 		}
@@ -284,11 +283,8 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 	manifest.Classification = string(reviewer.AuthenticationRequired)
 	manifest.CompletedAt = manifest.StartedAt
 	manifest.CheckoutIntegrity = "unknown"
-	body, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(store, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", body)
+	body := fixtureReviewResult(t, manifest)
+	put(store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", body)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	records := captureStageLogs(t)
 	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
@@ -302,7 +298,7 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 		t.Fatalf("normalization_completion=%v", record)
 	}
 	for key := range store.objects {
-		if !strings.Contains(key, "/timing/") && !strings.Contains(key, "/providers/") {
+		if !strings.Contains(key, "/review/") {
 			t.Fatalf("skipped normalization wrote a result: %s", key)
 		}
 	}
@@ -340,18 +336,21 @@ func TestConsolidatePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testi
 		store artifacts.Store
 		want  string
 	}{
-		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "NoSuchKey", status: 404})}, want: "provider completion manifest is missing"},
-		{name: "denied", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "AccessDenied", status: 403})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
+		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", stageServiceError{code: "NoSuchKey", status: 404})}, want: "provider completion manifest is missing"},
+		{name: "denied", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", stageServiceError{code: "AccessDenied", status: 403})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
 		{name: "corrupt", store: func() artifacts.Store {
 			s := &memStore{objects: map[string][]byte{}}
-			put(s, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", []byte("not-json"))
+			put(s, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", []byte("not-json"))
 			return s
-		}(), want: "provider completion manifest is corrupt"},
+		}(), want: "provider completion manifest could not be verified"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := Consolidate(context.Background(), raw, Host{Store: tc.store, Schemas: repoSchemas})
 			if err == nil || out.Status != "normalize_failed" || !strings.Contains(out.Message, tc.want) {
 				t.Fatalf("outcome=%+v err=%v want=%q", out, err, tc.want)
+			}
+			if tc.name == "corrupt" && !strings.Contains(err.Error(), "review result is invalid") {
+				t.Fatal(err)
 			}
 		})
 	}

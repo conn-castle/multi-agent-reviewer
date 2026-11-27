@@ -349,7 +349,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	} {
 		values["/multi-agent-reviewer/setup/cache"] = old
 		err := Run(context.Background(), approved)
-		if err == nil || !strings.Contains(err.Error(), "unsupported saved installation cache") || !strings.Contains(err.Error(), "restart/migration") {
+		if err == nil || !strings.Contains(err.Error(), "unsupported saved installation cache") {
 			t.Fatalf("old cache silently adopted: %v", err)
 		}
 		if values["/multi-agent-reviewer/setup/cache"] != old || values["/multi-agent-reviewer/setup/identity"] != identity {
@@ -453,7 +453,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 	directory := t.TempDir()
 	t.Setenv("TMPDIR", directory)
 	parameters := map[string]any{"LogLevel": map[string]string{"Type": "String", "Default": "INFO"}}
-	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
+	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId", "CatalogURL"} {
 		parameters[key] = map[string]string{"Type": "String"}
 	}
 	parameters["ReleaseID"] = map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}
@@ -467,7 +467,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
 	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}})
-	bundle := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template, LifecycleTemplate: template}
+	bundle := install.Bundle{Schema: strings.Repeat("a", 64), NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template, LifecycleTemplate: template}
 	for _, p := range install.NativeTargets {
 		bundle.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
 	}
@@ -572,7 +572,11 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 				case "MultiAgentReviewer":
 					outputs["ManagementUrl"], outputs["WebhookUrl"], outputs["InstallPhase"] = "https://dashboard.example", "https://webhook.example", "bootstrap"
 				}
-				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/id</StackId><StackStatus>CREATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Outputs>`, name, name, params["ReleaseID"])
+				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/id</StackId><StackStatus>CREATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member>`, name, name, params["ReleaseID"])
+				if name == "MultiAgentReviewerLifecycle" {
+					fmt.Fprint(w, "<member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://multiagentreviewer.com/api/releases</ParameterValue></member>")
+				}
+				fmt.Fprint(w, "</Parameters><Outputs>")
 				for key, value := range outputs {
 					fmt.Fprintf(w, "<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>", key, value)
 				}

@@ -1,10 +1,8 @@
 package management
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 
@@ -55,28 +53,6 @@ func (c *consolidationCalls) result(norm manifests.ConsolidationAttempt) (*findi
 		return nil, errors.New("consolidation evidence hash mismatch")
 	}
 	return c.evidence, nil
-}
-
-func (s *ReviewService) readHistoricalConsolidationCalls(ctx context.Context, runID string, norm manifests.ConsolidationAttempt, calls *consolidationCalls) error {
-	if norm.CallLog == nil {
-		return nil
-	}
-	key, err := artifacts.RunKey(runID, manifests.ConsolidationCallLogPath(norm.ConsolidationAttemptID))
-	if err != nil {
-		return err
-	}
-	var decodeErr error
-	size, sum, err := artifacts.ReadExact(ctx, s.Artifacts, s.Bucket, key, findings.CallLogLimitBytes, func(body io.Reader) {
-		*calls = consolidationCalls{}
-		decodeErr = findings.ReadCallLog(body, func(call findings.CallRecord, _ int) error { return calls.visit(call) })
-	})
-	if err != nil {
-		return err
-	}
-	if size != norm.CallLog.SizeBytes || sum != norm.CallLog.SHA256 {
-		return artifacts.ErrIntegrity
-	}
-	return decodeErr
 }
 
 // evidenceAttribution is what the verified consolidation evidence holds about the

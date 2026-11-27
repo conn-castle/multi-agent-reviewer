@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -115,11 +116,19 @@ func (deploymentParameter) DeleteParameter(context.Context, *ssm.DeleteParameter
 	return nil, errors.New("management never deletes the deployment snapshot")
 }
 
+const startFixtureEpoch = 7
+
+func allowFixtureReviewStarts(h *Handler) {
+	state := lifecycle.State{AdmissionOpen: true, AdmissionEpoch: startFixtureEpoch}
+	h.Lifecycle = &lifecycle.AWS{Store: lifecycle.Store{API: lifecycleRead{state: state}, Table: "lifecycle"}}
+}
+
 // liveStartFixture lets a new manual start freeze through the real hosted
 // encoder, deployment retention and stored-input hydration.
 func liveStartFixture(t *testing.T) (*fixture, *reviewCloud, *pullsFixture, *memoryArtifacts, func(string) url.Values, func(url.Values) (int, reviewSummary, string)) {
 	t.Helper()
 	f, _, cloud, pulls, cookie, token := reviewsFixture(t)
+	allowFixtureReviewStarts(&f.h)
 	store := &memoryArtifacts{}
 	snapshot := deployment.Snapshot{
 		SchemaVersion: 1, ImageRepository: "123456789012.dkr.ecr.us-east-1.amazonaws.com/reviewer",
@@ -147,6 +156,18 @@ func liveStartFixture(t *testing.T) (*fixture, *reviewCloud, *pullsFixture, *mem
 	return f, cloud, pulls, store, form, post
 }
 
+func TestWorkspaceStartRequiresLifecycle(t *testing.T) {
+	f, cloud, pulls, store, form, post := liveStartFixture(t)
+	f.h.Lifecycle = nil
+	code, _, body := post(form("22345678-1234-4234-8234-123456789abc"))
+	if code != 503 || !strings.Contains(body, "review_start_unconfigured") {
+		t.Fatalf("start status=%d body=%s", code, body)
+	}
+	if len(cloud.starts) != 0 || len(store.objects) != 0 || pulls.current != 0 {
+		t.Fatal("start without lifecycle contacted GitHub, wrote artifacts or launched a workflow")
+	}
+}
+
 func TestWorkspaceNewStartRequiresOpenPullRequestBeforeFreezing(t *testing.T) {
 	f, cloud, pulls, store, form, post := liveStartFixture(t)
 	pulls.state = "closed"
@@ -165,6 +186,10 @@ func TestWorkspaceNewStartRequiresOpenPullRequestBeforeFreezing(t *testing.T) {
 	code, summary, body := post(form(request))
 	if code != 200 || len(cloud.starts) != 1 || pulls.current != 2 {
 		t.Fatalf("open pull request start: %d %s (current checks %d)", code, body, pulls.current)
+	}
+	var startedInput hosted.ExecutionInput
+	if err := json.Unmarshal([]byte(*cloud.starts[0].Input), &startedInput); err != nil || startedInput.LifecycleEpoch != startFixtureEpoch {
+		t.Fatalf("start did not freeze lifecycle epoch: %+v %v", startedInput, err)
 	}
 	if summary.Title != "Fix session expiry" || summary.Author != "contributor" || summary.Branch != "fix/session" {
 		t.Fatalf("start discarded verified pull request metadata: %+v", summary)

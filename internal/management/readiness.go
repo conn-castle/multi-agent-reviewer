@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -159,14 +157,8 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 	}
 	repositories := append([]Repository(nil), installation.Repositories...)
 	listed := map[int64]bool{}
-	// A truncated list cannot prove hidden repositories have overrides:
-	// stale or inaccessible overrides can inflate the stored count.
-	usesDefaults := installation.Truncated || installation.Total > len(doc.Repositories)
 	for _, repository := range installation.Repositories {
 		listed[repository.ID] = true
-		if _, overridden := doc.Repositories[strconv.FormatInt(repository.ID, 10)]; !overridden {
-			usesDefaults = true
-		}
 	}
 	// Hidden repositories prove inheritance only if there are too few unlisted
 	// overrides to cover them. Listed repositories supply direct evidence below.
@@ -182,23 +174,14 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 		// Stored overrides are still known when GitHub's list is truncated.
 		// Include their actual selections conservatively: unlisted overrides
 		// may be authorized, but never require a provider nobody enabled.
-		for _, id := range slices.Sorted(maps.Keys(doc.Repositories)) {
+		for id := range doc.Repositories {
 			repositoryID, err := strconv.ParseInt(id, 10, 64)
 			if err != nil {
 				return nil, "", err
 			}
 			if !listed[repositoryID] {
-				repositories = append(repositories, Repository{ID: repositoryID, Name: doc.Repositories[id].Name})
+				repositories = append(repositories, Repository{ID: repositoryID})
 			}
-		}
-	}
-	var invalidRepositories []string
-	var oversizedRepositories []string
-	var oversizedUnlisted []string
-	if usesDefaults {
-		if err := doc.Defaults.ValidateRoster(); err != nil {
-			readinessFailed(ctx, 200, "settings_roster", err, "repository_id", int64(0), "repository", "installation defaults")
-			oversizedRepositories = append(oversizedRepositories, "installation defaults")
 		}
 	}
 	for _, repository := range repositories {
@@ -212,22 +195,9 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 				Repositories: map[string]reviewsettings.Override{id: override}}
 			snapshot, err := scope.Resolve(repository.ID)
 			if err != nil {
-				readinessFailed(ctx, 200, "settings_resolve", err, "repository_id", repository.ID, "repository", repository.Name)
-				invalidRepositories = append(invalidRepositories, fmt.Sprintf("%s (ID %d)", repository.Name, repository.ID))
-				continue
+				return nil, "", err
 			}
 			settings = snapshot.Settings
-			// Invalid stored lists remain readable for repair. Apply the execution
-			// limit here too, before claiming those repositories are ready.
-			if err := settings.ValidateRoster(); err != nil {
-				readinessFailed(ctx, 200, "settings_roster", err, "repository_id", repository.ID, "repository", repository.Name)
-				if listed[repository.ID] {
-					oversizedRepositories = append(oversizedRepositories, fmt.Sprintf("%s (ID %d)", repository.Name, repository.ID))
-				} else {
-					oversizedUnlisted = append(oversizedUnlisted, fmt.Sprintf("%s (ID %d)", repository.Name, repository.ID))
-				}
-				continue
-			}
 		}
 		requireStages(settings)
 		enabled := settings.Enabled()
@@ -235,22 +205,6 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 		for _, provider := range enabled {
 			required[provider] = true
 		}
-	}
-	var settingsMessages []string
-	if len(invalidRepositories) > 0 {
-		settingsMessages = append(settingsMessages, "Review settings need attention for "+strings.Join(invalidRepositories, ", ")+". Ask your AWS operator to repair these repositories' saved reviewer overrides.")
-	}
-	if len(oversizedRepositories) > 0 {
-		message := fmt.Sprintf("Too many reviewers are enabled for %s. Open review settings and disable or remove reviewers; at most %d can be enabled per repository.", strings.Join(oversizedRepositories, ", "), reviewsettings.MaxEnabledReviewers)
-		if len(oversizedUnlisted) > 0 {
-			message += " Unlisted repositories also need repair: " + strings.Join(oversizedUnlisted, ", ") + ". Ask your AWS operator to repair their saved reviewer overrides."
-		}
-		settingsMessages = append(settingsMessages, message)
-	} else if len(oversizedUnlisted) > 0 {
-		settingsMessages = append(settingsMessages, "Too many reviewers are enabled for unlisted repositories: "+strings.Join(oversizedUnlisted, ", ")+". Limit the GitHub App to fewer repositories so they appear in review settings, or ask your AWS operator to repair their saved reviewer overrides.")
-	}
-	if len(settingsMessages) > 0 {
-		return required, strings.Join(settingsMessages, " "), nil
 	}
 	if !hasReviewer {
 		return required, "Enable at least one reviewer in review settings for an authorized repository.", nil

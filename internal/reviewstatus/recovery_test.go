@@ -146,11 +146,8 @@ func TestECSPrepareFallbackReportsProvenSnapshotExpiry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			var manifest prepare.Manifest
-			if err := json.Unmarshal(h.objects["run-manifest.json"], &manifest); err != nil {
-				t.Fatal(err)
-			}
-			delete(h.objects, "run-manifest.json")
+			manifest := h.preparedManifest().Manifest
+			delete(h.objects, artifacts.PrepareResultPath)
 			dir := t.TempDir()
 			var snapshotKey string
 			for i := range manifest.Artifacts {
@@ -417,13 +414,13 @@ func TestDescribedNativeFailureShowsCauseWithoutResume(t *testing.T) {
 	h.execution.description.Status = types.ExecutionStatusSucceeded
 	h.provider(0, "native_failed")
 	const cause = "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired\n\n# Success\n- retry"
-	key := manifests.ProviderAttemptPath(h.input.Providers[0].Provider, h.input.Providers[0].ProviderAttemptID)
-	var m manifests.ProviderAttempt
-	if err := json.Unmarshal(h.objects[key], &m); err != nil {
+	key := manifests.ReviewResultPath(h.input.Providers[0].Provider, h.input.Providers[0].ReviewerKey(), h.input.Providers[0].ProviderAttemptID)
+	m, err := h.reviewResult(key)
+	if err != nil {
 		t.Fatal(err)
 	}
 	m.Failure = cause
-	h.put(key, m)
+	h.putReview(m, nil, nil)
 	h.provider(1, "success")
 	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
 		t.Fatal("native failure requested recovery eligibility")

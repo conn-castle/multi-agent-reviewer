@@ -204,8 +204,7 @@ func groupInputIDs(input []byte) ([]string, error) {
 		return nil, err
 	}
 	var v consolidationInput
-	// Historical inputs may contain host metadata; only identity is needed here.
-	if !utf8.Valid(input) || json.Unmarshal(input, &v) != nil || len(v.Findings) == 0 {
+	if !utf8.Valid(input) || strictFindingJSON(input, &v) != nil || len(v.Findings) == 0 {
 		return nil, classified(reviewer.InvalidRequest, "consolidate", "Consolidate input requires findings")
 	}
 	ids := make([]string, len(v.Findings))

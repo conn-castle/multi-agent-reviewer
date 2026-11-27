@@ -608,7 +608,7 @@ test("retry preserves the original destination, administrator and date instead o
   assert.equal(result.installation_id, id);
 });
 
-test("interface5 metadata is bounded and old saved grants fail actionably without repinning or signing", async () => {
+test("Release metadata has a size limit and retry leaves a saved interface-4 grant intact", async () => {
   const f = fixture();
   assert.equal(validRelease(f.release), true);
   const original = JSON.stringify(f.release);
@@ -622,14 +622,6 @@ test("interface5 metadata is bounded and old saved grants fail actionably withou
   const grant = [...f.grants.values()][0];
   (grant.release as { installer_interface: number }).installer_interface = 4;
   const saved = JSON.stringify(grant);
-  const rejected = await f.download(launch.token);
-  assert.equal(rejected.status, 409);
-  const error = await rejected.json();
-  assert.equal(error.error, "unsupported_installer_interface");
-  assert.match(error.message, /preserve|Preserve/);
-  assert.match(error.message, /restart or migration/);
-  assert.equal(JSON.stringify(grant), saved);
-  assert.equal(f.signed.length, 0);
   const id = launch.installation_id;
   f.deps.installation = async () => ({
     pk: `installation/${id}`,

@@ -33,7 +33,7 @@ type AuthTask struct {
 // exists only in a deployment synthesized with the resumeCanaryRepository
 // context, and serves only that repository.
 type Outputs struct {
-	LifecycleTable              string              `json:"lifecycleTable,omitempty"`
+	LifecycleTable              string              `json:"lifecycleTable"`
 	DeploymentParameter         string              `json:"deploymentParameter"`
 	SettingsTable               string              `json:"settingsTable"`
 	GitHubAppID                 int64               `json:"githubAppId"`
@@ -108,7 +108,7 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		return Outputs{}, failure.New("hosted operational configuration could not be read")
 	}
 	var decoded struct {
-		LifecycleTable              string              `json:"lifecycleTable,omitempty"`
+		LifecycleTable              string              `json:"lifecycleTable"`
 		DeploymentParameter         string              `json:"deploymentParameter"`
 		SettingsTable               string              `json:"settingsTable"`
 		GitHubAppID                 json.RawMessage     `json:"githubAppId"`
@@ -123,7 +123,7 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
 		Auth                        map[string]AuthTask `json:"auth"`
 	}
-	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.StateMachineArn == "" || decoded.FixtureStateMachineArn == "" || decoded.Bucket == "" || (decoded.ResumeCanaryStateMachineArn == "") != (decoded.ResumeCanaryRepository == "") {
+	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.LifecycleTable == "" || decoded.StateMachineArn == "" || decoded.FixtureStateMachineArn == "" || decoded.Bucket == "" || (decoded.ResumeCanaryStateMachineArn == "") != (decoded.ResumeCanaryRepository == "") {
 		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
 	appID, appErr := parseGitHubID(decoded.GitHubAppID)

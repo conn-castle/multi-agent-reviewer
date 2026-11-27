@@ -40,9 +40,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if len(bundle.BootstrapTemplate) == 0 {
-		return fmt.Errorf("release lacks the endpoint bootstrap template")
-	}
 	if err = os.Mkdir(*out, 0700); err != nil {
 		return err
 	}

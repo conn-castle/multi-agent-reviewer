@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
@@ -21,7 +23,7 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 			name, path, phase, diagnostic string
 		}{
 			{"provider", "review/codex/codex/codex00000000001/result.json.gz", "download_provider_results", "provider completion manifest could not be verified"},
-			{"run", "run-manifest.json", "download_run_manifest", "run manifest could not be verified"},
+			{"run", artifacts.PrepareResultPath, "download_run_manifest", "run manifest could not be verified"},
 		} {
 			t.Run(agent+"/"+tc.name, func(t *testing.T) {
 				store, providers := fixtureRun(t, reviewer.Codex)
@@ -46,7 +48,7 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 					t.Fatalf("returned diagnosis differs from failure log: %v", failed)
 				}
 				for key := range store.objects {
-					if strings.Contains(key, "/consolidate/") || strings.Contains(key, "/normalization/") {
+					if strings.Contains(key, "/consolidate/") {
 						t.Fatalf("unverified selection wrote a Consolidate artifact: %s", key)
 					}
 				}

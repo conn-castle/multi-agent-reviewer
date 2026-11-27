@@ -3,10 +3,9 @@ package ecscompletion
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"path/filepath"
 	"strings"
@@ -16,47 +15,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
-func TestBrokerCompletesAnAttemptWithAnIncompleteOutputLaunch(t *testing.T) {
-	b, request, api, store, raw := brokerFixture(t)
-	const path = "providers/codex/review/codexattempt0001/"
-	key := "runs/abcdefghijklmnop/" + path + "manifest.json"
-	newKey := "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
-	result, err := manifests.DecodeReviewResult(store.objects[newKey])
-	if err != nil {
-		t.Fatal(err)
-	}
-	delete(store.objects, newKey)
-	manifest := result.Manifest
-	task := base64.RawURLEncoding.EncodeToString([]byte(request.TaskARN))
-	manifest.ExecutionEvidence = &reviewer.EvidenceReference{
-		Path: path + "evidence/agent-output/0/" + task + "/",
-		Gap:  "terminal part unavailable",
-	}
-	body, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.objects[key] = body
-	// Derive the callback's digest from the exact updated manifest, using the
-	// same independently verified result contract as the native task.
-	request.ResultSHA256, err = cloudstage.CompletionResult(context.Background(), "review", raw, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := b.Handle(context.Background(), request)
-	if err != nil || got.TaskARN != request.TaskARN || api.calls != 1 {
-		t.Fatalf("callback = %+v, err = %v, task successes = %d", got, err, api.calls)
-	}
-}
-
 func TestBrokerRejectsCorruptReviewBeforeCallback(t *testing.T) {
 	const run, attempt = "abcdefghijklmnop", "codexattempt0001"
-	for _, defect := range []string{"gzip trailer", "inline native digest", "missing historical native output"} {
+	for _, defect := range []string{"gzip trailer", "inline native digest"} {
 		t.Run(defect, func(t *testing.T) {
 			broker, request, api, store, _ := brokerFixture(t)
 			key := "runs/" + run + "/" + manifests.ReviewResultPath("codex", "codex", attempt)
@@ -104,14 +68,7 @@ func TestBrokerRejectsCorruptReviewBeforeCallback(t *testing.T) {
 					t.Fatal(err)
 				}
 				store.objects[key] = modified.Bytes()
-			case "missing historical native output":
-				delete(store.objects, key)
-				result.Manifest.NativeOutput.Path = "native-output"
-				body, err := stage.EncodeAttempt(result.Manifest)
-				if err != nil {
-					t.Fatal(err)
-				}
-				store.objects["runs/"+run+"/"+manifests.ProviderAttemptPath("codex", attempt)] = body
+
 			}
 			ctx := t.Context()
 			committed, err := stage.LoadProviderManifest(ctx, store, broker.Bucket, run, stage.ProviderAttemptIdentity{Provider: "codex", AttemptID: attempt})
@@ -152,17 +109,17 @@ func TestBrokerRejectsCorruptFindingsBeforeCallback(t *testing.T) {
 			// Replace only synthetic fixture state. Both workers bind the
 			// successful native attempt to the same prepared run.
 			diff := []byte("diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-before\n+after\n")
-			var run prepare.Manifest
-			if err := json.Unmarshal(store.objects[runKey+"run-manifest.json"], &run); err != nil {
+			loaded, err := stage.LoadRunManifest(t.Context(), store, input.Bucket, input.RunID)
+			if err != nil {
 				t.Fatal(err)
 			}
+			run := loaded.Manifest
 			for i := range run.Artifacts {
 				if run.Artifacts[i].Path == "diff.patch" {
 					run.Artifacts[i].SizeBytes, run.Artifacts[i].SHA256 = artifacts.HashBytes(diff)
 				}
 			}
-			store.objects[runKey+"run-manifest.json"] = mustFindingsJSON(t, run)
-			store.objects[runKey+"diff.patch"] = diff
+			store.objects[runKey+artifacts.PrepareResultPath] = testevidence.Preparation(t, mustFindingsJSON(t, run), diff)
 			delete(store.objects, runKey+manifests.ReviewResultPath(provider.Provider, provider.ReviewerKey(), provider.ProviderAttemptID))
 			host := cloudstage.Host{Store: store, Schemas: func() (findings.OperationSchemas, error) {
 				return findings.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"time"
 
 	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -18,38 +17,6 @@ import (
 // Every failure it authors names the key and keeps the cause (service metadata,
 // ErrIntegrity for different bytes) reachable through errors.Is/As.
 func PutVerified(ctx context.Context, store Store, bucket, key string, body io.ReadSeeker, size int64, sum, contentType string) error {
-	return putVerified(ctx, store, bucket, key, body, size, sum, contentType, 0)
-}
-
-// PutVerifiedWithAttemptTimeout is PutVerified with a separate deadline for each
-// write and reconciliation. ctx bounds the entire operation, including retries.
-// It is for small timing records, not ownership writes or large artifacts.
-func PutVerifiedWithAttemptTimeout(ctx context.Context, store Store, bucket, key string, body io.ReadSeeker, size int64, sum, contentType string, attemptTimeout time.Duration) error {
-	if attemptTimeout <= 0 {
-		return failure.New("artifact upload attempt timeout must be positive")
-	}
-	return putVerified(ctx, store, bucket, key, body, size, sum, contentType, attemptTimeout)
-}
-
-var errAttemptDeadline = errors.New("S3 upload or reconciliation attempt deadline exceeded")
-
-// An expired child deadline is retryable only while the caller's budget lives.
-// Keep the original error (including service metadata) and never turn a denial
-// or integrity error into a timeout just because the clock expired afterward.
-func boundedUploadOperation(ctx context.Context, limit time.Duration, run func(context.Context) error) error {
-	if limit == 0 {
-		return run(ctx)
-	}
-	attemptCtx, cancel := context.WithTimeoutCause(ctx, limit, errAttemptDeadline)
-	defer cancel()
-	err := run(attemptCtx)
-	if err != nil && ctx.Err() == nil && context.Cause(attemptCtx) == errAttemptDeadline && errors.Is(err, context.DeadlineExceeded) {
-		return errors.Join(err, errAttemptDeadline)
-	}
-	return err
-}
-
-func putVerified(ctx context.Context, store Store, bucket, key string, body io.ReadSeeker, size int64, sum, contentType string, attemptTimeout time.Duration) error {
 	start, err := body.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return failure.New(fmt.Sprintf("artifact %s cannot be replayed", key))
@@ -77,9 +44,7 @@ func putVerified(ctx context.Context, store Store, bucket, key string, body io.R
 		if _, err := body.Seek(start, io.SeekStart); err != nil {
 			return failure.New(fmt.Sprintf("artifact %s cannot be replayed", key))
 		}
-		err := boundedUploadOperation(ctx, attemptTimeout, func(writeCtx context.Context) error {
-			return store.PutImmutable(writeCtx, bucket, key, body, size, sum, contentType)
-		})
+		err := store.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
 		if err == nil {
 			return nil
 		}
@@ -99,38 +64,36 @@ func putVerified(ctx context.Context, store Store, bucket, key string, body io.R
 		if !recoverable {
 			return err
 		}
-		return boundedUploadOperation(ctx, attemptTimeout, func(ctx context.Context) error {
-			if !errors.Is(err, ErrAlreadyExists) {
-				// The upload's outcome is unknown. Probe before reading: under a
-				// prefix-conditioned ListBucket grant a read of an absent key is a
-				// 403, which would log an ERROR during normal recovery.
-				found, probed, probeErr := ProbeExists(ctx, store, bucket, key)
-				if probeErr != nil {
-					return failure.Wrap(unreconciled, probeErr)
-				}
-				if probed && !found {
-					return err
-				}
-			}
-			readErr := store.GetVerified(ctx, bucket, key, io.Discard, size, sum)
-			if readErr == nil {
-				slog.DebugContext(ctx, "artifact_upload_reconciled", "key", key, "size_bytes", size, "sha256", sum)
-				return nil
-			}
-			absent, probeErr := Absent(ctx, store, bucket, key, readErr)
+		if !errors.Is(err, ErrAlreadyExists) {
+			// The upload's outcome is unknown. Probe before reading: under a
+			// prefix-conditioned ListBucket grant a read of an absent key is a
+			// 403, which would log an ERROR during normal recovery.
+			found, probed, probeErr := ProbeExists(ctx, store, bucket, key)
 			if probeErr != nil {
 				return failure.Wrap(unreconciled, probeErr)
 			}
-			if absent {
+			if probed && !found {
 				return err
 			}
-			return failure.Wrap(unreconciled, readErr)
-		})
+		}
+		readErr := store.GetVerified(ctx, bucket, key, io.Discard, size, sum)
+		if readErr == nil {
+			slog.DebugContext(ctx, "artifact_upload_reconciled", "key", key, "size_bytes", size, "sha256", sum)
+			return nil
+		}
+		absent, probeErr := Absent(ctx, store, bucket, key, readErr)
+		if probeErr != nil {
+			return failure.Wrap(unreconciled, probeErr)
+		}
+		if absent {
+			return err
+		}
+		return failure.Wrap(unreconciled, readErr)
 	}, transientStorageFailure)
 }
 
 func transientStorageFailure(err error) bool {
-	if errors.Is(err, errAttemptDeadline) || errors.Is(err, ErrConditionalConflict) {
+	if errors.Is(err, ErrConditionalConflict) {
 		return true
 	}
 	// An SDK request has already spent its retry allowance. Do not multiply it.

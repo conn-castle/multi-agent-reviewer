@@ -7,6 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -115,6 +119,18 @@ func (g *githubState) serve(t *testing.T) *httptest.Server {
 	}))
 }
 
+type webhookBarrier struct{ maintenance.API }
+
+func (webhookBarrier) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	return &dynamodb.GetItemOutput{Item: map[string]dynamodbtypes.AttributeValue{
+		"admission_open": &dynamodbtypes.AttributeValueMemberBOOL{Value: true},
+	}}, nil
+}
+
+func openWebhookLifecycle() lifecycle.Store {
+	return lifecycle.Store{API: webhookBarrier{}, Table: "lifecycle"}
+}
+
 func signedResume(t *testing.T, hook webhook.Handler, sender, checkID int64, externalID, head, delivery string) {
 	t.Helper()
 	body := fmt.Sprintf(`{"action":"requested_action","requested_action":{"identifier":"resume_review"},"sender":{"id":%d},"installation":{"id":8},"repository":{"id":42,"full_name":"acme/repo"},"check_run":{"id":%d,"name":"Multi-Agent Review","external_id":%q,"head_sha":%q,"app":{"id":9}}}`, sender, checkID, externalID, head)
@@ -160,7 +176,6 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 	ctx := context.Background()
 	head := f.action.Head
 	f.pr.r = reviewprogress.Recovery{} // No root until the reporter offers Resume.
-	put(t, f.s, "preparation.json", []byte(`{"duplicate_head":false,"review_limit_reached":false}`))
 	gh := &githubState{head: head}
 	server := gh.serve(t)
 	t.Cleanup(server.Close)
@@ -201,7 +216,7 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 		}
 	}
 	var queued []reviewstatus.CheckActionRequest
-	hook := webhook.Handler{InstallationID: 8, Secret: func(context.Context) ([]byte, error) { return []byte("synthetic-webhook-secret"), nil },
+	hook := webhook.Handler{Lifecycle: openWebhookLifecycle(), InstallationID: 8, Secret: func(context.Context) ([]byte, error) { return []byte("synthetic-webhook-secret"), nil },
 		Resume: func(_ context.Context, a reviewstatus.CheckActionRequest) error {
 			queued = append(queued, a)
 			return nil

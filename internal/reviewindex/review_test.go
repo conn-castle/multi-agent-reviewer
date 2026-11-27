@@ -2,6 +2,7 @@ package reviewindex_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,15 +17,17 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewindex"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func storedBytes(t *testing.T, s fixtureStore, key string) []byte {
@@ -52,17 +55,6 @@ func replaceStored(t *testing.T, s fixtureStore, key string, value any) []byte {
 		t.Fatal(err)
 	}
 	return raw
-}
-
-func writeReceipt(t *testing.T, s fixtureStore, task, execution, code string) {
-	t.Helper()
-	receipt := taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: clusterARN, Task: task, Group: execution,
-		Definition: testAWS + "ecs" + testRegion + "task-definition/model:1", StopCode: code, StoppedAt: origin.Add(3 * time.Second)}
-	body, err := json.Marshal(receipt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(t, s, taskproof.Key(task), body)
 }
 
 func TestAdmissionRejectionDoesNotExpectPreparation(t *testing.T) {
@@ -94,7 +86,7 @@ func TestUnfinishedAttemptWaitsForEndRecord(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
-	m := prepareRun(t, s, i, true)
+	m := prepareRun(t, s, i)
 	p := i.Providers[0]
 	provider(t, s, i, p, m, false)
 	normalizeFixture(t, s, i, p)
@@ -103,63 +95,6 @@ func TestUnfinishedAttemptWaitsForEndRecord(t *testing.T) {
 		t.Fatalf("expected only pending end evidence: %v", r.Issues)
 	}
 	get(t, c, 0, `SELECT count(*) FROM mar_index.steps`)
-}
-
-func TestOmittedFactsStayUnknownOrUseMeasuredBounds(t *testing.T) {
-	url, c := database(t)
-	s := fixtureStore{t.TempDir()}
-	i := start(t, s, "real", reviewer.Grok)
-	m := prepareRun(t, s, i, true)
-	p := i.Providers[0]
-	provider(t, s, i, p, m, false)
-	input := runKey(i.RunID, cloudstage.StoredInputPath)
-	iRaw := stored[map[string]json.RawMessage](t, s, input)
-	delete(iRaw, "automatic")
-	replaceStored(t, s, input, iRaw)
-	rel := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
-	key := runKey(i.RunID, rel)
-	a := stored[map[string]json.RawMessage](t, s, key)
-	delete(a, "elapsed_ms")
-	a["completed_at"] = encode(t, origin.Add(1501*time.Millisecond))
-	a["execution_evidence"] = encode(t, map[string]string{"path": strings.TrimSuffix(rel, "manifest.json") + "evidence/native/index.json", "gap": "capture did not finish"})
-	replaceStored(t, s, key, a)
-	w := workflow{machine: "ReviewMachine", run: i.RunID}
-	call := cloudstage.ReviewRequest{RunID: i.RunID, Bucket: testBucket, Provider: p.Provider, ReviewerID: p.ReviewerKey(), ProviderAttemptID: p.ProviderAttemptID}
-	_, done := w.task("GrokReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), taskARN(61), callDigest(t, s, "review", call), "review", "")
-	w.end(t, s, i, types.ExecutionStatusSucceeded, done)
-	fullStop(t, s, taskARN(61), w.arn())
-
-	j := completeRun(t, s)
-	historicalFindings(t, s, j)
-	warnings := runKey(j.RunID, manifests.ConsolidationWarningsPath(j.ConsolidationAttemptID))
-	doc := stored[map[string]json.RawMessage](t, s, warnings)
-	var leaves []map[string]json.RawMessage
-	if err := json.Unmarshal(doc["warnings"], &leaves); err != nil {
-		t.Fatal(err)
-	}
-	delete(leaves[0], "selected")
-	doc["warnings"] = encode(t, leaves)
-	size, sum := artifacts.HashBytes(replaceStored(t, s, warnings, doc))
-	normKey := runKey(j.RunID, manifests.ConsolidationAttemptPath(j.ConsolidationAttemptID))
-	n := stored[manifests.ConsolidationAttempt](t, s, normKey)
-	n.Warnings.SizeBytes, n.Warnings.SHA256 = size, sum
-	raw, err := stage.EncodeConsolidation(n)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(s.path(normKey), raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	request := cloudstage.ConsolidateRequest{RunID: j.RunID, Bucket: testBucket, Repository: j.Repository, PullNumber: j.PullNumber,
-		ConsolidationAttemptID: j.ConsolidationAttemptID, Providers: j.Providers}
-	replaceCallback(t, s, j.RunID, taskARN(30), callDigest(t, s, "normalize", request))
-
-	r := runLoad(t, url, s, false)
-	hasIssue(t, r, key, "capture did not finish")
-	get(t, c, true, `SELECT automatic IS NULL AND unavailable->>'automatic'='not_recorded_in_layout' FROM mar_index.reviews WHERE run_id=$1`, i.RunID)
-	get(t, c, true, `SELECT capture_complete IS NULL AND unavailable->>'capture_complete'='not_recorded_in_layout' FROM mar_index.steps WHERE run_id=$1`, i.RunID)
-	get(t, c, 1501, `SELECT elapsed_ms FROM mar_index.timing WHERE run_id=$1 AND kind='manifest'`, i.RunID)
-	get(t, c, true, `SELECT selected IS NULL AND unavailable->>'selected'='not_recorded_in_layout' FROM mar_index.warnings WHERE run_id=$1`, j.RunID)
 }
 
 func replaceCallback(t *testing.T, s fixtureStore, run, task, sum string) {
@@ -201,13 +136,22 @@ func TestConflictingEndsAndStopFacts(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
-	m := prepareRun(t, s, i, true)
+	m := prepareRun(t, s, i)
 	p := i.Providers[0]
 	provider(t, s, i, p, m, false)
-	aKey := runKey(i.RunID, manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID))
-	a := stored[map[string]json.RawMessage](t, s, aKey)
-	a["container_exit_code"] = encode(t, 17)
-	replaceStored(t, s, aKey, a)
+	aKey := runKey(i.RunID, manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
+	a, err := manifests.DecodeReviewResult(storedBytes(t, s, aKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Manifest.ContainerExitCode = aws.Int(17)
+	raw, err := manifests.EncodeReviewResult(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.path(aKey), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	call := cloudstage.ReviewRequest{RunID: i.RunID, Bucket: testBucket, Provider: p.Provider, ReviewerID: p.ReviewerKey(), ProviderAttemptID: p.ProviderAttemptID}
 	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
@@ -224,7 +168,7 @@ func TestConflictingEndsAndStopFacts(t *testing.T) {
 	fullKey := taskproof.ReportKey(task)
 	full := stored[taskproof.StopReport](t, s, fullKey)
 	full.PullStartedAt = aws.Time(full.PullStoppedAt.Add(time.Second))
-	raw := replaceStored(t, s, fullKey, full)
+	raw = replaceStored(t, s, fullKey, full)
 	if _, err := taskproof.DecodeStopReport(raw, clusterARN, task, w.arn()); err != nil {
 		t.Fatal(err)
 	}
@@ -243,71 +187,13 @@ func TestConflictingEndsAndStopFacts(t *testing.T) {
 	get(t, c, 0, `SELECT count(*) FROM mar_index.timing WHERE kind='pull'`)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.timing WHERE kind='task'`)
 
-	writeReceipt(t, s, task, w.arn(), "TaskFailedToStart")
-	r = runLoad(t, url, s, false)
-	hasIssue(t, r, fullKey, "invalid_record")
-	hasIssue(t, r, taskproof.Key(task), "invalid_record")
-	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE stop_code IS NULL AND unavailable->>'stop_code'='invalid_record'`)
-}
-
-// Whether an attempt's recorded model matches the run's settings is the
-// Publish task's publish gate, not a condition for indexing.
-func TestRecordedModelOutsideSettingsIsIndexed(t *testing.T) {
-	url, c := database(t)
-	s := fixtureStore{t.TempDir()}
-	i := completeRunMode(t, s, "configured", reviewer.Codex, reviewer.Grok)
-	historicalFindings(t, s, i)
-	if i.Settings == nil {
-		t.Fatal("configured run must store settings")
-	}
-	normRel := manifests.ConsolidationAttemptPath(i.ConsolidationAttemptID)
-	normKey := runKey(i.RunID, normRel)
-	n := stored[manifests.ConsolidationAttempt](t, s, normKey)
-	n.Model = "unselected-model"
-	// Simulate a task that consistently recorded the selection it used,
-	// including its retained capture.
-	callKey := runKey(i.RunID, manifests.ConsolidationCallLogPath(i.ConsolidationAttemptID))
-	calls := stored[[]findings.CallRecord](t, s, callKey)
-	ref := calls[0].ExecutionEvidence
-	evidenceKey := runKey(i.RunID, ref.Path)
-	metadata := stored[reviewer.EvidenceIndex](t, s, evidenceKey)
-	metadata.Model = n.Model
-	ref.SizeBytes, ref.SHA256 = artifacts.HashBytes(replaceStored(t, s, evidenceKey, metadata))
-	n.CallLog.SizeBytes, n.CallLog.SHA256 = artifacts.HashBytes(replaceStored(t, s, callKey, calls))
-	raw, err := stage.EncodeConsolidation(n)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(s.path(normKey), raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	// The callback commits the changed bytes.
-	identity := func(rel string) manifests.ObjectIdentity {
-		n, h := artifacts.HashBytes(storedBytes(t, s, runKey(i.RunID, rel)))
-		return manifests.ObjectIdentity{Path: rel, SizeBytes: n, SHA256: h}
-	}
-	refs := []manifests.ObjectIdentity{identity("run-manifest.json")}
-	for _, p := range i.Providers {
-		refs = append(refs, identity(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)))
-	}
-	digest, err := cloudstage.CompletionResultDigest(append(refs, identity(normRel)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	replaceCallback(t, s, i.RunID, taskARN(30), digest)
-	r := runLoad(t, url, s, false)
-	if len(r.Issues) != 0 {
-		t.Fatalf("recorded model was treated as an issue: %+v", r.Issues)
-	}
-	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE kind='consolidate' AND requested_model='unselected-model' AND agent=$1`, n.Agent)
-	get(t, c, true, `SELECT count(*) > 0 FROM mar_index.warnings`)
 }
 
 func TestRecordedCaptureGapsAreCoverageIssues(t *testing.T) {
 	url, _ := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Codex)
-	m := prepareRun(t, s, i, true)
+	m := prepareRun(t, s, i)
 	p := i.Providers[0]
 	providerWith(t, s, i, p, m, true, true, func(c *reviewer.EvidenceIndex) {
 		c.Complete = false
@@ -321,7 +207,7 @@ func TestRecordedCaptureGapsAreCoverageIssues(t *testing.T) {
 	w.end(t, s, i, types.ExecutionStatusSucceeded, done)
 	fullStop(t, s, task, w.arn())
 	r := runLoad(t, url, s, false)
-	index := runKey(i.RunID, strings.TrimSuffix(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID), "manifest.json")+"evidence/native/index.json")
+	index := runKey(i.RunID, manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
 	hasIssue(t, r, index, "stream limit reached")
 	hasIssue(t, r, index, "capture incomplete")
 	var markdown bytes.Buffer
@@ -341,7 +227,7 @@ func TestRejectedCaptureGapLeavesGapsUnknown(t *testing.T) {
 	for n, complete := range []bool{false, true} {
 		s := fixtureStore{t.TempDir()}
 		i := start(t, s, "real", reviewer.Codex)
-		m := prepareRun(t, s, i, true)
+		m := prepareRun(t, s, i)
 		p := i.Providers[0]
 		providerWith(t, s, i, p, m, true, true, func(c *reviewer.EvidenceIndex) {
 			c.Complete = complete
@@ -357,32 +243,11 @@ func TestRejectedCaptureGapLeavesGapsUnknown(t *testing.T) {
 		w.end(t, s, i, types.ExecutionStatusSucceeded, done)
 		fullStop(t, s, task, w.arn())
 		r := runLoad(t, url, s, false)
-		hasIssue(t, r, runKey(i.RunID, strings.TrimSuffix(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID), "manifest.json")+"evidence/native/index.json"), "invalid_record")
+		hasIssue(t, r, runKey(i.RunID, manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)), "invalid_record")
 		get(t, c, true, `SELECT capture_gaps IS NULL AND unavailable->>'capture_gaps'='invalid_record'
 			AND capture_complete IS NULL AND unavailable->>'capture_complete'='invalid_record'
 			FROM mar_index.steps WHERE kind='review' AND run_id=$1`, i.RunID)
 	}
-}
-
-// A directory where an attempt's evidence index belongs is invalid_record
-// for that key; enumeration does not descend into it.
-func TestDirectoryAtEvidenceIndexKeyIsInvalid(t *testing.T) {
-	url, _ := database(t)
-	s := fixtureStore{t.TempDir()}
-	i := start(t, s, "real", reviewer.Codex)
-	m := prepareRun(t, s, i, true)
-	p := i.Providers[0]
-	providerWith(t, s, i, p, m, true, true, nil)
-	index := runKey(i.RunID, strings.TrimSuffix(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID), "manifest.json")+"evidence/native/index.json")
-	if err := os.Remove(s.path(index)); err != nil {
-		t.Fatal(err)
-	}
-	// Unreadable, so descending into it would stop the sweep.
-	if err := os.Mkdir(s.path(index), 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(s.path(index), 0700) })
-	hasIssue(t, runLoad(t, url, s, false), index, "invalid_record")
 }
 
 // A malformed newest end record is a missing segment: the execution is not
@@ -391,7 +256,7 @@ func TestMalformedNewestEndLeavesRecordIncomplete(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
-	prepareRun(t, s, i, true)
+	prepareRun(t, s, i)
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	_, done := w.task("Prepare", w.event(types.HistoryEventTypeExecutionStarted, 0).Id, "", "", "", "")
 	w.end(t, s, i, types.ExecutionStatusSucceeded, done)
@@ -400,6 +265,36 @@ func TestMalformedNewestEndLeavesRecordIncomplete(t *testing.T) {
 	r := runLoad(t, url, s, false)
 	hasIssue(t, r, newest, "invalid_record")
 	get(t, c, true, `SELECT status='SUCCEEDED' AND record_complete=false FROM mar_index.executions`)
+}
+
+func TestMissingDescriptionNamesNewestEnd(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := start(t, s, "real", reviewer.Grok)
+	prepareRun(t, s, i)
+	w := workflow{machine: "ReviewMachine", run: i.RunID}
+	_, failed := w.task("GrokReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), "", "", "", "ECS.AmazonECSException")
+	oldest := w.end(t, s, i, types.ExecutionStatusFailed, failed)
+	retry := w.event(types.HistoryEventTypeExecutionRedriven, int64(len(w.events))).Id
+	_, done := w.task("GrokReview2", w.iteration(retry, 0), "", "", "", "ECS.AmazonECSException")
+	newest := w.end(t, s, i, types.ExecutionStatusFailed, done)
+	if newest != recorder.ExecutionEndKey(i.RunID, 0, 1) {
+		t.Fatalf("redrive end key=%s", newest)
+	}
+	// Both ends survive and neither carries a review description.
+	for redrive, key := range []string{oldest, newest} {
+		e := stored[recorder.ExecutionEnd](t, s, key)
+		e.Description = nil
+		if _, err := recorder.DecodeExecutionEnd(replaceStored(t, s, key, e), i.RunID, 0, int32(redrive)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := runLoad(t, url, s, false)
+	hasIssue(t, r, newest, "missing_object")
+	if slices.ContainsFunc(r.Issues, func(i reviewindex.Issue) bool { return i.Key == oldest }) {
+		t.Fatalf("missing description named the superseded end: %+v", r.Issues)
+	}
+	get(t, c, true, `SELECT title IS NULL AND unavailable->>'title'='missing_object' FROM mar_index.reviews`)
 }
 
 func recoveryInput(t *testing.T, base hosted.ExecutionInput) hosted.ExecutionInput {
@@ -419,77 +314,34 @@ func TestRecoveryInputIsExpectedForEndedGeneration(t *testing.T) {
 	url, _ := database(t)
 	s := fixtureStore{t.TempDir()}
 	base := start(t, s, "real", reviewer.Grok)
-	prepareRun(t, s, base, true)
+	prepareRun(t, s, base)
 	resume := workflow{machine: "ReviewMachine", run: base.RunID, generation: 1}
 	resume.end(t, s, recoveryInput(t, base), types.ExecutionStatusSucceeded, resume.event(types.HistoryEventTypeExecutionStarted, 0).Id)
 	r := runLoad(t, url, s, false)
 	hasIssue(t, r, runKey(base.RunID, cloudstage.RecoveryInputPath(1)), "missing_object")
 }
 
-func TestCorruptReceiptExplainsMissingStopFacts(t *testing.T) {
+func TestCorruptStopReportExplainsMissingStopFacts(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
-	prepareRun(t, s, i, true)
+	prepareRun(t, s, i)
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	task := taskARN(64)
 	_, done := w.task("GrokReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), task, "", "", "States.TaskFailed")
 	w.end(t, s, i, types.ExecutionStatusFailed, done)
-	put(t, s, taskproof.Key(task), []byte(`{"version":"ecs-stopped.v1"}`))
+	put(t, s, taskproof.ReportKey(task), []byte(`{"schema_version":"ecs-stop-report.v1"}`))
 	r := runLoad(t, url, s, false)
-	hasIssue(t, r, taskproof.Key(task), "invalid_record")
-	hasIssue(t, r, taskproof.ReportKey(task), "missing_object")
+	hasIssue(t, r, taskproof.ReportKey(task), "invalid_record")
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE task_arn=$1 AND stop_code IS NULL
 		AND unavailable->>'stop_code'='invalid_record' AND unavailable->>'task_definition_arn'='invalid_record'`, task)
-}
-
-func TestNormalizationOutputUsesPublishStageLimit(t *testing.T) {
-	url, c := database(t)
-	s := fixtureStore{t.TempDir()}
-	i := completeRun(t, s)
-	historicalFindings(t, s, i)
-	p := i.Providers[0]
-	normalizeRel := manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID)
-	normalizeKey := runKey(i.RunID, normalizeRel)
-	outKey := runKey(i.RunID, strings.TrimSuffix(normalizeRel, "manifest.json")+manifests.NormalizationOutputName)
-	// Trailing whitespace keeps the document valid while exceeding the limit.
-	body := append(storedBytes(t, s, outKey), bytes.Repeat([]byte(" "), findings.OutputLimitBytes)...)
-	if err := os.WriteFile(s.path(outKey), body, 0600); err != nil {
-		t.Fatal(err)
-	}
-	size, sum := artifacts.HashBytes(body)
-	e := stored[map[string]json.RawMessage](t, s, normalizeKey)
-	e["extraction_output"] = encode(t, manifests.RetainedObject{Path: manifests.NormalizationOutputName, SizeBytes: size, SHA256: sum})
-	if _, err := manifests.DecodeNormalizationAttempt(replaceStored(t, s, normalizeKey, e)); err != nil {
-		t.Fatal(err)
-	}
-	identity := func(rel string) manifests.ObjectIdentity {
-		n, h := artifacts.HashBytes(storedBytes(t, s, runKey(i.RunID, rel)))
-		return manifests.ObjectIdentity{Path: rel, SizeBytes: n, SHA256: h}
-	}
-	digest, err := cloudstage.CompletionResultDigest([]manifests.ObjectIdentity{identity("run-manifest.json"),
-		identity(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)), identity(normalizeRel)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	replaceCallback(t, s, i.RunID, taskARN(20), digest)
-	r := runLoad(t, url, s, false)
-	folder := manifests.NormalizePrefix(p.ReviewerKey(), i.ConsolidationAttemptID)
-	issueKey := runKey(i.RunID, folder+"/"+manifests.NormalizationOutputName)
-	if !slices.ContainsFunc(r.Issues, func(issue reviewindex.Issue) bool {
-		return issue.Key == issueKey && issue.SourceKey == outKey && issue.Reason == "invalid_record"
-	}) {
-		t.Fatalf("missing Normalize issue for %s (source %s): %+v", issueKey, outKey, r.Issues)
-	}
-	get(t, c, 0, `SELECT count(*) FROM mar_index.findings WHERE step_folder=$1`, folder)
-	get(t, c, 2, `SELECT count(*) FROM mar_index.findings`)
 }
 
 func TestLaterEndFillsEarlierEventFacts(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
-	prepareRun(t, s, i, true)
+	prepareRun(t, s, i)
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	scheduled, failed := w.task("GrokReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), "", "", "", "ECS.AmazonECSException")
 	firstEnd := w.end(t, s, i, types.ExecutionStatusFailed, failed)
@@ -515,11 +367,42 @@ func TestLaterEndFillsEarlierEventFacts(t *testing.T) {
 	get(t, c, true, `SELECT ended_at IS NOT NULL AND elapsed_ms IS NOT NULL FROM mar_index.timing WHERE timing_key=$1`, fmt.Sprintf("workflow/%d", scheduled))
 }
 
+func TestNewestRedriveIsOrderedNumerically(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	i := start(t, s, "real", reviewer.Grok)
+	prepareRun(t, s, i)
+	w := workflow{machine: "ReviewMachine", run: i.RunID}
+	previous := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
+	var ends []string
+	for redrive := range 11 {
+		if redrive > 0 {
+			previous = w.event(types.HistoryEventTypeExecutionRedriven, int64(len(w.events))).Id
+		}
+		fail, status := "ECS.AmazonECSException", types.ExecutionStatusFailed
+		if redrive == 10 {
+			fail, status = "", types.ExecutionStatusSucceeded
+		}
+		_, done := w.task(fmt.Sprintf("GrokReview%d", redrive+1), w.iteration(previous, 0), "", "", "", fail)
+		ends = append(ends, w.end(t, s, i, status, done))
+	}
+	// Retain redrives 0, 2 and 10: as text, 0-10.json sorts before 0-2.json.
+	for redrive, key := range ends {
+		if redrive != 0 && redrive != 2 && redrive != 10 {
+			if err := os.Remove(s.path(key)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	runLoad(t, url, s, false)
+	get(t, c, true, `SELECT redrive_count=10 AND status='SUCCEEDED' FROM mar_index.executions`)
+}
+
 func TestSkippedNormalizationAfterProviderFailureIsNotMissing(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
-	m := prepareRun(t, s, i, true)
+	m := prepareRun(t, s, i)
 	p := i.Providers[0]
 	providerWith(t, s, i, p, m, false, false, nil)
 	x := cloudstage.NormalizeRequest{RunID: i.RunID, Bucket: testBucket, ReviewerID: p.ReviewerKey(), Provider: p.Provider,
@@ -536,7 +419,7 @@ func TestSkippedNormalizationAfterProviderFailureIsNotMissing(t *testing.T) {
 	fullStop(t, s, reviewTask, w.arn())
 	fullStop(t, s, normalizeTask, w.arn())
 	r := runLoad(t, url, s, false)
-	normalizeKey := runKey(i.RunID, manifests.NormalizationAttemptPath(p.ReviewerKey(), i.ConsolidationAttemptID))
+	normalizeKey := runKey(i.RunID, manifests.NormalizeResultPath(p.ReviewerKey(), i.ConsolidationAttemptID))
 	for _, issue := range r.Issues {
 		if issue.Key == normalizeKey {
 			t.Fatalf("expected Normalize skip reported: %+v", issue)
@@ -576,7 +459,7 @@ func TestEarlyAttemptMustMatchRunRoster(t *testing.T) {
 		if conflict {
 			prepared.Providers = start(t, fixtureStore{t.TempDir()}, "real", reviewer.Codex).Providers
 		}
-		prepareRun(t, s, prepared, false)
+		prepareRun(t, s, prepared)
 		p := i.Providers[0]
 		providerWith(t, s, i, p, stage.LoadedRun{}, false, false, nil)
 		w := workflow{machine: "ReviewMachine", run: i.RunID}
@@ -585,7 +468,7 @@ func TestEarlyAttemptMustMatchRunRoster(t *testing.T) {
 		w.end(t, s, i, types.ExecutionStatusFailed, done)
 		fullStop(t, s, task, w.arn())
 		r := runLoad(t, url, s, false)
-		key := runKey(i.RunID, manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID))
+		key := runKey(i.RunID, manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
 		if !conflict {
 			get(t, c, true, `SELECT outcome='failed' AND agent=$2 FROM mar_index.steps WHERE run_id=$1 AND kind='review'`, i.RunID, p.Provider)
 			continue
@@ -709,7 +592,7 @@ func TestMergedEventDropsReasonForFilledField(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
-	prepareRun(t, s, i, true)
+	prepareRun(t, s, i)
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	_, failed := w.task("GrokReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), "", "", "", "ECS.AmazonECSException")
 	w.end(t, s, i, types.ExecutionStatusFailed, failed)
@@ -728,21 +611,22 @@ func TestMergedEventDropsReasonForFilledField(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := runLoad(t, url, s, false)
-	hasIssue(t, r, runKey(i.RunID, strings.TrimSuffix(manifests.ProviderAttemptPath(i.Providers[0].Provider, i.Providers[0].ProviderAttemptID), "/manifest.json")), "ambiguous_attempt")
+	hasIssue(t, r, runKey(i.RunID, manifests.ReviewPrefix(i.Providers[0].Provider, i.Providers[0].ReviewerKey(), i.Providers[0].ProviderAttemptID)), "ambiguous_attempt")
 	get(t, c, true, `SELECT workflow_error='ECS.AmazonECSException' AND NOT unavailable ? 'workflow_error'
 		FROM mar_index.steps WHERE kind='review'`)
 }
 
-func TestReviewResultProjectsSameFactsAsHistoricalReview(t *testing.T) {
+func TestReviewResultProjectsSealedCaptureFacts(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Codex)
-	input := prepareRun(t, s, i, true)
+	input := prepareRun(t, s, i)
 	work := i.Providers[0]
 	providerWith(t, s, i, work, input, true, true, nil)
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	task := taskARN(63)
-	_, done := w.task("CodexReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), task, "", "review", "")
+	call := cloudstage.ReviewRequest{RunID: i.RunID, Bucket: testBucket, Provider: work.Provider, ReviewerID: work.ReviewerKey(), ProviderAttemptID: work.ProviderAttemptID}
+	_, done := w.task("CodexReview1", w.iteration(w.event(types.HistoryEventTypeExecutionStarted, 0).Id, 0), task, callDigest(t, s, "review", call), "review", "")
 	w.end(t, s, i, types.ExecutionStatusSucceeded, done)
 	fullStop(t, s, task, w.arn())
 	runLoad(t, url, s, false)
@@ -758,17 +642,17 @@ func TestReviewResultProjectsSameFactsAsHistoricalReview(t *testing.T) {
 				t.Fatal(err)
 			}
 			if data[n] == "[]" {
-				t.Fatalf("historical fixture projected no facts for %q", q)
+				t.Fatalf("fixture projected no facts for %q", q)
 			}
 		}
 		return data
 	}
-	oldFacts := facts()
-	oldPath := manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID)
-	oldKey := runKey(i.RunID, oldPath)
-	m := stored[manifests.ProviderAttempt](t, s, oldKey)
-	evidence := stored[reviewer.EvidenceIndex](t, s, runKey(i.RunID, m.ExecutionEvidence.Path))
-	native := storedBytes(t, s, runKey(i.RunID, manifests.ProviderOutputPath(work.Provider, work.ProviderAttemptID)))
+	before := facts()
+	resultKey := runKey(i.RunID, manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID))
+	result, err := manifests.DecodeReviewResult(storedBytes(t, s, resultKey))
+	if err != nil {
+		t.Fatal(err)
+	}
 	identity := agentoutput.Invocation{ECS: task}
 	var sealed agentoutput.SealedPart
 	spool := agentoutput.NewSpool(identity, false, func(p agentoutput.SealedPart) { sealed = p })
@@ -785,32 +669,30 @@ func TestReviewResultProjectsSameFactsAsHistoricalReview(t *testing.T) {
 	}
 	partKey := runKey(i.RunID, manifests.ReviewPrefix(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)+"/output/000001.gz")
 	put(t, s, partKey, partBody)
-	for _, file := range []string{oldKey, runKey(i.RunID, m.ExecutionEvidence.Path), runKey(i.RunID, manifests.ProviderOutputPath(work.Provider, work.ProviderAttemptID))} {
-		if err := os.Remove(s.path(file)); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Remove(s.path(resultKey)); err != nil {
+		t.Fatal(err)
 	}
 	r := runLoad(t, url, s, true)
 	hasIssue(t, r, partKey, "sealed_capture_without_result")
-	m.NativeOutput.Path = ""
-	result := manifests.ReviewResult{
-		Manifest: m, NativeOutput: native, Measurements: telemetry.UnstartedMeasurements(),
-		Capture: &reviewer.SealedEvidence{Metadata: evidence, Identity: identity, Parts: []agentoutput.PartInfo{partInfo}, FinalPart: finalBody, RetainedBytes: kept, DiscardedBytes: lost},
-	}
+	result.Capture.Identity = identity
+	result.Capture.Parts = []agentoutput.PartInfo{partInfo}
+	result.Capture.FinalPart = finalBody
+	result.Capture.RetainedBytes, result.Capture.DiscardedBytes = kept, lost
 	body, err := manifests.EncodeReviewResult(result)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resultKey := runKey(i.RunID, manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID))
 	put(t, s, resultKey, body)
+
+	replaceCallback(t, s, i.RunID, task, callDigest(t, s, "review", call))
 	r = runLoad(t, url, s, true)
 	for _, issue := range r.Issues {
 		if strings.HasPrefix(issue.Key, resultKey+"/") {
 			t.Errorf("inline result was probed as a directory: %+v", issue)
 		}
 	}
-	if got := facts(); got != oldFacts {
-		t.Fatalf("new facts=%s\nold facts=%s", got, oldFacts)
+	if got := facts(); got != before {
+		t.Fatalf("new facts=%s\noriginal facts=%s", got, before)
 	}
 	extra := sealed
 	extra.Sequence = 2
@@ -828,4 +710,170 @@ func TestReviewResultProjectsSameFactsAsHistoricalReview(t *testing.T) {
 	r = runLoad(t, url, s, true)
 	hasIssue(t, r, partKey, "sealed_capture_without_verified_inventory")
 	hasIssue(t, r, extraKey, "sealed_capture_without_verified_inventory")
+}
+
+func TestV2AdmissionChecksInputAndPreparedRun(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	type fixture struct{ name, run, key, outcome string }
+	var fixtures []fixture
+	for _, name := range []string{"accepted", "duplicate_head", "other run", "automatic", "repository", "head", "base"} {
+		i := start(t, s, "configured", reviewer.Grok)
+		prepareRun(t, s, i)
+		prepared, err := stage.LoadPreparedRun(t.Context(), s, testBucket, i.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := prepared.Manifest
+		m.Repository.ID = i.Settings.RepositoryID
+		m.BaseCommit = strings.Repeat("b", 40)
+		prepareKey := runKey(i.RunID, artifacts.PrepareResultPath)
+		reader, err := gzip.NewReader(bytes.NewReader(storedBytes(t, s, prepareKey)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var envelope struct{ Diff []byte }
+		if err := json.NewDecoder(reader).Decode(&envelope); err != nil {
+			t.Fatal(err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(s.path(prepareKey), testevidence.Preparation(t, encode(t, m), envelope.Diff), 0600); err != nil {
+			t.Fatal(err)
+		}
+		path := runKey(i.RunID, cloudstage.AdmissionPath)
+		_, sum := artifacts.HashBytes(storedBytes(t, s, runKey(i.RunID, cloudstage.StoredInputPath)))
+		h := cloudstage.AdmissionHandoff{
+			Schema: cloudstage.AdmissionSchema, RepositoryID: m.Repository.ID, InputSHA256: sum,
+			Admission: reviewprogress.Admission{RunID: i.RunID, Automatic: i.Automatic, Ordinal: 1, Head: m.HeadCommit, Base: m.BaseCommit},
+		}
+		outcome := ""
+		switch name {
+		case "accepted":
+			outcome = name
+		case "duplicate_head":
+			h.Admission.Ordinal, h.Admission.Rejection, outcome = 0, name, name
+		case "other run":
+			h.Admission.RunID = "differentrun0001"
+		case "automatic":
+			h.Admission.Automatic = !i.Automatic
+		case "repository":
+			h.RepositoryID++
+		case "head":
+			h.Admission.Head = strings.Repeat("c", 40)
+		case "base":
+			h.Admission.Base = strings.Repeat("d", 40)
+		}
+		put(t, s, path, encode(t, h))
+		fixtures = append(fixtures, fixture{name, i.RunID, path, outcome})
+	}
+	report := runLoad(t, url, s, false)
+	for _, tc := range fixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.outcome != "" {
+				get(t, c, tc.outcome, `SELECT admission_outcome FROM mar_index.executions WHERE run_id=$1 AND generation=0`, tc.run)
+				return
+			}
+			hasIssue(t, report, tc.key, "invalid_record")
+			get(t, c, true, `SELECT admission_outcome IS NULL AND unavailable->>'admission_outcome'='invalid_record'
+				FROM mar_index.executions WHERE run_id=$1 AND generation=0`, tc.run)
+		})
+	}
+}
+
+func TestDeploymentObjectRequiresSupportedValidContent(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	type fixture struct{ run, key, reason string }
+	var fixtures []fixture
+	for _, reason := range []string{"", "unknown_version", "invalid_record", "hash_mismatch"} {
+		i := start(t, s, "real", reviewer.Grok)
+		key, _ := deployment.Key(*i.Deployment)
+		snap := stored[deployment.Snapshot](t, s, key)
+		snap.ImageRepository += "-fixture-" + reason
+		switch reason {
+		case "unknown_version":
+			snap.SchemaVersion++
+		case "invalid_record":
+			snap.Images["trusted"] = "invalid"
+		}
+		raw := encode(t, snap)
+		size, hash := artifacts.HashBytes(raw)
+		i.Deployment = &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: hash}
+		key, _ = deployment.Key(*i.Deployment)
+		if reason == "hash_mismatch" {
+			raw = bytes.Replace(raw, []byte("example.invalid"), []byte("example.changed"), 1)
+		}
+		put(t, s, key, raw)
+		replaceStored(t, s, runKey(i.RunID, cloudstage.StoredInputPath), i)
+		fixtures = append(fixtures, fixture{i.RunID, key, reason})
+	}
+	report := runLoad(t, url, s, false)
+	for _, tc := range fixtures {
+		if tc.reason == "" {
+			get(t, c, true, `SELECT deployment_sha256 IS NOT NULL FROM mar_index.executions WHERE run_id=$1`, tc.run)
+			continue
+		}
+		hasIssue(t, report, tc.key, tc.reason)
+		get(t, c, tc.reason, `SELECT unavailable->>'deployment_sha256' FROM mar_index.executions WHERE run_id=$1`, tc.run)
+	}
+}
+
+func TestReviewResultLinksVerifiedLaunchEvidence(t *testing.T) {
+	url, c := database(t)
+	s := fixtureStore{t.TempDir()}
+	type fixture struct{ run, key, reason string }
+	var fixtures []fixture
+	for _, reason := range []string{"", "invalid_record", "unknown_version", "hash_mismatch"} {
+		i := start(t, s, "real", reviewer.Grok)
+		prepared := prepareRun(t, s, i)
+		p := i.Providers[0]
+		w := workflow{machine: "ReviewMachine", run: i.RunID}
+		const code = "ECS.AmazonECSException"
+		first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
+		_, done := w.task("GrokReview1", w.iteration(first, 0), "", "", "", code)
+		w.end(t, s, i, types.ExecutionStatusFailed, done)
+		evidence := manifests.ProviderLaunchEvidence{SchemaVersion: manifests.LaunchEvidenceSchema, RunID: i.RunID,
+			Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, RecordedAt: origin.Format(time.RFC3339),
+			ExecutionARN: w.arn(), Error: code, OriginalRequestID: "request", ExpectedCluster: clusterARN,
+			ExpectedTaskDefinition: "task-definition", ExpectedExecutionRole: "role", ExpectedImage: "image", RetryReason: "failure",
+			Failures: []manifests.ProviderLaunchFailure{{Reason: "synthetic"}},
+			ECRProbe: manifests.ProviderLaunchECRProbe{At: origin.Format(time.RFC3339), Identity: "image", RequestID: "probe", Status: "not_found"}}
+		switch reason {
+		case "invalid_record":
+			evidence.RunID = "differentrun0001"
+		case "unknown_version":
+			evidence.SchemaVersion = "provider-launch-evidence.unknown"
+		}
+		folder := manifests.ReviewPrefix(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+		rel := folder + "/evidence/launch/0.json"
+		key := runKey(i.RunID, rel)
+		raw := encode(t, evidence)
+		size, hash := artifacts.HashBytes(raw)
+		if reason == "hash_mismatch" {
+			raw = bytes.Replace(raw, []byte("synthetic"), []byte("different"), 1)
+		}
+		put(t, s, key, raw)
+		m := stage.NewProviderManifest(i.RunID, p.Provider, p.ProviderAttemptID, "model", "high", prepared.SHA256, prepared.Size, origin)
+		m.ReviewerID, m.Outcome, m.Classification, m.RecordedBy = p.ReviewerID, "failed", "launch_failed", "orchestration"
+		m.CompletedAt, m.CheckoutIntegrity = origin.Format(time.RFC3339), "unknown"
+		m.LaunchEvidence = &manifests.LinkedObject{Path: rel, SizeBytes: size, SHA256: hash}
+		result, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(t, s, runKey(i.RunID, folder+"/"+manifests.ReviewResultFile), result)
+		fixtures = append(fixtures, fixture{i.RunID, key, reason})
+	}
+	report := runLoad(t, url, s, false)
+	for _, tc := range fixtures {
+		if tc.reason == "" {
+			get(t, c, true, `SELECT launch_ordinal=0 AND workflow_error='ECS.AmazonECSException' AND outcome='failed'
+				AND sources @> jsonb_build_array(jsonb_build_object('key', $2::text))
+				FROM mar_index.steps WHERE run_id=$1 AND kind='review'`, tc.run, tc.key)
+			continue
+		}
+		hasIssue(t, report, tc.key, tc.reason)
+	}
 }

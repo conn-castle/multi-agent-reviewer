@@ -40,7 +40,7 @@ type ProviderAttempt struct {
 	NativeExitCode        *int                        `json:"native_exit_code,omitempty"`
 	NativeSignal          string                      `json:"native_signal,omitempty"`
 	ContainerExitCode     *int                        `json:"container_exit_code,omitempty"`
-	CheckoutIntegrity     string                      `json:"checkout_integrity,omitempty"`
+	CheckoutIntegrity     string                      `json:"checkout_integrity"`
 	NativeOutput          *RetainedObject             `json:"native_output,omitempty"`
 	DiscardedNativeOutput *DiscardedObject            `json:"discarded_native_output,omitempty"`
 }
@@ -87,7 +87,7 @@ type DiscardedObject struct {
 
 // ConsolidationAttempt is the run-scoped normalization-attempt completion marker.
 type ConsolidationAttempt struct {
-	Agent                       string                      `json:"agent,omitempty"`
+	Agent                       string                      `json:"agent"`
 	Failure                     string                      `json:"failure,omitempty"`
 	SchemaVersion               string                      `json:"schema_version"`
 	RunID                       string                      `json:"run_id"`

@@ -117,7 +117,7 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	if mode != "native reminders" {
 		cfg.Runner = museAccountingFixtureRunner{}
 	}
-	if err := cfg.ConfigureEvidence(EvidenceConfig{Provider: Muse, Operation: "review", Directory: evidence, Prefix: "native"}); err != nil {
+	if err := cfg.ConfigureEvidence(EvidenceConfig{Provider: Muse, Operation: "review", Directory: evidence, Prefix: "output"}); err != nil {
 		t.Fatal(err)
 	}
 	r := MuseReviewer{cfg}
@@ -446,7 +446,7 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 				config.Runner = museAccountingFixtureRunner{}
 			}
 			ref := &EvidenceReference{}
-			if err := config.ConfigureEvidence(EvidenceConfig{Provider: Muse, Operation: "review", Directory: dir, Prefix: "native", Result: ref}); err != nil {
+			if err := config.ConfigureEvidence(EvidenceConfig{Provider: Muse, Operation: "review", Directory: dir, Prefix: "output", Result: ref}); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

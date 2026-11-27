@@ -115,8 +115,11 @@ func TestOverrideRemovalWithIndependentStageSettings(t *testing.T) {
 			f := newFixture(t)
 			doc := reviewsettings.Empty()
 			doc.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
-			model := "repository-model"
-			doc.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ConsolidateFields: &reviewsettings.AgentSelectionOverride{Model: &model}}
+			agent, model, reasoning := "codex", "repository-model", "high"
+			doc.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ConsolidateFields: &reviewsettings.AgentSelectionOverride{Agent: &agent, Model: &model, Reasoning: &reasoning}}
+			if err := doc.Validate(); err != nil {
+				t.Fatal(err)
+			}
 			store := &settingsMemory{doc: doc}
 			f.h.Settings = store
 			f.h.Readiness = func(context.Context) (InstallationStatus, error) {

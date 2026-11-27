@@ -427,7 +427,7 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 	}
 }
 
-func TestLoadReviewResultRejectsCorruptionOversizeAndAmbiguousLayout(t *testing.T) {
+func TestLoadReviewResultRejectsCorruptionAndOversize(t *testing.T) {
 	store := newMemStore()
 	commit := contractCommit(reviewer.Codex, store)
 	commit.Inspected = &reviewer.InspectedOutput{Body: []byte("Review preserves the original café text.\n")}
@@ -443,20 +443,10 @@ func TestLoadReviewResultRejectsCorruptionOversizeAndAmbiguousLayout(t *testing.
 	if err != nil || string(loaded.NativeBody) != "Review preserves the original café text.\n" {
 		t.Fatalf("new reader: %v", err)
 	}
-	next, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(item.Provider, item.Provider, item.AttemptID))
-	old, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ProviderAttemptPath(item.Provider, item.AttemptID))
-	legacy := result.Manifest
-	native := *legacy.NativeOutput
-	native.Path = "native-output"
-	legacy.NativeOutput = &native
-	store.objects[old], err = EncodeAttempt(legacy)
+	next, err := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(item.Provider, item.Provider, item.AttemptID))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := load(); !errors.Is(err, ErrInvalidProviderCommit) || !strings.Contains(err.Error(), "both review result layouts") {
-		t.Fatalf("ambiguous read: %v", err)
-	}
-	delete(store.objects, old)
 	store.objects[next] = []byte("not gzip")
 	if _, err := load(); !errors.Is(err, ErrInvalidProviderCommit) {
 		t.Fatalf("corrupt read: %v", err)

@@ -159,9 +159,6 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 			t.Fatalf("wrong reuse record: %v", r)
 		}
 	}
-	if legacy := logRecords(t, logs, "browser_setup_workflow_reused"); len(legacy) != 0 {
-		t.Fatalf("legacy reuse record: %v", legacy)
-	}
 	for _, execution := range api.executions {
 		execution.Status = types.ExecutionStatusFailed
 	}
@@ -277,35 +274,31 @@ func TestBrowserBuildAllowsOnlyTheInstallationWorkflow(t *testing.T) {
 }
 
 // Exercise the native workflow reader through HTTP with saved metadata that
-// predates queued/manual work. Cache presence permits conditional help, never
-// an assertion that the customer's actual control stack completed.
+// predates queued/manual work. The status page offers recovery based on
+// workflow history and requires the operator to check the setup stack.
 func TestBrowserRecoveryUsesNativeWorkflowHistory(t *testing.T) {
 	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 	release := strings.Repeat("a", 64)
 	for _, tc := range []struct {
-		name, action        string
-		native              types.ExecutionStatus
-		listErr             error
-		cacheMissing, steps bool
-		code                int
+		name, action string
+		native       types.ExecutionStatus
+		listErr      error
+		steps        bool
+		code         int
 	}{
 		{name: "queued bootstrap unseen by worker", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
 		{name: "manual renewal unseen by saved ARN", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
 		{name: "older active renewal despite newer completed work", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
-		{name: "retained cache after failed bootstrap", native: types.ExecutionStatusFailed, action: "Check the setup stack in CloudFormation", steps: true, code: 200},
+		{name: "failed bootstrap", native: types.ExecutionStatusFailed, action: "Check the setup stack in CloudFormation", steps: true, code: 200},
 		{name: "successful workflow is not proof of stack success", native: types.ExecutionStatusSucceeded, action: "Check the setup stack in CloudFormation", steps: true, code: 200},
 		{name: "removed workflow", listErr: &types.StateMachineDoesNotExist{}, action: "Retry installation", code: 200},
 		{name: "history denied", listErr: errors.New("sensitive upstream history body"), action: "could not be checked", code: 503},
-		{name: "missing cache", native: types.ExecutionStatusSucceeded, cacheMissing: true, action: "Retry installation", steps: true, code: 200},
 		{name: "unknown workflow state", native: types.ExecutionStatus("UNKNOWN"), action: "could not be checked", code: 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &connectSSM{values: map[string]string{}}
 			prefix := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":"
 			values := map[string]any{"workflow": testInstallMachine, "execution": prefix + "github-old", "progress": BrowserProgress{Phase: "connect_github", Release: release}, "attempt": BrowserAttempt{Expires: now.Unix()}}
-			if !tc.cacheMissing {
-				values["cache"] = map[string]string{"Release": release}
-			}
 			for key, value := range values {
 				if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
 					t.Fatal(err)
@@ -335,7 +328,7 @@ func TestBrowserRecoveryUsesNativeWorkflowHistory(t *testing.T) {
 					}
 				}
 				if strings.Contains(status, "Renew access using the AWS steps below") {
-					t.Fatal("cache alone produced unconditional renewal advice")
+					t.Fatal("workflow status produced unconditional renewal advice")
 				}
 			}
 			if strings.Contains(body, "sensitive upstream") {
@@ -395,9 +388,6 @@ func TestUnconfirmedBrowserStartReconcilesSameExecutionThroughHTTP(t *testing.T)
 		reason, hasReason := r["reason"]
 		if hasReason != (want.reason != "") || hasReason && reason != want.reason {
 			t.Fatalf("wrong resume reason: %v", r)
-		}
-		if legacy := logRecords(t, logs, "browser_setup_resume_skipped"); len(legacy) != 0 {
-			t.Fatalf("legacy resume record: %v", legacy)
 		}
 	}
 }

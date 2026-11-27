@@ -45,7 +45,7 @@ func TestDiagnosticRenameRotation(t *testing.T) {
 				if before {
 					script = `printf 'old appended known-fixture-secret\n' >> "$1.1"; sleep 2; rm "$1.1"; printf 'new appended known-fixture-secret\n' >> "$1"`
 				}
-				result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", script, "sh", path, fresh}, DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"known-fixture-secret"}}})
+				result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", script, "sh", path, fresh}, DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Secrets: []string{"known-fixture-secret"}}})
 				result.Zero()
 				if err != nil {
 					t.Fatal(err)
@@ -98,7 +98,7 @@ func TestDispatchCaptureRecreationPolicy(t *testing.T) {
 			}
 			private := filepath.Join(outside, "private")
 			must(os.WriteFile(private, []byte("OUTSIDE_CONTENT\n"), 0600))
-			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 			var stop func()
 			if change == "arbitrary optional" {
 				stop = sequence.FollowOptionalFiles(root, []string{"provider.stdout"})
@@ -153,7 +153,7 @@ func TestSequenceSupplementaryGapPreservesPrimaryOutcome(t *testing.T) {
 			}
 			path := filepath.Join(root, "capture")
 			must(os.WriteFile(path, []byte("before\n"), 0600))
-			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 			stop := sequence.FollowOptionalFiles(root, []string{"capture"})
 			must(os.Rename(path, path+".old"))
 			must(os.WriteFile(path, []byte("after\n"), 0600))
@@ -256,7 +256,7 @@ func TestTrimCopyToRecordScansLargeWindow(t *testing.T) {
 func TestDiagnosticBudgetsAcrossFollowers(t *testing.T) {
 	t.Run("eleven correction turns", func(t *testing.T) {
 		root, dir := t.TempDir(), t.TempDir()
-		sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+		sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 		for turn := 0; turn < 11; turn++ {
 			run := fmt.Sprintf("turn-%d", turn)
 			if err := os.Mkdir(filepath.Join(root, run), 0700); err != nil {
@@ -291,7 +291,7 @@ func TestDiagnosticBudgetsAcrossFollowers(t *testing.T) {
 	})
 	t.Run("shared simultaneous descriptor cap", func(t *testing.T) {
 		root, dir := t.TempDir(), t.TempDir()
-		sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+		sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 		var paths []string
 		for i := 0; i < 33; i++ {
 			name := fmt.Sprintf("capture-%02d", i)
@@ -323,7 +323,7 @@ func TestDiagnosticBudgetsAcrossFollowers(t *testing.T) {
 	})
 	t.Run("cumulative bytes across separate turns", func(t *testing.T) {
 		root, dir := t.TempDir(), t.TempDir()
-		sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+		sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 		for i := 0; i < 2; i++ {
 			name := fmt.Sprintf("capture-%d", i)
 			path := filepath.Join(root, name)
@@ -371,7 +371,7 @@ func TestDiagnosticRotationPreservesRecordAndPEMState(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"known-fixture-secret"}}})
+			result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Secrets: []string{"known-fixture-secret"}}})
 			result.Zero()
 			if err != nil {
 				t.Fatal(err)
@@ -414,7 +414,7 @@ func TestDiagnosticSourceLimit(t *testing.T) {
 		}
 		paths = append(paths, name)
 	}
-	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 	sequence.FollowOptionalFiles(root, paths)()
 	if err := sequence.Finish(nil); err != nil {
 		t.Fatal(err)
@@ -438,7 +438,7 @@ func TestDiagnosticInvalidDeclarationsPreserveSiblings(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "valid"), []byte("valid sibling\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 	sequence.FollowOptionalFiles(root, []string{filepath.Join(root, "valid"), "../valid", "child/../valid", "valid"})()
 	if err := sequence.Finish(nil); err != nil {
 		t.Fatal(err)
@@ -481,7 +481,7 @@ func TestDiagnosticCumulativeDirectoryEntryLimit(t *testing.T) {
 		{Root: root, Path: "first", Stream: "diagnostic-1", Pattern: pattern, Optional: true},
 		{Root: root, Path: "second", Stream: "diagnostic-2", Pattern: pattern, Optional: true},
 	}
-	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: sources, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: sources, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 	result.Zero()
 	if err != nil {
 		t.Fatal(err)
@@ -503,7 +503,7 @@ func TestDiagnosticInvalidRotationNamesRejectListing(t *testing.T) {
 				}
 			}
 			source := DiagnosticSource{Root: root, Path: ".", Stream: "diagnostic", Pattern: regexp.MustCompile(`^(?P<source>native\.log)(?:\..+)?$`), Optional: true}
-			result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+			result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 			result.Zero()
 			if err != nil {
 				t.Fatal(err)
@@ -523,7 +523,7 @@ func TestDiagnosticDrainIdentityFailure(t *testing.T) {
 	if err := os.WriteFile(path, []byte("admitted body\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 	stop := sequence.FollowOptionalFiles(root, []string{"capture"})
 	defer stop()
 	if err := os.Link(path, path+".alias"); err != nil {
@@ -548,13 +548,13 @@ func TestDiagnosticNeverSeenMissingDirectory(t *testing.T) {
 		t.Run(fmt.Sprintf("optional=%t", optional), func(t *testing.T) {
 			root, dir := t.TempDir(), t.TempDir()
 			if optional {
-				sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+				sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 				sequence.FollowOptionalFiles(root, []string{"never-seen/capture"})()
 				if err := sequence.Finish(nil); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{{Root: root, Path: "never-seen/capture", Stream: "diagnostic-1"}}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+				result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{{Root: root, Path: "never-seen/capture", Stream: "diagnostic-1"}}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 				result.Zero()
 				if err != nil {
 					t.Fatal(err)
@@ -582,7 +582,7 @@ func TestDiagnosticDisabledScopeStillDrains(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(logs, "capture"), []byte("before disable\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 	stop := sequence.FollowOptionalFiles(root, []string{"logs/capture"})
 	defer stop()
 	if err := os.Rename(logs, logs+".old"); err != nil {
@@ -627,7 +627,7 @@ func TestDiagnosticAdmissionLimitStopsRemainingItems(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := DiagnosticSource{Root: root, Path: ".", Stream: "diagnostic", Pattern: regexp.MustCompile(`^capture-`), Optional: true}
-	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 	result.Zero()
 	if err != nil {
 		t.Fatal(err)

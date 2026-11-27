@@ -15,7 +15,7 @@ import (
 
 // ObserveStopped runs only as an EventBridge-targeted handler. Its role has no
 // callback permissions; the native roles cannot invoke it.
-// ECS event overrides are intentionally never decoded or copied into evidence.
+// ECS event overrides are never decoded or logged.
 func (b Broker) ObserveStopped(ctx context.Context, raw json.RawMessage) error {
 	var event struct {
 		Source string `json:"source"`

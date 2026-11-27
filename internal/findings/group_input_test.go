@@ -165,27 +165,20 @@ func TestConsolidationInputGuardsBeforeModelCall(t *testing.T) {
 }
 
 func TestCodexConsolidationToolRejectsUnknownWarningWithRetainedInputs(t *testing.T) {
-	for _, input := range []string{groupFixtureFinding, legacyGroupFixtureFinding} {
-		t.Run(fmt.Sprintf("legacy=%v", input == legacyGroupFixtureFinding), func(t *testing.T) {
-			r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
-				var rejected bytes.Buffer
-				code := RunGroupTool([]string{"warn"}, strings.NewReader(`{"finding_id":"invented","reason":"Unsupported warning."}`), &rejected, &rejected, func(k string) string { return envValue(spec.ExtraEnv, k) })
-				if code != 1 || !strings.Contains(rejected.String(), "unknown finding") || strings.Contains(rejected.String(), "source_sha256") {
-					t.Fatalf("live warning rejection: %s", rejected.String())
-				}
-				return submitConsolidationFixture(t, spec, validSelection), session
-			}}
-			cfg, req := correctionFixture(t, r)
-			if err := os.WriteFile(req.InputPath, []byte(`{"findings":[`+input+`]}`), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := NewDispatch(cfg).Run(context.Background(), req); err != nil {
-				t.Fatal(err)
-			}
-			turns := readTurns(t, req.OutputPath)
-			if len(turns) != 1 || turns[0].Artifact == "" {
-				t.Fatal("live correction did not finish in the same turn")
-			}
-		})
+	r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
+		var rejected bytes.Buffer
+		code := RunGroupTool([]string{"warn"}, strings.NewReader(`{"finding_id":"invented","reason":"Unsupported warning."}`), &rejected, &rejected, func(k string) string { return envValue(spec.ExtraEnv, k) })
+		if code != 1 || !strings.Contains(rejected.String(), "unknown finding") || strings.Contains(rejected.String(), "source_sha256") {
+			t.Fatalf("live warning rejection: %s", rejected.String())
+		}
+		return submitConsolidationFixture(t, spec, validSelection), session
+	}}
+	cfg, req := correctionFixture(t, r)
+	if err := NewDispatch(cfg).Run(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	turns := readTurns(t, req.OutputPath)
+	if len(turns) != 1 || turns[0].Artifact == "" {
+		t.Fatal("live correction did not finish in the same turn")
 	}
 }

@@ -208,13 +208,6 @@ func dispatchFailureForAgent(agent string, observation dispatchObservation) erro
 	return classified(reviewer.NativeFailed, "dispatch", "Agent Layer invocation failed; see retained dispatch evidence")
 }
 
-// codexTerminalReason extracts the provider's reason from an Agent Layer
-// error: a turn.failed reason follows the "did not complete" prefix, and the
-// last provider error follows the final marker appended to an exit failure.
-func codexTerminalReason(text string) string {
-	return dispatchTerminalReason(reviewer.Codex, text)
-}
-
 func dispatchTerminalReason(agent, text string) string {
 	if reason, ok := strings.CutPrefix(text, agent+" dispatch did not complete: "); ok {
 		return reason

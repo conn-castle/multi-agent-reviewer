@@ -688,7 +688,7 @@ func TestRecorderKeepsAbortErrorNames(t *testing.T) {
 	desc := description(t, review, executionARN, "ABORTED", testInput())
 	desc["redriveCount"] = 1
 	describes(t, f, desc)
-	aborted := closing(2, 1, "ExecutionAborted", endStart.Add(time.Second), "ReleaseInterrupted")
+	aborted := closing(2, 1, "ExecutionAborted", endStart.Add(time.Second), "States.TaskFailed")
 	last := closing(4, 3, "ExecutionAborted", wireEndStop, "")
 	delete(last["executionAbortedEventDetails"].(map[string]string), "error")
 	f.history = func(int) *http.Response {
@@ -703,7 +703,7 @@ func TestRecorderKeepsAbortErrorNames(t *testing.T) {
 		t.Fatalf("record not stored or kept a cause: %s (%v)", body, err)
 	}
 	history := *record.History
-	if history[1].Error != "ReleaseInterrupted" || history[1].Unavailable != nil ||
+	if history[1].Error != "States.TaskFailed" || history[1].Unavailable != nil ||
 		history[3].Error != "" || !maps.Equal(history[3].Unavailable, map[string]string{"error": "not_reported"}) {
 		t.Fatalf("abort error names not kept: %+v, %+v", history[1], history[3])
 	}

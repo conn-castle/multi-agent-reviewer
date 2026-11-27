@@ -350,9 +350,9 @@ func assertDeliveryLog(t *testing.T, logs *bytes.Buffer, operation string, retry
 	t.Helper()
 	// Phase records are this branch's Info trail; the outcome rules apply to
 	// the other records.
-	legacy := logctxtest.Without(t, logs.Bytes(), "work_phase")
+	outcomeLogs := logctxtest.Without(t, logs.Bytes(), "work_phase")
 	if operation == "" {
-		if len(legacy) != 0 {
+		if len(outcomeLogs) != 0 {
 			t.Fatalf("expected no outcome logs, got %s", logs.String())
 		}
 		return nil
@@ -373,10 +373,10 @@ const maxFailureLine = 1024
 func assertFailureLog(t *testing.T, logs *bytes.Buffer, operation, level string, receiveCount int) map[string]any {
 	t.Helper()
 	var entry map[string]any
-	legacy := logctxtest.Without(t, logs.Bytes(), "work_phase")
-	err := json.Unmarshal(legacy, &entry)
+	outcomeLogs := logctxtest.Without(t, logs.Bytes(), "work_phase")
+	err := json.Unmarshal(outcomeLogs, &entry)
 	count, counted := entry["receive_count"]
-	if err != nil || len(legacy) > maxFailureLine ||
+	if err != nil || len(outcomeLogs) > maxFailureLine ||
 		entry["level"] != level || entry["msg"] != "review_recorder_failed" ||
 		entry["operation"] != operation || (receiveCount < 0 && counted) || (receiveCount >= 0 && count != float64(receiveCount)) ||
 		strings.Contains(logs.String(), "PRIVATE") {

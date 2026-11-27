@@ -14,16 +14,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
-	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
@@ -83,22 +79,20 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 	if err != nil || installation < 0 {
 		return fail("installation_config_invalid", err)
 	}
-	if getenv("MAR_DEPLOYMENT_PARAMETER") != deployment.Parameter {
-		return fail("deployment_parameter_invalid", nil)
+	table := getenv("MAR_LIFECYCLE_TABLE")
+	if table == "" {
+		return fail("lifecycle_table_missing", nil)
 	}
 	rawCfg := cfg
-	cfg = maintenance.Configure(cfg, getenv("MAR_LIFECYCLE_TABLE"))
+	cfg = maintenance.Configure(cfg, table)
 	parameters := ssm.NewFromConfig(cfg)
 	queue := sqs.NewFromConfig(cfg)
 	secretParameter := getenv("MAR_WEBHOOK_SECRET_PARAMETER")
-	life := (*lifecycle.AWS)(nil)
-	if getenv("MAR_LIFECYCLE_TABLE") != "" {
-		life = lifecycle.NewAWS(rawCfg, getenv)
-	}
+	life := lifecycle.Store{API: dynamodb.NewFromConfig(rawCfg), Table: table}
 	return webhook.Handler{Lifecycle: life, KickReplay: func(ctx context.Context) error {
 		_, e := awslambda.NewFromConfig(rawCfg).Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_LIFECYCLE_REPLAY")), InvocationType: "Event", Payload: []byte(`{}`)})
 		return e
-	}, SFN: sfn.NewFromConfig(cfg), Machine: getenv("MAR_STATE_MACHINE_ARN"), Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
+	}, Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
 		Resume: func(ctx context.Context, a reviewstatus.CheckActionRequest) error {
 			nonce, err := statusqueue.Nonce()
 			if err != nil {
@@ -107,11 +101,7 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 			_, err = statusqueue.Send(ctx, queue, getenv("MAR_STATUS_QUEUE_URL"), statusqueue.Envelope{Version: statusqueue.Version, Kind: "resume", RequestID: nonce, Event: reviewstatus.Event{CheckAction: &a}})
 			return err
 		},
-		Deployment: func(ctx context.Context) (deployment.Snapshot, error) {
-			return hosted.LoadDeployment(ctx, parameters, deployment.Parameter)
-		},
-		Store:    &artifacts.S3{Client: s3.NewFromConfig(cfg)},
-		Settings: reviewsettings.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: getenv("MAR_AUTH_TABLE")},
+		Store: &artifacts.S3{Client: s3.NewFromConfig(cfg)},
 		Secret: func(ctx context.Context) ([]byte, error) {
 			out, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(secretParameter), WithDecryption: aws.Bool(true)})
 			if err != nil {

@@ -63,23 +63,6 @@ func TestValidBucketAndPaths(t *testing.T) {
 	if !ValidID("abcdefghijklmnop") || ValidID("short") || ValidID("ABCDEFGHIJKLMNOP") {
 		t.Fatal("id validation")
 	}
-	prefix, err := ConsolidationPrefix("abcdefghijklmnop", "normalize0000001")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if prefix != "runs/abcdefghijklmnop/normalization/normalize0000001" {
-		t.Fatalf("prefix=%s", prefix)
-	}
-	key, err := ConsolidationKey("abcdefghijklmnop", "normalize0000001", "normalized-output")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if key != "runs/abcdefghijklmnop/normalization/normalize0000001/normalized-output" {
-		t.Fatalf("key=%s", key)
-	}
-	if _, err := ConsolidationPrefix("abcdefghijklmnop", "bad"); err == nil || failure.Message(err) != "attempt identity is invalid" {
-		t.Fatalf("invalid attempt id was accepted or unauthored: %v", err)
-	}
 }
 
 func TestPutImmutableRequestContract(t *testing.T) {
@@ -88,7 +71,7 @@ func TestPutImmutableRequestContract(t *testing.T) {
 	hexSum := hex.EncodeToString(sum[:])
 	fake := &memoryS3{t: t, objects: map[string][]byte{}}
 	store := &S3{Client: fake}
-	if err := store.PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), int64(len(body)), hexSum, "text/plain; charset=utf-8"); err != nil {
+	if err := store.PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/publish/0-0/result.json", bytes.NewReader(body), int64(len(body)), hexSum, "text/plain; charset=utf-8"); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.puts) != 1 {
@@ -145,7 +128,7 @@ func TestPutImmutableSignsRetentionCompatibleChecksum(t *testing.T) {
 		UsePathStyle: true,
 	})
 	store := &S3{Client: client}
-	if err := store.PutImmutable(t.Context(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), int64(len(body)), hex.EncodeToString(sum[:]), "text/plain"); err != nil {
+	if err := store.PutImmutable(t.Context(), "mar-dev-bucket", "runs/abcdefghijklmnop/publish/0-0/result.json", bytes.NewReader(body), int64(len(body)), hex.EncodeToString(sum[:]), "text/plain"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -153,10 +136,10 @@ func TestPutImmutableSignsRetentionCompatibleChecksum(t *testing.T) {
 func TestPutImmutableCollisionIsExplicit(t *testing.T) {
 	body := []byte("one")
 	_, hexSum := HashBytes(body)
-	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": body}}
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/publish/0-0/result.json": body}}
 	store := &S3{Client: fake}
 	logs := captureLogs(t)
-	err := store.PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), int64(len(body)), hexSum, "text/plain")
+	err := store.PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/publish/0-0/result.json", bytes.NewReader(body), int64(len(body)), hexSum, "text/plain")
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("err=%v", err)
 	}
@@ -177,7 +160,7 @@ func TestConditionalConflictHasSecretSafeTypedError(t *testing.T) {
 	body := []byte("claim")
 	size, sum := HashBytes(body)
 	logs := captureLogs(t)
-	err := (&S3{Client: conflictClient{}}).PutImmutable(context.Background(), "mar-dev-bucket", "review-heads/42/79/head.json", bytes.NewReader(body), size, sum, "application/json")
+	err := (&S3{Client: conflictClient{}}).PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/admission.json", bytes.NewReader(body), size, sum, "application/json")
 	if !errors.Is(err, ErrConditionalConflict) || strings.Contains(err.Error(), "sensitive-detail") {
 		t.Fatalf("err=%v", err)
 	}
@@ -221,7 +204,7 @@ func (r stallingReader) Read([]byte) (int, error) {
 // A read that ends at the caller's deadline is a diagnosable storage timeout,
 // never a bare context error, and still matches context.DeadlineExceeded.
 func TestReadsEndingAtDeadlineAreStorageTimeouts(t *testing.T) {
-	key := "runs/abcdefghijklmnop/run-manifest.json"
+	key := "runs/abcdefghijklmnop/prepare/result.json.gz"
 	body := []byte("manifest")
 	size, sum := HashBytes(body)
 	for _, tc := range []struct {
@@ -289,12 +272,12 @@ func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			err := ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/run-manifest.json", fmt.Errorf("wrapped: %w", diagnosticAPIError{code: tc.code, status: tc.status, request: "req-1"}))
+			err := ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/prepare/result.json.gz", fmt.Errorf("wrapped: %w", diagnosticAPIError{code: tc.code, status: tc.status, request: "req-1"}))
 			var record map[string]any
 			if decodeErr := json.Unmarshal([]byte(strings.TrimSpace(logs())), &record); decodeErr != nil {
 				t.Fatalf("service failure is not one JSON record: %v %q", decodeErr, logs())
 			}
-			for key, want := range map[string]any{"level": tc.level, "msg": "service_failure", "aws_service": "S3", "aws_operation": "GetObject", "key": "runs/abcdefghijklmnop/run-manifest.json", "error_code": tc.code, "service_http_status": float64(tc.status), "service_request_id": "req-1", "transport": "service"} {
+			for key, want := range map[string]any{"level": tc.level, "msg": "service_failure", "aws_service": "S3", "aws_operation": "GetObject", "key": "runs/abcdefghijklmnop/prepare/result.json.gz", "error_code": tc.code, "service_http_status": float64(tc.status), "service_request_id": "req-1", "transport": "service"} {
 				if record[key] != want {
 					t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 				}
@@ -326,7 +309,7 @@ func TestServiceFailureNamesWrappedNetworkTransportWithoutRawText(t *testing.T) 
 		t.Run(test.name, func(t *testing.T) {
 			logs := captureLogs(t)
 			cause := &url.Error{Op: "Put", URL: "https://private.example/secret", Err: &net.OpError{Op: "write", Err: &os.SyscallError{Syscall: "write", Err: test.code}}}
-			err := ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/timing/task.json", cause)
+			err := ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/publish/0-0/result.json", cause)
 			record := decodeServiceFailure(t, logs())
 			if record["transport"] != test.transport || record["error_code"] != nil || record["level"] != "ERROR" {
 				t.Fatalf("network diagnosis=%v", record)
@@ -352,7 +335,7 @@ func TestStoreServiceFailureCarriesCallerCorrelation(t *testing.T) {
 	store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: diagnosticAPIError{code: "AccessDenied", status: 403, request: "req-1"}}}
 	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "lambda_request_id", "lambda-req-1")
 
-	if _, err := store.ExactObjectExists(ctx, "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json"); err == nil {
+	if _, err := store.ExactObjectExists(ctx, "mar-dev-bucket", "runs/abcdefghijklmnop/prepare/result.json.gz"); err == nil {
 		t.Fatal("denied listing reported success")
 	}
 
@@ -395,7 +378,7 @@ func TestExpectedFailureOnlyLowersMatchingServiceFailures(t *testing.T) {
 				ctx = WithExpectedFailure(ctx, tc.hint, tc.match)
 			}
 
-			if _, err := store.ExactObjectExists(ctx, "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json"); err == nil {
+			if _, err := store.ExactObjectExists(ctx, "mar-dev-bucket", "runs/abcdefghijklmnop/prepare/result.json.gz"); err == nil {
 				t.Fatal("failed listing reported success")
 			}
 
@@ -413,13 +396,13 @@ func TestExpectedFailureOnlyLowersMatchingServiceFailures(t *testing.T) {
 func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
 	body := []byte("snapshot")
 	_, hexSum := HashBytes(body)
-	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": []byte("corrupted")}}
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/publish/0-0/result.json": []byte("corrupted")}}
 	store := &S3{Client: fake}
 	var buf bytes.Buffer
-	err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", &buf, int64(len(body)), hexSum)
+	err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/publish/0-0/result.json", &buf, int64(len(body)), hexSum)
 	// The mismatch is a MAR-authored failure that callers can match, so
 	// stages report it instead of an opaque "stage failed".
-	if !errors.Is(err, ErrIntegrity) || failure.Message(err) != "S3 object runs/abcdefghijklmnop/diff.patch failed checksum or size verification" || err.Error() != failure.Message(err) {
+	if !errors.Is(err, ErrIntegrity) || failure.Message(err) != "S3 object runs/abcdefghijklmnop/publish/0-0/result.json failed checksum or size verification" || err.Error() != failure.Message(err) {
 		t.Fatalf("corrupt err=%v", err)
 	}
 	if err := store.GetVerified(context.Background(), "mar-dev-bucket", "/invalid", &buf, 1, hexSum); failure.Message(err) != "S3 download of /invalid failed" {
@@ -433,10 +416,10 @@ func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
 
 func TestGetExactRejectsObjectsOverManifestLimit(t *testing.T) {
 	body := bytes.Repeat([]byte("m"), MaxManifestBytes+1)
-	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/run-manifest.json": body}}
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/prepare/result.json.gz": body}}
 	store := &S3{Client: fake}
 	var buf bytes.Buffer
-	_, _, err := store.GetExact(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json", &buf, MaxManifestBytes)
+	_, _, err := store.GetExact(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/prepare/result.json.gz", &buf, MaxManifestBytes)
 	if !errors.Is(err, ErrSizeLimit) || !strings.Contains(err.Error(), "exceeded the download limit") {
 		t.Fatalf("oversize err=%v", err)
 	}
@@ -446,11 +429,12 @@ func TestGetExactRejectsObjectsOverManifestLimit(t *testing.T) {
 }
 
 func TestGetExactAcceptsManifestSizedObject(t *testing.T) {
-	body := []byte(`{"schema_version":"run-manifest.v1"}`)
-	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/run-manifest.json": body}}
+	const key = "runs/abcdefghijklmnop/publish/0-0/result.json"
+	body := []byte(`{"schema_version":"publish-result.v2","run_id":"abcdefghijklmnop","generation":0,"redrive_count":0,"outcome":"skipped","classification":"success"}`)
+	fake := &memoryS3{t: t, objects: map[string][]byte{key: body}}
 	store := &S3{Client: fake}
 	var buf bytes.Buffer
-	size, sum, err := store.GetExact(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json", &buf, MaxManifestBytes)
+	size, sum, err := store.GetExact(context.Background(), "mar-dev-bucket", key, &buf, MaxManifestBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +466,7 @@ func TestReadExactReturnsIdentityAfterConsumerStops(t *testing.T) {
 }
 
 func TestExactObjectExistsUsesOneExactPrefixResult(t *testing.T) {
-	key := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
+	key := "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
 	fake := &memoryS3{t: t, objects: map[string][]byte{key + ".old": []byte("stale")}}
 	store := &S3{Client: fake}
 	found, err := store.ExactObjectExists(context.Background(), "mar-dev-bucket", key)
@@ -500,7 +484,7 @@ func TestExactObjectExistsUsesOneExactPrefixResult(t *testing.T) {
 }
 
 func TestExactObjectExistsPreservesListDenial(t *testing.T) {
-	key := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
+	key := "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
 	fake := &memoryS3{t: t, listErr: diagnosticAPIError{code: "AccessDenied", status: 403, request: "list-request-1"}}
 	_, err := (&S3{Client: fake}).ExactObjectExists(context.Background(), "mar-dev-bucket", key)
 	if err == nil || !strings.Contains(err.Error(), "ListObjectsV2") || !strings.Contains(err.Error(), "code=AccessDenied") || !strings.Contains(err.Error(), "request_id=list-request-1") {
@@ -511,10 +495,10 @@ func TestExactObjectExistsPreservesListDenial(t *testing.T) {
 func TestGetVerifiedAcceptsExactObject(t *testing.T) {
 	body := []byte("snapshot")
 	size, hexSum := HashBytes(body)
-	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": body}}
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/publish/0-0/result.json": body}}
 	store := &S3{Client: fake}
 	var buf bytes.Buffer
-	if err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", &buf, size, hexSum); err != nil {
+	if err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/publish/0-0/result.json", &buf, size, hexSum); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(buf.Bytes(), body) {
@@ -592,10 +576,10 @@ func TestHashRegularFileStreamsAndRejectsSymlinks(t *testing.T) {
 func TestGetVerifiedStopsAfterExpectedSize(t *testing.T) {
 	huge := bytes.Repeat([]byte("x"), 1<<20)
 	_, hexSum := HashBytes([]byte("want"))
-	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": huge}}
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/publish/0-0/result.json": huge}}
 	store := &S3{Client: fake}
 	var buf bytes.Buffer
-	err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", &buf, 4, hexSum)
+	err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/publish/0-0/result.json", &buf, 4, hexSum)
 	if err == nil {
 		t.Fatal("oversize object was accepted")
 	}
@@ -716,7 +700,7 @@ func TestServiceFailureRetainsJoinedCauseTypesWithoutText(t *testing.T) {
 	marker := errors.New("PRIVATE_DEADLINE_CAUSE")
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(marker)
-	err := ServiceFailure(ctx, "S3", "PutObject", "runs/abcdefghijklmnop/timing/task.json", fmt.Errorf("PRIVATE_SDK_TEXT: %w", context.Canceled))
+	err := ServiceFailure(ctx, "S3", "PutObject", "runs/abcdefghijklmnop/publish/0-0/result.json", fmt.Errorf("PRIVATE_SDK_TEXT: %w", context.Canceled))
 	record := decodeServiceFailure(t, logs())
 	types, _ := record["error_types"].([]any)
 	if len(types) != 4 || types[0] != "*errors.joinError" || types[1] != "*fmt.wrapError" || types[2] != "*errors.errorString" || types[3] != "*errors.errorString" {
@@ -789,7 +773,7 @@ func (s throttledAtDeadlineS3) GetObject(ctx context.Context, _ *s3.GetObjectInp
 // S3 error's code and operation.
 func TestTimedOutReadKeepsTheServiceErrorCode(t *testing.T) {
 	logs := captureLogs(t)
-	key := "runs/abcdefghijklmnop/run-manifest.json"
+	key := "runs/abcdefghijklmnop/prepare/result.json.gz"
 	store := &S3{Client: throttledAtDeadlineS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -889,7 +873,6 @@ func TestShortRetentionAppliesOnlyToScopedWrites(t *testing.T) {
 		{"snapshot", "snapshots/", "snapshots/abcdefghijklmnop/" + strings.Repeat("f", 64) + ".tar.gz", true},
 		{"queue claim", "status-queue/", "status-queue/item/claim.json", true},
 		{"queue receipt", "status-queue/", "status-queue/item/result.json", true},
-		{"legacy checkout", "snapshots/", "runs/abcdefghijklmnop/checkout.tar.gz", false},
 		{"Prepare commit", "snapshots/", "runs/abcdefghijklmnop/prepare/result.json.gz", false},
 		{"adjacent prefix", "status-queue/", "status-queue-other/item/claim.json", false},
 		{"unconfigured writer", "", "snapshots/abcdefghijklmnop/" + strings.Repeat("f", 64) + ".tar.gz", false},

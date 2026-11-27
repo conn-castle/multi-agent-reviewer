@@ -2,18 +2,6 @@ package reviewsettings
 
 import "github.com/conn-castle/multi-agent-reviewer/internal/failure"
 
-type SelectionOverride struct {
-	Model           *string
-	Reasoning       *string
-	ReviewIntensity *string
-}
-type InstanceOverride struct {
-	Provider string
-	Label    *string
-	Enabled  *bool
-	SelectionOverride
-}
-
 func (o Override) Empty() bool {
 	return o.Instances == nil && o.AutomaticFollowups == nil && o.NormalizeFields == nil && o.ConsolidateFields == nil
 }
@@ -31,13 +19,4 @@ func (o Override) validateBlocks() error {
 		}
 	}
 	return nil
-}
-func (o Override) ExplicitFields(id string) InstanceOverride {
-	for _, item := range o.Instances {
-		if item.ID == id {
-			intensity := item.EffectiveReviewIntensity()
-			return InstanceOverride{Provider: item.Provider, Label: &item.Label, Enabled: &item.Enabled, SelectionOverride: SelectionOverride{Model: &item.Model, Reasoning: &item.Reasoning, ReviewIntensity: &intensity}}
-		}
-	}
-	return InstanceOverride{}
 }

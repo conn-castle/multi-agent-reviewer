@@ -228,7 +228,7 @@ func failedAttempt(runID, provider, attemptID, sha string, now time.Time) Attemp
 		RunID: runID, Scope: provider, ReviewerID: provider, Stage: "provider", AttemptID: attemptID,
 		Outcome: "failed", Classification: "native_failed", Model: "gpt-5.6-luna", Reasoning: "low",
 		StartedAt: now, CompletedAt: now.Add(time.Second), ElapsedMS: 1000,
-		ManifestPath: "providers/" + provider + "/review/" + attemptID + "/manifest.json",
+		ManifestPath: "review/" + provider + "/" + provider + "/" + attemptID + "/result.json.gz",
 		ManifestSize: 8, ManifestSHA256: sha,
 	}
 }
@@ -256,21 +256,22 @@ func failedRecord(runID string, now time.Time) Record {
 
 func successfulRecord(runID, providerAttemptID, consolidationAttemptID string, reviewID int64, now time.Time) Record {
 	size := int64(4)
+	reviewResultPath := "review/codex/codex/" + providerAttemptID + "/result.json.gz"
 	rec := failedRecord(runID, now)
 	rec.Attempts = []AttemptRow{
 		{
 			RunID: runID, Scope: "codex", ReviewerID: "codex", Stage: "provider", AttemptID: providerAttemptID,
 			Outcome: "success", Classification: "success", Model: "model", Reasoning: "low",
 			StartedAt: now, CompletedAt: now.Add(time.Second), ElapsedMS: 1000,
-			ManifestPath: "providers/codex/review/" + providerAttemptID + "/manifest.json",
+			ManifestPath: reviewResultPath,
 			ManifestSize: 8, ManifestSHA256: strings.Repeat("d", 64),
-			RetainedPath: "native-output", RetainedSize: &size, RetainedSHA256: strings.Repeat("1", 64),
+			RetainedPath: reviewResultPath, RetainedSize: &size, RetainedSHA256: strings.Repeat("1", 64),
 		},
 		{
 			RunID: runID, Scope: "aggregate", Stage: "normalization", AttemptID: consolidationAttemptID,
 			Outcome: "success", Classification: "success", Model: "normalizer", Reasoning: "low",
 			StartedAt: now.Add(time.Second), CompletedAt: now.Add(2 * time.Second), ElapsedMS: 1000,
-			ManifestPath: "normalization/" + consolidationAttemptID + "/manifest.json",
+			ManifestPath: "consolidate/" + consolidationAttemptID + "/result.json.gz",
 			ManifestSize: 8, ManifestSHA256: strings.Repeat("e", 64),
 			RetainedPath: "normalized-output", RetainedSize: &size, RetainedSHA256: strings.Repeat("2", 64),
 		},
@@ -579,8 +580,6 @@ func TestURLFromEnvUsesOnlyMARDatabaseURL(t *testing.T) {
 	}
 }
 
-func int64Ptr(v int64) *int64 { return &v }
-
 func TestRecordPersistsMuseAttempts(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
@@ -590,7 +589,7 @@ func TestRecordPersistsMuseAttempts(t *testing.T) {
 			rec := successfulRecord(uniqueRunID(t), "museattempt00001", "aggregatenorm000", uniqueReviewID(), now)
 			rec.Run.SelectedReviewers = []string{"muse"}
 			rec.Attempts[0].Scope, rec.Attempts[0].ReviewerID = "muse", "muse"
-			rec.Attempts[0].ManifestPath = "providers/muse/review/museattempt00001/manifest.json"
+			rec.Attempts[0].ManifestPath = "review/muse/muse/museattempt00001/result.json.gz"
 			if outcome == "failed" {
 				rec.Run = baseRun(rec.Run.RunID, now)
 				rec.Run.SelectedReviewers = []string{"muse"}

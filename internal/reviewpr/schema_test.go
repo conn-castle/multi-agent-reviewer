@@ -1,8 +1,8 @@
 package reviewpr
 
 import (
+	"bytes"
 	"encoding/json"
-	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -69,48 +70,6 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err := validateJSON(runSchema, configuredRaw); err != nil {
 		t.Fatal("settings-bearing manifest rejected", err)
 	}
-	for _, field := range []string{"selected_providers", "review_ranges"} {
-		var obsolete map[string]any
-		if err := json.Unmarshal(configuredRaw, &obsolete); err != nil {
-			t.Fatal(err)
-		}
-		obsolete[field] = []string{"codex"}
-		raw, err := json.Marshal(obsolete)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := validateJSON(runSchema, raw); err == nil {
-			t.Fatalf("v2 accepted obsolete field %s", field)
-		}
-	}
-	var both map[string]any
-	if err := json.Unmarshal(configuredRaw, &both); err != nil {
-		t.Fatal(err)
-	}
-	inner := both["settings"].(map[string]any)["settings"].(map[string]any)
-	inner["reviewers"] = map[string]any{"claude": map[string]any{"enabled": true, "model": "opus", "reasoning": "high"}}
-	bothRaw, err := json.Marshal(both)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateJSON(runSchema, bothRaw); err == nil {
-		t.Fatal("legacy and instance settings formats were both accepted")
-	}
-	// Presence of an empty legacy object still specifies both formats. The
-	// runtime validator and external schema must agree on that boundary.
-	inner["reviewers"] = map[string]any{}
-	bothRaw, err = json.Marshal(both)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateJSON(runSchema, bothRaw); err == nil {
-		t.Fatal("schema accepted both formats with an empty legacy map")
-	}
-	var decoded prepare.Manifest
-	if err := manifests.DecodeJSON(bothRaw, &decoded); err == nil {
-		t.Fatal("runtime accepted an unknown settings field")
-	}
-
 	for _, badPath := range []string{"..", ".", "../secret", "a/../b", "a/./b", "dir/.."} {
 		var runObj map[string]any
 		if err := json.Unmarshal(runRaw, &runObj); err != nil {
@@ -128,7 +87,8 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		}
 	}
 
-	successRaw, err := stage.EncodeAttempt(AttemptManifest{
+	successRaw, err := json.Marshal(AttemptManifest{
+		CheckoutIntegrity: "unknown",
 		SchemaVersion:     attemptManifestSchema,
 		RunID:             "abcdefghijklmnop",
 		ProviderAttemptID: "codexattempt0001",
@@ -141,7 +101,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		StartedAt:         "2026-09-04T03:00:00Z",
 		CompletedAt:       "2026-09-04T03:01:00Z",
 		ElapsedMS:         1000,
-		NativeOutput:      &RetainedObject{Path: "native-output", SizeBytes: 12, SHA256: strings.Repeat("1", 64)},
+		NativeOutput:      &RetainedObject{SizeBytes: 12, SHA256: strings.Repeat("1", 64)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +138,8 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatal("failed attempt allowed success classification")
 	}
 
-	credRaw, err := stage.EncodeAttempt(AttemptManifest{
+	credRaw, err := json.Marshal(AttemptManifest{
+		CheckoutIntegrity:     "unknown",
 		SchemaVersion:         attemptManifestSchema,
 		RunID:                 "abcdefghijklmnop",
 		ProviderAttemptID:     "codexattempt0002",
@@ -199,12 +160,13 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err := validateJSON(attemptSchema, credRaw); err != nil {
 		t.Fatalf("credential attempt: %v", err)
 	}
-	launchRaw, err := stage.EncodeAttempt(AttemptManifest{
-		SchemaVersion: attemptManifestSchema, RunID: "abcdefghijklmnop", ProviderAttemptID: "codexattempt0003", Provider: reviewer.Codex,
+	launchRaw, err := json.Marshal(AttemptManifest{
+		CheckoutIntegrity: "unknown",
+		SchemaVersion:     attemptManifestSchema, RunID: "abcdefghijklmnop", ProviderAttemptID: "codexattempt0003", Provider: reviewer.Codex,
 		Input: InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("f", 64), RunManifestSizeBytes: 32},
 		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "failed", Classification: "launch_failed",
 		StartedAt: "2026-09-04T03:00:00Z", CompletedAt: "2026-09-04T03:01:00Z", ElapsedMS: 1000,
-		RecordedBy: "orchestration", LaunchEvidence: &LinkedObject{Path: "providers/codex/review/codexattempt0003/evidence/launch/2.json", SizeBytes: 12, SHA256: strings.Repeat("3", 64)},
+		RecordedBy: "orchestration", LaunchEvidence: &LinkedObject{Path: "review/codex/codex/codexattempt0003/evidence/launch/2.json", SizeBytes: 12, SHA256: strings.Repeat("3", 64)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +183,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	reviewSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", findings.SchemaFileName))
 	for _, path := range []string{"file.go", ".gitignore", ".github/workflows/ci.yml", "dir/file.name", ".../file", "dir with spaces/file.go"} {
 		raw, err := json.Marshal(findings.Review{
-			OverallMarkdown: "Looks good.", Event: findings.EventApprove,
+			OverallMarkdown: "Looks good.", Event: findings.EventComment,
 			InlineComments: []findings.InlineComment{{Path: path, Line: 1, Side: findings.SideRight, Body: "Check this."}},
 		})
 		if err != nil {
@@ -235,7 +197,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	normalizationSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "extraction-attempt-manifest.v1.schema.json"))
 	reviewRaw, err := json.Marshal(findings.Review{
 		OverallMarkdown: "Looks good.",
-		Event:           findings.EventApprove,
+		Event:           findings.EventComment,
 		InlineComments:  []findings.InlineComment{},
 	})
 	if err != nil {
@@ -261,24 +223,23 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		name string
 		raw  string
 	}{
-		{name: "empty overall_markdown", raw: `{"overall_markdown":"","event":"APPROVE","inline_comments":[]}`},
-		{name: "empty inline body", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"","path":"file.go","line":1,"side":"RIGHT"}]}`},
-		{name: "empty inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"","line":1,"side":"RIGHT"}]}`},
-		{name: "zero inline line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file.go","line":0,"side":"RIGHT"}]}`},
-		{name: "negative inline line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file.go","line":-1,"side":"RIGHT"}]}`},
-		{name: "file_comments field", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[]}`},
-		{name: "absolute inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"/etc/passwd","line":1,"side":"RIGHT"}]}`},
-		{name: "dotdot inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"../secret","line":1,"side":"RIGHT"}]}`},
-		{name: "dotdot segment inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"a/../b","line":1,"side":"RIGHT"}]}`},
-		{name: "nul inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file\u0000.go","line":1,"side":"RIGHT"}]}`},
+		{name: "empty overall_markdown", raw: `{"overall_markdown":"","event":"COMMENT","inline_comments":[]}`},
+		{name: "empty inline body", raw: `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"","path":"file.go","line":1,"side":"RIGHT"}]}`},
+		{name: "empty inline path", raw: `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"","line":1,"side":"RIGHT"}]}`},
+		{name: "zero inline line", raw: `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"file.go","line":0,"side":"RIGHT"}]}`},
+		{name: "negative inline line", raw: `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"file.go","line":-1,"side":"RIGHT"}]}`},
+		{name: "absolute inline path", raw: `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"/etc/passwd","line":1,"side":"RIGHT"}]}`},
+		{name: "dotdot inline path", raw: `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"../secret","line":1,"side":"RIGHT"}]}`},
+		{name: "dotdot segment inline path", raw: `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"a/../b","line":1,"side":"RIGHT"}]}`},
+		{name: "nul inline path", raw: `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"file\u0000.go","line":1,"side":"RIGHT"}]}`},
 	} {
 		if err := validateJSON(reviewSchema, []byte(invalidReview.raw)); err == nil {
 			t.Fatalf("normalized review schema accepted invalid review (%s)", invalidReview.name)
 		}
 	}
 
-	native := LinkedObject{Path: "providers/codex/review/codexattempt0001/native-output", SizeBytes: 12, SHA256: strings.Repeat("c", 64)}
-	providerManifest := LinkedObject{Path: "providers/codex/review/codexattempt0001/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)}
+	native := LinkedObject{Path: manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, "codexattempt0001"), SizeBytes: 12, SHA256: strings.Repeat("c", 64)}
+	providerManifest := LinkedObject{Path: manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, "codexattempt0001"), SizeBytes: 12, SHA256: strings.Repeat("b", 64)}
 	runManifest := LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)}
 	_, normalizeVersion, err := findings.InstructionFor(findings.OpNormalize)
 	if err != nil {
@@ -305,7 +266,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: normalizeVersion},
 		NormalizationOutput:    &RetainedObject{Path: "extraction-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
 		CallLog:                &RetainedObject{Path: "call-log", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
-		ExecutionEvidence:      &reviewer.EvidenceReference{Path: "extraction/codex/aggregatenorm000/evidence/call-01/index.json", SizeBytes: 12, SHA256: strings.Repeat("e", 64), Complete: true},
+		ExecutionEvidence:      &reviewer.EvidenceReference{Path: manifests.NormalizeResultPath(reviewer.Codex, "aggregatenorm000"), Complete: true},
 	}
 	normalizationManifests := map[string]func(*manifests.NormalizationAttempt){
 		"success": func(*manifests.NormalizationAttempt) {},
@@ -324,7 +285,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := manifests.DecodeNormalizationAttempt(raw); err != nil {
+		if _, err := manifests.ReadNormalizeManifest(bytes.NewReader(testevidence.ManifestPrefix(t, manifests.NormalizeResultSchema, json.RawMessage(raw)))); err != nil {
 			t.Fatalf("runtime rejected %s Normalize: %v", name, err)
 		}
 		if err := validateJSON(normalizationSchema, raw); err != nil {
@@ -350,7 +311,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := manifests.DecodeNormalizationAttempt(bad); err == nil {
+		if _, err := manifests.ReadNormalizeManifest(bytes.NewReader(testevidence.ManifestPrefix(t, manifests.NormalizeResultSchema, json.RawMessage(bad)))); err == nil {
 			t.Fatalf("runtime accepted %s Normalize", name)
 		}
 		if err := validateJSON(normalizationSchema, bad); err == nil {
@@ -358,8 +319,8 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		}
 	}
 
-	normalization := LinkedObject{Path: "extraction/codex/aggregatenorm000/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("6", 64)}
-	normSuccess, err := stage.EncodeConsolidation(ConsolidationManifest{Agent: "codex",
+	normalization := LinkedObject{Path: manifests.NormalizeResultPath(reviewer.Codex, "aggregatenorm000"), SizeBytes: 12, SHA256: strings.Repeat("6", 64)}
+	normSuccess, err := json.Marshal(ConsolidationManifest{Agent: "codex",
 		SchemaVersion:          consolidationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
 		ConsolidationAttemptID: "aggregatenorm000",
@@ -391,19 +352,39 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeConsolidationAttempt(normSuccess); err != nil {
+	if _, err := manifests.ReadConsolidateManifest(bytes.NewReader(testevidence.ManifestPrefix(t, manifests.ConsolidateResultSchema, json.RawMessage(normSuccess)))); err != nil {
 		t.Fatalf("runtime rejected success normalization: %v", err)
 	}
 	if err := validateJSON(normSchema, normSuccess); err != nil {
 		t.Fatalf("success normalization: %v", err)
 	}
+	for _, tc := range []struct {
+		name   string
+		schema *jsonschema.Schema
+		valid  []byte
+	}{
+		{"run manifest", runSchema, runRaw},
+		{"Consolidate manifest", normSchema, normSuccess},
+	} {
+		t.Run(tc.name+" rejects unknown fields", func(t *testing.T) {
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(tc.valid, &obj); err != nil {
+				t.Fatal(err)
+			}
+			obj["extra"] = json.RawMessage("true")
+			bad, err := json.Marshal(obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateJSON(tc.schema, bad); err == nil {
+				t.Fatal("schema accepted an unknown field")
+			}
+		})
+	}
 	for name, mutate := range map[string]func(map[string]any){
 		"missing instruction": func(m map[string]any) { delete(m, "instruction") },
 		"missing warnings":    func(m map[string]any) { delete(m, "warnings") },
 		"failed with output":  func(m map[string]any) { m["outcome"], m["classification"] = "failed", "invalid_output" },
-		"composed model input": func(m map[string]any) {
-			m["model_input"] = map[string]any{"path": "model-input", "size_bytes": 12, "sha256": strings.Repeat("7", 64)}
-		},
 		"successful native without extraction": func(m map[string]any) {
 			delete(m["input"].(map[string]any)["providers"].([]any)[0].(map[string]any), "extraction")
 		},
@@ -417,7 +398,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := manifests.DecodeConsolidationAttempt(bad); err == nil {
+		if _, err := manifests.ReadConsolidateManifest(bytes.NewReader(testevidence.ManifestPrefix(t, manifests.ConsolidateResultSchema, json.RawMessage(bad)))); err == nil {
 			t.Fatalf("runtime accepted normalization with %s", name)
 		}
 		if err := validateJSON(normSchema, bad); err == nil {
@@ -427,7 +408,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 
 	// A failed normalization blocks consolidation before any model call: the
 	// committed failure keeps its input linkage but has no call log.
-	blocked, err := stage.EncodeConsolidation(ConsolidationManifest{Agent: "codex",
+	blocked, err := json.Marshal(ConsolidationManifest{Agent: "codex",
 		SchemaVersion:          consolidationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
 		ConsolidationAttemptID: "aggregatenorm000",
@@ -453,7 +434,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeConsolidationAttempt(blocked); err != nil {
+	if _, err := manifests.ReadConsolidateManifest(bytes.NewReader(testevidence.ManifestPrefix(t, manifests.ConsolidateResultSchema, json.RawMessage(blocked)))); err != nil {
 		t.Fatalf("runtime rejected extraction-blocked normalization: %v", err)
 	}
 	if err := validateJSON(normSchema, blocked); err != nil {

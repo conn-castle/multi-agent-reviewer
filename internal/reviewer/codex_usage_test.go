@@ -253,7 +253,7 @@ func TestCodexReviewUsageEvidence(t *testing.T) {
 					}
 				}
 			}
-			adapter := testAdapter(t, Codex, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "credentials"), Runtime: filepath.Join(root, "runtime"), Runner: runner, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Operation: "review", Secrets: []string{"synthetic-private-credential"}}})
+			adapter := testAdapter(t, Codex, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "credentials"), Runtime: filepath.Join(root, "runtime"), Runner: runner, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Provider: Codex, Operation: "review", Secrets: []string{"synthetic-private-credential"}}})
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			err := adapter.Review(ctx, req)
@@ -350,7 +350,7 @@ func TestCodexSessionAdmissionEvidence(t *testing.T) {
 			if err := os.WriteFile(path(usageChild), original[:40], 0600); err != nil {
 				t.Fatal(err)
 			}
-			c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Operation: "review"})
+			c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output", Provider: Codex, Operation: "review"})
 			c.codex = newCodexReviewCapture()
 			c.stream("stdout").Write([]byte(`{"type":"thread.started","thread_id":"` + usageParent + `"}` + "\n" + `{"type":"turn.completed"}` + "\n"))
 			// Use the actual discovery lifecycle, including a non-current date directory.
@@ -407,7 +407,7 @@ func TestCodexReviewScreenedAccountingEvidence(t *testing.T) {
 			parent, child := usageFixture()
 			req, root := testRequest(t)
 			dir := filepath.Join(root, "evidence")
-			cfg := &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Operation: "review"}
+			cfg := &EvidenceConfig{Directory: dir, Prefix: "output", Provider: Codex, Operation: "review"}
 			switch mode {
 			case "PEM":
 				child = slices.Insert(child, 2, usageRecord("response_item", map[string]any{"type": "function_call_output", "output": "testdata/key.pem:1:-----BEGIN PRIVATE KEY-----"}))

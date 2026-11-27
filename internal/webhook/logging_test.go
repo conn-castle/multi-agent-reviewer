@@ -15,66 +15,55 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
 func TestEveryWebhookExitRecordsOneCorrelatedDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name, decision string
-		mutate         func(*Handler, *events.LambdaFunctionURLRequest, *fakeStarter)
+		mutate         func(*Handler, *events.LambdaFunctionURLRequest, *fakeLifecycle)
 	}{
-		{"accepted", "accepted", func(*Handler, *events.LambdaFunctionURLRequest, *fakeStarter) {}},
-		{"method", "rejected", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+		{"accepted", "accepted", func(*Handler, *events.LambdaFunctionURLRequest, *fakeLifecycle) {}},
+		{"method", "rejected", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
 			r.RequestContext.HTTP.Method = "GET"
 		}},
-		{"body_size", "rejected", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+		{"body_size", "rejected", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
 			r.Body = strings.Repeat("x", (2<<20)+1)
 		}},
-		{"encoding", "rejected", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+		{"encoding", "rejected", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
 			r.Body = "!"
 			r.IsBase64Encoded = true
 		}},
-		{"signature", "rejected", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+		{"signature", "rejected", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
 			r.Headers["x-hub-signature-256"] = "secret-signature"
 		}},
-		{"secret", "failed", func(h *Handler, _ *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+		{"secret", "failed", func(h *Handler, _ *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
 			h.Secret = func(context.Context) ([]byte, error) { return nil, errors.New("secret-error-content") }
 		}},
-		{"action", "ignored", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) { *r = signedRequest("edited") }},
-		{"event", "ignored", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+		{"action", "ignored", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) { *r = signedRequest("edited") }},
+		{"event", "ignored", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
 			r.Headers["x-github-event"] = "push"
 		}},
-		{"ping", "ping", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+		{"ping", "ping", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
 			r.Headers["x-github-event"] = "ping"
 		}},
-		{"unsafe delivery ID", "ping", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeStarter) {
+		{"unsafe delivery ID", "ping", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
 			r.Headers["x-github-event"] = "ping"
 			r.Headers["x-github-delivery"] = "PRIVATE delivery identity"
 		}},
-		{"installation", "rejected", func(h *Handler, _ *events.LambdaFunctionURLRequest, _ *fakeStarter) { h.InstallationID = 999 }},
-		{"start", "failed", func(_ *Handler, _ *events.LambdaFunctionURLRequest, s *fakeStarter) {
+		{"installation", "rejected", func(h *Handler, _ *events.LambdaFunctionURLRequest, _ *fakeLifecycle) { h.InstallationID = 999 }},
+		{"durable acceptance", "failed", func(_ *Handler, _ *events.LambdaFunctionURLRequest, s *fakeLifecycle) {
 			s.err = errors.New("secret-error-content")
-		}},
-		{"redelivery", "already_accepted", func(_ *Handler, _ *events.LambdaFunctionURLRequest, s *fakeStarter) {
-			s.err = &types.ExecutionAlreadyExists{}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			starter := &fakeStarter{}
+			starter := &fakeLifecycle{}
 			h := testHandler(starter)
 			h.Logger = logctx.New(&logs, "webhook")
 			r := signedRequest("opened")
@@ -114,9 +103,7 @@ func TestEveryWebhookExitRecordsOneCorrelatedDecision(t *testing.T) {
 					t.Fatal("log leaked request or secret")
 				}
 			}
-			if tc.decision == "accepted" && (decision["run_id"] == nil || decision["execution_name"] == nil) {
-				t.Fatal("accepted delivery cannot be correlated")
-			}
+
 		})
 	}
 }
@@ -131,7 +118,7 @@ func TestWebhookIdentityRejectionsHaveDistinctStableCodes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			h := testHandler(&fakeStarter{})
+			h := testHandler(&fakeLifecycle{})
 			h.Logger = logctx.New(&logs, "webhook")
 			r := signedRequest("opened")
 			tc.mutate(&h, &r)
@@ -148,11 +135,8 @@ func TestWebhookIdentityRejectionsHaveDistinctStableCodes(t *testing.T) {
 
 func TestAcceptedWebhookLogsSelectedPhasesAndDecision(t *testing.T) {
 	var logs bytes.Buffer
-	h := testHandler(&fakeStarter{})
+	h := testHandler(&fakeLifecycle{})
 	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-	h.Settings = settingsStore{doc: reviewsettings.Empty()}
-	h.Store = &recordingStore{objects: map[string][]byte{}}
-	h.Deployment = testDeployment
 	out, err := h.Handle(context.Background(), signedRequest("opened"))
 	if err != nil || out.StatusCode != 202 {
 		t.Fatalf("response=%+v err=%v", out, err)
@@ -174,19 +158,19 @@ func TestAcceptedWebhookLogsSelectedPhasesAndDecision(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"load_webhook_secret", "store_execution_input", "start_workflow"} {
+	for _, name := range []string{"load_webhook_secret"} {
 		if starts[name] != 1 {
 			t.Fatalf("missing %s phase: %v", name, starts)
 		}
 	}
-	if len(completions) != 0 || len(starts) != 3 || !strings.Contains(logs.String(), `"msg":"webhook_decision"`) {
+	if len(completions) != 0 || len(starts) != 1 || !strings.Contains(logs.String(), `"msg":"webhook_decision"`) {
 		t.Fatalf("unexpected healthy webhook log: %s", &logs)
 	}
 }
 
 func TestWebhookLogsOperationBeforeDependencyReturns(t *testing.T) {
 	var logs bytes.Buffer
-	h := testHandler(&fakeStarter{})
+	h := testHandler(&fakeLifecycle{})
 	h.Logger = logctx.New(&logs, "webhook")
 	h.Secret = func(context.Context) ([]byte, error) {
 		// Observe while the dependency is running, before any terminal log exists.
@@ -217,170 +201,6 @@ func TestWebhookLogsOperationBeforeDependencyReturns(t *testing.T) {
 	}
 }
 
-// Storage outages must ask for a redelivery; inputs MAR rejected must not,
-// and both must name the specific failed check in the structured logs.
-func TestInputFailuresNameTheCauseAndDistinguishStorageFromRejection(t *testing.T) {
-	id := sha256.Sum256([]byte("delivery-1"))
-	runID := hex.EncodeToString(id[:])[:16]
-	storedKey, err := artifacts.RunKey(runID, cloudstage.StoredInputPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	denied := func(operation string) error {
-		return artifacts.ServiceFailure(context.Background(), "S3", operation, storedKey, &smithy.GenericAPIError{Code: "AccessDenied", Message: "raw-service-text"})
-	}
-	for _, tc := range []struct {
-		name, operation, detail, body string
-		status                        int
-		mutate                        func(*Handler, *recordingStore)
-	}{
-		{"reuse storage denied", "reuse_execution_input", "existing execution input could not be checked", "stored review input unavailable; redeliver from GitHub after resolving storage access", 503, func(_ *Handler, s *recordingStore) {
-			s.existsErr = denied("ListObjectsV2")
-		}},
-		{"reuse origin mismatch", "reuse_execution_input", "existing execution input does not match this delivery", "stored review input rejected; see the webhook decision detail", 500, func(_ *Handler, s *recordingStore) {
-			body, err := json.Marshal(hosted.ExecutionInput{Automatic: true, RunID: runID, Repository: "another/repo", PullNumber: 79, Bucket: "mar-dev-bucket"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.objects[storedKey] = body
-		}},
-		{"store storage denied", "store_execution_input", "execution input could not be stored", "review input could not be stored; redeliver from GitHub after resolving storage access", 503, func(_ *Handler, s *recordingStore) {
-			s.putErrFor = map[string]error{storedKey: denied("PutObject")}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var logs bytes.Buffer
-			starter := &fakeStarter{}
-			h := testHandler(starter)
-			h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-			store := &recordingStore{objects: map[string][]byte{}}
-			h.Store = store
-			h.Deployment = testDeployment
-			tc.mutate(&h, store)
-			out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-			if err != nil || out.StatusCode != tc.status || out.Body != tc.body || len(starter.calls) != 0 {
-				t.Fatalf("response=%+v starts=%d err=%v", out, len(starter.calls), err)
-			}
-			var completion, decision map[string]any
-			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-				var record map[string]any
-				if err := json.Unmarshal([]byte(line), &record); err != nil {
-					t.Fatal(err)
-				}
-				if record["msg"] == "webhook_operation_completed" && record["operation"] == tc.operation {
-					completion = record
-				}
-				if record["msg"] == "webhook_decision" {
-					decision = record
-				}
-			}
-			if completion != nil {
-				t.Fatalf("operation completion = %v", completion)
-			}
-			if decision == nil || decision["level"] != "ERROR" || decision["decision"] != "failed" || decision["operation"] != tc.operation || decision["detail"] != tc.detail || decision["reason"] != tc.body {
-				t.Fatalf("decision = %v", decision)
-			}
-			if _, storage := decision["service_failure"]; storage != (tc.status == 503) {
-				t.Fatalf("service_failure presence wrong: %v", decision)
-			}
-			if strings.Contains(logs.String(), "raw-service-text") {
-				t.Fatalf("log copied service text: %s", logs.String())
-			}
-		})
-	}
-}
-
-// Settings enabling more reviewers than the limit are the owner's invalid
-// configuration: the delivery is refused with an actionable 422 before any
-// deployment snapshot or input is stored and no workflow starts, and the
-// decision is an ERROR naming a distinct code and the MAR-authored detail.
-// A delivery input stored before the limit existed is refused the same way.
-func TestRosterOverTheLimitIsRefusedBeforeAnyWork(t *testing.T) {
-	overLimit := func() reviewsettings.Document {
-		d := reviewsettings.Empty()
-		d.Defaults.Instances = []reviewsettings.Instance{}
-		for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
-			d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("grok-%02d", i), Label: "Grok", Provider: "grok", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}})
-		}
-		return d
-	}
-	id := sha256.Sum256([]byte("delivery-1"))
-	runID := hex.EncodeToString(id[:])[:16]
-	storedKey, err := artifacts.RunKey(runID, cloudstage.StoredInputPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const detail = "11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; disable or remove reviewers in review settings"
-	// Refused settings are resolved again on a redelivery; a stored input is
-	// immutable and keyed by the delivery, so only a new delivery can succeed.
-	for _, tc := range []struct {
-		name, operation, body string
-		mutate                func(*Handler, *recordingStore)
-	}{
-		{"stored settings", "resolve_settings", "review settings enable more than 10 reviewers for this repository; disable or remove reviewers in review settings, then redeliver from GitHub", func(h *Handler, _ *recordingStore) {
-			h.Settings = settingsStore{doc: overLimit()}
-		}},
-		{"stored delivery input", "reuse_execution_input", "this delivery's stored review input enables more than 10 reviewers and is refused on every redelivery; disable or remove reviewers in review settings, then trigger a new delivery by pushing a commit or reopening the pull request", func(h *Handler, s *recordingStore) {
-			snapshot, err := overLimit().Resolve(42)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := json.Marshal(hosted.ExecutionInput{Automatic: true, RunID: runID, Repository: "acme/widget", PullNumber: 79, Bucket: "mar-dev-bucket", Settings: &snapshot})
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.objects[storedKey] = raw
-			h.Settings = settingsStore{doc: reviewsettings.Empty()}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var logs bytes.Buffer
-			starter := &fakeStarter{}
-			h := testHandler(starter)
-			h.Logger = logctx.New(&logs, "webhook")
-			store := &recordingStore{objects: map[string][]byte{}}
-			h.Store = store
-			h.Deployment = testDeployment
-			tc.mutate(&h, store)
-			out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-			if err != nil || out.StatusCode != 422 || out.Body != tc.body || len(starter.calls) != 0 || store.puts != 0 {
-				t.Fatalf("response=%+v starts=%d puts=%d err=%v", out, len(starter.calls), store.puts, err)
-			}
-			decision := lastRecord(t, &logs, "webhook_decision")
-			if decision["level"] != "ERROR" || decision["decision"] != "rejected" || decision["response_status"] != float64(422) || decision["reason"] != tc.body ||
-				decision["code"] != "too_many_reviewers" || decision["operation"] != tc.operation || decision["detail"] != detail ||
-				decision["max_enabled_reviewers"] != float64(reviewsettings.MaxEnabledReviewers) || decision["run_id"] != runID {
-				t.Fatalf("decision = %v", decision)
-			}
-			if tc.operation == "resolve_settings" && decision["enabled_reviewers"] != float64(reviewsettings.MaxEnabledReviewers+1) {
-				t.Fatalf("decision lacks the enabled count: %v", decision)
-			}
-		})
-	}
-}
-
-func TestInvalidSettingsDecisionNamesTheRejectedField(t *testing.T) {
-	var logs bytes.Buffer
-	h := testHandler(&fakeStarter{})
-	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-	d := reviewsettings.Empty()
-	d.Defaults.Normalize.Model = ""
-	h.Settings = settingsStore{doc: d}
-	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-	if err != nil || out.StatusCode != 503 {
-		t.Fatalf("response=%+v err=%v", out, err)
-	}
-	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
-	var decision map[string]any
-	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &decision); err != nil {
-		t.Fatal(err)
-	}
-	if decision["msg"] != "webhook_decision" || decision["operation"] != "resolve_settings" || decision["detail"] != "normalization: model must be a provider model ID (1–128 characters, no spaces)" {
-		t.Fatalf("decision = %v", decision)
-	}
-}
-
-// logRecords decodes every JSON record in logs.
 func logRecords(t *testing.T, logs *bytes.Buffer) []map[string]any {
 	t.Helper()
 	var records []map[string]any
@@ -419,47 +239,6 @@ func productionLogs(t *testing.T) *bytes.Buffer {
 	return &logs
 }
 
-type failingDynamo struct{ err error }
-
-func (f failingDynamo) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
-	return nil, f.err
-}
-
-func (f failingDynamo) PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
-	return nil, f.err
-}
-
-// A service_failure logged by shared storage code must join to the delivery
-// and run that caused it, not only the final webhook_decision.
-func TestServiceFailureRecordsCarryDeliveryCorrelation(t *testing.T) {
-	logs := productionLogs(t)
-	h := testHandler(&fakeStarter{})
-	h.Settings = reviewsettings.DynamoStore{API: failingDynamo{err: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "raw-service-text"}}, Table: "mar-auth"}
-	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "invocation-9"})
-	request := signedRequest("synchronize")
-	request.RequestContext.RequestID = "url-request-1"
-	out, err := invokeDelivery(t, ctx, h, request)
-	if err != nil || out.StatusCode != 503 {
-		t.Fatalf("response=%+v err=%v", out, err)
-	}
-	id := sha256.Sum256([]byte("delivery-1"))
-	runID := hex.EncodeToString(id[:])[:16]
-	record := lastRecord(t, logs, "service_failure")
-	want := map[string]any{"level": "ERROR", "aws_service": "DynamoDB", "aws_operation": "GetItem", "error_code": "ThrottlingException",
-		"http_request_id": "url-request-1", "lambda_request_id": "invocation-9", "delivery_id": "delivery-1", "run_id": runID, "execution_name": fmt.Sprintf("github-%x", id[:])}
-	for key, value := range want {
-		if record[key] != value {
-			t.Fatalf("service_failure %s = %v, want %v: %v", key, record[key], value, record)
-		}
-	}
-	if record["delivery_sha256"] == nil {
-		t.Fatalf("service_failure lacks delivery digest: %v", record)
-	}
-	if strings.Contains(logs.String(), "raw-service-text") {
-		t.Fatal("log copied service text")
-	}
-}
-
 func signedBody(body, signature string) events.LambdaFunctionURLRequest {
 	return events.LambdaFunctionURLRequest{Body: body, Headers: map[string]string{
 		"x-github-event": "pull_request", "x-github-delivery": "delivery-1", "x-hub-signature-256": signature,
@@ -494,7 +273,7 @@ func TestRejectionDecisionsNameTheFailedCheck(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			h := testHandler(&fakeStarter{})
+			h := testHandler(&fakeLifecycle{})
 			h.Logger = logctx.New(&logs, "webhook")
 			out, err := h.Handle(context.Background(), tc.request)
 			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason {
@@ -508,110 +287,6 @@ func TestRejectionDecisionsNameTheFailedCheck(t *testing.T) {
 				t.Fatalf("pull_request_state = %v, want %q", state, tc.state)
 			}
 		})
-	}
-}
-
-func TestMisconfigurationDecisionNamesTheSetting(t *testing.T) {
-	for _, tc := range []struct {
-		name, detail string
-		mutate       func(*Handler)
-	}{
-		{"state machine", "state machine ARN is not configured", func(h *Handler) { h.Machine = "" }},
-		{"bucket", "artifact bucket name is invalid", func(h *Handler) { h.Bucket = "Bad_Bucket" }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var logs bytes.Buffer
-			starter := &fakeStarter{}
-			h := testHandler(starter)
-			h.Logger = logctx.New(&logs, "webhook")
-			tc.mutate(&h)
-			out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-			if err != nil || out.StatusCode != 503 || len(starter.calls) != 0 {
-				t.Fatalf("response=%+v starts=%d err=%v", out, len(starter.calls), err)
-			}
-			decision := lastRecord(t, &logs, "webhook_decision")
-			if decision["level"] != "ERROR" || decision["operation"] != "validate_configuration" || decision["detail"] != tc.detail {
-				t.Fatalf("decision = %v", decision)
-			}
-		})
-	}
-}
-
-// Instance settings whose repository override passes the generic selection
-// check but not the provider check are rejected when the input is created.
-func TestInvalidStoredReviewerSelectionIsRefusedBeforeInputCreation(t *testing.T) {
-	var logs bytes.Buffer
-	starter := &fakeStarter{}
-	h := testHandler(starter)
-	h.Logger = logctx.New(&logs, "webhook")
-	d := reviewsettings.Empty()
-
-	d.Defaults.Instances = []reviewsettings.Instance{{ID: "claude", Label: "Claude", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "claude-opus", Reasoning: "high"}}}}
-	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "claude-opus", Reasoning: "minimal"}}})}
-	h.Settings = settingsStore{doc: d}
-	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-	if err != nil || out.StatusCode != 503 || len(starter.calls) != 0 {
-		t.Fatalf("response=%+v starts=%d err=%v", out, len(starter.calls), err)
-	}
-	decision := lastRecord(t, &logs, "webhook_decision")
-	if decision["level"] != "ERROR" || decision["operation"] != "resolve_settings" || decision["detail"] != "reviewer claude: Claude review reasoning must be low, medium, high, xhigh, or max" {
-		t.Fatalf("decision = %v", decision)
-	}
-}
-
-func TestDecisionCountsEnabledReviewerInstances(t *testing.T) {
-	var logs bytes.Buffer
-	starter := &fakeStarter{}
-	h := testHandler(starter)
-	h.Logger = logctx.New(&logs, "webhook")
-	h.Store = &recordingStore{objects: map[string][]byte{}}
-	h.Deployment = testDeployment
-	d := reviewsettings.Empty()
-	d.Defaults.Instances = []reviewsettings.Instance{}
-	for _, id := range []string{"grok-a", "grok-b"} {
-		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: id, Label: id, Provider: "grok", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}})
-	}
-	d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: "claude-off", Label: "off", Provider: "claude", Reviewer: reviewsettings.Reviewer{Selection: reviewsettings.Selection{Model: "claude-opus", Reasoning: "high"}}})
-	h.Settings = settingsStore{doc: d}
-	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-	if err != nil || out.StatusCode != 202 || len(starter.calls) != 1 {
-		t.Fatalf("response=%+v starts=%d err=%v", out, len(starter.calls), err)
-	}
-	decision := lastRecord(t, &logs, "webhook_decision")
-	if decision["enabled_reviewers"] != float64(2) || decision["enabled_providers"] != float64(1) {
-		t.Fatalf("decision = %v", decision)
-	}
-}
-
-// A service error code is copied only when it passes the service token screen.
-func TestUnscreenedServiceErrorCodeIsNotLogged(t *testing.T) {
-	var logs bytes.Buffer
-	starter := &fakeStarter{err: &smithy.GenericAPIError{Code: "bad code\n<x>", Message: "raw-service-text"}}
-	h := testHandler(starter)
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	old := slog.Default()
-	logctx.Start(&logs, "webhook")
-	t.Cleanup(func() { slog.SetDefault(old) })
-	h.Logger = slog.Default()
-	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-	if err != nil || out.StatusCode != 503 {
-		t.Fatalf("response=%+v err=%v", out, err)
-	}
-	completion := lastRecord(t, &logs, "webhook_operation_completed")
-	decision := lastRecord(t, &logs, "webhook_decision")
-	if completion["operation"] != "start_workflow" || completion["error_code"] != "unavailable" || decision["error_code"] != "unavailable" {
-		t.Fatalf("completion=%v decision=%v", completion, decision)
-	}
-	if strings.Contains(logs.String(), "bad code") || strings.Contains(logs.String(), "raw-service-text") {
-		t.Fatalf("log copied unscreened service text: %s", logs.String())
-	}
-	starter.err = &smithy.GenericAPIError{Code: "ServiceQuotaExceededException"}
-	logs.Reset()
-	if _, err := h.Handle(context.Background(), signedRequest("synchronize")); err != nil {
-		t.Fatal(err)
-	}
-	if decision := lastRecord(t, &logs, "webhook_decision"); decision["error_code"] != "ServiceQuotaExceededException" {
-		t.Fatalf("screened code dropped: %v", decision)
 	}
 }
 
@@ -650,17 +325,15 @@ func TestPreviouslyUnexecutedDeliveryExits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := productionLogs(t)
-			starter := &fakeStarter{}
+			starter := &fakeLifecycle{}
 			h := testHandler(starter)
-			store := &recordingStore{objects: map[string][]byte{}}
-			h.Store, h.Deployment = store, testDeployment
 			resumes := 0
 			h.Resume = func(context.Context, reviewstatus.CheckActionRequest) error { resumes++; return nil }
 			r := signedRequest("opened")
 			tc.mutate(&h, &r)
 			out, err := h.Handle(context.Background(), r)
-			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason || len(starter.calls) != 0 || store.puts != 0 || len(store.objects) != 0 || resumes != 0 {
-				t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d resumes=%d", out, err, len(starter.calls), store.puts, len(store.objects), resumes)
+			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason || starter.writes != 0 || resumes != 0 {
+				t.Fatalf("response=%+v err=%v intent_writes=%d resumes=%d", out, err, starter.writes, resumes)
 			}
 			decision := lastRecord(t, logs, "webhook_decision")
 			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision[tc.key] != tc.value {
@@ -683,17 +356,15 @@ func TestDecisionServiceIdentityIsScreened(t *testing.T) {
 	for _, id := range []string{"request-1", "unsafe request\n"} {
 		t.Run(id, func(t *testing.T) {
 			logs := productionLogs(t)
-			starter := &fakeStarter{}
+			starter := &fakeLifecycle{}
 			h := testHandler(starter)
-			store := &recordingStore{objects: map[string][]byte{}}
-			h.Store, h.Deployment = store, testDeployment
 			h.Secret = func(context.Context) ([]byte, error) {
 				return nil, fmt.Errorf("secret loading: %w", webhookServiceError{requestID: id})
 			}
 			out, err := h.Handle(context.Background(), signedRequest("opened"))
 			reason := "webhook authentication unavailable; redeliver from GitHub after resolving configuration"
-			if err != nil || out.StatusCode != 503 || out.Body != reason || len(starter.calls) != 0 || store.puts != 0 || len(store.objects) != 0 {
-				t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d", out, err, len(starter.calls), store.puts, len(store.objects))
+			if err != nil || out.StatusCode != 503 || out.Body != reason || starter.writes != 0 {
+				t.Fatalf("response=%+v err=%v intent_writes=%d", out, err, starter.writes)
 			}
 			decision := lastRecord(t, logs, "webhook_decision")
 			if decision["decision"] != "failed" || decision["reason"] != reason || decision["service_http_status"] != float64(429) || decision["response_status"] != float64(out.StatusCode) {
@@ -723,14 +394,12 @@ func TestDecisionLogsOnlyValidEventSHAs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := productionLogs(t)
-			starter := &fakeStarter{}
+			starter := &fakeLifecycle{}
 			h := testHandler(starter)
-			store := &recordingStore{objects: map[string][]byte{}}
-			h.Store, h.Deployment = store, testDeployment
 			body := fmt.Sprintf(`{"action":"edited","number":79,"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"pull_request":{"state":"open","head":{"sha":%q},"base":{"sha":%q}}}`, tc.head, tc.base)
 			out, err := h.Handle(context.Background(), signedBody(body, signature(body)))
-			if err != nil || out.StatusCode != 200 || out.Body != "action ignored" || len(starter.calls) != 0 || store.puts != 0 || len(store.objects) != 0 {
-				t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d", out, err, len(starter.calls), store.puts, len(store.objects))
+			if err != nil || out.StatusCode != 200 || out.Body != "action ignored" || starter.writes != 0 {
+				t.Fatalf("response=%+v err=%v intent_writes=%d", out, err, starter.writes)
 			}
 			decision := lastRecord(t, logs, "webhook_decision")
 			if decision["decision"] != "ignored" || decision["reason"] != "action ignored" {
@@ -749,63 +418,58 @@ func TestDecisionLogsOnlyValidEventSHAs(t *testing.T) {
 	}
 }
 
-type arnStarter struct {
-	*fakeStarter
-	arn string
+func TestReviewDeliveryLogBudget(t *testing.T) {
+	logs := logbudgettest.Capture(t, "webhook")
+	starter := &fakeLifecycle{}
+	h := testHandler(starter)
+	h.Logger = slog.Default()
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
+	deliver := func(unit logbudget.Unit, action, decision string, status, starts int) {
+		t.Helper()
+		logs.Reset()
+		req := signedRequest(action)
+		req.Headers["x-github-delivery"] = "f1e0c42b-d116-11e7-9047-86d1d5f2a408"
+		req.RequestContext.RequestID = logbudget.RequestID
+		out, err := invokeDelivery(t, ctx, h, req)
+		if err != nil || out.StatusCode != status || starter.writes != starts {
+			t.Fatalf("%s: response=%+v err=%v starts=%d", unit, out, err, starter.writes)
+		}
+		if got := lastRecord(t, logs, "webhook_decision"); got["decision"] != decision {
+			t.Fatalf("%s: decision = %v", unit, got)
+		}
+		logbudgettest.Check(t, unit, logs.Bytes())
+	}
+	deliver(logbudget.WebhookAccepted, "opened", "accepted", 202, 1)
+	deliver(logbudget.WebhookIgnored, "edited", "ignored", 200, 1)
+	deliver(logbudget.WebhookAccepted, "opened", "accepted", 202, 1)
 }
 
-func (s arnStarter) StartExecution(ctx context.Context, in *sfn.StartExecutionInput, opts ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
-	out, err := s.fakeStarter.StartExecution(ctx, in, opts...)
-	out.ExecutionArn = &s.arn
-	return out, err
-}
-
-func TestDecisionLogsExecutionARNIncludingRedelivery(t *testing.T) {
-	for _, tc := range []struct {
-		name, decision, reason string
-		status                 int
-		err                    error
-	}{
-		{"accepted", "accepted", "review trigger accepted", 202, nil},
-		{"already accepted", "already_accepted", "delivery already accepted", 200, &types.ExecutionAlreadyExists{}},
-		{"failed", "failed", "workflow could not be started; redeliver from GitHub", 503, errors.New("start failed")},
+func TestFailedIntentWriteLogsCorrelatedRejection(t *testing.T) {
+	for _, tc := range []struct{ name, code, want string }{
+		{"known code", "ThrottlingException", "ThrottlingException"},
+		{"unscreened code", "bad code\n<x>", "unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := productionLogs(t)
-			starter := &fakeStarter{err: tc.err}
-			h := testHandler(starter)
-			h.SFN = arnStarter{fakeStarter: starter, arn: "arn:execution"}
-			out, err := h.Handle(context.Background(), signedRequest("opened"))
-			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason || len(starter.calls) != 1 {
-				t.Fatalf("response=%+v err=%v starts=%d", out, err, len(starter.calls))
+			const message = "private service text"
+			db := &fakeLifecycle{writeErr: &smithy.GenericAPIError{Code: tc.code, Message: message}}
+			h := testHandler(db)
+			h.KickReplay = func(context.Context) error {
+				t.Fatal("failed acceptance woke replay")
+				return nil
+			}
+			out, err := h.Handle(t.Context(), signedRequest("opened"))
+			if err != nil || out.StatusCode != 503 {
+				t.Fatalf("response=%+v err=%v", out, err)
 			}
 			decision := lastRecord(t, logs, "webhook_decision")
-			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision["execution_arn"] != "arn:execution" {
-				t.Fatalf("decision = %v", decision)
-			}
-			if strings.Contains(logs.String(), `"msg":"webhook_operation_completed"`) {
-				t.Fatalf("default stream repeated the decision: %s", logs)
+			if decision["decision"] != "failed" || decision["operation"] != "save_waiting_request" ||
+				decision["delivery_id"] != "delivery-1" || decision["error_code"] != tc.want ||
+				strings.Contains(logs.String(), message) || tc.want == "unavailable" &&
+				(strings.Contains(logs.String(), "bad code") || strings.Contains(logs.String(), "<x>")) {
+				t.Fatalf("unsafe or incomplete decision: %s", logs)
 			}
 		})
-	}
-}
-
-func TestStoreRejectionIsNotAcknowledged(t *testing.T) {
-	logs := productionLogs(t)
-	starter := &fakeStarter{}
-	h := testHandler(starter)
-	id := sha256.Sum256([]byte("delivery-1"))
-	key := "runs/" + hex.EncodeToString(id[:])[:16] + "/" + cloudstage.StoredInputPath
-	store := &recordingStore{objects: map[string][]byte{}, putErrFor: map[string]error{key: failure.New("input rejected")}}
-	h.Store, h.Deployment = store, testDeployment
-	out, err := h.Handle(context.Background(), signedRequest("opened"))
-	reason := "review input rejected; see the webhook decision detail"
-	if err != nil || out.StatusCode != 500 || out.Body != reason || len(starter.calls) != 0 || store.puts != 2 || len(store.objects) != 1 || store.objects[key] != nil {
-		t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d", out, err, len(starter.calls), store.puts, len(store.objects))
-	}
-	decision := lastRecord(t, logs, "webhook_decision")
-	if decision["decision"] != "failed" || decision["reason"] != reason || decision["operation"] != "store_execution_input" || decision["error_code"] != "unavailable" || decision["detail"] != "execution input could not be stored" {
-		t.Fatalf("decision = %v", decision)
 	}
 }
 
@@ -818,41 +482,4 @@ func invokeDelivery(t *testing.T, ctx context.Context, h Handler, request events
 	}
 	err = json.Unmarshal(raw, &out)
 	return out, err
-}
-
-func TestReviewDeliveryLogBudget(t *testing.T) {
-	logs := logbudgettest.Capture(t, "webhook")
-	starter := &fakeStarter{}
-	h := testHandler(starter)
-	h.SFN = arnStarter{fakeStarter: starter, arn: "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-j2EExb6HMc0p:abcdefghijklmnop"}
-	h.Logger = slog.Default()
-	h.Settings = settingsStore{doc: reviewsettings.Empty()}
-	store := &recordingStore{objects: map[string][]byte{}}
-	h.Store, h.Deployment = store, testDeployment
-	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
-	deliver := func(unit logbudget.Unit, action, decision string, status, starts int) {
-		t.Helper()
-		logs.Reset()
-		req := signedRequest(action)
-		req.Headers["x-github-delivery"] = "f1e0c42b-d116-11e7-9047-86d1d5f2a408"
-		req.RequestContext.RequestID = logbudget.RequestID
-		out, err := invokeDelivery(t, ctx, h, req)
-		if err != nil || out.StatusCode != status || len(starter.calls) != starts {
-			t.Fatalf("%s: response=%+v err=%v starts=%d", unit, out, err, len(starter.calls))
-		}
-		if got := lastRecord(t, logs, "webhook_decision"); got["decision"] != decision {
-			t.Fatalf("%s: decision = %v", unit, got)
-		}
-		logbudgettest.Check(t, unit, logs.Bytes())
-	}
-	deliver(logbudget.WebhookAccepted, "opened", "accepted", 202, 1)
-	if len(store.objects) != 2 {
-		t.Fatalf("accepted request retained %d objects", len(store.objects))
-	}
-	deliver(logbudget.WebhookIgnored, "edited", "ignored", 200, 1)
-	starter.err = &types.ExecutionAlreadyExists{}
-	deliver(logbudget.WebhookReplay, "opened", "already_accepted", 200, 2)
-	if *starter.calls[0].Name != *starter.calls[1].Name || *starter.calls[0].Input != *starter.calls[1].Input {
-		t.Fatal("redelivery changed the original execution")
-	}
 }

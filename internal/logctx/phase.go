@@ -69,13 +69,8 @@ func ReviewExecution(ctx context.Context, arn string) context.Context {
 			return With(ctx, RunID, parts[1], Generation, gen)
 		}
 	}
-	if hash, ok := strings.CutPrefix(name, "github-"); ok && legacyDeliveryHash.MatchString(hash) {
-		return With(ctx, RunID, hash[:16], Generation, int64(0))
-	}
 	return ctx
 }
-
-var legacyDeliveryHash = regexp.MustCompile("^[0-9a-f]{64}$")
 
 // IsReviewWorkflow recognizes the installed review workflow families when
 // a shared observer receives events from review and from non-review tasks.
@@ -100,13 +95,13 @@ func lambdaIdentity(ctx context.Context, raw []byte) context.Context {
 	}
 	type identity struct {
 		branch
-		Normalization   branch          `json:"extraction"`
-		ProviderBranch  branch          `json:"provider_branch"`
-		LaunchAttempt   json.RawMessage `json:"launch_attempt"`
-		LegacyExecution string          `json:"execution"`
-		Operation       string          `json:"operation"`
-		Step            string          `json:"step"`
-		RawPath         string          `json:"rawPath"`
+		Normalization    branch          `json:"extraction"`
+		ProviderBranch   branch          `json:"provider_branch"`
+		LaunchAttempt    json.RawMessage `json:"launch_attempt"`
+		RequestExecution string          `json:"execution"`
+		Operation        string          `json:"operation"`
+		Step             string          `json:"step"`
+		RawPath          string          `json:"rawPath"`
 
 		ConsolidationAttempt string          `json:"normalization_attempt_id"`
 		Execution            string          `json:"execution_arn"`
@@ -160,7 +155,7 @@ func lambdaIdentity(ctx context.Context, raw []byte) context.Context {
 	}
 	execution := ExecutionARN(in.Execution)
 	if execution == "" {
-		execution = ExecutionARN(in.LegacyExecution)
+		execution = ExecutionARN(in.RequestExecution)
 	}
 	if execution == "" {
 		execution = ExecutionARN(in.Detail.Execution)

@@ -5,16 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -85,7 +82,7 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 		if id.generation < 1 || name != "resume-"+req.RunID+"-"+strconv.FormatInt(id.generation, 10) {
 			return id, refused("validate_execution_input", "Resume generation does not match the execution name")
 		}
-	} else if name != req.RunID && !legacyExecutionName(name, req.RunID) {
+	} else if name != req.RunID {
 		return id, refused("validate_execution_input", "run does not match the execution name")
 	}
 	history, err := r.getHistory(reads, e, req.Providers)
@@ -140,9 +137,6 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 			first.StoppedAt == nil || first.StoppedAt.UnixMilli() != e.StopMillis {
 			return false
 		}
-		if len(record.Description) != 0 && len(first.Description) == 0 {
-			slog.WarnContext(ctx, "review_description_absent_from_committed_end", "run_id", id.run, "key", key)
-		}
 		return true
 	})
 	if saved != (outcome{}) {
@@ -152,13 +146,6 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 		return id, refused("validate_review_description", "Prepare result contains an invalid review description")
 	}
 	return id, outcome{}
-}
-
-// Older webhooks name the execution github-<delivery hash> and use its
-// first 16 hex digits as the run ID.
-func legacyExecutionName(name, run string) bool {
-	hash, ok := strings.CutPrefix(name, "github-")
-	return ok && len(hash) == 64 && strings.HasPrefix(hash, run) && artifacts.ValidSHA256(hash)
 }
 
 // describe confirms the execution exists and supplies the facts a redrive

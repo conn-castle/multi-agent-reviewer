@@ -42,8 +42,8 @@ func TestLoadRunRejectsInvalidPrepareResults(t *testing.T) {
 		name, message string
 		change        func(*prepareResult)
 		body          func(*testing.T, []byte) []byte
-		conflict      bool
-		cause         error
+
+		cause error
 	}{
 		{name: "corrupt gzip", message: "gzip could not be verified", body: func(t *testing.T, valid []byte) []byte {
 			valid[len(valid)-8] ^= 1
@@ -65,17 +65,16 @@ func TestLoadRunRejectsInvalidPrepareResults(t *testing.T) {
 		{name: "large decoded result", message: "decoded Prepare result exceeds size limit", body: func(t *testing.T, _ []byte) []byte {
 			return compress(t, make([]byte, maxPrepareResultJSON+1))
 		}, cause: artifacts.ErrSizeLimit},
-		{name: "both markers", message: "both Prepare result and legacy run manifest", conflict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newMemStore()
 			seedRun(t, store, nativeFixture{"codex", codexReview})
-			manifestKey := store.key(LegacyManifestPath)
-			result := prepareResult{Schema: prepareResultSchema, Manifest: store.objects[manifestKey],
-				Diff: store.objects[store.key("diff.patch")], Measurements: telemetry.TaskMeasurements{Events: []telemetry.Event{}}}
-			if !tc.conflict {
-				delete(store.objects, manifestKey)
+			loaded, err := LoadRunManifest(t.Context(), store, testBucket, testRun)
+			if err != nil {
+				t.Fatal(err)
 			}
+			result := prepareResult{Schema: prepareResultSchema, Manifest: loaded.Raw,
+				Diff: []byte(testDiff), Measurements: telemetry.TaskMeasurements{Events: []telemetry.Event{}}}
 			if tc.change != nil {
 				tc.change(&result)
 			}
@@ -103,8 +102,8 @@ func TestStreamingPrepareResultEnforcesCompressedLimit(t *testing.T) {
 	store := newMemStore()
 	seedRun(t, store, nativeFixture{"codex", codexReview})
 	body, err := json.Marshal(prepareResult{
-		Schema: prepareResultSchema, Manifest: store.objects[store.key(LegacyManifestPath)],
-		Diff: store.objects[store.key("diff.patch")], Measurements: telemetry.TaskMeasurements{Events: []telemetry.Event{}},
+		Schema: prepareResultSchema, Manifest: fixtureManifest(t, store),
+		Diff: []byte(testDiff), Measurements: telemetry.TaskMeasurements{Events: []telemetry.Event{}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +142,7 @@ func TestStreamingPrepareResultEnforcesCompressedLimit(t *testing.T) {
 func TestManifestOnlyReadClassifiesDecodeAndTransportErrors(t *testing.T) {
 	store := newMemStore()
 	seedRun(t, store, nativeFixture{"codex", codexReview})
-	raw := store.objects[store.key(LegacyManifestPath)]
+	raw := fixtureManifest(t, store)
 	const field = `{"schema_version":"prepare-result.v1","run_manifest"`
 	limit := base64.StdEncoding.EncodedLen(artifacts.MaxManifestBytes) + 256
 	bundle := func(manifest []byte) string {
@@ -285,7 +284,7 @@ func TestManifestOnlyReadClassifiesOpenFailures(t *testing.T) {
 func TestLoadRunManifestClosesNearLimitResultWithoutReadingDiff(t *testing.T) {
 	store := newMemStore()
 	seedRun(t, store, nativeFixture{"codex", codexReview})
-	seed, err := DecodeRunManifest(store.objects[store.key(LegacyManifestPath)], testRun)
+	seed, err := DecodeRunManifest(fixtureManifest(t, store), testRun)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +293,7 @@ func TestLoadRunManifestClosesNearLimitResultWithoutReadingDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 	work := t.TempDir()
-	contents := map[string][]byte{"checkout.tar.gz": store.objects[store.key("checkout.tar.gz")], "diff.patch": diff}
+	contents := map[string][]byte{"checkout.tar.gz": []byte("checkout"), "diff.patch": diff}
 	for i, pin := range seed.Manifest.Artifacts {
 		body := contents[pin.Path]
 		if err := os.WriteFile(filepath.Join(work, pin.Path), body, 0600); err != nil {
@@ -309,6 +308,7 @@ func TestLoadRunManifestClosesNearLimitResultWithoutReadingDiff(t *testing.T) {
 	}
 	size, hash := artifacts.HashBytes(raw)
 	result := prepare.Result{Manifest: seed.Manifest, ManifestBytes: raw, ManifestSize: size, ManifestSHA256: hash}
+	delete(store.objects, store.key(artifacts.PrepareResultPath))
 	if err := UploadRun(t.Context(), store, "mar-dev-bucket", result, work); err != nil {
 		t.Fatal(err)
 	}
@@ -382,4 +382,13 @@ func (c *prepareResultClient) GetObject(_ context.Context, in *s3.GetObjectInput
 		return nil, c.getErr
 	}
 	return &s3.GetObjectOutput{Body: c.body, ContentLength: &c.size}, nil
+}
+
+func fixtureManifest(t *testing.T, store *memStore) []byte {
+	t.Helper()
+	loaded, err := LoadRunManifest(t.Context(), store, testBucket, testRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loaded.Raw
 }

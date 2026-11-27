@@ -235,64 +235,35 @@ func TestRecorderDescriptionRedriveAndDuplicate(t *testing.T) {
 }
 
 func TestRecorderDescriptionChecksEarlierCutForObservation(t *testing.T) {
-	for _, earlierHasDescription := range []bool{true, false} {
-		name := "already saved"
-		if !earlierHasDescription {
-			name = "earlier end lacks description"
-		}
-		t.Run(name, func(t *testing.T) {
-			h, f, logs := startHandler(t)
-			secondStop := wireEndStop.Add(time.Second)
-			describes(t, f, description(t, review, executionARN, "SUCCEEDED", testInput()))
-			initial := lambdaPrepareOutput(t, reviewDescriptionBody(t, "First observation"), runID, "prepare", "recorded")
-			f.history = func(int) *http.Response {
-				return page(t, 0, timedEvent(1, 0, "ExecutionStarted", endStart),
-					named(timedEvent(2, 1, "TaskStateEntered", endStart), "ReviewMachinePrepare"),
-					lambdaSuccess(3, 2, initial, false), closing(4, 3, "ExecutionFailed", wireEndStop, "States.TaskFailed"),
-					timedEvent(5, 4, "ExecutionRedriven", wireEndStop), timedEvent(6, 5, "ExecutionSucceeded", secondStop))
-			}
-			old := endEvent(t, review, executionARN, "FAILED")
-			later := endEventAt(t, review, executionARN, "SUCCEEDED", secondStop)
-			invoke(t, h, old, time.Now().Add(time.Minute), false)
-			stored, err := DecodeExecutionEnd(f.objects[firstEndKey], runID, 0, 0)
-			if err != nil || len(stored.Description) == 0 {
-				t.Fatalf("original description missing: %v", err)
-			}
-			if !earlierHasDescription {
-				// The older writer could commit the end before its sidecar.
-				stored.Description = nil
-				f.objects[firstEndKey] = jsonBytes(t, stored)
-				f.pages = 0
-				invoke(t, h, old, time.Now().Add(time.Minute), false)
-				var warning map[string]any
-				if err := json.Unmarshal(logctxtest.Without(t, logs.Bytes(), "work_phase"), &warning); err != nil ||
-					warning["msg"] != "review_description_absent_from_committed_end" || warning["level"] != "WARN" ||
-					warning["run_id"] != runID || warning["key"] != firstEndKey || f.writes != 1 || len(f.objects) != 1 {
-					t.Fatalf("expected a warning and the original object preserved: %s", logs.Bytes())
-				}
-				logs.Reset()
-			}
-			before := bytes.Clone(f.objects[firstEndKey])
-			f.pages, f.objectPuts = 0, nil
-			invoke(t, h, later, time.Now().Add(time.Minute), false)
-			key := ExecutionEndKey(runID, 0, 1)
-			end, err := DecodeExecutionEnd(f.objects[key], runID, 0, 1)
-			if err != nil || !slices.Equal(f.objectPuts, []string{key}) || !bytes.Equal(f.objects[firstEndKey], before) {
-				t.Fatalf("unexpected redrive records or keys: %v %v", err, f.objectPuts)
-			}
-			if earlierHasDescription {
-				if len(end.Description) != 0 {
-					t.Fatal("redrive repeated an already saved observation")
-				}
-			} else {
-				recovered, err := reviewrecord.DecodeDescription(end.Description)
-				if err != nil || recovered.Title == nil || *recovered.Title != "First observation" {
-					t.Fatalf("redrive did not recover the description: %v", err)
-				}
-			}
-			assertLog(t, logs, "")
-		})
+	h, f, logs := startHandler(t)
+	secondStop := wireEndStop.Add(time.Second)
+	describes(t, f, description(t, review, executionARN, "SUCCEEDED", testInput()))
+	initial := lambdaPrepareOutput(t, reviewDescriptionBody(t, "First observation"), runID, "prepare", "recorded")
+	f.history = func(int) *http.Response {
+		return page(t, 0, timedEvent(1, 0, "ExecutionStarted", endStart),
+			named(timedEvent(2, 1, "TaskStateEntered", endStart), "ReviewMachinePrepare"),
+			lambdaSuccess(3, 2, initial, false), closing(4, 3, "ExecutionFailed", wireEndStop, "States.TaskFailed"),
+			timedEvent(5, 4, "ExecutionRedriven", wireEndStop), timedEvent(6, 5, "ExecutionSucceeded", secondStop))
 	}
+	failed := endEvent(t, review, executionARN, "FAILED")
+	later := endEventAt(t, review, executionARN, "SUCCEEDED", secondStop)
+	invoke(t, h, failed, time.Now().Add(time.Minute), false)
+	stored, err := DecodeExecutionEnd(f.objects[firstEndKey], runID, 0, 0)
+	if err != nil || len(stored.Description) == 0 {
+		t.Fatalf("original description missing: %v", err)
+	}
+	before := bytes.Clone(f.objects[firstEndKey])
+	f.pages, f.objectPuts = 0, nil
+	invoke(t, h, later, time.Now().Add(time.Minute), false)
+	key := ExecutionEndKey(runID, 0, 1)
+	end, err := DecodeExecutionEnd(f.objects[key], runID, 0, 1)
+	if err != nil || !slices.Equal(f.objectPuts, []string{key}) || !bytes.Equal(f.objects[firstEndKey], before) {
+		t.Fatalf("unexpected redrive records or keys: %v %v", err, f.objectPuts)
+	}
+	if len(end.Description) != 0 {
+		t.Fatal("redrive repeated an already saved observation")
+	}
+	assertLog(t, logs, "")
 }
 
 // A malformed member in an earlier attempt must not hide a later valid one.

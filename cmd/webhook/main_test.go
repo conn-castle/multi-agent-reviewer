@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 	"io"
@@ -16,7 +18,6 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 )
 
 func captureLogs(t *testing.T) *bytes.Buffer {
@@ -35,11 +36,9 @@ func environment(values map[string]string) func(string) string {
 func validEnvironment() map[string]string {
 	return map[string]string{
 		"MAR_GITHUB_INSTALLATION_ID":   "123",
-		"MAR_DEPLOYMENT_PARAMETER":     deployment.Parameter,
-		"MAR_STATE_MACHINE_ARN":        "arn:aws:states:us-east-1:123456789012:stateMachine:review",
+		"MAR_LIFECYCLE_TABLE":          "lifecycle",
 		"MAR_BUCKET":                   "mar-dev-bucket",
 		"MAR_WEBHOOK_SECRET_PARAMETER": "/multi-agent-reviewer/webhook-secret",
-		"MAR_AUTH_TABLE":               "auth",
 	}
 }
 
@@ -56,7 +55,7 @@ func TestStartupFailuresLogStableReasonWithoutCauseText(t *testing.T) {
 		}},
 		{"installation_config_invalid", "*strconv.NumError", func(env map[string]string) { env["MAR_GITHUB_INSTALLATION_ID"] = "raw-sdk-text" }, loaded},
 		{"installation_config_invalid", "", func(env map[string]string) { env["MAR_GITHUB_INSTALLATION_ID"] = "-1" }, loaded},
-		{"deployment_parameter_invalid", "", func(env map[string]string) { env["MAR_DEPLOYMENT_PARAMETER"] = "/raw-sdk-text" }, loaded},
+		{"lifecycle_table_missing", "", func(env map[string]string) { delete(env, "MAR_LIFECYCLE_TABLE") }, loaded},
 	} {
 		t.Run(tc.reason+tc.errorType, func(t *testing.T) {
 			logs := captureLogs(t)
@@ -88,7 +87,7 @@ func TestStartupWiresHandlerFromEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if handler.InstallationID != 123 || handler.Bucket != "mar-dev-bucket" || handler.Machine != "arn:aws:states:us-east-1:123456789012:stateMachine:review" || handler.Store == nil || handler.Settings == nil || handler.Deployment == nil || handler.Secret == nil || handler.SFN == nil {
+	if handler.InstallationID != 123 || handler.Bucket != "mar-dev-bucket" || handler.Store == nil || handler.Lifecycle.Table != "lifecycle" || handler.Lifecycle.API == nil || handler.Secret == nil {
 		t.Fatalf("handler = %+v", handler)
 	}
 	if logs.Len() != 0 {
@@ -100,6 +99,12 @@ func TestResumeEnqueuesWithFreshIngressIdentityAndRequiresAcknowledgment(t *test
 	var messages []statusqueue.Envelope
 	fail := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("X-Amz-Target") {
+		case "DynamoDB_20120810.TransactWriteItems", "DynamoDB_20120810.GetItem":
+			w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+			io.WriteString(w, `{}`)
+			return
+		}
 		var input struct{ MessageBody, MessageGroupId, QueueUrl string }
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Error(err)
@@ -123,15 +128,19 @@ func TestResumeEnqueuesWithFreshIngressIdentityAndRequiresAcknowledgment(t *test
 	defer server.Close()
 	values := validEnvironment()
 	values["MAR_STATUS_QUEUE_URL"] = "https://sqs.us-east-1.amazonaws.com/123456789012/status.fifo"
-	handler, err := configure(context.Background(), environment(values), func(context.Context) (aws.Config, error) {
-		return aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL)}, nil
-	})
+	cfg := aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL)}
+	handler, err := configure(t.Context(), environment(values), func(context.Context) (aws.Config, error) { return cfg, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	action := reviewstatus.CheckActionRequest{Delivery: "same-business-delivery"}
+	invoke := maintenance.Wrap(handler.Resume, cfg, values["MAR_LIFECYCLE_TABLE"])
+	action, err := json.Marshal(reviewstatus.CheckActionRequest{Delivery: "same-business-delivery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := lambdacontext.NewContext(t.Context(), &lambdacontext.LambdaContext{AwsRequestID: "resume-test"})
 	for range 2 {
-		if err := handler.Resume(context.Background(), action); err != nil {
+		if _, err := invoke.Invoke(ctx, action); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -139,7 +148,7 @@ func TestResumeEnqueuesWithFreshIngressIdentityAndRequiresAcknowledgment(t *test
 		t.Fatal("transport dedup hides a retried unspent click")
 	}
 	fail = true
-	if err := handler.Resume(context.Background(), action); err == nil || strings.Contains(err.Error(), "PRIVATE_TRANSPORT_TEXT") {
+	if _, err := invoke.Invoke(ctx, action); err == nil || strings.Contains(err.Error(), "PRIVATE_TRANSPORT_TEXT") {
 		t.Fatalf("enqueue acceptance guessed or SDK text leaked: %v", err)
 	}
 }
@@ -157,7 +166,8 @@ func TestProductionWebhookHealthIsSilent(t *testing.T) {
 				t.Fatal(err)
 			}
 			health, _ := json.Marshal(events.LambdaFunctionURLRequest{RawPath: "/health", RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "GET"}}})
-			if _, err := handler.Invoke(context.Background(), health); err != nil {
+			ctx := lambdacontext.NewContext(t.Context(), &lambdacontext.LambdaContext{AwsRequestID: "health-test"})
+			if _, err := handler.Invoke(ctx, health); err != nil {
 				t.Fatal(err)
 			}
 			if logs.Len() != 0 {

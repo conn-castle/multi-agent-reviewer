@@ -71,6 +71,10 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 		workspaceError(r, w, 405, "method_not_allowed", "Method not allowed.")
 		return
 	}
+	if h.Lifecycle == nil {
+		workspaceError(r, w, 503, "review_start_unconfigured", "Review initiation is unavailable.")
+		return
+	}
 	for key, values := range r.PostForm {
 		if (key != "csrf" && key != "repository" && key != "pull" && key != "request") || len(values) != 1 {
 			workspaceError(r, w, 400, "review_start_invalid", "Invalid review request.")
@@ -220,20 +224,18 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 		workspaceError(r, w, 503, "review_start_unconfirmed", "The saved request's execution identity could not be verified. Retry this dialog safely.")
 		return
 	}
-	if h.Lifecycle != nil {
-		// Native visibility does not establish review ownership: an obsolete,
-		// unadmitted workflow can appear after this UUID joined retained replay.
-		// A real accepted claim proves it cannot have been replaced, and lets
-		// normal confirmations remain independent of lifecycle/receipt outages.
-		claim, found, read := h.reviewClaim(r.Context(), nil, repos[index].ID, pull, input.RunID)
-		if read != nil {
-			attrs := append([]any{"run_id", input.RunID}, failureAttrs("review_admission_lookup_failed", read)...)
-			slog.ErrorContext(r.Context(), "review_admission_lookup_failed", attrs...)
-		}
-		admitted := read == nil && found && reviewAdmitted(claim, input.RunID)
-		if !admitted && h.acceptReview(w, r, session, repos[index], pull, requestID, &input, confirmNativeReview) {
-			return
-		}
+	// Native visibility does not establish review ownership: an obsolete,
+	// unadmitted workflow can appear after this UUID joined retained replay.
+	// A real accepted claim proves it cannot have been replaced, and lets
+	// normal confirmations remain independent of lifecycle/receipt outages.
+	claim, found, read := h.reviewClaim(r.Context(), nil, repos[index].ID, pull, input.RunID)
+	if read != nil {
+		attrs := append([]any{"run_id", input.RunID}, failureAttrs("review_admission_lookup_failed", read)...)
+		slog.ErrorContext(r.Context(), "review_admission_lookup_failed", attrs...)
+	}
+	admitted := read == nil && found && reviewAdmitted(claim, input.RunID)
+	if !admitted && h.acceptReview(w, r, session, repos[index], pull, requestID, &input, confirmNativeReview) {
+		return
 	}
 	// The summary describes the frozen schedule, which the compact input
 	// references by hash. Hydrate a copy; the stored bytes stay unchanged.
@@ -271,6 +273,9 @@ func (h Handler) reviewStartAllowed(ctx context.Context) (string, bool) {
 			operationFailed(ctx, 503, "workspace_installation_status_failed", err)
 			installed = false
 			installationMessage = "Installation status could not be confirmed. Open installation progress to retry."
+			if errors.Is(err, ErrInstallationProgressMissing) {
+				installationMessage = ErrInstallationProgressMissing.Error()
+			}
 		}
 	}
 	if p.Ready && p.AccountLinked && installed {
@@ -314,6 +319,9 @@ func (h Handler) freezeReview(ctx context.Context, repo Repository, pull int) (R
 }
 
 func (h Handler) freezeReviewMode(ctx context.Context, repo Repository, pull int, automatic bool, epochs ...int64) (Record, error) {
+	if h.Lifecycle == nil {
+		return Record{}, errors.New("review lifecycle storage is not configured")
+	}
 	doc, err := h.Settings.Load(ctx)
 	if err != nil {
 		return Record{}, err
@@ -321,9 +329,6 @@ func (h Handler) freezeReviewMode(ctx context.Context, repo Repository, pull int
 	settings, err := doc.Resolve(repo.ID)
 	if err != nil {
 		return Record{}, err
-	}
-	if err := settings.Settings.ValidateRoster(); err != nil {
-		return Record{}, reviewStartConfigError{Message: err.Error()}
 	}
 	if len(settings.Settings.Enabled()) == 0 {
 		return Record{}, reviewStartConfigError{Message: "Enable at least one reviewer for this repository in review settings before starting a review."}
@@ -341,7 +346,7 @@ func (h Handler) freezeReviewMode(ctx context.Context, repo Repository, pull int
 	}
 	if len(epochs) == 1 {
 		input.LifecycleEpoch = epochs[0]
-	} else if h.Lifecycle != nil {
+	} else {
 		state, err := h.Lifecycle.Store.Read(ctx)
 		if err != nil {
 			return Record{}, err

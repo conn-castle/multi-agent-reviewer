@@ -19,7 +19,8 @@ func TestAttemptSelectionReportsFrozenSelectionForUnresolvedAttempts(t *testing.
 	// A failure before the snapshot was consumed records no verified input
 	// and no resolved selection.
 	unresolved := manifests.ProviderAttempt{
-		SchemaVersion: manifests.ProviderAttemptSchema, Provider: "claude", Outcome: "failed",
+		CheckoutIntegrity: "unknown",
+		SchemaVersion:     manifests.ProviderAttemptSchema, Provider: "claude", Outcome: "failed",
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json"},
 		Model: manifests.UnresolvedSelection, Reasoning: manifests.UnresolvedSelection,
 	}
@@ -52,7 +53,8 @@ func TestAttemptLabelReportsFrozenLabelForUnresolvedAttempts(t *testing.T) {
 	snapshot := reviewsettings.Snapshot{RepositoryID: 1, Revision: 1, Settings: settings}
 	configured := Manifest{SelectedReviewers: []string{"claude-fast"}, Settings: &snapshot}
 	unresolved := manifests.ProviderAttempt{
-		SchemaVersion: manifests.ProviderAttemptSchema, Provider: "claude", ReviewerID: "claude-fast", Outcome: "failed",
+		CheckoutIntegrity: "unknown",
+		SchemaVersion:     manifests.ProviderAttemptSchema, Provider: "claude", ReviewerID: "claude-fast", Outcome: "failed",
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json"},
 		Model: manifests.UnresolvedSelection, Reasoning: manifests.UnresolvedSelection,
 	}

@@ -59,18 +59,3 @@ func zero(buf []byte) {
 		buf[i] = 0
 	}
 }
-
-func ContentType(path string) string {
-	switch {
-	case path == "run-manifest.json" || len(path) >= 5 && path[len(path)-5:] == ".json":
-		return "application/json"
-	case len(path) >= 3 && path[len(path)-3:] == ".md":
-		return "text/markdown; charset=utf-8"
-	case path == "diff.patch" || (len(path) >= 6 && path[len(path)-6:] == ".patch"):
-		return "text/plain; charset=utf-8"
-	case len(path) >= 3 && path[len(path)-3:] == ".gz":
-		return "application/gzip"
-	default:
-		return "application/octet-stream"
-	}
-}

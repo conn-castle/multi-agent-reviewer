@@ -104,7 +104,7 @@ func TestSavedAdmissionHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			store := &artifacts.S3{Client: s3api}
-			host := Host{Store: store, Progress: reviewprogress.DynamoStore{API: db, Table: table}, Mint: func(context.Context, string, string, bool) (string, error) { return "synthetic", nil }, ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
+			host := Host{Store: store, Progress: reviewprogress.DynamoStore{API: db, Table: table, LifecycleTable: table}, Mint: func(context.Context, string, string, bool) (string, error) { return "synthetic", nil }, ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
 				return prepare.PullIdentity{RepositoryID: c.RepositoryID, Head: c.Admission.Head, Base: c.Admission.Base}, nil
 			}}
 			first, err := Admit(ctx, inputRaw, host)

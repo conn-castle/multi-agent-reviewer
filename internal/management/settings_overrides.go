@@ -47,7 +47,7 @@ func parseBlockSettings(r *http.Request, doc reviewsettings.Document, v *setting
 			}
 			seen[id] = true
 			provider := r.PostForm.Get(id + "_provider")
-			row := settingsRow{ID: id, Provider: provider, Name: providerNames[provider], Label: strings.TrimSpace(r.PostForm.Get(id + "_label")), Enabled: r.PostForm.Get(id+"_enabled") == "on", Model: submittedChoice(r, id+"_model"), Reasoning: submittedChoice(r, id+"_reasoning"), Repository: repository, Fields: map[string]bool{}}
+			row := settingsRow{ID: id, Provider: provider, Name: providerNames[provider], Label: strings.TrimSpace(r.PostForm.Get(id + "_label")), Enabled: r.PostForm.Get(id+"_enabled") == "on", Model: submittedChoice(r, id+"_model"), Reasoning: submittedChoice(r, id+"_reasoning"), Repository: repository}
 			if !reviewsettings.Known(provider) || (originals[id] != "" && originals[id] != provider) {
 				row.Error = "Reviewer provider does not match its saved identity or is unknown."
 			}
@@ -86,19 +86,19 @@ func parseBlockSettings(r *http.Request, doc reviewsettings.Document, v *setting
 	}
 	if v.ReviewersInherited {
 		for _, item := range instances {
-			v.Rows = append(v.Rows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, Enabled: item.Enabled, Model: item.Model, Reasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), Repository: true, Inherited: true, Fields: map[string]bool{}})
+			v.Rows = append(v.Rows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, Enabled: item.Enabled, Model: item.Model, Reasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), Repository: true, Inherited: true})
 		}
 	}
 	for _, stage := range agentSettingsRows(doc.Defaults, doc.Defaults, reviewsettings.Override{}, repository) {
 		inherited := repository && (r.PostForm.Get(stage.ID+"_inherit") == "on" || reset == stage.ID)
-		fields := readAgentSettingsRow(r, &stage, inherited, previous[stage.ID], v.options)
+		readAgentSettingsRow(r, &stage, inherited, previous[stage.ID], v.options)
 		stage.Inherited = inherited
 		if stage.Error != "" {
 			v.Error = "Settings were not saved. Check the highlighted rows below."
 			v.HasFieldErrors = true
 		}
 		if !inherited {
-			fields = reviewsettings.AgentSelectionOverride{Agent: &stage.Provider, Model: &stage.Model, Reasoning: &stage.Reasoning}
+			fields := reviewsettings.AgentSelectionOverride{Agent: &stage.Provider, Model: &stage.Model, Reasoning: &stage.Reasoning}
 			if stage.ID == "_normalization" {
 				o.NormalizeFields = &fields
 			} else {

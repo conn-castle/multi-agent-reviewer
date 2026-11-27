@@ -1126,12 +1126,11 @@ func TestWorkspaceTemplateFailureLogsPageAndCause(t *testing.T) {
 		page       any
 		actor      any
 		status     int
-		legacyMsg  string
 	}{
-		{"workspace-sign-in", "/", "workspace-sign-in", nil, 200, "workspace_sign_in_render_failed"},
-		{"workspace-shell", "/", "workspace-shell", 10, 200, "workspace_page_render_failed"},
-		{"failure page", "/missing", "general", 10, 404, ""},
-		{"bootstrap", "/", "bootstrap", nil, 200, ""},
+		{"workspace-sign-in", "/", "workspace-sign-in", nil, 200},
+		{"workspace-shell", "/", "workspace-shell", 10, 200},
+		{"failure page", "/missing", "general", 10, 404},
+		{"bootstrap", "/", "bootstrap", nil, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -1151,9 +1150,6 @@ func TestWorkspaceTemplateFailureLogsPageAndCause(t *testing.T) {
 			assertFields(t, record, map[string]any{"level": "ERROR", "reason": "template_execution_failed", "page": tc.page, "response_status": tc.status, "http_request_id": testRequestID, "actor_id": tc.actor})
 			if got := fmt.Sprint(record["error_types"]); got != "[*errors.errorString]" {
 				t.Fatalf("render cause = %s", got)
-			}
-			if tc.legacyMsg != "" {
-				logs.none(tc.legacyMsg)
 			}
 			logs.excludes("private response write failure")
 		})

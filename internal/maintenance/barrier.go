@@ -47,7 +47,7 @@ type Store struct {
 
 // PartitionFor separates untrusted application writes from controller authority.
 func PartitionFor(sk string) string {
-	for _, prefix := range []string{"writer/", "intent/", "delivery/", "provision/", "status/", "inventory/"} {
+	for _, prefix := range []string{"writer/", "intent/", "delivery/", "provision/", "status/"} {
 		if strings.HasPrefix(sk, prefix) {
 			return "lifecycle-" + strings.TrimSuffix(prefix, "/")
 		}

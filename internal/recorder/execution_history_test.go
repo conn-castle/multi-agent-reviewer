@@ -129,7 +129,7 @@ func TestDeriveExecutionEndRecordsAWSFacts(t *testing.T) {
 		{types.ExecutionStatusSucceeded, "", "", "", ""},
 		{types.ExecutionStatusFailed, "provider_reconciliation_failed", "one or more provider outcomes could not be authoritatively reconciled", "", ""},
 		{types.ExecutionStatusTimedOut, "States.Timeout", "private timeout payload", "", ""},
-		{types.ExecutionStatusAborted, "ReleaseInterrupted", "private cancellation payload", "", ""},
+		{types.ExecutionStatusAborted, "States.TaskFailed", "private cancellation payload", "", ""},
 		{types.ExecutionStatusSucceeded, "", "", `"duplicate_head"`, "duplicate_head"},
 		{types.ExecutionStatusSucceeded, "", "", `"no_changes"`, "no_changes"},
 		{types.ExecutionStatusSucceeded, "", "", `"review_limit_reached"`, "review_limit_reached"},
@@ -287,7 +287,7 @@ func TestExecutionEndReaderRejectsInvalidStoredFacts(t *testing.T) {
 
 func TestDerivedEndNamesTruncatedSubmissionAndOpenControlState(t *testing.T) {
 	d := endDescription(t, types.ExecutionStatusAborted, executionARN, testInput())
-	d.Error = aws.String("ReleaseInterrupted")
+	d.Error = aws.String("States.TaskFailed")
 	events := endHistory(types.ExecutionStatusAborted)
 	for i := range events {
 		if events[i].Type == types.HistoryEventTypeTaskSubmitted {

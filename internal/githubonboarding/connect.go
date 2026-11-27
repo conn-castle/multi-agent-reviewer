@@ -112,11 +112,11 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	}
 	managementURL, webhookURL := stackOutput(stack, "ManagementUrl"), stackOutput(stack, "WebhookUrl")
 	if managementURL == "" || webhookURL == "" {
-		return fail("release_unsupported", "this installed release does not support automatic GitHub App creation; open the browser installation status and inspect compatibility before resuming setup", nil)
+		return fail("release_output_missing", "the MultiAgentReviewer stack is missing its ManagementUrl or WebhookUrl output; inspect the stack in CloudFormation before resuming GitHub setup", nil)
 	}
 	configuredIDs := connectionIDs(stack)
 	if len(configuredIDs) == 1 {
-		return fail("connection_partial", fmt.Sprintf("the MultiAgentReviewer stack sets only %s of its GitHub connection; do not create another App. Preserve the connected App and the parameters under %s and %s. Inspect browser setup diagnostics before repairing the connection (see GitHub connection recovery in docs/installation.md)", configuredIDs[0], AppParameterPrefix, management.ConfigParameter), nil)
+		return fail("connection_partial", fmt.Sprintf("the MultiAgentReviewer stack sets only %s of its GitHub connection; do not create another App. Preserve the connected App and the parameters under %s and %s. Inspect browser setup diagnostics before repairing the connection", configuredIDs[0], AppParameterPrefix, management.ConfigParameter), nil)
 	}
 	if len(configuredIDs) == 2 {
 		missing, privateKey, err := missingCanonical(ctx, clients.SSM)
@@ -124,13 +124,13 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 			return err
 		}
 		if len(missing) > 0 {
-			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but Parameter Store is missing "+strings.Join(missing, ", ")+"; do not create another App. To repair it, "+repairSteps(missing)+", then resume the saved browser setup (see GitHub connection recovery in docs/installation.md)", nil)
+			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but Parameter Store is missing "+strings.Join(missing, ", ")+"; do not create another App. To repair it, "+repairSteps(missing)+", then resume the saved browser setup", nil)
 		}
 		// A stored key that cannot sign the App's JWT blocks every review;
 		// reporting the connection as healthy would hide it.
 		appID, _ := strconv.ParseInt(stackParameter(stack, "GitHubAppId"), 10, 64)
 		if _, keyErr := githubapp.AppJWT(appID, privateKey, now); keyErr != nil {
-			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but the private key stored in "+PrivateKeyParameter+" is unusable; do not create another App. To repair it, generate a private key in the App's GitHub settings and store it as SecureString "+PrivateKeyParameter+" (overwriting the unusable value), then resume the saved browser setup (see GitHub connection recovery in docs/installation.md)", keyErr)
+			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but the private key stored in "+PrivateKeyParameter+" is unusable; do not create another App. To repair it, generate a private key in the App's GitHub settings and store it as SecureString "+PrivateKeyParameter+" (overwriting the unusable value), then resume the saved browser setup", keyErr)
 		}
 		attempt, resumeErr := resumeAttempt(ctx, clients.SSM, opts.Owner, opts.OwnerType, opts.Admin, now)
 		if resumeErr != nil {
@@ -345,7 +345,11 @@ func newRequest(opts ConnectOptions, managementURL, webhookURL string, now time.
 		ownerLabel = ownerLabel[:30]
 	}
 	name := "MAR " + ownerLabel
-	return Request{LifecycleURL: strings.TrimRight(opts.LifecycleURL, "/"), State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, OwnerID: opts.OwnerID, Admin: opts.Admin, AdminID: opts.AdminID, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}, nil
+	req := Request{LifecycleURL: strings.TrimRight(opts.LifecycleURL, "/"), State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, OwnerID: opts.OwnerID, Admin: opts.Admin, AdminID: opts.AdminID, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}
+	if !req.wellFormed() {
+		return Request{}, fail("setup_request_invalid", "GitHub setup requires valid Management, Webhook and Lifecycle URLs", nil)
+	}
+	return req, nil
 }
 
 // storedAttempt is one onboarding state's parameters as found in SSM.
@@ -598,7 +602,7 @@ func credentialsWithoutAttempt(present []string) error {
 	if len(present) == 1 && present[0] == management.ConfigParameter {
 		return fail("credentials_without_attempt", "management sign-in parameter "+management.ConfigParameter+" exists but no GitHub App is connected; management OAuth alone does not connect an App. Preserve it and inspect browser setup diagnostics before repairing the connection", nil)
 	}
-	return fail("credentials_without_attempt", "GitHub credentials ("+strings.Join(present, ", ")+") exist but the MultiAgentReviewer stack is not connected and no onboarding attempt can resume; do not create another App. Preserve the App, stored credentials and stack; inspect browser setup diagnostics before repairing the connection (see GitHub connection recovery in docs/installation.md)", nil)
+	return fail("credentials_without_attempt", "GitHub credentials ("+strings.Join(present, ", ")+") exist but the MultiAgentReviewer stack is not connected and no onboarding attempt can resume; do not create another App. Preserve the App, stored credentials and stack; inspect browser setup diagnostics before repairing the connection", nil)
 }
 
 func loadOwnedStack(ctx context.Context, c CloudFormation, bundleID string) (*cfntypes.Stack, error) {

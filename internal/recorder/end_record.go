@@ -30,11 +30,11 @@ type ExecutionEnd struct {
 	StoppedAt     *time.Time               `json:"stopped_at,omitempty"`
 	Error         *string                  `json:"error,omitempty"`
 	Cause         *string                  `json:"cause,omitempty"`
-	RedriveCount  *int32                   `json:"redrive_count,omitempty"`
+	RedriveCount  *int32                   `json:"redrive_count"`
 	Admission     *string                  `json:"admission_outcome,omitempty"`
-	History       *[]ExecutionHistoryEvent `json:"history,omitempty"`
-	Tasks         *[]ExecutionTask         `json:"tasks,omitempty"`
-	ControlStates *[]ExecutionControlState `json:"control_states,omitempty"`
+	History       *[]ExecutionHistoryEvent `json:"history"`
+	Tasks         *[]ExecutionTask         `json:"tasks"`
+	ControlStates *[]ExecutionControlState `json:"control_states"`
 	Description   json.RawMessage          `json:"review_description,omitempty"`
 	Unavailable   map[string]string        `json:"unavailable,omitempty"`
 }
@@ -120,12 +120,13 @@ func DecodeExecutionEnd(body []byte, run string, generation int64, redrive int32
 func (r ExecutionEnd) validate(run string, generation int64, redrive int32) error {
 	arn := executionEndARN.FindStringSubmatch(r.ExecutionARN)
 	if r.SchemaVersion != ExecutionEndSchema || !artifacts.ValidID(run) || r.RunID != run ||
+		r.History == nil || r.Tasks == nil || r.ControlStates == nil ||
 		r.Generation == nil || generation < 0 || *r.Generation != generation || len(arn) == 0 || !ExecutionEndStatus(r.Status) {
 		return executionEndInvalid
 	}
 	if r.ExecutionName != nil && *r.ExecutionName != arn[3] ||
 		r.MachineARN != nil && *r.MachineARN != arn[1]+":stateMachine:"+arn[2] ||
-		redrive < 0 || r.RedriveCount != nil && *r.RedriveCount != redrive ||
+		redrive < 0 || r.RedriveCount == nil || *r.RedriveCount != redrive ||
 		r.StartedAt != nil && r.StoppedAt != nil && r.StoppedAt.Before(*r.StartedAt) ||
 		r.Error != nil && !SafeExecutionError(*r.Error) ||
 		r.Cause != nil && (r.Error == nil || !SafeExecutionCause(*r.Error, *r.Cause)) {
@@ -175,7 +176,7 @@ func (r ExecutionEnd) validate(run string, generation int64, redrive int32) erro
 }
 
 func (r ExecutionEnd) validateHistory(redrive int32, taskPrefix string) error {
-	if r.History == nil || len(*r.History) < 2 || len(*r.History) > MaxExecutionHistoryEvents {
+	if len(*r.History) < 2 || len(*r.History) > MaxExecutionHistoryEvents {
 		return executionEndInvalid
 	}
 	history := *r.History
@@ -204,39 +205,37 @@ func (r ExecutionEnd) validateHistory(redrive int32, taskPrefix string) error {
 		return executionEndInvalid
 	}
 	lineage := stateLineage(chain)
-	if r.Tasks != nil {
-		seen := map[string]bool{}
-		for _, task := range *r.Tasks {
-			if task.SubmittedEventID <= since || events[task.SubmittedEventID].Type != "TaskSubmitted" ||
-				task.State != nil && !executionState.MatchString(*task.State) ||
-				task.LaunchOrdinal != nil && (*task.LaunchOrdinal < 0 || *task.LaunchOrdinal > 2 || task.State == nil) ||
-				!executionFacts(task.Unavailable, map[string]bool{"task_arn": task.TaskARN != nil, "state": task.State != nil, "launch_ordinal": task.LaunchOrdinal != nil}) {
+	seen := map[string]bool{}
+	for _, task := range *r.Tasks {
+		if task.SubmittedEventID <= since || events[task.SubmittedEventID].Type != "TaskSubmitted" ||
+			task.State != nil && !executionState.MatchString(*task.State) ||
+			task.LaunchOrdinal != nil && (*task.LaunchOrdinal < 0 || *task.LaunchOrdinal > 2 || task.State == nil) ||
+			!executionFacts(task.Unavailable, map[string]bool{"task_arn": task.TaskARN != nil, "state": task.State != nil, "launch_ordinal": task.LaunchOrdinal != nil}) {
+			return executionEndInvalid
+		}
+		if task.TaskARN != nil {
+			if logctx.ECSTaskARN(*task.TaskARN) == "" || seen[*task.TaskARN] {
 				return executionEndInvalid
 			}
-			if task.TaskARN != nil {
-				if logctx.ECSTaskARN(*task.TaskARN) == "" || seen[*task.TaskARN] {
-					return executionEndInvalid
-				}
-				seen[*task.TaskARN] = true
-			}
+			seen[*task.TaskARN] = true
 		}
 	}
-	if r.ControlStates != nil {
-		seen := map[int64]bool{}
-		for _, state := range *r.ControlStates {
-			entry := events[state.EnteredEventID]
-			exited := lineage.exitedAt(state.EnteredEventID)
-			_, isEntry := stateExit[entry.Type]
-			if state.EnteredEventID <= since || seen[state.EnteredEventID] || !isEntry || entry.State != state.State ||
-				(state.ExitedAt == nil) != (exited == nil) || state.ExitedAt != nil && !state.ExitedAt.Equal(*exited) ||
-				state.EnteredAt != nil && (state.EnteredAt.IsZero() || entry.Time == nil || !state.EnteredAt.Equal(*entry.Time)) ||
-				state.ExitedAt != nil && state.EnteredAt != nil && state.ExitedAt.Before(*state.EnteredAt) ||
-				!executionFacts(state.Unavailable, map[string]bool{"entered_at": state.EnteredAt != nil, "exited_at": state.ExitedAt != nil}) {
-				return executionEndInvalid
-			}
-			seen[state.EnteredEventID] = true
+
+	seenControl := map[int64]bool{}
+	for _, state := range *r.ControlStates {
+		entry := events[state.EnteredEventID]
+		exited := lineage.exitedAt(state.EnteredEventID)
+		_, isEntry := stateExit[entry.Type]
+		if state.EnteredEventID <= since || seenControl[state.EnteredEventID] || !isEntry || entry.State != state.State ||
+			(state.ExitedAt == nil) != (exited == nil) || state.ExitedAt != nil && !state.ExitedAt.Equal(*exited) ||
+			state.EnteredAt != nil && (state.EnteredAt.IsZero() || entry.Time == nil || !state.EnteredAt.Equal(*entry.Time)) ||
+			state.ExitedAt != nil && state.EnteredAt != nil && state.ExitedAt.Before(*state.EnteredAt) ||
+			!executionFacts(state.Unavailable, map[string]bool{"entered_at": state.EnteredAt != nil, "exited_at": state.ExitedAt != nil}) {
+			return executionEndInvalid
 		}
+		seenControl[state.EnteredEventID] = true
 	}
+
 	return nil
 }
 

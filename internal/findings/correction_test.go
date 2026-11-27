@@ -128,8 +128,6 @@ func argument(args []string, name string) string {
 }
 
 // groupFixtureFinding is one verified finding in a consolidation request.
-const legacyGroupFixtureFinding = `{"id":"codex-entry-1","provider":"codex","model":"a","attempt":"1","source_sha256":"00","start_byte":0,"end_byte":7,"text":"Finding","comment":"### Finding\n\nFinding.","path":"","line":0,"side":"","quote":"","placement":"general"}`
-
 const groupFixtureFinding = `{"id":"codex-entry-1","source":"Finding","comment":"### Finding\n\nFinding."}`
 
 func correctionFixture(t *testing.T, runner reviewer.Runner) (reviewer.Config, Request) {

@@ -52,7 +52,10 @@ func ProvisionLifecycleReader(ctx context.Context, url, password, source, catalo
 	if e = tx.QueryRow(ctx, readerVerifySQL).Scan(&s.Login, &s.Elevated, &s.Memberships, &s.DatabaseWrite, &s.SchemaCreate, &s.SchemaUsage, &s.WritableTables, &s.UnreadableTables); e != nil {
 		return e
 	}
-	if !s.Login || !s.SchemaUsage || s.Elevated || s.Memberships != 0 || s.DatabaseWrite || s.SchemaCreate || s.WritableTables != 0 || s.UnreadableTables != 0 {
+	if s.Elevated || s.Memberships != 0 || s.DatabaseWrite || s.SchemaCreate || s.WritableTables != 0 {
+		return errors.New("history reader privilege verification failed: write_capability_present")
+	}
+	if !s.Login || !s.SchemaUsage || s.UnreadableTables != 0 {
 		return errors.New("history reader privilege verification failed")
 	}
 	fingerprint, e := catalogFingerprint(ctx, tx)

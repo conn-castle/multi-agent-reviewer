@@ -28,11 +28,9 @@ starts normalization immediately; consolidation waits for every branch to finish
 Repeated configurations of one provider are separate reviewer instances, not
 additional provider types.
 
-Historical runs used `extraction/` for Normalize artifacts, `normalization/`
-for Consolidate artifacts. Publish writes
-`publish/<generation>-<redrive>/result.json` under the run prefix.
-Their recorded Step Functions task names are `Extract`, `Normalize`, and
-`Finalize`, respectively.
+Publish writes `publish/<generation>-<redrive>/result.json` under the run prefix.
+Step Functions records Normalize, Consolidate, and Publish task names as
+`Extract`, `Normalize`, and `Finalize`, respectively.
 
 | Component           | Responsibility                                                                           | Source                                                                              |
 | ------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -161,9 +159,7 @@ explicitly. It does not create approval or change-request verdicts.
 
 Review records are under `runs/<run_id>/`; checkout snapshots have their own
 top-level prefix. Downstream attempts keep separate identities and verify their
-pinned inputs. For historical runs, readers still recognize the original
-`run-manifest.json` and its separate diff and checkout. A run with both Prepare
-commit formats is ambiguous and fails verification.
+pinned inputs. Prepare embeds the manifest and diff in `prepare/result.json.gz`.
 
 Review commits
 `review/<provider>/<reviewer>/<attempt>/result.json.gz` once per attempt, binding the
@@ -171,22 +167,22 @@ manifest, exact native text, measured work, and the capture inventory and final
 part. Full 4 MiB capture parts appear under `output/` alongside the result and
 survive a task kill. Review's INFO heartbeat carries the last sampled task
 state. Normalize, Consolidate, and Resume use verified native bytes from the
-result or the historical provider manifest and native file. Normalize commits
+result. Normalize commits
 `normalize/<reviewer>/<attempt>/result.json.gz`, and Consolidate commits
 `consolidate/<attempt>/result.json.gz`. Each binds the instruction, call log,
 validated findings or review, capture and measurements. Consolidate also retains
 the output schema and warnings. Full capture parts use the same `output/`
-layout as Review. Historical reviews remain usable through their original
-immutable commits. See [Review evidence](review-evidence.md) for the capture
+layout as Review. See [Review evidence](review-evidence.md) for the capture
 and verification contracts and [schemas](../schemas/) for the record formats.
 
 ## Triggers, settings, and dashboard
 
-Signed GitHub App webhooks admit supported open-PR actions, including drafts.
-Admission resolves the current head rather than trusting a potentially stale
-webhook head; preparation validates and preserves the admitted commits. Webhook
-execution identity deduplicates deliveries, and automatic admission claims
-deduplicate heads; no-change updates start no
+Signed GitHub App webhooks retain a durable intent for supported open-PR
+actions, including drafts. Lifecycle replay resolves the latest eligible
+request and current settings. The delivery receipt deduplicates redeliveries.
+Workflow admission resolves the current head, and preparation validates and
+preserves the admitted commits. Automatic admission claims deduplicate heads.
+No-change updates start no
 agents, consume no allowance, and create no Check. The default allowance is an
 initial review plus two follow-ups. Capped review status is distinct from a
 failed run. Operator starts and eligible recovery are separate admission paths.
@@ -337,24 +333,21 @@ fail-closed credential check. Scanning is not a general secret-discovery guarant
 
 The deployment uses one-shot Fargate, scale-to-zero Lambda, Standard Step
 Functions, and one Aurora Serverless v2 writer. There is no ECS service, NAT
-gateway, or load balancer. Tasks use outbound network access; only the trusted
-Publish ECS tasks have database ingress. The management application reads bounded, repository-scoped history through RDS
+gateway, or load balancer. The trusted Publish and lifecycle SQL tasks have
+database ingress. The management application reads bounded, repository-scoped history through RDS
 Data API while Aurora remains private. It authenticates as `mar_history_reader`,
 a login role that can SELECT MAR's tables but cannot insert, update, delete or
 truncate review history, or create or alter tables and schemas; it never
 receives the master secret. Like any ordinary PostgreSQL role it keeps built-in
 PUBLIC capabilities unrelated to MAR's tables, such as platform-owned functions.
-A deployment-time custom resource (the management image in
-`history-reader-provision` mode) creates or converges the role through the Data
-API with the master secret before the management function is created or
-updated. CloudFormation runs it on creation and whenever the management image
-digest, reader secret ARN or provisioning version changes; an update that
-changes none of them does not run it. The reader password is generated by
-Secrets Manager, travels to PostgreSQL only as a client-computed SCRAM verifier
-in a bound parameter, and is retained with the secret. Changing it manually
-breaks history reads until one of those provisioning inputs changes, so it
-must not be changed outside the stack. The same transaction revokes PUBLIC's schema CREATE
-and temporary-table rights, grants SELECT on current tables and, through the
+The application stack uses the lifecycle schema provisioning task to create the
+reader role. `Custom::HistoryReader` runs provisioning on creation and when its
+properties change, including the management image, reader secret ARN, version,
+or SQL task binding. Changing the reader password outside the stack breaks
+history reads until provisioning runs again. The task connects to private
+PostgreSQL as the database owner and binds a client-computed SCRAM verifier for
+the password generated by Secrets Manager. The same transaction revokes PUBLIC's
+schema CREATE and temporary-table rights, grants SELECT on current tables and, through the
 owner's default privileges, on tables Publish tasks create later, sets read-only
 default transactions as defence in depth, and fails the deployment unless the
 database confirms the role has no write, DDL or elevated privilege on MAR's

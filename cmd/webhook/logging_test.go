@@ -13,7 +13,6 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
@@ -34,7 +33,7 @@ func TestWebhookConfigurationFailuresWriteJSON(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWebhookConfigurationFailuresWriteJSON$")
-			cmd.Env = append(os.Environ(), "MAR_TEST_WEBHOOK_STARTUP="+read, "MAR_BOOTSTRAP=", "MAR_GITHUB_INSTALLATION_ID=1", "MAR_DEPLOYMENT_PARAMETER="+deployment.Parameter)
+			cmd.Env = append(os.Environ(), "MAR_TEST_WEBHOOK_STARTUP="+read, "MAR_BOOTSTRAP=", "MAR_GITHUB_INSTALLATION_ID=1", "MAR_LIFECYCLE_TABLE=lifecycle")
 			raw, err := cmd.CombinedOutput()
 			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
 				t.Fatalf("unexpected startup exit: %v %s", err, raw)
@@ -54,7 +53,7 @@ func TestWebhookInvocationLogsCarryLambdaAndHTTPIdentities(t *testing.T) {
 	old := slog.Default()
 	slog.SetDefault(logctx.New(&logs, "webhook"))
 	defer slog.SetDefault(old)
-	env := map[string]string{"MAR_GITHUB_INSTALLATION_ID": "1", "MAR_DEPLOYMENT_PARAMETER": deployment.Parameter}
+	env := map[string]string{"MAR_GITHUB_INSTALLATION_ID": "1", "MAR_LIFECYCLE_TABLE": "lifecycle"}
 	load := func(context.Context) (aws.Config, error) { return aws.Config{Region: "us-east-1"}, nil }
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "webhook-invocation"})
 	handler, err := invocation(ctx, func(k string) string { return env[k] }, load)

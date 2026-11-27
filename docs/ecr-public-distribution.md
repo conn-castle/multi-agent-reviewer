@@ -262,7 +262,7 @@ OIDC provider or physical `MarECRPublicPublisher` role may be removed or replace
 Their trust and original ECR policy remain unchanged. All new origin resources
 and the role have retain policies. S3 uses AES256, BucketOwnerEnforced and all
 four public-access blocks. Only the exact distribution can anonymously serve
-`releases/*` (and `qualification/*` objects published by earlier releases)
+`releases/*`
 through OAC; the bucket stays private.
 
 CloudFront uses its managed `cloudfront.net` domain, HTTPS-only GET/HEAD, a
@@ -350,5 +350,4 @@ exact CDN release and worker refs and Bundle ID, newest first. Root sets compact
 `MAR_UPGRADE_CATALOG` through the existing Amplify environment mechanism, rebuilds
 the same commit (the value is copied at build time) and verifies the exact
 `/api/releases` readback. Installer `MAR_INSTALLATION_RELEASE_PARAMETER` remains
-unchanged. Installations with an older update page need the one-time switch in
-[browser updates](browser-upgrades.md#switching-an-older-installation-to-this-update-system).
+unchanged.

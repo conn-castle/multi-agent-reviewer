@@ -236,46 +236,19 @@ func keys(out io.Writer) error {
 		provider           = "codex"
 	)
 	reviewerKey := manifests.ReviewerKey(provider, "")
-	launchEvidence := strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "evidence/launch/0.json"
-	if _, err := manifests.ProviderLaunchAttempt(launchEvidence, provider, attempt); err != nil {
-		return err
-	}
 	relative := map[string]string{
-		"preparation_timing":          "preparation/timing/" + attempt + "/0001.json",
-		"status_timing":               "status/timing/" + attempt + "/0001.json",
-		"finalization_timing":         "finalization/timing/" + attempt + "/0001.json",
-		"review_result":               manifests.ReviewResultPath(provider, reviewerKey, attempt),
-		"review_launch_evidence":      manifests.ReviewPrefix(provider, reviewerKey, attempt) + "/evidence/launch/0.json",
-		"provider_timing":             strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "timing/" + attempt + "/0001.json",
-		"extraction_timing":           manifests.NormalizationPath(reviewerKey, norm, "timing/"+attempt+"/0001.json"),
-		"normalization_timing":        strings.TrimSuffix(manifests.ConsolidationAttemptPath(norm), "manifest.json") + "timing/" + attempt + "/0001.json",
-		"run_manifest":                "run-manifest.json",
-		"prepare_result":              artifacts.PrepareResultPath,
-		"stored_input":                cloudstage.StoredInputPath,
-		"recovery_input":              cloudstage.RecoveryInputPath(1),
-		"admission":                   "admission.json",
-		"head":                        "head.json",
-		"preparation":                 "preparation.json",
-		"checkout":                    "checkout.tar.gz",
-		"diff":                        "diff.patch",
-		"provider_manifest":           manifests.ProviderAttemptPath(provider, attempt),
-		"native_output":               manifests.ProviderOutputPath(provider, attempt),
-		"provider_launch_evidence":    launchEvidence,
-		"normalize_result":            manifests.NormalizeResultPath(reviewerKey, norm),
-		"normalize_launch_evidence":   manifests.NormalizePrefix(reviewerKey, norm) + "/" + manifests.NormalizationLaunchEvidenceName,
-		"consolidate_result":          manifests.ConsolidateResultPath(norm),
-		"normalization_instruction":   manifests.ConsolidationInstructionPath(norm),
-		"normalization_output_schema": manifests.ConsolidationSchemaPath(norm),
-		"extraction_manifest":         manifests.NormalizationAttemptPath(reviewerKey, norm),
-		"extraction_instruction":      manifests.NormalizationPath(reviewerKey, norm, manifests.NormalizationInstructionName),
-		"extraction_output":           manifests.NormalizationPath(reviewerKey, norm, manifests.NormalizationOutputName),
-		"extraction_call_log":         manifests.NormalizationPath(reviewerKey, norm, manifests.NormalizationCallLogName),
-		"extraction_launch_evidence":  manifests.NormalizationPath(reviewerKey, norm, manifests.NormalizationLaunchEvidenceName),
-		"extraction_evidence_index":   manifests.NormalizationPath(reviewerKey, norm, "evidence/"+attempt+"/index.json"),
-		"normalization_output":        manifests.ConsolidationOutputPath(norm),
-		"normalization_call_log":      manifests.ConsolidationCallLogPath(norm),
-		"normalization_manifest":      manifests.ConsolidationAttemptPath(norm),
-		"normalization_warnings":      manifests.ConsolidationWarningsPath(norm),
+
+		"review_result":          manifests.ReviewResultPath(provider, reviewerKey, attempt),
+		"review_launch_evidence": manifests.ReviewPrefix(provider, reviewerKey, attempt) + "/evidence/launch/0.json",
+
+		"prepare_result": artifacts.PrepareResultPath,
+		"stored_input":   cloudstage.StoredInputPath,
+		"recovery_input": cloudstage.RecoveryInputPath(1),
+		"admission":      "admission.json",
+
+		"normalize_result":          manifests.NormalizeResultPath(reviewerKey, norm),
+		"normalize_launch_evidence": manifests.NormalizePrefix(reviewerKey, norm) + "/" + manifests.NormalizationLaunchEvidenceName,
+		"consolidate_result":        manifests.ConsolidateResultPath(norm),
 	}
 	result := map[string]string{}
 	for name, path := range relative {
@@ -285,17 +258,13 @@ func keys(out io.Writer) error {
 		}
 		result[name] = key
 	}
-	manifestKey, err := artifacts.ManifestKey(run)
-	if err != nil || manifestKey != result["run_manifest"] {
-		return fmt.Errorf("run manifest key differs from artifacts.ManifestKey")
-	}
-	result["snapshot"], err = artifacts.SnapshotKey(run, strings.Repeat("a", 64))
+	snapshot, err := artifacts.SnapshotKey(run, strings.Repeat("a", 64))
 	if err != nil {
 		return err
 	}
+	result["snapshot"] = snapshot
 	result["publish_result"] = publish.TaskResultKey(run, 3, 2)
 	task := "arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef"
-	result["stopped_evidence"] = taskproof.Key(task)
 	result["stop_report"] = taskproof.ReportKey(task)
 	result["deployment"], err = deployment.Key(manifests.FixedObjectIdentity{SizeBytes: 1, SHA256: strings.Repeat("a", 64)})
 	if err != nil {

@@ -77,7 +77,7 @@ func (a *AWS) Drain(ctx context.Context) (done, untracked bool, err error) {
 			closed, e = a.finish(ctx, w)
 		case "sfn":
 			closed, e = a.settleExecution(ctx, w, nil, nil)
-		case "ecs", "ecs-request":
+		case "ecs-request":
 			closed, e = a.settleTask(ctx, w, nil)
 		default:
 			e = fmt.Errorf("unknown durable writer kind %q", w.Kind)

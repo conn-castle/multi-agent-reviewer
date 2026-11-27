@@ -49,7 +49,7 @@ func TestProcessDiagnosticsDistinguishNativeExitAndHostTermination(t *testing.T)
 			dir := t.TempDir()
 			ctx, cancel := context.WithTimeout(context.Background(), test.timeout)
 			defer cancel()
-			result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", test.script}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+			result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", test.script}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 			defer result.Zero()
 			if err == nil {
 				t.Fatal("expected failure")
@@ -188,7 +188,7 @@ func TestContainerOOMIsDistinguishableFromHostCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: exe, Args: []string{"-test.run=^TestResourceDiagnosticsOOMChild$"}, ExtraEnv: []EnvAssignment{{Name: "MAR_DIAGNOSTICS_OOM_CHILD", Value: "1"}}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: exe, Args: []string{"-test.run=^TestResourceDiagnosticsOOMChild$"}, ExtraEnv: []EnvAssignment{{Name: "MAR_DIAGNOSTICS_OOM_CHILD", Value: "1"}}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 	defer result.Zero()
 	if err == nil || ctx.Err() != nil || result.Signal != "killed" {
 		t.Fatalf("expected native OOM kill without host cancellation: %v, %v", result.Signal, err)
@@ -236,7 +236,11 @@ func TestBlockedEvidenceUploadDoesNotDelayNativeTermination(t *testing.T) {
 	store := &blockedEvidenceStore{started: make(chan struct{}), release: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pidFile := filepath.Join(t.TempDir(), "pid")
+	dir := t.TempDir()
+	pidFile, payload := filepath.Join(dir, "pid"), filepath.Join(dir, "payload")
+	if err := os.WriteFile(payload, fullEvidencePart(), 0600); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	defer func() {
 		cancel()
@@ -251,7 +255,7 @@ func TestBlockedEvidenceUploadDoesNotDelayNativeTermination(t *testing.T) {
 		}
 	}()
 	go func() {
-		result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `echo $$ > "$1"; trap '' TERM; printf '%070000d\n' 0; while :; do sleep 1; done`, "sh", pidFile}, Evidence: &EvidenceConfig{Store: store, Bucket: "test", Prefix: "native"}})
+		result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `echo $$ > "$1"; trap '' TERM; cat "$2"; while :; do sleep 1; done`, "sh", pidFile, payload}, Evidence: &EvidenceConfig{Store: store, Bucket: "test", Prefix: "output", Sealed: &SealedCaptureConfig{Identity: testCaptureIdentity()}}})
 		result.Zero()
 		done <- err
 	}()

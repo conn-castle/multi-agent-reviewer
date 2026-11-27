@@ -101,7 +101,7 @@ func TestCodexNativeReviewSessionAccounting(t *testing.T) {
 	for _, ephemeral := range []bool{true, false} {
 		dir := filepath.Join(root, fmt.Sprintf("evidence-%t", ephemeral))
 		req.OutputPath = filepath.Join(root, fmt.Sprintf("output-%t", ephemeral))
-		cfg := Config{Binary: binary, AuthSource: auth, Runtime: runtime, Credential: credential, Runner: codexLoopbackRunner{server.URL, ephemeral}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Model: req.Model, Reasoning: req.Reasoning, Operation: "review"}}
+		cfg := Config{Binary: binary, AuthSource: auth, Runtime: runtime, Credential: credential, Runner: codexLoopbackRunner{server.URL, ephemeral}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Provider: Codex, Model: req.Model, Reasoning: req.Reasoning, Operation: "review"}}
 		if err := (CodexReviewer{cfg}).Review(ctx, req); err != nil {
 			t.Fatalf("native review ephemeral=%v: %v", ephemeral, err)
 		}
@@ -124,9 +124,7 @@ func TestCodexNativeReviewSessionAccounting(t *testing.T) {
 			if u.Status != "complete" || u.Total == nil || *u.Total != want || u.RequestCount != 1 {
 				t.Fatalf("retained session accounting: %+v", u)
 			}
-			if ref := LocalEvidenceReference(dir, "native/index.json"); !ref.Complete {
-				t.Fatalf("unsafe local evidence handoff: %+v", ref)
-			}
+
 		}
 	}
 	entries, err := os.ReadDir(auth)

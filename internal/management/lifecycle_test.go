@@ -3,19 +3,22 @@ package management
 import (
 	"context"
 	"encoding/json"
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
-	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
 type lifecycleRead struct {
@@ -23,7 +26,10 @@ type lifecycleRead struct {
 	state lifecycle.State
 }
 
-func (s lifecycleRead) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+func (s lifecycleRead) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if key, ok := in.Key["sk"].(*dt.AttributeValueMemberS); !ok || key.Value != maintenance.Control {
+		return &dynamodb.GetItemOutput{}, nil
+	}
 	raw, _ := json.Marshal(s.state)
 	return &dynamodb.GetItemOutput{Item: map[string]dt.AttributeValue{"data": maintenance.S(string(raw)), "admission_open": &dt.AttributeValueMemberBOOL{Value: s.state.AdmissionOpen}, "admission_epoch": maintenance.N(s.state.AdmissionEpoch)}}, nil
 }
@@ -52,8 +58,9 @@ func TestAcceptedLifecycleDeliveryLaunchReceiptDoesNotExpireDuringLongRecovery(t
 	}
 }
 
-func TestTerminatedUnadmittedReplayDoesNotCreateEndlessFreshExecutions(t *testing.T) {
-	f, cloud, _, _, _, _ := liveStartFixture(t)
+func TestUnadmittedReplayRefreezesOnlyAfterEpochChanges(t *testing.T) {
+	f, cloud, _, store, _, _ := liveStartFixture(t)
+	ctx := t.Context()
 	state := lifecycle.State{AdmissionOpen: true, AdmissionEpoch: 7, Binding: lifecycle.Binding{InstallationID: 3, AppTable: "application"}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
@@ -62,20 +69,78 @@ func TestTerminatedUnadmittedReplayDoesNotCreateEndlessFreshExecutions(t *testin
 	defer server.Close()
 	f.h.Lifecycle = &lifecycle.AWS{Store: lifecycle.Store{API: lifecycleRead{state: state}, Table: "lifecycle"}, Dynamo: dynamodb.NewFromConfig(aws.Config{Region: "us-east-1", BaseEndpoint: aws.String(server.URL), Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")})}
 	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: f.h.Lifecycle.Dynamo, Table: "application"}
-	intent := lifecycle.Intent{RepositoryID: 42, Repository: "acme/widget", Pull: 7, SenderID: f.config.Owner.ID, InstallationID: 3, Delivery: "failed-unadmitted", Kind: "manual"}
-	if _, e := f.h.ReplayIntent(context.Background(), intent, 7); e != nil {
+	intent := lifecycle.Intent{RepositoryID: 42, Repository: "acme/widget", Pull: 7, InstallationID: 3, Delivery: "failed-unadmitted", Kind: "automatic"}
+	if _, e := f.h.ReplayIntent(ctx, intent, state.AdmissionEpoch); e != nil {
 		t.Fatal(e)
 	}
 	for _, execution := range cloud.executions {
 		execution.Status = "FAILED"
 	}
 	for range 3 {
-		if _, e := f.h.ReplayIntent(context.Background(), intent, 7); e == nil || !strings.Contains(e.Error(), "ended before admission") {
+		if _, e := f.h.ReplayIntent(ctx, intent, state.AdmissionEpoch); e == nil || !strings.Contains(e.Error(), "ended before admission") {
 			t.Fatalf("missing saved blocker: %v", e)
 		}
 	}
 	if len(cloud.starts) != 1 {
 		t.Fatalf("failed request launched %d executions", len(cloud.starts))
+	}
+
+	loadFrozen := func(index int) cloudstage.PrepareRequest {
+		t.Helper()
+		input, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(cloud.starts[index].Input)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if input.StoredInput == nil {
+			t.Fatal("replay did not pass an immutable input reference")
+		}
+		if err := cloudstage.HydrateExecution(ctx, store, &input); err != nil {
+			t.Fatal(err)
+		}
+		if input.Settings == nil || input.Deployment == nil {
+			t.Fatal("replay did not freeze settings and deployment")
+		}
+		return input
+	}
+	first := loadFrozen(0)
+	doc, err := f.h.Settings.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalize := doc.Defaults.NormalizeSelection()
+	normalize.Model = "updated-replay-model"
+	doc.Defaults.Normalize = &normalize
+	if err := f.h.Settings.Save(ctx, doc, doc.Revision); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := deployment.Load(ctx, store, first.Bucket, *first.Deployment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare := snapshot.Tasks["prepare"]
+	prepare.Definition = "arn:aws:ecs:us-east-1:123456789012:task-definition/prepare:2"
+	snapshot.Tasks["prepare"] = prepare
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.h.Reviews.Clients.SSM = deploymentParameter{string(raw)}
+
+	state.AdmissionEpoch++
+	f.h.Lifecycle.Store.API = lifecycleRead{state: state}
+	replayed, err := f.h.ReplayIntent(ctx, intent, state.AdmissionEpoch)
+	if err != nil || replayed.RunID == first.RunID || len(cloud.starts) != 2 {
+		t.Fatalf("reopening did not launch a new replay: %+v, %v, starts=%d", replayed, err, len(cloud.starts))
+	}
+	current := loadFrozen(1)
+	if current.RunID != replayed.RunID || current.LifecycleEpoch != state.AdmissionEpoch ||
+		current.Settings.Revision != doc.Revision+1 || current.Settings.Settings.NormalizeSelection() != normalize ||
+		first.Settings.Settings.NormalizeSelection() == normalize || *current.Deployment == *first.Deployment {
+		t.Fatalf("replay did not use the new epoch and configuration: %+v", current)
+	}
+	retained, err := deployment.Load(ctx, store, current.Bucket, *current.Deployment)
+	if err != nil || retained.Tasks["prepare"] != prepare {
+		t.Fatalf("replay retained the wrong deployment: %+v, %v", retained, err)
 	}
 }
 

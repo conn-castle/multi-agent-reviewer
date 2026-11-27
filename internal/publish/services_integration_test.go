@@ -77,8 +77,12 @@ func TestLocalServicesPublication(t *testing.T) {
 			req := fx.request(!failure)
 			req.Bucket = bucket
 			for key, body := range fx.store.objects {
+				contentType := "application/octet-stream"
+				if strings.HasSuffix(key, ".gz") {
+					contentType = "application/gzip"
+				}
 				size, sum := artifacts.HashBytes(body)
-				if err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(body), size, sum, "application/octet-stream"); err != nil {
+				if err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(body), size, sum, contentType); err != nil {
 					t.Fatal(err)
 				}
 				var read bytes.Buffer
@@ -90,11 +94,21 @@ func TestLocalServicesPublication(t *testing.T) {
 				}
 			}
 			// Conditional writes must not overwrite the retained evidence.
-			key := fx.key("run-manifest.json")
+			key := fx.key(artifacts.PrepareResultPath)
 			body := fx.store.objects[key]
-			size, sum := artifacts.HashBytes(body)
-			if err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(body), size, sum, "application/json"); !errors.Is(err, artifacts.ErrAlreadyExists) {
+			if len(body) == 0 {
+				t.Fatal("Prepare result fixture is missing")
+			}
+			replacement := bytes.Clone(body)
+			replacement[len(replacement)-1] ^= 1
+			replacementSize, replacementSHA := artifacts.HashBytes(replacement)
+			if err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(replacement), replacementSize, replacementSHA, "application/gzip"); !errors.Is(err, artifacts.ErrAlreadyExists) {
 				t.Fatalf("immutable write not enforced: %v", err)
+			}
+			size, sum := artifacts.HashBytes(body)
+			var original bytes.Buffer
+			if err := store.GetVerified(ctx, bucket, key, &original, size, sum); err != nil || !bytes.Equal(original.Bytes(), body) {
+				t.Fatalf("original Prepare result was not preserved: %v", err)
 			}
 			var bad bytes.Buffer
 			if err := store.GetVerified(ctx, bucket, key, &bad, size, strings.Repeat("0", 64)); err == nil {

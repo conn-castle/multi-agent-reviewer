@@ -43,26 +43,12 @@ func ReviewResultPath(provider, reviewerKey, attemptID string) string {
 }
 
 func ReviewAttemptID(path, provider, reviewerKey string) (string, bool) {
-	for _, stem := range []struct{ prefix, suffix string }{
-		{"providers/" + provider + "/review/", "/manifest.json"},
-		{"review/" + provider + "/" + reviewerKey + "/", "/" + ReviewResultFile},
-	} {
-		id, ok := strings.CutPrefix(path, stem.prefix)
-		if ok {
-			id, ok = strings.CutSuffix(id, stem.suffix)
-			if ok && artifacts.ValidID(id) {
-				return id, true
-			}
-		}
+	id, ok := strings.CutPrefix(path, "review/"+provider+"/"+reviewerKey+"/")
+	if !ok {
+		return "", false
 	}
-	return "", false
-}
-
-func NativeSourcePath(commitPath, provider, attemptID string) string {
-	if strings.HasSuffix(commitPath, "/"+ReviewResultFile) {
-		return commitPath
-	}
-	return ProviderOutputPath(provider, attemptID)
+	id, ok = strings.CutSuffix(id, "/"+ReviewResultFile)
+	return id, ok && artifacts.ValidID(id)
 }
 
 func EncodeReviewResult(result ReviewResult) ([]byte, error) {
@@ -221,7 +207,7 @@ func DecodeReviewManifest(body io.Reader) (ProviderAttempt, error) {
 	if err := dec.Decode(&manifest); err != nil {
 		return ProviderAttempt{}, fmt.Errorf("decode review result manifest: %w", err)
 	}
-	if err := validateProviderAttempt(manifest, true); err != nil {
+	if err := validateProviderAttempt(manifest); err != nil {
 		return ProviderAttempt{}, err
 	}
 	return manifest, nil
@@ -243,7 +229,7 @@ func (r ReviewResult) validate() error {
 	if r.SchemaVersion != ReviewResultSchema {
 		return fmt.Errorf("review result schema is invalid")
 	}
-	if err := validateProviderAttempt(r.Manifest, true); err != nil {
+	if err := validateProviderAttempt(r.Manifest); err != nil {
 		return err
 	}
 	if r.Manifest.NativeOutput != nil {

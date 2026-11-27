@@ -45,7 +45,7 @@ func TestAuthenticateServiceFailuresCarryAttemptCorrelation(t *testing.T) {
 	api := &fakeECS{describeErr: throttled, stopErr: throttled, run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
 	var attemptID string
 	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard, Progress: func(id, _ string) { attemptID = id }},
-		Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+		Clients{Barrier: openAdmission{}, ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
 	if err == nil || attemptID == "" {
 		t.Fatalf("err=%v attempt=%q", err, attemptID)
 	}
@@ -73,7 +73,7 @@ func TestStartServiceFailureCarriesRunID(t *testing.T) {
 	records := captureServiceFailures(t)
 	cause := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "sensitive SDK text"}
 	var out bytes.Buffer
-	started, err := Start(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true, Stdout: &out}, Clients{SFN: &fakeSFN{startErr: cause}}, Outputs{FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket"})
+	started, err := startWithAdmission(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true, Stdout: &out}, Clients{SFN: &fakeSFN{startErr: cause}}, Outputs{FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket"})
 	if err == nil {
 		t.Fatal("failed start succeeded")
 	}

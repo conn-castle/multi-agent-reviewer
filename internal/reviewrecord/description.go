@@ -14,7 +14,6 @@ import (
 )
 
 const (
-	DescriptionPath     = "review-description.json"
 	DescriptionVersion  = "review-description.v1"
 	DescriptionSource   = "github_preparation"
 	MaxDescriptionBytes = 32 << 10

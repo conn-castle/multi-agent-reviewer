@@ -92,7 +92,7 @@ func TestVerifiedUploadRecovery(t *testing.T) {
 			}
 			body := []byte("abcdef")
 			size, sum := HashBytes(body)
-			key := "runs/abcdefghijklmnop/diff.patch"
+			key := "runs/abcdefghijklmnop/publish/0-0/result.json"
 			err := PutVerified(context.Background(), &S3{Client: c}, "mar-test", key, bytes.NewReader(body), size, sum, "text/plain")
 			if (err == nil) != tc.success || c.putsAttempted != tc.puts {
 				t.Fatalf("puts=%d err=%v", c.putsAttempted, err)
@@ -124,7 +124,7 @@ func TestVerifiedDownloadRecovery(t *testing.T) {
 			t.Parallel()
 			body := []byte("abcdef")
 			size, sum := HashBytes(body)
-			key := "runs/abcdefghijklmnop/diff.patch"
+			key := "runs/abcdefghijklmnop/publish/0-0/result.json"
 			c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, mode: mode}
 			if mode == "wrong-hash" {
 				_, sum = HashBytes([]byte("ghijkl"))
@@ -157,7 +157,7 @@ func TestVerifiedDownloadRecovery(t *testing.T) {
 }
 
 func TestExactReadRecoversWithoutDuplicatingOutput(t *testing.T) {
-	key := "runs/abcdefghijklmnop/run-manifest.json"
+	key := "runs/abcdefghijklmnop/prepare/result.json.gz"
 	body := []byte(`{"hello":"world"}`)
 	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, mode: "broken-download"}
 	var output bytes.Buffer
@@ -173,7 +173,7 @@ func TestCancelledUploadDoesNotWrite(t *testing.T) {
 	cancel()
 	c := &unreliableS3{memoryS3: &memoryS3{t: t}}
 	size, sum := HashBytes([]byte("a"))
-	err := PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/diff.patch", strings.NewReader("a"), size, sum, "text/plain")
+	err := PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/publish/0-0/result.json", strings.NewReader("a"), size, sum, "text/plain")
 	if !errors.Is(err, context.Canceled) || c.putsAttempted != 0 {
 		t.Fatalf("puts=%d err=%v", c.putsAttempted, err)
 	}
@@ -206,7 +206,7 @@ func TestUploadEndingWithCallerBudgetKeepsServiceDiagnosis(t *testing.T) {
 			defer cancel(nil)
 			c := &expiringPutS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, expire: func() { cancel(marker) }, err: tc.err}
 			size, sum := HashBytes([]byte("a"))
-			err := PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/preparation.json", strings.NewReader("a"), size, sum, "application/json")
+			err := PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/prepare/result.json.gz", strings.NewReader("a"), size, sum, "application/json")
 			if d, ok := ServiceDetails(err); !ok || d.RequestID != tc.err.request || d.HTTPStatus != tc.err.status {
 				t.Fatalf("service diagnosis lost: %+v %v", d, err)
 			}
@@ -225,7 +225,7 @@ func TestAmbiguousUploadProbesBeforeReadingAbsentObject(t *testing.T) {
 	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: "conditioned-transient"}
 	body := []byte("abcdef")
 	size, sum := HashBytes(body)
-	key := "runs/abcdefghijklmnop/diff.patch"
+	key := "runs/abcdefghijklmnop/publish/0-0/result.json"
 	if err := PutVerified(context.Background(), &S3{Client: c}, "mar-test", key, bytes.NewReader(body), size, sum, "text/plain"); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func TestRetriedStorageFailureNamesTheObjectKey(t *testing.T) {
 	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: "conditioned-transient"}
 	body := []byte("abcdef")
 	size, sum := HashBytes(body)
-	key := "runs/abcdefghijklmnop/diff.patch"
+	key := "runs/abcdefghijklmnop/publish/0-0/result.json"
 	if err := PutVerified(context.Background(), &S3{Client: c}, "mar-test", key, bytes.NewReader(body), size, sum, "text/plain"); err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +332,7 @@ func TestRetriedAttemptsLogServiceFailuresAtTheirRetryLevel(t *testing.T) {
 			if tc.hint != nil {
 				ctx = tc.hint(ctx)
 			}
-			_ = PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), size, sum, "text/plain")
+			_ = PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/publish/0-0/result.json", bytes.NewReader(body), size, sum, "text/plain")
 			if got := serviceFailureLevels(t, logs()); strings.Join(got, ",") != strings.Join(tc.want, ",") {
 				t.Fatalf("service_failure levels = %v, want %v\n%s", got, tc.want, logs())
 			}
@@ -342,7 +342,7 @@ func TestRetriedAttemptsLogServiceFailuresAtTheirRetryLevel(t *testing.T) {
 
 func TestRecoveredReadsLogInterruptedAttemptsAtDebug(t *testing.T) {
 	logs := captureLogs(t)
-	key := "runs/abcdefghijklmnop/run-manifest.json"
+	key := "runs/abcdefghijklmnop/prepare/result.json.gz"
 	body := []byte(`{"hello":"world"}`)
 	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, mode: "broken-download"}
 	if _, _, err := (&S3{Client: c}).GetExact(context.Background(), "mar-test", key, io.Discard, 1024); err != nil {

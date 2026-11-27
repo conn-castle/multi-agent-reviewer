@@ -18,7 +18,7 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 
 	settings.Normalize = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
 	settings.Consolidate = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
-	for i := 0; i < 40; i++ {
+	for i := 0; i < reviewsettings.MaxEnabledReviewers; i++ {
 		id := fmt.Sprintf("opus-%02d", i)
 		settings.Instances = append(settings.Instances, reviewsettings.Instance{ID: id, Label: "Identical comparison reviewer", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
 		input.Providers = append(input.Providers, ProviderWork{ReviewerID: id, Provider: "claude", ProviderAttemptID: fmt.Sprintf("claudeattempt%03d", i)})
@@ -28,9 +28,6 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(body) < 8192 {
-		t.Fatal("fixture does not exceed ECS override limit")
-	}
 	size, sum := artifacts.HashBytes(body)
 	ref := &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
 	store := &memStore{objects: map[string][]byte{"runs/" + input.RunID + "/" + StoredInputPath: body}}
@@ -39,7 +36,7 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	scheduled.Settings = nil
 	scheduled.StoredInput = ref
 	scheduledRaw, _ := json.Marshal(scheduled)
-	if decoded, err := DecodeExecutionInput(scheduledRaw); err != nil || len(decoded.Providers) != 40 {
+	if decoded, err := DecodeExecutionInput(scheduledRaw); err != nil || len(decoded.Providers) != reviewsettings.MaxEnabledReviewers {
 		t.Fatal("compact workflow schedule rejected", err)
 	}
 	if _, err := DecodePrepare(scheduledRaw); err == nil {
@@ -55,7 +52,7 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = decoded.hydrate(context.Background(), store); err != nil || len(decoded.Providers) != 40 || len(decoded.Settings.Settings.Instances) != 40 {
+	if err = decoded.hydrate(context.Background(), store); err != nil || len(decoded.Providers) != reviewsettings.MaxEnabledReviewers || len(decoded.Settings.Settings.Instances) != reviewsettings.MaxEnabledReviewers {
 		t.Fatal("lost immutable list", err)
 	}
 	if decoded.Admission == nil || *decoded.Admission != *compact.Admission {
@@ -72,11 +69,11 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 		t.Fatal("obsolete path field accepted")
 	}
 	norm := ConsolidateRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: 7, ConsolidationAttemptID: input.ConsolidationAttemptID, StoredInput: ref}
-	if err = norm.hydrate(context.Background(), store); err != nil || len(norm.Providers) != 40 {
+	if err = norm.hydrate(context.Background(), store); err != nil || len(norm.Providers) != reviewsettings.MaxEnabledReviewers {
 		t.Fatal("normalization lost inputs", err)
 	}
 	final := PublishRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: 7, ConsolidationAttemptID: input.ConsolidationAttemptID, StoredInput: ref}
-	if err = final.hydrate(context.Background(), store); err != nil || len(final.Providers) != 40 {
+	if err = final.hydrate(context.Background(), store); err != nil || len(final.Providers) != reviewsettings.MaxEnabledReviewers {
 		t.Fatal("Publish lost inputs", err)
 	}
 	wrongRoute := compact

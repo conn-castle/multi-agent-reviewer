@@ -27,6 +27,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -141,12 +142,16 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					return nil, (reviewer.GrokReviewer{Config: cfg}).Review(ctx, reviewer.ReviewRequest{CheckoutPath: job.Checkout, BaseCommit: job.Base, HeadCommit: job.Head, OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
 				},
 				RunFindingsAgent: func(ctx context.Context, job containerrun.FindingsAgentJob) ([]int, error) {
-					response, err := os.ReadFile(filepath.Join(corpus, "pr24-"+job.Operation+".json"))
-					if err != nil {
-						return nil, err
-					}
-					if scenario == "malformed-normalizer" {
+					response := []byte("Findings submitted through the tool.")
+					switch {
+					case scenario == "malformed-normalizer":
 						response = []byte(`{"segments":`)
+					case job.Operation == string(findings.OpConsolidate):
+						var err error
+						response, err = os.ReadFile(filepath.Join(corpus, "pr24-group.json"))
+						if err != nil {
+							return nil, err
+						}
 					}
 					responsePath := filepath.Join(job.OutputDir, "fixture-response")
 					writeHermeticFile(t, responsePath, response, 0600)
@@ -230,7 +235,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					t.Fatal("unsafe evidence reached S3")
 				}
 			}
-			keys, err := store.ListKeys(ctx, bucket, artifacts.RunPrefix(result.RunID)+"/review/")
+			keys, err := testevidence.ListKeys(ctx, client, bucket, artifacts.RunPrefix(result.RunID)+"/review/")
 			if err != nil || !slices.Equal(keys, []string{key}) {
 				t.Fatalf("unexpected Review objects: %q %v", keys, err)
 			}

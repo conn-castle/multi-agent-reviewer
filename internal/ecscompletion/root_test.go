@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -148,74 +148,26 @@ func fullStderrPipe(t *testing.T) (*os.File, *os.File) {
 	return reader, writer
 }
 
-type timingBudgetStore struct {
-	deadline time.Time
-	calls    int
-}
-
-func (*timingBudgetStore) HeadBucket(context.Context, string) error { return nil }
-func (s *timingBudgetStore) PutImmutable(ctx context.Context, _, _ string, _ io.Reader, _ int64, _, _ string) error {
-	s.calls++
-	s.deadline, _ = ctx.Deadline()
-	return nil
-}
-func (*timingBudgetStore) GetVerified(context.Context, string, string, io.Writer, int64, string) error {
-	return errors.New("unexpected recovery read")
-}
-func (*timingBudgetStore) GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error) {
-	return 0, "", errors.New("unexpected recovery read")
-}
-
-// The ordinary host suite is unprivileged; candidate image qualification runs
-// this public Begin -> Trace.Finish boundary as root with network disabled.
-func TestRootTimingLeavesCompletionBudget(t *testing.T) {
+func TestRootReservesTimeForCompletionBeforeProbingTaskMetadata(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("requires isolated root container")
+		t.Skip("trusted completion requires root")
 	}
-	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	t.Setenv(BrokerEnv, "broker")
+	t.Setenv(TokenEnv, "synthetic-token")
+	t.Setenv(DeadlineEnv, time.Now().Add(time.Minute).Format(time.RFC3339Nano))
 	t.Setenv("MAR_EXECUTION_DEADLINE", "")
-	for _, parentEarlier := range []bool{false, true} {
-		t.Run(map[bool]string{false: "hard_timer", true: "earlier_parent"}[parentEarlier], func(t *testing.T) {
-			t.Setenv(TokenEnv, "PRIVATE_SYNTHETIC_TOKEN")
-			t.Setenv(BrokerEnv, "broker")
-			hard := time.Now().Add(17 * time.Second)
-			parent := context.Background()
-			if parentEarlier {
-				var cancel context.CancelFunc
-				parent, cancel = context.WithDeadline(parent, hard)
-				defer cancel()
-				hard = hard.Add(3 * time.Second)
-			}
-			t.Setenv(DeadlineEnv, hard.Format(time.RFC3339Nano))
-			ctx, finish, root, err := Begin(parent)
-			defer finish()
-			if err != nil || root == nil {
-				t.Fatalf("completion setup failed: %v", err)
-			}
-			effective, _ := ctx.Deadline()
-			store := &timingBudgetStore{}
-			ctx, trace, err := telemetry.With(ctx, store, "mar-test", "runs/abcdefghijklmnop/timing")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = trace.Finish(ctx); err != nil {
-				t.Fatal(err)
-			}
-			// The log budget's grouping-deadline fixture installs this cutoff.
-			if store.calls != 1 || !store.deadline.Equal(effective.Add(-logbudget.DiagnosticReserve)) {
-				t.Fatalf("timing cutoff is not the bound minus logbudget.DiagnosticReserve (%s): uploads=%d deadline=%s effective=%s",
-					logbudget.DiagnosticReserve, store.calls, store.deadline, effective)
-			}
-		})
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "http://169.254.170.2/task-metadata")
+	parent, cancel := context.WithTimeout(t.Context(), completionBudget)
+	defer cancel()
+	bounded, finish, _, err := Begin(parent)
+	defer finish()
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-// TestRootTimingLeavesCompletionBudget ties the cutoff Begin installs to
-// logbudget.DiagnosticReserve exactly, but runs only as root. This test runs
-// everywhere and detects a change to completionBudget; it cannot detect a
-// change to the one-second exit margin Begin adds, which is a literal in Begin.
-func TestBudgetUsesProductionDiagnosticReserve(t *testing.T) {
-	if completionBudget+time.Second != logbudget.DiagnosticReserve {
-		t.Fatalf("Begin reserves %s for callback and exit, budget assumes %s", completionBudget+time.Second, logbudget.DiagnosticReserve)
+	// Prevent I/O even if the reserve were accidentally removed.
+	cancel()
+	_, trace := telemetry.Collect(bounded, "review", "abcdefghijklmnop")
+	if err := trace.CaptureTask(bounded); failure.Message(err) != "task timing metadata could not be retained: stage started inside the host completion reserve" {
+		t.Fatalf("task probe entered completion reserve: %v", err)
 	}
 }

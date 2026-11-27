@@ -65,7 +65,7 @@ func TestFindingsProjectionDoesNotRetainCallLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.root.Close()
-	p := projection{ctx: t.Context(), source: d, run: run, prefix: "runs/" + run + "/", objects: map[string]object{}, manifestRoster: map[string]string{"codex": "codex"}}
+	p := projection{ctx: t.Context(), source: d, run: run, prefix: "runs/" + run + "/", manifestReason: missing, objects: map[string]object{}}
 	_, inputHash := artifacts.HashBytes([]byte("fixture input"))
 	for _, op := range []findings.Operation{findings.OpNormalize, findings.OpConsolidate} {
 		t.Run(string(op), func(t *testing.T) {
@@ -117,45 +117,5 @@ func TestFindingsProjectionDoesNotRetainCallLogs(t *testing.T) {
 				t.Fatalf("projection accepted truncated attempt: %s", reason)
 			}
 		})
-	}
-}
-
-func TestHistoricalConsolidatePartReferenceIsLayoutGap(t *testing.T) {
-	const run, id = "abcdefghijklmnop", "normalization001"
-	rel := manifests.ConsolidationAttemptPath(id)
-	root := t.TempDir()
-	d, err := openDirectory(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.root.Close()
-	logKey := "runs/" + run + "/" + manifests.ConsolidationCallLogPath(id)
-	file := filepath.Join(root, logKey)
-	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		ref, reason string
-	}{
-		{"normalization/" + id + "/evidence/call-01/agent-output/000001.gz", layout},
-		{"normalization/" + id + "/evidence/../../different/000001.gz", invalid},
-		{"normalization/otherattempt0001/evidence/call-01/index.json", invalid},
-	} {
-		body, err := findings.EncodeCallLog([]findings.CallRecord{{Operation: string(findings.OpConsolidate), ExecutionEvidence: &reviewer.EvidenceReference{
-			Path: tc.ref, Complete: true, SHA256: strings.Repeat("a", 64), SizeBytes: 12,
-		}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(file, body, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		size, sum := artifacts.HashBytes(body)
-		a := attempt{rel: rel, consolidate: &manifests.ConsolidationAttempt{SchemaVersion: manifests.ConsolidationAttemptSchema, ConsolidationAttemptID: id,
-			CallLog: &manifests.RetainedObject{Path: "call-log", SizeBytes: size, SHA256: sum}}}
-		p := projection{ctx: t.Context(), source: d, prefix: "runs/" + run + "/", objects: map[string]object{}}
-		if ref := p.historicalConsolidateCapture(&a); ref != nil || len(p.issues) != 1 || p.issues[0].Reason != tc.reason {
-			t.Fatalf("%s produced reference %+v, issues %+v", tc.ref, ref, p.issues)
-		}
 	}
 }

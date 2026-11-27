@@ -1,6 +1,9 @@
+// Package taskproof verifies immutable token-free ECS STOPPED evidence.
 package taskproof
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -39,6 +42,44 @@ type StopReport struct {
 	Unavailable     map[string]string `json:"unavailable,omitempty"`
 }
 
+// Confirm requires a retained stop report with a valid stop code for this task.
+func Confirm(ctx context.Context, store artifacts.Store, bucket, cluster, task, group string) error {
+	body, err := readStopProof(ctx, store, bucket, ReportKey(task))
+	if err != nil {
+		return err
+	}
+	if body == nil {
+		return errors.New("retained ECS STOPPED evidence missing")
+	}
+	report, err := DecodeStopReport(body, cluster, task, group)
+	if err != nil {
+		return err
+	}
+	if report.StopCode == nil {
+		return errors.New("retained ECS stop report lacks a valid stop code")
+	}
+	return nil
+}
+
+func readStopProof(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, error) {
+	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
+	if err != nil || probed && !found {
+		return nil, err
+	}
+	var body bytes.Buffer
+	_, _, err = store.GetExact(ctx, bucket, key, &body, MaxStopReportBytes)
+	if !probed && artifacts.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if body.Len() == 0 {
+		return nil, errors.New("retained ECS STOPPED evidence empty")
+	}
+	return body.Bytes(), nil
+}
+
 func ReportKey(task string) string {
 	sum := sha256.Sum256([]byte(task))
 	return ReportPrefix + hex.EncodeToString(sum[:]) + ".json"
@@ -56,25 +97,15 @@ func ValidReportStopCode(code string) bool {
 
 // DecodeStopReport decodes a stored report for the expected task identity.
 func DecodeStopReport(body []byte, cluster, task, group string) (StopReport, error) {
-	report, err := decodeStopReport(body, cluster, task, group)
-	if err != nil {
-		return StopReport{}, err
-	}
-	if report.StopCode != nil && !ValidReportStopCode(*report.StopCode) {
-		return StopReport{}, errors.New("ECS stop report stop code invalid")
-	}
-	return report, nil
-}
-
-// decodeStopReport verifies the structure and identity independently of the
-// stop code, which may be unavailable in an otherwise trustworthy report.
-func decodeStopReport(body []byte, cluster, task, group string) (StopReport, error) {
 	var report StopReport
 	if len(body) > MaxStopReportBytes || artifacts.DecodeRecord(body, &report) != nil {
 		return StopReport{}, errors.New("ECS stop report invalid")
 	}
 	if err := report.validate(cluster, task, group); err != nil {
 		return StopReport{}, err
+	}
+	if report.StopCode != nil && !ValidReportStopCode(*report.StopCode) {
+		return StopReport{}, errors.New("ECS stop report stop code invalid")
 	}
 	return report, nil
 }

@@ -45,7 +45,7 @@ func admittedPreparation(t *testing.T, store *memoryStore, run, base, head strin
 	}
 	_, sum := artifacts.HashBytes(preparationTestJSON(t, req))
 	body := preparationTestJSON(t, cloudstage.AdmissionHandoff{
-		Schema: "admission.v1", InputSHA256: sum, RepositoryID: 42,
+		Schema: "admission.v2", InputSHA256: sum, RepositoryID: 42,
 		Admission: reviewprogress.Admission{RunID: run, Ordinal: 1, Base: base, Head: head},
 	})
 	store.objects["runs/"+run+"/admission.json"] = body
@@ -211,11 +211,6 @@ func TestLivePreparationDescriptionResponse(t *testing.T) {
 		}
 	}
 	firstWrites := store.writes
-	for key := range store.objects {
-		if strings.HasSuffix(key, "review-description.json") {
-			t.Fatal("preparation wrote the description to S3")
-		}
-	}
 
 	pull = bare()
 	pull["user"] = nil // Ghost author.

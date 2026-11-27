@@ -23,7 +23,6 @@ import (
 
 const AdmissionPath = "admission.json"
 const AdmissionSchema = "admission.v2"
-const legacyAdmissionSchema = "admission.v1"
 
 // admissionDeadlineReserve ends admission work this long before the Lambda
 // deadline, so a stalled dependency (SSM, GitHub, DynamoDB, S3) still ends in
@@ -212,14 +211,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			return result, existingObjectFailure("existing admission handoff", err)
 		}
 		if !bytes.Equal(existing.Bytes(), body) {
-			// A redrive may meet the same immutable admission written before
-			// this release. Reuse its exact identity if only the schema differs.
-			handoff.Schema = legacyAdmissionSchema
-			legacy, encodeErr := json.Marshal(handoff)
-			if encodeErr != nil || !bytes.Equal(existing.Bytes(), legacy) {
-				return result, existingObjectFailure("existing admission handoff", artifacts.ErrIntegrity)
-			}
-			size, sum = artifacts.HashBytes(existing.Bytes())
+			return result, existingObjectFailure("existing admission handoff", artifacts.ErrIntegrity)
 		}
 	}
 	if err != nil {
@@ -242,7 +234,7 @@ func existingObjectFailure(what string, err error) error {
 
 func validateHandoff(h AdmissionHandoff, req PrepareRequest, accepted bool) error {
 	a := h.Admission
-	if (h.Schema != AdmissionSchema && h.Schema != legacyAdmissionSchema) || h.InputSHA256 != admissionInputHash(req) || h.RepositoryID < 1 || a.RunID != req.RunID || a.Automatic != req.Automatic || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base || (accepted && (a.Rejection != "" || a.Ordinal < 1)) {
+	if h.Schema != AdmissionSchema || h.InputSHA256 != admissionInputHash(req) || h.RepositoryID < 1 || a.RunID != req.RunID || a.Automatic != req.Automatic || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base || (accepted && (a.Rejection != "" || a.Ordinal < 1)) {
 		return failure.New("admission handoff does not match preparation")
 	}
 	return nil
@@ -263,7 +255,7 @@ func DecodeAdmissionRecord(raw []byte, runID string) (AdmissionHandoff, error) {
 		return h, failure.Wrap("admission record is invalid", err)
 	}
 	a := h.Admission
-	if (h.Schema != AdmissionSchema && h.Schema != legacyAdmissionSchema) ||
+	if h.Schema != AdmissionSchema ||
 		!artifacts.ValidSHA256(h.InputSHA256) || h.RepositoryID < 1 || a.RunID != runID ||
 		a.Ordinal < 0 || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base {
 		return h, failure.New("admission record identity is invalid")

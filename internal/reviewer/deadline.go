@@ -22,8 +22,8 @@ import (
 // 210.04 seconds up.
 //
 // The full worst-case sum of existing bounds rounds up to 411 seconds.
-// The reserve excludes launch recovery, the deferred second close, timing
-// writes, and credential release. Diagnostic follower joins, detached
+// The reserve excludes launch recovery, the deferred second close, and
+// credential release. Diagnostic follower joins, detached
 // dispatch copies to EOF, and the drain's wait for its uploader after the
 // drain timer cancels it have no deadline of their own and are expected to
 // take well under a second on local disk. The existing hard exit ends any

@@ -98,7 +98,7 @@ func TestPrepareKeepsFailedPhaseForClassifiedErrorWithoutOne(t *testing.T) {
 func storeAdmission(t *testing.T, objects map[string][]byte, body func([]byte) []byte) []byte {
 	t.Helper()
 	req := admissionRequest()
-	handoff := AdmissionHandoff{Schema: "admission.v1", InputSHA256: admissionInputHash(req), RepositoryID: 42, Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
+	handoff := AdmissionHandoff{Schema: "admission.v2", InputSHA256: admissionInputHash(req), RepositoryID: 42, Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
 	return putAdmission(t, req, handoff, objects, body)
 }
 func putAdmission(t *testing.T, req PrepareRequest, handoff AdmissionHandoff, objects map[string][]byte, tamper func([]byte) []byte) []byte {
@@ -515,68 +515,6 @@ func TestPreparationRetainsReviewRangeWithoutSummary(t *testing.T) {
 				if line["msg"] == "preparation_completion" || strings.Contains(fmt.Sprint(line), "PRIVATE_SCOPE_REASON") {
 					t.Fatalf("stored preparation facts leaked: %v", line)
 				}
-			}
-		})
-	}
-}
-
-func TestPrepareRedrivesLegacyCommitAndRejectsLegacyPartial(t *testing.T) {
-	for _, name := range []string{"committed", "corrupt diff", "checkout only"} {
-		t.Run(name, func(t *testing.T) {
-			usePrepareWorkRoot(t)
-			req := admissionRequest()
-			prefix := artifacts.RunPrefix(req.RunID) + "/"
-			objects := map[string][]byte{}
-			raw := storeAdmission(t, objects, nil)
-			record, err := DecodeAdmissionRecord(objects[prefix+"admission.json"], req.RunID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			result, err := stubSnapshot(t.Context(), prepare.Request{RunID: req.RunID,
-				Owner: "acme", Name: "widget", PullNumber: req.PullNumber, RepositoryID: record.RepositoryID,
-				ReviewerIDs: []string{"codex"}, Admission: &record.Admission, WorkDir: prepareWorkRoot}, prepare.Deps{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			checkout, err := os.ReadFile(filepath.Join(prepareWorkRoot, "checkout.tar.gz"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			objects[prefix+"checkout.tar.gz"] = checkout
-			if name != "checkout only" {
-				diff, err := os.ReadFile(filepath.Join(prepareWorkRoot, "diff.patch"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if name == "corrupt diff" {
-					diff = []byte(strings.Repeat("x", len(diff)))
-				}
-				objects[prefix+"diff.patch"] = diff
-				objects[prefix+"run-manifest.json"] = result.ManifestBytes
-			}
-			store := &recordedAdmissionStore{admissionStore: &admissionStore{memStore: memStore{objects: objects}}}
-			host := Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) {
-				t.Fatal("legacy replay minted credentials or proceeded to new work")
-				return "", nil
-			}}
-			out, err := Prepare(t.Context(), raw, host)
-			switch name {
-			case "committed":
-				if err != nil || out.Classification != "success" {
-					t.Fatalf("committed legacy replay=%+v, err=%v", out, err)
-				}
-			case "corrupt diff":
-				if err == nil || !strings.Contains(err.Error(), "failed checksum") {
-					t.Fatalf("corrupt legacy diff replay=%+v, err=%v", out, err)
-				}
-			case "checkout only":
-				if err == nil || !strings.Contains(err.Error(), "partial preparation upload") ||
-					!strings.Contains(err.Error(), prefix+"checkout.tar.gz") {
-					t.Fatalf("legacy partial replay=%+v, err=%v", out, err)
-				}
-			}
-			if len(store.writes) != 0 {
-				t.Fatalf("legacy replay attempted writes: %v", store.writes)
 			}
 		})
 	}

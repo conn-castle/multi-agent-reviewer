@@ -2,7 +2,6 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"html"
 	"net/url"
@@ -10,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -114,90 +112,6 @@ func TestReviewerListOverRosterLimitIsRejectedWithTheLimit(t *testing.T) {
 			if table.puts != 0 {
 				t.Fatal("a roster over the limit was written")
 			}
-		})
-	}
-}
-
-// A repository saved over the roster limit before the limit existed blocks
-// saves elsewhere. The page names the limit but does not point at the values
-// being edited, which are not the cause.
-func TestRosterRefusalFromAnotherScopeDoesNotBlameTheEditedValues(t *testing.T) {
-	f := newFixture(t)
-	d := reviewsettings.Empty()
-	d.Revision = 1
-	var instances []reviewsettings.Instance
-	for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
-		instances = append(instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%02d", i), Provider: "codex", Label: fmt.Sprintf("Codex %d", i), Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}})
-	}
-	d.Repositories["42"] = reviewsettings.Override{Name: "acme/crowded", Instances: instances}
-	raw, _ := json.Marshal(d)
-	table := &settingsTable{item: map[string]dynamodbtypes.AttributeValue{"pk": &dynamodbtypes.AttributeValueMemberS{Value: reviewsettings.Key}, "data": &dynamodbtypes.AttributeValueMemberS{Value: string(raw)}, "revision": &dynamodbtypes.AttributeValueMemberN{Value: "1"}}}
-	f.h.Settings = reviewsettings.DynamoStore{API: table, Table: "settings"}
-	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
-		return InstallationStatus{Total: 2, Repositories: []Repository{{ID: 42, Name: "acme/crowded"}, {ID: 43, Name: "acme/widget"}}}, nil
-	}
-	cookie := f.login(t)
-	page := f.request("GET", "/settings?repository=43", nil, cookie)
-	form := url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, page)}, "revision": {"1"}, "repository": {"43"}, "automatic_followups": {"3"}, "reviewers_inherit": {"on"}, "_normalization_inherit": {"on"}, "_combination_inherit": {"on"}}
-
-	logs := captureLogs(t)
-	w := f.request("POST", "/settings", form, cookie)
-	body := html.UnescapeString(w.Body.String())
-	if w.Code != 400 || !strings.Contains(body, reviewsettings.ErrTooManyReviewers.Error()) || strings.Contains(body, "Check the values below") || !strings.Contains(body, "Those settings are not the ones shown below") {
-		t.Fatalf("status %d:\n%s", w.Code, body)
-	}
-	if !strings.Contains(body, "Your entries are still shown below") || !strings.Contains(body, "load the current revision before retrying") || strings.Contains(body, "to discard them") {
-		t.Fatal("outside-scope refusal has misleading reload guidance", body)
-	}
-	assertFields(t, logs.find("management_request_rejected", "too_many_reviewers"), map[string]any{"repository_id": 43, "max_enabled_reviewers": reviewsettings.MaxEnabledReviewers})
-	if table.puts != 0 {
-		t.Fatal("settings were written")
-	}
-}
-
-func TestRosterRefusalDuringRemovalUsesRemovalGuidance(t *testing.T) {
-	for _, mode := range []string{"resolved", "unresolved", "inaccessible"} {
-		t.Run(mode, func(t *testing.T) {
-			f := newFixture(t)
-			d := reviewsettings.Empty()
-			d.Revision = 1
-			var instances []reviewsettings.Instance
-			for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
-				instances = append(instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%02d", i), Provider: "codex", Label: fmt.Sprintf("Codex %d", i), Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}})
-			}
-			d.Repositories["43"] = reviewsettings.Override{Name: "acme/crowded", Instances: instances}
-			d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"codex": d.Defaults.Instances[0].Reviewer})}
-			if mode == "unresolved" {
-				d.Defaults.Instances = d.Defaults.ReviewerInstances()[1:]
-
-			}
-			raw, err := json.Marshal(d)
-			if err != nil {
-				t.Fatal(err)
-			}
-			table := &settingsTable{item: map[string]dynamodbtypes.AttributeValue{"data": &dynamodbtypes.AttributeValueMemberS{Value: string(raw)}, "revision": &dynamodbtypes.AttributeValueMemberN{Value: "1"}}}
-			f.h.Settings = reviewsettings.DynamoStore{API: table, Table: "settings"}
-			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
-				repos := []Repository{{ID: 43, Name: "acme/crowded"}}
-				if mode != "inaccessible" {
-					repos = append(repos, Repository{ID: 42, Name: "acme/widget"})
-				}
-				return InstallationStatus{Repositories: repos}, nil
-			}
-			settingsURL := "/settings?repository=42"
-			if mode == "inaccessible" {
-				settingsURL = "/settings"
-			}
-			cookie := f.login(t)
-			page := f.request("GET", settingsURL, nil, cookie)
-			form := removalForm(csrf(t, page), mode == "inaccessible")
-			form.Set("revision", "1")
-			w := f.request("POST", "/settings", form, cookie)
-			body := html.UnescapeString(w.Body.String())
-			if w.Code != 400 || table.puts != 0 || !strings.Contains(body, "repository acme/crowded (ID 43)") || !strings.Contains(body, "No settings were changed") || !strings.Contains(body, "reduce their enabled reviewers") || !strings.Contains(body, "retry the removal") {
-				t.Fatal("removal roster refusal lacks its scope or recovery action", w.Code, body)
-			}
-			assertRemovalFailureGuidance(t, body, settingsURL)
 		})
 	}
 }

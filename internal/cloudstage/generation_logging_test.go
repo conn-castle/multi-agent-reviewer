@@ -1,12 +1,10 @@
 package cloudstage
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -16,22 +14,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
-
-type loseStageCompletionTiming struct{ *memStore }
-
-func (s loseStageCompletionTiming) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
-	if strings.Contains(key, "/timing/") {
-		data, err := io.ReadAll(body)
-		if err != nil {
-			return err
-		}
-		if bytes.Contains(data, []byte(`"name":"stage","phase":"completed"`)) {
-			return errors.New("stage completion timing unavailable")
-		}
-		body = bytes.NewReader(data)
-	}
-	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
-}
 
 func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
@@ -102,7 +84,11 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 							t.Fatalf("generation=%v present=%v, want %d in %v", got, present, generation, record)
 						}
 					}
-					for _, mode := range []string{"stored", "fallback"} {
+					modes := []string{"stored"}
+					if tc.name == "finalize" {
+						modes = append(modes, "fallback")
+					}
+					for _, mode := range modes {
 						t.Run(mode, func(t *testing.T) {
 							fallback := mode == "fallback"
 							store := &memStore{objects: map[string][]byte{key: body}}
@@ -112,8 +98,6 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 							if tc.name == "finalize" {
 								publishStore = &publishResultStore{memStore: store, refuse: fallback}
 								host.Store = publishStore
-							} else if fallback {
-								host.Store = loseStageCompletionTiming{store}
 							}
 							records := captureStageLogs(t)
 							out, stageErr := tc.run(context.Background(), raw, host)
@@ -147,37 +131,6 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 								} else {
 									requirePublishResult(t, store, fixtureRunID, wantGeneration, 0)
 								}
-								return
-							}
-							stored := 0
-							for timingKey, data := range store.objects {
-								if !strings.Contains(timingKey, "/timing/") || !strings.HasSuffix(timingKey, ".json") || strings.HasSuffix(timingKey, "/task.json") {
-									continue
-								}
-								var event map[string]any
-								if err := json.Unmarshal(data, &event); err != nil {
-									t.Fatal(err)
-								}
-								if event["name"] == "stage" && event["phase"] == "completed" {
-									if _, ok := event["generation"]; ok || event["run_id"] != fixtureRunID || event["stage"] != tc.name {
-										t.Fatalf("unexpected stored completion: %v", event)
-									}
-									stored++
-								}
-							}
-							if tc.name == "normalize" {
-								if stored != 0 {
-									t.Fatalf("uncommitted Consolidate wrote %d timing objects", stored)
-								}
-								return
-							}
-							if fallback {
-								if stored != 0 {
-									t.Fatalf("completion objects=%d", stored)
-								}
-								checkGeneration(onlyRecord(t, lines, "stage_timing_storage_failed"))
-							} else if stored != 1 {
-								t.Fatalf("completion objects=%d", stored)
 							}
 						})
 					}

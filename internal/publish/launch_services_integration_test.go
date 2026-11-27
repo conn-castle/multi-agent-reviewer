@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -153,7 +155,7 @@ func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t
 }
 
 func TestLocalServicesRepeatedReviewerInstancesRetainAllOutcomesAndCoverage(t *testing.T) {
-	qualifyReviewerInstances(t, 20)
+	qualifyReviewerInstances(t, reviewsettings.MaxEnabledReviewers-4)
 }
 
 func qualifyReviewerInstances(t *testing.T, duplicates int) {
@@ -190,7 +192,14 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if _, err := dynamo.CreateTable(ctx, &dynamodb.CreateTableInput{TableName: &table, BillingMode: dynamodbtypes.BillingModePayPerRequest, AttributeDefinitions: []dynamodbtypes.AttributeDefinition{{AttributeName: aws.String("pk"), AttributeType: dynamodbtypes.ScalarAttributeTypeS}, {AttributeName: aws.String("sk"), AttributeType: dynamodbtypes.ScalarAttributeTypeS}}, KeySchema: []dynamodbtypes.KeySchemaElement{{AttributeName: aws.String("pk"), KeyType: dynamodbtypes.KeyTypeHash}, {AttributeName: aws.String("sk"), KeyType: dynamodbtypes.KeyTypeRange}}}); err != nil {
 		t.Fatal(err)
 	}
-	progress := reviewprogress.DynamoStore{API: dynamo, Table: table}
+	// Admission begins at epoch zero in the fixture.
+	control := maintenance.Key(maintenance.Control)
+	control["admission_open"] = &dynamodbtypes.AttributeValueMemberBOOL{Value: true}
+	control["admission_epoch"] = maintenance.N(0)
+	if _, err := dynamo.PutItem(ctx, &dynamodb.PutItemInput{TableName: &table, Item: control}); err != nil {
+		t.Fatal(err)
+	}
+	progress := reviewprogress.DynamoStore{API: dynamo, Table: table, LifecycleTable: table}
 
 	providers := []string{reviewer.Codex, reviewer.Claude, reviewer.Antigravity, reviewer.Grok}
 	canonicalProviders := append([]string(nil), providers...)
@@ -240,8 +249,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	run.ReviewRange = &prepare.ReviewRange{Scope: "full", BaseCommit: run.BaseCommit, Reason: "no successful review"}
 	runRaw, _ := json.Marshal(run)
 	runRaw = append(runRaw, '\n')
-	putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/run-manifest.json", runRaw)
-	putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/diff.patch", diff)
+	putQualificationObject(t, ctx, store, bucket, artifacts.RunPrefix(runID)+"/"+artifacts.PrepareResultPath, testevidence.Preparation(t, runRaw, diff))
 	runSize, runSHA := artifacts.HashBytes(runRaw)
 
 	digest := "sha256:" + strings.Repeat("d", 64)
@@ -285,46 +293,38 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	selected := make([]stage.ProviderAttemptIdentity, 0, len(providers))
 	for _, reviewerID := range providers {
 		provider := providerFor(reviewerID)
-		path := manifests.ProviderAttemptPath(provider, ids[reviewerID])
-		key := "runs/" + runID + "/" + path
 		if provider != reviewer.Antigravity {
 			body := []byte(provider + " retained finding\n")
 			if provider == reviewer.Codex {
 				body = []byte("Surviving connected finding.\n")
 			}
 			manifest := manifests.ProviderAttempt{
-				SchemaVersion: manifests.ProviderAttemptSchema, RunID: runID, ProviderAttemptID: ids[reviewerID], Provider: provider,
+				CheckoutIntegrity: "unknown",
+				SchemaVersion:     manifests.ProviderAttemptSchema, RunID: runID, ProviderAttemptID: ids[reviewerID], Provider: provider,
 				Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: runSHA, RunManifestSizeBytes: runSize},
 				Model: "fixture", Reasoning: "deterministic", Outcome: "success", Classification: "success",
 				StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:47:00Z", ElapsedMS: 60000,
-				NativeOutput: &manifests.RetainedObject{Path: "native-output", SizeBytes: int64(len(body)), SHA256: sumOf(body)},
+				NativeOutput: &manifests.RetainedObject{SizeBytes: int64(len(body)), SHA256: sumOf(body)},
 			}
 			if duplicates > 0 {
 				manifest.ReviewerID = reviewerID
 				item, _ := run.Settings.Settings.FindInstance(reviewerID)
 				manifest.Model, manifest.Reasoning, manifest.ReviewIntensity = item.Model, item.Reasoning, item.ReviewIntensity
 			}
-			if reviewerID == reviewer.Codex {
-				// Run the real commit boundary against LocalStack, alongside
-				// legacy successful attempts in the same execution.
-				started, _ := time.Parse(time.RFC3339, manifest.StartedAt)
-				native := reviewer.InspectNativeBytes(provider, body)
-				result := stage.CommitProvider(ctx, stage.ProviderCommit{Store: store, Bucket: bucket, Manifest: manifest,
-					Started: started, Now: func() time.Time { return started.Add(time.Minute) }, Inspected: &native})
-				if result.Err != nil || !stage.ManifestCommitted(result) {
-					t.Fatalf("Review result was not committed: %v", result.Err)
-				}
-				prefix := artifacts.RunPrefix(runID) + "/" + manifests.ReviewPrefix(reviewerID, reviewerID, ids[reviewerID]) + "/"
-				keys, err := store.ListKeys(ctx, bucket, prefix)
-				if err != nil || len(keys) != 1 || keys[0] != prefix+manifests.ReviewResultFile {
-					t.Fatalf("local S3 Review objects: %q %v", keys, err)
-				}
-				t.Logf("local S3 successful Review objects: %q", keys)
-			} else {
-				raw, _ := json.Marshal(manifest)
-				putQualificationObject(t, ctx, store, bucket, key, append(raw, '\n'))
-				putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/"+manifests.ProviderOutputPath(provider, ids[reviewerID]), body)
+			// Run all Review commits through the real local S3 boundary.
+			started, _ := time.Parse(time.RFC3339, manifest.StartedAt)
+			native := reviewer.InspectNativeBytes(provider, body)
+			result := stage.CommitProvider(ctx, stage.ProviderCommit{Store: store, Bucket: bucket, Manifest: manifest,
+				Started: started, Now: func() time.Time { return started.Add(time.Minute) }, Inspected: &native})
+			if result.Err != nil || !stage.ManifestCommitted(result) {
+				t.Fatalf("Review result was not committed: %v", result.Err)
 			}
+			prefix := artifacts.RunPrefix(runID) + "/" + manifests.ReviewPrefix(provider, reviewerID, ids[reviewerID]) + "/"
+			keys, err := testevidence.ListKeys(ctx, client, bucket, prefix)
+			if err != nil || len(keys) != 1 || keys[0] != prefix+manifests.ReviewResultFile {
+				t.Fatalf("local S3 Review objects: %q %v", keys, err)
+			}
+			t.Logf("local S3 successful Review objects: %q", keys)
 		}
 		selectedID := ""
 		if duplicates > 0 {

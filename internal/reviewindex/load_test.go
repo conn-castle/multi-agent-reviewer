@@ -31,7 +31,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
-	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewindex"
@@ -239,7 +238,7 @@ func start(t *testing.T, s fixtureStore, mode string, providers ...string) hoste
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode != "fixture" && mode != "pre-recorder" {
+	if mode != "fixture" {
 		i.Deployment = retainDeployment(t, s)
 	}
 	if _, err = hosted.EncodeExecution(t.Context(), i, s); err != nil {
@@ -252,7 +251,7 @@ func host(t *testing.T, s fixtureStore) cloudstage.Host {
 	return cloudstage.Host{Store: s, PrepareRoot: t.TempDir(), Now: func() time.Time { return origin }, Lookup: func(string) (string, bool) { return "", false }}
 }
 
-func prepareRun(t *testing.T, s fixtureStore, i hosted.ExecutionInput, description bool) stage.LoadedRun {
+func prepareRun(t *testing.T, s fixtureStore, i hosted.ExecutionInput) stage.LoadedRun {
 	t.Helper()
 	h := host(t, s)
 	if _, err := cloudstage.FixturePrepare(t.Context(), encode(t, i), h); err != nil {
@@ -262,36 +261,16 @@ func prepareRun(t *testing.T, s fixtureStore, i hosted.ExecutionInput, descripti
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Construct the historical layout from the same verified fixture inputs.
-	put(t, s, runKey(i.RunID, "run-manifest.json"), m.Raw)
-	diff, err := os.ReadFile(filepath.Join(h.PrepareRoot, "prepare", "diff.patch"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(t, s, runKey(i.RunID, "diff.patch"), diff)
-	var snapshot string
-	for _, pin := range m.Manifest.Artifacts {
-		if pin.Path == "checkout.tar.gz" {
-			snapshot, err = artifacts.SnapshotKey(i.RunID, pin.SHA256)
-			if err != nil {
-				t.Fatal(err)
-			}
-			break
-		}
-	}
-	if err := os.Rename(s.path(snapshot), s.path(runKey(i.RunID, "checkout.tar.gz"))); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(s.path(runKey(i.RunID, artifacts.PrepareResultPath))); err != nil {
-		t.Fatal(err)
-	}
-	if description {
-		r := reviewrecord.ProjectDescription(map[string]any{"title": "Synthetic review", "user": map[string]any{"id": float64(17), "login": "review-author"}, "head": map[string]any{"ref": "topic"}, "base": map[string]any{"ref": "main"}})
-		r.ObservedAt = origin
-		r.RunManifest = manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: m.Size, SHA256: m.SHA256}
-		put(t, s, runKey(i.RunID, reviewrecord.DescriptionPath), encode(t, r))
-	}
+
 	return m
+}
+
+func fixtureDescription(t *testing.T, loaded stage.LoadedRun) []byte {
+	t.Helper()
+	r := reviewrecord.ProjectDescription(map[string]any{"title": "Synthetic review", "user": map[string]any{"id": float64(17), "login": "review-author"}, "head": map[string]any{"ref": "topic"}, "base": map[string]any{"ref": "main"}})
+	r.ObservedAt = origin
+	r.RunManifest = manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: loaded.Size, SHA256: loaded.SHA256}
+	return encode(t, r)
 }
 
 type workflow struct {
@@ -382,6 +361,14 @@ func (w *workflow) end(t *testing.T, s fixtureStore, i hosted.ExecutionInput, st
 	if err != nil {
 		t.Fatal(err)
 	}
+	if w.generation == 0 && w.machine == "ReviewMachine" {
+		loaded, err := stage.LoadRunManifest(t.Context(), s, testBucket, i.RunID)
+		if err == nil {
+			r.Description = fixtureDescription(t, loaded)
+		} else if !errors.Is(err, stage.ErrPreparationMissing) {
+			t.Fatal(err)
+		}
+	}
 	key := recorder.ExecutionEndKey(w.run, w.generation, *r.RedriveCount)
 	raw := encode(t, r)
 	if _, err = recorder.DecodeExecutionEnd(raw, w.run, w.generation, *r.RedriveCount); err != nil {
@@ -431,26 +418,19 @@ func runLoad(t *testing.T, url string, s fixtureStore, rebuild bool) reviewindex
 
 func hasIssue(t *testing.T, r reviewindex.Report, key, reason string) {
 	t.Helper()
-	if !slices.ContainsFunc(append(slices.Clone(r.Issues), r.Unrecognized...), func(i reviewindex.Issue) bool { return (i.Key == key || i.SourceKey == key) && i.Reason == reason }) {
+	if !slices.ContainsFunc(append(slices.Clone(r.Issues), r.Unrecognized...), func(i reviewindex.Issue) bool { return i.Key == key && i.Reason == reason }) {
 		t.Fatalf("missing %s for %s in %+v %+v", reason, key, r.Issues, r.Unrecognized)
 	}
 }
 
 func retainDeployment(t *testing.T, s fixtureStore) *manifests.FixedObjectIdentity {
 	t.Helper()
-	return retainDeploymentFor(t, s, true)
-}
-
-func retainDeploymentFor(t *testing.T, s fixtureStore, recorderPresent bool) *manifests.FixedObjectIdentity {
-	t.Helper()
 	snap := deployment.Snapshot{SchemaVersion: 1, ImageRepository: "example.invalid/mar",
 		Images:    map[string]string{"trusted": "sha256:" + strings.Repeat("a", 64)},
 		Tasks:     map[string]deployment.Task{"review": {Definition: testAWS + "ecs" + testRegion + "task-definition/model:1", Image: "trusted", CPU: 1024, MemoryMiB: 2048, TimeoutSeconds: 600}},
 		Functions: map[string]deployment.Function{"prepare": {MemoryMiB: 512, TimeoutSeconds: 60}},
 		Workflow:  deployment.Workflow{TimeoutSeconds: 3600, ProviderConcurrency: reviewsettings.MaxEnabledReviewers, PlatformVersion: "1.4.0"}}
-	if recorderPresent {
-		snap.Functions["recorder"] = deployment.Function{MemoryMiB: 512, TimeoutSeconds: 60}
-	}
+	snap.Functions["recorder"] = deployment.Function{MemoryMiB: 512, TimeoutSeconds: 60}
 	ref, err := deployment.Retain(t.Context(), s, testBucket, snap)
 	if err != nil {
 		t.Fatal(err)
@@ -503,14 +483,7 @@ func provider(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstag
 // providerWith commits a provider attempt through the stage writer. A failed
 // attempt has no native output. edit changes the retained evidence index.
 func providerWith(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork, m stage.LoadedRun, usage, succeed bool, edit func(*reviewer.EvidenceIndex)) {
-	t.Helper()
-	providerWithCapture(t, s, i, p, m, usage, succeed, edit, nil)
-}
 
-// providerWithCapture is providerWith with a final change to the encoded
-// evidence index, which the attempt then pins.
-func providerWithCapture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork, m stage.LoadedRun, usage, succeed bool,
-	edit func(*reviewer.EvidenceIndex), rewrite func([]byte) []byte) {
 	t.Helper()
 	sel := containerrun.Defaults[p.Provider]
 	if i.Settings != nil {
@@ -519,7 +492,7 @@ func providerWithCapture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, 
 	}
 	a := stage.NewProviderManifest(i.RunID, p.Provider, p.ProviderAttemptID, sel.Model, sel.Reasoning, m.SHA256, m.Size, origin)
 	a.ReviewerID = p.ReviewerKey()
-	pID := p.ProviderAttemptID
+	result := manifests.ReviewResult{Measurements: telemetry.UnstartedMeasurements()}
 	a.ReviewIntensity = sel.ReviewIntensity
 	if usage {
 		stopped := origin.Add(700 * time.Millisecond)
@@ -537,27 +510,31 @@ func providerWithCapture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, 
 		if edit != nil {
 			edit(&c)
 		}
-		rel := strings.TrimSuffix(manifests.ProviderAttemptPath(p.Provider, pID), "manifest.json") + "evidence/native/index.json"
-		body := encode(t, c)
-		if rewrite != nil {
-			body = rewrite(body)
+		identity := agentoutput.Invocation{Local: "localcapture0001"}
+		spool := agentoutput.NewSpool(identity, false, nil)
+		last, _, _ := spool.Finish()
+		final, _, err := agentoutput.EncodeSealedPart(last)
+		if err != nil {
+			t.Fatal(err)
 		}
-		ref := put(t, s, runKey(i.RunID, rel), body)
-		a.ExecutionEvidence = &reviewer.EvidenceReference{Path: rel, SHA256: ref.SHA256, SizeBytes: ref.SizeBytes, Complete: c.Complete, Gap: c.Gap}
+		result.Capture = &reviewer.SealedEvidence{Metadata: c, Identity: identity,
+			Parts: []agentoutput.PartInfo{}, FinalPart: final}
 	}
 	a.Outcome, a.Classification, a.CheckoutIntegrity = "failed", string(reviewer.InvalidOutput), "clean"
 	a.CompletedAt = origin.Format(time.RFC3339)
 	if succeed {
 		native := []byte("README wording may surprise a maintainer in this fixture.\n\nThe remaining change looks consistent with the intended update.\n")
-		ref := put(t, s, runKey(i.RunID, manifests.ProviderOutputPath(p.Provider, pID)), native)
-		a.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: ref.SizeBytes, SHA256: ref.SHA256}
+		size, sum := artifacts.HashBytes(native)
+		result.NativeOutput = native
+		a.NativeOutput = &manifests.RetainedObject{SizeBytes: size, SHA256: sum}
 		a.Outcome, a.Classification = "success", string(reviewer.Success)
 	}
-	raw, err := stage.EncodeAttempt(a)
+	result.Manifest = a
+	raw, err := manifests.EncodeReviewResult(result)
 	if err != nil {
 		t.Fatal(err)
 	}
-	put(t, s, runKey(i.RunID, manifests.ProviderAttemptPath(p.Provider, pID)), raw)
+	put(t, s, runKey(i.RunID, manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)), raw)
 }
 
 func normalizeFixture(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork) cloudstage.NormalizeRequest {
@@ -578,7 +555,7 @@ func completeRun(t *testing.T, s fixtureStore) hosted.ExecutionInput {
 func completeRunMode(t *testing.T, s fixtureStore, mode string, providers ...string) hosted.ExecutionInput {
 	t.Helper()
 	i := start(t, s, mode, providers...)
-	m := prepareRun(t, s, i, true)
+	m := prepareRun(t, s, i)
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
 	wait := w.wait("NormalizeRetryWait1", first)
@@ -628,7 +605,7 @@ func TestRedrivenNormalizeLaunchAttribution(t *testing.T) {
 			url, c := database(t)
 			s := fixtureStore{t.TempDir()}
 			i := start(t, s, "deployed", reviewer.Codex)
-			m := prepareRun(t, s, i, true)
+			m := prepareRun(t, s, i)
 			work := i.Providers[0]
 			provider(t, s, i, work, m, true)
 
@@ -717,92 +694,17 @@ func TestCompleteReviewAndRebuild(t *testing.T) {
 	get(t, c, 2, `SELECT count(*) FROM mar_index.timing WHERE scope='step' AND kind='native' AND elapsed_ms=0`)
 	for _, work := range i.Providers {
 		if work.Provider == reviewer.Muse {
-			evidence := strings.TrimSuffix(manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID), "manifest.json") + "evidence/native/index.json"
+			evidence := manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)
 			hasIssue(t, r, runKey(i.RunID, evidence), "session_incomplete")
 		}
 	}
 	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) s
-		WHERE s->>'key'=$1 AND s->>'sha256' ~ '^[0-9a-f]{64}$'`, runKey(i.RunID, "review-description.json"))
+		WHERE s->>'key'=$1 AND s->>'sha256' ~ '^[0-9a-f]{64}$'`, recorder.ExecutionEndKey(i.RunID, 0, 0))
 	old := r.Rows["all"]
 	r = runLoad(t, url, s, true)
 	if !reflect.DeepEqual(old, r.Rows["all"]) || r.Runs["all"].Loaded != 1 {
 		t.Fatalf("rebuild: %+v", r.Runs)
 	}
-}
-
-func TestLoadProjectsPublishResultAndHistoricalTiming(t *testing.T) {
-	url, c := database(t)
-	s := fixtureStore{t.TempDir()}
-	current := start(t, s, "real", reviewer.Codex)
-	old := start(t, s, "real", reviewer.Grok)
-	w := workflow{machine: "ReviewMachine", run: old.RunID}
-	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
-	scheduled, done := w.task("Finalize", first, taskARN(71), "", "", "")
-	w.events[scheduled].TaskSubmittedEventDetails.Output = aws.String("{}")
-	w.end(t, s, old, types.ExecutionStatusSucceeded, done)
-	event := func(run, name string) map[string]any {
-		return map[string]any{"version": "stage-timing.v1", "run_id": run, "stage": "finalize", "name": name,
-			"phase": "completed", "time": origin, "elapsed_ms": 14}
-	}
-	putJSON := func(run, name string, value any) {
-		t.Helper()
-		body, err := json.Marshal(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		put(t, s, runKey(run, name), body)
-	}
-	const newKey = "publish/1-2/result.json"
-	req := event(current.RunID, "github_query")
-	req["duration_ms"], req["request_id"] = 8, "test-request"
-	putJSON(current.RunID, newKey, map[string]any{
-		"schema_version": "publish-result.v1", "run_id": current.RunID, "generation": 1, "redrive_count": 2,
-		"outcome": "published", "classification": "success", "github_review_id": 451, "history_run_id": current.RunID,
-		"marker": fmt.Sprintf(`<!-- mar-review run="%s" -->`, current.RunID), "inline_comments": 0, "source_findings": 2,
-		"measurements": map[string]any{"events": []any{req, event(current.RunID, "stage")},
-			"task": map[string]any{"version": "task-timing.v1", "TaskARN": taskARN(70), "PullStartedAt": origin}},
-		"resources": map[string]any{"sample_count": 3},
-	})
-	const oldTiming = "finalization/timing/abcdefghijklmnop"
-	oldPhase := event(old.RunID, "database_history_write")
-	oldPhase["duration_ms"] = 13
-	putJSON(old.RunID, oldTiming+"/0001.json", oldPhase)
-	putJSON(old.RunID, oldTiming+"/0002.json", event(old.RunID, "stage"))
-	putJSON(old.RunID, oldTiming+"/task.json", map[string]any{
-		"version": "task-timing.v1", "TaskARN": taskARN(71), "PullStartedAt": origin,
-	})
-	r := runLoad(t, url, s, false)
-	if r.Rows["all"]["publish_results"] != 2 {
-		t.Fatalf("publish coverage: %+v", r)
-	}
-	get(t, c, true, `SELECT generation=1 AND redrive_count=2 AND outcome='published' AND classification='success' AND github_review_id=451
-		AND history_run_id=run_id AND inline_comments=0 AND source_findings=2 AND task->>'TaskARN'=$2
-		AND resources->>'sample_count'='3' AND events->0->>'request_id'='test-request'
-		AND fixture_review_id IS NULL AND github_review_url IS NULL AND publisher_login IS NULL AND finalized_at IS NULL
-		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$3`, current.RunID, taskARN(70), newKey)
-	get(t, c, true, `SELECT outcome IS NULL AND github_review_id IS NULL AND task->>'TaskARN'=$2
-		AND events->0->>'duration_ms'='13' AND events->1->>'name'='stage'
-		AND generation IS NULL AND redrive_count IS NULL AND unavailable->>'generation'='unattributed'
-		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$3`, old.RunID, taskARN(71), oldTiming)
-	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE run_id=$1 AND kind='publish' AND task_arn IS NULL`, old.RunID)
-	if slices.ContainsFunc(r.Issues, func(i reviewindex.Issue) bool {
-		return i.RunID == old.RunID && strings.HasPrefix(i.Key, runKey(old.RunID, "publish/"))
-	}) {
-		t.Fatalf("pre-release Publish was reported as missing a result: %+v", r.Issues)
-	}
-
-	// Legacy timing from a distinct invocation is allowed on the same run.
-	putJSON(current.RunID, oldTiming+"/task.json", map[string]any{"version": "task-timing.v1", "TaskARN": taskARN(71)})
-	r = runLoad(t, url, s, false)
-	if r.Rows["all"]["publish_results"] != 3 {
-		t.Fatalf("mixed layout coverage: %+v", r)
-	}
-	// A second layout for the same ECS task cannot silently shadow it.
-	const conflict = "finalization/timing/bcdefghijklmnopq"
-	putJSON(current.RunID, conflict+"/task.json", map[string]any{"version": "task-timing.v1", "TaskARN": taskARN(70)})
-	r = runLoad(t, url, s, false)
-	hasIssue(t, r, runKey(current.RunID, newKey), "ambiguous_attempt")
-	get(t, c, 0, `SELECT count(*) FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$2`, current.RunID, newKey)
 }
 
 func TestLoadPublishMatchesEarlierLaunchAndChecksMissingResumeResult(t *testing.T) {
@@ -812,11 +714,6 @@ func TestLoadPublishMatchesEarlierLaunchAndChecksMissingResumeResult(t *testing.
 	original := workflow{machine: "ReviewMachine", run: i.RunID}
 	_, done := original.task("Finalize", original.event(types.HistoryEventTypeExecutionStarted, 0).Id, taskARN(73), "", "", "")
 	original.end(t, s, i, types.ExecutionStatusSucceeded, done)
-	const legacy = "finalization/timing/abcdefghijklmnop"
-	put(t, s, runKey(i.RunID, legacy+"/task.json"), encode(t, map[string]any{
-		"version": "task-timing.v1", "TaskARN": taskARN(73),
-	}))
-
 	input := encode(t, i)
 	size, sum := artifacts.HashBytes(input)
 	i.StoredInputPath = cloudstage.RecoveryInputPath(1)
@@ -839,43 +736,33 @@ func TestLoadPublishMatchesEarlierLaunchAndChecksMissingResumeResult(t *testing.
 	resume.end(t, s, i, types.ExecutionStatusSucceeded, done)
 
 	result := map[string]any{
-		"schema_version": "publish-result.v1", "run_id": i.RunID, "generation": 1, "redrive_count": 0,
+		"schema_version": "publish-result.v2", "run_id": i.RunID, "generation": 1, "redrive_count": 0,
 		"outcome": "failed", "classification": "finalizer_failed", "failure_phase": "github",
 		"measurements": map[string]any{
 			"task": map[string]any{"version": "task-timing.v1", "TaskARN": taskARN(74)},
-			"events": []any{map[string]any{"version": "stage-timing.v1", "run_id": i.RunID, "stage": "finalize",
-				"name": "stage", "phase": "completed", "time": origin, "elapsed_ms": 14}},
+			"events": []any{
+				map[string]any{"version": "stage-timing.v1", "run_id": i.RunID, "stage": "finalize",
+					"name": "s3_read_exact", "phase": "completed", "time": origin, "elapsed_ms": 5,
+					"duration_ms": 3, "request_id": "publish-s3-request"},
+				map[string]any{"version": "stage-timing.v1", "run_id": i.RunID, "stage": "finalize",
+					"name": "stage", "phase": "completed", "time": origin, "elapsed_ms": 14},
+			},
 		},
 	}
 	const present = "publish/1-0/result.json"
 	const absent = "publish/1-1/result.json"
-	const rejectedWithinTrace = legacy + "/0001.json"
-	put(t, s, runKey(i.RunID, rejectedWithinTrace), []byte(`{"version":"invalid"}`))
 	put(t, s, runKey(i.RunID, present), encode(t, result))
 	r := runLoad(t, url, s, false)
-	hasIssue(t, r, runKey(i.RunID, rejectedWithinTrace), "invalid_record")
 	hasIssue(t, r, runKey(i.RunID, absent), "missing_object")
 	get(t, c, true, `SELECT generation=1 AND redrive_count=0 AND task->>'TaskARN'=$3
 		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$2`, i.RunID, present, taskARN(74))
-	get(t, c, true, `SELECT generation=0 AND redrive_count=0 FROM mar_index.publish_results
-		WHERE run_id=$1 AND result_key=$2`, i.RunID, legacy)
-
-	const rejected = "finalization/timing/bcdefghijklmnopq/task.json"
-	put(t, s, runKey(i.RunID, rejected), []byte(`{"version":"task-timing.v1","TaskARN":"invalid"}`))
-	r = runLoad(t, url, s, false)
-	hasIssue(t, r, runKey(i.RunID, rejected), "invalid_record")
-	if slices.ContainsFunc(r.Issues, func(issue reviewindex.Issue) bool {
-		return issue.Key == runKey(i.RunID, absent)
-	}) {
-		t.Fatalf("rejected legacy evidence produced a Publish result gap: %+v", r.Issues)
-	}
-
 	result["redrive_count"] = 1
-	result["schema_version"] = "publish-result.v2"
 	result["outcome"], result["classification"] = "published", "success"
 	result["github_review_id"], result["history_run_id"] = "451", i.RunID
 	result["github_review_url"], result["publisher_login"], result["finalized_at"] = "https://example.invalid/reviews/451", "mar-test", "2026-11-22T12:00:00.123456Z"
 	result["marker"] = fmt.Sprintf(`<!-- mar-review run="%s" -->`, i.RunID)
+	result["inline_comments"], result["source_findings"] = 2, 7
+	result["resources"] = map[string]any{"sample_count": 3}
 	delete(result, "failure_phase")
 	task := result["measurements"].(map[string]any)["task"].(map[string]any)
 	task["TaskARN"] = taskARN(77)
@@ -884,6 +771,8 @@ func TestLoadPublishMatchesEarlierLaunchAndChecksMissingResumeResult(t *testing.
 	get(t, c, true, `SELECT task->>'TaskARN'=$3 AND github_review_id=451 AND history_run_id=run_id
 		AND fixture_review_id IS NULL AND github_review_url='https://example.invalid/reviews/451'
 		AND publisher_login='mar-test' AND finalized_at='2026-11-22T12:00:00.123456Z'::timestamptz
+		AND inline_comments=2 AND source_findings=7 AND (resources->>'sample_count')::int=3
+		AND events @> '[{"name":"s3_read_exact","request_id":"publish-s3-request"}]'::jsonb
 		FROM mar_index.publish_results WHERE run_id=$1 AND result_key=$2`, i.RunID, absent, taskARN(77))
 
 	task["TaskARN"] = taskARN(74)
@@ -940,7 +829,7 @@ func TestGenerationsFixtureAndRedrive(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	base := start(t, s, "canary", reviewer.Codex, reviewer.Grok)
-	m := prepareRun(t, s, base, true)
+	m := prepareRun(t, s, base)
 	w := workflow{machine: "ResumeCanaryMachine", run: base.RunID}
 	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
 	_, admitted := w.task("Admission", first, "", "", "", "")
@@ -989,7 +878,7 @@ func TestGenerationsFixtureAndRedrive(t *testing.T) {
 	fullStop(t, s, task, resume.arn())
 
 	fixture := start(t, s, "fixture", reviewer.Grok)
-	prepareRun(t, s, fixture, false)
+	prepareRun(t, s, fixture)
 	fw := workflow{machine: "FixtureMachine", run: fixture.RunID}
 	_, done = fw.task("Prepare", fw.event(types.HistoryEventTypeExecutionStarted, 0).Id, "", "", "", "")
 	fw.end(t, s, fixture, types.ExecutionStatusSucceeded, done)
@@ -1012,7 +901,7 @@ func TestFailedLaunchAndLateEndAndStop(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Grok)
-	prepareRun(t, s, i, true)
+	prepareRun(t, s, i)
 	r := runLoad(t, url, s, false)
 	if len(r.Open) != 1 || !slices.Contains(r.Open[0].PendingKeys, recorder.ExecutionEndKey(i.RunID, 0, 0)) {
 		t.Fatalf("missing pending end: %+v", r.Open)
@@ -1045,7 +934,6 @@ func TestFailedLaunchAndLateEndAndStop(t *testing.T) {
 	if err := os.Remove(s.path(initialEnd)); err != nil {
 		t.Fatal(err)
 	}
-	writeReceipt(t, s, task, w.arn(), "EssentialContainerExited")
 	r = runLoad(t, url, s, false)
 	pending := []string{taskproof.ReportKey(task), initialEnd}
 	slices.Sort(pending)
@@ -1058,7 +946,7 @@ func TestFailedLaunchAndLateEndAndStop(t *testing.T) {
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE launch_ordinal=1 AND task_arn IS NULL
 		AND unavailable->>'task_arn'='missing_object' AND unavailable->>'stop_code'='missing_object'`)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.steps WHERE launch_ordinal=2 AND task_arn=$1
-		AND stop_code='EssentialContainerExited' AND container_exit_code IS NULL`, task)
+		AND stop_code IS NULL AND unavailable->>'stop_code'='missing_object' AND container_exit_code IS NULL`, task)
 	fullStop(t, s, task, w.arn())
 	r = runLoad(t, url, s, false)
 	if len(r.Open) != 1 || !slices.Equal(r.Open[0].PendingKeys, []string{initialEnd}) {
@@ -1081,42 +969,27 @@ func TestBadFilesWithholdOnlyDependentFacts(t *testing.T) {
 	s := fixtureStore{t.TempDir()}
 	i := completeRun(t, s)
 	a := i.Providers[0]
-	native := runKey(i.RunID, manifests.ProviderOutputPath(a.Provider, a.ProviderAttemptID))
+	native := runKey(i.RunID, manifests.ReviewResultPath(a.Provider, a.ReviewerKey(), a.ProviderAttemptID))
 	if err := os.WriteFile(s.path(native), []byte("different contents"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	rel := "future-record.json"
 	put(t, s, runKey(i.RunID, rel), []byte(`{"anything":true}`))
 	bad := start(t, s, "real", reviewer.Codex)
-	put(t, s, runKey(bad.RunID, "run-manifest.json"), []byte(`{"schema_version":"run-manifest.v900"}`))
-	put(t, s, runKey(bad.RunID, reviewrecord.DescriptionPath), []byte(`{"broken"`))
-	attempt := runKey(bad.RunID, manifests.ProviderAttemptPath(reviewer.Codex, bad.Providers[0].ProviderAttemptID))
-	// Keep the real writer's first chunk while simulating terminal-index loss.
-	capturePrefix := strings.TrimSuffix(attempt, "manifest.json") + "evidence/native"
-	cfg := reviewer.Config{Evidence: &reviewer.EvidenceConfig{Store: s, Bucket: testBucket, Prefix: capturePrefix, Provider: reviewer.Codex, Operation: "review"}}
-	capture := cfg.NewProcessSequence(t.Context())
-	capture.Snapshot("fixture-output", []byte("Synthetic retained chunk.\n"))
-	if err := capture.Finish(nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(s.path(capturePrefix + "/index.json")); err != nil {
-		t.Fatal(err)
-	}
+	put(t, s, runKey(bad.RunID, artifacts.PrepareResultPath), []byte("invalid gzip"))
 	r := runLoad(t, url, s, false)
 	if r.Runs["all"].Loaded != 2 || r.Runs["all"].Open != 1 || len(r.Unrecognized) != 1 {
 		t.Fatalf("coverage counts: %+v %+v", r.Runs, r.Unrecognized)
 	}
 	for _, issue := range []struct{ key, reason string }{
-		{runKey(bad.RunID, "run-manifest.json"), "unknown_version"},
-		{runKey(bad.RunID, reviewrecord.DescriptionPath), "invalid_record"},
-		{capturePrefix + "/000001-fixture-output", "not_recorded_in_layout"},
-		{native, "hash_mismatch"},
+		{runKey(bad.RunID, artifacts.PrepareResultPath), "invalid_record"},
+		{native, "invalid_record"},
 		{runKey(i.RunID, rel), "unknown_version"},
 	} {
 		hasIssue(t, r, issue.key, issue.reason)
 	}
 	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews WHERE run_id=$1 AND repository_name='test-owner/sample'
-		AND repository_id IS NULL AND unavailable->>'repository_id'='unknown_version' AND title IS NULL`, bad.RunID)
+		AND repository_id IS NULL AND unavailable->>'repository_id'='invalid_record' AND title IS NULL`, bad.RunID)
 	get(t, c, 2, `SELECT count(*) FROM mar_index.findings WHERE run_id=$1`, i.RunID)
 	get(t, c, 0, `SELECT count(*) FROM mar_index.warnings WHERE run_id=$1`, i.RunID)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews WHERE run_id=$1 AND title='Synthetic review'`, i.RunID)
@@ -1149,7 +1022,7 @@ func TestIdempotenceAndRunRollback(t *testing.T) {
 	if r.Runs["all"].Unchanged != 2 || versions(first.RunID) != v1 || versions(second.RunID) != v2 {
 		t.Fatal("repeat load performed DML")
 	}
-	prepareRun(t, s, first, true)
+	prepareRun(t, s, first)
 	r = runLoad(t, url, s, false)
 	if r.Runs["all"].Loaded != 1 || r.Runs["all"].Unchanged != 1 || versions(first.RunID) == v1 || versions(second.RunID) != v2 {
 		t.Fatal("a change affected the wrong run")
@@ -1210,7 +1083,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	execSQL(t, c, `CREATE TABLE public.index_sentinel (value integer); INSERT INTO public.index_sentinel VALUES (17);
 		CREATE SCHEMA independent; CREATE TABLE independent.index_sentinel(value integer); INSERT INTO independent.index_sentinel VALUES (27);
 		UPDATE mar_index.schema_version SET version=1`)
-	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 5, use --rebuild" {
+	if _, err := reviewindex.Load(t.Context(), url, s.dir, false); err == nil || err.Error() != "mar_index schema version must be 6, use --rebuild" {
 		t.Fatalf("expected version error, got %v", err)
 	}
 	execSQL(t, c, `CREATE VIEW independent.outside AS SELECT run_id FROM mar_index.reviews`)
@@ -1250,7 +1123,7 @@ func TestVersionRebuildAndOutsideDependencies(t *testing.T) {
 	// Rebuild does not compare definitions: what is attached to the loader's
 	// own tables is dropped with them.
 	runLoad(t, url, s, true)
-	get(t, c, 5, `SELECT version FROM mar_index.schema_version`)
+	get(t, c, 6, `SELECT version FROM mar_index.schema_version`)
 	get(t, c, 0, `SELECT count(*) FROM pg_attribute WHERE attrelid='mar_index.reviews'::regclass AND attname='operator_column'`)
 	get(t, c, 0, `SELECT count(*) FROM pg_statistic_ext WHERE stxname='inside_statistics'`)
 
@@ -1311,169 +1184,23 @@ func TestUnavailableCheckForEveryFactTable(t *testing.T) {
 	}
 }
 
-func TestPrepareLayoutsProjectTheSameReviewFacts(t *testing.T) {
-	url, conn := database(t)
-	legacy := fixtureStore{t.TempDir()}
-	input := completeRun(t, legacy)
-	before := runLoad(t, url, legacy, false)
-	runRows := func() []string {
-		t.Helper()
-		var values []string
-		for _, table := range []string{"reviews", "pull_requests", "executions", "steps", "timing", "token_use", "findings", "warnings"} {
-			var value string
-			if err := conn.QueryRow(t.Context(), "SELECT coalesce(jsonb_agg(r ORDER BY r), '[]'::jsonb)::text FROM (SELECT to_jsonb(t)-'sources' AS r FROM mar_index."+table+" t) rows").Scan(&value); err != nil {
-				t.Fatal(err)
-			}
-			values = append(values, value)
-		}
-		return values
-	}
-	want := runRows()
-
-	// Copy the synthetic review. Replace only Prepare's three old objects
-	// using the production writer, leaving every downstream pin unchanged.
-	current := fixtureStore{t.TempDir()}
-	if err := os.CopyFS(current.dir, os.DirFS(legacy.dir)); err != nil {
-		t.Fatal(err)
-	}
-	manifest := storedBytes(t, legacy, runKey(input.RunID, "run-manifest.json"))
-	loaded, err := stage.DecodeRunManifest(manifest, input.RunID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	work := t.TempDir()
-	for _, name := range []string{"checkout.tar.gz", "diff.patch"} {
-		key := runKey(input.RunID, name)
-		if err := os.WriteFile(filepath.Join(work, name), storedBytes(t, legacy, key), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(current.path(key)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Remove(current.path(runKey(input.RunID, "run-manifest.json"))); err != nil {
-		t.Fatal(err)
-	}
-	prepared := prepare.Result{Manifest: loaded.Manifest, ManifestBytes: manifest, ManifestSize: loaded.Size, ManifestSHA256: loaded.SHA256}
-	if err := stage.UploadRun(t.Context(), current, testBucket, prepared, work); err != nil {
-		t.Fatal(err)
-	}
-	// Current recorder observations live in the execution end record and
-	// still pin the logical manifest bytes inside the Prepare result.
-	descriptionKey := runKey(input.RunID, reviewrecord.DescriptionPath)
-	endKey := recorder.ExecutionEndKey(input.RunID, 0, 0)
-	end := stored[recorder.ExecutionEnd](t, current, endKey)
-	end.Description = storedBytes(t, current, descriptionKey)
-	replaceStored(t, current, endKey, end)
-	if err := os.Remove(current.path(descriptionKey)); err != nil {
-		t.Fatal(err)
-	}
-	after := runLoad(t, url, current, true)
-	if !reflect.DeepEqual(before.Rows, after.Rows) || !reflect.DeepEqual(want, runRows()) {
-		t.Fatalf("index facts differ: old rows %v, new rows %v, issues %v", before.Rows, after.Rows, after.Issues)
-	}
-	get(t, conn, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) s WHERE s->>'key'=$1`, runKey(input.RunID, artifacts.PrepareResultPath))
-}
-
-func TestRecorderConsolidatedEvidenceMatchesEarlierLayout(t *testing.T) {
-	url, c := database(t)
-	s := fixtureStore{t.TempDir()}
-	i := start(t, s, "real", reviewer.Codex)
-	prepareRun(t, s, i, true)
-	w := workflow{machine: "ReviewMachine", run: i.RunID}
-	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
-	gate := w.entered(types.HistoryEventTypeChoiceStateEntered, "ReconciliationGate", first)
-	_, reported := w.task("ReportJoined", gate, "", "", "", "")
-	endKey := w.end(t, s, i, types.ExecutionStatusSucceeded, reported)
-	end := stored[recorder.ExecutionEnd](t, s, endKey)
-	events := make([]wire, 0, len(*end.History))
-	var joinEvent *recorder.ExecutionHistoryEvent
-	for n := range *end.History {
-		event := &(*end.History)[n]
-		row := wire{"id": event.ID, "previous": *event.Previous, "type": event.Type, "time": event.Time}
-		if event.State != "" {
-			row["state"] = event.State
-		}
-		events = append(events, row)
-		if event.State == "ReviewMachineReportJoined" && event.Type == "TaskStateEntered" {
-			// The earlier recorder stored the gate path without its join observation.
-			delete(event.Unavailable, "join_results")
-			joinEvent = event
-		}
-	}
-	if joinEvent == nil {
-		t.Fatal("history has no gate report state")
-	}
-	replaceStored(t, s, endKey, end)
-	historyKey := putLegacyHistory(t, s, i.RunID, "original", "v2", events...)
-	provider := i.Providers[0]
-	join := joinInstance(provider.ReviewerKey(), provider.Provider, provider.ProviderAttemptID)
-	join["extraction"], join["extraction_report_error"] = "failed", "Lambda.ServiceException"
-	joinKey := putJoinInstances(t, s, i.RunID, "original", w.arn(), join)
-	runLoad(t, url, s, false)
-
-	query := `SELECT jsonb_build_object(
-		'description', jsonb_build_array(r.title, r.author_id, r.author_login, r.head_ref, r.base_ref, r.pr_metadata_observed_at),
-		'history', (SELECT jsonb_agg(to_jsonb(t) - 'sources' ORDER BY t.timing_key) FROM mar_index.timing t WHERE t.run_id=r.run_id),
-		'join', e.gate_join)::text FROM mar_index.reviews r JOIN mar_index.executions e USING (run_id) WHERE r.run_id=$1`
-	var old string
-	if err := c.QueryRow(t.Context(), query, i.RunID).Scan(&old); err != nil {
-		t.Fatal(err)
-	}
-	get(t, c, true, `SELECT gate_join->>'decision'='passed' AND gate_join->>'expected_count'='1'
-		AND gate_join->>'received_count'='1' AND gate_join#>>'{instances,0,reviewer_id}'=$2
-		AND gate_join#>>'{instances,0,attempt_id}'=$3 AND gate_join#>>'{instances,0,extraction_report_error}'='Lambda.ServiceException'
-		FROM mar_index.executions WHERE run_id=$1`, i.RunID, provider.ReviewerKey(), provider.ProviderAttemptID)
-	get(t, c, 1, `SELECT count(*) FROM mar_index.timing WHERE run_id=$1 AND kind='ReviewMachineReportJoined'`, i.RunID)
-
-	descriptionKey := runKey(i.RunID, reviewrecord.DescriptionPath)
-	end.Description = storedBytes(t, s, descriptionKey)
-	joinEvent.Join = &reviewrecord.JoinResults{Received: 1, Instances: []reviewrecord.JoinInstance{{
-		ReviewerID: provider.ReviewerKey(), Provider: provider.Provider, AttemptID: provider.ProviderAttemptID,
-		Reconciliation: "recorded", Normalization: "failed", ReportError: "Lambda.ServiceException",
-	}}}
-	replaceStored(t, s, endKey, end)
-	for _, key := range []string{descriptionKey, historyKey, joinKey} {
-		if err := os.Remove(s.path(key)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	runLoad(t, url, s, false)
-	get(t, c, old, query, i.RunID)
-	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) source
-		WHERE r.run_id=$1 AND source->>'key'=$2`, i.RunID, endKey)
-}
-
 func TestGateJoinUnavailableReasons(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	for _, tc := range []struct {
 		name, state, want string
-		end, legacy       bool
+		end               bool
 	}{
 		{name: "Prepare failed before gate", state: "Prepare", end: true, want: "not_applicable"},
 		{name: "end pending", want: "missing_object"},
 		{name: "execution stopped at gate", state: "ReconciliationGate", end: true, want: "missing_object"},
 		{name: "gate input unreported", state: "ReportJoined", end: true, want: "missing_object"},
-		{name: "legacy execution stopped at gate", state: "ReconciliationGate", legacy: true, want: "missing_object"},
-		{name: "legacy join reporter without join record", state: "ReportJoined", legacy: true, want: "missing_object"},
-		{name: "legacy history without a join reporter", state: "Prepare", legacy: true, want: "not_recorded_in_layout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mode := "real"
-			if tc.legacy {
-				mode = "pre-recorder"
-			}
-			i := start(t, s, mode, reviewer.Codex)
+			i := start(t, s, "real", reviewer.Codex)
 			kind := types.HistoryEventTypeTaskStateEntered
 			if tc.state == "ReconciliationGate" {
 				kind = types.HistoryEventTypeChoiceStateEntered
-			}
-			if tc.legacy {
-				putLegacyHistory(t, s, i.RunID, "no-join", "v2",
-					legacyHistoryEvent(1, 0, "ExecutionStarted", &origin),
-					wire{"id": 2, "previous": 1, "type": kind, "time": origin, "state": "ReviewMachine" + tc.state},
-					legacyHistoryEvent(3, 2, "ExecutionFailed", &origin))
 			}
 			if tc.end {
 				w := workflow{machine: "ReviewMachine", run: i.RunID}
@@ -1484,7 +1211,7 @@ func TestGateJoinUnavailableReasons(t *testing.T) {
 			runLoad(t, url, s, false)
 			get(t, c, tc.want, `SELECT unavailable->>'gate_join' FROM mar_index.executions
 				WHERE run_id=$1 AND generation=0 AND gate_join IS NULL`, i.RunID)
-			get(t, c, !tc.end && !tc.legacy, `SELECT pending_keys ? $2::text FROM mar_index.load_state WHERE run_id=$1`,
+			get(t, c, !tc.end, `SELECT pending_keys ? $2::text FROM mar_index.load_state WHERE run_id=$1`,
 				i.RunID, recorder.ExecutionEndKey(i.RunID, 0, 0))
 		})
 	}
@@ -1494,7 +1221,7 @@ func TestCumulativeEndKeepsEarlierJoinFacts(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Codex)
-	prepareRun(t, s, i, false)
+	prepareRun(t, s, i)
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
 	gate := w.entered(types.HistoryEventTypeChoiceStateEntered, "ReconciliationGate", first)
@@ -1548,31 +1275,21 @@ func TestDescriptionSelectsVerifiedObservationAcrossRedriveCuts(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "real", reviewer.Codex)
-	prepareRun(t, s, i, true)
-	legacyKey := runKey(i.RunID, reviewrecord.DescriptionPath)
-	body := storedBytes(t, s, legacyKey)
+	prepareRun(t, s, i)
 	w := workflow{machine: "ReviewMachine", run: i.RunID}
 	first := w.event(types.HistoryEventTypeExecutionStarted, 0).Id
 	originalKey := w.end(t, s, i, types.ExecutionStatusFailed, first)
 	redrive := w.event(types.HistoryEventTypeExecutionRedriven, int64(len(w.events))).Id
 	newKey := w.end(t, s, i, types.ExecutionStatusSucceeded, redrive)
 	original, later := stored[recorder.ExecutionEnd](t, s, originalKey), stored[recorder.ExecutionEnd](t, s, newKey)
-	original.Description, later.Description = body, body
+	body := original.Description
 	replaceStored(t, s, originalKey, original)
 	replaceStored(t, s, newKey, later)
 	runLoad(t, url, s, false)
 	get(t, c, "Synthetic review", `SELECT title FROM mar_index.reviews WHERE run_id=$1`, i.RunID)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) s
-		WHERE r.run_id=$1 AND s->>'key'=$2`, i.RunID, legacyKey)
-
-	if err := os.WriteFile(s.path(legacyKey), []byte("{"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	report := runLoad(t, url, s, false)
-	hasIssue(t, report, legacyKey, "invalid_record")
-	get(t, c, "Synthetic review", `SELECT title FROM mar_index.reviews WHERE run_id=$1`, i.RunID)
-	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews r, jsonb_array_elements(r.sources) s
 		WHERE r.run_id=$1 AND s->>'key'=$2`, i.RunID, originalKey)
+
 	description, err := reviewrecord.DecodeDescription(body)
 	if err != nil {
 		t.Fatal(err)
@@ -1580,7 +1297,7 @@ func TestDescriptionSelectsVerifiedObservationAcrossRedriveCuts(t *testing.T) {
 	description.Title = aws.String("A different observation")
 	later.Description = encode(t, description)
 	replaceStored(t, s, newKey, later)
-	report = runLoad(t, url, s, false)
+	report := runLoad(t, url, s, false)
 	hasIssue(t, report, newKey, "ambiguous_attempt")
 	get(t, c, "ambiguous_attempt", `SELECT unavailable->>'title' FROM mar_index.reviews WHERE run_id=$1`, i.RunID)
 }

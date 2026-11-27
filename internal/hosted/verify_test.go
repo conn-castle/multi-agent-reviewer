@@ -2,8 +2,8 @@ package hosted
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"io"
 	"strings"
 	"testing"
@@ -59,7 +59,7 @@ func (s *fixtureStore) GetExact(_ context.Context, bucket, key string, dest io.W
 func startFixture(t *testing.T, opts StartOptions) Started {
 	t.Helper()
 	opts.Fixture, opts.Bucket = true, fixtureBucket
-	started, err := Start(context.Background(), opts, Clients{SFN: &fakeSFN{}}, Outputs{FixtureStateMachineArn: "arn:fixture", Bucket: fixtureBucket})
+	started, err := startWithAdmission(context.Background(), opts, Clients{SFN: &fakeSFN{}}, Outputs{FixtureStateMachineArn: "arn:fixture", Bucket: fixtureBucket})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,31 +77,34 @@ func commitProvider(t *testing.T, store *fixtureStore, started Started, work clo
 
 func providerManifest(started Started, work cloudstage.ProviderWork, outcome string, class reviewer.Classification) manifests.ProviderAttempt {
 	m := manifests.ProviderAttempt{
-		SchemaVersion: manifests.ProviderAttemptSchema, RunID: started.RunID, ReviewerID: work.ReviewerID, ProviderAttemptID: work.ProviderAttemptID, Provider: work.Provider,
+		CheckoutIntegrity: "unknown",
+		SchemaVersion:     manifests.ProviderAttemptSchema, RunID: started.RunID, ReviewerID: work.ReviewerID, ProviderAttemptID: work.ProviderAttemptID, Provider: work.Provider,
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: digest, RunManifestSizeBytes: 10},
 		Model: "fixture-model", Reasoning: "fixture-reasoning", Outcome: outcome, Classification: string(class),
 		StartedAt: "2026-09-22T00:00:00Z", CompletedAt: "2026-09-22T00:00:01Z", ElapsedMS: 1000,
 	}
 	switch {
 	case outcome == "success":
-		m.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: 10, SHA256: digest}
+		m.NativeOutput = &manifests.RetainedObject{SizeBytes: 10, SHA256: digest}
 	case class == reviewer.LaunchFailed:
 		m.RecordedBy = "orchestration"
-		m.LaunchEvidence = &manifests.LinkedObject{Path: strings.TrimSuffix(manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID), "manifest.json") + "evidence/launch/0.json", SizeBytes: 10, SHA256: digest}
+		m.LaunchEvidence = &manifests.LinkedObject{Path: manifests.ReviewPrefix(work.Provider, work.ReviewerKey(), work.ProviderAttemptID) + "/" + "evidence/launch/0.json", SizeBytes: 10, SHA256: digest}
 	}
 	return m
 }
 
 func storeProvider(t *testing.T, store *fixtureStore, started Started, work cloudstage.ProviderWork, m manifests.ProviderAttempt) {
 	t.Helper()
-	raw, err := json.Marshal(m)
+	var native []byte
+	if m.NativeOutput != nil {
+		native = []byte("Valid test review.")
+		m.NativeOutput.SizeBytes, m.NativeOutput.SHA256 = artifacts.HashBytes(native)
+	}
+	raw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: m, NativeOutput: native, Measurements: telemetry.UnstartedMeasurements()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeProviderAttempt(raw); err != nil {
-		t.Fatalf("test manifest is invalid: %v", err)
-	}
-	key, err := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID))
+	key, err := artifacts.RunKey(started.RunID, manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,11 +143,11 @@ func commitConsolidation(t *testing.T, store *fixtureStore, started Started, out
 		for _, work := range started.Providers {
 			entry := manifests.ConsolidationProviderInput{
 				ReviewerID: work.ReviewerID, Provider: work.Provider, ProviderAttemptID: work.ProviderAttemptID,
-				AttemptManifest: manifests.LinkedObject{Path: manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID), SizeBytes: 10, SHA256: digest},
+				AttemptManifest: manifests.LinkedObject{Path: manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID), SizeBytes: 10, SHA256: digest},
 			}
 			if work.ProductOutcome == "success" {
-				entry.NativeOutput = &manifests.LinkedObject{Path: manifests.ProviderOutputPath(work.Provider, work.ProviderAttemptID), SizeBytes: 10, SHA256: digest}
-				entry.Normalization = &manifests.LinkedObject{Path: manifests.NormalizationAttemptPath(work.ReviewerKey(), started.ConsolidationAttemptID), SizeBytes: 10, SHA256: digest}
+				entry.NativeOutput = &manifests.LinkedObject{Path: manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID), SizeBytes: 10, SHA256: digest}
+				entry.Normalization = &manifests.LinkedObject{Path: manifests.NormalizeResultPath(work.ReviewerKey(), started.ConsolidationAttemptID), SizeBytes: 10, SHA256: digest}
 			}
 			input.Providers = append(input.Providers, entry)
 		}
@@ -155,14 +158,20 @@ func commitConsolidation(t *testing.T, store *fixtureStore, started Started, out
 		m.CallLog = &manifests.RetainedObject{Path: findings.CallLogFileName, SizeBytes: 10, SHA256: digest}
 		m.Warnings = &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: 10, SHA256: digest}
 	}
-	raw, err := json.Marshal(m)
+	result := manifests.ConsolidateResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements()}
+	if m.Outcome == "success" {
+		result.Instruction, result.OutputSchema, result.Output, result.CallLog, result.Warnings = []byte("instruction"), []byte("{}"), []byte("{}"), []byte("[]"), []byte("[]")
+		m.Instruction.SizeBytes, m.Instruction.SHA256 = artifacts.HashBytes(result.Instruction)
+		m.OutputSchema.SizeBytes, m.OutputSchema.SHA256 = artifacts.HashBytes(result.OutputSchema)
+		m.ConsolidatedOutput.SizeBytes, m.ConsolidatedOutput.SHA256 = artifacts.HashBytes(result.Output)
+		m.CallLog.SizeBytes, m.CallLog.SHA256 = artifacts.HashBytes(result.CallLog)
+		m.Warnings.SizeBytes, m.Warnings.SHA256 = artifacts.HashBytes(result.Warnings)
+	}
+	raw, err := manifests.EncodeConsolidateResult(result)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeConsolidationAttempt(raw); err != nil {
-		t.Fatalf("test manifest is invalid: %v", err)
-	}
-	key, err := artifacts.ConsolidationKey(started.RunID, started.ConsolidationAttemptID, "manifest.json")
+	key, err := artifacts.RunKey(started.RunID, manifests.ConsolidateResultPath(started.ConsolidationAttemptID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +274,7 @@ func TestVerifyFixtureRequiresOrchestrationRecordedLaunchFailure(t *testing.T) {
 func TestVerifyFixtureDistinguishesMissingFromUnreadableManifest(t *testing.T) {
 	started := startFixture(t, StartOptions{})
 	codex := providerWork(t, started, reviewer.Codex)
-	key, err := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(codex.Provider, codex.ProviderAttemptID))
+	key, err := artifacts.RunKey(started.RunID, manifests.ReviewResultPath(codex.Provider, codex.ReviewerKey(), codex.ProviderAttemptID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +328,7 @@ func TestVerifyFixtureUnreconciledFailureProof(t *testing.T) {
 	if err := VerifyFixture(context.Background(), store, started, unreconciled(), opts); err != nil {
 		t.Fatal(err)
 	}
-	// The retired Publish task proof, success, and a Cause-only match never prove it.
+	// A Publish failure, success, and a Cause-only match do not prove reconciliation failed.
 	for _, result := range []WaitResult{
 		{Status: string(types.ExecutionStatusFailed), Error: "finalizer_failed"},
 		{Status: string(types.ExecutionStatusFailed), Error: "States.TaskFailed", Cause: "provider_reconciliation_failed"},
@@ -329,7 +338,7 @@ func TestVerifyFixtureUnreconciledFailureProof(t *testing.T) {
 	}
 	// Siblings of the uncommitted branch must still have committed manifests.
 	codex := providerWork(t, started, reviewer.Codex)
-	key, err := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(codex.Provider, codex.ProviderAttemptID))
+	key, err := artifacts.RunKey(started.RunID, manifests.ReviewResultPath(codex.Provider, codex.ReviewerKey(), codex.ProviderAttemptID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +354,7 @@ type probedFixtureStore struct {
 }
 
 func (s *probedFixtureStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if _, ok := s.objects[key]; !ok && strings.Contains(key, "/providers/grok/") {
+	if _, ok := s.objects[key]; !ok && strings.Contains(key, "/review/grok/") {
 		return 0, "", deniedFixtureGet{}
 	}
 	return s.fixtureStore.GetExact(ctx, bucket, key, dest, max)
@@ -357,7 +366,7 @@ func (deniedFixtureGet) Error() string       { return "denied" }
 func (deniedFixtureGet) HTTPStatusCode() int { return 403 }
 
 func (s *probedFixtureStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	if s.listDenied && strings.Contains(key, "/providers/grok/") {
+	if s.listDenied && strings.Contains(key, "/review/grok/") {
 		return false, &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
 	}
 	_, ok := s.objects[key]
@@ -370,7 +379,7 @@ func TestVerifyFixtureUnreconciledFailureRequiresInjectedBranchAbsent(t *testing
 	opts := StartOptions{ExpectUnreconciledFailure: true}
 	started := startFixture(t, opts)
 	grok := providerWork(t, started, reviewer.Grok)
-	key, err := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(grok.Provider, grok.ProviderAttemptID))
+	key, err := artifacts.RunKey(started.RunID, manifests.ReviewResultPath(grok.Provider, grok.ReviewerKey(), grok.ProviderAttemptID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +481,7 @@ func TestVerifyReviewRequiresCommittedRecords(t *testing.T) {
 	_, err := VerifyReview(context.Background(), store, started)
 	wantVerifyFailure(t, err, "consolidation manifest is missing")
 	// A denied read is not reported as absence.
-	key, _ := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0001"))
+	key, _ := artifacts.RunKey(started.RunID, manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, "codexattempt0001"))
 	store.denied = map[string]bool{key: true}
 	_, err = VerifyReview(context.Background(), store, started)
 	wantVerifyFailure(t, err, "reviewer manifest could not be read: codex")

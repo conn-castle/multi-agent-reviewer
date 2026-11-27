@@ -259,7 +259,7 @@ func TestCloudStageHeartbeatTracksOnlyDetachedProviderOutput(t *testing.T) {
 			ticks, lines, _ := heartbeatStage(t, stage, func(ctx context.Context, _ []byte, _ cloudstage.Host) (cloudstage.Outcome, error) {
 				ctx, cancel := context.WithCancel(ctx)
 				defer cancel()
-				sequence = (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: evidence, Prefix: "native"}}).NewProcessSequence(ctx)
+				sequence = (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: evidence, Prefix: "output"}}).NewProcessSequence(ctx)
 				defer sequence.Finish(nil)
 				control, err := sequence.Run(ctx, reviewer.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'control result' >&2"}, ManagedSession: true})
 				defer control.Zero()

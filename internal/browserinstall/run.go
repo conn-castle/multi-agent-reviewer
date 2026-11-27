@@ -276,8 +276,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 		}
 		cache, cacheErr := readCache(ctx, p)
 		if cacheErr == nil {
-			if cache.InstallerInterface != 5 || cache.Bucket != opts.CacheBucket || cache.Release != opts.ReleaseID || cache.WorkerSHA != opts.WorkerSHA || cache.ManifestKey == "" || cache.ReleaseSHA != opts.ReleaseSHA {
-				return failure.New("unsupported or mismatched cached installation; preserve saved state and request an operator-reviewed restart/migration to interface5")
+			if cache.Bucket != opts.CacheBucket || cache.Release != opts.ReleaseID || cache.WorkerSHA != opts.WorkerSHA || cache.ManifestKey == "" || cache.ReleaseSHA != opts.ReleaseSHA {
+				return failure.New("cached installation does not match the requested release")
 			}
 			application, err := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
 			if err != nil && !missingStack(err) {
@@ -413,8 +413,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 	if err != nil {
 		return err
 	}
-	if cache.InstallerInterface != 5 || cache.Bucket != opts.CacheBucket || cache.Release != opts.ReleaseID || len(cache.ReleaseSHA) != 64 || cache.ManifestKey == "" {
-		return failure.New("unsupported cached release; preserve saved state and request an operator-reviewed restart/migration to interface5")
+	if cache.Bucket != opts.CacheBucket || cache.Release != opts.ReleaseID || len(cache.ReleaseSHA) != 64 || cache.ManifestKey == "" {
+		return failure.New("cached release is invalid")
 	}
 	object, err := storage.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(cache.Bucket), Key: aws.String(cache.ManifestKey), ExpectedBucketOwner: aws.String(opts.Account)})
 	if err != nil {
@@ -453,15 +453,11 @@ func Run(ctx context.Context, opts Options) (result error) {
 		phaseCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 		defer cancel()
 		failureReason = "github_connection_failed"
-		lifecycleURL := ""
-		if len(bundle.LifecycleTemplate) > 0 {
-			controls, e := readLifecycle(ctx, p)
-			if e != nil {
-				return e
-			}
-			lifecycleURL = controls.URL
+		controls, err := readLifecycle(ctx, p)
+		if err != nil {
+			return err
 		}
-		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{LifecycleURL: lifecycleURL, Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID(), OnRequest: func(req githubonboarding.Request) error {
+		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{LifecycleURL: controls.URL, Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID(), OnRequest: func(req githubonboarding.Request) error {
 			return githubonboarding.WriteSetup(ctx, p, "onboarding", req.State, true)
 		}}, githubonboarding.ConnectClients{SSM: p, CFN: cfn})
 		switch {
@@ -475,10 +471,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 		case err != nil:
 			return err
 		}
-		if len(bundle.LifecycleTemplate) > 0 {
-			if err = BindLifecycle(ctx, cfg, p, bundle, false); err != nil {
-				return err
-			}
+		if err = BindLifecycle(ctx, cfg, p, bundle, false); err != nil {
+			return err
 		}
 		if err = githubonboarding.WriteSetup(ctx, p, "github-connected", bundle.ID(), true); err != nil {
 			return err
@@ -502,29 +496,25 @@ func Run(ctx context.Context, opts Options) (result error) {
 	}
 	failureReason = "review_infrastructure_failed"
 	installOpts := install.Options{Account: opts.Account, Region: opts.Region}
-	if len(bundle.LifecycleTemplate) > 0 {
-		controls, e := readLifecycle(ctx, p)
-		if e != nil {
-			return e
-		}
-		prior, e := (lifecycle.Store{API: dynamodb.NewFromConfig(cfg), Table: controls.Table}).Read(ctx)
-		if e != nil {
-			return failure.Wrap("original lifecycle setup binding is unavailable; preserve setup records", e)
-		}
-		binding := prior.Binding
-		if binding.Account != opts.Account || binding.Region != opts.Region || binding.OwnerID != config.Owner.ID || binding.Installed != bundle.ID() {
-			return failure.New("original lifecycle setup binding does not match this installation")
-		}
-		installOpts.ApplicationBaseline = &install.StackIdentity{ID: binding.AppStack, Release: binding.Installed, Outputs: map[string]string{"ManagementUrl": binding.ManagementOrigin, "WebhookUrl": binding.WebhookOrigin, "ManagementAuthTable": binding.AppTable}}
+	controls, e := readLifecycle(ctx, p)
+	if e != nil {
+		return e
 	}
+	prior, e := (lifecycle.Store{API: dynamodb.NewFromConfig(cfg), Table: controls.Table}).Read(ctx)
+	if e != nil {
+		return failure.Wrap("original lifecycle setup binding is unavailable; preserve setup records", e)
+	}
+	binding := prior.Binding
+	if binding.Account != opts.Account || binding.Region != opts.Region || binding.OwnerID != config.Owner.ID || binding.Installed != bundle.ID() {
+		return failure.New("original lifecycle setup binding does not match this installation")
+	}
+	installOpts.ApplicationBaseline = &install.StackIdentity{ID: binding.AppStack, Release: binding.Installed, Outputs: map[string]string{"ManagementUrl": binding.ManagementOrigin, "WebhookUrl": binding.WebhookOrigin, "ManagementAuthTable": binding.AppTable}}
 	logctx.Phase(ctx, "plan_application_stack")
 	if err = install.BrowserPhase(ctx, bundle, installOpts, false); err != nil {
 		return err
 	}
-	if len(bundle.LifecycleTemplate) > 0 {
-		if err = BindLifecycle(ctx, cfg, p, bundle, true); err != nil {
-			return err
-		}
+	if err = BindLifecycle(ctx, cfg, p, bundle, true); err != nil {
+		return err
 	}
 	failureReason = "account_connection_failed"
 	if err := progress("linking_account", "AWS resources are ready. Securely linking the original MAR account."); err != nil {
@@ -548,10 +538,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 	if err := connection.ConnectSetup(ctx, opts.Installation, opts.ReleaseID, aws.ToString(proof.Parameter.Value), "AWS account "+opts.Account); err != nil {
 		return err
 	}
-	if len(bundle.LifecycleTemplate) > 0 {
-		if err := reportLifecycle(ctx, cfg, p, &connection); err != nil {
-			return err
-		}
+	if err := reportLifecycle(ctx, cfg, p, &connection); err != nil {
+		return err
 	}
 	return progress("complete", "AWS resources are ready, GitHub is connected, and your MAR account is linked. Continue to your workspace to connect the required review providers.")
 }

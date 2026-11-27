@@ -151,4 +151,3 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 		}
 	}
 }
-func decode(raw []byte, v any) error { return json.Unmarshal(raw, v) }

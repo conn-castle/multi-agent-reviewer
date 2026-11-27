@@ -25,7 +25,7 @@ func TestPublishRecordsPreInputFailureButRejectsMismatchedVerifiedInput(t *testi
 			} else {
 				fx.provider.Input.RunManifestSHA256 = strings.Repeat("f", 64)
 			}
-			fx.putJSON(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID), fx.provider)
+			fx.putReview(fx.provider, fx.native)
 			pub := &FakePublisher{}
 			result, err := Run(context.Background(), fx.request(false), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub})
 			if unverified {

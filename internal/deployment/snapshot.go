@@ -41,9 +41,8 @@ type Task struct {
 }
 
 type Function struct {
-	MemoryMiB           int  `json:"memory_mib"`
-	TimeoutSeconds      int  `json:"timeout_seconds"`
-	ReservedConcurrency *int `json:"reserved_concurrency,omitempty"`
+	MemoryMiB      int `json:"memory_mib"`
+	TimeoutSeconds int `json:"timeout_seconds"`
 }
 
 type Workflow struct {
@@ -63,22 +62,13 @@ func Decode(body []byte) (Snapshot, error) {
 // Validate names the first rejected rule. The messages are fixed MAR text, so
 // callers can log them as the specific cause.
 func (s Snapshot) Validate() error {
-	// The workflow deadline assumes the review Map runs every enabled
-	// reviewer in one wave.
-	return s.ValidateWithConcurrency(reviewsettings.MaxEnabledReviewers)
-}
-
-// ValidateWithConcurrency is Validate with an explicit provider-concurrency
-// minimum. Schema 1 records written before the enabled-reviewer limit met
-// only a positive minimum.
-func (s Snapshot) ValidateWithConcurrency(minimum int) error {
 	if s.SchemaVersion != 1 {
 		return failure.New("deployment snapshot schema version is unsupported")
 	}
 	if s.ImageRepository == "" || len(s.Images) == 0 || len(s.Tasks) == 0 || len(s.Functions) == 0 || s.Workflow.TimeoutSeconds < 1 || s.Workflow.ProviderConcurrency < 1 || s.Workflow.PlatformVersion == "" {
 		return failure.New("deployment snapshot configuration is incomplete")
 	}
-	if s.Workflow.ProviderConcurrency < minimum {
+	if s.Workflow.ProviderConcurrency < reviewsettings.MaxEnabledReviewers {
 		return failure.New("deployment snapshot provider concurrency is below the enabled-reviewer limit")
 	}
 	for _, digest := range s.Images {
@@ -97,7 +87,7 @@ func (s Snapshot) ValidateWithConcurrency(minimum int) error {
 		}
 	}
 	for _, function := range s.Functions {
-		if function.MemoryMiB < 1 || function.TimeoutSeconds < 1 || (function.ReservedConcurrency != nil && *function.ReservedConcurrency < 0) {
+		if function.MemoryMiB < 1 || function.TimeoutSeconds < 1 {
 			return failure.New("deployment snapshot function configuration is invalid")
 		}
 	}

@@ -949,7 +949,7 @@ func TestAdaptersRetainOnlyFinalReviewAndCaptureChatterAsEvidence(t *testing.T) 
 			dir := filepath.Join(root, "evidence")
 			adapter := testAdapter(t, provider, Config{
 				Binary: bin, AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"),
-				Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: provider, Secrets: []string{"synthetic-private-token"}},
+				Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Provider: provider, Secrets: []string{"synthetic-private-token"}},
 				Runner:   injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "chatter"}}},
 			})
 			if err := adapter.Review(context.Background(), req); err != nil {

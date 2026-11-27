@@ -56,9 +56,8 @@ AWS resources and completed configuration.
 
 Only the current installer interface is supported. Every saved setup records its
 approved release, administrator, destination and start date when it is created.
-Retries retain those bindings. Unsupported saved interfaces and old archive-cache
-records fail explicitly; preserve their original pins/artifacts and request an
-operator-reviewed restart/migration. No historical formats are reinterpreted.
+Retries retain those bindings. If the saved setup is unreadable or unsupported,
+preserve its AWS resources and release pins for operator review.
 See [ECR Public distribution](ecr-public-distribution.md) for publication blockers,
 transfer evidence, protected inventory and the required pre-cutover procedure.
 
@@ -649,7 +648,8 @@ onboarding links.
 Reviewing the instructions creates no saved setup. Choosing Open AWS saves the
 selected AWS account, region, GitHub administrator, declaration, release and date.
 The account list shows each setup’s last reported stage and offers Continue setup
-and Clean up setup. A missing report means AWS has not reported, not an older release.
+and Clean up setup. A setup without a report is still waiting for status
+from AWS.
 
 Cleanup shows account-specific manual instructions for stopping installation
 work, deleting its stacks and reviewing retained resources. It does not delete
@@ -670,5 +670,4 @@ Normal new installations also provision the retained update stack and register
 its update-page callback in the same GitHub App. After the original
 account link is established, the MAR account receives the installed version and
 persistent update address. Both dashboards open the same customer-owned flow;
-only the numeric installation owner controls it. See [browser updates](browser-upgrades.md). No legacy account is automatically
-adopted or retrofitted.
+only the numeric installation owner controls it. See [browser updates](browser-upgrades.md).

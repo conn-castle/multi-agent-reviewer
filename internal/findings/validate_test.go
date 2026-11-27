@@ -14,7 +14,7 @@ import (
 func TestRevalidateRequiresCanonicalBytes(t *testing.T) {
 	raw := []byte(`{
   "overall_markdown": "Needs a small fix.",
-  "event": "REQUEST_CHANGES",
+  "event": "COMMENT",
   "inline_comments": [
     {"body": "Valid addition note.", "path": "file.go", "line": 2, "side": "RIGHT"}
   ]
@@ -27,7 +27,7 @@ func TestRevalidateRequiresCanonicalBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Event != EventRequestChanges || len(got.InlineComments) != 1 {
+	if got.Event != EventComment || len(got.InlineComments) != 1 {
 		t.Fatalf("%+v", got)
 	}
 	tweaked := append([]byte{}, canonical.Canonical...)
@@ -38,14 +38,14 @@ func TestRevalidateRequiresCanonicalBytes(t *testing.T) {
 }
 
 func TestCanonicalizeRejectsMarkerSentinel(t *testing.T) {
-	raw := []byte(`{"overall_markdown":"Looks good. ` + MarkerSentinel + `","event":"APPROVE","inline_comments":[]}`)
+	raw := []byte(`{"overall_markdown":"Looks good. ` + MarkerSentinel + `","event":"COMMENT","inline_comments":[]}`)
 	if _, err := Canonicalize(raw); reviewer.Classify(err) != reviewer.InvalidOutput {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 	}
 }
 
 func TestCanonicalizePreservesCommentLocations(t *testing.T) {
-	raw := []byte(`{"overall_markdown":"Overall unchanged.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"},{"body":"Check old implementation.","path":"old.go","line":99,"side":"LEFT"}]}`)
+	raw := []byte(`{"overall_markdown":"Overall unchanged.","event":"COMMENT","inline_comments":[{"body":"Check previous navigation.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"},{"body":"Check old implementation.","path":"old.go","line":99,"side":"LEFT"}]}`)
 	result, err := Canonicalize(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -71,23 +71,22 @@ func TestCanonicalizePreservesCommentLocations(t *testing.T) {
 
 func TestCanonicalizeRejectsUnknownFieldsTrailingJSONAndBadValues(t *testing.T) {
 	cases := []string{
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"extra":true}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[]}{"overall_markdown":"no","event":"APPROVE","inline_comments":[]}`,
-		`{"overall_markdown":"","event":"APPROVE","inline_comments":[]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[],"extra":true}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[]}{"overall_markdown":"no","event":"COMMENT","inline_comments":[]}`,
+		`{"overall_markdown":"","event":"COMMENT","inline_comments":[]}`,
 		`{"overall_markdown":"ok","event":"LGTM","inline_comments":[]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"file.go","line":0,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"file.go","line":1,"side":"UP"}]}`,
-		`{"overall_markdown":"bad\u001b[2J","event":"APPROVE","inline_comments":[]}`,
-		`{"overall_markdown":"bad\u009b[2J","event":"APPROVE","inline_comments":[]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"bad\u0007","path":"file.go","line":1,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"bad\u009b","path":"file.go","line":1,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"/etc/passwd","line":1,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"../secret","line":1,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"a/../b","line":1,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":".","line":1,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"..","line":1,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"","line":1,"side":"RIGHT"}]}`,
-		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":"file.go","line":0,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":"file.go","line":1,"side":"UP"}]}`,
+		`{"overall_markdown":"bad\u001b[2J","event":"COMMENT","inline_comments":[]}`,
+		`{"overall_markdown":"bad\u009b[2J","event":"COMMENT","inline_comments":[]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"bad\u0007","path":"file.go","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"bad\u009b","path":"file.go","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":"/etc/passwd","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":"../secret","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":"a/../b","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":".","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":"..","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":"","line":1,"side":"RIGHT"}]}`,
 	}
 	for _, raw := range cases {
 		if _, err := Canonicalize([]byte(raw)); reviewer.Classify(err) != reviewer.InvalidOutput {
@@ -98,28 +97,28 @@ func TestCanonicalizeRejectsUnknownFieldsTrailingJSONAndBadValues(t *testing.T) 
 
 func TestCanonicalizeReportsControlCharactersAndInvalidPathErrors(t *testing.T) {
 
-	_, err := Canonicalize([]byte(`{"overall_markdown":"bad\u001b[2J","event":"APPROVE","inline_comments":[]}`))
+	_, err := Canonicalize([]byte(`{"overall_markdown":"bad\u001b[2J","event":"COMMENT","inline_comments":[]}`))
 	if err == nil || !strings.Contains(err.Error(), "overall markdown contains control characters") {
 		t.Fatalf("expected control character error, got: %v", err)
 	}
 
-	_, err = Canonicalize([]byte(`{"overall_markdown":"bad\u009b[2J","event":"APPROVE","inline_comments":[]}`))
+	_, err = Canonicalize([]byte(`{"overall_markdown":"bad\u009b[2J","event":"COMMENT","inline_comments":[]}`))
 	if err == nil || !strings.Contains(err.Error(), "overall markdown contains control characters") {
 		t.Fatalf("expected C1 control character error for U+009B, got: %v", err)
 	}
 
-	_, err = Canonicalize([]byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"bad\u0007","path":"file.go","line":1,"side":"RIGHT"}]}`))
+	_, err = Canonicalize([]byte(`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"bad\u0007","path":"file.go","line":1,"side":"RIGHT"}]}`))
 	if err == nil || !strings.Contains(err.Error(), "inline comment body contains control characters") {
 		t.Fatalf("expected control character error, got: %v", err)
 	}
 
-	_, err = Canonicalize([]byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"bad\u009b","path":"file.go","line":1,"side":"RIGHT"}]}`))
+	_, err = Canonicalize([]byte(`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"bad\u009b","path":"file.go","line":1,"side":"RIGHT"}]}`))
 	if err == nil || !strings.Contains(err.Error(), "inline comment body contains control characters") {
 		t.Fatalf("expected C1 control character error for U+009B in inline body, got: %v", err)
 	}
 
 	for _, badPath := range []string{"/absolute", "../traversal", "a/../b", ".", "..", ""} {
-		raw := `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"` + badPath + `","line":1,"side":"RIGHT"}]}`
+		raw := `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"` + badPath + `","line":1,"side":"RIGHT"}]}`
 		_, err = Canonicalize([]byte(raw))
 		if reviewer.Classify(err) != reviewer.InvalidOutput || !strings.Contains(err.Error(), "inline comment path is invalid") {
 			t.Fatalf("badPath=%q class=%s err=%v", badPath, reviewer.Classify(err), err)
@@ -128,7 +127,7 @@ func TestCanonicalizeReportsControlCharactersAndInvalidPathErrors(t *testing.T) 
 }
 
 func TestCanonicalizeAcceptsAllowedWhitespaceAndUnicodeAboveC1(t *testing.T) {
-	raw := []byte("{\n  \"overall_markdown\": \"Line 1\\twith tab\\r\\nand newline.\\nUnicode: caf\\u00e9 \\u00a0 non-breaking space \\ud83d\\udc4d\",\n  \"event\": \"APPROVE\",\n  \"inline_comments\": [\n    {\"body\": \"Valid \\t \\r\\n caf\\u00e9 \\ud83d\\udc4d\", \"path\": \"file.go\", \"line\": 2, \"side\": \"RIGHT\"}\n  ]\n}")
+	raw := []byte("{\n  \"overall_markdown\": \"Line 1\\twith tab\\r\\nand newline.\\nUnicode: caf\\u00e9 \\u00a0 non-breaking space \\ud83d\\udc4d\",\n  \"event\": \"COMMENT\",\n  \"inline_comments\": [\n    {\"body\": \"Valid \\t \\r\\n caf\\u00e9 \\ud83d\\udc4d\", \"path\": \"file.go\", \"line\": 2, \"side\": \"RIGHT\"}\n  ]\n}")
 	result, err := Canonicalize(raw)
 	if err != nil {
 		t.Fatalf("unexpected error for valid Unicode and allowed whitespace: %v", err)
@@ -185,7 +184,7 @@ func TestInspectRawFileRejectsEscapedJSONCredentialsIncludingKeys(t *testing.T) 
 func TestInspectRawFileRejectsEscapedCredentialInLaterJSONValue(t *testing.T) {
 	escaped := `\u0073k-ant-api03-` + strings.Repeat("A", 24)
 	path := filepath.Join(t.TempDir(), "normalized-output")
-	raw := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}{"secret":"` + escaped + `"}`)
+	raw := []byte(`{"overall_markdown":"Looks good.","event":"COMMENT","inline_comments":[]}{"secret":"` + escaped + `"}`)
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -239,17 +238,10 @@ func TestCredentialInModelJSONDetectsShallowNesting(t *testing.T) {
 	}
 }
 
-func TestCanonicalizeRejectsFileCommentsField(t *testing.T) {
-	raw := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[]}`)
-	if _, err := Canonicalize(raw); reviewer.Classify(err) != reviewer.InvalidOutput {
-		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
-	}
-}
-
 func TestCanonicalizeRescansCanonicalOutput(t *testing.T) {
 	raw := []byte(`{
   "overall_markdown": "Looks fine.",
-  "event": "APPROVE",
+  "event": "COMMENT",
   "inline_comments": [
     {"body": "token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA", "path": "missing.go", "line": 1, "side": "RIGHT"}
   ]

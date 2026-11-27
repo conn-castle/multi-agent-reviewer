@@ -94,7 +94,7 @@ func TestDiagnosticScopesAtProcessBoundary(t *testing.T) {
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
-					result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", script, "sh", path, logDir}, DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+					result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", script, "sh", path, logDir}, DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 					result.Zero()
 					if err != nil {
 						t.Fatalf("changed native outcome: %v", err)
@@ -121,7 +121,7 @@ func TestDiagnosticScopesAtProcessBoundary(t *testing.T) {
 // invocations advance. The provider stream retains its starting identity.
 func TestOptionalDiagnosticScopeAppearsDuringProcessSequence(t *testing.T) {
 	root, dir := t.TempDir(), t.TempDir()
-	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 	result, err := sequence.Run(context.Background(), ProcessSpec{Path: "/bin/true"})
 	result.Zero()
 	if err != nil {

@@ -84,10 +84,10 @@ func TestBrowserPreparationReportsProgressOnceForCachedImages(t *testing.T) {
 	routeDestination(t, destination)
 	// Existing private provider pins are authoritative; no provider is downloaded.
 	seedPrivateProviders(t, &b)
-	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, lifecycleCatalogDefault: "https://multiagentreviewer.com/api/releases", ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 	useAWS(t, cloud)
 	preparing := 0
-	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", NativeProgress: func(message string) error {
+	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", NativeProgress: func(message string) error {
 		if message == "Preparing review tools" {
 			preparing++
 		}

@@ -2,7 +2,7 @@ package launchreconcile
 
 import (
 	"context"
-	"encoding/json"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"strings"
 	"testing"
 
@@ -18,15 +18,15 @@ func TestReconcilePreservesPreInputFailureWithoutInventingSnapshotIdentity(t *te
 		}
 		t.Run(name, func(t *testing.T) {
 			store, event := fixture(t)
-			m := manifests.ProviderAttempt{SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID, Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json"}, Model: "pre-input-default", Reasoning: "high", Outcome: "failed", Classification: "artifact_transfer_failed", StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:47:00Z", ElapsedMS: 60000}
+			m := manifests.ProviderAttempt{CheckoutIntegrity: "unknown", SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID, Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json"}, Model: "pre-input-default", Reasoning: "high", Outcome: "failed", Classification: "artifact_transfer_failed", StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:47:00Z", ElapsedMS: 60000}
 			if mismatch {
 				m.Input.RunManifestSHA256, m.Input.RunManifestSizeBytes = strings.Repeat("f", 64), 12
 			}
-			raw, err := json.Marshal(m)
+			raw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements()})
 			if err != nil {
 				t.Fatal(err)
 			}
-			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
 			store.objects[key] = raw
 			got, err := (Reconciler{Store: store}).Handle(context.Background(), event)
 			if mismatch {
@@ -47,18 +47,18 @@ func TestReconcilePreservesPreInputFailureWithoutInventingSnapshotIdentity(t *te
 // frozen selection was never consumed; such a completion is still canonical.
 func TestReconcileAcceptsUnresolvedEarlyFailureCompletion(t *testing.T) {
 	store, event := fixture(t)
-	m := manifests.ProviderAttempt{SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID, Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json"}, Model: "unresolved", Reasoning: "unresolved", Outcome: "failed", Classification: "artifact_transfer_failed", StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:46:01Z", ElapsedMS: 1000}
+	m := manifests.ProviderAttempt{CheckoutIntegrity: "unknown", SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID, Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json"}, Model: "unresolved", Reasoning: "unresolved", Outcome: "failed", Classification: "artifact_transfer_failed", StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:46:01Z", ElapsedMS: 1000}
 	if !m.UnverifiedInput() {
 		t.Fatal("fixture is not an unverified-input completion")
 	}
-	raw, err := json.Marshal(m)
+	raw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeProviderAttempt(raw); err != nil {
+	if _, err := manifests.DecodeReviewResult(raw); err != nil {
 		t.Fatalf("unresolved early-failure manifest violates the contract: %v", err)
 	}
-	key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+	key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
 	store.objects[key] = raw
 	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
 	_, sum := artifacts.HashBytes(raw)

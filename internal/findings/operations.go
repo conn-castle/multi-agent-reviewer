@@ -15,9 +15,9 @@ const (
 	SchemaVersion = "normalized-review.v3"
 	// SchemaFileName is the final schema filename mounted for Consolidate.
 	SchemaFileName = "normalized-review.v3.schema.json"
-	// SchemaObjectName is the attempt-relative S3 name for the published output schema.
+	// SchemaObjectName is the output schema member name inside the Consolidate result.
 	SchemaObjectName = "output-schema"
-	// InstructionFileName is the attempt-relative S3 name for the operation instruction.
+	// InstructionFileName is the instruction member name inside the Consolidate result.
 	InstructionFileName = "instruction"
 	// OutputFileName is the stored name for the consolidated output.
 	OutputFileName = "normalized-output"
@@ -68,11 +68,9 @@ const (
 type Operation string
 
 const (
-	EventApprove        Event = "APPROVE"
-	EventRequestChanges Event = "REQUEST_CHANGES"
-	EventComment        Event = "COMMENT"
-	SideLeft            Side  = "LEFT"
-	SideRight           Side  = "RIGHT"
+	EventComment Event = "COMMENT"
+	SideLeft     Side  = "LEFT"
+	SideRight    Side  = "RIGHT"
 )
 
 func (op Operation) phase() string {

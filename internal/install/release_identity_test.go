@@ -11,12 +11,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 )
 
-func TestDecodeBundleRequiresReleaseContractInEveryIncludedTemplate(t *testing.T) {
+func TestDecodeBundleRequiresReleaseContractInEveryTemplate(t *testing.T) {
 	for _, label := range []string{"assets", "application", "bootstrap", "lifecycle"} {
 		for _, defect := range []string{"missing parameter", "default", "wrong type", "wrong pattern", "hidden parameter", "missing output", "literal output", "other ref", "conditional output"} {
 			t.Run(label+"/"+defect, func(t *testing.T) {
 				b := testBundle()
-				b.BootstrapTemplate, b.LifecycleTemplate = b.ApplicationTemplate, b.AssetsTemplate
 				target := map[string]*json.RawMessage{"assets": &b.AssetsTemplate, "application": &b.ApplicationTemplate, "bootstrap": &b.BootstrapTemplate, "lifecycle": &b.LifecycleTemplate}[label]
 				var template map[string]any
 				if err := json.Unmarshal(*target, &template); err != nil {
@@ -54,14 +53,13 @@ func TestDecodeBundleRequiresReleaseContractInEveryIncludedTemplate(t *testing.T
 		}
 	}
 	b := testBundle()
-	b.BootstrapTemplate, b.LifecycleTemplate = b.ApplicationTemplate, b.AssetsTemplate
 	raw, _ := json.Marshal(b)
 	if _, err := DecodeBundle(raw); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestInspectIdentityRejectsInvalidParametersDespiteValidLegacyTag(t *testing.T) {
+func TestInspectIdentityRejectsInvalidReleaseIDParameters(t *testing.T) {
 	for _, parameters := range [][]types.Parameter{
 		nil,
 		{releaseParameter("")},
@@ -72,17 +70,15 @@ func TestInspectIdentityRejectsInvalidParametersDespiteValidLegacyTag(t *testing
 		{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(testOld), UsePreviousValue: aws.Bool(true)}},
 	} {
 		n := newGuardedNative()
-		n.stacks["assets"].Tags = append(n.stacks["assets"].Tags, types.Tag{Key: aws.String("mar:release-id"), Value: aws.String(testOld)})
 		n.stacks["assets"].Parameters = parameters
 		if _, err := InspectIdentity(context.Background(), n, "assets"); err == nil {
-			t.Fatalf("legacy tag rescued invalid parameters: %+v", parameters)
+			t.Fatalf("invalid release ID parameters accepted: %+v", parameters)
 		}
 	}
 	n := newGuardedNative()
-	n.stacks["assets"].Tags = append(n.stacks["assets"].Tags, types.Tag{Key: aws.String("mar:release-id"), Value: aws.String(testNew)})
 	identity, err := InspectIdentity(context.Background(), n, "assets")
 	if err != nil || identity.Release != testOld {
-		t.Fatalf("parameter did not take precedence: %v %+v", err, identity)
+		t.Fatalf("valid release ID parameter was rejected: %v %+v", err, identity)
 	}
 	n.stacks["assets"].StackStatus = types.StackStatusUpdateInProgress
 	n.stacks["assets"].Parameters = []types.Parameter{releaseParameter(testNew)}

@@ -45,7 +45,6 @@ const customChoice = "__custom__"
 type settingsRow struct {
 	Repository, HasDefault                  bool
 	DefaultLabel                            string
-	Fields                                  map[string]bool
 	Provider, Label                         string
 	DefaultProvider                         string
 	AgentChoices                            []string
@@ -88,7 +87,6 @@ type settingsView struct {
 	EnabledCount                int
 	MaxEnabledReviewers         int
 	HasFieldErrors              bool
-	ResolutionFailed            bool
 	EditsSubmitted              bool
 	ReloadBeforeRetry           bool
 	RepositoryError             string
@@ -127,15 +125,12 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	if id != "" && !selectRepository(ctx, w, r, &v, id) {
 		return
 	}
-	effective, ok := resolveSettings(ctx, w, r, doc, &v)
+	effective, ok := resolveSettings(ctx, w, doc, &v)
 	if !ok {
 		return
 	}
 	fillSettingsRows(&v, doc, effective, id)
 	status := http.StatusOK
-	if v.ResolutionFailed {
-		status = http.StatusServiceUnavailable
-	}
 	if r.Method == "POST" {
 		if status, ok = h.postSettings(ctx, w, r, &doc, &v, id, removeID); !ok {
 			return
@@ -316,7 +311,7 @@ func selectRepository(ctx context.Context, w http.ResponseWriter, r *http.Reques
 }
 
 // resolveSettings returns the settings the page edits; false means it rendered a failure.
-func resolveSettings(ctx context.Context, w http.ResponseWriter, r *http.Request, doc reviewsettings.Document, v *settingsView) (reviewsettings.Settings, bool) {
+func resolveSettings(ctx context.Context, w http.ResponseWriter, doc reviewsettings.Document, v *settingsView) (reviewsettings.Settings, bool) {
 	if v.Repository.ID <= 0 {
 		return doc.Defaults, true
 	}
@@ -324,18 +319,8 @@ func resolveSettings(ctx context.Context, w http.ResponseWriter, r *http.Request
 	if err == nil {
 		return snapshot.Settings, true
 	}
-	if r.Method != "GET" && r.PostForm.Get("remove_all") != "on" {
-		unavailable(ctx, w, "settings_resolve", err, "repository_id", v.Repository.ID)
-		return reviewsettings.Settings{}, false
-	}
-	if r.Method == "GET" {
-		operationFailed(ctx, http.StatusServiceUnavailable, "settings_resolve", err, "repository_id", v.Repository.ID)
-	}
-	v.ResolutionFailed = true
-	v.ReloadBeforeRetry = true
-	v.Saved = false
-	v.Error = "Stored repository overrides could not be resolved. Remove all repository overrides to inherit installation defaults, or restore the matching installation reviewer first."
-	return doc.Defaults, true
+	unavailable(ctx, w, "settings_resolve", err, "repository_id", v.Repository.ID)
+	return reviewsettings.Settings{}, false
 }
 
 // fillSettingsRows builds the rows for id, the selected repository's stored
@@ -351,12 +336,11 @@ func fillSettingsRows(v *settingsView, doc reviewsettings.Document, effective re
 		value := instance.Reviewer
 		defaults, hasDefault := doc.Defaults.FindInstance(p)
 		hasDefault = hasDefault && defaults.Provider == instance.Provider
-		fields := override.ExplicitFields(p)
-		v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, HasDefault: hasDefault, DefaultLabel: defaults.Label, Fields: map[string]bool{"label": fields.Label == nil, "enabled": fields.Enabled == nil, "model": fields.Model == nil, "reasoning": fields.Reasoning == nil, "review_intensity": fields.ReviewIntensity == nil}, ID: p, Provider: instance.Provider, Label: instance.Label, Name: providerNames[instance.Provider], Inherited: v.Repository.ID > 0 && v.ReviewersInherited, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
+		v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, HasDefault: hasDefault, DefaultLabel: defaults.Label, ID: p, Provider: instance.Provider, Label: instance.Label, Name: providerNames[instance.Provider], Inherited: v.Repository.ID > 0 && v.ReviewersInherited, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
 	}
 	v.Rows = append(v.Rows, agentSettingsRows(effective, doc.Defaults, override, v.Repository.ID > 0)...)
 	for _, item := range doc.Defaults.ReviewerInstances() {
-		v.InstallationRows = append(v.InstallationRows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, DefaultLabel: item.Label, Enabled: item.Enabled, DefaultEnabled: item.Enabled, Model: item.Model, DefaultModel: item.Model, Reasoning: item.Reasoning, DefaultReasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), DefaultReviewIntensity: item.EffectiveReviewIntensity(), Repository: v.Repository.ID > 0, HasDefault: true, Fields: map[string]bool{"label": true, "enabled": true, "model": true, "reasoning": true, "review_intensity": true}})
+		v.InstallationRows = append(v.InstallationRows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, DefaultLabel: item.Label, Enabled: item.Enabled, DefaultEnabled: item.Enabled, Model: item.Model, DefaultModel: item.Model, Reasoning: item.Reasoning, DefaultReasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), DefaultReviewIntensity: item.EffectiveReviewIntensity(), Repository: v.Repository.ID > 0, HasDefault: true})
 	}
 }
 
@@ -462,8 +446,6 @@ func (h Handler) saveEdits(ctx context.Context, w http.ResponseWriter, r *http.R
 		// A stale revision is refused as a conflict without saving.
 		err = reviewsettings.ErrConflict
 	} else {
-		// doc changes only for a Save attempt; rosterOutsideEdit reads the
-		// attempted document if Save refuses it.
 		if v.Repository.ID > 0 {
 			if updated.Empty() {
 				delete(doc.Repositories, id)
@@ -487,10 +469,7 @@ func (h Handler) saveEdits(ctx context.Context, w http.ResponseWriter, r *http.R
 			return 0, "", nil, true
 		}
 	}
-	outsideEdit := errors.Is(err, reviewsettings.ErrTooManyReviewers) && rosterOutsideEdit(*doc, v.Repository.ID)
-	// A validation refusal asks for a reload only when the roster limit
-	// refused saved settings other than the ones shown.
-	status, rejection, rejectionErr = settingsSaveFailed(ctx, v, err, v.Repository.ID, saveRejectionMessage(err, outsideEdit), outsideEdit, "Settings could not be saved. Your edits are preserved below; try saving again.")
+	status, rejection, rejectionErr = settingsSaveFailed(ctx, v, err, v.Repository.ID, saveRejectionMessage(err), false, "Settings could not be saved. Your edits are preserved below; try saving again.")
 	return status, rejection, rejectionErr, false
 }
 
@@ -651,25 +630,8 @@ func saveRejectionCause(err error) error {
 	return reviewsettings.ErrInvalid
 }
 
-// rosterOutsideEdit reports whether the enabled-reviewer limit is exceeded
-// only outside the scope this save edited (repositoryID, or the installation
-// defaults when it is 0), for example by a repository saved before the limit
-// existed. Document.Validate skips repositories that do not resolve, so such
-// a repository is never the failing scope.
-func rosterOutsideEdit(doc reviewsettings.Document, repositoryID int64) bool {
-	if repositoryID == 0 {
-		return doc.Defaults.ValidateRoster() == nil
-	}
-	snapshot, err := doc.Resolve(repositoryID)
-	return err != nil || snapshot.Settings.ValidateRoster() == nil
-}
-
-// saveRejectionMessage is the page text for a Save the document's validation
-// refused. Validation messages are MAR-authored and name the rule and the
-// scope to fix, so the specific one is shown; Save always carries one. When
-// the roster refusal concerns other saved settings (outsideEdit), the values
-// on the page are not the cause, so the page says to fix that scope.
-func saveRejectionMessage(err error, outsideEdit bool) string {
+// saveRejectionMessage explains a rejected settings edit.
+func saveRejectionMessage(err error) string {
 	if errors.Is(err, reviewsettings.ErrTooLarge) {
 		return fmt.Sprintf("Settings were not saved: they would exceed the %d KiB settings storage limit. Remove unused repository overrides (set repositories to inherit the installation defaults, or remove stored overrides without GitHub access) and save again.", reviewsettings.MaxDocumentBytes/1024)
 	}
@@ -678,9 +640,6 @@ func saveRejectionMessage(err error, outsideEdit bool) string {
 		message = reviewsettings.ErrInvalid.Error()
 	}
 	message = "Settings were not saved: " + strings.TrimSuffix(message, ".") + "."
-	if outsideEdit && errors.Is(err, reviewsettings.ErrTooManyReviewers) {
-		return message + " Those settings are not the ones shown below: open them from Installation or repository above and reduce their enabled reviewers (or remove the stored override if the GitHub App can no longer access that repository), then save these again."
-	}
 	return message + " Check the values below and save again."
 }
 
@@ -693,10 +652,7 @@ func removalRejectionMessage(err error) string {
 		message = reviewsettings.ErrInvalid.Error()
 	}
 	message = "Repository overrides were not removed: " + strings.TrimSuffix(message, ".") + ". No settings were changed."
-	if errors.Is(err, reviewsettings.ErrTooManyReviewers) {
-		return message + " Open the affected saved settings from Installation or repository above and reduce their enabled reviewers (or remove that stored override if the GitHub App can no longer access its repository). Then reload saved settings and retry the removal."
-	}
-	return message + " Fix this error in the identified saved scope. For unresolved reviewer references, restore the matching installation reviewer ID and provider from Installation, or reset the affected repository override. Then reload saved settings and retry the removal."
+	return message + " Reload saved settings and retry the removal."
 }
 
 func antigravityModelID(value string) string {

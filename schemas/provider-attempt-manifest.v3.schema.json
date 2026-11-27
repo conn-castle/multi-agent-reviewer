@@ -16,7 +16,8 @@
     "classification",
     "started_at",
     "completed_at",
-    "elapsed_ms"
+    "elapsed_ms",
+    "checkout_integrity"
   ],
   "properties": {
     "reviewer_id":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
@@ -29,7 +30,7 @@
       "additionalProperties": false,
       "required": ["path", "size_bytes", "sha256"],
       "properties": {
-        "path": {"type": "string", "pattern": "^(providers/(codex|claude|antigravity|grok|muse)/review|review/(codex|claude|antigravity|grok|muse)/[a-z][a-z0-9_-]{0,63})/[a-z0-9]{16}/evidence/launch/[0-2]\\.json$"},
+        "path": {"type": "string", "pattern": "^review/(codex|claude|antigravity|grok|muse)/[a-z][a-z0-9_-]{0,63}/[a-z0-9]{16}/evidence/launch/[0-2]\\.json$"},
         "size_bytes": {"type": "integer", "minimum": 1, "maximum": 1048576},
         "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
       }
@@ -175,7 +176,7 @@
       "properties": {
         "path": {
           "type": "string",
-          "pattern": "^(providers/(codex|claude|antigravity|grok|muse)/review/[a-z0-9]{16}/evidence/(native/index\\.json|agent-output/[0-2]/[A-Za-z0-9_-]+/([0-9]{6}-[a-f0-9]{64}\\.gz)?)|review/(codex|claude|antigravity|grok|muse)/[a-z][a-z0-9_-]{0,63}/[a-z0-9]{16}/result\\.json\\.gz)$"
+          "pattern": "^review/(codex|claude|antigravity|grok|muse)/[a-z][a-z0-9_-]{0,63}/[a-z0-9]{16}/result\\.json\\.gz$"
         },
         "sha256": {
           "type": "string",
@@ -294,9 +295,6 @@
         "sha256"
       ],
       "properties": {
-        "path": {
-          "const": "native-output"
-        },
         "size_bytes": {
           "type": "integer",
           "minimum": 1

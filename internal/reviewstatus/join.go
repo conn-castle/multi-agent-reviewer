@@ -79,7 +79,7 @@ func (r Reporter) logJoin(ctx context.Context, execution string, req cloudstage.
 		case !errors.Is(err, stage.ErrMissing):
 			readErr = joinFailures(readErr, evidenceFailure("join evidence Review result path could not be verified", err))
 		}
-		normalizationPath := manifests.NormalizationAttemptPath(p.ReviewerKey(), req.ConsolidationAttemptID)
+		normalizationPath := manifests.NormalizeResultPath(p.ReviewerKey(), req.ConsolidationAttemptID)
 		if r.Evidence != nil {
 			id := stage.NormalizationIdentity{RunID: req.RunID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: req.ConsolidationAttemptID}
 			_, ref, err := stage.LoadNormalizeManifest(ctx, r.Evidence, r.Bucket, id)

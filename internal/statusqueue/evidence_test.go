@@ -105,45 +105,40 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 }
 
 func TestRepeatedIngressNonceReusesDeliveryEvidenceAcrossSQSIDs(t *testing.T) {
-	for _, kind := range []string{"resume", "operator"} {
-		for _, lostResult := range []bool{false, true} {
-			t.Run(kind+map[bool]string{true: "_claim_only", false: "_completed"}[lostResult], func(t *testing.T) {
-				w, store, _, calls := setup()
-				e := Envelope{Version: Version, Kind: kind, RequestID: strings.Repeat("a", 32), Event: reviewstatus.Event{ExecutionARN: "ended"}}
-				resolves := 0
-				if kind == "resume" {
-					e.Event = reviewstatus.Event{CheckAction: &reviewstatus.CheckActionRequest{}}
-					w.Resolve = func(context.Context, reviewstatus.Event) (reviewstatus.Event, bool, error) {
-						resolves++
-						return reviewstatus.Event{ExecutionARN: "resumed"}, false, nil
-					}
-				}
-				store.crashReceipt = lostResult
-				err := w.Handle(context.Background(), message(e))
-				if (err != nil) != lostResult {
-					t.Fatalf("first delivery: %v", err)
-				}
-				store.crashReceipt = false
-				if err := w.Handle(context.Background(), withMessageID(message(e), "after-dedup-window")); err != nil {
-					t.Fatal(err)
-				}
-				if *calls != 1 || (kind == "resume" && resolves != 1) {
-					t.Fatalf("duplicate ingress repeated effects: reports=%d resolves=%d", *calls, resolves)
-				}
-				r, err := LoadReceipt(context.Background(), store, w.Bucket, ReceiptKey(queueARN, messageID, e.RequestID))
-				if err != nil || r == nil || !r.Matches("after-dedup-window", payloadDigest(e), e.RequestID) {
-					t.Fatalf("same acknowledged work rejected: %v %+v", err, r)
-				}
-				if lostResult && r.ErrorType != "ReportFailed.unknown" {
-					t.Fatal("uncertain report guessed successful")
-				}
-				// Reusing a nonce for different work must still fail explicitly.
-				e.Event.ExecutionARN = "different"
-				if err := w.Handle(context.Background(), withMessageID(message(e), "collision")); err != nil || *calls != 1 {
-					t.Fatalf("payload collision held queue or repeated effect: %v", err)
-				}
-			})
-		}
+	for _, lostResult := range []bool{false, true} {
+		t.Run(map[bool]string{true: "_claim_only", false: "_completed"}[lostResult], func(t *testing.T) {
+			w, store, _, calls := setup()
+			e := Envelope{Version: Version, Kind: "resume", RequestID: strings.Repeat("a", 32), Event: reviewstatus.Event{CheckAction: &reviewstatus.CheckActionRequest{}}}
+			resolves := 0
+			w.Resolve = func(context.Context, reviewstatus.Event) (reviewstatus.Event, bool, error) {
+				resolves++
+				return reviewstatus.Event{ExecutionARN: "resumed"}, false, nil
+			}
+			store.crashReceipt = lostResult
+			err := w.Handle(context.Background(), message(e))
+			if (err != nil) != lostResult {
+				t.Fatalf("first delivery: %v", err)
+			}
+			store.crashReceipt = false
+			if err := w.Handle(context.Background(), withMessageID(message(e), "after-dedup-window")); err != nil {
+				t.Fatal(err)
+			}
+			if *calls != 1 || resolves != 1 {
+				t.Fatalf("duplicate ingress repeated effects: reports=%d resolves=%d", *calls, resolves)
+			}
+			r, err := LoadReceipt(context.Background(), store, w.Bucket, ReceiptKey(queueARN, messageID, e.RequestID))
+			if err != nil || r == nil || !r.Matches("after-dedup-window", payloadDigest(e), e.RequestID) {
+				t.Fatalf("same acknowledged work rejected: %v %+v", err, r)
+			}
+			if lostResult && r.ErrorType != "ReportFailed.unknown" {
+				t.Fatal("uncertain report guessed successful")
+			}
+			// Reusing a nonce for different work must still fail explicitly.
+			e.Event.ExecutionARN = "different"
+			if err := w.Handle(context.Background(), withMessageID(message(e), "collision")); err != nil || *calls != 1 {
+				t.Fatalf("payload collision held queue or repeated effect: %v", err)
+			}
+		})
 	}
 }
 

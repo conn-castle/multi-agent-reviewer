@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"io"
 	"log/slog"
 	"os"
@@ -22,7 +23,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const (
@@ -45,6 +45,11 @@ func repoSchemas() (findings.OperationSchemas, error) {
 // fixtureRun commits a prepared run whose frozen settings select every given
 // provider and a Normalize and Consolidate model distinct from every review model.
 func fixtureRun(t *testing.T, providers ...string) (*memStore, []ProviderWork) {
+	t.Helper()
+	return fixtureRunWithID(t, fixtureRunID, providers...)
+}
+
+func fixtureRunWithID(t *testing.T, runID string, providers ...string) (*memStore, []ProviderWork) {
 	t.Helper()
 	work := t.TempDir()
 	diff := []byte("diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n")
@@ -73,15 +78,15 @@ func fixtureRun(t *testing.T, providers ...string) (*memStore, []ProviderWork) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := PrepareRequest{RunID: fixtureRunID, PullNumber: 1, Providers: selected, Settings: &snapshot}
+	req := PrepareRequest{RunID: runID, PullNumber: 1, Providers: selected, Settings: &snapshot}
 	result, err := fixturePrepared(req, work, "acme", "widget", strings.Repeat("a", 40), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	store := &memStore{objects: map[string][]byte{}}
-	put(store, "runs/"+fixtureRunID+"/run-manifest.json", result.ManifestBytes)
-	put(store, "runs/"+fixtureRunID+"/checkout.tar.gz", []byte("content"))
-	put(store, "runs/"+fixtureRunID+"/diff.patch", diff)
+	if err := stage.UploadRun(t.Context(), store, "mar-dev-bucket", result, work); err != nil {
+		t.Fatal(err)
+	}
 	return store, selected
 }
 
@@ -149,11 +154,6 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 	native := storedReviewResult(t, store, fixtureRunID, codex.Provider, codex.ProviderAttemptID, codex.ReviewerKey()).NativeOutput
 	if string(native) != fixtureNativeReview {
 		t.Fatalf("native fixture: %q", native)
-	}
-	for key, body := range store.objects {
-		if strings.Contains(key, "/extraction/") && bytes.Equal(body, native) {
-			t.Fatalf("Normalize stored a second copy of the source: %s", key)
-		}
 	}
 	reviewBranch(t, store, claude, "")
 	if out, err := runStage(t, Normalize, store, normalizeRequest(claude)); err != nil || out.Status != StatusRecorded {
@@ -511,7 +511,6 @@ func measureConsolidationDeadline(t *testing.T, lifetime time.Duration, overrun 
 			t.Fatal(err)
 		}
 		defer cancel()
-		ctx = telemetry.WithDiagnosticDeadline(ctx, deadline.Add(-logbudget.DiagnosticReserve))
 		ctx = WithNativeDeadline(ctx, cutoff)
 		// The fixture runs no agent, so only the hard deadline ends it; the
 		// cutoff is measured on hosted consolidation, which it stops before an agent.
@@ -545,9 +544,6 @@ func measureConsolidationDeadline(t *testing.T, lifetime time.Duration, overrun 
 		if out.Classification == "success" || strings.Contains(logs.String(), `"msg":"stage_deadline_ended_work"`) != overrun ||
 			overrun && !strings.Contains(logs.String(), `"deadline":"execution_deadline"`) {
 			t.Fatalf("deadline did not end Consolidate: %+v, %v\n%s", out, err, logs)
-		}
-		if strings.Contains(logs.String(), `"msg":"stage_timing_storage_failed"`) {
-			t.Fatalf("Consolidate still writes standalone timing objects: %s", logs)
 		}
 		// cmd/reviewer's Consolidate deadline budget case writes the overrun outcome.
 		want := Outcome{RunID: fixtureRunID, Stage: "normalize", Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "native work deadline exceeded"}

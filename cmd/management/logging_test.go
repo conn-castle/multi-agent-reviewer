@@ -24,7 +24,7 @@ func TestManagementStartupWritesJSONInEveryMode(t *testing.T) {
 		"": "management", "lifecycle-http": "lifecycle-http", "lifecycle-worker": "lifecycle-worker",
 		"lifecycle-failure": "lifecycle-failure", "lifecycle-replay": "lifecycle-replay",
 		"lifecycle-schema-provision": "lifecycle-schema-provision", "model-catalog-result": "model-catalog-result",
-		"authorize-review": "authorize-review", "history-reader-provision": "history-reader-provision", "lifecycle-unsupported": "management",
+		"authorize-review": "authorize-review", "lifecycle-unsupported": "management",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

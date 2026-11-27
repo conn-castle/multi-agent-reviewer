@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"io"
 	"path"
 	"strings"
@@ -55,18 +56,17 @@ func (s *conditionedListStore) ExactObjectExists(_ context.Context, _, key strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, ok := s.objects[key]
-	if !ok && s.listDenied && !probeAllowed(key) && !strings.HasSuffix(key, "/"+LegacyManifestPath) {
+	if !ok && s.listDenied && !probeAllowed(key) {
 		return false, accessDenied{}
 	}
 	return ok, nil
 }
 
-// The Consolidate writer can prove absence at its own old manifest key even
+// The Consolidate writer can prove absence at its own result key even
 // when the test denies absence checks for its Normalize inputs.
 func probeAllowed(key string) bool {
-	return strings.HasSuffix(key, "/"+manifests.ReviewResultFile) ||
-		strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) ||
-		key == artifacts.RunPrefix(testRun)+"/"+manifests.ConsolidationAttemptPath(testNorm)
+	return strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) ||
+		key == artifacts.RunPrefix(testRun)+"/"+manifests.ConsolidateResultPath(testNorm)
 }
 
 var absenceStores = []struct {
@@ -107,7 +107,7 @@ func TestConditionedListingStillIdentifiesMissingProviderCompletion(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			base := newMemStore()
 			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
-			delete(base.objects, base.key(manifests.ProviderAttemptPath(reviewer.Codex, ids[0].AttemptID)))
+			delete(base.objects, base.key(manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, ids[0].AttemptID)))
 			_, err := LoadProviderAttempts(context.Background(), tc.wrap(base), testBucket, testRun, ids)
 			want := "provider completion manifest could not be loaded"
 			if tc.absent {
@@ -150,7 +150,7 @@ func TestConditionedListingStillRecordsNormalizationLaunchFailure(t *testing.T) 
 			if !errors.As(err, new(accessDenied)) {
 				t.Fatalf("denial cause was dropped: %v", err)
 			}
-			if len(base.keysUnder(path.Dir(manifests.NormalizationAttemptPath(reviewer.Codex, testNorm)))) != 0 {
+			if len(base.keysUnder(path.Dir(manifests.NormalizeResultPath(reviewer.Codex, testNorm)))) != 0 {
 				t.Fatal("wrote evidence without proving the canonical manifest absent")
 			}
 		})
@@ -172,15 +172,16 @@ func TestUnresolvedAttemptPublishesConfiguredSelection(t *testing.T) {
 	ids := seedRunWithSettings(t, store, &snapshot, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, ""})
 	started := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
 	early := NewProviderManifest(testRun, reviewer.Claude, ids[1].AttemptID, manifests.UnresolvedSelection, manifests.UnresolvedSelection, "", 0, started)
+	early.CheckoutIntegrity = "unknown"
 	early.Outcome, early.Classification, early.CompletedAt = "failed", string(reviewer.LaunchFailed), started.Format(time.RFC3339)
-	raw, err := EncodeAttempt(early)
+	raw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: early, Measurements: telemetry.UnstartedMeasurements()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decoded, _ := manifests.DecodeProviderAttempt(raw); !decoded.UnverifiedInput() {
-		t.Fatal("early failure no longer identifies unverified input")
+	if !early.UnverifiedInput() {
+		t.Fatal("early failure must identify unverified input")
 	}
-	store.put(t, manifests.ProviderAttemptPath(reviewer.Claude, ids[1].AttemptID), raw)
+	store.put(t, manifests.ReviewResultPath(reviewer.Claude, reviewer.Claude, ids[1].AttemptID), raw)
 	if r := normalize(t, store, ids[0], reviewAgent); r.Status != manifests.NormalizationRecorded {
 		t.Fatalf("sibling Normalize: %v", r.Err)
 	}

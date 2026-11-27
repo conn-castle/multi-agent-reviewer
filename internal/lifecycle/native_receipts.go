@@ -258,22 +258,14 @@ func (a *AWS) settleExecution(ctx context.Context, w maintenance.Writer, stopped
 	return false, joinFailures(failures...)
 }
 
-// settleTask applies the rule to a directly launched task registration
-// (ecs-request; ecs from earlier releases, whose Native is the task ARN). A
-// task that is running is legitimate work: it is waited for, never stopped.
+// settleTask settles a directly launched task registration. Pause waits
+// for running tasks to finish.
 // ECS not showing the task finishes the registration only once its launch is
 // no longer recent.
 // stopped is the task of a STOPPED event, counted as stopped if it is in the
 // registration's cluster.
 func (a *AWS) settleTask(ctx context.Context, w maintenance.Writer, stopped *et.Task) (bool, error) {
 	cluster, arn := w.Native, w.TaskARN
-	if w.Kind == "ecs" {
-		c, e := a.reviewCluster(ctx)
-		if e != nil {
-			return false, fmt.Errorf("could not find the review cluster for task registration %s (%s); check the SSM parameter /multi-agent-reviewer/hosted/outputs and the lifecycle roles' ssm:GetParameter permission", w.ID, SafeDiagnostic(e))
-		}
-		cluster, arn = c, w.Native
-	}
 	failed := func(action string, e error) error {
 		return fmt.Errorf("could not %s for task registration %s (%s); Pause finishes it once ECS answers. Start the update again; if this repeats, check ECS and the lifecycle roles' ecs:ListTasks and ecs:DescribeTasks permissions", action, w.ID, SafeDiagnostic(e))
 	}
@@ -399,12 +391,8 @@ const launchVisibility = 5 * time.Minute
 // recent reports that AWS accepted w's launch so recently that its answer
 // that it has no such execution or task may not be final yet. Such an
 // absence is not believed: the registration stays open, and Pause asks again.
-// Time is never evidence that something ended. The bound runs from when MAR
-// learned that AWS accepted the launch (launched_at: the launcher received
-// AWS's reply, or the task's ARN was recorded), which is no earlier
-// than AWS accepted it; a registration without it (written by an earlier
-// release) uses started, written when the launch was registered. A
-// registration with neither reads as 1970 and so counts as old.
+// The visibility window uses the later of registration time and the time
+// the launcher or task recorded acceptance.
 func recent(w maintenance.Writer) bool {
 	return time.Since(time.Unix(max(w.Started, w.LaunchedAt), 0)) < launchVisibility
 }

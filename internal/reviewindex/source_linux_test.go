@@ -8,12 +8,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewindex"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 	"golang.org/x/sys/unix"
 )
 
@@ -76,7 +77,7 @@ func TestMirrorRejectsSymlinkedFilesComponentsAndFIFO(t *testing.T) {
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "deployed", reviewer.Grok)
-	prepareRun(t, s, i, false)
+	prepareRun(t, s, i)
 	before := runLoad(t, url, s, false)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.reviews WHERE repository_id IS NOT NULL AND prepared_at IS NOT NULL`)
 	get(t, c, 1, `SELECT count(*) FROM mar_index.executions WHERE deployment_sha256 IS NOT NULL`)
@@ -84,7 +85,7 @@ func TestMirrorRejectsSymlinkedFilesComponentsAndFIFO(t *testing.T) {
 		t.Fatal(before.Unrecognized)
 	}
 	outside := t.TempDir()
-	manifestKey := runKey(i.RunID, "run-manifest.json")
+	manifestKey := runKey(i.RunID, artifacts.PrepareResultPath)
 	deployKey, err := deployment.Key(*i.Deployment)
 	if err != nil {
 		t.Fatal(err)
@@ -98,17 +99,20 @@ func TestMirrorRejectsSymlinkedFilesComponentsAndFIFO(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fifo := runKey(i.RunID, reviewrecord.DescriptionPath)
+	fifo := recorder.ExecutionEndKey(i.RunID, 0, 0)
+	if err := os.MkdirAll(filepath.Dir(s.path(fifo)), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err = unix.Mkfifo(s.path(fifo), 0600); err != nil {
 		t.Fatal(err)
 	}
 	// A directory where an attempt manifest belongs is not layout.
-	folder := runKey(i.RunID, manifests.ProviderAttemptPath(i.Providers[0].Provider, i.Providers[0].ProviderAttemptID))
+	folder := runKey(i.RunID, manifests.ReviewResultPath(i.Providers[0].Provider, i.Providers[0].ReviewerKey(), i.Providers[0].ProviderAttemptID))
 	if err = os.MkdirAll(s.path(folder), 0700); err != nil {
 		t.Fatal(err)
 	}
 	// The symlinks' targets and the FIFO are never opened.
-	targets := watch(t, filepath.Join(outside, "run-manifest.json"), filepath.Join(outside, filepath.Base(filepath.Dir(deployKey))), s.path(fifo))
+	targets := watch(t, filepath.Join(outside, filepath.Base(manifestKey)), filepath.Join(outside, filepath.Base(filepath.Dir(deployKey))), s.path(fifo))
 	input := watch(t, s.path(runKey(i.RunID, cloudstage.StoredInputPath)))
 	r := runLoad(t, url, s, false)
 	unopened(t, targets, input)

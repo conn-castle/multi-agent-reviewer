@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -61,34 +60,7 @@ func decodeJSONLimit(data []byte, dest any, limit int64) error {
 	}
 }
 
-// DecodeProviderAttempt strictly decodes and validates a provider attempt manifest.
-func DecodeProviderAttempt(data []byte) (ProviderAttempt, error) {
-	var manifest ProviderAttempt
-	if err := DecodeJSON(data, &manifest); err != nil {
-		return ProviderAttempt{}, err
-	}
-	if err := validateProviderAttempt(manifest, false); err != nil {
-		return ProviderAttempt{}, err
-	}
-	return manifest, nil
-}
-
-// DecodeConsolidationAttempt strictly decodes and validates a consolidation attempt manifest.
-func DecodeConsolidationAttempt(data []byte) (ConsolidationAttempt, error) {
-	var manifest ConsolidationAttempt
-	if err := DecodeJSON(data, &manifest); err != nil {
-		return ConsolidationAttempt{}, err
-	}
-	if manifest.ExecutionEvidence != nil {
-		return ConsolidationAttempt{}, fmt.Errorf("legacy consolidation manifest contains inline evidence")
-	}
-	if err := validateConsolidationAttempt(manifest); err != nil {
-		return ConsolidationAttempt{}, err
-	}
-	return manifest, nil
-}
-
-func validateProviderAttempt(m ProviderAttempt, result bool) error {
+func validateProviderAttempt(m ProviderAttempt) error {
 	if m.ReviewerID != "" && !reviewsettings.ValidInstanceID(m.ReviewerID) {
 		return fmt.Errorf("reviewer instance identity is invalid")
 	}
@@ -114,33 +86,14 @@ func validateProviderAttempt(m ProviderAttempt, result bool) error {
 		if m.LaunchEvidence == nil || m.LaunchEvidence.SizeBytes < 1 || m.LaunchEvidence.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(m.LaunchEvidence.SHA256) {
 			return fmt.Errorf("provider launch evidence identity is invalid")
 		}
-		step := strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "/manifest.json")
-		if result {
-			step = ReviewPrefix(m.Provider, m.ReviewerKey(), m.ProviderAttemptID)
-		}
-		if _, err := providerLaunchAttempt(m.LaunchEvidence.Path, step); err != nil {
+		if _, err := providerLaunchAttempt(m.LaunchEvidence.Path, ReviewPrefix(m.Provider, m.ReviewerKey(), m.ProviderAttemptID)); err != nil {
 			return err
 		}
 	}
-	if e := m.ExecutionEvidence; e != nil {
-		if result {
-			if e.Path != ReviewResultPath(m.Provider, m.ReviewerKey(), m.ProviderAttemptID) ||
-				e.SizeBytes != 0 || e.SHA256 != "" || e.Complete != (e.Gap == "") {
-				return fmt.Errorf("provider evidence status is invalid")
-			}
-		} else {
-			step := strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "/manifest.json")
-			parts, err := agentoutput.ValidateReference(step, e.Path, e.SHA256, e.SizeBytes, e.Complete, e.Gap)
-			if err != nil || (!parts && e.Path != step+"/evidence/native/index.json") {
-				return fmt.Errorf("provider evidence identity is invalid")
-			}
-			if e.SizeBytes < 0 || (e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1)) {
-				return fmt.Errorf("provider evidence digest is invalid")
-			}
-			if e.Complete != (e.Gap == "") || (e.Complete && e.SHA256 == "") {
-				return fmt.Errorf("provider evidence completeness is invalid")
-			}
-		}
+	if e := m.ExecutionEvidence; e != nil &&
+		(e.Path != ReviewResultPath(m.Provider, m.ReviewerKey(), m.ProviderAttemptID) || e.SizeBytes != 0 ||
+			e.SHA256 != "" || e.Complete != (e.Gap == "")) {
+		return fmt.Errorf("provider evidence status is invalid")
 	}
 	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) {
 		return fmt.Errorf("provider attempt identity is invalid")
@@ -162,7 +115,7 @@ func validateProviderAttempt(m ProviderAttempt, result bool) error {
 	if err := validateTimes(m.StartedAt, m.CompletedAt, m.ElapsedMS); err != nil {
 		return err
 	}
-	if m.CheckoutIntegrity != "" && m.CheckoutIntegrity != "clean" && m.CheckoutIntegrity != "mutated" && m.CheckoutIntegrity != "unknown" {
+	if m.CheckoutIntegrity != "clean" && m.CheckoutIntegrity != "mutated" && m.CheckoutIntegrity != "unknown" {
 		return fmt.Errorf("checkout integrity is invalid")
 	}
 	switch m.Outcome {
@@ -170,11 +123,7 @@ func validateProviderAttempt(m ProviderAttempt, result bool) error {
 		if m.NativeOutput == nil || m.DiscardedNativeOutput != nil {
 			return fmt.Errorf("successful provider attempt is missing native output")
 		}
-		path := "native-output"
-		if result {
-			path = ""
-		}
-		if m.NativeOutput.Path != path || m.NativeOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NativeOutput.SHA256) {
+		if m.NativeOutput.Path != "" || m.NativeOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NativeOutput.SHA256) {
 			return fmt.Errorf("provider native output identity is invalid")
 		}
 	case "failed":
@@ -190,12 +139,6 @@ func validateProviderAttempt(m ProviderAttempt, result bool) error {
 		}
 	}
 	return nil
-}
-
-// ProviderLaunchAttempt validates the canonical, run-relative launch evidence
-// path and returns its bounded launch number. It accepts no path aliases.
-func ProviderLaunchAttempt(value, provider, attemptID string) (int, error) {
-	return providerLaunchAttempt(value, strings.TrimSuffix(ProviderAttemptPath(provider, attemptID), "/manifest.json"))
 }
 
 func providerLaunchAttempt(value, step string) (int, error) {
@@ -292,11 +235,7 @@ func VerifyProviderLaunchEvidence(raw []byte, manifest ProviderAttempt) error {
 	if manifest.RecordedBy != "orchestration" || manifest.LaunchEvidence == nil {
 		return fmt.Errorf("provider launch provenance is invalid")
 	}
-	step := strings.TrimSuffix(ProviderAttemptPath(manifest.Provider, manifest.ProviderAttemptID), "/manifest.json")
-	if strings.HasPrefix(manifest.LaunchEvidence.Path, "review/") {
-		step = ReviewPrefix(manifest.Provider, manifest.ReviewerKey(), manifest.ProviderAttemptID)
-	}
-	wantAttempt, err := providerLaunchAttempt(manifest.LaunchEvidence.Path, step)
+	wantAttempt, err := providerLaunchAttempt(manifest.LaunchEvidence.Path, ReviewPrefix(manifest.Provider, manifest.ReviewerKey(), manifest.ProviderAttemptID))
 	if err != nil {
 		return err
 	}
@@ -373,8 +312,7 @@ func validateConsolidationAttempt(m ConsolidationAttempt) error {
 	if m.ExecutionEvidence != nil && !validResultEvidence(ConsolidateResultPath(m.ConsolidationAttemptID), m.ExecutionEvidence) {
 		return fmt.Errorf("consolidate result evidence identity is invalid")
 	}
-	// Early failures can precede a verified model selection. Completed model work always names its agent.
-	if !reviewsettings.Known(m.Agent) && (m.Agent != "" || m.Model != "" || m.Outcome == "success") {
+	if !reviewsettings.Known(m.Agent) {
 		return fmt.Errorf("consolidation agent is invalid")
 	}
 	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
@@ -397,9 +335,7 @@ func validateConsolidationAttempt(m ConsolidationAttempt) error {
 	}
 
 	if m.Outcome == "success" {
-		missing := m.Input == nil || m.ConsolidatedOutput == nil || m.CallLog == nil || m.Instruction == nil || m.OutputSchema == nil || m.DiscardedConsolidatedOutput != nil
-		missing = missing || m.Warnings == nil
-		if missing {
+		if m.Input == nil || m.ConsolidatedOutput == nil || m.CallLog == nil || m.Instruction == nil || m.OutputSchema == nil || m.DiscardedConsolidatedOutput != nil || m.Warnings == nil {
 			return fmt.Errorf("successful consolidation attempt is missing output")
 		}
 		if err := validateRetained(m.ConsolidatedOutput, findings.OutputFileName); err != nil {
@@ -471,7 +407,7 @@ func validateConsolidationInput(m ConsolidationAttempt, input ConsolidationInput
 			if err := validateLinked(*item.NativeOutput); err != nil {
 				return fmt.Errorf("consolidation native output identity is invalid")
 			}
-			if item.NativeOutput.Path != NativeSourcePath(item.AttemptManifest.Path, item.Provider, item.ProviderAttemptID) || item.NativeOutput.SizeBytes < 1 {
+			if item.NativeOutput.Path != item.AttemptManifest.Path || item.NativeOutput.SizeBytes < 1 {
 				return fmt.Errorf("consolidation native output identity is invalid")
 			}
 		}
@@ -483,7 +419,7 @@ func validateConsolidationInput(m ConsolidationAttempt, input ConsolidationInput
 		}
 		if item.Normalization != nil {
 			if err := validateLinked(*item.Normalization); err != nil || item.Normalization.SizeBytes < 1 ||
-				!IsNormalizeCommit(item.Normalization.Path, item.ReviewerKey(), m.ConsolidationAttemptID) {
+				item.Normalization.Path != NormalizeResultPath(item.ReviewerKey(), m.ConsolidationAttemptID) {
 				return fmt.Errorf("linked normalization identity is invalid")
 			}
 		}
@@ -546,45 +482,5 @@ func validateTimes(started, completed string, elapsed int64) error {
 	return nil
 }
 
-// ProviderAttemptPath is the run-relative path for a provider attempt manifest.
-func ProviderAttemptPath(provider, attemptID string) string {
-	return "providers/" + provider + "/review/" + attemptID + "/manifest.json"
-}
-
-// ConsolidationAttemptPath is the run-relative path for the aggregate consolidation manifest.
-func ConsolidationAttemptPath(attemptID string) string {
-	return artifacts.ConsolidationFolder + "/" + attemptID + "/manifest.json"
-}
-
-// ProviderOutputPath is the run-relative path for retained native output.
-func ProviderOutputPath(provider, attemptID string) string {
-	return "providers/" + provider + "/review/" + attemptID + "/native-output"
-}
-
-// ConsolidationOutputPath is the run-relative path for retained normalized output.
-func ConsolidationOutputPath(attemptID string) string {
-	return artifacts.ConsolidationFolder + "/" + attemptID + "/normalized-output"
-}
-
-// ConsolidationInstructionPath is the run-relative instruction artifact path.
-func ConsolidationInstructionPath(attemptID string) string {
-	return artifacts.ConsolidationFolder + "/" + attemptID + "/instruction"
-}
-
-// ConsolidationSchemaPath is the run-relative output-schema artifact path.
-func ConsolidationSchemaPath(attemptID string) string {
-	return artifacts.ConsolidationFolder + "/" + attemptID + "/output-schema"
-}
-
-// ConsolidationCallLogPath is the run-relative per-call history path.
-func ConsolidationCallLogPath(attemptID string) string {
-	return artifacts.ConsolidationFolder + "/" + attemptID + "/call-log"
-}
-
 // ConsolidationWarningsName is the attempt-relative fidelity warnings artifact.
 const ConsolidationWarningsName = "warnings"
-
-// ConsolidationWarningsPath is the run-relative protected fidelity warnings path.
-func ConsolidationWarningsPath(attemptID string) string {
-	return artifacts.ConsolidationFolder + "/" + attemptID + "/" + ConsolidationWarningsName
-}

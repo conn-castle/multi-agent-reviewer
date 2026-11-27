@@ -345,7 +345,6 @@ test("retained template preserves original identity/trust/ECR scope and enforces
   assert.equal(allow.Action, "s3:GetObject");
   assert.deepEqual(allow.Resource, [
     { "Fn::Sub": "${ArtifactBucket.Arn}/releases/*" },
-    { "Fn::Sub": "${ArtifactBucket.Arn}/qualification/*" },
   ]);
   assert.equal(
     allow.Condition.StringEquals["AWS:SourceAccount"],

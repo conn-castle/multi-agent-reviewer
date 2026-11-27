@@ -514,34 +514,44 @@ func TestAdmissionLogBudget(t *testing.T) {
 	logbudgettest.Check(t, logbudget.Admission, logs.Bytes())
 }
 
-func TestAdmitRedrivesLegacyRecordOnlyWhenBytesMatch(t *testing.T) {
-	req := admissionRequest()
-	raw, err := json.Marshal(req)
-	if err != nil {
-		t.Fatal(err)
+func TestDecodeAdmissionV2RejectsInvalidCheckpointAndDecision(t *testing.T) {
+	const run = "abcdefghijklmnop"
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	record := func(checkpoint any, ordinal int, rejection string) []byte {
+		t.Helper()
+		admission := map[string]any{"run_id": run, "automatic": true, "ordinal": ordinal, "followups": 0,
+			"head": head, "base": base, "checkpoint": checkpoint}
+		if rejection != "" {
+			admission["rejection"] = rejection
+		}
+		raw, err := json.Marshal(map[string]any{"schema_version": AdmissionSchema, "repository_id": 42,
+			"input_sha256": strings.Repeat("c", 64), "admission": admission})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
 	}
-	key := artifacts.RunPrefix(req.RunID) + "/admission.json"
-	for _, ordinal := range []int64{1, 2} {
-		t.Run(fmt.Sprintf("stored ordinal %d", ordinal), func(t *testing.T) {
-			record := AdmissionHandoff{Schema: "admission.v1", InputSHA256: admissionInputHash(req), RepositoryID: 42,
-				Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: ordinal,
-					Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
-			body, err := json.Marshal(record)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store := &admissionStore{memStore: memStore{objects: map[string][]byte{key: body}}}
-			out, err := Admit(t.Context(), raw, admissionHost(store, &admissionProgress{}))
-			n, sum := artifacts.HashBytes(body)
-			if ordinal == 1 {
-				if err != nil || out.Decision != "accepted" || out.Handoff.SizeBytes != n || out.Handoff.SHA256 != sum {
-					t.Fatalf("legacy redrive=%+v, err=%v", out, err)
-				}
-			} else if !errors.Is(err, artifacts.ErrIntegrity) {
-				t.Fatalf("different admission accepted: %+v, err=%v", out, err)
-			}
-			if len(store.objects) != 1 || !bytes.Equal(store.objects[key], body) {
-				t.Fatalf("redrive changed stored admission: %v", slices.Sorted(maps.Keys(store.objects)))
+	valid := map[string]any{"ordinal": 1, "head": head, "base": base}
+	if _, err := DecodeAdmissionRecord(record(valid, 2, ""), run); err != nil {
+		t.Fatalf("valid checkpoint rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name, rejection, want string
+		ordinal               int
+		checkpoint            any
+	}{
+		{"zero checkpoint ordinal", "", "admission record checkpoint is invalid", 2, map[string]any{"ordinal": 0, "head": head, "base": base}},
+		{"non-hex checkpoint head", "", "admission record checkpoint is invalid", 2, map[string]any{"ordinal": 1, "head": strings.Repeat("x", 40), "base": base}},
+		{"missing checkpoint base", "", "admission record checkpoint is invalid", 2, map[string]any{"ordinal": 1, "head": head}},
+		{"unknown checkpoint member", "", "admission record is invalid", 2, map[string]any{"ordinal": 1, "head": head, "base": base, "extra": true}},
+		{"scalar checkpoint", "", "admission record is invalid", 2, 1},
+		{"unknown rejection", "unexpected", "admission record decision is invalid", 0, valid},
+		{"accepted without ordinal", "", "accepted admission record has no ordinal", 0, valid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeAdmissionRecord(record(tc.checkpoint, tc.ordinal, tc.rejection), run)
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("admission refusal=%v, want %q", err, tc.want)
 			}
 		})
 	}

@@ -56,7 +56,7 @@ func TestNormalizeECSRetryAttribution(t *testing.T) {
 			url, c := database(t)
 			s := fixtureStore{t.TempDir()}
 			i := start(t, s, "deployed", reviewer.Codex)
-			m := prepareRun(t, s, i, true)
+			m := prepareRun(t, s, i)
 			work := i.Providers[0]
 			provider(t, s, i, work, m, true)
 			folder := manifests.NormalizePrefix(work.ReviewerKey(), i.ConsolidationAttemptID)
@@ -207,7 +207,7 @@ func TestNormalizeRetryConflictsWithAnotherSchedulesLaunchEvidence(t *testing.T)
 	url, c := database(t)
 	s := fixtureStore{t.TempDir()}
 	i := start(t, s, "deployed", reviewer.Codex, reviewer.Muse)
-	m := prepareRun(t, s, i, true)
+	m := prepareRun(t, s, i)
 	codex, muse := i.Providers[0], i.Providers[1]
 	provider(t, s, i, codex, m, true)
 	provider(t, s, i, muse, m, true)

@@ -31,7 +31,6 @@ type Identity struct {
 }
 
 // StageInput is the SFN-owned preparation invocation contract.
-// Unknown fields, including the superseded execution_started_at, fail closed.
 type StageInput struct {
 	Request           string    `json:"request"`
 	Execution         string    `json:"execution_arn"`

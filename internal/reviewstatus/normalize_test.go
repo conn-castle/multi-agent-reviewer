@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"strings"
@@ -15,7 +16,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -28,7 +28,7 @@ import (
 const taskARN = "arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef"
 
 func normalizationKey(provider string) string {
-	return "runs/" + runID + "/" + manifests.NormalizationAttemptPath(provider, normID)
+	return "runs/" + runID + "/" + manifests.NormalizeResultPath(provider, normID)
 }
 
 func captureLogs(t *testing.T) *bytes.Buffer {
@@ -60,16 +60,35 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 		}, nil, manifests.NormalizationFailed},
 		// A task that exited without a manifest is never an empty extraction.
 		{"missing manifest", func(h *harness) { h.provider(0, "success") }, nil, manifests.NormalizationFailed},
-		{"corrupt normalization document", func(h *harness) {
+		{"branch status reads the manifest before document revalidation", func(h *harness) {
 			h.provider(0, "success")
-			h.normalization(0, nil)
-			h.store.objects["runs/"+runID+"/"+manifests.NormalizationPath("codex", normID, manifests.NormalizationOutputName)] = []byte(`{"version":"source-extraction.v4"}`)
-		}, nil, manifests.NormalizationFailed},
-		{"corrupt manifest", func(h *harness) {
-			h.provider(0, "success")
-			h.normalization(0, nil)
-			h.store.objects[normalizationKey("codex")] = []byte(`{"schema_version":"extraction-attempt-manifest.v1"}`)
-		}, nil, manifests.NormalizationFailed},
+			normalized := h.normalization(0, nil)
+			doc, err := manifests.DecodeNormalizeResult(h.objects[normalized.ManifestPath])
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			doc.Findings = []byte(`{"version":"source-extraction.v4"}`)
+			doc.Manifest.NormalizationOutput.SizeBytes, doc.Manifest.NormalizationOutput.SHA256 = artifacts.HashBytes(doc.Findings)
+			h.objects[normalized.ManifestPath] = testevidence.Gzip(h.t, doc)
+
+			ctx, bucket := h.t.Context(), h.input.Bucket
+			run, err := stage.LoadPreparedRun(ctx, h.store, bucket, runID)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			p := h.input.Providers[0]
+			provider, err := stage.LoadProviderAttempt(ctx, h.store, bucket, runID, stage.ProviderAttemptIdentity{
+				ReviewerID: p.ReviewerID, Provider: p.Provider, AttemptID: p.ProviderAttemptID,
+			})
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			_, err = stage.LoadNormalization(ctx, h.store, bucket, run, provider, normID)
+			var loadErr *stage.NormalizationLoadError
+			if !errors.As(err, &loadErr) || loadErr.Reason != stage.NormalizationInvalid {
+				h.t.Fatalf("full read accepted the wrong-version document: %v", err)
+			}
+		}, nil, manifests.NormalizationRecorded},
 		{"launch failure", func(h *harness) { h.provider(0, "success") }, &TaskFailure{Error: "States.TaskFailed", Cause: cause}, manifests.NormalizationFailed},
 		{"late task failure keeps committed success", func(h *harness) { h.provider(0, "success"); h.normalization(0, nil) }, &TaskFailure{Error: "States.Timeout", Cause: ""}, manifests.NormalizationRecorded},
 		{"failed native has nothing to record", func(h *harness) { h.provider(0, "native_failed") }, &TaskFailure{Error: "States.TaskFailed", Cause: cause}, manifests.NormalizationSkippedNativeFailure},
@@ -79,7 +98,7 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 			h.prepared()
 			tc.setup(h)
 			logs := captureLogs(t)
-			providerBefore := string(h.objects[manifests.ProviderAttemptPath("codex", "codexattempt0001")])
+			providerBefore := string(h.objects[manifests.ReviewResultPath("codex", "codex", "codexattempt0001")])
 			result := invokeBudgetedBranch(t, h, branchEvent("codex", "codexattempt0001", tc.failure))
 			want := BranchResult{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001", Reconciliation: ReconciliationRecorded, Normalization: tc.want}
 			if result.Branch == nil || *result.Branch != want || result.RunID != runID || result.Status != "" {
@@ -89,7 +108,7 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 				t.Fatal("branch reporting must not depend on GitHub")
 			}
 			// The native completion record is never rewritten by normalization reporting.
-			if string(h.objects[manifests.ProviderAttemptPath("codex", "codexattempt0001")]) != providerBefore {
+			if string(h.objects[manifests.ReviewResultPath("codex", "codex", "codexattempt0001")]) != providerBefore {
 				t.Fatal("Normalize reporting changed the native outcome")
 			}
 			if strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") || (tc.want != manifests.NormalizationRecorded) != strings.Contains(logs.String(), `"msg":"review_normalize_branch"`) {
@@ -204,7 +223,7 @@ func TestBranchNormalizationReportFailsClosed(t *testing.T) {
 		{"combined with join", Event{ExecutionARN: executionARN, Join: &JoinObservation{Decision: "passed"}, Normalization: &NormalizationReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, func(h *harness) { h.provider(0, "success") }},
 		{"unverifiable native", branchEvent("codex", "codexattempt0001", nil), func(h *harness) {
 			h.provider(0, "success")
-			h.objects[manifests.ProviderOutputPath("codex", "codexattempt0001")] = []byte("tampered")
+			h.objects[manifests.ReviewResultPath("codex", "codex", "codexattempt0001")] = []byte("tampered")
 		}},
 		{"launch failure cannot be recorded", branchEvent("codex", "codexattempt0001", &TaskFailure{Error: "States.TaskFailed"}), func(h *harness) {
 			h.provider(0, "success")
@@ -278,111 +297,6 @@ func TestCheckReportsNormalizationSeparatelyFromNativeOutcome(t *testing.T) {
 	}
 }
 
-func TestRetainedCredentialSourceReportsInvalidNormalization(t *testing.T) {
-	for _, tc := range []struct{ name, credential string }{
-		{"plain", `"url": "postgres://admin:hunter2@db"`},
-		{"escaped", `"url": "postgres:\/\/admin:hunter2@db"`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			h.prepared()
-			h.provider(0, "success")
-			h.normalization(0, nil)
-			h.provider(1, "native_failed")
-			// Rebind a previously successful normalization to a retained native
-			// source with credential-bearing context. No current model call or
-			// CommitExtraction can produce this historical successful record.
-			p := h.input.Providers[0]
-			body := append(nativeBody(p.Provider), []byte("\n"+tc.credential+"\n")...)
-			providerPath := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
-			provider, err := manifests.DecodeProviderAttempt(h.objects[providerPath])
-			if err != nil {
-				t.Fatal(err)
-			}
-			provider.NativeOutput.SizeBytes, provider.NativeOutput.SHA256 = artifacts.HashBytes(body)
-			h.objects[manifests.ProviderOutputPath(p.Provider, p.ProviderAttemptID)] = body
-			h.put(providerPath, provider)
-			id := stage.NormalizationIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: normID}
-			work, err := stage.PrepareNormalization(context.Background(), h.store, h.input.Bucket, id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m, err := manifests.DecodeNormalizationAttempt(h.store.objects[normalizationKey(p.Provider)])
-			if err != nil {
-				t.Fatal(err)
-			}
-			m.Input = work.Input
-			outputKey := "runs/" + runID + "/" + manifests.NormalizationPath(p.Provider, normID, m.NormalizationOutput.Path)
-			var doc findings.FindingDocument
-			if err := json.Unmarshal(h.store.objects[outputKey], &doc); err != nil {
-				t.Fatal(err)
-			}
-			doc.SourceSHA256 = provider.NativeOutput.SHA256
-			doc.Selections = append(doc.Selections, findings.FindingSelection{ID: "entry-2", Kind: "context", Start: len(nativeBody(p.Provider)), End: len(body), Reason: "Native conclusion."})
-			doc.NextID = 3
-			rawDoc, err := json.Marshal(doc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			h.store.objects[outputKey] = rawDoc
-			m.NormalizationOutput.SizeBytes, m.NormalizationOutput.SHA256 = artifacts.HashBytes(rawDoc)
-			rawManifest, err := json.Marshal(m)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := manifests.DecodeNormalizationAttempt(rawManifest); err != nil {
-				t.Fatal(err)
-			}
-			h.store.objects[normalizationKey(p.Provider)] = rawManifest
-			run, err := stage.LoadRunManifest(context.Background(), h.store, h.input.Bucket, runID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			providers, err := stage.LoadProviderAttempts(context.Background(), h.store, h.input.Bucket, runID, []stage.ProviderAttemptIdentity{{ReviewerID: p.ReviewerID, Provider: p.Provider, AttemptID: p.ProviderAttemptID}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = stage.LoadNormalization(context.Background(), h.store, h.input.Bucket, run, providers[0], normID)
-			var load *stage.NormalizationLoadError
-			var rejected *reviewer.Error
-			if !errors.As(err, &load) || load.Reason != stage.NormalizationInvalid || load.ReviewerKey != id.ReviewerKey() || load.Classification != reviewer.CredentialDetected || !errors.As(err, &rejected) || rejected.DiscardedSHA256 != provider.NativeOutput.SHA256 || rejected.Phase != "normalize" {
-				t.Fatalf("retained fixture did not fail through both credential-source contracts: %v", err)
-			}
-			if strings.Contains(err.Error(), "hunter2") {
-				t.Fatal("credential in Normalize load error prose")
-			}
-			logs := captureLogs(t)
-			result, err := h.r.ReportResult(context.Background(), branchEvent(p.Provider, p.ProviderAttemptID, nil))
-			if err != nil || result.Branch == nil || result.Branch.Normalization != manifests.NormalizationFailed || result.Branch.Reconciliation != ReconciliationRecorded {
-				t.Fatalf("invalid source became a reporting error instead of failed Normalize: result=%+v err=%v", result, err)
-			}
-			if !strings.Contains(logs.String(), `"reason":"invalid"`) || !strings.Contains(logs.String(), `"classification":"invalid_manifest"`) || strings.Contains(logs.String(), `"derivation_failed":true`) {
-				t.Fatal("branch did not record an invalid Normalize")
-			}
-			if !bytes.Equal(h.store.objects[normalizationKey(p.Provider)], rawManifest) {
-				t.Fatal("status reporting rewrote the retained Normalize")
-			}
-			h.execution.description.Status = types.ExecutionStatusFailed
-			check := h.report(t)
-			if check.Conclusion != "failure" || !strings.Contains(check.Output.Summary, "**codex Normalize:** invalid completion record") || strings.Contains(check.Output.Summary, "artifact transfer failed") {
-				t.Fatalf("invalid source misreported in Check: %+v", check)
-			}
-			if record := oneRecord(t, logs, "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "extraction" ||
-				record["classification"] != "invalid_manifest" || record["reviewer_id"] != id.ReviewerKey() {
-				t.Fatalf("evidence record = %v", record)
-			}
-			if strings.Contains(logs.String(), "hunter2") || strings.Contains(check.Output.Summary, "hunter2") {
-				t.Fatal("credential in operational status prose")
-			}
-			for _, raw := range h.store.objects {
-				if bytes.Contains(raw, []byte("hunter2")) {
-					t.Fatal("credential copied into extraction/status artifacts")
-				}
-			}
-		})
-	}
-}
-
 func TestCheckNormalizationProgressAndInvalidRecords(t *testing.T) {
 	iteration := func(id int64, index int32) types.HistoryEvent {
 		return types.HistoryEvent{Id: id, Type: types.HistoryEventTypeMapIterationStarted, MapIterationStartedEventDetails: &types.MapIterationEventDetails{Index: index}}
@@ -394,7 +308,7 @@ func TestCheckNormalizationProgressAndInvalidRecords(t *testing.T) {
 		h := newHarness(t)
 		h.prepared()
 		h.provider(0, "success")
-		h.execution.history = []types.HistoryEvent{iteration(1, 0), iteration(2, 1), normalize(3, 1), entered(4, "ClaudeReview")}
+		h.execution.history = []types.HistoryEvent{iteration(1, 0), iteration(2, 1), normalize(3, 1), entered(4, "ClaudeReview1")}
 		c := h.report(t)
 		if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**codex Normalize:** running") || !strings.Contains(c.Output.Summary, "**claude:** running") {
 			t.Fatalf("progress = %s", c.Output.Summary)
@@ -460,7 +374,7 @@ func TestCheckNormalizationProgressAndInvalidRecords(t *testing.T) {
 		h.prepared()
 		h.provider(0, "success")
 		h.normalization(0, nil)
-		h.store.objects["runs/"+runID+"/"+manifests.NormalizationPath("codex", normID, manifests.NormalizationCallLogName)] = []byte("[]\n\n")
+		h.store.objects[normalizationKey("codex")] = []byte("[]\n\n")
 		h.execution.description.Status = types.ExecutionStatusFailed
 		c := h.report(t)
 		if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**codex Normalize:** invalid completion record") {
@@ -542,52 +456,10 @@ func (s *throttledStore) GetExact(ctx context.Context, bucket, key string, dest 
 	return s.evidenceStore.GetExact(ctx, bucket, key, dest, maxBytes)
 }
 
-// A native output proven absent is evidence MAR cannot accept, not a
-// storage failure: under the status role's prefix-conditioned ListBucket
-// grant its read is a 403 that rides along with the proof, and the report
-// fails as invalid output naming what is missing instead of asking to inspect
-// S3 access and being retried.
-func TestProvenMissingNativeOutputIsNotATransferFailure(t *testing.T) {
-	h := newHarness(t)
-	h.prepared()
-	h.provider(0, "success")
-	delete(h.objects, manifests.ProviderOutputPath("codex", "codexattempt0001"))
-	h.r.Evidence = &deniedAbsentStore{listedStore{evidenceStore: h.store}}
-	captureLogs(t)
-	result, err := h.r.ReportResult(context.Background(), branchEvent("codex", "codexattempt0001", nil))
-	if result.Branch != nil || !errors.Is(err, stage.ErrMissing) {
-		t.Fatalf("result=%+v err=%v", result.Branch, err)
-	}
-	var classified *reviewer.Error
-	if !errors.As(err, &classified) || classified.Classification != reviewer.InvalidOutput || classified.Phase != "evidence" ||
-		classified.Message != "provider attempt could not be verified: native source is missing" {
-		t.Fatalf("classification = %+v", classified)
-	}
-}
-
-// deniedAbsentStore answers a verified read of an absent key with the 403
-// S3 returns under a prefix-conditioned ListBucket grant.
-type deniedAbsentStore struct{ listedStore }
-
-func (s *deniedAbsentStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sum string) error {
-	if _, ok := s.get(key); !ok {
-		return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, forbidden{})
-	}
-	return s.evidenceStore.GetVerified(ctx, bucket, key, dest, size, sum)
-}
-
-type forbidden struct{}
-
-func (forbidden) Error() string                 { return "PRIVATE_SDK_TEXT" }
-func (forbidden) ErrorCode() string             { return "AccessDenied" }
-func (forbidden) ErrorMessage() string          { return "PRIVATE_SDK_TEXT" }
-func (forbidden) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
-func (forbidden) HTTPStatusCode() int           { return 403 }
-
 type unreadableStore struct{ *evidenceStore }
 
 func (s *unreadableStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if !strings.Contains(key, "/extraction/") && !strings.Contains(key, "/normalize/") {
+	if !strings.Contains(key, "/normalize/") {
 		return s.evidenceStore.GetExact(ctx, bucket, key, dest, max)
 	}
 	return 0, "", errors.New("access denied")
@@ -646,11 +518,13 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 		t.Run(damage+" record fails", func(t *testing.T) {
 			h, warnings := setup(t)
 			h.normalized("success", warnings...)
+			result := h.consolidationResult()
 			if damage == "missing" {
-				delete(h.objects, manifests.ConsolidationWarningsPath(normID))
+				result.Warnings = nil
 			} else {
-				h.objects[manifests.ConsolidationWarningsPath(normID)] = bytes.Replace(h.objects[manifests.ConsolidationWarningsPath(normID)], []byte("codex-entry-1"), []byte("codex-entry-9"), 1)
+				result.Warnings = bytes.Replace(result.Warnings, []byte("codex-entry-1"), []byte("codex-entry-9"), 1)
 			}
+			h.objects[manifests.ConsolidateResultPath(normID)] = testevidence.Gzip(t, result)
 			logs := captureLogs(t)
 			// The workflow's own final report, after Publish succeeded but
 			// while the execution still runs, shows the record but does not
@@ -668,7 +542,7 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 			}
 			// Committed consolidation referenced the record, so a missing one is
 			// lost evidence like a corrupt one.
-			want := map[string]string{"corrupt": "invalid_manifest", "missing": "missing_outcome"}[damage]
+			want := "invalid_manifest"
 			record := oneRecord(t, logs, "review_evidence_unavailable")
 			if record["level"] != "ERROR" || record["evidence"] != "fidelity_warnings" || record["classification"] != want || record["run_id"] == nil ||
 				strings.Contains(logs.String(), "PRIVATE_REASON") {
@@ -709,7 +583,7 @@ func TestInProgressNormalizationAbsenceLogsNoServiceFailure(t *testing.T) {
 		h.provider(0, "success")
 		// The codex review succeeded and Normalize has not written its record.
 		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{normalizationKey("codex"): deny}}
-		h.execution.history = []types.HistoryEvent{iteration, entered(2, "ClaudeReview")}
+		h.execution.history = []types.HistoryEvent{iteration, entered(2, "ClaudeReview1")}
 		return h
 	}
 	t.Run("absent record is pending without an error record", func(t *testing.T) {
@@ -733,40 +607,6 @@ func TestInProgressNormalizationAbsenceLogsNoServiceFailure(t *testing.T) {
 			t.Fatalf("denied listing was hidden: %v", err)
 		}
 		if len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "**codex Normalize:** artifact transfer failed") {
-			t.Fatalf("denied listing was reported as absence: %+v", h.checks)
-		}
-	})
-}
-
-func TestFidelityWarningsAbsenceIsProvenByExactListing(t *testing.T) {
-	warningsKey := "runs/" + runID + "/" + manifests.ConsolidationWarningsPath(normID)
-	setup := func(t *testing.T, deny bool) *harness {
-		h := newHarness(t)
-		h.prepared()
-		h.provider(0, "success")
-		h.normalization(0, nil)
-		h.provider(1, "success")
-		h.normalization(1, nil)
-		h.normalized("success")
-		delete(h.objects, manifests.ConsolidationWarningsPath(normID))
-		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{warningsKey: deny}}
-		h.execution.description.Status = types.ExecutionStatusSucceeded
-		h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
-		return h
-	}
-	t.Run("absent", func(t *testing.T) {
-		c := setup(t, false).report(t)
-		if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**Fidelity warnings record:** failed to record a completion outcome") {
-			t.Fatalf("absent record was not reported missing: %+v", c)
-		}
-	})
-	t.Run("denied listing is a failure, not absence", func(t *testing.T) {
-		h := setup(t, true)
-		err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN})
-		if d, ok := artifacts.ServiceDetails(err); !ok || d.Operation != "ListObjectsV2" || d.Code != "AccessDenied" {
-			t.Fatalf("denied listing was hidden: %v", err)
-		}
-		if len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "**Fidelity warnings record:** artifact transfer failed") {
 			t.Fatalf("denied listing was reported as absence: %+v", h.checks)
 		}
 	})
@@ -798,7 +638,7 @@ func TestProviderReportReturnsVerifiedNativeOutcome(t *testing.T) {
 				h.provider(0, tc.class)
 			}
 			if tc.corrupt {
-				h.objects[manifests.ProviderAttemptPath("codex", "codexattempt0001")] = []byte(`{"outcome":"failed"}`)
+				h.objects[manifests.ReviewResultPath("codex", "codex", "codexattempt0001")] = []byte(`{"outcome":"failed"}`)
 			}
 			result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, ProviderBranch: &codex})
 			if err != nil || len(h.checks) != 1 {

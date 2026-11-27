@@ -27,11 +27,11 @@ func TestSetupReportingReadsInstalledLifecycleCatalog(t *testing.T) {
 	const controlStack = "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewerLifecycle/1"
 	const custom = "https://fixture.example/releases"
 	for _, tc := range []struct {
-		name                                           string
-		legacy, duplicate, empty, appBusy, appMismatch bool
+		name                                            string
+		missing, duplicate, empty, appBusy, appMismatch bool
 	}{
 		{name: "control catalog"}, {name: "application busy", appBusy: true}, {name: "application release differs", appMismatch: true},
-		{name: "original controls without parameter", legacy: true}, {name: "duplicate native catalog", duplicate: true}, {name: "empty native catalog", empty: true},
+		{name: "missing catalog parameter", missing: true}, {name: "duplicate native catalog", duplicate: true}, {name: "empty native catalog", empty: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state, _ := json.Marshal(lifecycle.State{Binding: lifecycle.Binding{Account: "123456789012", AppStack: appStack, Installed: installed, Version: "v1.0.0"}, AdmissionOpen: true})
@@ -74,7 +74,7 @@ func TestSetupReportingReadsInstalledLifecycleCatalog(t *testing.T) {
 							}
 						}
 						parameter := fmt.Sprintf(`<member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>%s</ParameterValue></member>`, catalog)
-						if tc.legacy {
+						if tc.missing {
 							parameter = ""
 						}
 						if tc.empty {
@@ -104,14 +104,15 @@ func TestSetupReportingReadsInstalledLifecycleCatalog(t *testing.T) {
 			previous := http.DefaultTransport
 			http.DefaultTransport = cfg.HTTPClient.(catalogReportHTTP)
 			t.Cleanup(func() { http.DefaultTransport = previous })
-			if err := reportLifecycle(context.Background(), cfg, ssm.NewFromConfig(cfg), nil); err == nil {
+			err := reportLifecycle(context.Background(), cfg, ssm.NewFromConfig(cfg), nil)
+			if err == nil {
 				t.Fatal("test must stop before GitHub/license interaction")
 			}
-			want := custom
-			if tc.legacy {
-				want = "https://multiagentreviewer.com/api/releases"
+			if tc.missing && err.Error() != "setup reporting lifecycle CatalogURL is missing" {
+				t.Fatalf("missing catalog: %v", err)
 			}
-			if tc.empty || tc.duplicate {
+			want := custom
+			if tc.missing || tc.empty || tc.duplicate {
 				want = ""
 			}
 			if catalogRead != want {

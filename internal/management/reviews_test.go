@@ -273,6 +273,7 @@ func TestWorkspacePullsAndReviewDetailsRejectRepositoriesOutsideCurrentInstallat
 
 func TestWorkspaceManualStartRetriesExactFrozenRequestAfterLostResponse(t *testing.T) {
 	f, _, cloud, _, cookie, token := reviewsFixture(t)
+	allowFixtureReviewStarts(&f.h)
 	settings, err := reviewsettings.Empty().Resolve(42)
 	if err != nil {
 		t.Fatal(err)
@@ -281,6 +282,7 @@ func TestWorkspaceManualStartRetriesExactFrozenRequestAfterLostResponse(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	input.LifecycleEpoch = startFixtureEpoch
 	raw, _ := json.Marshal(input)
 	requestID := "12345678-1234-4234-8234-123456789abc"
 	pk := "review-start:" + strconv.FormatInt(f.config.Owner.ID, 10)

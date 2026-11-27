@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"log/slog"
 	"strings"
 	"testing"
@@ -30,7 +31,7 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			delete(h.objects, "preparation.json") // Accepted runs need not have a policy artifact.
+			delete(h.objects, cloudstage.AdmissionPath) // Accepted runs need not have a policy artifact.
 			store := &evidenceStore{objects: map[string][]byte{}, fail: true}
 			h.r.Evidence = store
 			if kind == "artifact failure" {

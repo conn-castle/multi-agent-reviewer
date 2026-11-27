@@ -57,7 +57,7 @@ func TestDisconnectedCredentialsCannotBeRestoredByOldRefreshOrLogin(t *testing.T
 		t.Fatal("second disconnect did not remove current account")
 	}
 	if _, err := os.Stat(filepath.Join(root, "auth.json")); !os.IsNotExist(err) {
-		t.Fatal("second disconnect did not clean legacy refresh")
+		t.Fatal("second disconnect did not clear refreshed credentials at the root")
 	}
 	if body, err := os.ReadFile(filepath.Join(root, "keep.txt")); err != nil || string(body) != "unrelated" {
 		t.Fatal("disconnect modified unrelated data")

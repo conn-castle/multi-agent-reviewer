@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -104,7 +105,7 @@ func stateSlot(e recorder.ExecutionHistoryEvent, x *execution) (slot, string, cl
 			return slot{path.Dir(manifests.NormalizeResultPath(work.ReviewerKey(), x.input.ConsolidationAttemptID)), ordinal}, kind, work
 		}
 		if work.Provider == provider && !work.ReuseNative {
-			return slot{strings.TrimSuffix(manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID), "/manifest.json"), ordinal}, kind, work
+			return slot{path.Dir(manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID)), ordinal}, kind, work
 		}
 	}
 	return slot{}, kind, cloudstage.ProviderWork{}
@@ -135,7 +136,7 @@ func (l *launch) preStartFailed(x *execution) bool {
 		switch l.terminal.Error {
 		case "ECS.AmazonECSException", "ECS.ServerException", "AmazonECS.Unknown":
 			return slices.ContainsFunc(x.ends, func(end endRecord) bool {
-				return end.redrive == l.redrive && end.record.Tasks != nil
+				return end.redrive == l.redrive
 			})
 		}
 	}
@@ -144,10 +145,10 @@ func (l *launch) preStartFailed(x *execution) bool {
 
 func (l *launch) hasSingleSubmissionOnSuccess(x *execution) bool {
 	// History is cumulative: use the first retained end that reaches the
-	// terminal event. An end without history cannot prove the lineage.
+	// terminal event.
 	var history []recorder.ExecutionHistoryEvent
 	for _, end := range x.ends {
-		if end.record.History != nil && int64(len(*end.record.History)) >= l.terminal.ID {
+		if int64(len(*end.record.History)) >= l.terminal.ID {
 			history = *end.record.History
 			break
 		}
@@ -185,22 +186,21 @@ func (l *launch) hasUniqueSubmittedTask(x *execution, slots map[slot][]*launch, 
 	}
 	submitted := false
 	for _, end := range x.ends {
-		if tasks := end.record.Tasks; tasks != nil {
-			for _, task := range *tasks {
-				if task.TaskARN == nil {
-					continue
-				}
-				switch {
-				case task.SubmittedEventID == l.submitted.ID:
-					if *task.TaskARN != l.task {
-						return false
-					}
-					submitted = true
-				case *task.TaskARN == l.task:
+		for _, task := range *end.record.Tasks {
+			if task.TaskARN == nil {
+				continue
+			}
+			switch {
+			case task.SubmittedEventID == l.submitted.ID:
+				if *task.TaskARN != l.task {
 					return false
 				}
+				submitted = true
+			case *task.TaskARN == l.task:
+				return false
 			}
 		}
+
 		if slices.ContainsFunc(*end.record.History, func(event recorder.ExecutionHistoryEvent) bool {
 			return event.ID != l.terminal.ID && event.TaskARN == l.task
 		}) {
@@ -266,11 +266,10 @@ func (p *projection) collectHistory(g int64, x *execution) map[slot][]*launch {
 		e := end.record
 		p.probeEndTasks(x, end)
 		submissions := map[int64]recorder.ExecutionTask{}
-		if e.Tasks != nil {
-			for _, task := range *e.Tasks {
-				submissions[task.SubmittedEventID] = task
-			}
+		for _, task := range *e.Tasks {
+			submissions[task.SubmittedEventID] = task
 		}
+
 		entries := map[int64]recorder.ExecutionHistoryEvent{}
 		schedules := map[int64]*launch{}
 		historyLaunches := map[int64]*launch{}
@@ -360,16 +359,15 @@ func (p *projection) collectHistory(g int64, x *execution) map[slot][]*launch {
 			seen[id] = current
 			slots[current.slot] = append(slots[current.slot], current)
 		}
-		if e.ControlStates != nil {
-			for _, control := range *e.ControlStates {
-				if controls[control.EnteredEventID] {
-					continue
-				}
-				controls[control.EnteredEventID] = true
-				p.timing(g, nil, "control/"+strconv.FormatInt(control.EnteredEventID, 10), control.State, control.EnteredAt, control.ExitedAt, nil,
-					control.Unavailable["entered_at"], control.Unavailable["exited_at"], end.key)
+		for _, control := range *e.ControlStates {
+			if controls[control.EnteredEventID] {
+				continue
 			}
+			controls[control.EnteredEventID] = true
+			p.timing(g, nil, "control/"+strconv.FormatInt(control.EnteredEventID, 10), control.State, control.EnteredAt, control.ExitedAt, nil,
+				control.Unavailable["entered_at"], control.Unavailable["exited_at"], end.key)
 		}
+
 	}
 	switch len(knownMachine) {
 	case 1:
@@ -547,16 +545,15 @@ func (p *projection) classify(x *execution) {
 
 func (p *projection) probeEndTasks(x *execution, end endRecord) {
 	e := end.record
-	if e.Tasks != nil {
-		for _, task := range *e.Tasks {
-			if task.TaskARN != nil {
-				p.stop(x, *task.TaskARN, e.ExecutionARN, end.key)
-			}
+	for _, task := range *e.Tasks {
+		if task.TaskARN != nil {
+			p.stop(*task.TaskARN, e.ExecutionARN, end.key)
 		}
 	}
+
 	for _, event := range *e.History {
 		if event.TaskARN != "" {
-			p.stop(x, event.TaskARN, e.ExecutionARN, end.key)
+			p.stop(event.TaskARN, e.ExecutionARN, end.key)
 		}
 	}
 }
@@ -604,4 +601,64 @@ func (p *projection) timing(g int64, step *slot, key, kind string, start, end *t
 
 func spanKey(kind string, id slot) string {
 	return fmt.Sprintf("%s/%s/%d", kind, id.folder, id.ordinal)
+}
+
+func fixtureInput(input *cloudstage.PrepareRequest) bool {
+	return input != nil && slices.ContainsFunc(input.Providers, func(work cloudstage.ProviderWork) bool {
+		return work.ProductOutcome != ""
+	})
+}
+
+func (p *projection) joinRosterAgrees(x *execution, instances []reviewrecord.JoinInstance) bool {
+	if x.input != nil {
+		return slices.EqualFunc(instances, x.input.Providers, func(i reviewrecord.JoinInstance, work cloudstage.ProviderWork) bool {
+			return i.ReviewerID == work.ReviewerKey() && i.Provider == work.Provider && i.AttemptID == work.ProviderAttemptID
+		})
+	}
+	if p.manifestReason != "" || len(instances) == 0 {
+		return false
+	}
+	// Like the input validators, reviewers and attempts are each unique.
+	reviewers, attempts := map[string]bool{}, map[string]bool{}
+	for _, i := range instances {
+		if reviewers[i.ReviewerID] || attempts[i.AttemptID] || !artifacts.ValidID(i.AttemptID) || !p.inRoster(i.ReviewerID, i.Provider) {
+			return false
+		}
+		reviewers[i.ReviewerID], attempts[i.AttemptID] = true, true
+	}
+	return true
+}
+
+type joinProjection struct {
+	Decision string `json:"decision"`
+	Expected int    `json:"expected_count"`
+	reviewrecord.JoinResults
+}
+
+func (p *projection) projectJoin(x *execution, r *row) {
+	event, key := x.gateEvent, x.gateJoinKey
+	if reason := event.Unavailable["join_results"]; reason != "" && reason != "not_reported" {
+		r.mark(reason, "gate_join")
+		return
+	}
+	if event.Join != nil {
+		if !p.joinRosterAgrees(x, event.Join.Instances) {
+			r.mark(invalid, "gate_join")
+			p.issue(key, invalid)
+			return
+		}
+		r.set("gate_join", joinProjection{reviewrecord.JoinDecision(event.State), len(event.Join.Instances), *event.Join})
+		p.sourceFor(r, key)
+		return
+	}
+	switch {
+	case event.ID != 0:
+		r.mark(missing, "gate_join")
+	case x.rejectedEnds && x.endReason != "":
+		r.mark(x.endReason, "gate_join")
+	case len(x.ends) != 0 && len(x.segmentGaps) == 0 && !x.rejectedEnds:
+		r.mark("not_applicable", "gate_join")
+	default:
+		r.mark(missing, "gate_join")
+	}
 }

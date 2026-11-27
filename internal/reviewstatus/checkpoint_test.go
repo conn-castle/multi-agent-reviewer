@@ -2,13 +2,11 @@ package reviewstatus
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -34,20 +32,17 @@ func TestReporterRecordsAnySuccessWithoutConsolidationOrGitHub(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			var run prepare.Manifest
-			if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
-				t.Fatal(err)
-			}
+			run := h.preparedManifest().Manifest
 			run.Admission = &reviewprogress.Admission{RunID: runID, Ordinal: 1, Head: run.HeadCommit, Base: run.BaseCommit}
 			run.ReviewRange = &prepare.ReviewRange{Scope: "full", BaseCommit: run.BaseCommit, Reason: "no successful review"}
-			h.put("run-manifest.json", run)
+			h.putPrepare(run)
 			h.provider(0, "success")
-			path := manifests.ProviderAttemptPath("codex", h.input.Providers[0].ProviderAttemptID)
-			var provider manifests.ProviderAttempt
-			if err := json.Unmarshal(h.objects[path], &provider); err != nil {
+			path := manifests.ReviewResultPath("codex", "codex", h.input.Providers[0].ProviderAttemptID)
+			doc, err := manifests.DecodeReviewResult(h.objects[path])
+			if err != nil {
 				t.Fatal(err)
 			}
-			provider.Input.RunManifestSizeBytes, provider.Input.RunManifestSHA256 = artifacts.HashBytes(h.objects["run-manifest.json"])
+			provider := doc.Manifest
 			if scenario == "all_failed" {
 				provider.Outcome = "failed"
 				provider.Classification = "usage_limit"
@@ -56,14 +51,18 @@ func TestReporterRecordsAnySuccessWithoutConsolidationOrGitHub(t *testing.T) {
 			if scenario == "wrong_input" {
 				provider.Input.RunManifestSHA256 = strings.Repeat("f", 64)
 			}
-			h.put(path, provider)
+			native := doc.NativeOutput
+			if provider.NativeOutput == nil {
+				native = nil
+			}
+			h.putReview(provider, native, nil)
 			if scenario == "all_failed" || scenario == "success_with_failed_sibling" {
 				h.provider(1, "native_failed")
 			}
 			read := h.r.ReadProviderManifest
 			reads := map[string]int{}
 			h.r.ReadProviderManifest = func(ctx context.Context, run string, id stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
-				reads["runs/"+run+"/"+manifests.ProviderAttemptPath(id.Provider, id.AttemptID)]++
+				reads["runs/"+run+"/"+manifests.ReviewResultPath(id.Provider, manifests.ReviewerKey(id.Provider, id.ReviewerID), id.AttemptID)]++
 				if scenario == "success_with_unreadable_sibling" && id.Provider == "claude" {
 					return stage.LoadedProviderAttempt{}, errors.New("sibling storage unavailable")
 				}
@@ -83,7 +82,7 @@ func TestReporterRecordsAnySuccessWithoutConsolidationOrGitHub(t *testing.T) {
 				githubCalls++
 				return GitHub{}, errors.New("GitHub unavailable")
 			}
-			err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN, Failed: scenario != "success_while_running"})
+			err = h.r.Report(context.Background(), Event{ExecutionARN: executionARN, Failed: scenario != "success_while_running"})
 			if err == nil {
 				t.Fatal("failures must stay visible")
 			}

@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 const museUsageSession = "12345678-1234-1234-1234-123456789abc"
@@ -166,7 +170,13 @@ func TestMuseUsageEvidence(t *testing.T) {
 			if err := os.WriteFile(stdout, []byte(`{"schema_version":1,"stream":{"kind":"session","id":"`+museUsageSession+`"},"payload_type":"run.lifecycle.started"}`+"\n"+`{"schema_version":1,"stream":{"kind":"session","id":"`+museUsageSession+`"},"payload_type":"run.terminal.completed"}`+"\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			spec := ProcessSpec{Path: "/bin/cat", Args: []string{stdout}, museSessions: home, Evidence: &EvidenceConfig{Directory: output, Prefix: "native", Provider: Muse, Operation: "review", Secrets: []string{"private-model-secret"}}}
+			spec := ProcessSpec{Path: "/bin/cat", Args: []string{stdout}, museSessions: home, Evidence: &EvidenceConfig{Directory: output, Prefix: "output", Provider: Muse, Operation: "review", Secrets: []string{"private-model-secret"}}}
+			checkOffline := mode == "complete" || mode == "missing child" || mode == "workflow child"
+			var sealed SealedEvidence
+			if checkOffline {
+				spec.Evidence.Model, spec.Evidence.Reasoning = "fixture-model", "high"
+				spec.Evidence.Sealed = &SealedCaptureConfig{Identity: testCaptureIdentity(), Result: &sealed}
+			}
 			if mode == "capture gap" {
 				// The unsafe sibling sorts after the real session, so discovery
 				// admits that session before the gap disables further discovery.
@@ -179,7 +189,12 @@ func TestMuseUsageEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			index := readEvidenceIndex(t, output)
+			var index EvidenceIndex
+			if checkOffline {
+				index = sealed.Metadata
+			} else {
+				index = readEvidenceIndex(t, output)
+			}
 			u := index.MuseReviewUsage
 			if u == nil {
 				t.Fatal("usage unavailable in persisted evidence")
@@ -243,23 +258,76 @@ func TestMuseUsageEvidence(t *testing.T) {
 			if want == "complete" && (u.RequestCount != int(n) || *u.Total != (CodexTokenUsage{InputTokens: 13 * n, CachedInputTokens: 3 * n, OutputTokens: 7 * n, ReasoningOutputTokens: 2 * n, TotalTokens: 20 * n})) {
 				t.Fatalf("wrong per-call totals: %+v", u)
 			}
-			if mode == "complete" || mode == "missing child" || mode == "workflow child" {
-				if err := os.WriteFile(filepath.Join(output, "run-manifest.json"), []byte(`{"run_id":"abcdefghijklmnop","head_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`), 0600); err != nil {
-					t.Fatal(err)
-				}
-				body, err := exec.Command("node", filepath.Join("..", "..", "scripts", "review-diagnostics.mjs"), output).CombinedOutput()
-				if err != nil {
-					t.Fatalf("offline reader rejected native accounting: %v %s", err, body)
-				}
-				var report struct {
-					Captures []struct {
-						Usage *MuseReviewUsage `json:"muse_review_usage"`
-					} `json:"captures"`
-				}
-				if json.Unmarshal(body, &report) != nil || len(report.Captures) != 1 || report.Captures[0].Usage == nil || report.Captures[0].Usage.Status != want {
-					t.Fatalf("offline accounting differs: %s", body)
-				}
+			if checkOffline {
+				checkOfflineMuseUsage(t, sealed, want)
 			}
 		})
+	}
+}
+
+// Encode the produced capture in the current Review envelope. The manifests
+// package depends on reviewer, so this package test builds the outer envelope.
+func checkOfflineMuseUsage(t *testing.T, capture SealedEvidence, status string) {
+	t.Helper()
+	const run = "abcdefghijklmnop"
+	const path = "review/muse/muse/attempt000000001/result.json.gz"
+	root := filepath.Join(t.TempDir(), "runs", run)
+	write := func(name string, body []byte) {
+		t.Helper()
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := []byte(fmt.Sprintf(`{"schema_version":"run-manifest.v2","run_id":%q,"head_commit":%q,"artifacts":[{"path":"checkout.tar.gz","size_bytes":0,"sha256":"%x"},{"path":"diff.patch","size_bytes":0,"sha256":"%x"}]}`, run, strings.Repeat("a", 40), sha256.Sum256(nil), sha256.Sum256(nil)))
+	write("prepare/result.json.gz", testevidence.Preparation(t, manifest, []byte{}))
+	write(path, testevidence.Gzip(t, map[string]any{
+		"schema_version": "review-result.v1",
+		"manifest": map[string]any{"schema_version": "provider-attempt-manifest.v3", "run_id": run, "provider": "muse",
+			"provider_attempt_id": "attempt000000001", "model": "fixture-model", "reasoning": "high",
+			"outcome": "failed", "classification": "invalid_output",
+			"execution_evidence": map[string]any{"path": path, "complete": capture.Metadata.Complete}},
+		"measurements": map[string]any{"events": []any{}}, "native_output": nil, "capture": capture,
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "node", filepath.Join("..", "..", "scripts", "review-diagnostics.mjs"), root).CombinedOutput()
+	if err != nil {
+		t.Fatalf("diagnostics refused the Muse capture: %v\n%s", err, output)
+	}
+	var report struct {
+		Captures []struct {
+			Path, Integrity string
+			Usage           struct {
+				Status          string
+				Requests        int
+				Observed, Total *CodexTokenUsage
+				Models          []struct {
+					Model    string
+					Requests int
+					Observed CodexTokenUsage
+				}
+			} `json:"muse_review_usage"`
+		}
+	}
+	if err := json.Unmarshal(output, &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Captures) != 1 || report.Captures[0].Path != path || report.Captures[0].Integrity != "verified" {
+		t.Fatalf("wrong Muse capture: %s", output)
+	}
+	got, want := report.Captures[0].Usage, capture.Metadata.MuseReviewUsage
+	if got.Status != status || got.Requests != want.RequestCount || got.Observed == nil || *got.Observed != *want.Observed ||
+		(got.Total != nil) != (status == "complete") || got.Total != nil && *got.Total != *want.Total || len(got.Models) != len(want.Models) {
+		t.Fatalf("wrong Muse usage projection: %s", output)
+	}
+	for i, model := range got.Models {
+		w := want.Models[i]
+		if model.Model != w.Model || model.Requests != w.RequestCount || model.Observed != w.Observed {
+			t.Fatalf("wrong Muse model usage: %+v", model)
+		}
 	}
 }

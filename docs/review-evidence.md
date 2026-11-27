@@ -12,7 +12,6 @@ integrity, and user-visible publication.
 2. Download the private evidence into `.agent-layer/tmp/<download>/` using your
    authorized AWS tooling. Preserve the bucket paths for the complete
    `runs/<run-id>/` tree and the affected tasks' stop objects, when present, at
-   `ecs-stopped/<sha256(task ARN)>.json` and
    `ecs-stop-reports/<sha256(task ARN)>.json`.
 3. Run the read-only collector from the repository root:
 
@@ -35,20 +34,15 @@ or outcomes that were never committed; the collector cannot reconstruct them.
 
 Build `cmd/review-index` and run `review-index load --source-dir DIR` with
 `MAR_DATABASE_URL` set to a local PostgreSQL 16 database. Use a working copy
-rooted above `runs/`, `deployments/`, `ecs-stop-reports/` and `ecs-stopped/`;
+rooted above `runs/`, `deployments/` and `ecs-stop-reports/`;
 it must contain `runs/`. The loader only reads the mirror, which must not
 change during a load, and refuses symlinks, including in the path of
 `--source-dir`. It indexes stored evidence in its own `mar_index` schema with
-file provenance, reading the record formats of past releases as well as the
-current ones. `mar_index.executions.gate_join` includes the verdict, expected
+file provenance from the current review layout. `mar_index.executions.gate_join` includes the verdict, expected
 and received counts, and ordered branch results when available.
 The index uses `prepare`, `review`, `normalize`, `consolidate`, and
 `publish` in `mar_index.steps.kind`. Admission remains a separate
-`admission` step. Historical paths retain their original names in row
-provenance. When an issue key uses a current step prefix for a historical
-path, the issue includes the original path as `source_key`. Offline
-diagnostics uses the current step names in its stage labels and reports
-the artifact paths as stored.
+`admission` step. Offline diagnostics reports the artifact paths as stored.
 
 When a redrive repeats a launch at the same retry ordinal, the index uses
 the committed result's task identity or a verified workflow result binding
@@ -64,13 +58,11 @@ stays in timing as `workflow/<schedule event ID>` with the ECS error as its kind
 
 A fact the loader cannot supply is blank with a reason: the producer's own, or
 `missing_object`, `invalid_record`, `hash_mismatch`, `unknown_version`,
-`ambiguous_attempt` or `not_recorded_in_layout` (the release that stored the
-review did not record it). The coverage report lists these gaps and the open
+`ambiguous_attempt` or `not_recorded_in_layout` (the stored format does not
+record it for this kind of run). The coverage report lists these gaps and the open
 runs. `--report-json FILE` writes the same coverage as JSON; FILE must be
 outside the source directory. A run is open while an execution end record or
-a task's stop report that it expects has not arrived in valid form. Reviews stored before the recorder existed take their execution's
-start, end and status from the stored workflow history, and are closed when
-nothing they expect is pending.
+a task's stop report that it expects has not arrived in valid form.
 
 Exit 0 means the sweep completed without coverage issues, exit 2 means it
 completed with gaps or open runs, and exit 1 means it failed to complete or
@@ -98,7 +90,7 @@ exits 1; running the load again completes it.
 | Observation                                        | Meaning / next evidence                                                                                 |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | Missing completion manifest                        | Uncommitted or unavailable work; distinguish absence from denied/failed storage reads.                  |
-| Native nonzero exit, signal, auth or usage failure | Provider execution outcome; inspect its safe failure and native index.                                  |
+| Native nonzero exit, signal, auth or usage failure | Inspect the safe failure and capture in the Review result.                                               |
 | Pre-start launch failure                           | ECS task/probe evidence; an image/task failure is not a model review.                                   |
 | Successful review, failed normalization               | Native text exists but aggregation cannot safely include it; inspect normalization call/tool validation.   |
 | Consolidation validation/correction failure             | Verified findings were not assembled into a valid publication; inspect call log and validator feedback. |
@@ -124,14 +116,8 @@ and any applicable discard identity. The launch reconciler can create the
 same failed result after proving the task never started. Its launch and
 reconciliation-failure records stay under the attempt’s `evidence/` folder.
 
-Review readers check for both canonical commit objects. Historical attempts
-use `providers/<provider>/review/<attempt>/manifest.json` and its separately
-verified native body and capture. An attempt with both commits, an invalid
-commit, or a required commit that is absent fails verification. Existing
-objects remain at their original keys. The index and diagnostics accept both
-layouts. For new reviews, Normalize and Consolidate source links name the
-Review result key. The source link size and SHA-256 identify its embedded
-native bytes.
+Normalize and Consolidate source links name the Review result key. The
+source link size and SHA-256 identify its embedded native bytes.
 
 Normalize commits `normalize/<reviewer>/<attempt>/result.json.gz` with its
 manifest, frozen instruction, findings verified against the native review,
@@ -150,14 +136,11 @@ The artifacts within these results retain byte lengths and SHA-256 pins.
 Normalize and Consolidate capture covers the entire attempt. Its inventory
 is ordered across calls, and its completeness and gaps account for every
 call and any loss that occurs while storing parts. Each call retains its own
-capture metadata. Historical Consolidate manifests pinned the last call's
-capture, so their completeness can differ when an earlier call had a gap.
+capture metadata.
 Phase and request timings are retained in the result's measurements.
 
 The instructions and schema are fixed before the call and stored with the
 result. An abrupt kill can leave only sealed parts and CloudWatch diagnostics.
-Readers also verify the historical `extraction/` and `normalization/`
-layouts. Both canonical commits for the same attempt constitute an invalid record.
 
 MAR redacts known invocation credentials, high-confidence credential fields/
 token forms, and private-key blocks before durable writes, including split
@@ -194,106 +177,14 @@ capture format to its output mount for the host to verify and upload. For
 local `review-pr` runs, the process-wide resource summary covers the MAR host
 process, including concurrent work in that process.
 
-### Earlier part format
-
-The existing reader also recognizes historical or imported
-`agent-output.v1` part sequences.
-
-The key is
-`<step>/evidence/agent-output/<ordinal>/<task>/<number>-<sha256>.gz`. Here
-`<step>` is the existing Review, Normalize, or Consolidate attempt folder
-under `runs/<run-id>/`. The ordinal is the zero-based launch attempt (0 to 2).
-The task component is the full ECS task ARN encoded as unpadded Base64URL.
-Part numbers start at 1 and are six zero-padded decimal digits. SHA-256 is the
-lowercase hexadecimal digest of the compressed object bytes.
-
-Each gzip object contains up to 4 MiB of LF-terminated JSON lines. The compressed
-read limit is 4 MiB plus 64 KiB. Ordinary lines describe the screened bytes and
-their source.
-
-- `stream` is the existing capture stream name.
-- `data` is the exact screened bytes in standard padded Base64. The old capture
-  stores those bytes directly in stream-specific chunks. Base64 preserves them
-  when the bytes are binary or aren't valid UTF-8. Join data for the same
-  stream, call and invocation in part and line order, including when a screened
-  record is larger than the space left in a part.
-- `call` and `invocation` are the existing one-based numbers when applicable.
-  Omission or zero means the line has no such identity.
-- `redacted` is true when screening changed these bytes. Omission and false
-  both indicate no redaction.
-
-An example line is `{"stream":"stdout","data":"dGVzdAo=","invocation":1}`.
-The last part ends with exactly one terminal line. Its fields are
-`schema_version` (`agent-output.v1`), `parts` (an array of
-`{"number":1,"sha256":"…","size_bytes":123}` entries), `kept_bytes` and
-`dropped_bytes`. Kept bytes are the sum of decoded `data` lengths. Dropped
-bytes count measured screened stream bytes discarded by capture. Bytes from
-a source the task could never read are outside these counts. The terminal
-lists every part in number order. Entries before the last describe
-the entire compressed object. The last entry describes its uncompressed
-record lines, including their LFs, before the terminal line. This lets the
-terminal describe the last part without hashing itself. The last key still
-attests its full compressed object. A terminal-only part uses the SHA-256 and
-length of the empty byte string for that last entry.
-
-The Go reader lists the part prefix with only the step folder. It orders each
-task's parts, verifies the bytes named by each key, and checks the terminal
-table and kept byte count. It returns verified records and the missing part
-ranges, missing terminal or integrity failures for each launch. A denied or
-failed read, corrupt object or unknown terminal schema is an error. A key
-belongs to a sequence when its ordinal and task components are valid. A key
-in a sequence whose remainder is not a part name, such as a folder marker or
-a name with a control character, is an `invalid_part_key` gap of that
-sequence. A key outside any sequence is an error for the step. In both cases
-the other sequences are still read and reported. The declared kept
-total can't be less than the bytes of the listed parts that verified. Each
-listed part that didn't verify can add at most 4 MiB. With every part
-verified, the total must match exactly. A sequence is complete when its
-terminal is present and every listed part was found and verified with no
-other gap. A verified terminal with a nonzero dropped count still describes a
-complete sequence, with capture loss. The Go reader and the diagnostics
-command list sequences by launch ordinal and then task ARN. Each sequence
-lists its whole-sequence gaps first, then the others by part number. The
-diagnostics command then adds a `capture dropped bytes` gap for a terminal
-with dropped bytes, without exposing output.
-An empty listing provides no captured sequence to assess.
-
-The earlier format allowed parts to seal at 4 MiB or after 10 minutes and
-capped retained stream data at 128 MiB. A missing terminal
-leaves the sequence incomplete and the reader can still inspect verified
-parts. The step's product classification remains visible alongside the capture
-gap. Current readers still accept these objects.
-
 ### Capture references and readers
 
-Provider and normalization manifests keep `execution_evidence` and their existing
-schema versions. A legacy reference continues to name its index. A parts
-reference with a terminal names the last compressed object with its full
-`sha256` and `size_bytes`. A reference without a terminal names the exact
-launch folder with a trailing slash and a `gap`, sets `complete:false`, and
-omits the digest and size. A terminal that reports dropped bytes also requires
-`complete:false` and a gap. A reference check reads only the referenced
-terminal part, as the legacy check reads only the index. Discovery verifies
-the earlier parts. Manifest references are run-relative. References
-in the existing normalization and consolidation call logs can also use a full key
-within the same run. Parts references always stay within their own step.
+The attempt manifest's `execution_evidence` points to its result and describes
+capture completeness. Normalize and Consolidate call logs retain each call's
+capture facts. Full parts are verified against the inventory in the result.
+The offline collector also verifies orphaned full parts and reports their
+missing inventory.
 
-| Consumer                                      | Capture checks                                                                                                                                                                                                                                           |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Provider and normalization manifest readers      | Strict decoding keeps the existing fields and versions. Reference validation accepts either the legacy index path or a part reference within the exact owning attempt.                                                                                   |
-| Normalize and Consolidate                      | Normalization preparation reads the reviewer manifest and verified native result. Consolidation's shared normalization loader keeps its exact index check for legacy complete captures and verifies a referenced terminal part's digest, size and schema for parts. |
-| Publish                                       | Verifies the normalization reference and the existing product artifacts and call-log linkage. A compressed reference is verified and decoded as a terminal part. Full prefix discovery stays outside publication.                                           |
-| Status reporter and normalization status handler | Read Review capture completeness and derive Normalize status through the shared loader. The Check identifies the private result or historical capture when evidence is incomplete.                                         |
-| Management                                    | Progress reads the provider manifest. Published finding attribution reads the verified consolidation call log, including its existing inline input/output, and has no capture-body dependency.                                                               |
-| Resume and recovery                           | Reuse verified native results independently of the capture format. Normalization outcomes use the shared loader and retained ECS stop proof accepts either stop report.                                                                                     |
-| Launch reconciler                             | Reads the existing attempt manifest and launch evidence where applicable. A capture reference does not replace launch or completion proof.                                                                                                               |
-| Completion broker                             | Checks canonical commit identities and input pins. For new Normalize and Consolidate results it reads the manifest prefix.                                                                                                              |
-| Hosted CLI verification                       | Decodes the committed provider manifests. Fixture verification also uses the shared normalization loader to check an injected normalization outcome.                                                                                                           |
-| Offline diagnostics and local mirror          | Diagnostics checks each legacy index and its chunks or discovers and verifies all parts even when no attempt manifest was committed. The local mirror verifies and transfers full sealed parts.                                 |
-
-Normalize and Consolidate results embed the existing call-log body and
-integrity checks. The offline diagnostics reader understands a part reference
-when one appears in a call log.
 
 ## Codex native reviewer usage
 
@@ -341,12 +232,10 @@ per-response model/effort table or running cumulative ledger.
   representable.
 
 Accounting failures are logged and do not change native review output or outcome.
-The offline inspector checks chunk integrity before exposing safe counters; old
-indexes without the field remain unavailable. Persistence removes `--ephemeral`
-while retaining the native `exec review --base` harness, prompts, model/effort,
-tools and final output. Historical zero-only captures cannot recover missing
-child accounting. Normalization and consolidation usage are separate. These are
-emitted token counters, with no prices, charges or historical estimates.
+The offline inspector checks chunk integrity before exposing safe counters.
+Persistence removes `--ephemeral` while retaining the native `exec review --base`
+harness, prompts, model/effort, tools and final output. Normalization and
+consolidation usage are separate. These are emitted token counters.
 
 ## Muse native reviewer usage
 
@@ -382,7 +271,7 @@ child identities make accounting invalid. `request_count` counts retained, valid
 requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 `total` absent unless accounting is complete. Accounting warnings do not alter
 the native review's prose or outcome. The offline reader verifies evidence
-before exposing counters and per-model sums. Older indexes remain unavailable.
+before exposing counters and per-model sums.
 
 **Pinned upstream limitation:** The 2026-11-21 offline qualification of Muse
 1.4.25-R9361.1 observed five controlled headless transport calls with native
@@ -499,9 +388,7 @@ generation and redrive. A retry checks the existing file and retains it. A retry
 without a saved review can update the database timestamp, so the result's
 `finalized_at` can be older than the current row's.
 Search for `publish_result_storage_failed` in CloudWatch when the result is
-missing. The review index and diagnostics collector also read v1 results and
-historical `finalization/timing/<invocation>/` events and their sibling
-`task.json`. The index stores committed facts in `mar_index.publish_results`.
+missing. The index stores committed facts in `mar_index.publish_results`.
 Both the index and the `review-diagnostics.v3` report keep synthetic publication
 facts in `fixture_review_id`, `fixture_review_url`, and `fixture_publisher_login`.
 The report represents all review IDs as decimal strings.
@@ -531,39 +418,14 @@ Canonical timing and capture sources are
 [telemetry](../internal/telemetry/), [process diagnostics](../internal/reviewer/process_diagnostics.go),
 and the [collector](../scripts/review-diagnostics.mjs).
 
-Look under the stage or historical Review, Normalize, or Consolidate attempt's timing prefix for numbered
-JSON events. Status worker timing appears as `stage_timing` logs at Debug. Older reviews may still
-have numbered events under `status/timing/`. A sibling `task.json`, when
-present, identifies the ECS task. Order events by their `time` field. At Error,
-`stage_timing_storage_failed` names the first failed write's operation, cause,
-prefix and sequence. Sequence 3 corresponds to `<prefix>/0003.json`. A write may
-have reached S3 before losing its acknowledgement. The reason
-`diagnostic_budget_exhausted` means no upload was attempted. Search for the last
-Info `work_phase` and the stop or kill records when a task ends abruptly.
+Status worker timing appears as `stage_timing` logs at Debug.
 
-Timing uploads use immutable conditional writes with verified recovery: at most
-three attempts, five seconds per PUT or reconciliation, and a shared 20-second
-budget including backoff, listing and readback. Started-event and startup uploads
-inherit the stage's earlier deadline/cancellation. Completion events have a
-bounded 20-second diagnostic tail that ends no more than five seconds after the
-stage's work deadline; events recorded after cancellation retain the existing
-five-second tail. Host-provided diagnostic deadlines preserve the ECS
-completion callback and process-exit time. Reporting leaves one second before its hard stage deadline
-to return the typed result. These caps apply to all timing uploads, including
-both tails, without shortening native work deadlines. For an event reached
-after the host's diagnostic deadline, MAR skips the upload, so the event is not
-retained, and reports the storage failure: it sets
-`reason=diagnostic_budget_exhausted` on the storage Error if it is the first
-timing write failure, and reports `diagnostics_incomplete` for the stage. A normal upload makes one PUT. Recovery probes the exact
-key and verifies size and SHA-256 before accepting an ambiguous upload. Denied
-access or different bytes fail explicitly; ownership/claim writes do not use
-this replay policy. Startup task metadata remains mandatory, so a stage that
-starts inside its host's completion reserve fails durable-timing initialization
-with "stage started inside the host completion reserve" rather than spending
-that reserve; the metadata read also stops when the reserve begins, failing
-with "host completion reserve began during startup". The diagnostic budget
-has its own deadline and failure reason. Exhausted event storage failures retain the existing
-`diagnostics_incomplete` contract.
+ECS stage startup requires task metadata. Its read has a three-second limit
+and ends before the host's completion reserve starts. A stage that starts inside
+the reserve fails initialization with "stage started inside the host completion
+reserve". A read that reaches the reserve fails with "host completion reserve
+began during startup". Successful reads contribute task metadata to the stage
+result.
 
 ## Operational logs
 
@@ -575,21 +437,17 @@ while no review or update is running. Use one CloudFormation update per stack
 whose logging should change, keeping its current template and every other
 parameter's previous value. A review that is running or is admitted during an
 application-stack change can fail, and that change also reruns database schema
-provisioning. Older application and lifecycle stacks get `INFO` when their next
-MAR update introduces the parameter.
+provisioning.
 
 Every CloudWatch log group managed by the application and update stacks
-keeps 30 days. An update reduces retention for the update system's Lambda log
-groups from 90 days to 30 days, so CloudWatch deletes their entries older
-than 30 days. Export those entries before the update if you need them.
+keeps 30 days.
+
 Lambda creates the setup log groups and CodeBuild creates its build log groups
 on demand. Those groups follow the account's CloudWatch retention settings.
 [CloudWatch log retention](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/Working-with-log-groups-and-streams.html).
 
-After the update, the provider sign-in timing rules stop sending ECS and Step
-Functions events directly to CloudWatch Logs. Existing entries in the retained
-**AuthTimingLogs** group expire after 30 days. The existing CloudWatch Logs
-resource policy for that group stays in place.
+The application stack retains the **AuthTimingLogs** group and its CloudWatch
+Logs resource policy. Entries in the group expire after 30 days.
 
 Go services and stage containers write one JSON object per log line. Lambda
 functions and the CodeBuild worker log to stdout. Stage containers log to
@@ -680,9 +538,7 @@ either the agent is quiet or MAR cannot see its output.
 
 Search by run ID for Info `work_phase` operations such as `checkout_snapshot`
 and `commit_snapshot`. Verify Prepare and its review range in
-`prepare/result.json.gz`. The status, recovery, index and offline diagnostics
-readers also support older runs with `run-manifest.json`, `diff.patch` and the
-checkout under the run prefix. Check writes and consequential skips
+`prepare/result.json.gz`. Check writes and consequential skips
 emit Info `github_check_receipt`. The Check shows the current status, and the
 attempt manifests and workflow history hold the underlying outcomes.
 
@@ -696,10 +552,7 @@ fields @timestamp, level, msg, operation, reason, part, memory_bytes, cpu_percen
 | sort @timestamp desc
 ```
 
-Older records use top-level `stage` and provider `attempt_id` until they
-expire. Older request records use `request_id` where current records use
-`http_request_id`, `github_request_id`, or `service_request_id`. The
-top-level `request_id` name is reserved for a future review request ID.
+The top-level `request_id` name is reserved for a future review request ID.
 
 Search for Error `stage_failure` when a stage could not finish, and Error
 `consolidate_completion` when consolidation could not produce a review.
@@ -743,8 +596,7 @@ reviewer, provider attempt and ECS `task_arn` when available, and states with
 `failure_recorded` and `record_failure` whether the branch's failure evidence
 was saved. Search the Info Check receipt for the observed write or a superseded skip. A skipped
 automatic review's resolved head, policy decision and checkpoint are in
-`admission.json`. Older runs may also have a separate `head.json` and
-`preparation.json`.
+`admission.json`.
 
 The Debug `read_status_artifact` timing event records the run, object key as
 `resource`, outcome and digest of present objects, including empty objects.
@@ -754,12 +606,12 @@ The recorder retains join facts in the execution-end record. The Status worker
 logs `review_join` at Info for a normal join, Warning for degraded inputs on a
 passed join, or Error for a blocked join. The log includes the run, execution,
 invocation when available, decision, and expected and received counts. The
-Debug `review_join_instances` log includes Review and extraction artifact paths.
-The worker reads only the Review manifest to resolve the committed layout and
-identify invalid manifests. A join whose report stops early or could not verify
-the Review result path logs `review_join_unretained` with the decision, received
-count and reason. An out-of-scope request or a rejected resume-canary target is
-Info.
+Debug `review_join_instances` log includes Review and Normalize result paths.
+The worker reads both result manifests and marks invalid evidence on the
+affected branch. When reporting stops early or a read failure prevents
+verification of either result, the worker logs `review_join_unretained` with
+the decision, received count and reason. An out-of-scope request or a rejected
+resume-canary target is Info.
 
 | Cause field                        | Meaning                                                                                       |
 | ---------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -788,9 +640,8 @@ example, a transport failure has no `error_code` or `service_request_id`. A
 stored service diagnosis keeps its `unavailable` placeholders, but they are
 never written as cause fields.
 
-AWS metadata is flat on failure records. Older records can use `service` and
-`operation`, a nested `service` object with `request_id`, or `cause_types`. A
-value is written only once it passes its screen; a rejected value is absent, and
+AWS metadata is flat on failure records. A value is written only once it
+passes its screen. If a value is rejected,
 the next error that supplies the field is used. Service and operation names are
 written only when they are identifier-shaped; a name may contain single spaces
 between up to four capitalized words, such as `Secrets Manager` or `ECR Public`.
@@ -830,23 +681,6 @@ No log record covered here writes `http_status` as its own field. Stored
 timing events and stored service diagnoses use `http_status`. An authored
 explanation can also include HTTP status in `detail`.
 
-| Older name             | Records                                                                                                                        | Current name          |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------- |
-| `http_status`          | `webhook_decision`, for the webhook's own response                                                                             | `response_status`     |
-| `http_status`          | `github_invalid_response` and GitHub onboarding failures, for GitHub's status                                                  | `github_status`       |
-| `http_status`          | GitHub onboarding failures without a GitHub status, for AWS's status                                                           | `service_http_status` |
-| `http_status`          | Service failure records, such as `service_failure`, for the dependency's status                                                | `service_http_status` |
-| `http_status`          | `browser_worker_download_failed` and `installation_status_delivery_failed` (now part of `installation_status_reporter_failed`) | `service_http_status` |
-| `service_status`       | `management_operation_failed` with `license_service_failed`                                                                    | `service_http_status` |
-| `license_status`       | `management_operation_failed` for a MAR account service request                                                                | `service_http_status` |
-| `registry_http_status` | `browser_install_stopped`, for the container registry's status                                                                 | `service_http_status` |
-| `status`               | `browser_setup_public_profile_failed`, which now also covers the former `browser_setup_public_profile_unavailable`             | `service_http_status` |
-
-The three current names held the same facts in older records, so a query on
-one of them never mixes meanings. A query on an older name must also select the
-record, because older `http_status` meant a different status on different
-records.
-
 The Debug retry record `operation_failed` uses the cause fields alongside the
 operation and attempt; for an S3 object operation, it and `operation_recovered`
 also carry the object `key`. A database connection attempt that schedules a
@@ -859,10 +693,8 @@ reason and available SQLSTATE, OS and transport facts. Their time is the time
 since the resume began: `resume_elapsed_ms` on `operation_failed`, which has no
 `elapsed_ms` because that field means one attempt on other `operation_failed`
 records, and `elapsed_ms` on `database_connect_attempt_failed`.
-`stage_completion_failed` and `history_reader_provision_failed` carry their
-authored explanation in `detail`; older `history_reader_provision_failed`
-records use `reason`. `status_queue_delivery_incomplete` carries the queue
-message ID and its cause. When a fresh queued report writes
+The `stage_completion_failed` record carries its authored explanation in `detail`.
+`status_queue_delivery_incomplete` carries the queue message ID and its cause. When a fresh queued report writes
 `review_status_update_failed`, that Error includes the screened `message_id`
 and callback-facing `report_error_type`. Queue failures such as an uncertain
 claim or an expired deadline before reporting use `status_queue_report_failed`.
@@ -895,8 +727,7 @@ MAR does not recognize; the code itself is never part of `detail`.
 `installation_details_report_failed` also carries the screened `service_code`,
 `service_http_status` and `service_request_id`, and `browser_install_stopped`
 carries them as `service_error_code`, `service_http_status` and
-`service_request_id`; older `installation_details_report_failed` records carry
-the service's message in `error`. The account service writes its own record of
+`service_request_id`. The account service writes its own record of
 a failure only on its installation connection route
 (`POST /api/installation-downloads/connect`) and for an unexpected failure it
 reports as `licensing_unavailable`; for any other failure the request ID finds
@@ -905,8 +736,7 @@ no service record, so MAR's explanation is the only description. Any other
 lifecycle diagnostic shown on the update page: an AWS error code (`AWS error`
 when the code fails the log field screen), the text of an unwrapped Go
 `errors.New` value, or a fixed sentence naming the error's type, with a fixed
-note when the data ended early. Its cause fields are beside it. Older records
-can carry raw error text in `message`.
+note when the data ended early. Its cause fields are beside it.
 
 S3 `service_failure` records also include `s3_phases`, `s3_last_phase`, elapsed
 time, requests written, connection reuse, deadline cause, and the verified-upload
@@ -938,9 +768,6 @@ Look up the invocation by `record.requestId` in the AWS events and by
 timestamp in `time`.
 [Lambda system log levels](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-log-level.html),
 [platform event schema](https://docs.aws.amazon.com/lambda/latest/dg/telemetry-schema-reference.html).
-
-Older text logs remain readable until they expire. For an invocation logged in
-text format, look for `REPORT RequestId: <id>`.
 
 ### Reporting and recovery
 
@@ -1108,8 +935,8 @@ dispatch launch in flight runs to its existing 30-second bound, which the
 reserve counts, and its agent is then stopped. The reserve covers one successful
 pass through the steps that retain agent output, commit the timeout result, and
 send the completion callback; `internal/reviewer/deadline.go` gives its
-arithmetic. It excludes launch recovery, a second detached close, timing writes,
-and credential release. Diagnostic follower joins, detached dispatch file copies
+arithmetic. It excludes launch recovery, a second detached close, and credential
+release. Diagnostic follower joins, detached dispatch file copies
 to EOF, and the capture drain's wait for its uploader after the drain timer
 cancels it have no deadline of their own and are expected to take well under a
 second on local disk. If shutdown overruns the reserve, the existing hard exit
@@ -1182,12 +1009,9 @@ fields @timestamp, component, msg, level, task_arn, target_task_arn, reason,
 ### Retained ECS stop reports
 
 Resume uses `ecs-stop-reports/<sha256(task ARN)>.json` with a valid stop code
-as durable stop proof. If the full report is absent or otherwise verifies but
-lacks a valid stop code, Resume can use an existing `ecs-stopped/` receipt
-with `version:"ecs-stopped.v1"` or `schema_version:"ecs-stopped.v2"`. The
-recorder writes full stop reports for new tasks. History or live ECS
-can still supply independent proof. Resume checks successful workflow
-termination and the active task inventory for every attempt.
+as durable stop proof. History or live ECS can still supply independent proof.
+Resume checks successful workflow termination and the active task inventory
+for every attempt.
 
 ## Fargate CPU and memory usage
 
@@ -1261,17 +1085,14 @@ valid body wins.
   event causes are omitted.
 - The first saved generation-zero end record that saw a verified Lambda
   Prepare result carries `review_description`. The screened
-  `review-description.v1` observation is bound to the manifest bytes stored in the Prepare result or
-  the historical run manifest and captures the pull request's title, author, head and base refs and
+  `review-description.v1` observation is bound to the manifest bytes stored in the Prepare result and captures the pull request's title, author, head and base refs and
   repositories as GitHub reported them to Prepare. A later redrive can
   recover the observation when no earlier cut saved it. Readers collapse
   repeated identical observations across retained files.
 
-The index and diagnostics collector also read the earlier
-`review-description.json`, `status/history/` and `status/join/` records. The
-collector reports the longest cut per execution in `workflows`, with one row
-per execution ARN and generation. `workflow` shows the original execution
-when available, or the longest anonymous legacy history snapshot.
+The diagnostics collector reports the longest cut per execution in `workflows`,
+with one row per execution ARN and generation. `workflow` shows the original
+execution when available.
 
 A fact a record cannot state is named in its `unavailable` member with a
 reason.
@@ -1279,8 +1100,8 @@ reason.
 No review description is produced by the ECS capacity fallback, for synthetic
 fixtures, when preparation failed, stopped or was skipped, when a Prepare
 retry replays an already committed preparation, when the preparation response
-is missing, truncated or invalid, or for a run prepared by an earlier release. Resume generations use the original run's description. The
-preparation response that carries the description stays in Step Functions
+is missing, truncated or invalid. Resume generations use the original run's
+description. The preparation response that carries the description stays in Step Functions
 execution history for 90 days, where principals with
 `states:GetExecutionHistory` can read it.
 
@@ -1347,9 +1168,6 @@ immutable writes handle.
 [SQS ReceiveMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html) ·
 [SQS SendMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html) ·
 [SQS DeleteMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_DeleteMessage.html)
-
-Offline diagnostics reads both full stop reports and the original
-`ecs-stopped/` receipts.
 
 ### Recorder cost
 

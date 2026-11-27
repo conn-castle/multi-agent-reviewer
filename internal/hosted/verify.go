@@ -16,6 +16,14 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
+type FixtureVerificationFailure struct {
+	Cause error
+}
+
+func (e *FixtureVerificationFailure) Error() string    { return reviewer.FailureMessage(e.Cause) }
+func (e *FixtureVerificationFailure) Unwrap() error    { return e.Cause }
+func (e *FixtureVerificationFailure) AuthoredFailure() {}
+
 // VerifyFixture checks the committed artifacts of a fixture execution after
 // Wait. An execution status alone is not a verdict: Consolidate and Publish
 // complete successfully even when they commit a failed aggregate.
@@ -32,22 +40,11 @@ import (
 // provider must have an authoritatively absent attempt manifest, so the proof
 // names which branch went unreconciled.
 //
-// Failures are failure.Error values whose message names the reason.
-type FixtureVerificationFailure struct {
-	Phase string
-	Cause error
-}
-
-func (e *FixtureVerificationFailure) Error() string             { return reviewer.FailureMessage(e.Cause) }
-func (e *FixtureVerificationFailure) Unwrap() error             { return e.Cause }
-func (e *FixtureVerificationFailure) AuthoredFailure()          {}
-func (e *FixtureVerificationFailure) VerificationPhase() string { return e.Phase }
-
+// Failures are wrapped in FixtureVerificationFailure with a safe message.
 func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, result WaitResult, opts StartOptions) (resultErr error) {
-	phase := "validate_fixture"
 	defer func() {
 		if resultErr != nil {
-			resultErr = &FixtureVerificationFailure{Phase: phase, Cause: resultErr}
+			resultErr = &FixtureVerificationFailure{Cause: resultErr}
 		}
 	}()
 	// The verdict mode must match the outcomes Start injected; otherwise a
@@ -58,24 +55,20 @@ func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, 
 		return failure.New("fixture verification input is invalid")
 	}
 	if opts.ExpectUnreconciledFailure {
-		phase = "verify_execution"
 		if !result.ProvedUnreconciledFailure() {
 			return failure.New("fixture unreconciled failure was not proved")
 		}
 	} else if result.Status != string(types.ExecutionStatusSucceeded) {
-		phase = "verify_execution"
 		return failure.New("fixture execution did not succeed")
 	}
 	expectSuccess := false
 	for _, work := range started.Providers {
 		if work.ProductOutcome == "uncommitted" {
-			phase = "verify_uncommitted_provider"
 			if err := verifyFixtureUncommitted(ctx, store, started, work); err != nil {
 				return err
 			}
 			continue
 		}
-		phase = "verify_provider"
 		if err := verifyFixtureProvider(ctx, store, started, work); err != nil {
 			return err
 		}
@@ -84,7 +77,6 @@ func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, 
 	if opts.ExpectUnreconciledFailure || !expectSuccess {
 		return nil
 	}
-	phase = "verify_consolidate"
 	return verifyFixtureConsolidation(ctx, store, started)
 }
 

@@ -75,9 +75,9 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyNormalizeFixture(t, base, committed)
-	manifestKey := manifests.NormalizationAttemptPath(reviewer.Codex, testNorm)
-	documentKey := manifests.NormalizationPath(reviewer.Codex, testNorm, committed.Manifest.NormalizationOutput.Path)
+
+	manifestKey := committed.ManifestPath
+
 	for _, tc := range []struct {
 		name, suffix string
 		api          s3APIError
@@ -86,8 +86,6 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 	}{
 		{name: "throttled manifest read", suffix: manifestKey, api: s3APIError{"SlowDown", 503}, reason: NormalizationTransfer, message: "Normalize result could not be read from storage"},
 		{name: "denied manifest read", suffix: manifestKey, api: s3APIError{"AccessDenied", 403}, reason: NormalizationTransfer, message: "Normalize result could not be read from storage"},
-		{name: "failed document read", suffix: documentKey, api: s3APIError{"InternalError", 500}, reason: NormalizationTransfer, message: "Normalize findings could not be read from storage"},
-		{name: "missing document", suffix: documentKey, api: s3APIError{"NoSuchKey", 404}, reason: NormalizationInvalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := storageFailureStore{memStore: base, suffix: tc.suffix, api: tc.api}
@@ -113,7 +111,7 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 		for k, v := range base.objects {
 			corrupt.objects[k] = v
 		}
-		corrupt.objects[corrupt.key(documentKey)] = []byte("PRIVATE altered bytes")
+		corrupt.objects[corrupt.key(manifestKey)] = []byte("PRIVATE altered bytes")
 		_, err := LoadNormalization(context.Background(), corrupt, testBucket, run, loaded[0], testNorm)
 		var loadErr *NormalizationLoadError
 		if !errors.As(err, &loadErr) || loadErr.Reason != NormalizationInvalid {

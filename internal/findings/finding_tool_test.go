@@ -576,28 +576,6 @@ func TestFindingToolConcurrentAdds(t *testing.T) {
 	}
 }
 
-// saveTestFinding records the whole native review as one finding, standing in
-// for a normalization agent in tests of the surrounding pipeline.
-func saveTestFinding(sourcePath, statePath string) error {
-	body, err := os.ReadFile(sourcePath)
-	if err != nil {
-		return err
-	}
-	entry, _ := json.Marshal(map[string]any{"kind": "finding", "start_index": 0, "end_index": len(body), "body": string(body), "comment": "### Finding\n\nThe native review reports this issue."})
-	var out bytes.Buffer
-	if RunFindingTool([]string{"add"}, bytes.NewReader(entry), &out, io.Discard, toolEnv(sourcePath, statePath)) != 0 {
-		return &testToolError{out.String()}
-	}
-	if RunFindingTool([]string{"finish"}, strings.NewReader(""), &out, io.Discard, toolEnv(sourcePath, statePath)) != 0 {
-		return &testToolError{out.String()}
-	}
-	return nil
-}
-
-type testToolError struct{ message string }
-
-func (e *testToolError) Error() string { return e.message }
-
 // PR #32's normalization built comments in shell strings whose literal
 // backslash-n separators a JSON encoder then preserved; the tool accepted all
 // three and two were published showing "\n\n". An escaped paragraph break in

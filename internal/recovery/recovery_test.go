@@ -234,18 +234,12 @@ type fixture struct {
 	action     reviewstatus.CheckActionRequest
 	native     map[string]int
 	published  bool
-	capture    string
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	return newFixtureWithCapture(t, "")
-}
-
-func newFixtureWithCapture(t *testing.T, capture string) *fixture {
-	t.Helper()
 	ctx := context.Background()
-	f := &fixture{s: &memory{objects: map[string][]byte{}}, native: map[string]int{}, tasks: &tasks{}, capture: capture}
+	f := &fixture{s: &memory{objects: map[string][]byte{}}, native: map[string]int{}, tasks: &tasks{}}
 	settings := reviewsettings.Defaults()
 	settings.Instances = []reviewsettings.Instance{}
 	var work []cloudstage.ProviderWork
@@ -257,15 +251,23 @@ func newFixtureWithCapture(t *testing.T, capture string) *fixture {
 
 	snapshot := &reviewsettings.Snapshot{Revision: 1, RepositoryID: 42, Settings: settings}
 	manifest := prepare.Manifest{SchemaVersion: manifests.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "repo", ID: 42}, PullRequest: 31, BaseCommit: strings.Repeat("b", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("b", 40), PreparedAt: "2026-09-26T12:00:00Z", Settings: snapshot, SelectedReviewers: cloudstage.SelectedReviewers(work)}
-	for p, b := range map[string][]byte{"checkout.tar.gz": []byte("pinned checkout"), "diff.patch": []byte("diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-old\n+new\n")} {
-		put(t, f.s, p, b)
-		n, h := artifacts.HashBytes(b)
-		manifest.Artifacts = append(manifest.Artifacts, prepare.Artifact{Path: p, SizeBytes: n, SHA256: h})
+	workDir := t.TempDir()
+	for path, body := range map[string][]byte{
+		"checkout.tar.gz": []byte("pinned checkout"),
+		"diff.patch":      []byte("diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-old\n+new\n"),
+	} {
+		if err := os.WriteFile(filepath.Join(workDir, path), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		size, hash := artifacts.HashBytes(body)
+		manifest.Artifacts = append(manifest.Artifacts, prepare.Artifact{Path: path, SizeBytes: size, SHA256: hash})
 	}
-	if err := prepare.ValidateStandaloneManifest(manifest); err != nil {
+	manifestBytes := encoded(manifest)
+	size, hash := artifacts.HashBytes(manifestBytes)
+	prepared := prepare.Result{Manifest: manifest, ManifestBytes: manifestBytes, ManifestSize: size, ManifestSHA256: hash}
+	if err := stage.UploadRun(ctx, f.s, bucket, prepared, workDir); err != nil {
 		t.Fatal(err)
 	}
-	put(t, f.s, "run-manifest.json", encoded(manifest))
 	input := hosted.ExecutionInput{RunID: runID, Repository: "acme/repo", PullNumber: 31, Bucket: bucket, Settings: snapshot, Providers: work, ConsolidationAttemptID: "normaloriginal01"}
 	raw, err := hosted.EncodeExecution(ctx, input, f.s)
 	if err != nil {
@@ -323,25 +325,6 @@ func (f *fixture) nativeReview(t *testing.T, p cloudstage.ProviderWork, outcome 
 	r := cloudstage.ReviewRequest{RunID: runID, Bucket: bucket, Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, Fixture: true, ProductOutcome: outcome}
 	if _, e := cloudstage.Review(context.Background(), encoded(r), cloudstage.Host{Store: f.s}); e != nil {
 		t.Fatal(e)
-	}
-	if f.capture == "legacy" {
-		// Materialize the historical layout once in the synthetic fixture.
-		// The rerun uses the production Review result writer and reuses these.
-		resultKey := "runs/" + runID + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
-		result, err := manifests.DecodeReviewResult(f.s.objects[resultKey])
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := result.Manifest
-		path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
-		if outcome == "success" {
-			m.NativeOutput.Path = "native-output"
-			m.ExecutionEvidence = f.captureReference(t, strings.TrimSuffix(path, "/manifest.json"), "evidence/native/index.json")
-			m.ExecutionEvidence.Path = strings.TrimPrefix(m.ExecutionEvidence.Path, "runs/"+runID+"/")
-			put(t, f.s, manifests.ProviderOutputPath(p.Provider, p.ProviderAttemptID), result.NativeOutput)
-		}
-		put(t, f.s, path, encoded(m))
-		delete(f.s.objects, resultKey)
 	}
 }
 
@@ -413,19 +396,6 @@ func (f *fixture) normalizeFixture(t *testing.T, p cloudstage.ProviderWork, norm
 	if !limit && r.Manifest.Outcome != "success" {
 		t.Fatal(r.Err)
 	}
-	if f.capture == "legacy" && norm == "normaloriginal01" {
-		if !limit {
-			t.Fatal("historical fixture expects a pre-call usage limit")
-		}
-		key := "runs/" + runID + "/" + r.ManifestPath
-		result, err := manifests.DecodeNormalizeResult(f.s.objects[key])
-		if err != nil {
-			t.Fatal(err)
-		}
-		put(t, f.s, manifests.NormalizationAttemptPath(p.ReviewerKey(), norm), encoded(result.Manifest))
-		put(t, f.s, manifests.NormalizationPath(p.ReviewerKey(), norm, manifests.NormalizationInstructionName), result.Instruction)
-		delete(f.s.objects, key)
-	}
 }
 func (f *fixture) group(t *testing.T, ps []cloudstage.ProviderWork, norm string) stage.ConsolidateResult {
 	t.Helper()
@@ -441,15 +411,6 @@ func (f *fixture) group(t *testing.T, ps []cloudstage.ProviderWork, norm string)
 	r := stage.ExecuteConsolidate(context.Background(), stage.ConsolidateRequest{Store: f.s, Bucket: bucket, RunID: runID, ConsolidationAttemptID: norm, Providers: ids, Schemas: schemas, FindingsAgent: model{capture: capture}, Capture: capture, WorkDir: t.TempDir()})
 	if !stage.ManifestCommittedConsolidation(r) {
 		t.Fatal(r.Err)
-	}
-	if f.capture == "legacy" && norm == "normaloriginal01" {
-		key := "runs/" + runID + "/" + manifests.ConsolidateResultPath(norm)
-		result, err := manifests.DecodeConsolidateResult(f.s.objects[key])
-		if err != nil || result.Manifest.Outcome != "failed" {
-			t.Fatalf("expected historical failed Consolidate fixture: %v", err)
-		}
-		put(t, f.s, manifests.ConsolidationAttemptPath(norm), encoded(result.Manifest))
-		delete(f.s.objects, key)
 	}
 	return r
 }
@@ -565,49 +526,31 @@ func TestOfferRetriesUntilOriginalCheckExists(t *testing.T) {
 }
 
 func TestResumePR31Corpus(t *testing.T) {
-	t.Run("legacy Prepare with new Review results", func(t *testing.T) { testResumePR31Corpus(t, "", false) })
-	t.Run("legacy reviewer reused with new stages", func(t *testing.T) { testResumePR31Corpus(t, "legacy", false) })
-	t.Run("current Prepare with new Review results", func(t *testing.T) { testResumePR31Corpus(t, "", true) })
+	testResumePR31Corpus(t)
 }
 
-// Bundle the original manifest and diff without changing existing evidence pins.
-func (f *fixture) bundlePreparation(t *testing.T) string {
+func (f *fixture) snapshotKey(t *testing.T) string {
 	t.Helper()
-	prefix := artifacts.RunPrefix(runID) + "/"
-	manifest := f.s.objects[prefix+"run-manifest.json"]
-	run, err := stage.DecodeRunManifest(manifest, runID)
+	run, err := stage.LoadRunManifest(t.Context(), f.s, bucket, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	var snapshotKey string
-	for _, name := range []string{"checkout.tar.gz", "diff.patch"} {
-		if name == "checkout.tar.gz" {
-			_, hash := artifacts.HashBytes(f.s.objects[prefix+name])
-			snapshotKey, err = artifacts.SnapshotKey(runID, hash)
+	for _, pin := range run.Manifest.Artifacts {
+		if pin.Path == "checkout.tar.gz" {
+			key, err := artifacts.SnapshotKey(runID, pin.SHA256)
 			if err != nil {
 				t.Fatal(err)
 			}
+			return key
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), f.s.objects[prefix+name], 0600); err != nil {
-			t.Fatal(err)
-		}
-		delete(f.s.objects, prefix+name)
 	}
-	delete(f.s.objects, prefix+"run-manifest.json")
-	prepared := prepare.Result{Manifest: run.Manifest, ManifestBytes: manifest, ManifestSize: run.Size, ManifestSHA256: run.SHA256}
-	if err := stage.UploadRun(t.Context(), f.s, bucket, prepared, dir); err != nil {
-		t.Fatal(err)
-	}
-	return snapshotKey
+	t.Fatal("snapshot pin missing")
+	return ""
 }
 
-func testResumePR31Corpus(t *testing.T, layout string, currentPrepare bool) {
-	f := newFixtureWithCapture(t, layout)
+func testResumePR31Corpus(t *testing.T) {
+	f := newFixture(t)
 	ctx := context.Background()
-	if currentPrepare {
-		f.bundlePreparation(t)
-	}
 	original := append([]byte(nil), f.s.objects["runs/"+runID+"/execution-input.json"]...)
 	arn, e := f.controller.Handle(ctx, f.action)
 	if e != nil {
@@ -620,9 +563,6 @@ func testResumePR31Corpus(t *testing.T, layout string, currentPrepare bool) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if layout == "legacy" {
-		f.capture = "parts"
-	}
 	reruns := 0
 	for _, p := range req.Providers {
 		if !p.ReuseNative {
@@ -630,14 +570,6 @@ func testResumePR31Corpus(t *testing.T, layout string, currentPrepare bool) {
 			f.nativeReview(t, p, "success")
 		}
 		f.normalizeFixture(t, p, req.ConsolidationAttemptID, false)
-		if layout == "legacy" {
-			// Use the same exact-artifact boundary as the completion broker.
-			raw := encoded(cloudstage.NormalizeRequest{RunID: runID, Bucket: bucket, Provider: p.Provider, ReviewerID: p.ReviewerID,
-				ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: req.ConsolidationAttemptID})
-			if sum, err := cloudstage.CompletionResult(ctx, "extract", raw, f.s); err != nil || sum == "" {
-				t.Fatalf("new-layout Normalize completion: digest=%q error=%v", sum, err)
-			}
-		}
 	}
 	if reruns != 1 {
 		t.Fatalf("native reruns=%d", reruns)
@@ -658,15 +590,6 @@ func testResumePR31Corpus(t *testing.T, layout string, currentPrepare bool) {
 	finalReq, e := cloudstage.RequestFromExactKeys(ctx, f.s, cloudstage.PublishRequest{RunID: runID, Bucket: bucket, Providers: req.Providers, ConsolidationAttemptID: req.ConsolidationAttemptID})
 	if e != nil {
 		t.Fatal(e)
-	}
-	if layout == "legacy" {
-		path := "runs/" + runID + "/" + manifests.NormalizeResultPath(req.Providers[0].ReviewerKey(), req.ConsolidationAttemptID)
-		body := f.s.objects[path]
-		f.s.objects[path] = []byte("corrupt compressed body")
-		if err := publish.VerifyArtifacts(ctx, finalReq, f.s); !errors.Is(err, stage.ErrInvalidFindingsCommit) {
-			t.Fatalf("Publish accepted the corrupt Normalize result: %v", err)
-		}
-		f.s.objects[path] = body
 	}
 	pub := &publisher{}
 	db := &database{}
@@ -815,7 +738,7 @@ func TestRerunBeforeRootRegistrationStaysRetryable(t *testing.T) {
 func TestRerunOfCappedHeadIsIgnored(t *testing.T) {
 	f := newFixture(t)
 	f.pr.r = reviewprogress.Recovery{}
-	put(t, f.s, "preparation.json", []byte(`{"duplicate_head":false,"review_limit_reached":true,"checkpoint":null}`))
+	put(t, f.s, cloudstage.AdmissionPath, encoded(cloudstage.AdmissionHandoff{Schema: cloudstage.AdmissionSchema, InputSHA256: strings.Repeat("f", 64), RepositoryID: 42, Admission: reviewprogress.Admission{RunID: runID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Rejection: "review_limit_reached"}}))
 	rerun := f.action
 	rerun.Action = "rerequested"
 	arn, err := f.controller.Handle(context.Background(), rerun)

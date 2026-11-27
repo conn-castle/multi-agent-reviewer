@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -77,7 +78,7 @@ func TestReportingFailuresAreClassifiedAndAuthored(t *testing.T) {
 		h.provider(0, "success")
 		provider := decodeAttempt(t, h, 0)
 		provider.Input.RunManifestSHA256 = strings.Repeat("f", 64)
-		h.put(manifests.ProviderAttemptPath("codex", provider.ProviderAttemptID), provider)
+		h.putReview(provider, nativeBody("codex"), nil)
 		h.execution.description.Status = types.ExecutionStatusFailed
 		logs := captureLogs(t)
 		_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
@@ -89,25 +90,19 @@ func TestReportingFailuresAreClassifiedAndAuthored(t *testing.T) {
 	})
 }
 
-// Losing the report's own timing evidence after its work finished never
-// fails the report: the Check update and a recorded normalization stand, the
-// storage failure is an ERROR record. A failed report keeps its primary failure.
 // admitted records an admission in the run manifest so a success checkpoints.
 func admitted(t *testing.T, h *harness) {
 	t.Helper()
-	var run prepare.Manifest
-	if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
-		t.Fatal(err)
-	}
+	run := h.preparedManifest().Manifest
 	run.Admission = &reviewprogress.Admission{RunID: runID, Ordinal: 1, Head: run.HeadCommit, Base: run.BaseCommit}
 	run.ReviewRange = &prepare.ReviewRange{Scope: "full", BaseCommit: run.BaseCommit, Reason: "no successful review"}
-	h.put("run-manifest.json", run)
+	h.putPrepare(run)
 }
 
 func decodeAttempt(t *testing.T, h *harness, index int) manifests.ProviderAttempt {
 	t.Helper()
 	p := h.input.Providers[index]
-	m, err := manifests.DecodeProviderAttempt(h.objects[manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)])
+	m, err := h.reviewResult(manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,23 +240,18 @@ func (p *progressTable) TransactWriteItems(context.Context, *dynamodb.TransactWr
 	return &dynamodb.TransactWriteItemsOutput{}, p.writeErr
 }
 
-// unavailableProgress is the real review-progress store over a throttled table.
-func unavailableProgress() reviewprogress.Store {
-	return reviewprogress.DynamoStore{API: &progressTable{getErr: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_SDK_TEXT"}}, Table: "progress"}
-}
-
 func TestUnreadableRunManifestFailsBeforeAnyCheck(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
 	read := h.r.Read
 	h.r.Read = func(ctx context.Context, key string) ([]byte, error) {
-		if key == "runs/"+runID+"/run-manifest.json" {
+		if key == "runs/"+runID+"/"+artifacts.PrepareResultPath {
 			return nil, fmt.Errorf("read timed out: %w", context.DeadlineExceeded)
 		}
 		return read(ctx, key)
 	}
 	_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: true})
-	assertClassified(t, err, reviewer.ArtifactTransfer, "evidence", "reporting artifact runs/"+runID+"/run-manifest.json could not be read")
+	assertClassified(t, err, reviewer.ArtifactTransfer, "prepare_manifest", "Prepare result manifest could not be read")
 	if h.requests != 0 {
 		t.Fatalf("unreadable run manifest reached GitHub: requests=%d", h.requests)
 	}

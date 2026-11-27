@@ -9,12 +9,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -67,9 +70,34 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 		t.Fatal("all-disabled started")
 	}
 	api := &fakeSFN{}
-	if _, err := Start(context.Background(), StartOptions{}, Clients{SFN: api}, Outputs{SettingsTable: "configured"}); err == nil || api.started != 0 {
+	if _, err := startWithAdmission(context.Background(), StartOptions{}, Clients{SFN: api}, Outputs{SettingsTable: "configured"}); err == nil || api.started != 0 {
 		t.Fatal("missing snapshot accepted")
 	}
+}
+
+// startWithAdmission supplies the same open control record to unit tests that
+// focus on the requested execution rather than the DynamoDB transaction.
+func startWithAdmission(ctx context.Context, opts StartOptions, clients Clients, outputs Outputs) (Started, error) {
+	if outputs.LifecycleTable == "" {
+		outputs.LifecycleTable = "lifecycle"
+	}
+	if clients.Barrier == nil {
+		clients.Barrier = openAdmission{}
+	}
+	return Start(ctx, opts, clients, outputs)
+}
+
+type openAdmission struct{ maintenance.API }
+
+func (openAdmission) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if key, _ := in.Key["sk"].(*dt.AttributeValueMemberS); key != nil && key.Value == maintenance.Control {
+		return &dynamodb.GetItemOutput{Item: map[string]dt.AttributeValue{"admission_epoch": maintenance.N(0)}}, nil
+	}
+	return &dynamodb.GetItemOutput{}, nil
+}
+
+func (openAdmission) TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	return &dynamodb.TransactWriteItemsOutput{}, nil
 }
 
 type fakeSFN struct {
@@ -104,7 +132,11 @@ func (f *fakeSFN) StartExecution(_ context.Context, params *sfn.StartExecutionIn
 	if params.Input != nil {
 		f.input = *params.Input
 	}
-	arn := "arn:aws:states:us-east-1:1:execution:review:run"
+	machine := strings.Replace(f.machine, ":stateMachine:", ":execution:", 1)
+	if machine == f.machine {
+		machine = ""
+	}
+	arn := machine + ":" + *params.Name
 	return &sfn.StartExecutionOutput{ExecutionArn: &arn}, nil
 }
 
@@ -121,7 +153,7 @@ func (f *fakeSFN) DescribeExecution(context.Context, *sfn.DescribeExecutionInput
 
 func TestStartAllowsOverlappingExecutions(t *testing.T) {
 	sfnAPI := &fakeSFN{running: 1}
-	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket"}, liveStartClients(sfnAPI), Outputs{DeploymentParameter: deployment.Parameter, FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", Bucket: "mar-dev-bucket"})
+	_, err := startWithAdmission(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket"}, liveStartClients(sfnAPI), Outputs{DeploymentParameter: deployment.Parameter, FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", Bucket: "mar-dev-bucket"})
 	if err != nil {
 		t.Fatalf("overlap error=%v", err)
 	}
@@ -133,7 +165,7 @@ func TestStartAllowsOverlappingExecutions(t *testing.T) {
 func TestStartMintsAttemptIDsAndExposesFixtureInput(t *testing.T) {
 	sfnAPI := &fakeSFN{}
 	var buf strings.Builder
-	started, err := Start(context.Background(), StartOptions{
+	started, err := startWithAdmission(context.Background(), StartOptions{
 		Repository: "acme/widget",
 		PullNumber: 9,
 		Providers:  []string{reviewer.Codex, reviewer.Grok},
@@ -150,6 +182,9 @@ func TestStartMintsAttemptIDsAndExposesFixtureInput(t *testing.T) {
 	var input ExecutionInput
 	if err := json.Unmarshal([]byte(sfnAPI.input), &input); err != nil {
 		t.Fatal(err)
+	}
+	if input.StageAgents == nil || input.StageAgents.Normalize != reviewer.Codex || input.StageAgents.Consolidate != reviewer.Codex {
+		t.Fatalf("fixture workflow did not receive explicit Codex stage agents: %+v", input.StageAgents)
 	}
 	if input.RunID == "" || len(input.Providers) != 2 {
 		t.Fatalf("%+v", input)
@@ -173,7 +208,7 @@ func TestStartMintsAttemptIDsAndExposesFixtureInput(t *testing.T) {
 func TestStartFixtureDoesNotListEmptyLiveStateMachine(t *testing.T) {
 	sfnAPI := &fakeSFN{}
 	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
-	started, err := Start(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
+	started, err := startWithAdmission(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
 		FixtureStateMachineArn: fixture,
 		Bucket:                 "mar-dev-bucket",
 	})
@@ -189,7 +224,7 @@ func TestStartFixtureUsesFixtureStateMachine(t *testing.T) {
 	sfnAPI := &fakeSFN{}
 	live := "arn:aws:states:us-east-1:1:stateMachine:review"
 	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
-	started, err := Start(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
+	started, err := startWithAdmission(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
 		StateMachineArn:        live,
 		FixtureStateMachineArn: fixture,
 		Bucket:                 "mar-dev-bucket",
@@ -274,7 +309,7 @@ func TestWaitResultProvedUnreconciledFailure(t *testing.T) {
 		t.Fatal("expected unreconciled failure was not recognized")
 	}
 	for _, result := range []WaitResult{
-		// The previous Publish task proof is no longer the fixture's terminal error.
+		// A Publish failure does not prove provider reconciliation failed.
 		{Status: string(types.ExecutionStatusFailed), Error: "finalizer_failed"},
 		{Status: string(types.ExecutionStatusFailed), Error: "States.QueryEvaluationError", Cause: "provider_reconciliation_failed"},
 		{Status: string(types.ExecutionStatusSucceeded), Error: "provider_reconciliation_failed"},
@@ -288,7 +323,7 @@ func TestWaitResultProvedUnreconciledFailure(t *testing.T) {
 
 func TestFailureFixtureRequiresGrokBeforeStarting(t *testing.T) {
 	api := &fakeSFN{}
-	_, err := Start(context.Background(), StartOptions{
+	_, err := startWithAdmission(context.Background(), StartOptions{
 		Providers: []string{reviewer.Codex}, ExpectUnreconciledFailure: true, Fixture: true,
 	}, Clients{SFN: api}, Outputs{
 		StateMachineArn: "arn:live", FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket",
@@ -299,7 +334,7 @@ func TestFailureFixtureRequiresGrokBeforeStarting(t *testing.T) {
 }
 
 func TestStartUsesDiscardWriterWithoutPanic(t *testing.T) {
-	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true, Stdout: io.Discard}, Clients{SFN: &fakeSFN{}}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:state", Bucket: "mar-dev-bucket"})
+	_, err := startWithAdmission(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true, Stdout: io.Discard}, Clients{SFN: &fakeSFN{}}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:state", Bucket: "mar-dev-bucket"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +373,7 @@ func TestWaitWrapsDescribeExecutionError(t *testing.T) {
 func TestStartExecutionFailureExposesCodeNotSDKText(t *testing.T) {
 	for _, code := range []string{"ExecutionAlreadyExists", "StateMachineDoesNotExist", "AccessDeniedException", "ThrottlingException"} {
 		cause := &smithy.GenericAPIError{Code: code, Message: "sensitive SDK text"}
-		_, err := Start(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: &fakeSFN{startErr: cause}}, Outputs{FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket"})
+		_, err := startWithAdmission(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: &fakeSFN{startErr: cause}}, Outputs{FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket"})
 		detail, ok := artifacts.ServiceDetails(err)
 		if !ok || detail.Operation != "StartExecution" || detail.Code != code || !errors.Is(err, cause) {
 			t.Fatalf("%s: detail=%+v err=%v", code, detail, err)
@@ -354,7 +389,7 @@ func TestStartLiveUsesLiveMachineWithoutProductOutcomes(t *testing.T) {
 	live := "arn:aws:states:us-east-1:1:stateMachine:review"
 	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
 	var buf strings.Builder
-	started, err := Start(context.Background(), StartOptions{
+	started, err := startWithAdmission(context.Background(), StartOptions{
 		Repository: "conn-castle/example-service",
 		PullNumber: 79,
 		Providers:  []string{reviewer.Codex, reviewer.Grok},
@@ -397,7 +432,7 @@ func TestHostedStartRetainsIndependentStageSelections(t *testing.T) {
 	snapshot := reviewsettings.Snapshot{Revision: 7, RepositoryID: 42, Settings: settings}
 	api := &fakeSFN{}
 	clients := liveStartClients(api)
-	started, err := Start(ctx, StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}, Settings: &snapshot}, clients,
+	started, err := startWithAdmission(ctx, StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}, Settings: &snapshot}, clients,
 		Outputs{DeploymentParameter: deployment.Parameter, SettingsTable: "settings", StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"})
 	if err != nil || api.started != 1 || api.machine != "arn:live" || started.Fixture {
 		t.Fatalf("hosted start failed: %+v %v", started, err)
@@ -445,7 +480,7 @@ func liveStartClients(api *fakeSFN) Clients {
 
 func TestStartLiveRequiresDeploymentSnapshot(t *testing.T) {
 	api := &fakeSFN{}
-	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"}, Clients{SFN: api}, Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"})
+	_, err := startWithAdmission(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"}, Clients{SFN: api}, Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"})
 	if err == nil || !strings.Contains(err.Error(), "deployment snapshot parameter is missing") || api.started != 0 {
 		t.Fatalf("missing configuration accepted: %v starts=%d", err, api.started)
 	}
@@ -453,7 +488,7 @@ func TestStartLiveRequiresDeploymentSnapshot(t *testing.T) {
 
 func TestStartLiveRequiresPullRequest(t *testing.T) {
 	api := &fakeSFN{}
-	_, err := Start(context.Background(), StartOptions{
+	_, err := startWithAdmission(context.Background(), StartOptions{
 		Repository: "conn-castle/example-service",
 		Bucket:     "mar-dev-bucket",
 	}, Clients{SFN: api}, Outputs{
@@ -524,11 +559,11 @@ func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 // Configuration and start rejections must retain their specific MAR-authored
 // message at the developer runner error boundary.
 func TestHostedConfigurationAndStartRejectionsAreAuthored(t *testing.T) {
-	valid := `{"stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket"}`
+	valid := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket"}`
 	for value, want := range map[string]string{
 		"":         "hosted operational configuration could not be read",
 		`not json`: "hosted operational configuration is invalid",
-		`{"stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket","githubAppId":"x"}`: "hosted operational configuration is invalid",
+		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket","githubAppId":"x"}`: "hosted operational configuration is invalid",
 	} {
 		api := &fakeSSM{}
 		if value != "" {
@@ -558,7 +593,7 @@ func TestHostedConfigurationAndStartRejectionsAreAuthored(t *testing.T) {
 		{"fixture state machine is not configured", StartOptions{Fixture: true}, Outputs{Bucket: "mar-dev-bucket"}},
 	} {
 		api := &fakeSFN{}
-		_, err := Start(context.Background(), test.opts, Clients{SFN: api}, test.outputs)
+		_, err := startWithAdmission(context.Background(), test.opts, Clients{SFN: api}, test.outputs)
 		if got := reviewer.FailureMessage(err); got != test.want || api.started != 0 {
 			t.Errorf("Start FailureMessage = %q, want %q (starts=%d)", got, test.want, api.started)
 		}
@@ -596,7 +631,7 @@ func TestResumeCanaryStartIsConfinedToItsWorkflowAndRepository(t *testing.T) {
 		ResumeCanaryStateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:canary", ResumeCanaryRepository: "acme/canary", Bucket: "mar-dev-bucket"}
 	opts := StartOptions{Settings: &snapshot, Repository: "Acme/Canary", PullNumber: 5, Providers: []string{reviewer.Codex, reviewer.Grok}, ResumeCanary: true}
 	api := &fakeSFN{}
-	started, err := Start(context.Background(), opts, liveStartClients(api), outputs)
+	started, err := startWithAdmission(context.Background(), opts, liveStartClients(api), outputs)
 	if err != nil || api.machine != outputs.ResumeCanaryStateMachineArn || !started.Fixture {
 		t.Fatalf("started=%+v machine=%q err=%v", started, api.machine, err)
 	}
@@ -625,7 +660,7 @@ func TestResumeCanaryStartIsConfinedToItsWorkflowAndRepository(t *testing.T) {
 		o, out := opts, outputs
 		change(&o, &out)
 		api := &fakeSFN{}
-		if _, err := Start(context.Background(), o, liveStartClients(api), out); err == nil || api.started != 0 {
+		if _, err := startWithAdmission(context.Background(), o, liveStartClients(api), out); err == nil || api.started != 0 {
 			t.Errorf("%s: started=%d err=%v", name, api.started, err)
 		}
 	}
@@ -634,7 +669,7 @@ func TestResumeCanaryStartIsConfinedToItsWorkflowAndRepository(t *testing.T) {
 	live.ResumeCanary = false
 	live.Repository = "acme/canary"
 	api = &fakeSFN{}
-	if _, err := Start(context.Background(), live, liveStartClients(api), outputs); err != nil || api.machine != outputs.StateMachineArn || strings.Contains(api.input, "product_outcome") {
+	if _, err := startWithAdmission(context.Background(), live, liveStartClients(api), outputs); err != nil || api.machine != outputs.StateMachineArn || strings.Contains(api.input, "product_outcome") {
 		t.Fatalf("live start machine=%q err=%v input=%s", api.machine, err, api.input)
 	}
 }

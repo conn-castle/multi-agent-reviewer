@@ -3,7 +3,6 @@ package cloudstage
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"strings"
 
@@ -44,22 +43,6 @@ func ReplayPreparation(ctx context.Context, raw []byte, host Host) (bool, error)
 func replayPreparation(ctx context.Context, store artifacts.Store, req PrepareRequest, handoff *AdmissionHandoff) (bool, error) {
 	loaded, err := stage.LoadPreparedRun(ctx, store, req.Bucket, req.RunID)
 	if errors.Is(err, stage.ErrPreparationMissing) {
-		_, partials, keyErr := preparationKeys(req.RunID)
-		if keyErr != nil {
-			return false, keyErr
-		}
-		for _, key := range partials {
-			present, probed, err := artifacts.ProbeExists(ctx, store, req.Bucket, key)
-			if err != nil {
-				return false, err
-			}
-			if !probed {
-				return false, failure.New("preparation replay requires authoritative object probes")
-			}
-			if present {
-				return false, failure.New(fmt.Sprintf("partial preparation upload at %s requires investigation", key))
-			}
-		}
 		return false, nil
 	}
 	if err != nil {

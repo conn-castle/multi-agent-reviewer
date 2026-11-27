@@ -237,7 +237,7 @@ exit "${AGY_TEST_EXIT:-0}"
 	dir := filepath.Join(root, "evidence")
 	adapter := testAdapter(t, Antigravity, Config{
 		Binary: bin, AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: process,
-		Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Antigravity, Model: req.Model, Reasoning: req.Reasoning, Operation: "review", Result: ref},
+		Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Provider: Antigravity, Model: req.Model, Reasoning: req.Reasoning, Operation: "review", Result: ref},
 	})
 	return adapter, req, dir, ref
 }
@@ -292,7 +292,14 @@ func TestAntigravityRecoveryPreservesNativeSessionDeadlineAndEvidence(t *testing
 	if filepath.Join(first.DiagnosticSources[0].Root, first.DiagnosticSources[0].Path) == filepath.Join(second.DiagnosticSources[0].Root, second.DiagnosticSources[0].Path) {
 		t.Fatal("continuation reused a diagnostic file")
 	}
-	index := readEvidenceIndex(t, dir)
+	rawIndex, err := os.ReadFile(filepath.Join(dir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := DecodeEvidenceIndex(rawIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ref.Complete || ref.SHA256 == "" || !index.Complete || index.Outcome != "success" || len(index.Invocations) != 2 {
 		t.Fatalf("recovered success or evidence lost: %+v %+v", ref, index)
 	}
@@ -328,8 +335,8 @@ func TestAntigravityRecoveryPreservesNativeSessionDeadlineAndEvidence(t *testing
 			t.Fatalf("lost %s evidence: %q", key, streams[key])
 		}
 	}
-	if got := LocalEvidenceReference(dir, "native/index.json"); !reflect.DeepEqual(got, ref) {
-		t.Fatalf("existing evidence reader cannot consume capture: %+v %+v", got, ref)
+	if ref.Path != "output/index.json" || ref.SHA256 != sha256Hex(rawIndex) || ref.SizeBytes != int64(len(rawIndex)) {
+		t.Fatalf("local evidence reference does not match the decoded index: %+v", ref)
 	}
 }
 

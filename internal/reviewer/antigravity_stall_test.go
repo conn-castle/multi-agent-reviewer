@@ -86,7 +86,7 @@ func TestNativeAntigravityStallCapturesAndStopsProcess(t *testing.T) {
 	ctx, _ = stageprogress.With(ctx, true)
 	// The child acknowledges QUIT but does not exit: bounded cleanup must still
 	// terminate it. This exercises the real process boundary, not a fake runner.
-	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `trap 'if [ -s "$1" ]; then echo diagnostic-stack >&2; fi' QUIT; printf partial; while :; do :; done`, "sh", marker}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}, antigravityStallTimeout: time.Second})
+	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `trap 'if [ -s "$1" ]; then echo diagnostic-stack >&2; fi' QUIT; printf partial; while :; do :; done`, "sh", marker}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}, antigravityStallTimeout: time.Second})
 	defer result.Zero()
 	if ctx.Err() != nil || err == nil || Classify(err) != NativeFailed || !strings.Contains(err.Error(), "stalled") {
 		t.Fatalf("incorrect outcome: %v context=%v", err, ctx.Err())

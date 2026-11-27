@@ -19,7 +19,7 @@ func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 	for _, secret := range []string{"synthetic-private-token", "-----BEGIN PRIVATE KEY-----\nprivate payload\n-----END PRIVATE KEY-----"} {
 		t.Run(secret[:10], func(t *testing.T) {
 			dir := t.TempDir()
-			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"synthetic-private-token"}}}).NewProcessSequence(context.Background())
+			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Secrets: []string{"synthetic-private-token"}}}).NewProcessSequence(context.Background())
 			body := strings.Repeat("x", (64<<10)-10) + secret + "\nafter\n"
 			// MultiReader forces the opening credential marker across 64 KiB;
 			// hide WriterTo so io.Copy must exercise multiple reader calls.
@@ -52,7 +52,7 @@ func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 
 func TestProcessSequenceReportsIncompleteEvidenceAfterNativeSuccess(t *testing.T) {
 	var ref EvidenceReference
-	sequence := (Config{Evidence: &EvidenceConfig{Prefix: "native", Result: &ref}}).NewProcessSequence(context.Background())
+	sequence := (Config{Evidence: &EvidenceConfig{Prefix: "output", Result: &ref}}).NewProcessSequence(context.Background())
 	result, err := sequence.Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}})
 	defer result.Zero()
 	sequence.Record(result, "11111111-1111-4111-8111-111111111111", err)
@@ -79,15 +79,20 @@ func TestProcessSequenceUploadFailuresCarryCallerCorrelation(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	ctx, cancel := context.WithCancel(logctx.With(context.Background(), "lambda_request_id", "req-7"))
 	cfg := Config{}
-	if err := cfg.ConfigureEvidence(EvidenceConfig{Store: deniedEvidenceStore{}, Bucket: "mar-test", Prefix: "runs/abcdefghijklmnop/extraction/codex/normattempt00001/evidence", Provider: Codex, Operation: "extract", Result: &EvidenceReference{},
-		RunID: "abcdefghijklmnop", ReviewerID: "codex", AttemptID: "providerattempt1"}); err != nil {
+	step := &StepCapture{Identity: testCaptureIdentity(), Path: "normalize/codex/normattempt00001/result.json.gz"}
+	if err := cfg.ConfigureEvidence(EvidenceConfig{Store: deniedEvidenceStore{}, Bucket: "mar-test", Prefix: "runs/abcdefghijklmnop/normalize/codex/normattempt00001/output", Provider: Codex, Operation: "extract",
+		Sealed: &SealedCaptureConfig{Step: step, Call: 1},
+		RunID:  "abcdefghijklmnop", ReviewerID: "codex", AttemptID: "providerattempt1"}); err != nil {
 		t.Fatal(err)
 	}
 	sequence := cfg.NewProcessSequence(ctx)
 	cancel()
-	sequence.Snapshot("fixture-output", []byte("output\n"))
+	sequence.Snapshot("fixture-output", append(fullEvidencePart(), []byte("output\n")...))
 	if err := sequence.Finish(ctx.Err()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("denied evidence upload replaced cancellation: %v", err)
+	}
+	if sealed := step.Finish(ctx.Err()); sealed.Metadata.Complete || sealed.Metadata.Gap == "" {
+		t.Fatalf("missing partial capture after upload failure: %+v", sealed.Metadata)
 	}
 	found := 0
 	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {

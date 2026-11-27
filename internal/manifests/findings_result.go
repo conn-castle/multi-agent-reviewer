@@ -44,14 +44,6 @@ func ConsolidateResultPath(attemptID string) string {
 	return ConsolidatePrefix(attemptID) + "/" + FindingsResultFile
 }
 
-func IsNormalizeCommit(path, reviewerKey, attemptID string) bool {
-	return path == NormalizeResultPath(reviewerKey, attemptID) || path == NormalizationAttemptPath(reviewerKey, attemptID)
-}
-
-func IsConsolidateCommit(path, attemptID string) bool {
-	return path == ConsolidateResultPath(attemptID) || path == ConsolidationAttemptPath(attemptID)
-}
-
 // Keep the schema and manifest first. Progress reads stop after the manifest.
 // The call log can reach 32 MiB before base64 encoding and always goes last.
 type NormalizeResult struct {
@@ -184,7 +176,7 @@ func ReadNormalizeManifest(body io.Reader) (NormalizationAttempt, error) {
 	if err := readFindingsPrefix(body, NormalizeResultSchema, manifestResultField(&m)); err != nil {
 		return NormalizationAttempt{}, err
 	}
-	return m, validateNormalizationAttempt(m, true)
+	return m, validateNormalizationAttempt(m)
 }
 
 func ReadConsolidateManifest(body io.Reader) (ConsolidationAttempt, error) {
@@ -241,7 +233,7 @@ func (r NormalizeResult) validateMembers(calls func(resultCalls) error) error {
 	if r.SchemaVersion != NormalizeResultSchema {
 		return fmt.Errorf("normalize result schema is invalid")
 	}
-	if err := validateNormalizationAttempt(m, true); err != nil {
+	if err := validateNormalizationAttempt(m); err != nil {
 		return err
 	}
 	step := NormalizeResultPath(m.ReviewerKey(), m.ConsolidationAttemptID)

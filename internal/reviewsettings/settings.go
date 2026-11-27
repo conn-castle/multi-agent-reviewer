@@ -235,7 +235,7 @@ func (d Document) Validate() error {
 	}
 	if err := d.Defaults.ValidateRoster(); err != nil {
 		message := fmt.Sprintf("installation defaults: %d reviewers are enabled, but at most %d reviewers can be enabled per repository; disable or remove reviewers in the installation defaults", d.Defaults.EnabledReviewers(), MaxEnabledReviewers)
-		return failure.Wrap(message, &RosterError{Err: err})
+		return failure.Wrap(message, err)
 	}
 	for _, id := range slices.Sorted(maps.Keys(d.Repositories)) {
 		repositoryID, _ := strconv.ParseInt(id, 10, 64)
@@ -246,29 +246,13 @@ func (d Document) Validate() error {
 		if err := settings.ValidateRoster(); err != nil {
 			name := d.Repositories[id].Name
 			message := fmt.Sprintf("repository %s (ID %s): %d reviewers are enabled, but at most %d reviewers can be enabled per repository; open the review settings for %s and disable or remove reviewers there", name, id, settings.EnabledReviewers(), MaxEnabledReviewers, name)
-			return failure.Wrap(message, &RosterError{RepositoryID: repositoryID, Name: name, Err: err})
+			return failure.Wrap(message, err)
 		}
 	}
 	return nil
 }
 
-// RosterError locates the settings scope whose enabled reviewers exceed
-// MaxEnabledReviewers when Document.Validate refuses a document, so a caller
-// editing another scope can say the violation is elsewhere. RepositoryID is 0
-// for the installation defaults. It matches ErrTooManyReviewers.
-type RosterError struct {
-	RepositoryID int64
-	Name         string
-	Err          error
-}
-
-func (e *RosterError) Error() string { return failure.Message(e.Err) }
-func (e *RosterError) Unwrap() error { return e.Err }
-
-// validateStored checks what a stored document must satisfy to be read. It
-// omits the roster limit, so a document saved before the limit still loads and
-// resolves: the settings page can show and fix it, and review execution
-// refuses it with ErrTooManyReviewers instead of a generic storage failure.
+// validateStored checks the document structure before resolving its rosters.
 func (d Document) validateStored() error {
 	if d.Revision < 0 {
 		return failure.New("invalid configuration revision")
@@ -304,9 +288,7 @@ func (d Document) validateStored() error {
 	return nil
 }
 
-// Resolve returns the effective settings of one repository. It does not apply
-// the roster limit (see validateStored); execution checks the resolved
-// settings with Settings.ValidateRoster before any work starts.
+// Resolve returns the effective settings of one repository.
 func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 	if repositoryID <= 0 {
 		return Snapshot{}, failure.New("repository identity is required")
@@ -364,5 +346,8 @@ func (s Snapshot) Validate() error {
 	if s.Revision < 0 || s.RepositoryID <= 0 {
 		return failure.New("invalid settings snapshot identity")
 	}
-	return s.Settings.Validate()
+	if err := s.Settings.Validate(); err != nil {
+		return err
+	}
+	return s.Settings.ValidateRoster()
 }

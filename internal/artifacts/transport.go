@@ -170,8 +170,6 @@ func transportAttrs(ctx context.Context) []any {
 	}
 	cause := "none"
 	switch {
-	case errors.Is(context.Cause(ctx), errAttemptDeadline):
-		cause = "attempt_deadline"
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		cause = "caller_deadline"
 	case errors.Is(ctx.Err(), context.Canceled):

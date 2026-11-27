@@ -3,7 +3,6 @@ package stage
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -49,17 +48,6 @@ type ConsolidateResult struct {
 	Err            error
 }
 
-func EncodeConsolidation(manifest ConsolidationManifest) ([]byte, error) {
-	raw, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("consolidation attempt manifest could not be encoded")
-	}
-	if _, err := manifests.DecodeConsolidationAttempt(raw); err != nil {
-		return nil, fmt.Errorf("consolidation attempt manifest is invalid: %w", err)
-	}
-	return append(raw, '\n'), nil
-}
-
 func LoadProviderAttempts(ctx context.Context, store artifacts.Store, bucket, runID string, selected []ProviderAttemptIdentity) ([]LoadedProviderAttempt, error) {
 	if len(selected) < 1 {
 		return nil, fmt.Errorf("provider completion manifest is missing")
@@ -70,23 +58,7 @@ func LoadProviderAttempts(ctx context.Context, store artifacts.Store, bucket, ru
 		if err != nil {
 			return nil, err
 		}
-		manifest := loaded.Manifest
-		if manifest.Outcome == "success" && manifest.NativeOutput != nil && loaded.NativeBody == nil {
-			nativeIdent := LinkedObject{
-				Path:      manifests.ProviderOutputPath(item.Provider, item.AttemptID),
-				SizeBytes: manifest.NativeOutput.SizeBytes,
-				SHA256:    manifest.NativeOutput.SHA256,
-			}
-			body, err := getVerifiedRunBytes(ctx, store, bucket, runID, nativeIdent, findings.NativeBodyLimitBytes)
-			if errors.Is(err, ErrMissing) {
-				return nil, failure.Wrap("native source is missing", err)
-			}
-			if err != nil {
-				return nil, failure.Wrap("native source could not be verified", err)
-			}
-			loaded.NativeBody = body
-		}
-		if err := VerifyProviderLaunch(ctx, store, bucket, runID, manifest); err != nil {
+		if err := VerifyProviderLaunch(ctx, store, bucket, runID, loaded.Manifest); err != nil {
 			return nil, err
 		}
 		out = append(out, loaded)
@@ -109,8 +81,7 @@ func VerifyProviderLaunch(ctx context.Context, store artifacts.Store, bucket, ru
 	return manifests.VerifyProviderLaunchEvidence(body, manifest)
 }
 
-// LoadProviderAttempt selects the layout by committed object existence and
-// verifies the selected result, including inline native bytes and capture.
+// LoadProviderAttempt verifies the committed result, including native bytes and capture.
 func LoadProviderAttempt(ctx context.Context, store artifacts.Store, bucket, runID string, item ProviderAttemptIdentity) (LoadedProviderAttempt, error) {
 	return loadProviderCommit(ctx, store, bucket, runID, item, false)
 }
@@ -129,13 +100,8 @@ func loadProviderCommit(ctx context.Context, store artifacts.Store, bucket, runI
 	if store == nil {
 		return loaded, fmt.Errorf("provider artifact store is unavailable")
 	}
-	oldPath := manifests.ProviderAttemptPath(item.Provider, item.AttemptID)
-	newPath := manifests.ReviewResultPath(item.Provider, reviewer, item.AttemptID)
-	old, oldErr := readProviderCommit(ctx, store, bucket, runID, oldPath, artifacts.MaxManifestBytes)
-	if oldErr != nil && !errors.Is(oldErr, ErrMissing) {
-		return loaded, providerCommitReadError(oldErr)
-	}
-	newErr := withProviderCommit(ctx, store, bucket, runID, newPath, func(key string) error {
+	path := manifests.ReviewResultPath(item.Provider, reviewer, item.AttemptID)
+	err := withProviderCommit(ctx, store, bucket, runID, path, func(key string) error {
 		var err error
 		if manifestOnly {
 			loaded.Manifest, loaded.ManifestSize, loaded.ManifestSHA256, err = manifests.ReadReviewManifest(ctx, store, bucket, key)
@@ -146,37 +112,21 @@ func loadProviderCommit(ctx context.Context, store artifacts.Store, bucket, runI
 		}
 		return err
 	})
-	if newErr != nil && !errors.Is(newErr, ErrMissing) {
-		return LoadedProviderAttempt{}, providerCommitReadError(newErr)
-	}
-	loaded.ManifestPath = newPath
-	if old != nil && newErr == nil {
-		return LoadedProviderAttempt{}, bothProviderLayouts(reviewer, item.AttemptID)
-	}
-	if newErr == nil {
-		return validateProviderCommit(runID, item, loaded)
-	}
-	if old == nil {
-		return LoadedProviderAttempt{}, failure.Wrap("provider completion manifest is missing", errors.Join(oldErr, newErr))
-	}
-	manifest, err := manifests.DecodeProviderAttempt(old)
 	if err != nil {
-		return LoadedProviderAttempt{}, fmt.Errorf("%w: provider completion manifest is corrupt: %w", ErrInvalidProviderCommit, err)
+		return LoadedProviderAttempt{}, providerCommitReadError(err)
 	}
-	loaded.Manifest, loaded.ManifestPath = manifest, oldPath
-	loaded.ManifestSize, loaded.ManifestSHA256 = artifacts.HashBytes(old)
+	loaded.ManifestPath = path
 	return validateProviderCommit(runID, item, loaded)
 }
 
 func providerCommitReadError(err error) error {
+	if errors.Is(err, ErrMissing) {
+		return failure.Wrap("provider completion manifest is missing", err)
+	}
 	if errors.Is(err, manifests.ErrReviewManifest) || errors.Is(err, manifests.ErrReviewResult) || errors.Is(err, artifacts.ErrSizeLimit) {
 		return fmt.Errorf("%w: %w", ErrInvalidProviderCommit, err)
 	}
 	return failure.Wrap("provider completion manifest could not be loaded", err)
-}
-
-func bothProviderLayouts(reviewer, attemptID string) error {
-	return fmt.Errorf("%w: both review result layouts exist for %s/%s", ErrInvalidProviderCommit, reviewer, attemptID)
 }
 
 func validateProviderCommit(runID string, item ProviderAttemptIdentity, loaded LoadedProviderAttempt) (LoadedProviderAttempt, error) {

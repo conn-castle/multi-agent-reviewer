@@ -8,11 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
@@ -58,155 +57,56 @@ func TestTaskTimingRetainsTimestampsNotOtherMetadata(t *testing.T) {
 	}
 }
 
-type taskDeadlineStore struct {
-	testStore
-	remaining  time.Duration
-	contextErr error
-}
-
-func (s *taskDeadlineStore) PutImmutable(ctx context.Context, _, _ string, _ io.Reader, _ int64, _, _ string) error {
-	deadline, _ := ctx.Deadline()
-	s.remaining = time.Until(deadline)
-	s.contextErr = ctx.Err()
-	return s.contextErr
-}
-
-func TestTaskMetadataUploadGetsIndependentDeadline(t *testing.T) {
+func TestLocalTraceSkipsTaskMetadataRead(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`))
+		t.Error("a trace without measurements read task metadata")
 	}))
 	defer server.Close()
-	store := &taskDeadlineStore{}
-	trace := Trace{store: store, bucket: "bucket", prefix: "run/timing"}
-	if err := trace.captureTaskTiming(context.Background(), server.Client(), server.URL); err != nil {
+	ctx := Local(t.Context(), "review", "abcdefghijklmnop")
+	trace := ctx.Value(key{}).(*Trace)
+	if err := trace.captureTaskTiming(ctx, server.Client(), server.URL); err != nil {
 		t.Fatal(err)
 	}
-	if store.contextErr != nil || store.remaining < 4*time.Second || store.remaining > 5*time.Second {
-		t.Fatalf("metadata deadline leaked into upload: %s %v", store.remaining, store.contextErr)
+	if got := Collected(ctx); got.Task != nil {
+		t.Fatalf("local trace retained task timing: %+v", got.Task)
 	}
 }
 
-type failingPutStore struct {
-	testStore
-	err error
-}
-
-func (s *failingPutStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
-	return s.err
-}
-
-// Timing initialization failures are MAR-authored, so a stage reports the
-// specific sentence, and the S3 cause keeps its service metadata.
-func TestTimingInitializationFailuresAreAuthored(t *testing.T) {
-	t.Run("invalid endpoint", func(t *testing.T) {
-		t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "http://PRIVATE-host.example/v4")
-		_, _, err := With(context.Background(), &testStore{}, "bucket", "runs/abcdefghijklmnop/review/timing")
-		if err == nil || err.Error() != "task timing metadata endpoint is invalid" || failure.Message(err) != err.Error() {
-			t.Fatalf("err=%v", err)
+func TestTaskTimingCaptureIsSafeWithConcurrentReaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`)
+	}))
+	defer server.Close()
+	ctx, trace := Collect(t.Context(), "prepare", "abcdefghijklmnop")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			_ = Collected(ctx)
 		}
-	})
-	for name, tc := range map[string]struct {
-		status int
-		body   string
-		want   string
-	}{
-		"status":   {status: http.StatusInternalServerError, body: "PRIVATE body", want: "task timing metadata returned HTTP 500"},
-		"oversize": {status: http.StatusOK, body: `{"TaskARN":"` + strings.Repeat("P", 1<<20) + `"}`, want: "task timing metadata exceeds 1 MiB"},
-		"json":     {status: http.StatusOK, body: "PRIVATE not json", want: "task timing metadata is not valid JSON"},
-		"identity": {status: http.StatusOK, body: `{"TaskARN":"PRIVATE-arn"}`, want: "task timing metadata does not identify an ECS task"},
-	} {
-		t.Run("unreadable metadata "+name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(tc.status)
-				w.Write([]byte(tc.body))
-			}))
-			defer server.Close()
-			trace := Trace{store: &testStore{}, bucket: "bucket", prefix: "run/timing"}
-			err := trace.captureTaskTiming(context.Background(), server.Client(), server.URL)
-			if err == nil || err.Error() != tc.want || failure.Message(err) != tc.want {
-				t.Fatalf("err=%v", err)
-			}
-		})
+	}()
+	if err := trace.captureTaskTiming(ctx, server.Client(), server.URL); err != nil {
+		t.Fatal(err)
 	}
-	t.Run("unreachable metadata", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		url := server.URL
-		server.Close()
-		trace := Trace{store: &testStore{}, bucket: "bucket", prefix: "run/timing"}
-		err := trace.captureTaskTiming(context.Background(), http.DefaultClient, url)
-		if err == nil || err.Error() != "task timing metadata request failed" {
-			t.Fatalf("err=%v", err)
-		}
-	})
-	t.Run("unretained metadata", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Write([]byte(`{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`))
-		}))
-		defer server.Close()
-		cause := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "run/timing/task.json", errors.New("PRIVATE_SDK_TEXT"))
-		trace := Trace{store: &failingPutStore{err: cause}, bucket: "bucket", prefix: "run/timing"}
-		err := trace.captureTaskTiming(context.Background(), server.Client(), server.URL)
-		if err == nil || err.Error() != "task timing metadata could not be retained" {
-			t.Fatalf("err=%v", err)
-		}
-		if d, ok := artifacts.ServiceDetails(err); !ok || d.Operation != "PutObject" {
-			t.Fatalf("lost S3 service metadata: %+v", d)
-		}
-	})
-	t.Run("started inside completion reserve", func(t *testing.T) {
-		var requests atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requests.Add(1)
-			w.Write([]byte(`{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`))
-		}))
-		defer server.Close()
-		store := &failingPutStore{}
-		trace := Trace{store: store, bucket: "bucket", prefix: "run/timing"}
-		ctx := WithDiagnosticDeadline(context.Background(), time.Now().Add(-time.Second))
-		err := trace.captureTaskTiming(ctx, server.Client(), server.URL)
-		want := "task timing metadata could not be retained: stage started inside the host completion reserve"
-		if err == nil || err.Error() != want || !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || requests.Load() != 0 {
-			t.Fatalf("metadata read spent the host reserve: requests=%d err=%v", requests.Load(), err)
-		}
-	})
-	t.Run("metadata read stops at completion reserve", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case <-r.Context().Done():
-			case <-time.After(5 * time.Second):
-			}
-		}))
-		defer server.Close()
-		trace := Trace{store: &failingPutStore{}, bucket: "bucket", prefix: "run/timing"}
-		reserve := time.Now().Add(200 * time.Millisecond)
-		err := trace.captureTaskTiming(WithDiagnosticDeadline(context.Background(), reserve), server.Client(), server.URL)
-		want := "task timing metadata could not be retained: host completion reserve began during startup"
-		if err == nil || err.Error() != want || !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || time.Now().After(reserve.Add(500*time.Millisecond)) {
-			t.Fatalf("metadata read ran %s into the host reserve: %v", time.Since(reserve), err)
-		}
-	})
+	<-done
+	if got := Collected(ctx); got.Task == nil || got.Task.TaskARN != "arn:aws:ecs:us-east-1:123456789012:task/cluster/task" {
+		t.Fatalf("task timing=%+v", got.Task)
+	}
 }
 
-type canceledTimingStore struct {
-	testStore
-	calls int
-}
-
-func (s *canceledTimingStore) PutImmutable(ctx context.Context, _, _ string, _ io.Reader, _ int64, _, _ string) error {
-	s.calls++
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func TestLiveTimingUploadRespectsCallerDeadline(t *testing.T) {
-	store := &canceledTimingStore{}
-	trace := &Trace{store: store, bucket: "mar-test", prefix: "runs/abcdefghijklmnop/timing", start: time.Now()}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	trace.record(ctx, Event{Name: "before_model"})
-	if !errors.Is(trace.err, context.DeadlineExceeded) || store.calls != 1 || time.Since(start) > time.Second {
-		t.Fatalf("caller deadline extended: calls=%d err=%v", store.calls, trace.err)
+func TestCollectedIsSafeWhileMeasurementsStart(t *testing.T) {
+	ctx := Local(t.Context(), "prepare", "abcdefghijklmnop")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			_ = Collected(ctx)
+		}
+	}()
+	RecordMeasurements(ctx)
+	<-done
+	if got := Collected(ctx); got.Events == nil {
+		t.Fatalf("measurements=%+v", got)
 	}
 }
 
@@ -241,4 +141,94 @@ func TestPeakRSSUsesPlatformUnits(t *testing.T) {
 	if linux, darwin := peakRSSBytes(4096, "linux"), peakRSSBytes(4096, "darwin"); linux != 4*1024*1024 || darwin != 4096 {
 		t.Fatalf("peak RSS in bytes linux=%d darwin=%d", linux, darwin)
 	}
+}
+
+func TestTaskTimingFailuresHaveAuthoredMessages(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status     int
+		body, want string
+	}{
+		"status":   {http.StatusInternalServerError, "PRIVATE body", "task timing metadata returned HTTP 500"},
+		"oversize": {http.StatusOK, strings.Repeat("P", 1<<20+1), "task timing metadata exceeds 1 MiB"},
+		"json":     {http.StatusOK, "PRIVATE not json", "task timing metadata is not valid JSON"},
+		"identity": {http.StatusOK, `{"TaskARN":"PRIVATE-arn"}`, "task timing metadata does not identify an ECS task"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			trace := Trace{measurements: &Measurements{}}
+			err := trace.captureTaskTiming(t.Context(), server.Client(), server.URL)
+			if failure.Message(err) != tc.want || trace.measurements.Task != nil {
+				t.Fatalf("task metadata=%+v, error=%v, want %q", trace.measurements.Task, err, tc.want)
+			}
+		})
+	}
+}
+
+type taskTimingTransport func(*http.Request) (*http.Response, error)
+
+func (f taskTimingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestTaskTimingLeavesHostCompletionReserve(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		budget     time.Duration
+		started    bool
+	}{
+		{"starts inside reserve", "task timing metadata could not be retained: stage started inside the host completion reserve", -time.Second, false},
+		{"read reaches reserve", "task timing metadata could not be retained: host completion reserve began during startup", time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := false
+				client := &http.Client{Transport: taskTimingTransport(func(r *http.Request) (*http.Response, error) {
+					started = true
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				})}
+				trace := Trace{measurements: &Measurements{}}
+				ctx := WithDiagnosticDeadline(t.Context(), time.Now().Add(tc.budget))
+				err := trace.captureTaskTiming(ctx, client, "http://metadata.test/task")
+				if !errors.Is(err, errDiagnosticBudgetExhausted) || failure.Message(err) != tc.want || started != tc.started || trace.measurements.Task != nil {
+					t.Fatalf("request started=%v, task metadata=%+v, error=%v, want %q", started, trace.measurements.Task, err, tc.want)
+				}
+			})
+		})
+	}
+}
+
+func TestTaskTimingRequestFailureHasAuthoredMessage(t *testing.T) {
+	cause := errors.New("private transport detail")
+	client := &http.Client{Transport: taskTimingTransport(func(*http.Request) (*http.Response, error) {
+		return nil, cause
+	})}
+	trace := Trace{measurements: &Measurements{}}
+	err := trace.captureTaskTiming(t.Context(), client, "http://metadata.test/task")
+	if failure.Message(err) != "task timing metadata request failed" || !errors.Is(err, cause) || trace.measurements.Task != nil {
+		t.Fatalf("metadata request failure: task=%+v error=%v", trace.measurements.Task, err)
+	}
+}
+
+func TestDiagnosticDeadlineNestingOnlyShortensTaskBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		deadline := time.Now().Add(time.Minute)
+		ctx, cancel := context.WithDeadline(t.Context(), deadline)
+		defer cancel()
+		first := deadline.Add(-10 * time.Second)
+		shorter := first.Add(-time.Second)
+		ctx = WithDiagnosticDeadline(ctx, first)
+		ctx = WithDiagnosticDeadline(ctx, deadline)
+		if got := ctx.Value(diagnosticDeadlineKey{}); got != first {
+			t.Fatalf("nested deadline lengthened budget: %v", got)
+		}
+		ctx = WithDiagnosticDeadline(ctx, shorter)
+		if got, _ := ctx.Deadline(); got != deadline || ctx.Value(diagnosticDeadlineKey{}) != shorter {
+			t.Fatalf("shorter bound changed native work deadline: %v / %v", got, ctx.Value(diagnosticDeadlineKey{}))
+		}
+	})
 }

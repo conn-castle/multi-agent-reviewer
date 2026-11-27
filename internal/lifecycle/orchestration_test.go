@@ -148,41 +148,6 @@ func TestPrepareBesidePauseKeepsBothStepsProgress(t *testing.T) {
 	}
 }
 
-// The workflow of the installed release keeps running while it installs this
-// release: once the lifecycle stack is updated, its remaining calls reach this
-// release's code. That workflow polls, reads only Done, and its operation was
-// saved by the earlier code, without the fields this release adds.
-func TestEarlierWorkflowFinishesWithThisReleasesCode(t *testing.T) {
-	h := newHarness(t)
-	h.start(t)
-	h.through(t, "prepare", "pause", "backup")
-	h.cloud.hold = LifecycleStack
-	// The held lifecycle stack keeps Apply waiting; the poll gives up.
-	_, _ = h.step("apply")
-	st := h.state()
-	if changeState(st, LifecycleStack) != "executing" {
-		t.Fatalf("the lifecycle stack update did not start: %+v", st.Operation.Changes)
-	}
-	// What the earlier code saved: no Quiesced or Prepared, every stack but
-	// the lifecycle stack updated.
-	next := st
-	o := st.Operation.clone()
-	o.Quiesced, o.Prepared = false, false
-	next.Operation = &o
-	if e := h.store.Save(context.Background(), st, next); e != nil {
-		t.Fatal(e)
-	}
-	h.cloud.finish(LifecycleStack)
-	for _, step := range []string{"apply", "check", "resume"} {
-		if _, e := h.step(step); e != nil {
-			t.Fatalf("%s: %v", step, e)
-		}
-	}
-	if st = h.state(); st.Operation.Phase != "complete" || !st.AdmissionOpen || len(h.cloud.executed()) != 3 {
-		t.Fatalf("earlier workflow with this release's code: %+v %v", st.Operation, h.cloud.calls)
-	}
-}
-
 // The image job fails while Pause and Back up run beside it: the failure is
 // Prepare's, and the message says the backups already started.
 func TestImageJobFailureWhileBackingUpNamesPrepareAndTheBackups(t *testing.T) {
@@ -240,10 +205,7 @@ func TestReviewCountWaitsForTheDatabaseDuringBackUpNotPause(t *testing.T) {
 	}
 }
 
-// Back up finishes only with every stack planned, and earlier releases'
-// workflows planned every stack before updating any. Update without recorded
-// change sets is therefore an error, not a reason to plan late, and changes
-// nothing.
+// Update requires change sets recorded by Prepare before it changes any stack.
 func TestUpdateWithoutPlannedStacksFailsWithoutChangingAnything(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)
@@ -934,8 +896,6 @@ func TestRunningChecksAgainClearsTheEarlierChangeSetWait(t *testing.T) {
 }
 
 // Finding 4: no change set runs unless the image job is recorded as done.
-// (TestEarlierWorkflowFinishesWithThisReleasesCode shows the earlier release's
-// workflow, which never records it, still finishes.)
 func TestNoStackUpdatesWithoutPreparedImages(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)

@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -25,7 +25,7 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 		{"identical selections", "grok", "grok", "medium", "", true},
 		{"markdown label", "grok", "grok [link](https://example.test) <tag>", "low", "", false},
 		{"codex selections", "codex", "saved label", "high", "", false},
-		{"claude legacy intensity", "claude", "saved label", "high", "high", false},
+		{"claude default intensity", "claude", "saved label", "high", "high", false},
 		{"claude intensity", "claude", "saved label", "high", "high", false},
 		{"antigravity collision", "antigravity", "saved label", "low", "", true},
 		{"muse selections", "muse", "saved label", "low", "", false},
@@ -42,8 +42,7 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 			input, _ := json.Marshal(h.input)
 			h.execution.description.Input = aws.String(string(input))
 			h.prepared()
-			var run prepare.Manifest
-			json.Unmarshal(h.objects["run-manifest.json"], &run)
+			run := h.preparedManifest().Manifest
 			run.SelectedReviewers = []string{tc.provider, "second-reviewer"}
 			settings := reviewsettings.Defaults()
 			selection := settings.Instances[providerIndex(tc.provider)].Reviewer.Selection
@@ -51,7 +50,7 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 				selection.Model = "grok-4.7"
 				selection.Reasoning = "medium"
 			}
-			if tc.name == "claude legacy intensity" {
+			if tc.name == "claude default intensity" {
 				selection.ReviewIntensity = ""
 			}
 			secondSelection := selection
@@ -66,21 +65,28 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 			}
 
 			run.Settings = &reviewsettings.Snapshot{RepositoryID: 1, Revision: 13, Settings: settings}
-			h.put("run-manifest.json", run)
+			h.putPrepare(run)
 			for i := range h.input.Providers {
 				h.provider(i, "success")
-				path := manifests.ProviderAttemptPath(tc.provider, h.input.Providers[i].ProviderAttemptID)
-				var attempt manifests.ProviderAttempt
-				json.Unmarshal(h.objects[path], &attempt)
-				attempt.ReviewerLabel, attempt.Model, attempt.Reasoning = tc.label, settings.Instances[i].Model, settings.Instances[i].Reasoning
-				attempt.ReviewIntensity = settings.Instances[i].ReviewIntensity
-				if i == 1 {
-					attempt.ExecutionEvidence = &reviewer.EvidenceReference{Path: strings.TrimSuffix(path, "manifest.json") + "evidence/native/index.json", Complete: false, Gap: "test capture gap"}
-				}
-				h.put(path, attempt)
-				if _, err := manifests.DecodeProviderAttempt(h.objects[path]); err != nil {
+				p := h.input.Providers[i]
+				path := manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+				attempt, err := h.reviewResult(path)
+				if err != nil {
 					t.Fatal(err)
 				}
+				attempt.ReviewerLabel, attempt.Model, attempt.Reasoning = tc.label, settings.Instances[i].Model, settings.Instances[i].Reasoning
+				attempt.ReviewIntensity = settings.Instances[i].ReviewIntensity
+				var capture *reviewer.SealedEvidence
+				if i == 1 {
+					capture = &reviewer.SealedEvidence{
+						Identity: agentoutput.Invocation{Local: "localcapture0001"},
+						Metadata: reviewer.EvidenceIndex{
+							Version: "execution-evidence.v1", Operation: "review", Provider: p.Provider,
+							Model: attempt.Model, Reasoning: attempt.Reasoning, Gap: "test capture gap",
+						},
+					}
+				}
+				h.putReview(attempt, nativeBody(p.Provider), capture)
 			}
 			h.normalization(0, nil)
 			h.normalization(1, &reviewer.Error{Classification: reviewer.UsageLimit, Phase: "extract", Message: "subscription usage limit was reached"})

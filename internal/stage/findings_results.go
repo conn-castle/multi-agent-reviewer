@@ -58,12 +58,7 @@ func loadNormalize(ctx context.Context, store artifacts.Store, bucket string, id
 		return manifests.ObjectIdentity{}, err
 	}
 	ref, err := loadFindingsCommit(ctx, store, bucket, id.RunID,
-		manifests.NormalizationAttemptPath(id.ReviewerKey(), id.ConsolidationAttemptID), manifests.NormalizeResultPath(id.ReviewerKey(), id.ConsolidationAttemptID),
-		func(body []byte) error {
-			var err error
-			*m, err = manifests.DecodeNormalizationAttempt(body)
-			return err
-		}, read, parse)
+		manifests.NormalizeResultPath(id.ReviewerKey(), id.ConsolidationAttemptID), read, parse)
 	if err == nil && !sameNormalizationIdentity(*m, id) {
 		err = fmt.Errorf("%w: Normalize result does not match its reviewer or consolidation attempt", ErrInvalidFindingsCommit)
 	}
@@ -111,12 +106,7 @@ func loadConsolidate(ctx context.Context, store artifacts.Store, bucket, runID, 
 	if !artifacts.ValidID(attemptID) {
 		return manifests.ObjectIdentity{}, fmt.Errorf("consolidate attempt identity is invalid")
 	}
-	ref, err := loadFindingsCommit(ctx, store, bucket, runID, manifests.ConsolidationAttemptPath(attemptID), manifests.ConsolidateResultPath(attemptID),
-		func(body []byte) error {
-			var err error
-			*m, err = manifests.DecodeConsolidationAttempt(body)
-			return err
-		}, read, parse)
+	ref, err := loadFindingsCommit(ctx, store, bucket, runID, manifests.ConsolidateResultPath(attemptID), read, parse)
 	if err == nil && (m.RunID != runID || m.ConsolidationAttemptID != attemptID) {
 		err = fmt.Errorf("%w: Consolidate result does not match the selected attempt", ErrInvalidFindingsCommit)
 	}
@@ -125,28 +115,13 @@ func loadConsolidate(ctx context.Context, store artifacts.Store, bucket, runID, 
 
 var ErrInvalidFindingsCommit = errors.New("invalid findings completion")
 
-func loadFindingsCommit(ctx context.Context, store artifacts.Store, bucket, runID, legacyPath, path string, legacy func([]byte) error, read findingsRead, parse func(io.Reader) error) (manifests.ObjectIdentity, error) {
+func loadFindingsCommit(ctx context.Context, store artifacts.Store, bucket, runID, path string, read findingsRead, parse func(io.Reader) error) (manifests.ObjectIdentity, error) {
 	var ref manifests.ObjectIdentity
 	if store == nil {
 		return ref, fmt.Errorf("artifact store is unavailable")
 	}
-	old, err := readProviderCommit(ctx, store, bucket, runID, legacyPath, artifacts.MaxManifestBytes)
-	if err != nil && !errors.Is(err, ErrMissing) {
-		return ref, err
-	}
-	err = withProviderCommit(ctx, store, bucket, runID, path, func(key string) error {
-		if old != nil {
-			if found, _, err := artifacts.ProbeExists(ctx, store, bucket, key); found || err != nil {
-				if err != nil {
-					return err
-				}
-				return fmt.Errorf("%w: both result layouts exist", ErrInvalidFindingsCommit)
-			}
-		}
+	err := withProviderCommit(ctx, store, bucket, runID, path, func(key string) error {
 		size, sum, err := read(ctx, store, bucket, key, func(body io.Reader) error {
-			if old != nil {
-				return fmt.Errorf("%w: both result layouts exist", ErrInvalidFindingsCommit)
-			}
 			if err := parse(body); err != nil {
 				return fmt.Errorf("%w: %w", ErrInvalidFindingsCommit, err)
 			}
@@ -157,15 +132,5 @@ func loadFindingsCommit(ctx context.Context, store artifacts.Store, bucket, runI
 		}
 		return err
 	})
-	if err == nil || !errors.Is(err, ErrMissing) {
-		return ref, err
-	}
-	if old == nil {
-		return ref, err
-	}
-	if err := legacy(old); err != nil {
-		return ref, fmt.Errorf("read %s: %w: %w", legacyPath, ErrInvalidFindingsCommit, err)
-	}
-	size, sum := artifacts.HashBytes(old)
-	return manifests.ObjectIdentity{Path: legacyPath, SizeBytes: size, SHA256: sum}, nil
+	return ref, err
 }

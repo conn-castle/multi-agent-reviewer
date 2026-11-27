@@ -191,26 +191,13 @@ func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameter
 	if e != nil {
 		return e
 	}
-	a := lifecycle.NewAWS(cfg, func(key string) string {
-		switch key {
-		case "MAR_LIFECYCLE_TABLE":
-			return controls.Table
-		case "MAR_LIFECYCLE_CACHE":
-			return controls.Cache
-		case "MAR_LIFECYCLE_KEY":
-			return controls.Key
-		case "MAR_AWS_ACCOUNT":
-			return ""
-		case "MAR_CATALOG_URL":
-			return licensing.Origin + "/api/releases"
-		}
-		return ""
-	})
+	a := &lifecycle.AWS{
+		Store: lifecycle.Store{API: dynamodb.NewFromConfig(cfg), Table: controls.Table},
+	}
 	st, e := a.Store.Read(ctx)
 	if e != nil {
 		return e
 	}
-	a.Cache.Account = st.Binding.Account
 	native, e := cloudformation.NewFromConfig(cfg).DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewerLifecycle")})
 	if e != nil {
 		return failure.Wrap("independent lifecycle controls could not be read for setup reporting", e)
@@ -245,6 +232,9 @@ func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameter
 			}
 			a.Catalog.URL = aws.ToString(parameter.ParameterValue)
 		}
+	}
+	if catalogs == 0 {
+		return failure.New("setup reporting lifecycle CatalogURL is missing")
 	}
 	summary, e := a.Summary(ctx)
 	if e != nil {

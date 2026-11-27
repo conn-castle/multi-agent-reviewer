@@ -195,6 +195,9 @@ func (h Handler) workspaceState(ctx context.Context, c Config, session Record, p
 			operationFailed(ctx, 503, "workspace_installation_status_failed", err)
 			installed = false
 			installationMessage = "Installation status could not be confirmed. Open installation progress to retry."
+			if errors.Is(err, ErrInstallationProgressMissing) {
+				installationMessage = ErrInstallationProgressMissing.Error()
+			}
 		}
 	}
 	repositories := make([]workspaceRepository, 0, len(p.Installation.Repositories))
@@ -360,7 +363,7 @@ func (h Handler) workspaceSave(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, reviewsettings.ErrConflict) {
 			workspaceError(r, w, 409, "workspace_settings_conflict", "Settings changed in another session. Reload saved settings before retrying.")
 		} else if errors.Is(err, reviewsettings.ErrInvalid) {
-			workspaceError(r, w, 400, "workspace_config_invalid", saveRejectionMessage(err, false))
+			workspaceError(r, w, 400, "workspace_config_invalid", saveRejectionMessage(err))
 		} else {
 			workspaceError(r, w, 503, "workspace_settings_save_failed", "Saving could not be confirmed. Your entries are retained; reload saved settings before retrying.", err)
 		}

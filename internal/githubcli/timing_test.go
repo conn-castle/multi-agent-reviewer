@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"strings"
 	"testing"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -22,7 +20,7 @@ func TestReadDiagnosticsIdentifyRequestWithoutPayload(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx, storage := captureQueryTimings(t, "prepare")
+	ctx, trace := captureQueryTimings(t, "prepare")
 	body := "PRIVATE_RESPONSE malformed JSON"
 	calls := 0
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
@@ -35,7 +33,7 @@ func TestReadDiagnosticsIdentifyRequestWithoutPayload(t *testing.T) {
 		t.Fatalf("missing malformed-response evidence: calls=%d err=%v", calls, err)
 	}
 	seen := map[string]telemetry.Event{}
-	for _, event := range storage.events {
+	for _, event := range trace.Measurements(ctx).Events {
 		if event.Phase == "completed" {
 			seen[event.Operation] = event
 		}
@@ -53,7 +51,7 @@ func TestWriteAndIdentityRequestsEmitQueryEvents(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx, storage := captureQueryTimings(t, "finalize")
+	ctx, trace := captureQueryTimings(t, "finalize")
 	c := Client{Run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
 		for _, arg := range args {
 			if arg == "graphql" {
@@ -70,7 +68,7 @@ func TestWriteAndIdentityRequestsEmitQueryEvents(t *testing.T) {
 		t.Fatal("rejected POST succeeded")
 	}
 	seen := map[string]telemetry.Event{}
-	for _, event := range storage.events {
+	for _, event := range trace.Measurements(ctx).Events {
 		if event.Name == "github_query" && event.Phase == "completed" {
 			seen[event.Operation] = event
 		}
@@ -93,7 +91,7 @@ func TestGitHubValuesAreScreenedOnlyInLogFields(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(logctx.New(&logs, "finalize"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	ctx, storage := captureQueryTimings(t, "finalize")
+	ctx, trace := captureQueryTimings(t, "finalize")
 	raw := []byte("HTTP/2.0 422 Unprocessable Entity\r\nX-Github-Request-Id: PRIVATE<id>\r\n\r\n" +
 		`{"message":"Validation Failed","errors":[{"resource":"PRIVATE<resource>","field":"comments[0].line","code":"PRIVATE code"}]}`)
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
@@ -126,32 +124,13 @@ func TestGitHubValuesAreScreenedOnlyInLogFields(t *testing.T) {
 				strings.Contains(record.Detail, "request_id=unavailable") && !strings.Contains(record.Detail, "PRIVATE")
 		}
 	}
-	if e := storage.events[len(storage.events)-1]; e.Phase != "completed" || e.HTTPStatus != 422 || e.RequestID != "PRIVATE<id>" || !failed {
+	events := trace.Measurements(ctx).Events
+	if e := events[len(events)-2]; e.Phase != "completed" || e.HTTPStatus != 422 || e.RequestID != "PRIVATE<id>" || !failed {
 		t.Fatalf("stored event or log detail wrong: %s", logs.String())
 	}
 }
 
-type queryTimingStore struct {
-	artifacts.Store
-	events []telemetry.Event
-}
-
-func (s *queryTimingStore) PutImmutable(_ context.Context, _, _ string, body io.Reader, _ int64, _, _ string) error {
-	var event telemetry.Event
-	if err := json.NewDecoder(body).Decode(&event); err != nil {
-		return err
-	}
-	s.events = append(s.events, event)
-	return nil
-}
-
-func captureQueryTimings(t *testing.T, stage string) (context.Context, *queryTimingStore) {
+func captureQueryTimings(t *testing.T, stage string) (context.Context, *telemetry.Trace) {
 	t.Helper()
-	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
-	storage := &queryTimingStore{}
-	ctx, _, err := telemetry.With(telemetry.Local(t.Context(), stage, "abcdefghijklmnop"), storage, "bucket", "prefix")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ctx, storage
+	return telemetry.Collect(t.Context(), stage, "abcdefghijklmnop")
 }

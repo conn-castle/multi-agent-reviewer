@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -15,7 +14,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -122,74 +120,6 @@ func decodeCompletion(t *testing.T, logs *bytes.Buffer, dest any) {
 			if err := json.Unmarshal(line, dest); err != nil {
 				t.Fatal(err)
 			}
-		}
-	}
-}
-
-// keyedStore fails one key the way artifacts.S3 does: a checksum mismatch is a
-// MAR-authored integrity failure naming the key, and a service failure carries
-// the allowlisted diagnosis.
-type keyedStore struct {
-	*memStore
-	key     string
-	service error
-}
-
-func (s keyedStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha string) error {
-	if key != s.key {
-		return s.memStore.GetVerified(ctx, bucket, key, dest, size, sha)
-	}
-	if s.service != nil {
-		return s.service
-	}
-	return failure.Wrap(fmt.Sprintf("S3 object %s failed checksum or size verification", key), artifacts.ErrIntegrity)
-}
-
-func TestAttestedArtifactFailuresNameTheObjectAndKind(t *testing.T) {
-	fx := newFixture(t)
-	for _, tc := range []struct {
-		path, kind string
-	}{
-		{manifests.ConsolidationInstructionPath(fx.normID), "versioned artifact could not be verified"},
-		{manifests.ConsolidationCallLogPath(fx.normID), "retained output could not be verified"},
-		{manifests.NormalizationPath(fx.normalization.ReviewerKey(), fx.normID, manifests.NormalizationInstructionName), "versioned artifact could not be verified"},
-		{manifests.NormalizationPath(fx.normalization.ReviewerKey(), fx.normID, manifests.NormalizationCallLogName), "retained output could not be verified"},
-	} {
-		for _, storage := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/storage=%v", tc.path, storage), func(t *testing.T) {
-				key := fx.key(tc.path)
-				store := keyedStore{memStore: fx.store, key: key}
-				if storage {
-					store.service = artifacts.ServiceFailure(context.Background(), "S3", "GetObject", key, publisherServiceError{code: "AccessDenied", status: 403})
-				}
-				var logs bytes.Buffer
-				prior := slog.Default()
-				slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-				defer slog.SetDefault(prior)
-				_, err := Run(context.Background(), fx.request(true), Deps{Store: store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
-				var fe *Error
-				if !errors.As(err, &fe) || fe.Phase != "s3" {
-					t.Fatalf("err=%v", err)
-				}
-				var summary struct {
-					Level   string `json:"level"`
-					Phase   string `json:"phase"`
-					Failure string `json:"failure"`
-				}
-				decodeCompletion(t, &logs, &summary)
-				if summary.Level != "ERROR" || summary.Phase != "s3" || !strings.Contains(summary.Failure, key) {
-					t.Fatalf("failure is not attributable to %s: %+v", key, summary)
-				}
-				if storage {
-					if !strings.Contains(fe.Message, "code=AccessDenied") || !strings.Contains(fe.Message, "request_id=request-789") {
-						t.Fatalf("storage diagnosis lost: %q", fe.Message)
-					}
-					return
-				}
-				if fe.Message != tc.kind+": "+tc.path || !errors.Is(err, artifacts.ErrIntegrity) || !strings.Contains(summary.Failure, "failed checksum or size verification") || strings.Contains(summary.Failure, "code=") {
-					t.Fatalf("integrity failure not distinguished: message=%q failure=%q", fe.Message, summary.Failure)
-				}
-			})
 		}
 	}
 }

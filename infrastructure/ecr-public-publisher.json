@@ -298,10 +298,7 @@
               "Effect": "Allow",
               "Principal": { "Service": "cloudfront.amazonaws.com" },
               "Action": "s3:GetObject",
-              "Resource": [
-                { "Fn::Sub": "${ArtifactBucket.Arn}/releases/*" },
-                { "Fn::Sub": "${ArtifactBucket.Arn}/qualification/*" }
-              ],
+              "Resource": [{ "Fn::Sub": "${ArtifactBucket.Arn}/releases/*" }],
               "Condition": {
                 "StringEquals": {
                   "AWS:SourceArn": {

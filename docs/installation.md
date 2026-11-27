@@ -113,8 +113,7 @@ only required credentials in private EFS.
 The page shows account metadata exposed by the last saved login, including email
 where available and Codex's reported plan/account ID. Claude's setup-token flow
 provides no email; missing metadata is unavailable, not an invented identity.
-Older receipts may require reconnection to capture identity. Saved connection
-success is not a live entitlement or remaining-allowance check.
+Saved connection success is not a live entitlement or remaining-allowance check.
 
 Closing the page does not cancel login. Native login allows fifteen minutes;
 AWS preparation/execution together allow twenty. After AWS timeout/operator stop,
@@ -144,9 +143,7 @@ Each block displays its source and one inherit/reset control. Inherited values
 remain visible and read-only until you customize the block. Reset restores the
 entire block to current installation defaults; later default changes then apply.
 A customized block keeps every saved value even if installation models, agents,
-reviewer IDs, or membership change. Saving converts released sparse overrides to
-complete blocks using their effective values against the pre-edit installation
-defaults; reading settings and retained run history does not rewrite them.
+reviewer IDs, or membership change.
 Reload after a concurrent-save conflict rather than overwriting it. If GitHub
 cannot list repositories, installation defaults remain editable.
 
@@ -171,16 +168,15 @@ suffix. Grok's fast option is separate from low/medium reasoning.
 **Normalize the findings** and **Consolidate the findings** each have independent
 agent, model, and reasoning controls, at installation and repository scope.
 Connect both selected agents; disabling an agent as a reviewer does not disable
-its Normalize or Consolidate role. Existing shared selections keep using
-Codex for both stages until changed. Antigravity controlled stages require model
+its Normalize or Consolidate role. Antigravity controlled stages require model
 variants ending in `-low`, `-medium`, or `-high`, with matching reasoning; Agent
 Layer selects the tier through the model ID rather than a separate effort flag.
 Other Antigravity stage selections are rejected explicitly. Raw Antigravity
 reviewers retain their separate native effort support. Disabling all reviewer
 entries stops new reviews.
-Changing settings does not start a run or redo the current commit. New setting
-formats can make older releases unable to read retained snapshots; do not roll
-back or rewrite immutable history without a schema-compatible plan.
+Changing settings does not start a run or redo the current commit. Any release
+rollback or rewrite of immutable history requires a plan that preserves access
+to retained settings snapshots.
 
 Automatic reviews default to an initial review plus **two follow-ups**, including
 drafts. The follow-up setting changes the saved allowance for subsequent admission.
@@ -254,9 +250,9 @@ delete markers. Processing is asynchronous. A review whose pinned snapshot
 has expired needs a new review of the current pull request. Review findings
 and evidence remain available.
 
-The former `MARReviewFiles` AWS Backup plan has been retired. For older
-installations, `ReviewBackupVaultName` still identifies the retained vault
-and any remaining recovery points.
+`ReviewBackupVaultName` identifies the retained review-file backup vault.
+Any recovery points already in the vault remain available according to their
+retention settings.
 
 ## Data retention and removal
 

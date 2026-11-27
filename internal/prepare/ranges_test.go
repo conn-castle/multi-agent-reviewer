@@ -51,9 +51,6 @@ func TestPreparationUsesCommonCheckpointAndFullPostableDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(rawManifest), "selected_providers") || strings.Contains(string(rawManifest), "review_ranges") || strings.Contains(string(rawManifest), "fingerprint") || strings.Contains(string(rawManifest), "coverage") {
-		t.Fatalf("new manifest repeats obsolete per-provider state: %s", rawManifest)
-	}
 	var wire struct {
 		Schema    string                    `json:"schema_version"`
 		Reviewers []string                  `json:"selected_reviewers"`
@@ -66,10 +63,10 @@ func TestPreparationUsesCommonCheckpointAndFullPostableDiff(t *testing.T) {
 	if wire.Schema != "run-manifest.v2" || strings.Join(wire.Reviewers, ",") != "codex,claude" || wire.Range == nil || wire.Range.BaseCommit != previous || wire.Admission == nil || wire.Admission.Checkpoint == nil || wire.Admission.Checkpoint.Head != previous {
 		t.Fatalf("new manifest omitted shared selection or checkpoint: %s", rawManifest)
 	}
-	oldVersion := result.Manifest
-	oldVersion.SchemaVersion = "run-manifest.v1"
-	if err := ValidateStandaloneManifest(oldVersion); err == nil {
-		t.Fatal("incompatible v1 manifest silently accepted as v2")
+	unknownVersion := result.Manifest
+	unknownVersion.SchemaVersion = "run-manifest.unknown"
+	if err := ValidateStandaloneManifest(unknownVersion); err == nil {
+		t.Fatal("unknown manifest schema accepted")
 	}
 	for _, mutate := range []func(*Manifest){
 		func(m *Manifest) { m.ReviewRange.BaseCommit = base },
@@ -86,11 +83,11 @@ func TestPreparationUsesCommonCheckpointAndFullPostableDiff(t *testing.T) {
 			t.Fatal("tampered coverage manifest accepted")
 		}
 	}
-	legacy := result.Manifest
-	legacy.Admission = nil
-	legacy.ReviewRange = nil
-	if err := ValidateStandaloneManifest(legacy); err != nil || legacy.ReviewBase() != base {
-		t.Fatalf("legacy full review rejected: %v", err)
+	standalone := result.Manifest
+	standalone.Admission = nil
+	standalone.ReviewRange = nil
+	if err := ValidateStandaloneManifest(standalone); err != nil || standalone.ReviewBase() != base {
+		t.Fatalf("standalone full review rejected: %v", err)
 	}
 	// Admission wins over a later API head; checkout still materializes the frozen SHA.
 	req.WorkDir = t.TempDir()
@@ -115,7 +112,7 @@ func TestSettingsChangesAndNewReviewerKeepCommonCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, reasoning, intensity, scope string }{
-		{"legacy omitted", "high", "", "incremental"},
+		{"default intensity", "high", "", "incremental"},
 		{"saved explicit default", "high", "medium", "incremental"},
 		{"lower intensity", "high", "low", "incremental"},
 		{"higher intensity", "high", "high", "incremental"},

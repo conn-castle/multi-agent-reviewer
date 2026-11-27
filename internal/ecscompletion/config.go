@@ -63,13 +63,9 @@ type StopOnlyTask struct {
 }
 
 // DecodeStopOnlyTasks expands the log-only allowlist in the configured cluster's
-// account and Region. A missing allowlist leaves native stop logging enabled
-// while a stack update replaces the function code and configuration. The
-// infrastructure tests hold the generated allowlist to every check made here.
+// account and Region. The infrastructure tests hold the generated allowlist
+// to the validation checks here.
 func DecodeStopOnlyTasks(body []byte, cluster string) (map[string]StopOnlyTask, error) {
-	if len(body) == 0 {
-		return nil, nil
-	}
 	invalid := errors.New("stop-only task configuration is invalid")
 	namespace, _, ok := strings.Cut(cluster, ":cluster/")
 	taskPrefix := namespace + ":task-definition/"

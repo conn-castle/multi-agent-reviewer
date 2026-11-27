@@ -39,8 +39,8 @@ func TestStatusStartupWritesJSONInEveryMode(t *testing.T) {
 	}
 }
 
-// The STOPPED writer refuses to start, as it does for invalid completion
-// definitions, rather than run with routed kills that it cannot log.
+// The STOPPED observer requires valid completion definitions and a valid
+// allowlist to log kills for the routed task families.
 func TestStoppedObserverStartupRejectsInvalidAllowlist(t *testing.T) {
 	if os.Getenv("MAR_TEST_STOPPED_STARTUP") == "1" {
 		main()
@@ -56,11 +56,10 @@ func TestStoppedObserverStartupRejectsInvalidAllowlist(t *testing.T) {
 	}{
 		{name: "malformed", allowlist: "PRIVATE_CONFIG", reason: "ecs_stop_only_tasks_invalid"},
 		{name: "foreign stack", allowlist: allowlist(strings.Replace(stack, "123456789012", "987654321098", 1)), reason: "ecs_stop_only_tasks_invalid"},
-		{name: "family that has a receipt", allowlist: strings.Replace(strings.Replace(allowlist(stack), `"prefix":"MultiAgentReviewer"`, `"prefix":""`, 1), `"PrepareTask"`, `"review"`, 1), reason: "ecs_stop_only_tasks_invalid"},
+		{name: "family already a native completion definition", allowlist: strings.Replace(strings.Replace(allowlist(stack), `"prefix":"MultiAgentReviewer"`, `"prefix":""`, 1), `"PrepareTask"`, `"review"`, 1), reason: "ecs_stop_only_tasks_invalid"},
 		// The same environment with a valid allowlist passes configuration.
 		{name: "valid", allowlist: allowlist(stack)},
-		// So does an environment from before the allowlist existed.
-		{name: "missing"},
+		{name: "missing", reason: "ecs_stop_only_tasks_invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -73,7 +72,7 @@ func TestStoppedObserverStartupRejectsInvalidAllowlist(t *testing.T) {
 			}
 			cmd.Env = append(cmd.Env, "MAR_TEST_STOPPED_STARTUP=1", "MAR_HANDLER_MODE=ecs-stopped",
 				"AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null", "AWS_REGION=us-east-1",
-				"MAR_CLUSTER_ARN="+cluster, "MAR_BUCKET="+testBucket,
+				"MAR_CLUSTER_ARN="+cluster,
 				`MAR_COMPLETION_DEFINITIONS={"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["sha256:pinned"],"definitions":[{"name":"review:1","stage":"review","image":0}]}`,
 				`MAR_COMPLETION_EXECUTIONS=["arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"]`)
 			if tc.allowlist != "" {

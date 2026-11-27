@@ -16,11 +16,11 @@ import (
 )
 
 func TestClaudeFindingsAgentSetupTokenMountIsPrivateAndProviderScoped(t *testing.T) {
-	args := strings.Join(FindingsAgentArgs(FindingsAgentJob{Provider: reviewer.Claude, Auth: "/legacy-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
+	args := strings.Join(FindingsAgentArgs(FindingsAgentJob{Provider: reviewer.Claude, Auth: "/saved-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
 	if !strings.Contains(args, "/private/setup-token:/claude-setup-token:ro") || !strings.Contains(args, "MAR_CLAUDE_SETUP_TOKEN_FILE=/claude-setup-token") || !strings.Contains(args, "REVIEWER_AUTH_SOURCE=/runtime") || !strings.Contains(args, "--agent\nclaude") {
 		t.Fatal("controlled stage missing its private Claude token handoff")
 	}
-	if strings.Contains(args, "/legacy-auth") || strings.Contains(args, "CLAUDE_CODE_OAUTH_TOKEN=") {
+	if strings.Contains(args, "/saved-auth") || strings.Contains(args, "CLAUDE_CODE_OAUTH_TOKEN=") {
 		t.Fatal("credentials exposed in container arguments")
 	}
 	other := strings.Join(FindingsAgentArgs(FindingsAgentJob{Provider: reviewer.Grok, Auth: "/grok-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
@@ -29,13 +29,13 @@ func TestClaudeFindingsAgentSetupTokenMountIsPrivateAndProviderScoped(t *testing
 	}
 }
 
-func TestClaudeSetupTokenMountKeepsLegacyCredentialsOutOfContainer(t *testing.T) {
-	args := strings.Join(RunArgs(Job{Provider: reviewer.Claude, Auth: "/legacy-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
+func TestClaudeSetupTokenMountKeepsSavedCredentialsOutOfContainer(t *testing.T) {
+	args := strings.Join(RunArgs(Job{Provider: reviewer.Claude, Auth: "/saved-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
 	if !strings.Contains(args, "/private/setup-token:/claude-setup-token:ro") || !strings.Contains(args, "MAR_CLAUDE_SETUP_TOKEN_FILE=/claude-setup-token") {
 		t.Fatal("missing read-only setup-token handoff")
 	}
-	if strings.Contains(args, "/legacy-auth") || strings.Contains(args, "CLAUDE_CODE_OAUTH_TOKEN=") {
-		t.Fatal("legacy state or raw token exposed in Docker arguments")
+	if strings.Contains(args, "/saved-auth") || strings.Contains(args, "CLAUDE_CODE_OAUTH_TOKEN=") {
+		t.Fatal("saved credentials or raw token exposed in Docker arguments")
 	}
 	if !strings.Contains(args, "REVIEWER_AUTH_SOURCE=/runtime") {
 		t.Fatal("setup-token invocation did not use a private auth directory")

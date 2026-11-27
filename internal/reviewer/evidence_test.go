@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
@@ -30,7 +31,7 @@ func TestSuccessfulNativeProcessLogsCaptureFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := &EvidenceReference{}
-	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: &EvidenceConfig{Directory: blocked, Prefix: "runs/abcdefghijklmnop/providers/codex/review/providerattempt1/evidence/native", Provider: Codex, Operation: "review", Result: ref}})
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: &EvidenceConfig{Directory: blocked, Prefix: "runs/abcdefghijklmnop/review/codex/codex/providerattempt1/output", Provider: Codex, Operation: "review", Result: ref}})
 	defer result.Zero()
 	if err != nil || result.ExitCode != 0 || ref.Complete || ref.Gap == "" {
 		t.Fatalf("changed native outcome or lost capture failure: %+v %v", ref, err)
@@ -51,7 +52,7 @@ func TestEvidenceRetainsBothStreamsOnFailureAndParserOverflow(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
 			ref := &EvidenceReference{}
-			result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", test.script}, Limit: test.limit, Evidence: &EvidenceConfig{Result: ref, Directory: dir, Prefix: "native", Provider: Codex}})
+			result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", test.script}, Limit: test.limit, Evidence: &EvidenceConfig{Result: ref, Directory: dir, Prefix: "output", Provider: Codex}})
 			defer result.Zero()
 			if err == nil {
 				t.Fatal("expected native/parsing failure")
@@ -92,7 +93,7 @@ func TestEvidenceRetainsBothStreamsOnFailureAndParserOverflow(t *testing.T) {
 
 func TestEvidenceRetainsIndependentClaudeControls(t *testing.T) {
 	dir := t.TempDir()
-	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Claude, Model: "opus", Reasoning: "high", ReviewIntensity: "low", Operation: "review"}})
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Provider: Claude, Model: "opus", Reasoning: "high", ReviewIntensity: "low", Operation: "review"}})
 	defer result.Zero()
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +109,7 @@ func TestEvidenceCancellationRetainsPartialAndDiagnosticOutput(t *testing.T) {
 	debug := filepath.Join(t.TempDir(), "native.log")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `printf 'tool started\n'; printf 'native diagnostic\n' > "$1"; sleep 10`, "sh", debug}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}, DiagnosticSources: []DiagnosticSource{fixedDiagnostic(debug)}})
+	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `printf 'tool started\n'; printf 'native diagnostic\n' > "$1"; sleep 10`, "sh", debug}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}, DiagnosticSources: []DiagnosticSource{fixedDiagnostic(debug)}})
 	defer result.Zero()
 	if err == nil {
 		t.Fatal("cancelled invocation reported success")
@@ -136,8 +137,8 @@ func readEvidenceIndex(t *testing.T, dir string) EvidenceIndex {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var index EvidenceIndex
-	if err := json.Unmarshal(raw, &index); err != nil {
+	index, err := DecodeEvidenceIndex(raw)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return index
@@ -145,7 +146,7 @@ func readEvidenceIndex(t *testing.T, dir string) EvidenceIndex {
 
 func TestPEMContinuationDoesNotMarkLaterUnrelatedChunkRedacted(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
 	w := c.stream("stdout").(*evidenceStream)
 	_, _ = w.Write([]byte("-----BEGIN PRIVATE KEY-----\n"))
 	c.mu.Lock()
@@ -185,7 +186,7 @@ func TestPEMContinuationDoesNotMarkLaterUnrelatedChunkRedacted(t *testing.T) {
 
 func TestEvidenceRedactsSplitKnownTokensAndPEM(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"synthetic-private-token"}})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output", Secrets: []string{"synthetic-private-token"}})
 	w := c.stream("stderr")
 	for _, part := range []string{"diagnosis before synthetic-", "private-token after\n", "-----BEGIN PRIVATE KEY-----\n", "private payload\n", "-----END PRIVATE KEY-----\n", "recoverable error\n"} {
 		_, _ = w.Write([]byte(part))
@@ -211,7 +212,7 @@ func TestEvidenceRedactsSplitKnownTokensAndPEM(t *testing.T) {
 
 func TestEvidenceStorageFailureKeepsNativeSuccess(t *testing.T) {
 	var ref EvidenceReference
-	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}, Evidence: &EvidenceConfig{Prefix: "native", Result: &ref}})
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}, Evidence: &EvidenceConfig{Prefix: "output", Result: &ref}})
 	defer result.Zero()
 	if err != nil || !bytes.Equal(result.Stdout, []byte("done\n")) {
 		t.Fatalf("capture failure discarded native success: %v stdout=%q", err, result.Stdout)
@@ -223,7 +224,7 @@ func TestEvidenceStorageFailureKeepsNativeSuccess(t *testing.T) {
 
 func TestUnsafeOversizeRecordDoesNotEraseSafeSurroundings(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
 	w := c.stream("stdout")
 	_, _ = w.Write([]byte("before\n"))
 	_, _ = w.Write([]byte(strings.Repeat("x", (4<<20)+1) + "\nafter\n"))
@@ -327,7 +328,7 @@ func TestEvidenceGapRecordCarriesBranchIdentity(t *testing.T) {
 	if err := os.WriteFile(blocked, []byte("x"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &EvidenceConfig{Directory: blocked, Prefix: "runs/abcdefghijklmnop/extraction/grok-fast/normalattempt001/evidence", Provider: Codex, Operation: "extract", Result: &EvidenceReference{},
+	cfg := &EvidenceConfig{Directory: blocked, Prefix: "runs/abcdefghijklmnop/normalize/grok-fast/normalattempt001/output", Provider: Codex, Operation: "extract", Result: &EvidenceReference{},
 		RunID: "abcdefghijklmnop", ReviewerID: "grok-fast", AttemptID: "providerattempt1", ConsolidationAttemptID: "normalattempt001"}
 	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: cfg})
 	defer result.Zero()
@@ -361,7 +362,7 @@ func (deniedEvidenceStore) PutImmutable(ctx context.Context, _, key string, _ io
 }
 
 // Evidence uploads outlive the native deadline but keep the caller's
-// correlation and the branch identity, so a failed chunk or index upload
+// correlation and the branch identity, so a failed sealed part upload
 // names the run, branch and stage it belongs to.
 func TestEvidenceUploadFailuresCarryCallerAndBranchCorrelation(t *testing.T) {
 	var logs bytes.Buffer
@@ -369,13 +370,14 @@ func TestEvidenceUploadFailuresCarryCallerAndBranchCorrelation(t *testing.T) {
 	slog.SetDefault(logctx.New(&logs, "reviewer"))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	ctx := logctx.With(context.Background(), "lambda_request_id", "req-1")
-	ref := &EvidenceReference{}
-	cfg := &EvidenceConfig{Store: deniedEvidenceStore{}, Bucket: "mar-test", Prefix: "runs/abcdefghijklmnop/providers/codex/review/providerattempt1/evidence/native", Provider: Codex, Operation: "review", Result: ref,
-		RunID: "abcdefghijklmnop", ReviewerID: "codex", AttemptID: "providerattempt1"}
-	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}, Evidence: cfg})
+	var sealed SealedEvidence
+	cfg := &EvidenceConfig{Store: deniedEvidenceStore{}, Bucket: "mar-test", Prefix: "runs/abcdefghijklmnop/review/codex/codex/providerattempt1/output", Provider: Codex, Operation: "review",
+		Sealed: &SealedCaptureConfig{Identity: testCaptureIdentity(), Result: &sealed},
+		RunID:  "abcdefghijklmnop", ReviewerID: "codex", AttemptID: "providerattempt1"}
+	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/cat", Stdin: fullEvidencePart(), Evidence: cfg})
 	defer result.Zero()
-	if err != nil || ref.Complete {
-		t.Fatalf("err=%v ref=%+v", err, ref)
+	if err != nil || sealed.Metadata.Complete || sealed.Metadata.Gap == "" {
+		t.Fatalf("err=%v capture=%+v", err, sealed.Metadata)
 	}
 	var operations []string
 	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
@@ -391,8 +393,8 @@ func TestEvidenceUploadFailuresCarryCallerAndBranchCorrelation(t *testing.T) {
 			}
 		}
 	}
-	if len(operations) < 2 || operations[len(operations)-1] != "index.json" {
-		t.Fatalf("want chunk and index upload failures, got %v: %s", operations, logs.String())
+	if len(operations) != 1 || operations[0] != agentoutput.PartName(1) {
+		t.Fatalf("want first sealed-part upload failure, got %v: %s", operations, logs.String())
 	}
 }
 
@@ -456,7 +458,7 @@ func TestNativeStopWarningPrecedesTermAndLeavesEvidenceIntact(t *testing.T) {
 			ref := &EvidenceReference{}
 			result, err := (NativeRunner{}).Run(ctx, ProcessSpec{
 				Path: "/bin/sh", Args: []string{"-c", script, "sh", ready, marker},
-				Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Result: ref},
+				Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Result: ref},
 			})
 			defer result.Zero()
 			if !<-readySeen || !errors.Is(err, context.Canceled) || !ref.Complete {

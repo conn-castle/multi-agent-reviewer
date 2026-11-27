@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"net"
@@ -31,7 +33,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
-	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"github.com/jackc/pgx/v5"
@@ -97,7 +98,7 @@ func TestRequestFromExactKeysDerivesIdentities(t *testing.T) {
 	store := &memStore{objects: map[string][]byte{}}
 	runID := "abcdefghijklmnop"
 	attempt := "codexattempt0001"
-	runBody := []byte(`{"schema_version":"run-manifest.v2","run_id":"abcdefghijklmnop","repository":{"owner":"acme","name":"widget","id":1},"pull_request":3,"base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","merge_base_commit":"cccccccccccccccccccccccccccccccccccccccc","selected_reviewers":["codex"],"prepared_at":"2026-09-04T00:00:00Z","artifacts":[{"path":"checkout.tar.gz","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"path":"diff.patch","size_bytes":1,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}` + "\n")
+	runBody := []byte(`{"schema_version":"run-manifest.v2","run_id":"abcdefghijklmnop","repository":{"owner":"acme","name":"widget","id":1},"pull_request":3,"base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","merge_base_commit":"cccccccccccccccccccccccccccccccccccccccc","selected_reviewers":["codex"],"prepared_at":"2026-09-04T00:00:00Z","artifacts":[{"path":"checkout.tar.gz","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"path":"diff.patch","size_bytes":1,"sha256":"18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4"}]}` + "\n")
 	provider := manifests.ProviderAttempt{
 		SchemaVersion:     manifests.ProviderAttemptSchema,
 		RunID:             runID,
@@ -117,12 +118,9 @@ func TestRequestFromExactKeysDerivesIdentities(t *testing.T) {
 		ElapsedMS:         1000,
 		CheckoutIntegrity: "unknown",
 	}
-	providerRaw, err := stage.EncodeAttempt(provider)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(store, "runs/"+runID+"/run-manifest.json", runBody)
-	put(store, "runs/"+runID+"/providers/codex/review/"+attempt+"/manifest.json", providerRaw)
+	providerRaw := fixtureReviewResult(t, provider)
+	put(store, "runs/"+runID+"/"+artifacts.PrepareResultPath, testevidence.Preparation(t, runBody, []byte("d")))
+	put(store, "runs/"+runID+"/"+manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, attempt), providerRaw)
 	req, err := RequestFromExactKeys(context.Background(), store, PublishRequest{
 		RunID:                  runID,
 		Bucket:                 "mar-dev-bucket",
@@ -156,7 +154,7 @@ func TestRequestFromExactKeysRequiresCommittedConsolidationWhenAProviderSucceede
 	store := &memStore{objects: map[string][]byte{}}
 	runID := "abcdefghijklmnop"
 	attempt := "codexattempt0001"
-	runBody := []byte(`{"schema_version":"run-manifest.v2","run_id":"abcdefghijklmnop","repository":{"owner":"acme","name":"widget","id":1},"pull_request":3,"base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","merge_base_commit":"cccccccccccccccccccccccccccccccccccccccc","selected_reviewers":["codex"],"prepared_at":"2026-09-04T00:00:00Z","artifacts":[{"path":"checkout.tar.gz","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"path":"diff.patch","size_bytes":1,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}` + "\n")
+	runBody := []byte(`{"schema_version":"run-manifest.v2","run_id":"abcdefghijklmnop","repository":{"owner":"acme","name":"widget","id":1},"pull_request":3,"base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","merge_base_commit":"cccccccccccccccccccccccccccccccccccccccc","selected_reviewers":["codex"],"prepared_at":"2026-09-04T00:00:00Z","artifacts":[{"path":"checkout.tar.gz","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"path":"diff.patch","size_bytes":1,"sha256":"18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4"}]}` + "\n")
 	provider := manifests.ProviderAttempt{
 		SchemaVersion:     manifests.ProviderAttemptSchema,
 		RunID:             runID,
@@ -175,15 +173,12 @@ func TestRequestFromExactKeysRequiresCommittedConsolidationWhenAProviderSucceede
 		CompletedAt:       "2026-09-04T00:00:01Z",
 		ElapsedMS:         1000,
 		CheckoutIntegrity: "clean",
-		NativeOutput:      &manifests.RetainedObject{Path: "native-output", SizeBytes: 1, SHA256: stringsRepeat("d", 64)},
+		NativeOutput:      &manifests.RetainedObject{SizeBytes: 1, SHA256: stringsRepeat("d", 64)},
 	}
-	providerRaw, err := stage.EncodeAttempt(provider)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(store, "runs/"+runID+"/run-manifest.json", runBody)
-	put(store, "runs/"+runID+"/providers/codex/review/"+attempt+"/manifest.json", providerRaw)
-	_, err = RequestFromExactKeys(context.Background(), struct{ artifacts.Store }{store}, PublishRequest{
+	providerRaw := fixtureReviewResult(t, provider)
+	put(store, "runs/"+runID+"/"+artifacts.PrepareResultPath, testevidence.Preparation(t, runBody, []byte("d")))
+	put(store, "runs/"+runID+"/"+manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, attempt), providerRaw)
+	_, err := RequestFromExactKeys(context.Background(), struct{ artifacts.Store }{store}, PublishRequest{
 		RunID:                  runID,
 		Bucket:                 "mar-dev-bucket",
 		ConsolidationAttemptID: "aggregatenorm000",
@@ -306,12 +301,9 @@ func failedProviderPublish(t *testing.T) (*memStore, prepare.Manifest, publish.R
 	attempt := "codexattempt0001"
 	runBody := testRunBody()
 	provider := testProviderAttempt(runBody, attempt, "failed", string(reviewer.NativeFailed), nil)
-	providerRaw, err := stage.EncodeAttempt(provider)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(store, "runs/"+runID+"/run-manifest.json", runBody)
-	put(store, "runs/"+runID+"/providers/codex/review/"+attempt+"/manifest.json", providerRaw)
+	providerRaw := fixtureReviewResult(t, provider)
+	put(store, "runs/"+runID+"/"+artifacts.PrepareResultPath, testevidence.Preparation(t, runBody, []byte("d")))
+	put(store, "runs/"+runID+"/"+manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, attempt), providerRaw)
 	req, err := RequestFromExactKeys(context.Background(), store, PublishRequest{
 		RunID:                  runID,
 		Bucket:                 "mar-dev-bucket",
@@ -331,12 +323,9 @@ func consolidationPublish(t *testing.T, outcome string) (*memStore, prepare.Mani
 	attempt := "codexattempt0001"
 	normID := "aggregatenorm000"
 	runBody := testRunBody()
-	native := &manifests.RetainedObject{Path: "native-output", SizeBytes: 1, SHA256: stringsRepeat("d", 64)}
+	native := &manifests.RetainedObject{SizeBytes: 1, SHA256: stringsRepeat("d", 64)}
 	provider := testProviderAttempt(runBody, attempt, "success", string(reviewer.Success), native)
-	providerRaw, err := stage.EncodeAttempt(provider)
-	if err != nil {
-		t.Fatal(err)
-	}
+	providerRaw := fixtureReviewResult(t, provider)
 	validSHA := stringsRepeat("b", 64)
 	_, groupInstruction, err := findings.InstructionFor(findings.OpConsolidate)
 	if err != nil {
@@ -362,7 +351,7 @@ func consolidationPublish(t *testing.T, outcome string) (*memStore, prepare.Mani
 			Providers: []manifests.ConsolidationProviderInput{{
 				Provider:          reviewer.Codex,
 				ProviderAttemptID: attempt,
-				AttemptManifest:   manifests.LinkedObject{Path: manifests.ProviderAttemptPath(reviewer.Codex, attempt), SizeBytes: 8, SHA256: validSHA},
+				AttemptManifest:   manifests.LinkedObject{Path: manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, attempt), SizeBytes: 8, SHA256: validSHA},
 			}},
 		},
 	}
@@ -372,14 +361,10 @@ func consolidationPublish(t *testing.T, outcome string) (*memStore, prepare.Mani
 		norm.Warnings = &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: 1, SHA256: validSHA}
 		norm.CallLog = &manifests.RetainedObject{Path: "call-log", SizeBytes: 1, SHA256: validSHA}
 	}
-	normRaw, err := json.Marshal(norm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	normRaw = append(normRaw, '\n')
-	put(store, "runs/"+runID+"/run-manifest.json", runBody)
-	put(store, "runs/"+runID+"/providers/codex/review/"+attempt+"/manifest.json", providerRaw)
-	put(store, "runs/"+runID+"/normalization/"+normID+"/manifest.json", normRaw)
+	normRaw := testevidence.ManifestPrefix(t, manifests.ConsolidateResultSchema, norm)
+	put(store, "runs/"+runID+"/"+artifacts.PrepareResultPath, testevidence.Preparation(t, runBody, []byte("d")))
+	put(store, "runs/"+runID+"/"+manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, attempt), providerRaw)
+	put(store, "runs/"+runID+"/"+manifests.ConsolidateResultPath(normID), normRaw)
 	req, err := RequestFromExactKeys(context.Background(), store, PublishRequest{
 		RunID:                  runID,
 		Bucket:                 "mar-dev-bucket",
@@ -397,7 +382,7 @@ func testRunManifest() prepare.Manifest {
 }
 
 func testRunBody() []byte {
-	return []byte(`{"schema_version":"run-manifest.v2","run_id":"abcdefghijklmnop","repository":{"owner":"acme","name":"widget","id":1},"pull_request":3,"base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","merge_base_commit":"cccccccccccccccccccccccccccccccccccccccc","selected_reviewers":["codex"],"prepared_at":"2026-09-04T00:00:00Z","artifacts":[{"path":"checkout.tar.gz","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"path":"diff.patch","size_bytes":1,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}` + "\n")
+	return []byte(`{"schema_version":"run-manifest.v2","run_id":"abcdefghijklmnop","repository":{"owner":"acme","name":"widget","id":1},"pull_request":3,"base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","merge_base_commit":"cccccccccccccccccccccccccccccccccccccccc","selected_reviewers":["codex"],"prepared_at":"2026-09-04T00:00:00Z","artifacts":[{"path":"checkout.tar.gz","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"path":"diff.patch","size_bytes":1,"sha256":"18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4"}]}` + "\n")
 }
 
 func testProviderAttempt(runBody []byte, attempt, outcome, classification string, native *manifests.RetainedObject) manifests.ProviderAttempt {
@@ -566,12 +551,16 @@ func TestPublicationOutcomeReportsAcceptedReviewAsPublished(t *testing.T) {
 // GetExact calls per key.
 type probingStore struct {
 	*memStore
-	probeErr error
-	reads    map[string]int
+	probeErr        error
+	prepareProbeErr error
+	reads           map[string]int
 }
 
 func (s *probingStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	if s.probeErr != nil && !strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) && !strings.HasSuffix(key, "/run-manifest.json") {
+	if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) && s.prepareProbeErr != nil {
+		return false, s.prepareProbeErr
+	}
+	if s.probeErr != nil && !strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
 		return false, s.probeErr
 	}
 	s.mu.Lock()
@@ -612,8 +601,8 @@ func publishRequestFor(normID string) PublishRequest {
 // An uncommitted completion manifest is reported as not committed, not as
 // the 403 S3 answers for an absent key under a conditioned ListBucket.
 func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
-	normKey := "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json"
-	providerKey := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
+	normKey := "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz"
+	providerKey := "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
 	denied := artifacts.ServiceFailure(context.Background(), "S3", "ListObjectsV2", normKey, stageServiceError{code: "AccessDenied", status: 403})
 	for _, tc := range []struct {
 		name, remove, message string
@@ -677,7 +666,7 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 func TestPublicationManifestFailuresAreAuthored(t *testing.T) {
 	t.Run("invalid provider manifest", func(t *testing.T) {
 		store, _, _ := consolidationPublish(t, "success")
-		put(store, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", []byte("{\"schema_version\":\"PRIVATE_NOT_A_MANIFEST\"}\n"))
+		put(store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", []byte("{\"schema_version\":\"PRIVATE_NOT_A_MANIFEST\"}\n"))
 		_, err := RequestFromExactKeys(context.Background(), store, publishRequestFor("aggregatenorm000"))
 		if got := withFailureDetail(Outcome{}, err).Message; got != "provider completion manifest is invalid" {
 			t.Fatalf("message=%q err=%v", got, err)
@@ -686,7 +675,7 @@ func TestPublicationManifestFailuresAreAuthored(t *testing.T) {
 	t.Run("normalization manifest changed after resolution", func(t *testing.T) {
 		t.Setenv("GH_TOKEN", "")
 		store, run, req := consolidationPublish(t, "success")
-		put(store, "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json", []byte("{}\n"))
+		put(store, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz", []byte("{}\n"))
 		_, err := publicationPublisher(context.Background(), Host{Mint: func(context.Context, string, string, bool) (string, error) {
 			t.Fatal("minted a token for an unverified normalization")
 			return "", nil
@@ -697,9 +686,9 @@ func TestPublicationManifestFailuresAreAuthored(t *testing.T) {
 	})
 	t.Run("run manifest changed after resolution", func(t *testing.T) {
 		store, _, req := consolidationPublish(t, "success")
-		put(store, "runs/abcdefghijklmnop/run-manifest.json", []byte("{}\n"))
+		put(store, "runs/abcdefghijklmnop/prepare/result.json.gz", []byte("{}\n"))
 		_, err := readRunManifest(context.Background(), store, "mar-dev-bucket", req)
-		if got := withFailureDetail(Outcome{}, err).Message; got != "run manifest could not be re-verified" {
+		if got := withFailureDetail(Outcome{}, err).Message; got != "Prepare result gzip header is invalid" {
 			t.Fatalf("message=%q err=%v", got, err)
 		}
 	})
@@ -726,7 +715,7 @@ func TestPublishPreRunFailuresNamePhase(t *testing.T) {
 		{name: "uncommitted normalization", raw: valid, phase: "resolve_finalization_artifacts", message: "consolidation completion manifest was not committed",
 			store: func(t *testing.T) artifacts.Store {
 				mem, _, _ := consolidationPublish(t, "success")
-				delete(mem.objects, "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json")
+				delete(mem.objects, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz")
 				return &probingStore{memStore: mem}
 			}},
 		{name: "database secret missing", raw: valid, phase: "database_credentials", message: "database secret is not configured",
@@ -785,12 +774,9 @@ func uniqueFailedProviderRun(t *testing.T) (*memStore, string) {
 	runBody := bytes.ReplaceAll(testRunBody(), []byte("abcdefghijklmnop"), []byte(runID))
 	provider := testProviderAttempt(runBody, "codexattempt0001", "failed", string(reviewer.NativeFailed), nil)
 	provider.RunID = runID
-	providerRaw, err := stage.EncodeAttempt(provider)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(store, "runs/"+runID+"/run-manifest.json", runBody)
-	put(store, "runs/"+runID+"/providers/codex/review/codexattempt0001/manifest.json", providerRaw)
+	providerRaw := fixtureReviewResult(t, provider)
+	put(store, "runs/"+runID+"/"+artifacts.PrepareResultPath, testevidence.Preparation(t, runBody, []byte("d")))
+	put(store, "runs/"+runID+"/"+manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, "codexattempt0001"), providerRaw)
 	return store, runID
 }
 
@@ -917,10 +903,11 @@ func TestPublishRecordsResultAndRecoversWithoutRepublishing(t *testing.T) {
 				t.Fatal(err)
 			}
 			store := &publishResultStore{memStore: mem, refuse: loseResult}
-			var run prepare.Manifest
-			if err := json.Unmarshal(mem.objects["runs/"+runID+"/run-manifest.json"], &run); err != nil {
+			prepared, err := stage.LoadRunManifest(t.Context(), mem, req.Bucket, runID)
+			if err != nil {
 				t.Fatal(err)
 			}
+			run := prepared.Manifest
 			gh := t.TempDir()
 			postLog := filepath.Join(gh, "posted")
 			if err := os.WriteFile(filepath.Join(gh, "head"), []byte(run.HeadCommit), 0o600); err != nil {
@@ -1219,11 +1206,7 @@ func publishedFixtureRun(t *testing.T) (*memStore, string, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, providers := fixtureRun(t, "codex")
-	store := &memStore{objects: map[string][]byte{}}
-	for key, body := range base.objects {
-		put(store, strings.Replace(key, fixtureRunID, runID, 1), bytes.ReplaceAll(body, []byte(fixtureRunID), []byte(runID)))
-	}
+	store, providers := fixtureRunWithID(t, runID, "codex")
 	p := providers[0]
 	if out, err := runStage(t, Review, store, ReviewRequest{RunID: runID, Bucket: "mar-dev-bucket", Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, Fixture: true}); err != nil || out.Status != StatusRecorded {
 		t.Fatalf("review: %+v %v", out, err)
@@ -1269,27 +1252,6 @@ func TestPublishRecordsPublishedFixtureReview(t *testing.T) {
 		t.Fatalf("fixture result=%+v", result.TaskFacts)
 	}
 	requireResultMatchesHistory(t, result)
-
-	// A deployed writer can encounter a v1 fixture result at the same key.
-	// The retry must accept its original facts and retain the immutable file.
-	key := publish.TaskResultKey(runID, 0, 0)
-	var old map[string]json.RawMessage
-	if err := json.Unmarshal(store.objects[key], &old); err != nil {
-		t.Fatal(err)
-	}
-	old["schema_version"] = json.RawMessage(`"publish-result.v1"`)
-	for _, field := range []string{"github_review_id", "github_review_url", "publisher_login", "finalized_at"} {
-		delete(old, field)
-	}
-	v1, err := json.Marshal(old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.objects[key] = v1
-	out, err = Publish(t.Context(), raw, host)
-	if err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || !bytes.Equal(store.objects[key], v1) {
-		t.Fatalf("retry with v1 result: outcome=%+v err=%v", out, err)
-	}
 
 	observed.refuse = true
 	out, err = Publish(t.Context(), raw, host)
@@ -1370,4 +1332,19 @@ func TestPublishRetiredBeforeHistoryCommitRecordsNothing(t *testing.T) {
 		result.GitHubReviewID != 0 || result.GitHubReviewURL != "" || result.PublisherLogin != "" {
 		t.Fatalf("rolled-back publication result=%+v", result.TaskFacts)
 	}
+}
+
+func fixtureReviewResult(t *testing.T, m manifests.ProviderAttempt) []byte {
+	t.Helper()
+	var native []byte
+	if m.NativeOutput != nil {
+		native = []byte("Valid synthetic review.")
+		n, sum := artifacts.HashBytes(native)
+		m.NativeOutput = &manifests.RetainedObject{SizeBytes: n, SHA256: sum}
+	}
+	raw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: m, NativeOutput: native, Measurements: telemetry.UnstartedMeasurements()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }

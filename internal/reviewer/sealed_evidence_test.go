@@ -18,7 +18,16 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 )
 
-func TestSealedEvidencePreservesLegacyScreenedBytes(t *testing.T) {
+func testCaptureIdentity() agentoutput.Invocation {
+	return agentoutput.Invocation{Local: "localinvocation1"}
+}
+
+func fullEvidencePart() []byte {
+	line := append(bytes.Repeat([]byte{'x'}, evidenceChunkBytes-1), '\n')
+	return bytes.Repeat(line, agentoutput.SealBytes/evidenceChunkBytes)
+}
+
+func TestSealedEvidenceMatchesDirectoryCapture(t *testing.T) {
 	var sealed SealedEvidence
 	const secret = "fixture-auth-token"
 	run := func(config EvidenceConfig) {
@@ -40,12 +49,12 @@ func TestSealedEvidencePreservesLegacyScreenedBytes(t *testing.T) {
 			}
 		})
 	}
-	oldDir := t.TempDir()
-	run(EvidenceConfig{Directory: oldDir, Prefix: "native"})
+	captureDir := t.TempDir()
+	run(EvidenceConfig{Directory: captureDir, Prefix: "output"})
 	run(EvidenceConfig{Store: testSealedStore{}, Prefix: "test/output", Sealed: &SealedCaptureConfig{
 		Identity: agentoutput.Invocation{Local: "localinvocation1"}, Call: 4, Result: &sealed,
 	}})
-	indexBody, err := os.ReadFile(filepath.Join(oldDir, "index.json"))
+	indexBody, err := os.ReadFile(filepath.Join(captureDir, "index.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,24 +69,24 @@ func TestSealedEvidencePreservesLegacyScreenedBytes(t *testing.T) {
 	if !sealed.Metadata.Complete || len(sealed.Parts) != 0 {
 		t.Fatalf("small capture emitted separate parts or lost records: %+v", sealed.Metadata)
 	}
-	var old []agentoutput.ScreenedRecord
+	var directoryRecords []agentoutput.ScreenedRecord
 	for _, chunk := range index.Chunks {
-		body, err := os.ReadFile(filepath.Join(oldDir, filepath.Base(chunk.Key)))
+		body, err := os.ReadFile(filepath.Join(captureDir, filepath.Base(chunk.Key)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		old = append(old, agentoutput.ScreenedRecord{Sequence: chunk.Sequence, Stream: chunk.Stream, Call: 4,
+		directoryRecords = append(directoryRecords, agentoutput.ScreenedRecord{Sequence: chunk.Sequence, Stream: chunk.Stream, Call: 4,
 			Invocation: chunk.Invocation, Redacted: chunk.Redacted, Time: chunk.Time, ElapsedMS: chunk.ElapsedMS, Data: body})
 	}
-	if len(old) != 14 || len(final.Records) != len(old) {
-		t.Fatalf("legacy retained %d records, sealed retained %d", len(old), len(final.Records))
+	if len(directoryRecords) != 14 || len(final.Records) != len(directoryRecords) {
+		t.Fatalf("directory capture retained %d records, sealed capture retained %d", len(directoryRecords), len(final.Records))
 	}
 	for i, record := range final.Records {
 		if bytes.Contains(record.Data, []byte(secret)) {
 			t.Fatalf("credential retained in record %d", i)
 		}
-		if !reflect.DeepEqual(record, old[i]) {
-			t.Errorf("record %d differs from legacy: got %+v, want %+v", i, record, old[i])
+		if !reflect.DeepEqual(record, directoryRecords[i]) {
+			t.Errorf("record %d differs from directory capture: got %+v, want %+v", i, record, directoryRecords[i])
 		}
 	}
 	first := final.Records

@@ -166,7 +166,7 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 	if _, err := cloudstage.FixturePrepare(t.Context(), reserveJSON(t, prep), cloudstage.Host{Store: store, PrepareRoot: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
-	resultPath := manifests.ProviderAttemptPath(review.Provider, reserveAttempt)
+	resultPath := manifests.ReviewResultPath(review.Provider, review.Provider, reserveAttempt)
 	var request any = review
 	if mode == "extract" {
 		review.Fixture = true
@@ -174,7 +174,7 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 			t.Fatal(err)
 		}
 		request = cloudstage.NormalizeRequest{RunID: reserveRun, Bucket: reserveBucket, Provider: review.Provider, ProviderAttemptID: reserveAttempt, ConsolidationAttemptID: reserveNorm}
-		resultPath = manifests.NormalizationAttemptPath(review.Provider, reserveNorm)
+		resultPath = manifests.NormalizeResultPath(review.Provider, reserveNorm)
 	} else {
 		// The fixture preparation uses a single commit. The native review
 		// adapter requires a distinct base even for this offline stub.
@@ -394,12 +394,14 @@ func serveReserveObjectList(w http.ResponseWriter, store fs.FS, prefix string) {
 func assertReserveOutput(t *testing.T, store artifacts.Store, runDir string, ref reviewer.EvidenceReference, mode string, callbackAt time.Time) {
 	t.Helper()
 	indexPath := filepath.Join(runDir, ref.Path)
-	got := reviewer.LocalEvidenceReference(filepath.Dir(indexPath), ref.Path)
 	raw, err := os.ReadFile(indexPath)
-	var index reviewer.EvidenceIndex
-	if err != nil || got.SHA256 == "" || ref.SHA256 != got.SHA256 || ref.SizeBytes != got.SizeBytes ||
-		json.Unmarshal(raw, &index) != nil || index.Outcome != "timed_out" {
-		t.Fatalf("terminal evidence was not readable: %v %+v", err, got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, sum := artifacts.HashBytes(raw)
+	index, err := reviewer.DecodeEvidenceIndex(raw)
+	if err != nil || ref.SHA256 != sum || ref.SizeBytes != size || index.Outcome != "timed_out" {
+		t.Fatalf("terminal evidence was not readable: %v %+v", err, ref)
 	}
 	assertReserveFileBefore(t, indexPath, callbackAt)
 	stream := "stdout"

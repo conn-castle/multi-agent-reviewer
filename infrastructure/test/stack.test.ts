@@ -201,22 +201,6 @@ test("retains the sign-in timing log group and its resource policy", () => {
   });
 });
 
-test("sign-in timing rules no longer deliver directly to CloudWatch Logs", () => {
-  const template = synth();
-  const resources = template.toJSON().Resources;
-  const rules = template.findResources("AWS::Events::Rule");
-  expect({
-    resources: Object.keys(resources).filter((id) =>
-      /^Auth(Task|Workflow)Timing/.test(id),
-    ),
-    targets: Object.keys(rules).filter((id) =>
-      JSON.stringify(rules[id].Properties.Targets ?? []).includes(
-        "AuthTimingLogsD3240CBB",
-      ),
-    ),
-  }).toEqual({ resources: [], targets: [] });
-});
-
 test("release parameters match required installer inputs and the optional catalog setting", () => {
   // Mirrors releaseParameters in internal/install/install_test.go;
   // install.DecodeBundle refuses a release template missing any of these.
@@ -760,7 +744,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
   template.resourceCountIs("AWS::ElasticLoadBalancing::LoadBalancer", 0);
 });
 
-test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
+test("webhook scales to zero and durably accepts requests for replay", () => {
   const template = synth();
   template.resourceCountIs("AWS::Lambda::Function", 15);
   template.resourceCountIs("AWS::Lambda::Url", 2);
@@ -783,10 +767,12 @@ test("webhook scales to zero with descriptor-only S3 access and live workflow st
   );
   expect(webhookPolicies.length).toBeGreaterThan(0);
   const text = JSON.stringify(webhookPolicies);
-  expect(text).toContain("states:StartExecution");
   expect(text).toContain("webhook-secret");
   for (const forbidden of [
     "s3:DeleteObject",
+    "s3:PutObject",
+    "s3:ListBucket",
+    "states:StartExecution",
     "ecs:",
     "secretsmanager:",
     "elasticfilesystem:",
@@ -794,30 +780,13 @@ test("webhook scales to zero with descriptor-only S3 access and live workflow st
   ]) {
     expect(text).not.toContain(forbidden);
   }
-  expect(text).toContain("s3:PutObject");
-  expect(text).toContain("runs/*/execution-input.json");
-  const reads = webhookPolicies.flatMap(([, policy]) =>
-    policy.Properties.PolicyDocument.Statement.filter((statement: any) =>
-      actionsOf(statement).includes("s3:GetObject"),
-    ),
+  const statements = webhookPolicies.flatMap(
+    ([, policy]) => policy.Properties.PolicyDocument.Statement,
   );
-  expect(reads).toHaveLength(1);
-  const lists = webhookPolicies.flatMap(([, policy]) =>
-    policy.Properties.PolicyDocument.Statement.filter((statement: any) =>
-      actionsOf(statement).includes("s3:ListBucket"),
-    ),
-  );
-  expect(lists).toHaveLength(1);
-  expect(lists[0].Condition).toEqual({
-    StringLike: { "s3:prefix": "runs/*/execution-input.json" },
-  });
-  expect(objectPatterns(reads, "s3:GetObject")).toEqual([
-    "deployments/*.json",
+  expect(objectPatterns(statements, "s3:GetObject")).toEqual([
     "runs/*/execution-input.json",
   ]);
   template.resourceCountIs("AWS::Lambda::Alias", 0);
-  // The webhook starts only live reviews, stores descriptors in the artifact
-  // bucket, and reads only review settings from the shared table.
   const functions = template.findResources("AWS::Lambda::Function");
   const logicalId = (prefix: string, type: string) =>
     Object.entries(template.findResources(type)).find(([id]) =>
@@ -827,12 +796,21 @@ test("webhook scales to zero with descriptor-only S3 access and live workflow st
     id.startsWith("Webhook"),
   )!;
   const env = webhook.Properties.Environment.Variables;
-  expect(env.MAR_STATE_MACHINE_ARN).toEqual({
-    Ref: logicalId("ReviewMachine", "AWS::StepFunctions::StateMachine"),
-  });
   expect(env.MAR_BUCKET).toBe("mar-v3-development-artifacts-333344445555");
+  // Kept for one release so v0.1.0-alpha.54's webhook code starts and admits
+  // deliveries during the update; the forbidden actions above show they grant
+  // nothing.
+  expect(env.MAR_DEPLOYMENT_PARAMETER).toBe(
+    "/multi-agent-reviewer/hosted/deployment",
+  );
+  const reviewMachine = Object.keys(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  ).find((id) => /^ReviewMachine[A-F0-9]{8}$/.test(id));
+  expect(reviewMachine).toBeDefined();
+  expect(env.MAR_STATE_MACHINE_ARN).toEqual({ Ref: reviewMachine });
+  expect(env.MAR_AUTH_TABLE).toBeUndefined();
   const table = logicalId("ManagementAuth", "AWS::DynamoDB::Table");
-  expect(env.MAR_AUTH_TABLE).toEqual({ Ref: table });
+  expect(env.MAR_LIFECYCLE_TABLE).toBe("MultiAgentReviewerLifecycle");
   for (const fn of Object.values(functions)) {
     expect(fn.Properties.Architectures).toEqual(["x86_64"]);
   }
@@ -845,18 +823,7 @@ test("webhook scales to zero with descriptor-only S3 access and live workflow st
     dynamo.filter((statement: any) =>
       JSON.stringify(statement.Resource).includes(`"${table}"`),
     ),
-  ).toEqual([
-    {
-      Effect: "Allow",
-      Action: "dynamodb:GetItem",
-      Resource: { "Fn::GetAtt": [table, "Arn"] },
-      Condition: {
-        "ForAllValues:StringEquals": {
-          "dynamodb:LeadingKeys": ["review-settings"],
-        },
-      },
-    },
-  ]);
+  ).toEqual([]);
 });
 
 test("management uses fixed review read/start boundaries and cannot run arbitrary native tasks", () => {
@@ -1028,7 +995,6 @@ test("management uses fixed review read/start boundaries and cannot run arbitrar
     "progress",
     "complete",
     "attempt",
-    "cache",
     "identity",
     "selection",
     "onboarding",
@@ -1186,6 +1152,11 @@ test("management reads history only as a provisioned read-only role, never with 
           a.startsWith("rds-data:") || a === "secretsmanager:GetSecretValue",
       ),
   ).toEqual([]);
+  const provisionerActions = statements.flatMap(actionsOf);
+  expect(provisionerActions).toEqual(
+    expect.arrayContaining(["dynamodb:GetItem", "dynamodb:TransactWriteItems"]),
+  );
+  expect(provisionerActions).not.toContain("dynamodb:Query");
   const runs = statements.filter((s) => actionsOf(s).includes("ecs:RunTask"));
   expect(runs).toHaveLength(1);
   expect(JSON.stringify(runs[0])).toContain("LifecycleSQL");
@@ -1231,7 +1202,7 @@ test("management reads history only as a provisioned read-only role, never with 
     expect.arrayContaining([provisioning]),
   );
   // CloudFormation sends Delete on stack removal; the handler's Delete is a
-  // no-op (cmd/management reader tests), so the role and data remain.
+  // no-op (internal/lifecycle/provision.go), so the role and data remain.
   expect(custom.DeletionPolicy).toBe("Delete");
 });
 
@@ -1444,8 +1415,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   );
   expect(policies).toContain("states:DescribeExecution");
   expect(policies).toContain("states:GetExecutionHistory");
-  expect(policies).toContain("/manifest.json");
-  expect(policies).toContain("/head.json");
+  expect(policies).toContain("/result.json.gz");
   const reportingStatements = Object.entries(
     template.findResources("AWS::IAM::Policy"),
   )
@@ -1459,34 +1429,16 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "status-queue/*",
       "deployments/*.json",
       "ecs-stop-reports/*.json",
-      "ecs-stopped/*.json",
       "runs/*/execution-input.json",
       "runs/*/recovery/*/execution-input.json",
-      "runs/*/checkout.tar.gz",
       "snapshots/*/*.tar.gz",
-      "runs/*/diff.patch",
-      "runs/*/head.json",
-      "runs/*/preparation.json",
       "runs/*/admission.json",
       "runs/*/prepare/result.json.gz",
-      "runs/*/run-manifest.json",
-      "runs/*/providers/*/review/*/manifest.json",
-      "runs/*/providers/*/review/*/native-output",
-      "runs/*/providers/*/review/*/evidence/launch/*.json",
       "runs/*/review/*/*/*/result.json.gz",
       "runs/*/review/*/*/*/evidence/launch/*.json",
       "runs/*/normalize/*/*/result.json.gz",
       "runs/*/normalize/*/*/launch-evidence",
-      "runs/*/extraction/*/*/manifest.json",
-      "runs/*/extraction/*/*/instruction",
-      "runs/*/extraction/*/*/extraction-output",
-      "runs/*/extraction/*/*/call-log",
-      "runs/*/extraction/*/*/launch-evidence",
-      "runs/*/extraction/*/*/evidence/*/index.json",
-      "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
       "runs/*/consolidate/*/result.json.gz",
-      "runs/*/normalization/*/manifest.json",
-      "runs/*/normalization/*/warnings",
     ].sort(),
   );
   expect(listPrefixes(reportingStatements)).toEqual([
@@ -1500,8 +1452,6 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
 
           "runs/*/execution-input.json",
           "runs/*/recovery/*/execution-input.json",
-          "runs/*/checkout.tar.gz",
-          "runs/*/diff.patch",
         ].includes(p),
     ),
   ]);
@@ -1516,11 +1466,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
 
     "status-queue/*",
   ]);
-  for (const forbidden of [
-    "normalized-output",
-    "secretsmanager:",
-    "elasticfilesystem:",
-  ])
+  for (const forbidden of ["secretsmanager:", "elasticfilesystem:"])
     expect(policies).not.toContain(forbidden);
 
   const live = parseDefinition(
@@ -1835,7 +1781,7 @@ test("join evaluates real boundary inputs and preserves Normalize handoff", asyn
       2,
       false,
     ],
-    ["legacy boolean results", [true, true], 2, false],
+    ["bare boolean results", [true, true], 2, false],
     ["null result", [recorded, null], 2, false],
     ["string result", [recorded, "recorded"], 2, false],
     ["nested result", [recorded, [recorded]], 2, false],
@@ -1860,6 +1806,7 @@ test("join evaluates real boundary inputs and preserves Normalize handoff", asyn
       })),
       stored_input: { size_bytes: 42, sha256: "a".repeat(64) },
       normalization_attempt_id: "normalize-attempt",
+      stage_agents: { normalization: "codex", combination: "codex" },
     };
     const actual = await evaluate(gate.Choices[0].Condition, input);
     expect({ name, passed: actual }).toEqual({ name, passed });
@@ -2181,6 +2128,7 @@ test("each branch extracts after its own review and maps every outcome to a type
     repository: "acme/widgets",
     pull_number: 7,
     normalization_attempt_id: "n0000000000000001",
+    stage_agents: { normalization: "codex", combination: "codex" },
     providers: [item],
   };
   const identity = {
@@ -2579,6 +2527,7 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
         repository: "acme/widgets",
         pull_number: 7,
         normalization_attempt_id: "n000000000000001",
+        stage_agents: { normalization: "codex", combination: "codex" },
         providers: [
           {
             provider: "claude",
@@ -2998,6 +2947,7 @@ test("a proven pre-start extraction pull retries without retaining the old failu
     repository: "acme/widgets",
     pull_number: 7,
     normalization_attempt_id: "n0000000000000001",
+    stage_agents: { normalization: "codex", combination: "codex" },
     providers: [identity],
   };
   for (const definition of Object.values(boundMachines(synth()))) {
@@ -3103,6 +3053,7 @@ test("relaunch loop is bounded by the launch-attempt contract and names each unr
     repository: "acme/widgets",
     pull_number: 7,
     normalization_attempt_id: "n0000000000000001",
+    stage_agents: { normalization: "codex", combination: "codex" },
     providers: [item],
   };
   const retry = (next: number): TaskOutcome => ({
@@ -3376,6 +3327,7 @@ test("synthesized extraction handoff round-trips the actual Go reporting API", a
     repository: "acme/widgets",
     pull_number: 7,
     normalization_attempt_id: "n0000000000000001",
+    stage_agents: { normalization: "codex", combination: "codex" },
     providers: [item],
   };
   for (const [machine, definition] of Object.entries(boundMachines(synth()))) {
@@ -3473,6 +3425,7 @@ test("siblings finish independently and the join admits failed extraction to gro
       repository: "acme/widgets",
       pull_number: 7,
       normalization_attempt_id: "n0000000000000001",
+      stage_agents: { normalization: "codex", combination: "codex" },
       providers,
     };
     const statuses: Record<string, unknown> = {
@@ -3552,37 +3505,20 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
     };
   };
   const native = [
-    "runs/*/providers/*/review/*/evidence/launch/*.json",
-    "runs/*/providers/*/review/*/manifest.json",
-    "runs/*/providers/*/review/*/native-output",
     "runs/*/review/*/*/*/result.json.gz",
     "runs/*/review/*/*/*/evidence/launch/*.json",
   ];
   const extraction = [
-    "runs/*/extraction/*/*/call-log",
-    "runs/*/extraction/*/*/evidence/*/index.json",
-    "runs/*/extraction/*/*/evidence/agent-output/*/*/*.gz",
-    "runs/*/extraction/*/*/extraction-output",
-    "runs/*/extraction/*/*/instruction",
-    "runs/*/extraction/*/*/launch-evidence",
-    "runs/*/extraction/*/*/manifest.json",
     "runs/*/normalize/*/*/launch-evidence",
     "runs/*/normalize/*/*/result.json.gz",
   ];
-  const consolidate = [
-    "runs/*/consolidate/*/result.json.gz",
-    "runs/*/normalization/*/*",
-  ];
-  const normalizeCommits = [
-    "runs/*/extraction/*/*/manifest.json",
-    "runs/*/normalize/*/*/result.json.gz",
-  ];
+  const consolidate = ["runs/*/consolidate/*/result.json.gz"];
+  const normalizeCommits = ["runs/*/normalize/*/*/result.json.gz"];
   for (const prefix of ["ExtractTask", "FixtureExtractTask"]) {
     expect(access(prefix)).toEqual({
       reads: [
         ...native,
         ...normalizeCommits,
-        "runs/*/run-manifest.json",
         "runs/*/prepare/result.json.gz",
       ].sort(),
       writes: [
@@ -3599,13 +3535,11 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
         ...(prefix === "NormalizeTask"
           ? ["runs/*/recovery/*/execution-input.json", "deployments/*.json"]
           : []),
-        "runs/*/diff.patch",
         "runs/*/execution-input.json",
         ...native,
         ...extraction,
         ...consolidate,
         "runs/*/prepare/result.json.gz",
-        "runs/*/run-manifest.json",
       ].sort(),
       writes: [
         ...(prefix === "NormalizeTask"
@@ -3621,7 +3555,10 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
     const statements = JSON.stringify(
       statementsForRole(template, taskRoleId(resource)),
     );
-    expect({ id, extraction: statements.includes("extraction/") }).toEqual({
+    expect({
+      id,
+      extraction: statements.includes("runs/*/normalize/"),
+    }).toEqual({
       id,
       extraction: false,
     });
@@ -3856,9 +3793,7 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
   expect(listStatements[0].Condition).toEqual({
     StringLike: {
       "s3:prefix": [
-        "runs/*/run-manifest.json",
         "runs/*/prepare/result.json.gz",
-        "runs/*/providers/*/review/*/manifest.json",
         "runs/*/review/*/*/*/result.json.gz",
         "runs/*/review/*/*/*/evidence/launch/*.json",
       ],
@@ -3870,7 +3805,7 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
     "s3:ListBucket",
     "ecr:DescribeImages",
     "/evidence/launch/",
-    "/manifest.json",
+    "/result.json.gz",
     "s3:prefix",
   ])
     expect(policies).toContain(required);
@@ -4262,54 +4197,26 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   const template = synth();
   const tasks = template.findResources("AWS::ECS::TaskDefinition");
   const native = [
-    "runs/*/providers/*/review/*/manifest.json",
-    "runs/*/providers/*/review/*/native-output",
-    "runs/*/providers/*/review/*/evidence/launch/*.json",
     "runs/*/review/*/*/*/result.json.gz",
     "runs/*/review/*/*/*/evidence/launch/*.json",
   ];
-  const extractionOwn = [
-    "runs/*/extraction/*/*/manifest.json",
-    "runs/*/normalize/*/*/result.json.gz",
-  ].sort();
-  const prepareCommit = [
-    "runs/*/prepare/result.json.gz",
-    "runs/*/run-manifest.json",
-  ];
+  const extractionOwn = ["runs/*/normalize/*/*/result.json.gz"].sort();
+  const prepareCommit = ["runs/*/prepare/result.json.gz"];
   const prepareWrites = [
     "runs/*/prepare/result.json.gz",
     "snapshots/*/*.tar.gz",
   ];
-  const prepareLegacyReads = [
-    "runs/*/checkout.tar.gz",
-    "runs/*/diff.patch",
-    "runs/*/run-manifest.json",
-  ];
   const extractionProbes = [...prepareCommit, ...native].sort();
   const groupingProbes = [
     ...prepareCommit,
-    "runs/*/diff.patch",
     ...native,
     ...extractionOwn,
-    ...[
-      "instruction",
-      "extraction-output",
-      "call-log",
-      "launch-evidence",
-      "evidence/*/index.json",
-      "evidence/agent-output/*/*/*.gz",
-    ].map((name) => `runs/*/extraction/*/*/${name}`),
     "runs/*/normalize/*/*/launch-evidence",
   ].sort();
-  const groupingOwn = [
-    "runs/*/consolidate/*/result.json.gz",
-    "runs/*/normalization/*/manifest.json",
-  ];
+  const groupingOwn = ["runs/*/consolidate/*/result.json.gz"];
   const finalizeProbes = [
     ...prepareCommit,
-    "runs/*/providers/*/review/*/manifest.json",
     "runs/*/review/*/*/*/result.json.gz",
-    "runs/*/extraction/*/*/manifest.json",
     "runs/*/normalize/*/*/result.json.gz",
     ...groupingOwn,
   ].sort();
@@ -4320,7 +4227,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   // loaders' absence checks. Inputs read only by digest get no listing.
   // Completion reloads each task's own result through exact-key probes.
   const listings: Array<[RegExp, string[][]]> = [
-    [/^(Fixture)?PrepareTask/, [prepareWrites, prepareLegacyReads]],
+    [/^(Fixture)?PrepareTask/, [prepareWrites]],
     [/^(Fixture)?FinalizeTask/, [finalizeProbes]],
     [
       /^(Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask/,
@@ -4343,9 +4250,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
           [...prepareCommit, "snapshots/*/*.tar.gz"],
           native
             .map((p) =>
-              p
-                .replace("runs/*/providers/*/", `runs/*/providers/${provider}/`)
-                .replace("runs/*/review/*/", `runs/*/review/${provider}/`),
+              p.replace("runs/*/review/*/", `runs/*/review/${provider}/`),
             )
             .sort(),
         ],
@@ -4367,10 +4272,6 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         "MAR_HISTORY_READER_SECRET",
       ]);
       expect(JSON.stringify(resource)).not.toContain("EFSVolumeConfiguration");
-      continue;
-    }
-    if (id.startsWith("LifecycleEFS")) {
-      expect(secretNames).toEqual([]);
       continue;
     }
     const isPrepare = id.startsWith("PrepareTask");
@@ -4404,7 +4305,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         (action) =>
           action.startsWith("s3:GetBucket") || action.startsWith("s3:List"),
       );
-    // Prepare lists both layout candidates and creates only its new objects.
+    // Prepare's write and reconciliation permissions cover the result and snapshots.
     const verified = /^(Fixture)?PrepareTask/.test(id)
       ? prepareWrites
       : undefined;
@@ -4428,7 +4329,6 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(objectPatterns(statements, "s3:GetObject")).toEqual(
         [
           ...verified,
-          ...prepareLegacyReads,
           "runs/*/execution-input.json",
           ...(isPrepare ? ["runs/*/admission.json", "deployments/*.json"] : []),
         ].sort(),
@@ -4458,39 +4358,28 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
             .flat()
             .filter((path) => path.startsWith("runs/*/review/")),
         ).toEqual(scopedReviewReads);
-        expect(puts).not.toContain("normalization/");
-        expect(reads).toContain("run-manifest.json");
-        expect(reads).toContain("checkout.tar.gz");
-        expect(reads).not.toContain("diff.patch");
-        expect(reads).not.toContain("context/");
-        expect(reads).toContain("providers/");
-        expect(reads).not.toContain("normalization/");
+        expect(reads).toContain("prepare/result.json.gz");
+        expect(reads).toContain("snapshots/");
+        expect(reads).toContain("runs/*/review/");
       }
     }
     if (id.startsWith("NormalizeTask")) {
       expect(puts).toContain("consolidate/");
-      expect(puts).not.toContain("providers/");
-      expect(reads).toContain("run-manifest.json");
-      expect(reads).toContain("diff.patch");
-      expect(reads).toContain("providers/");
-      expect(reads).not.toContain("checkout.tar.gz");
-      expect(reads).not.toContain("context/");
+      expect(reads).toContain("prepare/result.json.gz");
+      expect(reads).toContain("runs/*/review/");
     }
     if (id.startsWith("FixtureReviewTask")) {
       expect(objectPatterns(statements, "s3:PutObject")).toEqual([
         "runs/*/review/*/*/*/result.json.gz",
       ]);
-      expect(reads).toContain("run-manifest.json");
-      expect(reads).toContain("checkout.tar.gz");
-      expect(reads).not.toContain("diff.patch");
-      expect(reads).not.toContain("context/");
-      expect(reads).toContain("providers/");
+      expect(reads).toContain("prepare/result.json.gz");
+      expect(reads).toContain("snapshots/");
+      expect(reads).toContain("runs/*/review/");
       expect(secretNames).toEqual([]);
     }
     if (id.startsWith("FixtureNormalizeTask")) {
       expect(puts).toContain("consolidate/");
-      expect(reads).toContain("providers/");
-      expect(reads).not.toContain("checkout.tar.gz");
+      expect(reads).toContain("runs/*/review/");
       expect(secretNames).toEqual([]);
     }
     if (isFinalize || isFixtureFinalize) {
@@ -4521,45 +4410,14 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   const template = synth();
   // Keys built by the production Go path builders.
   const keys = reportContract(["keys"], {}) as Record<string, string>;
-  const task = Buffer.from(
-    "arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef",
-  ).toString("base64url");
-  keys.extraction_agent_output = keys.extraction_manifest.replace(
-    /manifest\.json$/,
-    `evidence/agent-output/0/${task}/000001-${"a".repeat(64)}.gz`,
-  );
-  const native = [
-    "provider_manifest",
-    "native_output",
-    "provider_launch_evidence",
-    "review_result",
-    "review_launch_evidence",
-  ];
-  const extraction = [
-    "extraction_manifest",
-    "extraction_instruction",
-    "extraction_output",
-    "extraction_call_log",
-    "extraction_launch_evidence",
-    "extraction_evidence_index",
-    "extraction_agent_output",
-    "normalize_result",
-    "normalize_launch_evidence",
-  ];
-  const prepareCommit = ["run_manifest", "prepare_result"];
-  const prepared = ["checkout", "snapshot", "diff", ...prepareCommit];
-  const consolidateCommits = ["normalization_manifest", "consolidate_result"];
-  const normalizeCommits = ["extraction_manifest", "normalize_result"];
-  const consolidateLegacyMembers = [
-    "normalization_instruction",
-    "normalization_output_schema",
-    "normalization_warnings",
-    "normalization_call_log",
-    "normalization_output",
-  ];
+  const native = ["review_result", "review_launch_evidence"];
+  const extraction = ["normalize_result", "normalize_launch_evidence"];
+  const prepareCommit = ["prepare_result"];
+  const prepared = ["snapshot", ...prepareCommit];
+  const consolidateCommits = ["consolidate_result"];
+  const normalizeCommits = ["normalize_result"];
   const publishProbes = [
     ...prepareCommit,
-    "provider_manifest",
     "review_result",
     ...normalizeCommits,
     ...consolidateCommits,
@@ -4573,12 +4431,9 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         ...prepareCommit,
         "stored_input",
         "recovery_input",
-        "provider_manifest",
         "review_result",
         ...normalizeCommits,
         ...consolidateCommits,
-        "normalization_output",
-        "normalization_call_log",
         "deployment",
       ],
       probes: [...publishProbes],
@@ -4613,15 +4468,12 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         ...prepareCommit,
         "stored_input",
         "deployment",
-        "diff",
         ...native,
         ...extraction,
         ...consolidateCommits,
-        ...consolidateLegacyMembers,
       ],
       probes: [
         ...prepareCommit,
-        "diff",
         ...native,
         ...extraction,
         ...consolidateCommits,
@@ -4631,15 +4483,12 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       reads: [
         ...prepareCommit,
         "stored_input",
-        "diff",
         ...native,
         ...extraction,
         ...consolidateCommits,
-        ...consolidateLegacyMembers,
       ],
       probes: [
         ...prepareCommit,
-        "diff",
         ...native,
         ...extraction,
         ...consolidateCommits,
@@ -4651,7 +4500,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "stored_input",
         "deployment",
         "recovery_input",
-        "provider_manifest",
         "review_result",
         ...normalizeCommits,
         ...consolidateCommits,
@@ -4663,7 +4511,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       reads: [
         ...prepareCommit,
         "stored_input",
-        "provider_manifest",
         "review_result",
         ...normalizeCommits,
         ...consolidateCommits,
@@ -4673,33 +4520,23 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     },
     ReviewStatus: {
       reads: [
-        "stopped_evidence",
         "deployment",
         "stored_input",
         "recovery_input",
-        "checkout",
         "snapshot",
-        "diff",
-        "head",
-        "preparation",
         "admission",
         ...prepareCommit,
         ...native,
         ...extraction,
         ...consolidateCommits,
-        "normalization_warnings",
       ],
       probes: [
-        "stopped_evidence",
         "snapshot",
-        "head",
-        "preparation",
         "admission",
         ...prepareCommit,
         ...native,
         ...extraction,
         ...consolidateCommits,
-        "normalization_warnings",
       ],
     },
     ExtractionStatus: {
@@ -4707,27 +4544,16 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       probes: [...prepareCommit, ...native, ...extraction],
     },
     LaunchReconciliation: {
-      reads: [
-        ...prepareCommit,
-        "provider_manifest",
-        "provider_launch_evidence",
-        "review_result",
-        "review_launch_evidence",
-      ],
-      probes: [
-        ...prepareCommit,
-        "provider_manifest",
-        "review_result",
-        "review_launch_evidence",
-      ],
+      reads: [...prepareCommit, "review_result", "review_launch_evidence"],
+      probes: [...prepareCommit, "review_result", "review_launch_evidence"],
     },
     ReviewAdmission: {
       reads: ["admission", "stored_input", "deployment"],
       probes: [],
     },
     Webhook: {
-      reads: ["stored_input", "deployment"],
-      probes: ["stored_input"],
+      reads: ["stored_input"],
+      probes: [],
     },
   };
   roles.ECSCompletion = {
@@ -4736,11 +4562,9 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       "stored_input",
       "recovery_input",
       "deployment",
-      "diff",
       ...native,
       ...extraction.filter((key) => key !== "normalize_launch_evidence"),
       ...consolidateCommits,
-      ...consolidateLegacyMembers,
     ],
     probes: [
       ...prepareCommit,
@@ -4750,12 +4574,12 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     ],
   };
   roles.FixtureReviewTask = {
-    reads: [...prepareCommit, "checkout", "snapshot", ...native],
+    reads: [...prepareCommit, "snapshot", ...native],
     probes: [...prepareCommit, "snapshot", ...native],
   };
   for (const provider of ["codex", "claude", "antigravity", "grok", "muse"])
     roles[`${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`] = {
-      reads: [...prepareCommit, "checkout", "snapshot"],
+      reads: [...prepareCommit, "snapshot"],
       probes: [...prepareCommit, "snapshot"],
     };
   for (const agent of ["Claude", "Antigravity", "Grok", "Muse"]) {
@@ -4775,9 +4599,10 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
     const own = native.map((key) => {
       const name = `${provider}_${key}`;
-      keys[name] = keys[key]
-        .replace("/providers/codex/", `/providers/${provider}/`)
-        .replace("/review/codex/codex/", `/review/${provider}/fast-reviewer/`);
+      keys[name] = keys[key].replace(
+        "/review/codex/codex/",
+        `/review/${provider}/fast-reviewer/`,
+      );
       return name;
     });
     const role =
@@ -4982,7 +4807,7 @@ test("log groups keep their documented retention", () => {
     [/^LaunchReconciliation/, "Retain"],
     [/^AuthTiming/, "Retain"],
     [/^ECSCompletion|^ECSStoppedEvidence/, "Retain"],
-    [/Task|^LifecycleSQL|^LifecycleEFS/, "Delete"],
+    [/Task|^LifecycleSQL/, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
   expect(groups).toHaveLength(tasks.length + 16);
@@ -5153,29 +4978,6 @@ test("EFS has isolated provider access points and refuses anonymous NFS clients"
       expect({ id, grants }).toEqual({ id, grants: [] });
       continue;
     }
-    if (id.startsWith("LifecycleEFS")) {
-      expect(volumes).toHaveLength(4);
-      expect(grants).toHaveLength(4);
-      for (const v of volumes) {
-        expect(v.EFSVolumeConfiguration.TransitEncryption).toBe("ENABLED");
-        expect(v.EFSVolumeConfiguration.AuthorizationConfig.IAM).toBe(
-          "ENABLED",
-        );
-      }
-      for (const grant of grants) {
-        expect(actionsOf(grant)).toEqual(["elasticfilesystem:ClientMount"]);
-        expect(JSON.stringify(grant.Condition)).toContain(
-          "elasticfilesystem:AccessPointArn",
-        );
-      }
-      const mounts = task.Properties.ContainerDefinitions[0].MountPoints.filter(
-        (m: any) =>
-          m.ContainerPath.startsWith("/var/lib/mar/lifecycle-credentials/"),
-      );
-      expect(mounts).toHaveLength(4);
-      expect(mounts.every((m: any) => m.ReadOnly === true)).toBe(true);
-      continue;
-    }
     expect({ id, volumes: volumes.length }).toEqual({ id, volumes: 1 });
     const efs = volumes[0].EFSVolumeConfiguration;
     expect(efs.FilesystemId).toEqual({ Ref: fsId });
@@ -5341,7 +5143,6 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     memory_mib: 128,
     timeout_seconds: 8,
   });
-  expect(snapshot.functions.reporting.reserved_concurrency).toBeUndefined();
   expect(snapshot.workflow).toEqual({
     timeout_seconds: 3600,
     provider_concurrency: 40,
@@ -5363,35 +5164,17 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     expect(value).not.toContain(forbidden);
   }
   const functions = template.findResources("AWS::Lambda::Function");
-  for (const prefix of ["Webhook", "ReviewAdmission"]) {
-    const [, fn] = Object.entries(functions).find(([id]) =>
-      id.startsWith(prefix),
-    )!;
-    const role = fn.Properties.Role["Fn::GetAtt"][0];
-    const grants = statementsForRole(template, role).filter(
-      (s) =>
-        s.Effect === "Allow" &&
-        resourcesOf(s).some((r) => r.includes("/deployments/*.json")),
-    );
-    expect(grants.some((s) => actionsOf(s).includes("s3:GetObject"))).toBe(
-      true,
-    );
-    expect(grants.some((s) => actionsOf(s).includes("s3:PutObject"))).toBe(
-      prefix === "Webhook",
-    );
-    if (prefix === "Webhook") {
-      expect(fn.Properties.Environment.Variables.MAR_DEPLOYMENT_PARAMETER).toBe(
-        parameter.Properties.Name,
-      );
-      expect(
-        statementsForRole(template, role).some(
-          (s) =>
-            actionsOf(s).includes("ssm:GetParameter") &&
-            JSON.stringify(s.Resource).includes("DeploymentSnapshot"),
-        ),
-      ).toBe(true);
-    }
-  }
+  const [, admission] = Object.entries(functions).find(([id]) =>
+    id.startsWith("ReviewAdmission"),
+  )!;
+  const role = admission.Properties.Role["Fn::GetAtt"][0];
+  const grants = statementsForRole(template, role).filter(
+    (s) =>
+      s.Effect === "Allow" &&
+      resourcesOf(s).some((r) => r.includes("/deployments/*.json")),
+  );
+  expect(grants.some((s) => actionsOf(s).includes("s3:GetObject"))).toBe(true);
+  expect(grants.some((s) => actionsOf(s).includes("s3:PutObject"))).toBe(false);
   const tasks = template.findResources("AWS::ECS::TaskDefinition");
   for (const prefix of ["PrepareTask", "NormalizeTask"]) {
     const [, task] = Object.entries(tasks).find(([id]) =>
@@ -5629,7 +5412,6 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "historyCluster",
     "historyReaderSecret",
     "lifecycleReplayFunction",
-    "lifecycleSQL",
     "lifecycleStatusFunction",
     "lifecycleTable",
     "settingsTable",
@@ -5856,7 +5638,7 @@ test("workflow controls fixture mode and bounds elapsed review time", () => {
       } else if (name.includes("Normalize") || name.includes("Finalize")) {
         if (name.includes("Normalize")) {
           expect(request).toContain(
-            "$states.input.settings.settings.combination.agent",
+            '"agent": $states.input.stage_agents.combination',
           );
           expect(request).not.toContain('"settings":');
         } else expect(request).not.toContain("$states.input.settings");
@@ -6251,8 +6033,7 @@ test("resume canary is operator-only, credential-free and reports like the live 
   const reportingRole = Object.keys(resources).find((id) =>
     /^ReviewStatusServiceRole[A-F0-9]{8}$/.test(id),
   )!;
-  expect(startGrants(webhookRole).join()).toContain(liveId);
-  expect(startGrants(webhookRole).join()).not.toContain(canaryId);
+  expect(startGrants(webhookRole)).toEqual([]);
   // Recovery starts on the original workflow, so reporting may start both.
   expect(startGrants(reportingRole).join()).toContain(liveId);
   expect(startGrants(reportingRole).join()).toContain(canaryId);
@@ -6953,7 +6734,7 @@ test("completion namespaces match CloudFormation unnamed state machines across a
     const broker = functions.find(([id]) =>
       /^ECSCompletion[0-9A-F]{8}$/.test(id),
     )![1];
-    const writer = functions.find(([id]) =>
+    const observer = functions.find(([id]) =>
       /^ECSStoppedEvidence[0-9A-F]{8}$/.test(id),
     )![1];
     const canaryPrefix = expected.find((prefix) =>
@@ -6969,9 +6750,19 @@ test("completion namespaces match CloudFormation unnamed state machines across a
           ),
     ).toBe(canaryPrefix);
     expect(
-      writer.Properties.Environment.Variables.MAR_COMPLETION_CANARY_EXECUTION,
+      observer.Properties.Environment.Variables.MAR_COMPLETION_CANARY_EXECUTION,
     ).toBeUndefined();
-    for (const fn of [broker, writer]) {
+    expect(broker.Properties.Environment.Variables.MAR_BUCKET).toBeDefined();
+    expect(
+      observer.Properties.Environment.Variables.MAR_BUCKET,
+    ).toBeUndefined();
+    const observerActions = statementsForRole(
+      template,
+      observer.Properties.Role["Fn::GetAtt"][0],
+    ).flatMap(actionsOf);
+    expect(observerActions.filter((a) => a.startsWith("s3:"))).toEqual([]);
+
+    for (const fn of [broker, observer]) {
       const prefixes: string[] = JSON.parse(
         binding(fn.Properties.Environment.Variables.MAR_COMPLETION_EXECUTIONS),
       );
@@ -7042,13 +6833,13 @@ test("paid native roles can invoke only the broker and cannot write retained sto
       JSON.stringify(
         allows.filter((s: any) => [s.Action].flat().includes("s3:PutObject")),
       ),
-    ).not.toContain("ecs-stopped/");
+    ).not.toContain("ecs-stop-reports/");
   }
-  const writer = Object.entries(resources).find(
+  const observer = Object.entries(resources).find(
     ([id, r]) =>
       id.startsWith("ECSStoppedEvidence") && r.Type === "AWS::Lambda::Function",
   )!;
-  expect(writer[1].Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
+  expect(observer[1].Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
     "ecs-stopped",
   );
   const rules = Object.entries(resources).filter(
@@ -7061,7 +6852,7 @@ test("paid native roles can invoke only the broker and cannot write retained sto
     expect(rule.Properties.EventPattern.detail.lastStatus).toEqual(["STOPPED"]);
     expect(rule.Properties.EventPattern.detail.group).toHaveLength(3);
     families.push(...rule.Properties.EventPattern.detail.taskDefinitionArn);
-    expect(JSON.stringify(rule.Properties.Targets)).toContain(writer[0]);
+    expect(JSON.stringify(rule.Properties.Targets)).toContain(observer[0]);
   }
   expect(families).toHaveLength(18);
   expect(new Set(families.map(binding)).size).toBe(18);
@@ -7069,12 +6860,12 @@ test("paid native roles can invoke only the broker and cannot write retained sto
   expect(stopFamilies).not.toContain("PrepareTask");
   expect(stopFamilies).not.toContain("FinalizeTask");
   expect(stopFamilies).not.toContain("FixtureLaunchFailedTask");
-  const writerRole = writer[1].Properties.Role["Fn::GetAtt"][0];
-  const writerStatements = policies
-    .filter((p) => JSON.stringify(p.Properties.Roles).includes(writerRole))
+  const observerRole = observer[1].Properties.Role["Fn::GetAtt"][0];
+  const observerStatements = policies
+    .filter((p) => JSON.stringify(p.Properties.Roles).includes(observerRole))
     .flatMap((p) => p.Properties.PolicyDocument.Statement);
   expect(
-    writerStatements
+    observerStatements
       .flatMap((s: any) => [s.Action].flat())
       .some((a: string) => a.startsWith("states:") || a === "ecs:RunTask"),
   ).toBe(false);
@@ -7105,7 +6896,7 @@ test("native completion uses the original run hour when a late stage has less ti
   }
 });
 
-test("independent stage agents route inline and compact frozen selections to their own native tasks", async () => {
+test("independent stage agents route frozen selections to their own native tasks", async () => {
   const definition = boundMachines(synth()).live;
   const top = definition.States as Record<string, any>;
   const map = Object.values(top).find(
@@ -7134,80 +6925,59 @@ test("independent stage agents route inline and compact frozen selections to the
   };
   for (const normalizer of ["codex", "claude", "antigravity", "grok", "muse"]) {
     for (const combiner of ["codex", "claude", "antigravity", "grok", "muse"]) {
-      for (const compact of [false, true]) {
-        const execution = {
-          run_id: "r0000000000000001",
-          bucket: "mar-artifacts",
-          normalization_attempt_id: "n0000000000000001",
-          ...(compact
-            ? {
-                stage_agents: {
-                  normalization: normalizer,
-                  combination: combiner,
-                },
-              }
-            : {
-                settings: {
-                  settings: {
-                    normalization: {
-                      agent: normalizer,
-                      model: "normalizer",
-                      reasoning: "medium",
-                    },
-                    combination: {
-                      agent: combiner,
-                      model: "combiner",
-                      reasoning: "high",
-                    },
-                  },
-                },
-              }),
-        };
-        const input = await evaluateField(map.ItemSelector, {
-          input: execution,
-          context: {
-            Map: {
-              Item: {
-                Value: {
-                  provider: "grok",
-                  reviewer_id: "grok-review",
-                  provider_attempt_id: "a0000000000000001",
-                },
+      const execution = {
+        run_id: "r0000000000000001",
+        bucket: "mar-artifacts",
+        normalization_attempt_id: "n0000000000000001",
+        stage_agents: {
+          normalization: normalizer,
+          combination: combiner,
+        },
+      };
+      const input = await evaluateField(map.ItemSelector, {
+        input: execution,
+        context: {
+          Map: {
+            Item: {
+              Value: {
+                provider: "grok",
+                reviewer_id: "grok-review",
+                provider_attempt_id: "a0000000000000001",
               },
             },
           },
-        });
-        const extract = await chosen(extraction, branch, input);
-        const combine = await chosen(combination, top, execution);
-        expect(extract.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
-        expect(combine.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
-        const expected =
-          normalizer === "codex"
-            ? "ExtractTask"
-            : `${normalizer[0].toUpperCase()}${normalizer.slice(1)}ExtractTask`;
-        expect(JSON.stringify(extract.Arguments.TaskDefinition)).toContain(
-          expected,
-        );
-        const expectedCombiner =
-          combiner === "codex"
-            ? "NormalizeTask"
-            : `${combiner[0].toUpperCase()}${combiner.slice(1)}NormalizeTask`;
-        expect(
-          decodeURIComponent(String(combine.Arguments.TaskDefinition)),
-        ).toContain(expectedCombiner);
-        expect(
-          (
-            cloudRequest(
-              await evaluateField(combine.Arguments, { input: execution }),
-            ) as { agent: string }
-          ).agent,
-        ).toBe(combiner);
-        const payload = cloudRequest(
-          await evaluateField(extract.Arguments, { input }),
-        ) as { agent: string; provider: string };
-        expect(payload.agent).toBe(normalizer);
-        expect(payload.provider).toBe("grok");
-      }
+        },
+      });
+      const extract = await chosen(extraction, branch, input);
+      const combine = await chosen(combination, top, execution);
+      expect(extract.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+      expect(combine.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+      const expected =
+        normalizer === "codex"
+          ? "ExtractTask"
+          : `${normalizer[0].toUpperCase()}${normalizer.slice(1)}ExtractTask`;
+      expect(JSON.stringify(extract.Arguments.TaskDefinition)).toContain(
+        expected,
+      );
+      const expectedCombiner =
+        combiner === "codex"
+          ? "NormalizeTask"
+          : `${combiner[0].toUpperCase()}${combiner.slice(1)}NormalizeTask`;
+      expect(
+        decodeURIComponent(String(combine.Arguments.TaskDefinition)),
+      ).toContain(expectedCombiner);
+      expect(
+        (
+          cloudRequest(
+            await evaluateField(combine.Arguments, { input: execution }),
+          ) as { agent: string }
+        ).agent,
+      ).toBe(combiner);
+      const payload = cloudRequest(
+        await evaluateField(extract.Arguments, { input }),
+      ) as { agent: string; provider: string };
+      expect(payload.agent).toBe(normalizer);
+      expect(payload.provider).toBe("grok");
     }
   }
   expect(
@@ -7290,7 +7060,7 @@ test("native stop patterns retain every family once within EventBridge's 2 KB qu
   expect(new Set(actual).size).toBe(expected.length);
 });
 
-test("all task families have one narrow STOPPED route and only native tasks have receipt authority", () => {
+test("all task families have one narrow STOPPED route and only native tasks are completion definitions", () => {
   for (const canary of [false, true]) {
     const template = completionRelease(canary);
     const resources = template.toJSON().Resources;
@@ -7301,18 +7071,18 @@ test("all task families have one narrow STOPPED route and only native tasks have
         "us-gov-west-1",
         "amazonaws.com",
       );
-    const [[writerID, writer]] = Object.entries(
+    const [[observerID, observer]] = Object.entries(
       template.findResources("AWS::Lambda::Function"),
     ).filter(
       ([, fn]) =>
         fn.Properties.Environment.Variables.MAR_HANDLER_MODE === "ecs-stopped",
     );
-    const writerARN = { "Fn::GetAtt": [writerID, "Arn"] };
+    const observerARN = { "Fn::GetAtt": [observerID, "Arn"] };
     const rules = Object.entries(
       template.findResources("AWS::Events::Rule"),
     ).filter(([, rule]) =>
       (rule.Properties.Targets ?? []).some(
-        (target: any) => binding(target.Arn) === binding(writerARN),
+        (target: any) => binding(target.Arn) === binding(observerARN),
       ),
     );
     const routes = new Map<string, unknown[]>();
@@ -7321,7 +7091,7 @@ test("all task families have one narrow STOPPED route and only native tasks have
       expect(State).toBe("ENABLED");
       expect(Targets).toEqual([
         {
-          Arn: writerARN,
+          Arn: observerARN,
           Id: "Target0",
           RetryPolicy: {
             MaximumEventAgeInSeconds: 86400,
@@ -7352,7 +7122,7 @@ test("all task families have one narrow STOPPED route and only native tasks have
         routes.set(entry.prefix, group);
       }
       if (id.startsWith("ECSStopOnly")) {
-        expect(rule.DependsOn).toContain(writerID);
+        expect(rule.DependsOn).toContain(observerID);
       }
     }
     const permissions = Object.values(
@@ -7360,13 +7130,14 @@ test("all task families have one narrow STOPPED route and only native tasks have
     )
       .map((permission) => permission.Properties)
       .filter(
-        (permission) => binding(permission.FunctionName) === binding(writerARN),
+        (permission) =>
+          binding(permission.FunctionName) === binding(observerARN),
       );
     expect(permissions).toHaveLength(rules.length);
     for (const [id] of rules) {
       expect(permissions).toContainEqual({
         Action: "lambda:InvokeFunction",
-        FunctionName: writerARN,
+        FunctionName: observerARN,
         Principal: "events.amazonaws.com",
         SourceArn: { "Fn::GetAtt": [id, "Arn"] },
       });
@@ -7393,7 +7164,9 @@ test("all task families have one narrow STOPPED route and only native tasks have
     if (canary) live.push(machineGroup("ResumeCanaryMachine"));
     const fixture = machineGroup("FixtureMachine");
     const configured = JSON.parse(
-      resolveValue(writer.Properties.Environment.Variables.MAR_STOP_ONLY_TASKS),
+      resolveValue(
+        observer.Properties.Environment.Variables.MAR_STOP_ONLY_TASKS,
+      ),
     );
     const allowed = new Map<string, unknown[]>();
     for (const { families, machines } of configured.workflows) {
@@ -7421,7 +7194,7 @@ test("all task families have one narrow STOPPED route and only native tasks have
     expect(allowed.size).toBe(16);
     const native = JSON.parse(
       resolveValue(
-        writer.Properties.Environment.Variables.MAR_COMPLETION_DEFINITIONS,
+        observer.Properties.Environment.Variables.MAR_COMPLETION_DEFINITIONS,
       ),
     ).definitions.map(({ name }: { name: string }) => name.split(":")[0]);
     const expectedNative: string[] = [];
@@ -7472,20 +7245,17 @@ test("all task families have one narrow STOPPED route and only native tasks have
       expect(statements.flatMap(actionsOf)).not.toContain(
         "lambda:InvokeFunction",
       );
-      expect(objectPatterns(statements, "s3:PutObject")).not.toContain(
-        "ecs-stopped/*",
-      );
     }
     expect(native.sort()).toEqual(expectedNative.sort());
-    const writerStatements = statementsForRole(
+    const observerStatements = statementsForRole(
       template,
-      writer.Properties.Role["Fn::GetAtt"][0],
+      observer.Properties.Role["Fn::GetAtt"][0],
     );
-    expect(objectPatterns(writerStatements, "s3:PutObject")).toEqual([]);
-    expect(objectPatterns(writerStatements, "s3:GetObject")).toEqual([]);
-    expect(listPrefixes(writerStatements)).toEqual([]);
+    expect(objectPatterns(observerStatements, "s3:PutObject")).toEqual([]);
+    expect(objectPatterns(observerStatements, "s3:GetObject")).toEqual([]);
+    expect(listPrefixes(observerStatements)).toEqual([]);
     expect(
-      writerStatements
+      observerStatements
         .flatMap(actionsOf)
         .filter(
           (action) =>
@@ -7495,10 +7265,10 @@ test("all task families have one narrow STOPPED route and only native tasks have
   }
 });
 
-// The ecs-stopped writer refuses to start on an allowlist that
+// The STOPPED observer refuses to start on an allowlist that
 // DecodeStopOnlyTasks (internal/ecscompletion/config.go) rejects, so every
 // check made there is repeated here; change both together.
-test("the synthesized stop-only allowlist satisfies the writer's decoder", () => {
+test("the synthesized stop-only allowlist satisfies the observer's decoder", () => {
   const machine = /^[A-Za-z0-9_-]{1,80}$/;
   const family = /^[A-Za-z0-9_-]{1,255}$/;
   const keys = (value: unknown) => {
@@ -7508,7 +7278,7 @@ test("the synthesized stop-only allowlist satisfies the writer's decoder", () =>
   };
   for (const canary of [false, true]) {
     const template = completionRelease(canary);
-    const [writer] = Object.values(
+    const [observer] = Object.values(
       template.findResources("AWS::Lambda::Function"),
     ).filter(
       (fn) =>
@@ -7526,7 +7296,7 @@ test("the synthesized stop-only allowlist satisfies the writer's decoder", () =>
         urlSuffix,
       );
       const body: string = resolveValue(
-        writer.Properties.Environment.Variables.MAR_STOP_ONLY_TASKS,
+        observer.Properties.Environment.Variables.MAR_STOP_ONLY_TASKS,
       );
       expect(Buffer.byteLength(body)).toBeLessThanOrEqual(4096);
       const config = JSON.parse(body);

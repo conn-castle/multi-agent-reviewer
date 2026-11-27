@@ -434,39 +434,22 @@ func resumeExecution(machine, run string, generation int64) string {
 // limitReached reports whether admission recorded this run as a capped head.
 // An absent policy result is not a cap.
 func (c Controller) limitReached(ctx context.Context, run string) (bool, error) {
-	body, err := c.readAdmissionArtifact(ctx, run, cloudstage.AdmissionPath)
-	if err != nil {
-		return false, err
-	}
-	capped := false
-	if body != nil {
-		h, err := cloudstage.DecodeAdmissionRecord(body, run)
-		if err != nil {
-			return false, err
-		}
-		capped = h.Admission.Rejection == "review_limit_reached"
-		if h.Schema == cloudstage.AdmissionSchema {
-			return capped, nil
-		}
-	}
-	body, err = c.readAdmissionArtifact(ctx, run, "preparation.json")
+	body, err := c.readAdmissionArtifact(ctx, run)
 	if err != nil {
 		return false, err
 	}
 	if body == nil {
-		return capped, nil
+		return false, nil
 	}
-	var policy struct {
-		Limit bool `json:"review_limit_reached"`
+	h, err := cloudstage.DecodeAdmissionRecord(body, run)
+	if err != nil {
+		return false, err
 	}
-	if json.Unmarshal(body, &policy) != nil {
-		return false, failure.New("preparation result is invalid")
-	}
-	return policy.Limit, nil
+	return h.Admission.Rejection == "review_limit_reached", nil
 }
 
-func (c Controller) readAdmissionArtifact(ctx context.Context, run, path string) ([]byte, error) {
-	key, err := artifacts.RunKey(run, path)
+func (c Controller) readAdmissionArtifact(ctx context.Context, run string) ([]byte, error) {
+	key, err := artifacts.RunKey(run, cloudstage.AdmissionPath)
 	if err != nil {
 		return nil, err
 	}

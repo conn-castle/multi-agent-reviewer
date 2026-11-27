@@ -214,7 +214,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 		if err := strictFindingJSON(raw, &doc); err != nil {
 			return rejected("state", "saved finding state is invalid and was not changed")
 		}
-		if err := validator.validateDocument(doc, false, NormalizationSchemaVersion); err != nil {
+		if err := validator.validateDocument(doc, false); err != nil {
 			return rejected("state", "saved finding state is invalid and was not changed: %s", reviewer.FailureMessage(err))
 		}
 	} else if !os.IsNotExist(err) {
@@ -253,7 +253,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 		doc.Complete = true
 		response = map[string]any{"ok": true, "complete": true}
 	}
-	if err := validator.validateDocument(doc, false, NormalizationSchemaVersion); err != nil {
+	if err := validator.validateDocument(doc, false); err != nil {
 		return rejected("state", "%s", reviewer.FailureMessage(err))
 	}
 	body, err := json.Marshal(doc)
@@ -451,15 +451,6 @@ func validateRange(source []byte, e FindingSelection) error {
 // validateEntry applies the same rules at add and when reading a stored
 // result, so a hand-edited artifact cannot bypass add-time checks.
 func (v *findingValidator) validateEntry(e FindingSelection) error {
-	return v.validateEntryWithFindingCheck(e, func(e FindingSelection) error {
-		if err := validateComment(e.Comment); err != nil {
-			return err
-		}
-		return v.validateCodeSources(e)
-	})
-}
-
-func (v *findingValidator) validateEntryWithFindingCheck(e FindingSelection, checkFinding func(FindingSelection) error) error {
 	source := v.source
 	if err := validateRange(source, e); err != nil {
 		return err
@@ -469,7 +460,10 @@ func (v *findingValidator) validateEntryWithFindingCheck(e FindingSelection, che
 		if e.Reason != "" {
 			return rejected("fields", "reason is only for context entries")
 		}
-		if err := checkFinding(e); err != nil {
+		if err := validateComment(e.Comment); err != nil {
+			return err
+		}
+		if err := v.validateCodeSources(e); err != nil {
 			return err
 		}
 		return validateLocation(string(source[e.Start:e.End]), e)
@@ -710,21 +704,12 @@ func entryNumber(id string) (int, bool) {
 	return n, ok && err == nil && n >= 1 && strconv.Itoa(n) == digits
 }
 
-func validateFindingDocumentVersion(source []byte, doc FindingDocument, requireComplete bool, version string) error {
-	validator := findingValidator{source: source}
-	return validator.validateDocument(doc, requireComplete, version)
-}
-
-func (v *findingValidator) validateDocument(doc FindingDocument, requireComplete bool, version string) error {
-	return v.validateDocumentWithEntryCheck(doc, requireComplete, version, v.validateEntry)
-}
-
-func (v *findingValidator) validateDocumentWithEntryCheck(doc FindingDocument, requireComplete bool, version string, checkEntry func(FindingSelection) error) error {
+func (v *findingValidator) validateDocument(doc FindingDocument, requireComplete bool) error {
 	source := v.source
 	invalid := func(message string) error {
 		return classified(reviewer.InvalidOutput, "normalize", message)
 	}
-	if doc.Version != version || doc.SourceSHA256 != sha256Hex(source) {
+	if doc.Version != NormalizationSchemaVersion || doc.SourceSHA256 != sha256Hex(source) {
 		return invalid("finding artifact does not identify this native review")
 	}
 	if requireComplete && !doc.Complete {
@@ -739,7 +724,7 @@ func (v *findingValidator) validateDocumentWithEntryCheck(doc FindingDocument, r
 			return invalid("finding artifact contains an invalid or repeated entry ID")
 		}
 		seen[e.ID] = true
-		if err := checkEntry(e); err != nil {
+		if err := v.validateEntry(e); err != nil {
 			return invalid(fmt.Sprintf("entry %s: %s", e.ID, err.Error()))
 		}
 	}
@@ -765,21 +750,7 @@ func (v *findingValidator) validateDocumentWithEntryCheck(doc FindingDocument, r
 // immutable native review and returns its findings in source order. Original
 // Text is rebuilt from the verified range; Comment is the normalized comment.
 func ValidateNormalization(source ProviderSource, raw []byte) ([]SourceFinding, error) {
-	return validateNormalizationVersion(source, raw, NormalizationSchemaVersion)
-}
-
-// ValidateNormalizationForInstruction revalidates retained normalization evidence
-// under the contract identified by its verified host instruction manifest.
-// Live CLI creation and host end-of-turn acceptance use ValidateNormalization.
-func ValidateNormalizationForInstruction(source ProviderSource, raw []byte, instructionVersion string) ([]SourceFinding, error) {
-	if instructionVersion != NormalizationInstructionVersion {
-		return nil, classified(reviewer.InvalidOutput, "normalize", "Normalize instruction version is unsupported")
-	}
-	return ValidateNormalization(source, raw)
-}
-
-func validateNormalizationVersion(source ProviderSource, raw []byte, version string) ([]SourceFinding, error) {
-	doc, err := validateNormalizationDocument(source, raw, version)
+	doc, err := validateNormalizationDocument(source, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -799,37 +770,30 @@ func validateNormalizationVersion(source ProviderSource, raw []byte, version str
 	return findings, nil
 }
 
+// ValidateNormalizationForInstruction checks the stored instruction contract.
+func ValidateNormalizationForInstruction(source ProviderSource, raw []byte, instructionVersion string) ([]SourceFinding, error) {
+	if instructionVersion != NormalizationInstructionVersion {
+		return nil, classified(reviewer.InvalidOutput, "normalize", "Normalize instruction version is unsupported")
+	}
+	return ValidateNormalization(source, raw)
+}
+
 // ValidateNormalizationDocumentForInstruction verifies the retained document,
 // including context selections, under the current instruction contract.
 func ValidateNormalizationDocumentForInstruction(source ProviderSource, raw []byte, instructionVersion string) (FindingDocument, error) {
 	if instructionVersion != NormalizationInstructionVersion {
 		return FindingDocument{}, classified(reviewer.InvalidOutput, "normalize", "Normalize instruction version is unsupported")
 	}
-	return validateNormalizationDocument(source, raw, NormalizationSchemaVersion)
+	return validateNormalizationDocument(source, raw)
 }
 
-func validateNormalizationDocument(source ProviderSource, raw []byte, version string) (FindingDocument, error) {
+func validateNormalizationDocument(source ProviderSource, raw []byte) (FindingDocument, error) {
 	doc, err := decodeNormalizationDocument(source, raw)
 	if err != nil {
 		return FindingDocument{}, err
 	}
-	if err := validateFindingDocumentVersion(source.Body, doc, true, version); err != nil {
-		return FindingDocument{}, err
-	}
-	return doc, nil
-}
-
-// ValidateNormalizationDocumentWithFindingCheck verifies a retained document with
-// a caller-supplied rule for finding comments and their code fidelity.
-func ValidateNormalizationDocumentWithFindingCheck(source ProviderSource, raw []byte, version string, checkFinding func(FindingSelection) error) (FindingDocument, error) {
-	doc, err := decodeNormalizationDocument(source, raw)
-	if err != nil {
-		return FindingDocument{}, err
-	}
-	v := findingValidator{source: source.Body}
-	if err := v.validateDocumentWithEntryCheck(doc, true, version, func(e FindingSelection) error {
-		return v.validateEntryWithFindingCheck(e, checkFinding)
-	}); err != nil {
+	validator := findingValidator{source: source.Body}
+	if err := validator.validateDocument(doc, true); err != nil {
 		return FindingDocument{}, err
 	}
 	return doc, nil

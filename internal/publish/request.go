@@ -26,17 +26,15 @@ func consolidationAttemptID(req Request) string {
 		return ""
 	}
 	path := req.ConsolidationAttempt.Path
-	for _, prefix := range []string{"normalization/", "consolidate/"} {
-		relative, ok := strings.CutPrefix(path, prefix)
-		if !ok {
-			continue
-		}
-		id, _, _ := strings.Cut(relative, "/")
-		if artifacts.ValidID(id) && manifests.IsConsolidateCommit(path, id) {
-			return id
-		}
+	relative, ok := strings.CutPrefix(path, "consolidate/")
+	if !ok {
+		return ""
 	}
-	return ""
+	id, _, _ := strings.Cut(relative, "/")
+	if !artifacts.ValidID(id) || path != manifests.ConsolidateResultPath(id) {
+		return ""
+	}
+	return id
 }
 
 // ProviderAttemptRef names one committed provider completion manifest.
@@ -100,11 +98,7 @@ func ValidateRequest(req Request) error {
 		if _, ok := manifests.ReviewAttemptID(item.Attempt.Path, item.Provider, item.ReviewerKey()); !ok {
 			return fail("request", "provider attempt path is invalid")
 		}
-		limit := int64(maxManifestBytes)
-		if strings.HasSuffix(item.Attempt.Path, "/"+manifests.ReviewResultFile) {
-			limit = manifests.MaxReviewResultBytes
-		}
-		if err := validateIdentity(item.Attempt, item.Attempt.Path, limit); err != nil {
+		if err := validateIdentity(item.Attempt, item.Attempt.Path, manifests.MaxReviewResultBytes); err != nil {
 			return fail("request", "provider attempt identity is invalid")
 		}
 	}
@@ -113,11 +107,7 @@ func ValidateRequest(req Request) error {
 		if attemptID == "" {
 			return fail("request", "consolidation attempt path is invalid")
 		}
-		limit := int64(maxManifestBytes)
-		if req.ConsolidationAttempt.Path == manifests.ConsolidateResultPath(attemptID) {
-			limit = manifests.MaxFindingsResultBytes
-		}
-		if err := validateIdentity(*req.ConsolidationAttempt, req.ConsolidationAttempt.Path, limit); err != nil {
+		if err := validateIdentity(*req.ConsolidationAttempt, req.ConsolidationAttempt.Path, manifests.MaxFindingsResultBytes); err != nil {
 			return fail("request", "consolidation attempt identity is invalid")
 		}
 	}

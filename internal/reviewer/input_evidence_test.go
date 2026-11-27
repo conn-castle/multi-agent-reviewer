@@ -131,7 +131,7 @@ func TestNativeInputEvidencePreservesTextAndRemovesCredentials(t *testing.T) {
 			ref := &reviewer.EvidenceReference{}
 			result, err := (reviewer.NativeRunner{}).Run(context.Background(), reviewer.ProcessSpec{
 				Path: "/bin/cat", Stdin: tc.input,
-				Evidence: &reviewer.EvidenceConfig{Directory: dir, Prefix: "native", Provider: reviewer.Codex, Secrets: tc.secrets, Result: ref},
+				Evidence: &reviewer.EvidenceConfig{Directory: dir, Prefix: "output", Provider: reviewer.Codex, Secrets: tc.secrets, Result: ref},
 			})
 			defer result.Zero()
 			if err != nil || result.ExitCode != 0 || !bytes.Equal(result.Stdout, tc.input) {

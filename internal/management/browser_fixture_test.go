@@ -161,20 +161,12 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	settings.h.Readiness = func(context.Context) (InstallationStatus, error) {
 		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
 	}
-	recovery := reviewsettings.Empty()
-	recovery.Defaults.Instances = recovery.Defaults.ReviewerInstances()[1:]
-
-	// Corrupt current stage data remains removable without a migration.
-	agent := "claude"
-	recovery.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: &agent}}
-
-	recoveryStore := &settingsMemory{doc: recovery}
-	settings.h.Settings = recoveryStore
-	writeOutcome("settings-recovery", settings.request("GET", "/settings?repository=42", nil, session), 503)
-	recoveryStore.doc.Revision = 1
+	settings.h.Settings = &settingsMemory{loadErr: reviewsettings.ErrInvalid}
+	writeOutcome("settings-unavailable", settings.request("GET", "/settings?repository=42", nil, session), 503)
+	removalStore.doc.Revision = 1
+	settings.h.Settings = removalStore
 	remove = url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
-	writeOutcome("settings-recovery-conflict", settings.request("POST", "/settings", remove, session), 409)
-	writeOutcome("settings-recovery-current", settings.request("GET", "/settings?repository=42", nil, session), 503)
+	writeOutcome("settings-removal-conflict", settings.request("POST", "/settings", remove, session), 409)
 
 	connection, cloud := connectionFixture(t)
 	decorate(connection)

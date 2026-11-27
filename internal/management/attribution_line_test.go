@@ -30,21 +30,22 @@ func withStoredOutput(t *testing.T, store *memoryArtifacts, record postgres.Reco
 	if err != nil {
 		t.Fatal(err)
 	}
-	size, sum := p.put(t, run, manifests.ConsolidationOutputPath(attempt), append(raw, '\n'))
-	key, err := artifacts.RunKey(run, manifests.ConsolidationAttemptPath(attempt))
+	path := manifests.ConsolidateResultPath(attempt)
+	key, err := artifacts.RunKey(run, path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var norm manifests.ConsolidationAttempt
-	if err := json.Unmarshal(store.objects[key], &norm); err != nil {
-		t.Fatal(err)
-	}
-	norm.ConsolidatedOutput.SizeBytes, norm.ConsolidatedOutput.SHA256 = size, sum
-	encoded, err := json.Marshal(norm)
+	result, err := manifests.DecodeConsolidateResult(store.objects[key])
 	if err != nil {
 		t.Fatal(err)
 	}
-	record.Attempts[0].ManifestSize, record.Attempts[0].ManifestSHA256 = p.put(t, run, manifests.ConsolidationAttemptPath(attempt), encoded)
+	result.Output = append(raw, '\n')
+	result.Manifest.ConsolidatedOutput.SizeBytes, result.Manifest.ConsolidatedOutput.SHA256 = artifacts.HashBytes(result.Output)
+	encoded, err := manifests.EncodeConsolidateResult(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Attempts[0].ManifestSize, record.Attempts[0].ManifestSHA256 = p.put(t, run, path, encoded)
 	return record
 }
 

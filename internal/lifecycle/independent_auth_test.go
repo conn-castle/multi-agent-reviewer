@@ -27,13 +27,12 @@ import (
 func TestIndependentRuntimeSignInUsesRetainedOriginWithSameApp(t *testing.T) {
 	store, _ := LocalStore(t)
 	ctx := context.Background()
-	before, err := store.Read(ctx)
+	st, err := store.Read(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	after := before
 	current := management.Config{ClientID: "same-app-client", ClientSecret: "rotated-synthetic-only", Owner: management.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("b", 43)}
-	oauth := lifecycleruntime.OAuth{ConfigParameter: management.ConfigParameter, Origin: after.Binding.Origin + "/", Generation: strings.Repeat("a", 43), Config: management.Config{Owner: current.Owner}}
+	oauth := lifecycleruntime.OAuth{ConfigParameter: management.ConfigParameter, Origin: st.Binding.Origin, Generation: strings.Repeat("a", 43), Config: management.Config{Owner: current.Owner}}
 	endpoint, _ := url.Parse(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "GetParameter") {
@@ -80,31 +79,29 @@ func TestIndependentRuntimeSignInUsesRetainedOriginWithSameApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	native := lambda.NewHandler(h)
-	// Legacy native URLs may retain a trailing slash in the OAuth record.
-	for index, origin := range []string{after.Binding.Origin} {
-		event := events.LambdaFunctionURLRequest{RawPath: "/auth/login", Headers: map[string]string{"origin": origin, "host": "spoofed.example", "content-type": "application/x-www-form-urlencoded"}, RequestContext: events.LambdaFunctionURLRequestContext{DomainName: strings.TrimPrefix(origin, "https://"), HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST", SourceIP: []string{"192.0.2.1", "192.0.2.2"}[index]}}}
-		raw, _ := json.Marshal(event)
-		result, err := native.Invoke(ctx, raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var response events.LambdaFunctionURLResponse
-		if err := json.Unmarshal(result, &response); err != nil {
-			t.Fatal(err)
-		}
-		if response.StatusCode != 303 {
-			t.Fatalf("independent sign-in %s returned %d: %s", origin, response.StatusCode, response.Body)
-		}
-		location := response.Headers["Location"]
-		if location == "" {
-			location = response.Headers["location"]
-		}
-		redirect, err := url.Parse(location)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if redirect.Query().Get("redirect_uri") != origin+"/auth/callback" || redirect.Query().Get("client_id") != "same-app-client" || redirect.Query().Get("code_challenge") == "" {
-			t.Fatalf("wrong independent App callback: %s", location)
-		}
+	origin := st.Binding.Origin
+	event := events.LambdaFunctionURLRequest{RawPath: "/auth/login", Headers: map[string]string{"origin": origin, "host": "spoofed.example", "content-type": "application/x-www-form-urlencoded"}, RequestContext: events.LambdaFunctionURLRequestContext{DomainName: strings.TrimPrefix(origin, "https://"), HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST", SourceIP: "192.0.2.1"}}}
+	raw, _ := json.Marshal(event)
+	result, err := native.Invoke(ctx, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response events.LambdaFunctionURLResponse
+	if err := json.Unmarshal(result, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != 303 {
+		t.Fatalf("independent sign-in %s returned %d: %s", origin, response.StatusCode, response.Body)
+	}
+	location := response.Headers["Location"]
+	if location == "" {
+		location = response.Headers["location"]
+	}
+	redirect, err := url.Parse(location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if redirect.Query().Get("redirect_uri") != origin+"/auth/callback" || redirect.Query().Get("client_id") != "same-app-client" || redirect.Query().Get("code_challenge") == "" {
+		t.Fatalf("wrong independent App callback: %s", location)
 	}
 }

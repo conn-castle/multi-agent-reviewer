@@ -55,7 +55,7 @@ func TestLocalS3LostUploadResponse(t *testing.T) {
 	}
 	body := []byte("retained prepared snapshot")
 	size, sum := HashBytes(body)
-	key := "runs/abcdefghijklmnop/diff.patch"
+	key := "runs/abcdefghijklmnop/publish/0-0/result.json"
 	store := &S3{Client: client}
 	if err := PutVerified(context.Background(), store, bucket, key, bytes.NewReader(body), size, sum, "text/plain"); err != nil {
 		t.Fatal(err)

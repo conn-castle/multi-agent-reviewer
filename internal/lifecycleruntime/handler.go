@@ -24,7 +24,7 @@ import (
 )
 
 type OAuth struct {
-	ConfigParameter string            `json:"config_parameter,omitempty"`
+	ConfigParameter string            `json:"config_parameter"`
 	Config          management.Config `json:"config"`
 	Origin          string            `json:"origin"`
 	Generation      string            `json:"app_generation"`
@@ -182,7 +182,7 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 			}
 			out, e := a.SSM.GetParameter(r.Context(), &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/lifecycle/oauth"), WithDecryption: aws.Bool(true)})
 			var oauth OAuth
-			if e != nil || out == nil || out.Parameter == nil || json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &oauth) != nil || oauth.Config.Owner.ID != st.Binding.OwnerID || strings.TrimRight(oauth.Origin, "/") != st.Binding.Origin {
+			if e != nil || out == nil || out.Parameter == nil || json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &oauth) != nil || oauth.Config.Owner.ID != st.Binding.OwnerID || oauth.Origin != st.Binding.Origin {
 				reason := "read_failed"
 				if e == nil {
 					reason = "invalid_or_mismatched"
@@ -190,22 +190,20 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 				unavailable("read_sign_in_configuration", reason, e, "Independent GitHub sign-in configuration could not be verified.")
 				return
 			}
-			if oauth.ConfigParameter != "" {
-				if oauth.ConfigParameter != management.ConfigParameter {
-					unavailable("read_sign_in_configuration", "reference_invalid", nil, "Independent GitHub configuration reference is invalid.")
-					return
-				}
-				current, read := a.SSM.GetParameter(r.Context(), &ssm.GetParameterInput{Name: aws.String(oauth.ConfigParameter), WithDecryption: aws.Bool(true)})
-				if read != nil || current == nil || current.Parameter == nil || json.Unmarshal([]byte(aws.ToString(current.Parameter.Value)), &oauth.Config) != nil || oauth.Config.Owner.ID != st.Binding.OwnerID {
-					reason := "read_failed"
-					if read == nil {
-						reason = "invalid_or_mismatched"
-					}
-					unavailable("read_current_sign_in_configuration", reason, read, "Current independent GitHub sign-in configuration is unavailable.")
-					return
-				}
-				oauth.Generation = oauth.Config.Generation
+			if oauth.ConfigParameter != management.ConfigParameter {
+				unavailable("read_sign_in_configuration", "reference_invalid", nil, "Independent GitHub configuration reference is invalid.")
+				return
 			}
+			current, read := a.SSM.GetParameter(r.Context(), &ssm.GetParameterInput{Name: aws.String(oauth.ConfigParameter), WithDecryption: aws.Bool(true)})
+			if read != nil || current == nil || current.Parameter == nil || json.Unmarshal([]byte(aws.ToString(current.Parameter.Value)), &oauth.Config) != nil || oauth.Config.Owner.ID != st.Binding.OwnerID {
+				reason := "read_failed"
+				if read == nil {
+					reason = "invalid_or_mismatched"
+				}
+				unavailable("read_current_sign_in_configuration", reason, read, "Current independent GitHub sign-in configuration is unavailable.")
+				return
+			}
+			oauth.Generation = oauth.Config.Generation
 			c := oauth.Config
 			c.Origin = st.Binding.Origin
 			domain, _ := r.Context().Value(originKey{}).(string)

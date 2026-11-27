@@ -68,7 +68,7 @@ func (f *fakeSSM) DeleteParameter(context.Context, *ssm.DeleteParameterInput, ..
 }
 
 func TestLoadOutputsValid(t *testing.T) {
-	jsonVal := `{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket"}`
+	jsonVal := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket"}`
 	api := &fakeSSM{val: aws.String(jsonVal)}
 	outputs, err := LoadOutputs(context.Background(), api)
 	if err != nil {
@@ -77,13 +77,13 @@ func TestLoadOutputsValid(t *testing.T) {
 	if outputs.StateMachineArn != "arn:sm" || outputs.FixtureStateMachineArn != "arn:fix" || outputs.Bucket != "test-bucket" {
 		t.Fatalf("unexpected outputs: %+v", outputs)
 	}
-	if outputs.LifecycleTable != "" {
-		t.Fatalf("unexpected optional lifecycle configuration: %+v", outputs)
+	if outputs.LifecycleTable != "mar-lifecycle" {
+		t.Fatalf("unexpected lifecycle configuration: %+v", outputs)
 	}
 }
 
 func TestLoadOutputsRetainsLifecycleConfiguration(t *testing.T) {
-	jsonVal := `{
+	jsonVal := `{"lifecycleTable":"mar-lifecycle",
 		"stateMachineArn":"arn:aws:states:us-east-1:123456789012:stateMachine:mar-review",
 		"fixtureStateMachineArn":"arn:aws:states:us-east-1:123456789012:stateMachine:mar-fixture",
 		"bucket":"mar-artifacts-123456789012",
@@ -128,7 +128,7 @@ func TestLoadOutputsInvalidJSONOrMissingFields(t *testing.T) {
 	}
 	// A resume canary is deployed with its one repository or not at all.
 	for _, canary := range []string{`"resumeCanaryStateMachineArn":"arn:canary"`, `"resumeCanaryRepository":"acme/canary"`} {
-		half := &fakeSSM{val: aws.String(`{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fx","bucket":"b","githubAppId":1,"githubInstallationId":2,` + canary + `}`)}
+		half := &fakeSSM{val: aws.String(`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fx","bucket":"b","githubAppId":1,"githubInstallationId":2,` + canary + `}`)}
 		if _, err := LoadOutputs(context.Background(), half); err == nil || !strings.Contains(err.Error(), "invalid") {
 			t.Fatalf("%s: err=%v", canary, err)
 		}
@@ -137,15 +137,15 @@ func TestLoadOutputsInvalidJSONOrMissingFields(t *testing.T) {
 
 func TestLoadOutputsAcceptsNumericOrStringGitHubIDs(t *testing.T) {
 	for _, val := range []string{
-		`{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":4697897,"githubInstallationId":156094796}`,
-		`{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":"4697897","githubInstallationId":"156094796"}`,
+		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":4697897,"githubInstallationId":156094796}`,
+		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":"4697897","githubInstallationId":"156094796"}`,
 	} {
 		outputs, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(val)})
 		if err != nil || outputs.GitHubAppID != 4697897 || outputs.GitHubInstallationID != 156094796 {
 			t.Fatalf("%s: %+v %v", val, outputs, err)
 		}
 	}
-	_, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(`{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":"not-a-number"}`)})
+	_, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":"not-a-number"}`)})
 	if err == nil || !strings.Contains(err.Error(), "invalid") {
 		t.Fatalf("invalid github id accepted: %v", err)
 	}

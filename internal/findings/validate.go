@@ -78,7 +78,7 @@ func validateReview(review Review, maxInline, maxOverall int) error {
 		return classified(reviewer.InvalidOutput, "output", "overall markdown exceeds the size limit")
 	}
 	switch review.Event {
-	case EventApprove, EventRequestChanges, EventComment:
+	case EventComment:
 	default:
 		return classified(reviewer.InvalidOutput, "output", "review event is invalid")
 	}

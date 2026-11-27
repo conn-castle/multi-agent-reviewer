@@ -80,7 +80,6 @@ func RenderAttempt(runID, headCommit string, a findings.Attribution, review find
 	return ReviewRequest{
 		CommitID: headCommit,
 		Body:     body,
-		// Publication is advisory even when replaying older normalized verdicts.
 		Event:    string(findings.EventComment),
 		Comments: comments,
 	}, nil

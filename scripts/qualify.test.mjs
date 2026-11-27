@@ -604,7 +604,7 @@ test('build input evidence ignores Python cache and bytecode but hashes Python s
   writeFileSync(join(repo,'internal/assets/__pycache__/tool.cpython-314.pyc'),'bytecode after');
   writeFileSync(join(repo,'internal/assets/__pycache__/added.cpython-314.opt-1.pyc'),'added');
   writeFileSync(join(repo,'internal/assets/stale.pyc'),'bytecode after');
-  writeFileSync(join(repo,'internal/assets/legacy.pyo'),'added');
+  writeFileSync(join(repo,'internal/assets/tool.pyo'),'added');
   mkdirSync(join(repo,'cmd/__pycache__'));
   assert.deepEqual(captureBuildInputs(repo),before);
   assert.ok(!before.records.some(record=>record.path.includes('__pycache__') || /\.py[cod]$/.test(record.path)));

@@ -47,9 +47,6 @@ func reviewAdmitted(claim reviewprogress.Admission, run string) bool {
 // fenced, unadmitted request. confirmNativeReview also lets a newly proven
 // original admission confirm the caller's already verified native execution.
 func (h Handler) acceptReview(w http.ResponseWriter, r *http.Request, s Record, repo Repository, pull int, delivery string, frozen *cloudstage.PrepareRequest, mode reviewAcceptanceMode) bool {
-	if h.Lifecycle == nil {
-		return false
-	}
 	const acceptanceUnconfirmed = "We couldn't confirm whether your review request was saved. Retry this dialog safely."
 	st, e := h.Lifecycle.Store.Read(r.Context())
 	if e != nil {

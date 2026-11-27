@@ -253,7 +253,7 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 		p.Candidate = &o.Target
 		p.Heading = "Checks need attention."
 		p.Description = "Reviews stay paused because a check failed."
-		p.Blocker = storedFailure(o.Failure)
+		p.Blocker = o.Failure
 		p.Button, p.Command = "Run checks again", "retry-checks"
 		p.Next = "Resolve the reported problem, then run the checks again. Reviews reopen when every check passes."
 		// Resume can stop reviews from reopening without a check failing.
@@ -271,7 +271,7 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 		p.Steps = branding.LabeledSteps(StepLabels, len(StepLabels), 0)
 		if o != nil && o.Phase == "failed" {
 			p.Confirmation = "The last update to " + o.Target.Version + " did not finish."
-			p.Blocker = storedFailure(o.Failure)
+			p.Blocker = o.Failure
 		} else if o != nil && o.Phase == "complete" {
 			p.Confirmation = "MAR " + o.Target.Version + " is installed."
 		}
@@ -308,20 +308,4 @@ func executionConsoleURL(region, execution string) string {
 		return ""
 	}
 	return (&url.URL{Scheme: "https", Host: region + ".console.aws.amazon.com", Path: "/states/home", RawQuery: url.Values{"region": {region}}.Encode(), Fragment: "/executions/details/" + execution}).String()
-}
-
-// storedFailure shows a recorded failure. Releases before the check errors
-// carried the Check label themselves recorded a step label followed by
-// "check failed: ": twice for Check, and after Resume's label when a check
-// failed during Resume. Resume's own unsettled-stack condition was recorded
-// the same way, so only that exact message keeps the Resume label.
-func storedFailure(failure string) string {
-	const legacy = "Resume failed: check failed: "
-	if rest, ok := strings.CutPrefix(failure, legacy); ok {
-		if strings.HasPrefix(rest, "a CloudFormation stack is still changing.") {
-			return "Resume failed: " + rest
-		}
-		return checkFailed + rest
-	}
-	return strings.Replace(failure, checkFailed+"check failed: ", checkFailed, 1)
 }

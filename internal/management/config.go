@@ -66,7 +66,7 @@ func LoadConfig(ctx context.Context, p Parameters) (Config, error) {
 	}
 	origin, ok := values[OutputsParameter]
 	if !ok || origin == "" {
-		return c, fail("outputs_missing", "management deployment outputs are unavailable; install a release with management support", nil)
+		return c, fail("outputs_missing", "management deployment outputs are unavailable; check the application stack and its Parameter Store outputs", nil)
 	}
 	c.Origin, err = originFromValue(origin)
 	if err != nil {
@@ -100,7 +100,7 @@ func LoadOrigin(ctx context.Context, p interface {
 		return "", fail("outputs_read_failed", fmt.Sprintf("management deployment outputs could not be read (%s); retry the saved browser setup", d.Code), cause)
 	}
 	if err != nil || out == nil || out.Parameter == nil {
-		return "", fail("outputs_missing", "management deployment outputs are unavailable; install a release with management support", err)
+		return "", fail("outputs_missing", "management deployment outputs are unavailable; check the application stack and its Parameter Store outputs", err)
 	}
 	return originFromValue(aws.ToString(out.Parameter.Value))
 }

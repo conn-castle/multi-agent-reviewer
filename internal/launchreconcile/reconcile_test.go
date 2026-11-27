@@ -3,10 +3,13 @@ package launchreconcile
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"os"
@@ -29,7 +32,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -140,26 +142,28 @@ func (f fakeECR) DescribeImages(ctx context.Context, in *ecr.DescribeImagesInput
 
 func TestReconcilePreservesCommittedNativeFailureAfterProcessStarted(t *testing.T) {
 	store, event := fixture(t)
-	runRaw := store.objects["runs/"+event.RunID+"/run-manifest.json"]
+	loaded, err := stage.LoadRunManifest(t.Context(), store, event.Bucket, event.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runRaw := loaded.Raw
 	runSize, runSHA := artifacts.HashBytes(runRaw)
 	settings := reviewsettings.DefaultReviewer(event.Provider).Selection
 	exitCode := 1
 	manifest := manifests.ProviderAttempt{
-		SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID,
+		CheckoutIntegrity: "unknown",
+		SchemaVersion:     manifests.ProviderAttemptSchema, RunID: event.RunID,
 		Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID,
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: runSHA, RunManifestSizeBytes: runSize},
 		Model: settings.Model, Reasoning: settings.Reasoning,
 		Outcome: "failed", Classification: "native_failed", NativeExitCode: &exitCode,
 		StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:47:00Z", ElapsedMS: 60000,
 	}
-	raw, err := json.Marshal(manifest)
+	raw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: manifest, Measurements: telemetry.UnstartedMeasurements()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifests.DecodeProviderAttempt(raw); err != nil {
-		t.Fatal(err)
-	}
-	key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+	key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
 	store.objects[key] = raw
 	var cause map[string]any
 	if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
@@ -189,43 +193,6 @@ func TestReconcilePreservesCommittedNativeFailureAfterProcessStarted(t *testing.
 	event.Error, event.Cause = "States.Timeout", ""
 	if _, err := (Reconciler{Store: store}).Handle(context.Background(), event); err == nil || len(store.objects) != 1 {
 		t.Fatalf("non-task failure synthesized an absent outcome: %v", err)
-	}
-}
-
-func TestReconcileKeepsManifestWithAnIncompleteOutputLaunch(t *testing.T) {
-	store, event := fixture(t)
-	runRaw := store.objects["runs/"+event.RunID+"/run-manifest.json"]
-	runSize, runSHA := artifacts.HashBytes(runRaw)
-	settings := reviewsettings.DefaultReviewer(event.Provider).Selection
-	task := base64.RawURLEncoding.EncodeToString([]byte("arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef0123456789abcdef"))
-	path := manifests.ProviderAttemptPath(event.Provider, event.ProviderAttemptID)
-	manifest := manifests.ProviderAttempt{
-		SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID,
-		Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID,
-		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: runSHA, RunManifestSizeBytes: runSize},
-		Model: settings.Model, Reasoning: settings.Reasoning,
-		Outcome: "failed", Classification: "native_failed",
-		StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:47:00Z", ElapsedMS: 60000,
-		ExecutionEvidence: &reviewer.EvidenceReference{
-			Path: strings.TrimSuffix(path, "manifest.json") + "evidence/agent-output/0/" + task + "/",
-			Gap:  "terminal part unavailable",
-		},
-	}
-	raw, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := artifacts.RunKey(event.RunID, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.objects[key] = raw
-	_, want := artifacts.HashBytes(raw)
-	event.Error, event.Cause = "States.Timeout", ""
-	got, err := (Reconciler{Store: store}).Handle(context.Background(), event)
-	if err != nil || got.Status != "recorded" || got.ManifestSHA256 != want ||
-		len(store.objects) != 2 || string(store.objects[key]) != string(raw) {
-		t.Fatalf("reconcile = %+v, err = %v", got, err)
 	}
 }
 
@@ -344,7 +311,7 @@ func TestReconcileExistingOrchestrationManifestRequiresVerifiedEvidence(t *testi
 func TestReconcileDoesNotInventOutcomesForDeniedCorruptOrStartedTasks(t *testing.T) {
 	t.Run("denied existence", func(t *testing.T) {
 		store, event := fixture(t)
-		key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+		key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
 		store.getErr[key] = testAPIError{code: "AccessDenied", status: 403}
 		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "existence check") {
 			t.Fatalf("AccessDenied was hidden: %v", err)
@@ -352,7 +319,7 @@ func TestReconcileDoesNotInventOutcomesForDeniedCorruptOrStartedTasks(t *testing
 	})
 	t.Run("corrupt existing", func(t *testing.T) {
 		store, event := fixture(t)
-		key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+		key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
 		store.objects[key] = []byte("not-json")
 		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "invalid") {
 			t.Fatalf("corrupt manifest was hidden: %v", err)
@@ -440,11 +407,11 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 		mutate                    func(*memoryStore, *Event)
 	}{
 		{name: "denied", phase: "provider_manifest_existence", code: "existence_check_failed", detail: "provider completion existence check failed", mutate: func(store *memoryStore, event *Event) {
-			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
 			store.getErr[key] = testAPIError{code: "AccessDenied", status: 403}
 		}},
 		{name: "corrupt", phase: "provider_manifest_validation", code: "invalid_existing_manifest", detail: "existing provider completion manifest is invalid", mutate: func(store *memoryStore, event *Event) {
-			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
 			store.objects[key] = []byte("not-json")
 		}},
 		{name: "malformed", phase: "launch_evidence", code: "malformed_cause", detail: "terminal task cause is malformed", mutate: func(_ *memoryStore, event *Event) {
@@ -511,7 +478,7 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 		}},
 		// A disabled selected instance fails canonical manifest validation, so
 		// the later selection_failed branch is unreachable from a stored run.
-		{name: "run manifest disables the reviewer", phase: "canonical_run", code: "run_manifest_invalid", detail: "run settings disable selected reviewer antigravity", mutate: func(store *memoryStore, event *Event) {
+		{name: "run manifest disables the reviewer", phase: "canonical_run", code: "run_manifest_invalid", detail: "Prepare result: run settings disable selected reviewer antigravity", mutate: func(store *memoryStore, event *Event) {
 			rewriteRun(t, store, event.RunID, func(run *prepare.Manifest) {
 				reviewer := run.Settings.Settings.Instances[providerIndex("antigravity")].Reviewer
 				reviewer.Enabled = false
@@ -522,11 +489,11 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 			key, _ := artifacts.RunKey(event.RunID, "review/antigravity/antigravity/"+event.ProviderAttemptID+"/evidence/launch/0.json")
 			store.objects[key] = []byte("not-json")
 		}},
-		{name: "run manifest for another run", phase: "canonical_run", code: "run_manifest_invalid", detail: "run manifest identity is invalid", mutate: func(store *memoryStore, event *Event) {
+		{name: "run manifest for another run", phase: "canonical_run", code: "run_manifest_invalid", detail: "Prepare result: run manifest identity is invalid", mutate: func(store *memoryStore, event *Event) {
 			rewriteRun(t, store, event.RunID, func(run *prepare.Manifest) { run.RunID = "qrstuvwxyzabcdef" })
 		}},
-		{name: "run manifest not JSON", phase: "canonical_run", code: "run_manifest_invalid", detail: "run manifest was not valid JSON", mutate: func(store *memoryStore, event *Event) {
-			store.objects["runs/"+event.RunID+"/run-manifest.json"] = []byte("{")
+		{name: "run manifest not JSON", phase: "canonical_run", code: "run_manifest_invalid", detail: "Prepare result gzip header is invalid", mutate: func(store *memoryStore, event *Event) {
+			store.objects["runs/"+event.RunID+"/"+artifacts.PrepareResultPath] = []byte("{")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -631,7 +598,7 @@ func TestHandleRawReturnsTransientTypeOnlyForRetryableStorageFailures(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, event := fixture(t)
-			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
 			store.getErr[key] = tc.err
 			raw, _ := json.Marshal(event)
 			logs := captureReconcileLogs(t)
@@ -672,7 +639,7 @@ func TestHandleRawCorrelatesRejectedRequests(t *testing.T) {
 		{name: "not an object", raw: `["secret-value"]`, detail: "launch reconciliation request is not one JSON object"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store.objects = map[string][]byte{"runs/" + event.RunID + "/run-manifest.json": store.objects["runs/"+event.RunID+"/run-manifest.json"]}
+			store.objects = map[string][]byte{"runs/" + event.RunID + "/" + artifacts.PrepareResultPath: store.objects["runs/"+event.RunID+"/"+artifacts.PrepareResultPath]}
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-2"})
 			logs := captureReconcileLogs(t)
 			_, err := logctx.Lambda(func(ctx context.Context) error {
@@ -811,17 +778,18 @@ func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 // rewriteRun replaces the stored canonical run manifest with a mutated copy.
 func rewriteRun(t *testing.T, store *memoryStore, runID string, mutate func(*prepare.Manifest)) {
 	t.Helper()
-	key := "runs/" + runID + "/run-manifest.json"
-	var run prepare.Manifest
-	if err := json.Unmarshal(store.objects[key], &run); err != nil {
+	key := "runs/" + runID + "/" + artifacts.PrepareResultPath
+	loaded, err := stage.LoadRunManifest(t.Context(), store, "mar-dev-bucket", runID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	run := loaded.Manifest
 	mutate(&run)
 	raw, err := json.Marshal(run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.objects[key] = raw
+	store.objects[key] = testevidence.Preparation(t, raw, []byte("d"))
 }
 
 func assertEvidenceSchema(t *testing.T, name string, raw []byte) {
@@ -1313,12 +1281,12 @@ func TestReconcileRejectsCauseBoundToAnotherRun(t *testing.T) {
 func fixture(t *testing.T) (*memoryStore, Event) {
 	t.Helper()
 	runID, attemptID := "abcdefghijklmnop", "antigravity00001"
-	run := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 1, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40), SelectedReviewers: []string{"antigravity"}, PreparedAt: "2026-09-12T03:45:00Z", Artifacts: []prepare.Artifact{{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("a", 64)}, {Path: "diff.patch", SizeBytes: 1, SHA256: strings.Repeat("c", 64)}}, Settings: &reviewsettings.Snapshot{Revision: 1, RepositoryID: 1, Settings: reviewsettings.Defaults()}}
+	run := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 1, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40), SelectedReviewers: []string{"antigravity"}, PreparedAt: "2026-09-12T03:45:00Z", Artifacts: []prepare.Artifact{{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("a", 64)}, {Path: "diff.patch", SizeBytes: 1, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("d")))}}, Settings: &reviewsettings.Snapshot{Revision: 1, RepositoryID: 1, Settings: reviewsettings.Defaults()}}
 	raw, err := json.Marshal(run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &memoryStore{objects: map[string][]byte{"runs/" + runID + "/run-manifest.json": raw}, getErr: map[string]error{}}
+	store := &memoryStore{objects: map[string][]byte{"runs/" + runID + "/" + artifacts.PrepareResultPath: testevidence.Preparation(t, raw, []byte("d"))}, getErr: map[string]error{}}
 	digest := "sha256:" + strings.Repeat("d", 64)
 	repoURI := "123456789012.dkr.ecr.us-east-1.amazonaws.com/mar-images"
 	task := "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id"

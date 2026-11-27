@@ -87,8 +87,14 @@ func taskMetadataClient() *http.Client {
 }
 
 func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endpoint string) error {
-	// No upload can start inside the host's completion reserve, so the metadata
-	// read must not spend that reserve either.
+	t.mu.Lock()
+	recording := t.measurements != nil
+	t.mu.Unlock()
+	if !recording {
+		return nil // A trace without measurements has nowhere to keep task timing.
+	}
+	// Capture task metadata within the startup budget and leave the host's
+	// completion reserve for the callback and exit.
 	readDeadline := time.Now().Add(3 * time.Second)
 	host, bounded := ctx.Value(diagnosticDeadlineKey{}).(time.Time)
 	if bounded {
@@ -111,20 +117,9 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 		// readTaskTiming authors the specific reason at its root.
 		return err
 	}
-	if t.measurements != nil {
-		t.measurements.Task = timing
-		return nil
-	}
-	body, err := json.Marshal(timing)
-	if err != nil {
-		return failure.Wrap("task timing metadata could not be encoded", err)
-	}
-	if err := t.putTiming(ctx, t.prefix+"/task.json", body); err != nil {
-		if errors.Is(err, errDiagnosticBudgetExhausted) {
-			return failure.Wrap(reserveBegan, err)
-		}
-		return failure.Wrap("task timing metadata could not be retained", err)
-	}
+	t.mu.Lock()
+	t.measurements.Task = timing
+	t.mu.Unlock()
 	return nil
 }
 

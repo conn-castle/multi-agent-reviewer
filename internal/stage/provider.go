@@ -3,7 +3,6 @@ package stage
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -32,17 +31,6 @@ type ProviderResult struct {
 	ManifestSHA256 string
 	ManifestSize   int64
 	Err            error
-}
-
-func EncodeAttempt(manifest AttemptManifest) ([]byte, error) {
-	raw, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("provider attempt manifest could not be encoded")
-	}
-	if _, err := manifests.DecodeProviderAttempt(raw); err != nil {
-		return nil, fmt.Errorf("provider attempt manifest is invalid: %w", err)
-	}
-	return append(raw, '\n'), nil
 }
 
 func NewProviderManifest(runID, provider, attemptID, model, reasoning, runSHA string, runSize int64, started time.Time) AttemptManifest {

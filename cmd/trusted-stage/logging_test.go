@@ -144,8 +144,7 @@ func TestFixturePreparationPhasesInLambda(t *testing.T) {
 			firstLogs := bytes.Clone(logs.Bytes())
 			writes := memory.writes
 			response, err = logctxtest.Invoke(t, ctx, handler, input)
-			if err != nil || string(response) != `{"status":"recorded","classification":"success"}` || memory.writes != writes ||
-				memory.objects["runs/abcdefghijklmnop/preparation.json"] != nil {
+			if err != nil || string(response) != `{"status":"recorded","classification":"success"}` || memory.writes != writes {
 				t.Fatalf("fixture replay response = %s, %v, writes=%d want=%d", response, err, memory.writes, writes)
 			}
 			lines := logctxtest.Lines(t, logs.Bytes())

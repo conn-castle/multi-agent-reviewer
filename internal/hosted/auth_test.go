@@ -39,6 +39,7 @@ type fakeECS struct {
 	stopCode ecstypes.TaskStopCode
 	// describeErr fails every DescribeTasks call.
 	describeErr error
+	onDescribe  func(context.Context)
 	// described counts DescribeTasks calls, so tests can order observation
 	// against other callbacks.
 	described int
@@ -92,7 +93,7 @@ func TestAuthenticateSuccess(t *testing.T) {
 			}
 			outputs := testAuthOutputs()
 			outputs.Auth[provider] = outputs.Auth[reviewer.Codex]
-			err := Authenticate(context.Background(), AuthOptions{Provider: provider, Stdout: &output, ResponseReader: io.NopCloser(strings.NewReader("test-response\n"))}, Clients{SFN: &fakeSFN{}, ECS: api, SSM: store}, outputs)
+			err := Authenticate(context.Background(), AuthOptions{Provider: provider, Stdout: &output, ResponseReader: io.NopCloser(strings.NewReader("test-response\n"))}, Clients{Barrier: openAdmission{}, SFN: &fakeSFN{}, ECS: api, SSM: store}, outputs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -125,8 +126,11 @@ func (f *fakeECS) ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.O
 	return &ecs.ListTasksOutput{TaskArns: f.taskArns}, nil
 }
 
-func (f *fakeECS) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+func (f *fakeECS) DescribeTasks(ctx context.Context, _ *ecs.DescribeTasksInput, _ ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
 	f.described++
+	if f.onDescribe != nil {
+		f.onDescribe(ctx)
+	}
 	if f.describeErr != nil {
 		return nil, f.describeErr
 	}
@@ -188,6 +192,7 @@ func testAuthOutputs() Outputs {
 		ClusterName:       "cluster",
 		Bucket:            "mar-dev-bucket",
 		AuthHandoffPrefix: "/p",
+		LifecycleTable:    "lifecycle",
 		Auth: map[string]AuthTask{
 			reviewer.Codex: {TaskDefinition: "arn:td", Subnets: []string{"subnet-1"}, SecurityGroups: []string{"sg-1"}},
 		},
@@ -251,9 +256,10 @@ func TestObserveAuthFailsWhenTaskStopsEarly(t *testing.T) {
 
 func TestAuthenticateRejectsRunningAuthTask(t *testing.T) {
 	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{
-		SFN: &fakeSFN{},
-		ECS: &fakeECS{taskArns: []string{"arn:running-auth"}},
-		SSM: &hostedSSM{values: map[string]string{}},
+		Barrier: openAdmission{},
+		SFN:     &fakeSFN{},
+		ECS:     &fakeECS{taskArns: []string{"arn:running-auth"}},
+		SSM:     &hostedSSM{values: map[string]string{}},
 	}, testAuthOutputs())
 	if err == nil || !strings.Contains(err.Error(), "already running") {
 		t.Fatalf("err=%v", err)
@@ -262,9 +268,10 @@ func TestAuthenticateRejectsRunningAuthTask(t *testing.T) {
 
 func TestAuthenticateRejectsRunTaskFailures(t *testing.T) {
 	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{
-		SFN: &fakeSFN{},
-		ECS: &fakeECS{run: &ecs.RunTaskOutput{Failures: []ecstypes.Failure{{Reason: aws.String("secret")}}}},
-		SSM: &hostedSSM{values: map[string]string{}},
+		Barrier: openAdmission{},
+		SFN:     &fakeSFN{},
+		ECS:     &fakeECS{run: &ecs.RunTaskOutput{Failures: []ecstypes.Failure{{Reason: aws.String("secret")}}}},
+		SSM:     &hostedSSM{values: map[string]string{}},
 	}, testAuthOutputs())
 	if err == nil || !strings.Contains(err.Error(), "could not be started") {
 		t.Fatalf("err=%v", err)
@@ -280,7 +287,8 @@ func TestAuthenticateDoesNotIgnoreCleanupFailure(t *testing.T) {
 		deleteErr: errors.New("access denied"),
 	}
 	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{
-		SFN: &fakeSFN{},
+		Barrier: openAdmission{},
+		SFN:     &fakeSFN{},
 		ECS: &fakeECS{
 			run:    &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}},
 			status: "RUNNING",
@@ -371,7 +379,7 @@ func TestAuthenticateCancellationWhileAwaitingResponseStopsTask(t *testing.T) {
 	defer cancel()
 	// No input is ever written. Authentication must return on cancellation,
 	// stop its running task, and remove the checkpoint without requiring EOF.
-	err := Authenticate(ctx, AuthOptions{Provider: reviewer.Antigravity, Stdout: io.Discard, ResponseReader: reader}, Clients{SFN: &fakeSFN{}, ECS: api, SSM: store}, outputs)
+	err := Authenticate(ctx, AuthOptions{Provider: reviewer.Antigravity, Stdout: io.Discard, ResponseReader: reader}, Clients{Barrier: openAdmission{}, SFN: &fakeSFN{}, ECS: api, SSM: store}, outputs)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err=%v", err)
 	}
@@ -393,9 +401,10 @@ func TestAuthenticateStopsTaskWhenObservationFails(t *testing.T) {
 		getAll: `{"kind":"checkpoint","provider":"other","attempt_id":"codexattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint":{"type":"device_code","url":"https://example.test","code":"ABCD","response_shape":"browser-device-approval"}}`,
 	}
 	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{
-		SFN: &fakeSFN{},
-		ECS: ecsAPI,
-		SSM: ssm,
+		Barrier: openAdmission{},
+		SFN:     &fakeSFN{},
+		ECS:     ecsAPI,
+		SSM:     ssm,
 	}, testAuthOutputs())
 	if err == nil {
 		t.Fatal("observation failure was ignored")
@@ -512,7 +521,7 @@ func TestAuthenticateReportsAttemptAndTaskBeforeObserving(t *testing.T) {
 		if api.described != 0 {
 			t.Error("progress was reported after observation began")
 		}
-	}}, Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+	}}, Clients{Barrier: openAdmission{}, ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,7 +543,7 @@ func TestAuthenticateTaskFailureNamesExitAndStopCode(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			api := &fakeECS{status: "STOPPED", exitCode: test.exitCode, stopCode: test.stopCode, run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
-			err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+			err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{Barrier: openAdmission{}, ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
 			if err == nil || err.Error() != test.want {
 				t.Fatalf("err=%v want %q", err, test.want)
 			}
@@ -545,8 +554,9 @@ func TestAuthenticateTaskFailureNamesExitAndStopCode(t *testing.T) {
 func TestAuthenticateRunTaskFailureExposesCodeNotSDKText(t *testing.T) {
 	throttled := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "sensitive SDK text"}
 	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{
-		ECS: &fakeECS{runErr: throttled},
-		SSM: &hostedSSM{values: map[string]string{}},
+		Barrier: openAdmission{},
+		ECS:     &fakeECS{runErr: throttled},
+		SSM:     &hostedSSM{values: map[string]string{}},
 	}, testAuthOutputs())
 	detail, ok := artifacts.ServiceDetails(err)
 	if !ok || detail.Service != "ECS" || detail.Operation != "RunTask" || detail.Code != "ThrottlingException" || !errors.Is(err, throttled) {
@@ -564,7 +574,7 @@ func TestAuthenticateRunTaskFailureExposesCodeNotSDKText(t *testing.T) {
 func TestAuthenticateDescribeFailureExposesCodeAndStopsTask(t *testing.T) {
 	throttled := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "sensitive SDK text"}
 	api := &fakeECS{describeErr: throttled, run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
-	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{Barrier: openAdmission{}, ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
 	detail, ok := artifacts.ServiceDetails(err)
 	if !ok || detail.Service != "ECS" || detail.Operation != "DescribeTasks" || detail.Code != "ThrottlingException" || !errors.Is(err, throttled) {
 		t.Fatalf("detail=%+v err=%v", detail, err)
@@ -581,25 +591,25 @@ func TestAuthenticateDescribeFailureExposesCodeAndStopsTask(t *testing.T) {
 // reported as that end, not as an ECS service failure.
 func TestAuthenticateReportsDeadlineDuringDescribeAsDeadline(t *testing.T) {
 	for name, tc := range map[string]struct {
-		ctx    func() (context.Context, context.CancelFunc)
-		detail string
-		is     error
+		ctx       func() (context.Context, context.CancelFunc)
+		interrupt bool
+		detail    string
+		is        error
 	}{
 		"deadline": {
 			ctx: func() (context.Context, context.CancelFunc) {
-				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				return context.WithTimeout(context.Background(), time.Second)
 			},
 			detail: "hosted authentication did not complete within 15m0s",
 			is:     context.DeadlineExceeded,
 		},
 		"interrupt": {
 			ctx: func() (context.Context, context.CancelFunc) {
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				return ctx, cancel
+				return context.WithCancel(context.Background())
 			},
-			detail: "hosted authentication was interrupted",
-			is:     context.Canceled,
+			detail:    "hosted authentication was interrupted",
+			is:        context.Canceled,
+			interrupt: true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -607,7 +617,13 @@ func TestAuthenticateReportsDeadlineDuringDescribeAsDeadline(t *testing.T) {
 			defer cancel()
 			// The SDK surfaces a cancelled request as a transport error.
 			api := &fakeECS{describeErr: errors.New("request canceled"), run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
-			err := Authenticate(ctx, AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+			api.onDescribe = func(ctx context.Context) {
+				if tc.interrupt {
+					cancel()
+				}
+				<-ctx.Done()
+			}
+			err := Authenticate(ctx, AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{Barrier: openAdmission{}, ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
 			if !errors.Is(err, tc.is) || reviewer.FailureMessage(err) != tc.detail {
 				t.Fatalf("detail=%q err=%v", reviewer.FailureMessage(err), err)
 			}

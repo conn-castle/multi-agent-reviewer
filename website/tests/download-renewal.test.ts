@@ -455,35 +455,6 @@ finally:
       (await store.list(`license-key/${hash(delivered.token)}`)).length,
       0,
     );
-    // A pending request saved before creation required proof is never shown
-    // for approval, and a proven retry cannot adopt it.
-    const legacyID = randomUUID();
-    await store.save([
-      change(`download-renewal/${legacyID}`, {
-        id: legacyID,
-        installation: launch.installation_id,
-        release: release.release_id,
-        claimHash: request.claim_digest,
-        status: "pending",
-        expires: now + 600_000,
-      }),
-    ]);
-    const legacyPreview = await previewOf(legacyID);
-    assert.equal(legacyPreview.status, 409);
-    assert.equal((await legacyPreview.json()).error, "renewal_unproven");
-    const legacyApproval = await browser({
-      request_id: legacyID,
-      revision: 0,
-      installation_revision: (await store.get(
-        `installation/${launch.installation_id}`,
-      ))!.version,
-      confirmed: true,
-    });
-    assert.equal((await legacyApproval.json()).error, "renewal_unproven");
-    assert.equal(
-      (await machine({ ...request, request_id: legacyID })).status,
-      409,
-    );
     const deniedID = randomUUID();
     assert.equal(
       (await machine({ ...request, request_id: deniedID })).status,

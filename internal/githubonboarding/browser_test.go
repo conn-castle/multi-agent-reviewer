@@ -230,7 +230,7 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			raw, _ := json.Marshal(Request{State: state, Owner: tc.owner.Login, OwnerType: tc.owner.Type, OwnerID: tc.owner.ID, Admin: admin.Login, AdminID: admin.ID, AppName: "MAR test", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: tc.expires})
+			raw, _ := json.Marshal(Request{State: state, Owner: tc.owner.Login, OwnerType: tc.owner.Type, OwnerID: tc.owner.ID, Admin: admin.Login, AdminID: admin.ID, AppName: "MAR test", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: tc.expires})
 			p.values[path(state, "request")] = string(raw)
 			p.values[path(state, "complete")] = "mar-test"
 			workflow, final := "RUNNING", false
@@ -294,7 +294,7 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 				t.Fatalf("Unavailable setup state was not reported on the icon request: %d", w.Code)
 			}
 			p.failGet = nil
-			mismatched, _ := json.Marshal(Request{State: state, Owner: "other-owner", OwnerType: tc.owner.Type, OwnerID: tc.owner.ID, Admin: admin.Login, AdminID: admin.ID, AppName: "MAR test", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: tc.expires})
+			mismatched, _ := json.Marshal(Request{State: state, Owner: "other-owner", OwnerType: tc.owner.Type, OwnerID: tc.owner.ID, Admin: admin.Login, AdminID: admin.ID, AppName: "MAR test", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: tc.expires})
 			p.values[path(state, "request")] = string(mismatched)
 			if w := icon("GET", true); w.Code != http.StatusConflict || w.Header().Get("Location") != "" || !strings.Contains(w.Body.String(), "doesn’t match this installation") || strings.Contains(w.Body.String(), "installations/new") {
 				t.Fatalf("Mismatched setup request was not reported on the icon request: %d", w.Code)
@@ -392,7 +392,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := strings.Repeat("a", 43)
-	req := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "admin", AdminID: 77, AppName: "MAR test", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "admin", AdminID: 77, AppName: "MAR test", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
 	raw, _ := json.Marshal(req)
 	p.values[path(state, "request")] = string(raw)
 	ready := request("GET").Body.String()
@@ -560,8 +560,8 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
 		if record["msg"] == "browser_setup_response" && record["github_link_ready"] == true {
 			loggedReference, _ = record["http_request_id"].(string)
-			if _, legacy := record["request_id"]; legacy {
-				t.Fatalf("legacy request_id on setup response: %v", record)
+			if _, duplicate := record["request_id"]; duplicate {
+				t.Fatalf("duplicate request_id on setup response: %v", record)
 			}
 		}
 	}
@@ -637,7 +637,7 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 	now := time.Now()
 	token := strings.Repeat("s", 43)
 	state := strings.Repeat("a", 43)
-	req := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "admin", AdminID: 77, AppName: "MAR example-org", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+	req := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "admin", AdminID: 77, AppName: "MAR example-org", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
 	raw, _ := json.Marshal(req)
 	attempt := func(t *testing.T, after string) *interleavedSSM {
 		base := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}

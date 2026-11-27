@@ -17,6 +17,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
 // fakeAPI serves items by sort key and fails the configured operations.
@@ -32,6 +33,12 @@ func (f *fakeAPI) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...fun
 		return nil, f.getErr
 	}
 	sk := in.Key["sk"].(*types.AttributeValueMemberS).Value
+	if sk == maintenance.Control {
+		return &dynamodb.GetItemOutput{Item: map[string]types.AttributeValue{
+			"admission_open":  &types.AttributeValueMemberBOOL{Value: true},
+			"admission_epoch": maintenance.N(0),
+		}}, nil
+	}
 	data, ok := f.items[sk]
 	if !ok {
 		return &dynamodb.GetItemOutput{}, nil
@@ -72,7 +79,7 @@ func TestProgressServiceFailuresAreAuthoredAndSafe(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
 			ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop")
-			_, err := DynamoStore{API: tc.api, Table: "mar-progress"}.Admit(ctx, admissionRequest())
+			_, err := DynamoStore{API: tc.api, Table: "mar-progress", LifecycleTable: "mar-lifecycle"}.Admit(ctx, admissionRequest())
 			if err == nil || err.Error() != tc.message || failure.Message(err) != tc.message || !errors.Is(err, ErrStorage) || errors.Is(err, ErrBusy) {
 				t.Fatalf("err=%v", err)
 			}
@@ -110,7 +117,7 @@ func TestProgressCompletionWriteFailureIsAuthored(t *testing.T) {
 
 func TestAdmitGivesUpAfter32Conflicts(t *testing.T) {
 	api := &fakeAPI{items: map[string]string{}, writeErr: &types.TransactionConflictException{Message: aws.String("PRIVATE_SDK_TEXT")}}
-	_, err := DynamoStore{API: api, Table: "mar-progress"}.Admit(context.Background(), admissionRequest())
+	_, err := DynamoStore{API: api, Table: "mar-progress", LifecycleTable: "mar-lifecycle"}.Admit(context.Background(), admissionRequest())
 	if api.transactCalls != 32 || err == nil || err.Error() != "review admission remained busy; retry preparation" || !errors.Is(err, ErrBusy) || errors.Is(err, ErrStorage) {
 		t.Fatalf("calls=%d err=%v", api.transactCalls, err)
 	}
@@ -123,12 +130,12 @@ func TestAdmissionComparisonFailureDoesNotClaimReview(t *testing.T) {
 	req.NoChanges = func(context.Context, string, string) (bool, error) {
 		return false, errors.New("comparison unavailable")
 	}
-	_, err := (DynamoStore{API: api, Table: "mar-progress"}).Admit(context.Background(), req)
+	_, err := (DynamoStore{API: api, Table: "mar-progress", LifecycleTable: "mar-lifecycle"}).Admit(context.Background(), req)
 	if err == nil || failure.Message(err) != "review changes could not be compared" || api.transactCalls != 0 {
 		t.Fatalf("err=%v writes=%d", err, api.transactCalls)
 	}
 	req.Base = strings.Repeat("d", 40)
-	if _, err := (DynamoStore{API: api, Table: "mar-progress"}).Admit(context.Background(), req); err != nil || api.transactCalls != 1 {
+	if _, err := (DynamoStore{API: api, Table: "mar-progress", LifecycleTable: "mar-lifecycle"}).Admit(context.Background(), req); err != nil || api.transactCalls != 1 {
 		t.Fatalf("base change should get a full review: err=%v writes=%d", err, api.transactCalls)
 	}
 }
@@ -175,7 +182,7 @@ func TestAdmitRejectsInvalidStoredProgress(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &fakeAPI{items: map[string]string{"1/2/run/abcdefghijklmnop": tc.data}}
-			_, err := DynamoStore{API: api, Table: "mar-progress"}.Admit(context.Background(), admissionRequest())
+			_, err := DynamoStore{API: api, Table: "mar-progress", LifecycleTable: "mar-lifecycle"}.Admit(context.Background(), admissionRequest())
 			if err == nil || err.Error() != tc.message || errors.Is(err, ErrDuplicate) || errors.Is(err, ErrLimit) {
 				t.Fatalf("err=%v", err)
 			}

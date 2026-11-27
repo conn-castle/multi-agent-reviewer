@@ -3,6 +3,7 @@ package cloudstage
 import (
 	"context"
 	"encoding/json"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,13 +52,10 @@ func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) 
 	}
 	store := &memStore{objects: map[string][]byte{}}
 	raw, _ := json.Marshal(result.Manifest)
-	put(store, "runs/"+run+"/run-manifest.json", raw)
-	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
-		body, err := os.ReadFile(filepath.Join(work, rel))
-		if err != nil {
-			t.Fatal(err)
-		}
-		put(store, "runs/"+run+"/"+rel, body)
+	result.ManifestBytes = raw
+	result.ManifestSize, result.ManifestSHA256 = artifacts.HashBytes(raw)
+	if err := stage.UploadRun(ctx, store, "mar-dev-bucket", result, work); err != nil {
+		t.Fatal(err)
 	}
 	// Change current configuration after admission; the run must not read it again.
 	d.Defaults.Normalize.Model = "later-default"

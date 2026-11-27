@@ -1,4 +1,4 @@
-// Package webhook authenticates GitHub deliveries and starts the existing review workflow.
+// Package webhook authenticates GitHub deliveries and accepts review requests.
 package webhook
 
 import (
@@ -16,40 +16,27 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
-type Starter interface {
-	StartExecution(context.Context, *sfn.StartExecutionInput, ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error)
-}
-
 type Handler struct {
-	Lifecycle       *lifecycle.AWS
-	KickReplay      func(context.Context) error
-	Resume          func(context.Context, reviewstatus.CheckActionRequest) error
-	Deployment      func(context.Context) (deployment.Snapshot, error)
-	Logger          *slog.Logger
-	Store           artifacts.Store
-	Settings        reviewsettings.Store
-	Secret          func(context.Context) ([]byte, error)
-	SFN             Starter
-	Machine, Bucket string
-	InstallationID  int64
+	Lifecycle      lifecycle.Store
+	KickReplay     func(context.Context) error
+	Resume         func(context.Context, reviewstatus.CheckActionRequest) error
+	Logger         *slog.Logger
+	Store          artifacts.Store
+	Secret         func(context.Context) ([]byte, error)
+	Bucket         string
+	InstallationID int64
 }
 
 func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
@@ -86,10 +73,7 @@ func SetupIncomplete(ctx context.Context, req events.LambdaFunctionURLRequest) (
 	return events.LambdaFunctionURLResponse{StatusCode: 503, Body: "Installation setup is incomplete. Finish setup in the customer dashboard.", Headers: map[string]string{"Cache-Control": "no-store", "Retry-After": "60"}}, nil
 }
 
-// delivery is one request's decision state: the attributes every record
-// carries, the correlated ctx, and the cause and severity of the decision.
-// The ctx is held rather than passed because run correlation is added
-// mid-request and every later record and dependency call must carry it.
+// delivery holds each request's correlated context, log fields, and decision details.
 type delivery struct {
 	ctx           context.Context
 	logger        *slog.Logger
@@ -97,8 +81,6 @@ type delivery struct {
 	fields        []any
 	cause         error
 	warnRejection bool
-	// operatorAction marks a client-status decision that requires operator action.
-	operatorAction bool
 }
 
 func newDelivery(ctx context.Context, logger *slog.Logger, req events.LambdaFunctionURLRequest) *delivery {
@@ -106,8 +88,8 @@ func newDelivery(ctx context.Context, logger *slog.Logger, req events.LambdaFunc
 	if d.logger == nil {
 		d.logger = slog.Default()
 	}
-	// Correlation carried in ctx reaches records logged by shared code (the
-	// service_failure records of settings, deployment and input storage).
+	// Carry request and delivery correlation into the lifecycle store and
+	// the saved execution input read for a paused Resume.
 	correlation := []any{logctx.HTTPRequestID, req.RequestContext.RequestID}
 	for key, value := range req.Headers {
 		if strings.EqualFold(key, "x-github-event") && safeLogIdentity(value) {
@@ -134,7 +116,7 @@ func (d *delivery) operation(name string) func(error) {
 	attrs := append(append([]any{}, d.fields...), "operation", name)
 	level := slog.LevelDebug
 	switch name {
-	case "load_webhook_secret", "store_execution_input", "start_workflow":
+	case "load_webhook_secret":
 		level = slog.LevelInfo
 	}
 	d.logger.Log(d.ctx, level, "webhook_operation_started", attrs...)
@@ -163,13 +145,8 @@ func (d *delivery) reply(code int, message string) events.LambdaFunctionURLRespo
 		}
 	case code == 202:
 		decision = "accepted"
-	case message == "delivery already accepted":
-		decision = "already_accepted"
 	case message == "pong":
 		decision = "ping"
-	}
-	if d.operatorAction {
-		level = slog.LevelError
 	}
 	attrs := append(append([]any{}, d.fields...), "decision", decision, "reason", message, "response_status", code, "duration_ms", time.Since(d.started).Milliseconds())
 	if d.cause != nil {
@@ -198,14 +175,6 @@ func (d *delivery) fail(operation string, err error, code int, message string) e
 	d.cause = err
 	d.fields = append(d.fields, "operation", operation, "error_code", safeErrorCode(err))
 	return d.reply(code, message)
-}
-
-// More enabled reviewers than the limit is an invalid configuration the
-// owner must fix, not a delivery or service fault: no workflow starts.
-func (d *delivery) refuseRoster(operation, message string, err error) events.LambdaFunctionURLResponse {
-	d.cause, d.operatorAction = err, true
-	d.fields = append(d.fields, "operation", operation, "code", "too_many_reviewers", "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
-	return d.reply(422, message)
 }
 
 func (h Handler) authenticate(d *delivery, req events.LambdaFunctionURLRequest) ([]byte, map[string]string, events.LambdaFunctionURLResponse, bool) {
@@ -284,20 +253,18 @@ func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) eve
 		d.warnRejection = true
 		return d.reply(403, "installation not configured")
 	}
-	if h.Lifecycle != nil {
-		open, e := h.Lifecycle.Store.Barrier().Open(d.ctx, "admission_open")
-		if e != nil {
-			return d.fail("read_resume_admission", e, 503, "review request acceptance could not be confirmed")
-		}
-		if !open {
-			return h.savePausedCheck(d, *a)
-		}
+	open, e := h.Lifecycle.Barrier().Open(d.ctx, "admission_open")
+	if e != nil {
+		return d.fail("read_resume_admission", e, 503, "review request acceptance could not be confirmed")
+	}
+	if !open {
+		return h.savePausedCheck(d, *a)
 	}
 	if h.Resume == nil {
 		return d.reply(503, "review recovery is unavailable")
 	}
 	if err = h.Resume(d.ctx, *a); err != nil {
-		if h.Lifecycle != nil && errors.Is(err, maintenance.ErrPaused) {
+		if errors.Is(err, maintenance.ErrPaused) {
 			return h.savePausedCheck(d, *a)
 		}
 		d.cause = err
@@ -310,7 +277,7 @@ func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) eve
 // contract as other requests. Read its canonical saved input to identify the PR;
 // never trust a webhook-supplied PR or acknowledge before the retained write.
 func (h Handler) savePausedCheck(d *delivery, action reviewstatus.CheckActionRequest) events.LambdaFunctionURLResponse {
-	st, e := h.Lifecycle.Store.Read(d.ctx)
+	st, e := h.Lifecycle.Read(d.ctx)
 	if e != nil {
 		return d.fail("read_resume_binding", e, 503, "review request storage is unavailable")
 	}
@@ -330,7 +297,7 @@ func (h Handler) savePausedCheck(d *delivery, action reviewstatus.CheckActionReq
 		return d.reply(409, "Check differs from its canonical review request")
 	}
 	intent := lifecycle.Intent{RepositoryID: action.RepositoryID, Repository: action.Repository, Pull: input.PullNumber, SenderID: action.SenderID, InstallationID: action.InstallationID, Delivery: action.Delivery, Kind: "manual"}
-	if e = h.Lifecycle.Store.Accept(d.ctx, intent); e != nil {
+	if e = h.Lifecycle.Accept(d.ctx, intent); e != nil {
 		return d.fail("save_paused_resume", e, 503, "review request was not confirmed saved; retry this delivery")
 	}
 	return d.reply(202, "latest eligible PR revision durably saved for automatic processing after the update")
@@ -416,159 +383,18 @@ func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) 
 	if !ok {
 		return resp
 	}
-	if strings.TrimSpace(h.Machine) == "" {
-		d.cause = failure.New("state machine ARN is not configured")
-		d.fields = append(d.fields, "operation", "validate_configuration")
-		return d.reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
+	intent := lifecycle.Intent{RepositoryID: event.Repository.ID, Repository: event.Repository.FullName, Pull: event.Number, InstallationID: event.Installation.ID, Delivery: deliveryID, Kind: "automatic"}
+	logctx.Phase(d.ctx, "accept_waiting_review")
+	if err := h.Lifecycle.Accept(d.ctx, intent); err != nil {
+		return d.fail("save_waiting_request", err, 503, "review request was not confirmed saved; retry the same delivery")
 	}
-	if !artifacts.ValidBucket(h.Bucket) {
-		d.cause = failure.New("artifact bucket name is invalid")
-		d.fields = append(d.fields, "operation", "validate_configuration")
-		return d.reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
-	}
-	if h.Lifecycle != nil {
-		intent := lifecycle.Intent{RepositoryID: event.Repository.ID, Repository: event.Repository.FullName, Pull: event.Number, InstallationID: event.Installation.ID, Delivery: deliveryID, Kind: "automatic"}
-		logctx.Phase(d.ctx, "accept_waiting_review")
-		if err := h.Lifecycle.Store.Accept(d.ctx, intent); err != nil {
-			return d.fail("save_waiting_request", err, 503, "review request was not confirmed saved; retry the same delivery")
-		}
-		if h.KickReplay != nil {
-			logctx.Phase(d.ctx, "wake_review_replay")
-			if err := h.KickReplay(d.ctx); err != nil {
-				d.logger.WarnContext(d.ctx, "waiting_request_kick_failed", logctx.CauseOf(err).Attr())
-			}
-		}
-		return d.reply(202, "review request durably saved; latest eligible revision will be processed automatically")
-	}
-	// Delivery identity pins the run prefix and Step Functions name so a
-	// redelivery reuses the first stored input instead of leaking another.
-	id := sha256.Sum256([]byte(deliveryID))
-	runID := hex.EncodeToString(id[:])[:16]
-	name := fmt.Sprintf("github-%x", id[:])
-	d.fields = append(d.fields, "run_id", runID, "execution_name", name, "state_machine_arn", h.Machine)
-	d.ctx = logctx.With(d.ctx, "run_id", runID, "execution_name", name)
-	probe := hosted.ExecutionInput{Automatic: true, RunID: runID, Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket}
-	done := d.operation("reuse_execution_input")
-	reused, exists, err := hosted.ReuseStoredExecution(d.ctx, h.Store, probe)
-	done(err)
-	switch {
-	case errors.Is(err, reviewsettings.ErrTooManyReviewers):
-		// The stored input is immutable and keyed by this delivery, so a
-		// redelivery is refused again whatever the current settings: only a
-		// new delivery resolves the fixed settings.
-		return d.refuseRoster("reuse_execution_input", fmt.Sprintf("this delivery's stored review input enables more than %d reviewers and is refused on every redelivery; disable or remove reviewers in review settings, then trigger a new delivery by pushing a commit or reopening the pull request", reviewsettings.MaxEnabledReviewers), err)
-	case err != nil:
-		code, message := 500, "stored review input rejected; see the webhook decision detail"
-		if storageUnavailable(err) {
-			code, message = 503, "stored review input unavailable; redeliver from GitHub after resolving storage access"
-		}
-		return d.fail("reuse_execution_input", err, code, message)
-	case exists:
-		d.fields = append(d.fields, "execution_input_reused", true)
-		return h.startWorkflow(d, name, reused)
-	}
-	settings, resp, ok := h.resolveSettings(d, event.Repository.ID)
-	if !ok {
-		return resp
-	}
-	input, err := hosted.NewExecutionInput(hosted.StartOptions{Automatic: true, Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket, Settings: settings})
-	if err != nil {
-		d.cause = err
-		code := "execution_input_creation_failed"
-		var selection *reviewsettings.SelectionError
-		if errors.As(err, &selection) {
-			code = "settings_invalid"
-		}
-		d.fields = append(d.fields, "operation", "create_execution_input", "code", code)
-		return d.reply(500, "review input could not be created")
-	}
-	input.RunID = runID
-	if resp, ok := h.retainDeployment(d, &input); !ok {
-		return resp
-	}
-	done = d.operation("store_execution_input")
-	raw, err := hosted.EncodeExecution(d.ctx, input, h.Store)
-	done(err)
-	if err != nil {
-		code, message := 500, "review input rejected; see the webhook decision detail"
-		if storageUnavailable(err) {
-			code, message = 503, "review input could not be stored; redeliver from GitHub after resolving storage access"
-		}
-		return d.fail("store_execution_input", err, code, message)
-	}
-	return h.startWorkflow(d, name, raw)
-}
-
-func (h Handler) resolveSettings(d *delivery, repositoryID int64) (*reviewsettings.Snapshot, events.LambdaFunctionURLResponse, bool) {
-	if h.Settings == nil {
-		return nil, events.LambdaFunctionURLResponse{}, true
-	}
-	done := d.operation("load_settings")
-	document, err := h.Settings.Load(d.ctx)
-	done(err)
-	if err != nil {
-		return nil, d.fail("load_settings", err, 503, "review settings unavailable; redeliver after resolving configuration"), false
-	}
-	resolved, err := document.Resolve(repositoryID)
-	if err != nil {
-		return nil, d.fail("resolve_settings", err, 503, "review settings invalid; redeliver after resolving configuration"), false
-	}
-	// enabled_reviewers counts scheduled reviewer instances; several
-	// instances can share one provider.
-	d.fields = append(d.fields, "settings_revision", resolved.Revision, "enabled_reviewers", resolved.Settings.EnabledReviewers(), "enabled_providers", len(resolved.Settings.Enabled()))
-	// Refused before the deployment snapshot is retained or any input is
-	// stored; settings saved before the limit existed still load.
-	if err := resolved.Settings.ValidateRoster(); err != nil {
-		// A redelivery resolves the settings again, so it succeeds once
-		// they are fixed.
-		return nil, d.refuseRoster("resolve_settings", fmt.Sprintf("review settings enable more than %d reviewers for this repository; disable or remove reviewers in review settings, then redeliver from GitHub", reviewsettings.MaxEnabledReviewers), err), false
-	}
-	if len(resolved.Settings.Enabled()) == 0 {
-		return nil, d.reply(200, "all reviewers disabled for repository"), false
-	}
-	return &resolved, events.LambdaFunctionURLResponse{}, true
-}
-
-func (h Handler) retainDeployment(d *delivery, input *hosted.ExecutionInput) (events.LambdaFunctionURLResponse, bool) {
-	if h.Store != nil && h.Deployment == nil {
-		d.cause = failure.New("deployment configuration loader is unavailable")
-		d.fields = append(d.fields, "operation", "load_deployment")
-		return d.reply(503, "deployment configuration unavailable; redeliver after resolving configuration"), false
-	}
-	if h.Deployment != nil {
-		deploymentOperation := "load_deployment"
-		done := d.operation(deploymentOperation)
-		snapshot, loadErr := h.Deployment(d.ctx)
-		if loadErr == nil {
-			done(nil)
-			deploymentOperation = "retain_deployment"
-			done = d.operation(deploymentOperation)
-			input.Deployment, loadErr = deployment.Retain(d.ctx, h.Store, h.Bucket, snapshot)
-		}
-		done(loadErr)
-		if loadErr != nil {
-			return d.fail(deploymentOperation, loadErr, 503, "deployment configuration unavailable; redeliver after resolving configuration"), false
+	if h.KickReplay != nil {
+		logctx.Phase(d.ctx, "wake_review_replay")
+		if err := h.KickReplay(d.ctx); err != nil {
+			d.logger.WarnContext(d.ctx, "waiting_request_kick_failed", logctx.CauseOf(err).Attr())
 		}
 	}
-	return events.LambdaFunctionURLResponse{}, true
-}
-
-func (h Handler) startWorkflow(d *delivery, name string, raw []byte) events.LambdaFunctionURLResponse {
-	done := d.operation("start_workflow")
-	result, err := h.SFN.StartExecution(d.ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(h.Machine), Name: aws.String(name), Input: aws.String(string(raw))})
-	if result != nil && result.ExecutionArn != nil {
-		d.fields = append(d.fields, "execution_arn", *result.ExecutionArn)
-	}
-	var exists *types.ExecutionAlreadyExists
-	if errors.As(err, &exists) {
-		done(nil) // An existing execution is the intended redelivery outcome.
-		return d.reply(200, "delivery already accepted")
-	}
-	done(err)
-	if err != nil {
-		return d.fail("start_workflow", err, 503, "workflow could not be started; redeliver from GitHub")
-	}
-	return d.reply(202, "review trigger accepted")
+	return d.reply(202, "review request durably saved; latest eligible revision will be processed automatically")
 }
 
 // failureDetail is the MAR-authored message naming the specific check or step
@@ -579,14 +405,6 @@ func failureDetail(err error) (string, bool) {
 		return "", false
 	}
 	return reviewer.FailureMessage(err), true
-}
-
-// storageUnavailable separates a storage outage or denial, which a redelivery
-// can recover once access is restored, from an input MAR rejected, which a
-// redelivery would repeat.
-func storageUnavailable(err error) bool {
-	_, service := artifacts.ServiceDetails(err)
-	return service || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // Only bounded identifier characters are copied from delivery-controlled input.

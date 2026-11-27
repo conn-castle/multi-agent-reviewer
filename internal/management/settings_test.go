@@ -588,8 +588,6 @@ func hasOption(page, id, value string) bool {
 // Requests the page cannot act on are refused with a logged reason, and the
 // stored settings stay exactly as they were.
 func TestSettingsRefusalsLeaveStoredSettingsUnchanged(t *testing.T) {
-	unresolvable := reviewsettings.Empty()
-	unresolvable.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
 	withOverride := reviewsettings.Empty()
 	withOverride.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"codex": {Enabled: false, Selection: reviewsettings.Selection{Model: "repo-model", Reasoning: "high"}}})}
 	invalidSave := failure.Wrap("automatic follow-ups must be a non-negative whole number", errors.Join(reviewsettings.ErrInvalid, errors.New("validation")))
@@ -625,8 +623,6 @@ func TestSettingsRefusalsLeaveStoredSettingsUnchanged(t *testing.T) {
 			status: 503, message: "Review settings are not configured for this installation.", logMessage: "management_operation_failed", reason: "settings_unconfigured", level: "ERROR"},
 		{name: "settings load failure", loadErr: errors.New("raw settings storage failure"), method: "GET", path: "/settings",
 			status: 503, message: "The operation could not be completed.", logMessage: "management_operation_failed", reason: "settings_load", level: "ERROR"},
-		{name: "edit of an unresolvable repository", doc: unresolvable, edit: func(url.Values) {},
-			status: 503, message: "The operation could not be completed.", logMessage: "management_operation_failed", reason: "settings_resolve", level: "ERROR", fields: map[string]any{"repository_id": 42}},
 		{name: "edit from a stale revision", edit: func(f url.Values) {
 			f.Set("revision", "9")
 			f.Set("automatic_followups", "1")
@@ -636,7 +632,7 @@ func TestSettingsRefusalsLeaveStoredSettingsUnchanged(t *testing.T) {
 		{name: "concurrent save conflict", saveErr: reviewsettings.ErrConflict, edit: func(f url.Values) { f.Set("automatic_followups", "1"); f.Del("followups_inherit") },
 			status: 409, message: reviewsettings.ErrConflict.Error(), logMessage: "management_request_rejected", reason: "settings_revision_conflict", level: "INFO", fields: map[string]any{"repository_id": 42}},
 		{name: "removal refused by validation", doc: withOverride, saveErr: invalidSave, edit: func(f url.Values) { f.Set("remove_all", "on") },
-			status: 400, message: "Repository overrides were not removed: automatic follow-ups must be a non-negative whole number. No settings were changed. Fix this error in the identified saved scope.",
+			status: 400, message: "Repository overrides were not removed: automatic follow-ups must be a non-negative whole number. No settings were changed. Reload saved settings and retry the removal.",
 			logMessage: "management_request_rejected", reason: "settings_invalid", level: "INFO", fields: map[string]any{"repository_id": "42", "field": "document", "detail": reviewsettings.ErrInvalid.Error()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

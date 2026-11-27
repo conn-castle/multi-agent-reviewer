@@ -26,12 +26,13 @@ func env(values map[string]string) func(string) string {
 }
 
 func TestStartupConfigurationFailuresHaveStableReasons(t *testing.T) {
-	complete := map[string]string{"MAR_AUTH_TABLE": "auth", "MAR_CODEX_AUTH_MACHINE": "arn:aws:states:us-east-1:123456789012:stateMachine:codex"}
+	complete := map[string]string{"MAR_AUTH_TABLE": "auth", "MAR_LIFECYCLE_TABLE": "lifecycle", "MAR_REVIEW_MACHINE": "review", "MAR_CODEX_AUTH_MACHINE": "arn:aws:states:us-east-1:123456789012:stateMachine:codex"}
 	for _, tc := range []struct {
 		name, unset, reason, detail string
 	}{
 		{"auth table", "MAR_AUTH_TABLE", "auth_table_unset", "management auth table is not configured"},
 		{"codex machine", "MAR_CODEX_AUTH_MACHINE", "codex_machine_unset", "Codex connection workflow is not configured"},
+		{"lifecycle table", "MAR_LIFECYCLE_TABLE", "lifecycle_table_unset", "MAR_LIFECYCLE_TABLE is required when the review workflow is configured"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			values := map[string]string{}
@@ -226,16 +227,23 @@ func TestInstallationPageSurvivesFullFunctionReplacement(t *testing.T) {
 			t.Errorf("full function performed %s", operation)
 		}
 	}
-	// An installation without browser setup records still opens its dashboard.
-	fake.parameters = map[string]string{}
+	// The full installation requires its browser setup records.
+	delete(fake.parameters, githubonboarding.SetupPrefix+"progress")
 	fake.mu.Unlock()
-	if w := get(full, false); w.Code != 303 || w.Header().Get("Location") != "/" {
-		t.Fatalf("installation without setup records lost its dashboard redirect: %d %v", w.Code, w.Header())
+	if w := get(full, false); w.Code != 503 || !strings.Contains(w.Body.String(), "/multi-agent-reviewer/setup/progress") {
+		t.Fatalf("missing progress: %d %s", w.Code, w.Body.String())
 	}
-	// A saved onboarding link on the full function, without setup records,
-	// renders the credential wait page, which loads the status script below.
+	fake.set("progress", githubonboarding.BrowserProgress{Phase: "complete", Release: release})
+	fake.mu.Lock()
+	delete(fake.parameters, githubonboarding.SetupPrefix+"identity")
+	fake.mu.Unlock()
+	if w := get(full, false); w.Code != 503 || !strings.Contains(w.Body.String(), "/multi-agent-reviewer/setup/identity") {
+		t.Fatalf("missing identity: %d %s", w.Code, w.Body.String())
+	}
+	fake.set("identity", githubonboarding.BrowserIdentity{Release: release})
+	// The status script is also available from a saved onboarding link.
 	state := strings.Repeat("c", 43)
-	request, _ := json.Marshal(githubonboarding.Request{State: state, Owner: "example-org", OwnerID: 9, OwnerType: "Organization", Admin: "admin", AdminID: 77, AppName: "MAR example-org", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: time.Now().Add(time.Hour)})
+	request, _ := json.Marshal(githubonboarding.Request{State: state, Owner: "example-org", OwnerID: 9, OwnerType: "Organization", Admin: "admin", AdminID: 77, AppName: "MAR example-org", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: time.Now().Add(time.Hour)})
 	fake.mu.Lock()
 	fake.parameters[githubonboarding.Prefix+state+"/request"] = string(request)
 	fake.parameters[githubonboarding.Prefix+state+"/complete"] = "mar-test"
@@ -273,12 +281,7 @@ func TestInstallationCompletionOutlivesInstallerHistory(t *testing.T) {
 		want     bool
 		failed   bool
 	}{
-		{name: "cli installation has no browser setup records", readErr: management.ErrMissing, stateErr: management.ErrMissing, want: true},
-		{name: "browser records without progress and no live work", readErr: management.ErrMissing, state: "", want: true},
-		{name: "browser installer running without progress", readErr: management.ErrMissing, state: "RUNNING"},
-		{name: "browser installer failed without progress", readErr: management.ErrMissing, state: "FAILED"},
-		{name: "browser start unconfirmed without progress", readErr: management.ErrMissing, state: "START_UNCONFIRMED"},
-		{name: "workflow unreadable without progress", readErr: management.ErrMissing, stateErr: unavailable, failed: true},
+		{name: "setup progress is missing", readErr: management.ErrMissing, failed: true},
 		{name: "succeeded with completed record", progress: complete, state: "SUCCEEDED", want: true},
 		{name: "closed history expired", progress: complete, state: "", want: true},
 		{name: "installer workflow removed", progress: complete, state: "WORKFLOW_MISSING", want: true},
@@ -291,6 +294,9 @@ func TestInstallationCompletionOutlivesInstallerHistory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, message, err := installationComplete(ctx, progress(tc.progress, tc.readErr), status(tc.state, tc.stateErr))
+			if errors.Is(tc.readErr, management.ErrMissing) && (!errors.Is(err, management.ErrInstallationProgressMissing) || !strings.Contains(err.Error(), "/multi-agent-reviewer/setup/progress")) {
+				t.Fatalf("missing setup progress: complete=%v message=%q err=%v", got, message, err)
+			}
 			if got != tc.want || (err != nil) != tc.failed || message == "" && tc.progress.Message != "" {
 				t.Fatalf("complete=%v message=%q err=%v", got, message, err)
 			}

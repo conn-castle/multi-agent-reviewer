@@ -123,16 +123,8 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 		input.Providers = append(input.Providers, entry)
 	}
 	work.manifest.Input = &input
-	diffEvent := telemetry.Event{Name: "download_diff"}
-	if !run.bundled {
-		diffEvent.Operation, diffEvent.Resource = "GetObject", "diff.patch"
-	}
-	finishDiff := telemetry.StartRequest(ctx, diffEvent)
-	diff, err := run.loadDiff(ctx, req.Store, req.Bucket, input.Diff)
-	finishDiff(telemetry.Event{}, err)
-	if err != nil {
-		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(ClassificationArtifactTransfer, "s3-download", "reviewed diff could not be verified"))
-	}
+	// LoadPreparedRun verified the diff embedded in the Prepare result.
+	diff := run.diff
 	phase = telemetry.Start(ctx, "verify_normalize_results")
 	sources := make([]findings.ProviderSource, 0, len(loaded))
 	var sourceFindings []findings.SourceFinding
@@ -411,7 +403,7 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	raw, err := doc.EncodeCommit(uploadCtx)
 	result.Manifest = doc.Manifest
 	if err == nil {
-		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(uploadCtx, work.Store, work.Bucket, work.RunID, manifests.ConsolidationAttemptPath(work.ConsolidationAttemptID), path, raw)
+		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(uploadCtx, work.Store, work.Bucket, work.RunID, path, raw)
 	}
 	if err != nil {
 		result.Review, result.Warnings = nil, nil

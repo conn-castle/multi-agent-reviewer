@@ -109,10 +109,6 @@ func validate(e Envelope) error {
 		valid = e.RequestID == "" && e.EventID != "" && len(e.EventID) <= 256 && e.TaskToken == "" && e.Event.CheckAction == nil
 	case "resume":
 		valid = noncePattern.MatchString(e.RequestID) && e.TaskToken == "" && e.Event.CheckAction != nil
-	// Earlier installations can have persisted operator deliveries. Keep decoding
-	// and receipt replay compatibility even though no producer remains.
-	case "operator":
-		valid = noncePattern.MatchString(e.RequestID) && e.TaskToken == "" && e.Event.CheckAction == nil
 	}
 	if e.Version != Version || !valid || e.Event.Normalization != nil || e.Event.Consolidation != nil || e.Event.Publish != nil {
 		return errors.New("invalid status queue envelope")

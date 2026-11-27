@@ -155,8 +155,7 @@ Ignored credential-only stores are `.mar-auth/<provider>/`; native credentials t
 memories, sessions, or caches. The default local roster is Codex, Claude,
 Antigravity, and Grok. Credentials must be placed in the provider’s canonical store. See the canonical
 [auth path mapping](../internal/containerrun/names.go). Local Claude also accepts
-a native setup token through a private `MAR_CLAUDE_SETUP_TOKEN_FILE`; the legacy
-credential-file path can fail on native atomic replacement. Antigravity can
+a native setup token through a private `MAR_CLAUDE_SETUP_TOKEN_FILE`. Antigravity can
 project an already-authorized host Secret Service token without mounting its
 session bus. See [container authentication](container-stages.md#runtime-requirements). Select Muse explicitly after importing its native OAuth
 `auth.json` into `.mar-auth/muse/`. Never supply metered API keys.
@@ -263,8 +262,7 @@ not custom review-quality tuning.
 Use browser setup for installation and the update page for updates. Updates
 pause new admission, let active work finish without force-stopping it, back up
 with AWS Backup and refuse change sets that remove or replace a data store. Do
-not bypass persistent-resource protections with direct stack updates, except
-the documented one-time switch. See [browser updates](browser-upgrades.md).
+not bypass persistent-resource protections with direct stack updates. See [browser updates](browser-upgrades.md).
 
 ### Producing a release
 

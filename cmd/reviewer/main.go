@@ -898,11 +898,6 @@ func runHostedStart(args []string) int {
 func startHostedReview(ctx context.Context, clients hosted.Clients, outputs hosted.Outputs, opts hosted.StartOptions) int {
 	const command = "hosted-start"
 	started, err := hosted.Start(ctx, opts, clients, outputs)
-	if errors.Is(err, reviewsettings.ErrTooManyReviewers) {
-		// An invalid roster the owner must fix in review settings; nothing
-		// was retained or started.
-		return hostedFailed(ctx, command, "too_many_reviewers", err, "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
-	}
 	if err != nil {
 		// A failure after the run ID was minted keeps its correlation.
 		return hostedFailed(logctx.With(ctx, "run_id", started.RunID), command, "start_failed", err)

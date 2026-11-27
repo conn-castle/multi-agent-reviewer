@@ -125,7 +125,7 @@ func TestTrustedExecutionContractWiring(t *testing.T) {
 	var decoded preparationInput
 	for _, raw := range []string{`{"execution_started_at":"2026-10-12T00:00:00Z"}`, `{"execution_deadline":"2026-10-12T01:00:00Z","execution_started_at":"2026-10-12T00:00:00Z"}`} {
 		if json.Unmarshal([]byte(raw), &decoded) == nil {
-			t.Fatal("legacy execution authority silently accepted")
+			t.Fatal("request accepted an unsupported execution start field")
 		}
 	}
 }

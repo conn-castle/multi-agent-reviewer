@@ -2,8 +2,8 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"strings"
 	"testing"
 
@@ -18,22 +18,23 @@ func TestProviderProgressReportsOnlyVerifiedReviewerResults(t *testing.T) {
 	req := cloudstage.PrepareRequest{RunID: "abcdefghijklmnop"}
 	work := cloudstage.ProviderWork{Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}
 	waiting := reviewAgent{ID: "codex", State: "Awaiting result", Model: "Pending", Reasoning: "Pending"}
-	key, err := artifacts.RunKey(req.RunID, manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID))
+	key, err := artifacts.RunKey(req.RunID, manifests.ReviewResultPath(work.Provider, work.ReviewerKey(), work.ProviderAttemptID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	attempt := manifests.ProviderAttempt{
-		SchemaVersion: manifests.ProviderAttemptSchema, RunID: req.RunID, Provider: reviewer.Codex, ProviderAttemptID: work.ProviderAttemptID,
+		CheckoutIntegrity: "unknown",
+		SchemaVersion:     manifests.ProviderAttemptSchema, RunID: req.RunID, Provider: reviewer.Codex, ProviderAttemptID: work.ProviderAttemptID,
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1},
 		Model: "gpt-5", Reasoning: "low", Outcome: "failed", Classification: string(reviewer.LaunchFailed),
 		StartedAt: "2026-09-04T04:00:00Z", CompletedAt: "2026-09-04T04:01:00Z", ElapsedMS: 60000,
-		RecordedBy: "orchestration", LaunchEvidence: &manifests.LinkedObject{Path: "providers/codex/review/codexattempt0001/evidence/launch/2.json", SizeBytes: 1, SHA256: strings.Repeat("b", 64)},
+		RecordedBy: "orchestration", LaunchEvidence: &manifests.LinkedObject{Path: "review/codex/codex/codexattempt0001/evidence/launch/2.json", SizeBytes: 1, SHA256: strings.Repeat("b", 64)},
 	}
-	valid, _ := json.Marshal(attempt)
+	valid := testevidence.ManifestPrefix(t, manifests.ReviewResultSchema, attempt)
 	other := attempt
 	other.ProviderAttemptID = "codexattempt0002"
-	other.LaunchEvidence = &manifests.LinkedObject{Path: "providers/codex/review/codexattempt0002/evidence/launch/2.json", SizeBytes: 1, SHA256: strings.Repeat("b", 64)}
-	mismatched, _ := json.Marshal(other)
+	other.LaunchEvidence = &manifests.LinkedObject{Path: "review/codex/codex/codexattempt0002/evidence/launch/2.json", SizeBytes: 1, SHA256: strings.Repeat("b", 64)}
+	mismatched := testevidence.ManifestPrefix(t, manifests.ReviewResultSchema, other)
 	for _, tc := range []struct {
 		name     string
 		store    artifacts.Store

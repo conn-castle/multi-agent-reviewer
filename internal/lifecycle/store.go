@@ -53,18 +53,16 @@ type State struct {
 	Operation      *Operation `json:"operation,omitempty"`
 }
 
-// Operation is one update. Phase is running, checks_failed, complete or failed
-// (canceled is a terminal phase of earlier releases). Step is the current or
-// failed step: prepare, pause, backup, apply, check or resume. An operation
-// without a step was stored by the earlier update system; UnmarshalJSON keeps
-// it unchanged in earlier, and its workflow no longer exists, so it is finished.
+// Operation is one update. Phase is running, checks_failed, complete or failed.
+// Step identifies the current or failed step: prepare, pause, backup, apply,
+// check or resume.
 type Operation struct {
 	ID        string    `json:"id"`
 	Target    Candidate `json:"target"`
 	Created   time.Time `json:"created"`
 	Updated   time.Time `json:"updated"`
 	Phase     string    `json:"phase"`
-	Step      string    `json:"step,omitempty"`
+	Step      string    `json:"step"`
 	Attempt   int       `json:"attempt"`
 	Execution string    `json:"execution"`
 	Reviews   *int64    `json:"reviews,omitempty"`
@@ -81,18 +79,6 @@ type Operation struct {
 	SchemaReceipt string               `json:"schema_receipt,omitempty"`
 	Checked       bool                 `json:"checked,omitempty"`
 	Failure       string               `json:"failure,omitempty"`
-	earlier       json.RawMessage
-}
-
-func (o *Operation) UnmarshalJSON(raw []byte) error {
-	type plain Operation
-	if e := json.Unmarshal(raw, (*plain)(o)); e != nil {
-		return e
-	}
-	if o.Step == "" {
-		o.earlier = append(json.RawMessage(nil), raw...)
-	}
-	return nil
 }
 
 // StackChange is one stack's change set during apply. State is planning, noop,
@@ -104,7 +90,7 @@ type StackChange struct {
 }
 
 func (o Operation) Terminal() bool {
-	return o.Phase == "complete" || o.Phase == "failed" || o.Phase == "canceled" || o.earlier != nil
+	return o.Phase == "complete" || o.Phase == "failed"
 }
 func (s Store) Read(ctx context.Context) (State, error) {
 	var st State
@@ -163,13 +149,6 @@ func (s Store) Save(ctx context.Context, before, after State) error {
 		history := maintenance.Key("operation/" + after.Operation.ID)
 		history["data"] = maintenance.S(string(mustJSON(after.Operation)))
 		items = append(items, types.TransactWriteItem{Put: &types.Put{TableName: aws.String(s.Table), Item: history, ConditionExpression: aws.String("attribute_not_exists(pk)")}})
-	}
-	// An earlier-system operation is kept unchanged, unconditionally, under a
-	// key that system never used, so it cannot overwrite or collide with history.
-	if old := before.Operation; old != nil && old.earlier != nil {
-		earlier := maintenance.Key("earlier-operation/" + old.ID)
-		earlier["data"] = maintenance.S(string(old.earlier))
-		items = append(items, types.TransactWriteItem{Put: &types.Put{TableName: aws.String(s.Table), Item: earlier}})
 	}
 	_, e = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
 	if maintenance.Conflict(e) {

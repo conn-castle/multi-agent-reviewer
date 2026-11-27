@@ -292,8 +292,7 @@ before handing the user into the workspace. Normal first launch requires no
 second account approval and shows no account-linking control. The walkthrough
 focuses on review providers, reviewer settings and repositories.
 
-An older CLI installation or a disconnected account may need recovery. Only
-when its account link is missing does the provider/final step show the centered
+When the account link is missing, the provider/final step shows a centered
 owner-only connection control. It reuses pending attempts and preserves saved
 configuration; it is not another normal installation step. Reads never start an
 approval. Linking starts no review, trial or purchase, and does not bypass

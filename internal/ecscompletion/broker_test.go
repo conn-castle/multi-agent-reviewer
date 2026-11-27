@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"strings"
@@ -111,7 +112,7 @@ func brokerFixture(t *testing.T) (Broker, Request, *services, *memory, []byte) {
 	now := time.Now().UTC()
 	store := &memory{objects: map[string][]byte{}}
 	run := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: "abcdefghijklmnop", Repository: prepare.RepositoryIdentity{ID: 1, Owner: "acme", Name: "widget"}, PullRequest: 1, SelectedReviewers: []string{"codex"}, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40), PreparedAt: now.Format(time.RFC3339)}
-	for _, path := range []string{"checkout.tar.gz", "diff.patch", "input/metadata.json", "input/review.md"} {
+	for _, path := range []string{"checkout.tar.gz", "diff.patch"} {
 		n, sum := artifacts.HashBytes([]byte("fixture"))
 		run.Artifacts = append(run.Artifacts, prepare.Artifact{Path: path, SizeBytes: n, SHA256: sum})
 	}
@@ -119,7 +120,7 @@ func brokerFixture(t *testing.T) (Broker, Request, *services, *memory, []byte) {
 		t.Fatal(err)
 	}
 	body, _ := json.Marshal(run)
-	store.objects["runs/abcdefghijklmnop/run-manifest.json"] = body
+	store.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath] = testevidence.Preparation(t, body, []byte("fixture"))
 	input := cloudstage.PrepareRequest{RunID: run.RunID, Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 1, ConsolidationAttemptID: "normalization001", Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001", ProductOutcome: "usage_limit"}}}
 	raw, _ := json.Marshal(cloudstage.ReviewRequest{RunID: run.RunID, Bucket: input.Bucket, Provider: "codex", ProviderAttemptID: "codexattempt0001", Fixture: true, ProductOutcome: "usage_limit"})
 	if _, err := cloudstage.Review(ctx, raw, cloudstage.Host{Store: store}); err != nil {

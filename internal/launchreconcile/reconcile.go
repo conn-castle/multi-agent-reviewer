@@ -362,8 +362,8 @@ type outcome struct {
 	probe  *manifests.ProviderLaunchECRProbe
 }
 
-// retainedFailure is provider-reconciliation-failure.v2: v1 plus the
-// MAR-authored detail and the reviewer instance, as in the log record.
+// retainedFailure records the workflow failure, its MAR-authored detail, and
+// the reviewer instance in provider-reconciliation-failure.v2.
 type retainedFailure struct {
 	SchemaVersion     string                      `json:"schema_version"`
 	WorkflowError     string                      `json:"workflow_error"`

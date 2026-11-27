@@ -114,25 +114,21 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	// every failure returns the run ID so the caller's record carries it too.
 	ctx = logctx.With(ctx, "run_id", input.RunID)
 	minted := Started{RunID: input.RunID}
-	var barrier maintenance.Store
-	if outputs.LifecycleTable != "" {
-		api := clients.Barrier
-		if api == nil {
-			if raw, ok := clients.Dynamo.(maintenance.API); ok {
-				api = raw
-			}
+	api := clients.Barrier
+	if api == nil {
+		if raw, ok := clients.Dynamo.(maintenance.API); ok {
+			api = raw
 		}
-		if api == nil {
-			return minted, failure.New("retained review admission is not configured")
-		}
-		barrier = maintenance.Store{API: api, Table: outputs.LifecycleTable}
-		epoch, e := barrier.Epoch(ctx)
-		if e != nil {
-			return minted, e
-		}
-		input.LifecycleEpoch = epoch
-
 	}
+	if api == nil || outputs.LifecycleTable == "" {
+		return minted, failure.New("retained review admission is not configured")
+	}
+	barrier := maintenance.Store{API: api, Table: outputs.LifecycleTable}
+	epoch, e := barrier.Epoch(ctx)
+	if e != nil {
+		return minted, e
+	}
+	input.LifecycleEpoch = epoch
 	if !opts.Fixture && outputs.DeploymentParameter != "" {
 		snapshot, err := LoadDeployment(ctx, clients.SSM, outputs.DeploymentParameter)
 		if err != nil {
@@ -158,12 +154,7 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 		fmt.Fprintln(opts.Stdout, string(raw))
 	}
 	request := &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String(input.RunID), Input: aws.String(string(raw))}
-	var out *sfn.StartExecutionOutput
-	if outputs.LifecycleTable != "" {
-		out, err = barrier.StartExecution(ctx, clients.SFN, request)
-	} else {
-		out, err = clients.SFN.StartExecution(ctx, request)
-	}
+	out, err := barrier.StartExecution(ctx, clients.SFN, request)
 	if err != nil {
 		return minted, serviceFailure(ctx, "hosted execution could not be started", "StepFunctions", "StartExecution", machine, err)
 	}
@@ -198,12 +189,6 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 	}
 	if opts.Settings != nil {
 		if err := opts.Settings.Validate(); err != nil {
-			return ExecutionInput{}, err
-		}
-		// Refused before any ID is minted or anything is retained or started;
-		// the error matches reviewsettings.ErrTooManyReviewers. Settings saved
-		// before the limit existed still load, so this is checked here too.
-		if err := opts.Settings.Settings.ValidateRoster(); err != nil {
 			return ExecutionInput{}, err
 		}
 		if opts.Fixture {

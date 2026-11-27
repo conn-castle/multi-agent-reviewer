@@ -3,8 +3,10 @@ package manifests
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,7 +31,7 @@ func TestDecodeConsolidationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeConsolidationAttempt(append(raw, '\n')); err != nil {
+	if _, err := readConsolidationManifestFixture(t, raw); err != nil {
 		t.Fatalf("valid failed attempt rejected: %v", err)
 	}
 	linked := LinkedObject{Path: "diff.patch", SizeBytes: 4, SHA256: validSHA}
@@ -46,7 +48,7 @@ func TestDecodeConsolidationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 				Providers: []ConsolidationProviderInput{{
 					Provider:          reviewer.Codex,
 					ProviderAttemptID: "codexattempt0001",
-					AttemptManifest:   LinkedObject{Path: ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), SizeBytes: 4, SHA256: validSHA},
+					AttemptManifest:   LinkedObject{Path: ReviewResultPath(reviewer.Codex, reviewer.Codex, "codexattempt0001"), SizeBytes: 4, SHA256: validSHA},
 				}},
 			}
 		}},
@@ -68,7 +70,7 @@ func TestDecodeConsolidationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := DecodeConsolidationAttempt(append(raw, '\n')); err == nil {
+			if _, err := readConsolidationManifestFixture(t, raw); err == nil {
 				t.Fatal("malformed optional metadata was accepted")
 			}
 		})
@@ -77,6 +79,7 @@ func TestDecodeConsolidationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 
 func TestDecodeProviderAttemptRejectsNegativeUnverifiedEvidenceSize(t *testing.T) {
 	base := ProviderAttempt{
+		CheckoutIntegrity: "unknown",
 		SchemaVersion:     ProviderAttemptSchema,
 		RunID:             "abcdefghijklmnop",
 		Provider:          reviewer.Codex,
@@ -94,7 +97,7 @@ func TestDecodeProviderAttemptRejectsNegativeUnverifiedEvidenceSize(t *testing.T
 		CompletedAt:    "2026-09-04T04:01:00Z",
 		ElapsedMS:      1000,
 		ExecutionEvidence: &reviewer.EvidenceReference{
-			Path:     strings.TrimSuffix(ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), "manifest.json") + "evidence/native/index.json",
+			Path:     ReviewResultPath(reviewer.Codex, reviewer.Codex, "codexattempt0001"),
 			Complete: false,
 			Gap:      "capture incomplete",
 		},
@@ -103,7 +106,7 @@ func TestDecodeProviderAttemptRejectsNegativeUnverifiedEvidenceSize(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeProviderAttempt(append(raw, '\n')); err != nil {
+	if _, err := readProviderManifestFixture(t, raw); err != nil {
 		t.Fatalf("incomplete evidence without a digest rejected: %v", err)
 	}
 	negative := base
@@ -114,14 +117,15 @@ func TestDecodeProviderAttemptRejectsNegativeUnverifiedEvidenceSize(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeProviderAttempt(append(raw, '\n')); err == nil {
+	if _, err := readProviderManifestFixture(t, raw); err == nil {
 		t.Fatal("negative unverified evidence size was accepted")
 	}
 }
 
 func TestDecodeProviderAttemptUnicodeLabel(t *testing.T) {
 	m := ProviderAttempt{
-		SchemaVersion: ProviderAttemptSchema, RunID: "abcdefghijklmnop", Provider: reviewer.Codex, ReviewerID: "codex", ProviderAttemptID: "codexattempt0001",
+		CheckoutIntegrity: "unknown",
+		SchemaVersion:     ProviderAttemptSchema, RunID: "abcdefghijklmnop", Provider: reviewer.Codex, ReviewerID: "codex", ProviderAttemptID: "codexattempt0001",
 		Input: InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1},
 		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "failed", Classification: string(reviewer.NativeFailed),
 		StartedAt: "2026-09-04T04:00:00Z", CompletedAt: "2026-09-04T04:01:00Z", ElapsedMS: 60000,
@@ -133,7 +137,7 @@ func TestDecodeProviderAttemptUnicodeLabel(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := DecodeProviderAttempt(raw)
+			got, err := readProviderManifestFixture(t, raw)
 			if count == 100 && (err != nil || got.ReviewerLabel != m.ReviewerLabel) {
 				t.Fatalf("valid Unicode label did not round trip: %v", err)
 			}
@@ -146,24 +150,25 @@ func TestDecodeProviderAttemptUnicodeLabel(t *testing.T) {
 
 func TestProviderLaunchEvidencePathAndLinkageAreExact(t *testing.T) {
 	manifest := ProviderAttempt{
-		SchemaVersion: ProviderAttemptSchema, RunID: "abcdefghijklmnop", Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001",
+		CheckoutIntegrity: "unknown",
+		SchemaVersion:     ProviderAttemptSchema, RunID: "abcdefghijklmnop", Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001",
 		Input: InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1},
 		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "failed", Classification: string(reviewer.LaunchFailed),
 		StartedAt: "2026-09-04T04:00:00Z", CompletedAt: "2026-09-04T04:01:00Z", ElapsedMS: 60000,
-		RecordedBy: "orchestration", LaunchEvidence: &LinkedObject{Path: "providers/codex/review/codexattempt0001/evidence/launch/2.json", SizeBytes: 1, SHA256: strings.Repeat("b", 64)},
+		RecordedBy: "orchestration", LaunchEvidence: &LinkedObject{Path: "review/codex/codex/codexattempt0001/evidence/launch/2.json", SizeBytes: 1, SHA256: strings.Repeat("b", 64)},
 	}
 	for _, bad := range []string{
-		"providers/codex/review/codexattempt0001/evidence/launch/../2.json",
-		"providers/codex/review/codexattempt0001/evidence/launch/2.json/extra.json",
-		"providers/codex/review/codexattempt0001/evidence/launch/02.json",
-		"providers/codex/review/codexattempt0001/evidence/launch/3.json",
+		"review/codex/codex/codexattempt0001/evidence/launch/../2.json",
+		"review/codex/codex/codexattempt0001/evidence/launch/2.json/extra.json",
+		"review/codex/codex/codexattempt0001/evidence/launch/02.json",
+		"review/codex/codex/codexattempt0001/evidence/launch/3.json",
 	} {
 		m := manifest
 		copy := *manifest.LaunchEvidence
 		copy.Path = bad
 		m.LaunchEvidence = &copy
 		raw, _ := json.Marshal(m)
-		if _, err := DecodeProviderAttempt(raw); err == nil {
+		if _, err := readProviderManifestFixture(t, raw); err == nil {
 			t.Fatalf("unsafe launch path was accepted: %s", bad)
 		}
 	}
@@ -207,6 +212,34 @@ func TestLaunchAttemptBoundsMatchSharedContract(t *testing.T) {
 	}
 }
 
+func TestExtractionEvidenceAndFidelityWarningSchemas(t *testing.T) {
+	for _, tc := range []struct {
+		version  string
+		required []string
+	}{
+		{NormalizationLaunchEvidenceSchema, []string{"schema_version", "recorded_at", "run_id", "provider", "provider_attempt_id", "normalization_attempt_id", "execution_arn", "error"}},
+		{FidelityWarningsSchema, []string{"schema_version", "run_id", "normalization_attempt_id", "warnings"}},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("..", "..", "schemas", tc.version+".schema.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var schema struct {
+				Required   []string
+				Properties map[string]struct{ Const any }
+			}
+			if err := json.Unmarshal(raw, &schema); err != nil {
+				t.Fatal(err)
+			}
+			if schema.Properties["schema_version"].Const != tc.version ||
+				!slices.Equal(slices.Sorted(slices.Values(schema.Required)), slices.Sorted(slices.Values(tc.required))) {
+				t.Fatalf("schema version or required members differ from the wire contract: %+v", schema)
+			}
+		})
+	}
+}
+
 func validLaunchEvidence(t *testing.T, manifest ProviderAttempt) []byte {
 	t.Helper()
 	digest := "sha256:" + strings.Repeat("d", 64)
@@ -240,4 +273,14 @@ func validLaunchEvidence(t *testing.T, manifest ProviderAttempt) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func readProviderManifestFixture(t *testing.T, raw []byte) (ProviderAttempt, error) {
+	t.Helper()
+	return DecodeReviewManifest(bytes.NewReader(testevidence.ManifestPrefix(t, ReviewResultSchema, json.RawMessage(raw))))
+}
+
+func readConsolidationManifestFixture(t *testing.T, raw []byte) (ConsolidationAttempt, error) {
+	t.Helper()
+	return ReadConsolidateManifest(bytes.NewReader(testevidence.ManifestPrefix(t, ConsolidateResultSchema, json.RawMessage(raw))))
 }

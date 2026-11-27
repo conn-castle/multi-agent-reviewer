@@ -24,7 +24,7 @@ import (
 type snapshotDeniedStore struct{ *memStore }
 
 func (s snapshotDeniedStore) GetExact(ctx context.Context, bucket, key string, dst io.Writer, max int64) (int64, string, error) {
-	if strings.HasSuffix(key, "/run-manifest.json") {
+	if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
 		return 0, "", artifacts.ServiceFailure(ctx, "S3", "GetObject", key, &smithy.GenericAPIError{Code: "AccessDenied", Message: "private SDK payload"})
 	}
 	return s.memStore.GetExact(ctx, bucket, key, dst, max)
@@ -34,7 +34,7 @@ func TestReviewSnapshotFailureRecordsSafeCause(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	useTaskWorkRoot(t)
 	records := captureStageLogs(t)
-	store := snapshotDeniedStore{&memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/run-manifest.json": []byte("requires read")}}}
+	store := snapshotDeniedStore{&memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/prepare/result.json.gz": []byte("requires read")}}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"test-bucket","provider":"antigravity","reviewer_id":"antigravity","provider_attempt_id":"providerattempt1"}`)
 	out, err := Review(context.Background(), raw, Host{Store: store, PrepareRuntime: func() error { return nil }})
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(stage.ClassificationArtifactTransfer) {

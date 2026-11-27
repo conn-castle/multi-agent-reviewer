@@ -1,7 +1,6 @@
 package webhook
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,27 +8,60 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
-	"strings"
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/aws/smithy-go"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
-type fakeStarter struct {
-	calls []*sfn.StartExecutionInput
-	err   error
+type fakeLifecycle struct {
+	maintenance.API
+	items    map[string]map[string]types.AttributeValue
+	writes   int
+	closed   bool
+	err      error
+	writeErr error
 }
 
-func (f *fakeStarter) StartExecution(_ context.Context, in *sfn.StartExecutionInput, _ ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
-	f.calls = append(f.calls, in)
-	return &sfn.StartExecutionOutput{}, f.err
+func (f *fakeLifecycle) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	key := in.Key["sk"].(*types.AttributeValueMemberS).Value
+	if key == maintenance.Control {
+		item := map[string]types.AttributeValue{
+			"admission_open": &types.AttributeValueMemberBOOL{Value: !f.closed},
+			"data":           maintenance.S(`{"binding":{"app_id":9}}`),
+		}
+		return &dynamodb.GetItemOutput{Item: item}, nil
+	}
+	return &dynamodb.GetItemOutput{Item: f.items[key]}, nil
+}
+
+func (f *fakeLifecycle) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	f.writes++
+	if f.writeErr != nil {
+		return nil, f.writeErr
+	}
+	if f.items == nil {
+		f.items = map[string]map[string]types.AttributeValue{}
+	}
+	for _, tx := range in.TransactItems {
+		key := tx.Put.Item["sk"].(*types.AttributeValueMemberS).Value
+		f.items[key] = tx.Put.Item
+	}
+	return &dynamodb.TransactWriteItemsOutput{}, nil
+}
+
+func testHandler(db *fakeLifecycle) Handler {
+	return Handler{
+		Lifecycle:      lifecycle.Store{API: db, Table: "lifecycle"},
+		Secret:         func(context.Context) ([]byte, error) { return []byte("synthetic-secret"), nil },
+		InstallationID: 123, Bucket: "mar-dev-bucket",
+	}
 }
 
 func signedRequest(action string) events.LambdaFunctionURLRequest {
@@ -41,116 +73,7 @@ func signedRequest(action string) events.LambdaFunctionURLRequest {
 	}, RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST"}}}
 }
 
-type settingsStore struct {
-	doc reviewsettings.Document
-	err error
-}
-
-func (s settingsStore) Load(context.Context) (reviewsettings.Document, error) { return s.doc, s.err }
-func (s settingsStore) Save(context.Context, reviewsettings.Document, int64) error {
-	return errors.New("webhook must not save settings")
-}
-
-func TestConfiguredAdmissionAndDisabledRepositories(t *testing.T) {
-	for _, tc := range []string{"override", "all-disabled", "unavailable", "invalid"} {
-		t.Run(tc, func(t *testing.T) {
-			d := reviewsettings.Empty()
-			d.Revision = 3
-			d.Repositories["42"] = reviewsettings.Override{Name: "old-name/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: false, Selection: reviewsettings.Selection{Model: "custom-claude", Reasoning: "high"}}}), NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: textPointer("codex"), Model: textPointer("custom-synthesis"), Reasoning: textPointer("medium")}}
-			var storageErr error
-			switch tc {
-			case "all-disabled":
-				delete(d.Repositories, "42")
-				for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
-					p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
-					v.Enabled = false
-					d.Defaults.Instances[providerIndex(p)].Reviewer = v
-				}
-			case "unavailable":
-				storageErr = errors.New("outage")
-			case "invalid":
-				d.Defaults.Normalize.Model = ""
-			}
-			starter := &fakeStarter{}
-			h := testHandler(starter)
-			h.Settings = settingsStore{d, storageErr}
-			h.Store = &recordingStore{objects: map[string][]byte{}}
-			h.Deployment = testDeployment
-			out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc != "override" {
-				want := 503
-				if tc == "all-disabled" {
-					want = 200
-				}
-				if out.StatusCode != want || len(starter.calls) != 0 {
-					t.Fatal(out, len(starter.calls))
-				}
-				return
-			}
-			if out.StatusCode != 202 || len(starter.calls) != 1 {
-				t.Fatal(out)
-			}
-			var input hosted.ExecutionInput
-			var encoded map[string]any
-			if err := json.Unmarshal([]byte(*starter.calls[0].Input), &encoded); err != nil {
-				t.Fatal(err)
-			}
-			stored := h.Store.(*recordingStore)
-			for key, body := range stored.objects {
-				if strings.HasSuffix(key, "execution-input.json") {
-					if err := json.Unmarshal(body, &input); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-
-			if len(input.Providers) != 3 || input.Settings == nil || input.Settings.RepositoryID != 42 || input.Settings.Revision != 3 || input.Settings.Settings.Normalize.Model != "custom-synthesis" {
-				t.Fatal(input)
-			}
-			for _, p := range input.Providers {
-				if p.Provider == "claude" {
-					t.Fatal("disabled reviewer launched")
-				}
-			}
-		})
-	}
-}
-func testHandler(f *fakeStarter) Handler {
-	return Handler{SFN: f, Secret: func(context.Context) ([]byte, error) { return []byte("synthetic-secret"), nil }, InstallationID: 123, Machine: "arn:review", Bucket: "mar-dev-bucket"}
-}
-
-func TestEligibleDeliveryStartsAllProvidersWithoutPayloadHead(t *testing.T) {
-	for _, action := range []string{"opened", "reopened", "synchronize", "ready_for_review"} {
-		t.Run(action, func(t *testing.T) {
-			f := &fakeStarter{}
-			h := testHandler(f)
-			req := signedRequest(action)
-			req.Body = base64.StdEncoding.EncodeToString([]byte(req.Body))
-			req.IsBase64Encoded = true
-			out, err := h.Handle(context.Background(), req)
-			if err != nil || out.StatusCode != 202 || len(f.calls) != 1 {
-				t.Fatalf("out=%+v err=%v calls=%d", out, err, len(f.calls))
-			}
-			var input hosted.ExecutionInput
-			if err := json.Unmarshal([]byte(*f.calls[0].Input), &input); err != nil {
-				t.Fatal(err)
-			}
-			if !input.Automatic || input.Repository != "acme/widget" || input.PullNumber != 79 || len(input.Providers) != 4 {
-				t.Fatalf("input=%+v", input)
-			}
-			var raw map[string]any
-			json.Unmarshal([]byte(*f.calls[0].Input), &raw)
-			if _, ok := raw["head"]; ok {
-				t.Fatal("webhook head was pinned before preparation")
-			}
-		})
-	}
-}
-
-func TestInvalidAndUnneededDeliveriesDoNotStartWork(t *testing.T) {
+func TestInvalidAndUnneededDeliveriesDoNotSaveWork(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		code int
@@ -169,151 +92,74 @@ func TestInvalidAndUnneededDeliveriesDoNotStartWork(t *testing.T) {
 		{"secret-unavailable", 503, func(_ *events.LambdaFunctionURLRequest, h *Handler) {
 			h.Secret = func(context.Context) ([]byte, error) { return nil, errors.New("unavailable") }
 		}},
-		{"missing-machine", 503, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.Machine = "" }},
-		{"missing-bucket", 503, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.Bucket = "" }},
-		{"invalid-bucket", 503, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.Bucket = "AB" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeStarter{}
-			h := testHandler(f)
+			db := &fakeLifecycle{}
+			h := testHandler(db)
 			req := signedRequest("synchronize")
 			tc.edit(&req, &h)
 			out, err := h.Handle(context.Background(), req)
-			if err != nil || out.StatusCode != tc.code || len(f.calls) != 0 {
-				t.Fatalf("out=%+v err=%v calls=%d", out, err, len(f.calls))
+			if err != nil || out.StatusCode != tc.code || db.writes != 0 {
+				t.Fatalf("out=%+v err=%v calls=%d", out, err, db.writes)
 			}
 		})
 	}
 }
 
-func TestDeliveryRedeliveryAndStartFailure(t *testing.T) {
-	f := &fakeStarter{}
-	h := testHandler(f)
-	store := &recordingStore{objects: map[string][]byte{}}
-	h.Store = store
-	h.Deployment = testDeployment
-	req := signedRequest("synchronize")
-	_, _ = h.Handle(context.Background(), req)
-	f.err = &types.ExecutionAlreadyExists{}
-	out, _ := h.Handle(context.Background(), req)
-	if out.StatusCode != 200 || *f.calls[0].Name != *f.calls[1].Name {
-		t.Fatal("delivery identity was not reused")
+func TestEligibleDeliveryPersistsIntentBeforeWakeAndAcknowledgment(t *testing.T) {
+	ctx := t.Context()
+	db := &fakeLifecycle{}
+	h := testHandler(db)
+	wakes := 0
+	want := lifecycle.Intent{RepositoryID: 42, Repository: "acme/widget", Pull: 79, InstallationID: 123, Delivery: "delivery-1", Kind: "automatic", Revision: 1}
+	h.KickReplay = func(context.Context) error {
+		wakes++
+		row := db.items["intent/42/79"]
+		data, ok := row["data"].(*types.AttributeValueMemberS)
+		var saved lifecycle.Intent
+		if !ok || json.Unmarshal([]byte(data.Value), &saved) != nil || saved != want {
+			t.Fatalf("wake preceded durable acceptance: %+v", row)
+		}
+		return errors.New("wake unavailable")
 	}
-	if store.puts != 2 || len(store.objects) != 2 {
-		t.Fatalf("redelivery leaked stored input puts=%d objects=%d", store.puts, len(store.objects))
+	for range 2 {
+		out, err := h.Handle(ctx, signedRequest("synchronize"))
+		if err != nil || out.StatusCode != 202 {
+			t.Fatalf("durable acceptance lost: response=%+v err=%v", out, err)
+		}
 	}
-	var first, second hosted.ExecutionInput
-	if err := json.Unmarshal([]byte(*f.calls[0].Input), &first); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal([]byte(*f.calls[1].Input), &second); err != nil {
-		t.Fatal(err)
-	}
-	if first.RunID != second.RunID || first.StoredInput == nil || second.StoredInput == nil || first.StoredInput.SHA256 != second.StoredInput.SHA256 {
-		t.Fatalf("redelivery changed stored run identity first=%+v second=%+v", first, second)
-	}
-	f.err = errors.New("unavailable")
-	out, _ = h.Handle(context.Background(), req)
-	if out.StatusCode != 503 {
-		t.Fatal("start failure was hidden")
+	if wakes != 2 || db.writes != 1 {
+		t.Fatalf("redelivery rewrote intent or failed to wake replay: wakes=%d writes=%d", wakes, db.writes)
 	}
 }
 
-func TestRedeliveryStartsStoredRunAfterReviewersDisabled(t *testing.T) {
-	d := reviewsettings.Empty()
-	starter := &fakeStarter{}
-	h := testHandler(starter)
-	h.Store = &recordingStore{objects: map[string][]byte{}}
-	h.Deployment = testDeployment
-	h.Settings = settingsStore{d, nil}
-	req := signedRequest("synchronize")
-	out, err := h.Handle(context.Background(), req)
-	if err != nil || out.StatusCode != 202 || len(starter.calls) != 1 {
-		t.Fatalf("first=%+v err=%v calls=%d", out, err, len(starter.calls))
+func TestEachEligibleActionSavesOneIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name, action string
+		encoded      bool
+	}{
+		{"opened", "opened", false},
+		{"synchronize", "synchronize", false},
+		{"reopened", "reopened", false},
+		{"ready for review", "ready_for_review", false},
+		{"base64 body", "opened", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakeLifecycle{}
+			req := signedRequest(tc.action)
+			if tc.encoded {
+				req.IsBase64Encoded = true
+				req.Body = base64.StdEncoding.EncodeToString([]byte(req.Body))
+			}
+			out, err := testHandler(db).Handle(t.Context(), req)
+			if err != nil || out.StatusCode != 202 || db.writes != 1 {
+				t.Fatalf("status=%d writes=%d error=%v", out.StatusCode, db.writes, err)
+			}
+			row, ok := db.items["intent/42/79"]["data"].(*types.AttributeValueMemberS)
+			var intent lifecycle.Intent
+			if !ok || json.Unmarshal([]byte(row.Value), &intent) != nil || intent != (lifecycle.Intent{RepositoryID: 42, Repository: "acme/widget", Pull: 79, InstallationID: 123, Delivery: "delivery-1", Kind: "automatic", Revision: 1}) {
+				t.Fatalf("saved intent=%+v", intent)
+			}
+		})
 	}
-	for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
-		p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
-		v.Enabled = false
-		d.Defaults.Instances[providerIndex(p)].Reviewer = v
-	}
-	h.Settings = settingsStore{d, nil}
-	out, err = h.Handle(context.Background(), req)
-	if err != nil || out.StatusCode != 202 || out.Body == "all reviewers disabled for repository" || len(starter.calls) != 2 {
-		t.Fatalf("stored delivery was dropped after disable out=%+v err=%v calls=%d", out, err, len(starter.calls))
-	}
-}
-
-type recordingStore struct {
-	objects   map[string][]byte
-	puts      int
-	putErr    error
-	putErrFor map[string]error
-	existsErr error
-}
-
-func TestStoredDeliveryProbeDenialDoesNotStartOrAcknowledge(t *testing.T) {
-	f := &fakeStarter{}
-	h := testHandler(f)
-	store := &recordingStore{objects: map[string][]byte{}, existsErr: artifacts.ServiceFailure(context.Background(), "S3", "ListObjectsV2", "runs/x", &smithy.GenericAPIError{Code: "AccessDenied"})}
-	h.Store = store
-	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-	if err != nil || out.StatusCode != 503 || len(f.calls) != 0 || store.puts != 0 {
-		t.Fatalf("storage denial hidden: status=%d starts=%d writes=%d err=%v", out.StatusCode, len(f.calls), store.puts, err)
-	}
-}
-
-func (s *recordingStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	if s.existsErr != nil {
-		return false, s.existsErr
-	}
-	_, ok := s.objects[key]
-	return ok, nil
-}
-
-func (s *recordingStore) HeadBucket(context.Context, string) error { return nil }
-func (s *recordingStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha, _ string) error {
-	s.puts++
-	if s.putErr != nil {
-		return s.putErr
-	}
-	if err := s.putErrFor[key]; err != nil {
-		return err
-	}
-	if _, ok := s.objects[key]; ok {
-		return artifacts.ErrAlreadyExists
-	}
-	raw, err := io.ReadAll(body)
-	if err != nil || int64(len(raw)) != size {
-		return errors.New("bad body")
-	}
-	_, got := artifacts.HashBytes(raw)
-	if got != sha {
-		return errors.New("bad digest")
-	}
-	s.objects[key] = append([]byte(nil), raw...)
-	return nil
-}
-func (s *recordingStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sha string) error {
-	raw, ok := s.objects[key]
-	if !ok {
-		return errors.New("missing")
-	}
-	gotSize, gotSHA := artifacts.HashBytes(raw)
-	if gotSize != size || gotSHA != sha {
-		return errors.New("identity mismatch")
-	}
-	_, err := dest.Write(raw)
-	return err
-}
-func (s *recordingStore) GetExact(_ context.Context, _, key string, dest io.Writer, max int64) (int64, string, error) {
-	raw, ok := s.objects[key]
-	if !ok {
-		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
-	}
-	if int64(len(raw)) > max {
-		return 0, "", errors.New("too large")
-	}
-	_, _ = io.Copy(dest, bytes.NewReader(raw))
-	size, sha := artifacts.HashBytes(raw)
-	return size, sha, nil
 }

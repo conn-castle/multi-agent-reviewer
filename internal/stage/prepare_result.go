@@ -21,13 +21,14 @@ import (
 )
 
 const (
-	LegacyManifestPath    = "run-manifest.json"
+	// RunManifestMemberPath is the logical path pinned by downstream records.
+	RunManifestMemberPath = "run-manifest.json"
 	prepareResultSchema   = "prepare-result.v1"
 	maxPrepareResultJSON  = 16 << 20
 	MaxPrepareResultBytes = maxPrepareResultJSON + (64 << 10)
 )
 
-var ErrPreparationMissing = failure.New("no committed preparation result or legacy run manifest")
+var ErrPreparationMissing = failure.New("no committed preparation result")
 
 // Keep the original manifest and diff bytes in JSON byte fields (base64).
 // Later stages and SQL already bind the manifest's original size and digest.
@@ -156,7 +157,6 @@ func decodePrepareManifest(decoder *json.Decoder, runID string) (LoadedRun, erro
 	if diff.SizeBytes > findings.DiffLimitBytes {
 		return LoadedRun{}, failure.Wrap("Prepare result diff exceeds size limit", artifacts.ErrSizeLimit)
 	}
-	loaded.bundled = true
 	return loaded, nil
 }
 
@@ -240,14 +240,13 @@ func DecodeRunManifest(raw []byte, runID string) (LoadedRun, error) {
 	return LoadedRun{Manifest: manifest, Size: size, SHA256: sum, Raw: raw}, nil
 }
 
-// ReadRunCommit selects the layout by committed keys and reads only the run
-// manifest. open returns nil only for authoritative absence.
-func ReadRunCommit(runID string, open func(string) (io.ReadCloser, error)) (LoadedRun, error) {
+// ReadRunCommit reads the embedded run manifest. open returns nil only for authoritative absence.
+func ReadRunCommit(runID string, open func() (io.ReadCloser, error)) (LoadedRun, error) {
 	return readRunCommit(runID, open, false)
 }
 
-func readRunCommit(runID string, open func(string) (io.ReadCloser, error), full bool) (LoadedRun, error) {
-	current, err := open(artifacts.PrepareResultPath)
+func readRunCommit(runID string, open func() (io.ReadCloser, error), full bool) (LoadedRun, error) {
+	current, err := open()
 	if err != nil {
 		if !full {
 			if errors.Is(err, artifacts.ErrSizeLimit) {
@@ -260,33 +259,15 @@ func readRunCommit(runID string, open func(string) (io.ReadCloser, error), full 
 		}
 		return LoadedRun{}, err
 	}
-	if current != nil {
-		defer current.Close()
-	}
-	legacy, err := open(LegacyManifestPath)
-	if err != nil {
-		return LoadedRun{}, err
-	}
-	if legacy != nil {
-		defer legacy.Close()
-	}
-	switch {
-	case current != nil && legacy != nil:
-		return LoadedRun{}, failure.New("both Prepare result and legacy run manifest are committed")
-	case current != nil && !full:
-		return readPrepareManifest(current, runID)
-	case current != nil:
-		loaded, _, err := decodePrepareResult(current, runID)
-		return loaded, err
-	case legacy != nil:
-		raw, err := io.ReadAll(io.LimitReader(legacy, artifacts.MaxManifestBytes+1))
-		if err != nil {
-			return LoadedRun{}, err
-		}
-		return DecodeRunManifest(raw, runID)
-	default:
+	if current == nil {
 		return LoadedRun{}, ErrPreparationMissing
 	}
+	defer current.Close()
+	if !full {
+		return readPrepareManifest(current, runID)
+	}
+	loaded, _, err := decodePrepareResult(current, runID)
+	return loaded, err
 }
 
 // LoadRunManifest loads the manifest and its original byte identity.
@@ -300,8 +281,8 @@ func LoadPreparedRun(ctx context.Context, store artifacts.Store, bucket, runID s
 }
 
 func loadRun(ctx context.Context, store artifacts.Store, bucket, runID string, full bool) (LoadedRun, error) {
-	return readRunCommit(runID, func(path string) (io.ReadCloser, error) {
-		key, err := artifacts.RunKey(runID, path)
+	return readRunCommit(runID, func() (io.ReadCloser, error) {
+		key, err := artifacts.RunKey(runID, artifacts.PrepareResultPath)
 		if err != nil {
 			return nil, err
 		}
@@ -309,17 +290,13 @@ func loadRun(ctx context.Context, store artifacts.Store, bucket, runID string, f
 		if err != nil || probed && !present {
 			return nil, err
 		}
-		limit := int64(artifacts.MaxManifestBytes)
-		if path == artifacts.PrepareResultPath {
-			limit = MaxPrepareResultBytes
-		}
 		var body io.ReadCloser
 		stream, canStream := store.(artifacts.ObjectOpener)
-		if canStream && path == artifacts.PrepareResultPath && !full {
-			body, err = stream.OpenObject(ctx, bucket, key, limit)
+		if canStream && !full {
+			body, err = stream.OpenObject(ctx, bucket, key, MaxPrepareResultBytes)
 		} else {
 			var buf bytes.Buffer
-			_, _, err = store.GetExact(ctx, bucket, key, &buf, limit)
+			_, _, err = store.GetExact(ctx, bucket, key, &buf, MaxPrepareResultBytes)
 			body = io.NopCloser(&buf)
 		}
 		if err != nil {

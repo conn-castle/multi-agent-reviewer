@@ -37,7 +37,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -150,7 +149,7 @@ func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
 				}
 				for _, key := range []string{"stage", "attempt_id", "request_id"} {
 					if _, present := line[key]; present {
-						t.Errorf("legacy field %s in %v", key, line)
+						t.Errorf("unexpected task identity field %s in %v", key, line)
 					}
 				}
 			}
@@ -694,41 +693,12 @@ func TestHostedCommandsReportMissingRequiredFlagsAsCommandInvalid(t *testing.T) 
 	}
 }
 
-// Stored settings that enable more reviewers than the limit fail hosted-start
-// with its own reason and the MAR-authored limit message, before any AWS call:
-// the empty Clients would panic on first use.
-func TestHostedStartRefusesTooManyReviewersWithTheLimitMessage(t *testing.T) {
-	d := reviewsettings.Empty()
-	d.Defaults.Instances = []reviewsettings.Instance{}
-	for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
-		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%d", i), Label: "Codex", Provider: reviewer.Codex, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.5", Reasoning: "high"}}})
-	}
-	snapshot, err := d.Resolve(42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logs := captureLogs(t)
-	var stdout bytes.Buffer
-	code := startHostedReview(context.Background(), hosted.Clients{}, hosted.Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"},
-		hosted.StartOptions{Settings: &snapshot, Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Stdout: &stdout})
-	if code != 1 || stdout.Len() != 0 {
-		t.Fatalf("exit=%d stdout=%q", code, stdout.String())
-	}
-	records := jsonRecords(t, logs.Bytes())
-	record := findRecord(t, records, "hosted_command_failed")
-	if len(records) != 1 || record["level"] != "ERROR" || record["command"] != "hosted-start" || record["reason"] != "too_many_reviewers" ||
-		record["max_enabled_reviewers"] != float64(reviewsettings.MaxEnabledReviewers) ||
-		record["detail"] != "11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; disable or remove reviewers in review settings" {
-		t.Fatalf("records=%v", records)
-	}
-}
-
 // A start failure after the run ID is minted is logged with that run ID, so
 // the operator can join it with the run's service failure records.
 func TestHostedStartFailureCarriesTheMintedRunID(t *testing.T) {
 	logs := captureLogs(t)
 	var stdout bytes.Buffer
-	// No deployment snapshot parameter: Start fails after minting the run ID
+	// Missing lifecycle configuration fails after minting the run ID
 	// and before any AWS call.
 	code := startHostedReview(context.Background(), hosted.Clients{}, hosted.Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"},
 		hosted.StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Stdout: &stdout})
@@ -739,7 +709,7 @@ func TestHostedStartFailureCarriesTheMintedRunID(t *testing.T) {
 	record := findRecord(t, records, "hosted_command_failed")
 	runID, _ := record["run_id"].(string)
 	if len(records) != 1 || record["reason"] != "start_failed" || !artifacts.ValidID(runID) ||
-		record["detail"] != "hosted deployment snapshot parameter is missing" {
+		record["detail"] != "retained review admission is not configured" {
 		t.Fatalf("records=%v", records)
 	}
 }
@@ -911,7 +881,23 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 		Providers: []cloudstage.ProviderWork{{Provider: reviewer.Codex, ReviewerID: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}, {Provider: reviewer.Claude, ReviewerID: "claude-low", ProviderAttemptID: "claudeattempt001"}}}
 	digest := strings.Repeat("a", 64)
 	commit := func(objects map[string][]byte, path string, value any) {
-		raw, _ := json.Marshal(value)
+		var raw []byte
+		var err error
+		switch m := value.(type) {
+		case manifests.ProviderAttempt:
+			var native []byte
+			if m.NativeOutput != nil {
+				native = []byte("Valid synthetic review.")
+				size, sum := artifacts.HashBytes(native)
+				m.NativeOutput = &manifests.RetainedObject{SizeBytes: size, SHA256: sum}
+			}
+			raw, err = manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: m, NativeOutput: native, Measurements: telemetry.UnstartedMeasurements()})
+		case manifests.ConsolidationAttempt:
+			raw, err = manifests.EncodeConsolidateResult(manifests.ConsolidateResult{Manifest: m, Measurements: telemetry.UnstartedMeasurements()})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 		key, err := artifacts.RunKey(started.RunID, path)
 		if err != nil {
 			t.Fatal(err)
@@ -919,12 +905,12 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 		objects[key] = raw
 	}
 	attempt := func(work cloudstage.ProviderWork, class reviewer.Classification, detail string) manifests.ProviderAttempt {
-		m := manifests.ProviderAttempt{SchemaVersion: manifests.ProviderAttemptSchema, RunID: started.RunID, ReviewerID: work.ReviewerID, ProviderAttemptID: work.ProviderAttemptID, Provider: work.Provider,
+		m := manifests.ProviderAttempt{CheckoutIntegrity: "unknown", SchemaVersion: manifests.ProviderAttemptSchema, RunID: started.RunID, ReviewerID: work.ReviewerID, ProviderAttemptID: work.ProviderAttemptID, Provider: work.Provider,
 			Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: digest, RunManifestSizeBytes: 10},
 			Model: "m", Reasoning: "r", Outcome: "failed", Classification: string(class), Failure: detail, StartedAt: "2026-09-26T12:38:12Z", CompletedAt: "2026-09-26T12:38:17Z", ElapsedMS: 4529}
 		if class == reviewer.Success {
 			m.Outcome = "success"
-			m.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: 10, SHA256: digest}
+			m.NativeOutput = &manifests.RetainedObject{SizeBytes: 10, SHA256: digest}
 		}
 		return m
 	}
@@ -951,10 +937,10 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 			if tc.codex != reviewer.Success {
 				detail = "codex exec-review: usage_limit: subscription usage limit was reached (exit code 1)"
 			}
-			commit(objects, manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), attempt(started.Providers[0], tc.codex, detail))
-			commit(objects, manifests.ProviderAttemptPath(reviewer.Claude, "claudeattempt001"), attempt(started.Providers[1], reviewer.Success, ""))
+			commit(objects, manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, "codexattempt0001"), attempt(started.Providers[0], tc.codex, detail))
+			commit(objects, manifests.ReviewResultPath(reviewer.Claude, "claude-low", "claudeattempt001"), attempt(started.Providers[1], reviewer.Success, ""))
 			if tc.norm {
-				commit(objects, manifests.ConsolidationAttemptPath(started.ConsolidationAttemptID), manifests.ConsolidationAttempt{Agent: "codex", SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: started.RunID, ConsolidationAttemptID: started.ConsolidationAttemptID,
+				commit(objects, manifests.ConsolidateResultPath(started.ConsolidationAttemptID), manifests.ConsolidationAttempt{Agent: "codex", SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: started.RunID, ConsolidationAttemptID: started.ConsolidationAttemptID,
 					Model: "m", Reasoning: "r", Outcome: "failed", Classification: string(reviewer.UsageLimit), StartedAt: "2026-09-26T12:56:24Z", CompletedAt: "2026-09-26T12:56:25Z", ElapsedMS: 688})
 			}
 			logs := captureLogs(t)
@@ -1016,7 +1002,7 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out.Classification != "timed_out" || out.Phase != "execution_deadline" || out.Status != stage+"_failed" {
 			t.Fatalf("%s outcome=%s error=%v", stage, stdout.Bytes(), err)
 		}
-		// No stage decoder, store initialization, timing write, native launch,
+		// No stage decoder, store initialization, native launch,
 		// token mint, database, or publication path ran; only boundary diagnostics.
 		for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
 			var record map[string]any
@@ -1361,7 +1347,7 @@ func TestTaskStartSurvivesSIGKILL(t *testing.T) {
 	}
 }
 
-func TestOperatorCommandPhaseDoesNotChangeLegacyComponent(t *testing.T) {
+func TestOperatorCommandLogsUseReviewerComponent(t *testing.T) {
 	if mode := os.Getenv("MAR_TEST_OPERATOR_COMPONENT"); mode != "" {
 		os.Args = []string{"reviewer", mode}
 		if mode == "finalize" {
@@ -1377,7 +1363,7 @@ func TestOperatorCommandPhaseDoesNotChangeLegacyComponent(t *testing.T) {
 		t.Run(test.command, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOperatorCommandPhaseDoesNotChangeLegacyComponent$")
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOperatorCommandLogsUseReviewerComponent$")
 			cmd.Dir = t.TempDir()
 			cmd.Env = append(os.Environ(), "MAR_TEST_OPERATOR_COMPONENT="+test.command, "MAR_LOG_LEVEL=INFO")
 			cmd.Stdin = strings.NewReader("synthetic-invalid-token\n")
@@ -1392,8 +1378,8 @@ func TestOperatorCommandPhaseDoesNotChangeLegacyComponent(t *testing.T) {
 			if start["command"] != test.command || start["operation"] != "task_start" {
 				t.Fatalf("wrong operator startup phase: %v", start)
 			}
-			if legacy := findRecord(t, lines, test.diagnostic); legacy["level"] != "ERROR" {
-				t.Fatalf("wrong existing command diagnostic: %v", legacy)
+			if diagnostic := findRecord(t, lines, test.diagnostic); diagnostic["level"] != "ERROR" {
+				t.Fatalf("wrong command diagnostic: %v", diagnostic)
 			}
 		})
 	}

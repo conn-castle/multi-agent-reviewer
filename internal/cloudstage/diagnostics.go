@@ -13,38 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
-
-// finishStageTrace records a failure to retain stage timing evidence. The
-// stage's own result is authoritative: a stage that completed (committed its
-// result, or had nothing to commit) stays successful with
-// diagnostics_incomplete, and the ERROR stage_timing_storage_failed record
-// names the missing evidence. Failing committed work would misreport a real
-// result. A stage that already failed keeps its primary failure.
-func finishStageTrace(ctx context.Context, out *Outcome, runErr *error, trace *telemetry.Trace) {
-	traceErr := trace.Finish(ctx)
-	if traceErr == nil {
-		return
-	}
-	out.DiagnosticsIncomplete = true
-	if *runErr == nil {
-		return
-	}
-	if out.Status == StatusRecorded {
-		out.CommittedStatus = StatusRecorded
-	}
-	// Freeze the stage's specific primary diagnosis before joining a timing
-	// failure. WithSecondary cannot infer a phase or safe message for an untyped
-	// preparation/service error and would otherwise invent a generic one.
-	*out = withFailureDetail(*out, *runErr)
-	var classified *reviewer.Error
-	if !errors.As(*runErr, &classified) {
-		*runErr = &reviewer.Error{Classification: reviewer.Classify(*runErr), Reason: stageFailureReason(*out, *runErr), Phase: phaseOr(out.Phase, "execution"), Message: out.Message, Cause: *runErr}
-	}
-	*runErr = reviewer.WithSecondary(*runErr, traceErr)
-	out.Status = StatusStageFailed
-}
 
 // A safe fallback survives S3 diagnostic failure. Never serialize an arbitrary
 // error chain, request, environment, native stream or response body here.

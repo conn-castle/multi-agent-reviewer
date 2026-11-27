@@ -31,7 +31,7 @@ every provider-internal failure can be diagnosed.
 | Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex findings agent and subprocess, Normalize and Consolidate, real GitHub publisher protocol handling, PostgreSQL history and publication recovery                                                                                                                                                                                                                                          | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
 | Native corpus                                   | Real native Codex Normalize and Consolidate with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions                                                                                                                                                                                                                                                                                                                                               | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI.                                                                                                                                                                                         |
 | Native containers                               | Current provider images and native tools, configured models/efforts, credential projection, local git fixture, output admission and retained results                                                                                                                                                                                                                                                                                                                                              | Does not exercise Normalize or Consolidate, GitHub or database history. Provider completion alone does not establish review quality.                                                                                                                                                                                  |
-| Native end-to-end                               | Legacy four-provider git/gh preparation, provider containers, containerized native normalization, S3 handoffs, publication, PostgreSQL, GitHub publication and readback                                                                                                                                                                                                                                                                                                                          | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate.                                                                 |
+| Native end-to-end                               | Git/gh preparation, provider containers, containerized native normalization, S3 handoffs, publication, PostgreSQL, GitHub publication and readback                                                                                                                                                                                                                                                                                                                          | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate.                                                                 |
 | Hosted integration                              | Candidate image digests, IAM, EFS credentials, Fargate, Step Functions, Lambda/Checks and Aurora                                                                                                                                                                                                                                                                                                                                                                                                  | Optional deployment compatibility check. LocalStack cannot prove AWS IAM, scheduling, encryption-at-rest or failure behavior. No release tag is needed to deploy a candidate to dev.                                                                                                                       |
 | Hosted live canary                              | The deployed stack's images, stored native credentials and current subscription allowances through every selected reviewer, normalization, consolidation and GitHub publication on a private canary PR                                                                                                                                                                                                                                                                                                    | Optional targeted qualification (below), not a prerequisite to `ship-pr` or part of the automated suite. Proves allowance only when run; a subscription can be exhausted afterward. Consumes provider usage and writes a real review.                                                                      |
 
@@ -280,11 +280,10 @@ Container and end-to-end qualification take an administrator settings
 complete effective reviewer-instance, Normalize agent, and Consolidate selections,
 subject to the per-gate [known limitations](#known-gate-limitations).
 The file contains configuration, not credentials.
-Repository overrides belong only in the live settings document. Generate
-qualification input through canonical `Document.Resolve`: snapshots contain the
-complete effective reviewer and stage selections and the follow-up limit, without
-`reviewer_fields`, `reviewer_order`, `synthesis_fields`, `normalization_fields`, or
-`combination_fields`. Focused settings regressions run with
+Generate qualification input through `Document.Resolve` to capture the complete
+effective reviewer and stage selections and the follow-up limit. The
+`normalization_fields` and `combination_fields` override keys belong only in the
+live settings document. Focused settings regressions run with
 `go test -race ./internal/reviewsettings ./internal/management` and
 `npm test --prefix browser-tests`; the browser fixture uses local rendered pages
 and makes no hosted settings writes or model calls.
@@ -300,9 +299,7 @@ credential type used by hosted MAR. The operator can provision a local copy
 from the canonical SSM parameter without logging its value. SSM remains the
 source of truth; tests do not refresh or write it. The file is mounted read-only,
 its value is never a Docker command-line argument, and Claude's private state
-is not copied back. Do not use the legacy refresh-token file as a substitute:
-native atomic replacement of its symlink is a different, unsupported local
-authentication path, and does not qualify the hosted setup.
+is not copied back.
 
 Only for an explicitly requested live publication check, designate a **private** repository named
 `example-integration-tests` and a test PR containing the checked-in
@@ -389,14 +386,15 @@ completion exit and a pre-start image pull failure.
 
 - Match the request and outcome by task ARN. Verify when ECS carries MAR's
   exact requested reason into EventBridge and which start, exit and reason
-  fields ECS supplies. Compare the screened log fields with the corresponding
-  STOPPED receipts.
-- Check that replay of an accepted event leaves one unchanged receipt and
-  writes the kill line again. Verify Warning for a matching MAR workflow
-  request and Error for an external stop or confirmed OOM. Check that ordinary
-  and pre-start exits produce no kill line.
-- Check coverage for review, normalization and consolidation and the absence of
-  kill records for preparation, publication, sign-in and catalog tasks.
+  fields ECS supplies. For tasks covered by the recorder, compare the screened
+  log fields with its stop report at `ecs-stop-reports/<sha256(task ARN)>.json`.
+- Check that replay of an accepted event leaves one unchanged stop report and
+  that the observer writes the kill line again. Verify Warning for a matching
+  MAR workflow request and Error for an external stop or confirmed OOM. Check
+  that ordinary and pre-start exits produce no kill line.
+- Verify that qualifying stops emit `task_killed` for review, normalization and
+  consolidation, and for allowlisted stop-only tasks such as preparation,
+  publication, sign-in, catalog and lifecycle SQL tasks.
 - Verify delivery under log-stream pressure and check incremental billed bytes.
   Check OOM alarm delivery when the Error-filter alarm has been deployed.
 

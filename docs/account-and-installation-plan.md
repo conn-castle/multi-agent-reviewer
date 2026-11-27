@@ -65,8 +65,7 @@ early ECS completion, independent Normalize and Consolidate agent settings,
 automatic provider model catalogs and bounded diagnostic-write recovery. Reuse
 their current runtime, lifecycle and evidence paths rather than recreating them
 for browser installation. Normalize and Consolidate each require their
-selected provider's connection; Codex is the legacy/default choice, not a
-mandatory provider. Catalog refresh runs in customer AWS and must preserve
+selected provider's connection. Codex is the default. Catalog refresh runs in customer AWS and must preserve
 saved settings and repository inheritance; discovery is not proof of allowance
 or entitlement. See [architecture](architecture.md),
 [provider setup](installation.md#connect-reviewer-accounts) and

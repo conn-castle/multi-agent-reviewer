@@ -11,9 +11,9 @@ not replace unavailable models or rewrite the earlier trials.
    local qualification in [COMMANDS.md](agent-layer/COMMANDS.md).
 2. Recover exact operation input, schema, instruction and outcome bytes from
    retained call logs/artifacts. Identify the run, PR, round and reviewer roster;
-   hash originals and copied inputs. Preserve legacy input shapes, documenting
-   whether they contain native passages or full reviews. Keep prior outputs out
-   of model task directories.
+   hash originals and copied inputs. Preserve the recorded input shapes and
+   document whether they contain native passages or full reviews. Keep prior
+   outputs out of model task directories.
 3. Freeze the qualified binary, candidate fingerprint, native CLI versions,
    prompts, help hashes and experiment scripts. Verify exact model/effort access
    with a predeclared pilot. Preserve the pilot and state whether it counts in

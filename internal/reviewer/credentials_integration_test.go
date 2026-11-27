@@ -60,7 +60,7 @@ func TestPromptEvidenceSurvivesTrustedRecheck(t *testing.T) {
 	// source. The embedded JSON record must receive recursive redaction too.
 	input := []byte("Review this source without executing it.\n" + `{"source":"Example: {\"access_token\":\"opaque-example-secret\"}. Independent finding survives."}` + "\n")
 	dir := t.TempDir()
-	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/cat", Stdin: input, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/cat", Stdin: input, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 	result.Zero()
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestNativeProcessRetainsSecurityDiscussionButWithholdsKeyPayload(t *testing
 		input.WriteByte('\n')
 	}
 	dir := t.TempDir()
-	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/cat", Stdin: []byte(input.String()), Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/cat", Stdin: []byte(input.String()), Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}})
 	result.Zero()
 	if err != nil {
 		t.Fatal(err)

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 )
 
@@ -65,8 +64,8 @@ func TestCustomizedBlocksPersistAllValuesAcrossDefaultsChanges(t *testing.T) {
 	if before.Settings.ReviewerInstances()[0].Reasoning != "low" || len(before.Settings.ReviewerInstances()) != 5 {
 		t.Fatal("earlier snapshot mutated")
 	}
-	// Snapshots contain resolved settings only and strict historical decoders
-	// still accept the Settings shape (no sparse override fields escape).
+	// Snapshots contain resolved settings only. The strict decoder accepts
+	// the Settings shape.
 	raw, _ := json.Marshal(after)
 	var snap Snapshot
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -76,9 +75,6 @@ func TestCustomizedBlocksPersistAllValuesAcrossDefaultsChanges(t *testing.T) {
 	}
 	if err := snap.Validate(); err != nil {
 		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "reviewer_fields") || strings.Contains(string(raw), "synthesis_fields") || strings.Contains(string(raw), "reviewer_order") {
-		t.Fatal("sparse state leaked into snapshot")
 	}
 	delete(loaded.Repositories, "42")
 	reset, err := loaded.Resolve(42)

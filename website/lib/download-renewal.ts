@@ -13,10 +13,6 @@ import {
   type DownloadAuthorization,
 } from "./installation-downloads.ts";
 
-// Marks a request whose creation proved the installation's original download
-// authority. Requests without it are never shown for approval.
-const PROVEN = "installation-renewal-proof-v1";
-
 export type DownloadRenewal = {
   id: string;
   installation: string;
@@ -24,7 +20,6 @@ export type DownloadRenewal = {
   claimHash: string;
   expires: number;
   status: "pending" | "ready" | "denied";
-  origin?: typeof PROVEN;
   encryptedToken?: string;
   grantExpires?: number;
 };
@@ -135,7 +130,6 @@ export class DownloadRenewals {
         release: value.release_id,
         claimHash: value.claim_digest,
         status: "pending",
-        origin: PROVEN,
         expires: this.downloads.now() + 600_000,
       };
       try {
@@ -148,7 +142,6 @@ export class DownloadRenewals {
     }
     if (
       !saved ||
-      saved.data.origin !== PROVEN ||
       saved.data.installation !== value.installation_id ||
       saved.data.release !== value.release_id ||
       saved.data.claimHash !== value.claim_digest
@@ -172,13 +165,6 @@ export class DownloadRenewals {
   }
   async preview(id: string, account: AccountRecord) {
     const saved = await this.request(id);
-    // Requests saved before creation required proof are never approvable.
-    if (saved.data.origin !== PROVEN)
-      reject(
-        409,
-        "renewal_unproven",
-        "This request did not come from your installation's AWS setup. Request download renewal again from AWS installation progress.",
-      );
     const installation = await this.store.get<Installation>(
       `installation/${saved.data.installation}`,
     );

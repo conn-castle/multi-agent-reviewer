@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func runFixture(fx *fixture) (Result, *FakePublisher, *MemoryDB, error) {
@@ -36,7 +38,6 @@ func requireRejected(t *testing.T, fx *fixture, want string) {
 func (fx *fixture) setNormalized(doc []byte) {
 	fx.normalized = doc
 	fx.normalization.NormalizationOutput = &manifests.RetainedObject{Path: "extraction-output", SizeBytes: int64(len(doc)), SHA256: sumOf(doc)}
-	fx.putBytes(manifests.NormalizationPath(fx.normalization.ReviewerKey(), fx.normID, "extraction-output"), doc)
 	fx.putManifests()
 }
 
@@ -105,10 +106,14 @@ func TestPublishRejectsWarningsNotLinkedToVerifiedFindings(t *testing.T) {
 			if tc.name == "reviewer without normalization" {
 				// putManifests links every warning to the Codex normalization;
 				// restore the Grok path so only the missing linkage remains.
-				fx.warnings.Warnings[0].Normalization.Path = manifests.NormalizationAttemptPath(reviewer.Grok, fx.normID)
-				wsize, wsum := artifacts.HashBytes(fx.putJSON(manifests.ConsolidationWarningsPath(fx.normID), fx.warnings))
+				fx.warnings.Warnings[0].Normalization.Path = manifests.NormalizeResultPath(reviewer.Grok, fx.normID)
+				raw, err := json.Marshal(fx.warnings)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wsize, wsum := artifacts.HashBytes(raw)
 				fx.norm.Warnings = &manifests.RetainedObject{Path: "warnings", SizeBytes: wsize, SHA256: wsum}
-				fx.putJSON(manifests.ConsolidationAttemptPath(fx.normID), fx.norm)
+				fx.putConsolidation()
 			}
 			requireRejected(t, fx, tc.want)
 		})
@@ -119,23 +124,68 @@ func TestPublishRejectsWarningsNotLinkedToVerifiedFindings(t *testing.T) {
 		fx.putManifests()
 		requireRejected(t, fx, "do not match the consolidation attempt")
 	})
-	t.Run("corrupt bytes", func(t *testing.T) {
-		fx := newFixture(t)
-		fx.putBytes(manifests.ConsolidationWarningsPath(fx.normID), []byte(`{"tampered":true}`+"\n"))
-		requireRejected(t, fx, "retained output could not be verified")
-	})
-	t.Run("missing object", func(t *testing.T) {
-		fx := newFixture(t)
-		delete(fx.store.objects, fx.key(manifests.ConsolidationWarningsPath(fx.normID)))
-		requireRejected(t, fx, "retained output could not be verified")
-	})
 	t.Run("missing identity", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.putManifests()
 		fx.norm.Warnings = nil
-		fx.putJSON(manifests.ConsolidationAttemptPath(fx.normID), fx.norm)
+		fx.putConsolidation()
 		requireRejected(t, fx, "missing output")
 	})
+	for _, tc := range []struct {
+		name   string
+		mutate func([]byte) []byte
+	}{
+		{"tampered embedded warnings", func(body []byte) []byte {
+			return bytes.Replace(body, []byte("Advisory."), []byte("Tampered."), 1)
+		}},
+		{"removed embedded warnings", func([]byte) []byte { return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.warnings.Warnings = []manifests.FidelityWarningRecord{valid(fx)}
+			fx.putManifests()
+			path := manifests.ConsolidateResultPath(fx.normID)
+			result, err := manifests.DecodeConsolidateResult(fx.store.objects[fx.key(path)])
+			if err != nil {
+				t.Fatalf("valid Consolidate fixture: %v", err)
+			}
+			// Keep the manifest's warning pin while changing the embedded bytes.
+			result.Warnings = tc.mutate(result.Warnings)
+			fx.putBytes(path, testevidence.Gzip(t, result))
+			requireRejected(t, fx, "embedded warnings failed size or checksum verification")
+		})
+	}
+}
+
+func TestPublishRejectsTamperedNormalizeMembers(t *testing.T) {
+	for _, tc := range []struct {
+		member string
+		mutate func(*manifests.NormalizeResult)
+	}{
+		{"instruction", func(r *manifests.NormalizeResult) {
+			r.Instruction = bytes.Repeat([]byte{'x'}, len(r.Instruction))
+		}},
+		{"call log", func(r *manifests.NormalizeResult) {
+			r.CallLog = []byte("[]\n\n")
+		}},
+	} {
+		t.Run(tc.member, func(t *testing.T) {
+			fx := newFixture(t)
+			link := fx.norm.Input.Providers[0].Normalization
+			result, err := manifests.DecodeNormalizeResult(fx.store.objects[fx.key(link.Path)])
+			if err != nil {
+				t.Fatalf("valid Normalize fixture: %v", err)
+			}
+			// Only update the enclosing result's pin so Publish checks the
+			// changed member against its original manifest pin.
+			tc.mutate(&result)
+			raw := testevidence.Gzip(t, result)
+			fx.putBytes(link.Path, raw)
+			link.SizeBytes, link.SHA256 = artifacts.HashBytes(raw)
+			fx.putConsolidation()
+			requireRejected(t, fx, "embedded "+tc.member+" failed size or checksum verification")
+		})
+	}
 }
 
 func TestPublishRejectsMismatchedNormalizationLinkage(t *testing.T) {
@@ -146,17 +196,18 @@ func TestPublishRejectsMismatchedNormalizationLinkage(t *testing.T) {
 		{"source digest", "not linked to the native review", func(fx *fixture) { fx.normalization.Input.Source.SHA256 = strings.Repeat("e", 64) }},
 		{"provider attempt manifest", "not linked to the provider attempt", func(fx *fixture) { fx.normalization.Input.ProviderAttempt.SizeBytes++ }},
 		{"run manifest", "not linked to the run manifest", func(fx *fixture) { fx.normalization.Input.RunManifest.SHA256 = strings.Repeat("e", 64) }},
-		{"run", "does not match its reviewer or consolidation attempt", func(fx *fixture) { fx.normalization.RunID = "otherrunidentity" }},
-		// Internally consistent manifests for another attempt: only the
-		// Publish task's cross-manifest linkage can reject them.
-		{"provider attempt", "does not match its reviewer or consolidation attempt", func(fx *fixture) {
+		{"run", "normalization manifest could not be verified", func(fx *fixture) { fx.normalization.RunID = "otherrunidentity" }},
+		// The loader rejects a result stored under a different branch or attempt.
+		{"provider attempt", "normalization manifest could not be verified", func(fx *fixture) {
 			fx.normalization.ProviderAttemptID = "codexattempt0002"
-			fx.normalization.Input.ProviderAttempt.Path = manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0002")
-			fx.normalization.Input.Source.Path = manifests.ProviderOutputPath(reviewer.Codex, "codexattempt0002")
 		}},
-		{"normalization attempt", "does not match its reviewer or consolidation attempt", func(fx *fixture) {
+		{"normalization attempt", "normalization manifest could not be verified", func(fx *fixture) {
 			fx.normalization.ConsolidationAttemptID = "othernormattempt"
-			fx.normalization.ExecutionEvidence.Path = manifests.NormalizationPath(reviewer.Codex, "othernormattempt", "evidence/call-1/index.json")
+		}},
+		// The path uses the same reviewer key, but the bound Review manifest
+		// omitted the reviewer ID. Publish requires the exact identity.
+		{"reviewer ID alias", "normalization attempt does not match its reviewer or consolidation attempt", func(fx *fixture) {
+			fx.normalization.ReviewerID = reviewer.Codex
 		}},
 		{"model selection", "normalization model does not match", func(fx *fixture) { fx.normalization.Reasoning = "high" }},
 		{"agent selection", "normalization model does not match", func(fx *fixture) { fx.normalization.Agent = reviewer.Claude }},
@@ -171,18 +222,24 @@ func TestPublishRejectsMismatchedNormalizationLinkage(t *testing.T) {
 			requireRejected(t, fx, tc.want)
 		})
 	}
-	t.Run("reviewer instance", func(t *testing.T) {
+	t.Run("different reviewer at the expected path", func(t *testing.T) {
 		fx := newFixture(t)
-		// The same bytes at another reviewer's canonical path must not be
-		// accepted for this reviewer.
 		fx.normalization.ReviewerID = "codex-other"
-		fx.normalization.ExecutionEvidence.Path = manifests.NormalizationPath("codex-other", fx.normID, "evidence/call-1/index.json")
-		raw := fx.putJSON(manifests.NormalizationAttemptPath("codex-other", fx.normID), fx.normalization)
-		size, sum := artifacts.HashBytes(raw)
-		fx.norm.Input.Providers[0].Normalization = &manifests.LinkedObject{Path: manifests.NormalizationAttemptPath(reviewer.Codex, fx.normID), SizeBytes: size, SHA256: sum}
-		fx.putBytes(manifests.NormalizationAttemptPath(reviewer.Codex, fx.normID), raw)
-		fx.putJSON(manifests.ConsolidationAttemptPath(fx.normID), fx.norm)
-		requireRejected(t, fx, "does not match its reviewer or consolidation attempt")
+		reviewPath := manifests.ReviewResultPath(fx.normalization.Provider, fx.normalization.ReviewerKey(), fx.providerID)
+		fx.normalization.Input.ProviderAttempt.Path = reviewPath
+		fx.normalization.Input.Source.Path = reviewPath
+		fx.putManifests()
+
+		link := fx.norm.Input.Providers[0].Normalization
+		otherPath := link.Path
+		raw := fx.store.objects[fx.key(otherPath)]
+		expectedPath := manifests.NormalizeResultPath(fx.provider.ReviewerKey(), fx.normID)
+		fx.putBytes(expectedPath, raw)
+		delete(fx.store.objects, fx.key(otherPath))
+		// The linked size and digest still match the bytes at the expected key.
+		link.Path = expectedPath
+		fx.putConsolidation()
+		requireRejected(t, fx, "Normalize result does not match its reviewer or consolidation attempt")
 	})
 }
 
@@ -236,7 +293,7 @@ func TestPublishRecordsFailedConsolidationBeforeInputOnlyWithVerifiedSelection(t
 			case "mismatched model":
 				fx.norm.Model = "other-model"
 			}
-			fx.putJSON(manifests.ConsolidationAttemptPath(fx.normID), fx.norm)
+			fx.putConsolidation()
 			if change == "omitted Claude agent" || change == "mismatched model" {
 				requireRejected(t, fx, map[bool]string{true: "agent", false: "does not match the consolidation selection"}[change == "omitted Claude agent"])
 				return
@@ -251,27 +308,21 @@ func TestPublishRecordsFailedConsolidationBeforeInputOnlyWithVerifiedSelection(t
 
 func TestPublishVerifiesEveryMandatoryNormalizationArtifact(t *testing.T) {
 	for _, tc := range []struct {
-		name, object, want string
-		body               []byte
+		name string
+		body []byte
 	}{
-		{"missing manifest", "manifest.json", "normalization manifest could not be verified", nil},
-		{"corrupt manifest", "manifest.json", "normalization manifest could not be verified", []byte("{")},
-		{"missing output", "extraction-output", "retained output could not be verified", nil},
-		{"corrupt output", "extraction-output", "retained output could not be verified", []byte(`{"version":"x"}`)},
-		{"missing instruction", "instruction", "versioned artifact could not be verified", nil},
-		{"tampered instruction", "instruction", "versioned artifact could not be verified", []byte("rewrite freely")},
-		{"missing call log", "call-log", "retained output could not be verified", nil},
-		{"missing execution evidence", "evidence/call-1/index.json", "normalization execution evidence could not be verified", nil},
+		{"missing result", nil},
+		{"corrupt result", []byte("{")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)
-			key := fx.key(manifests.NormalizationPath(reviewer.Codex, fx.normID, tc.object))
+			key := fx.key(manifests.NormalizeResultPath(reviewer.Codex, fx.normID))
 			if tc.body == nil {
 				delete(fx.store.objects, key)
 			} else {
 				fx.store.objects[key] = tc.body
 			}
-			requireRejected(t, fx, tc.want)
+			requireRejected(t, fx, "normalization manifest could not be verified")
 		})
 	}
 	t.Run("output for another source", func(t *testing.T) {
@@ -282,7 +333,7 @@ func TestPublishVerifiesEveryMandatoryNormalizationArtifact(t *testing.T) {
 	t.Run("successful native without normalization", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.norm.Input.Providers[0].Normalization = nil
-		fx.putJSON(manifests.ConsolidationAttemptPath(fx.normID), fx.norm)
+		fx.putConsolidation()
 		requireRejected(t, fx, "normalization identity is invalid")
 	})
 }
@@ -430,16 +481,6 @@ func TestPublishVerifiesEachUnavailableDiagnosticRendering(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestPublishRejectsCurrentNonCommentEvent(t *testing.T) {
-	fx := newFixture(t)
-	canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":"1 of 1 reviewer completed. No findings were reported.","event":"APPROVE","inline_comments":[]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(canonical.Canonical)
-	requireRejected(t, fx, "not a COMMENT review")
 }
 
 func quote(value string) string {

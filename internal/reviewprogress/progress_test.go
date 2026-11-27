@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
 // This exercises real conditional transactions, not a mock of their semantics.
@@ -36,7 +37,14 @@ func TestDynamoAdmissionAndCoverage(t *testing.T) {
 	if err = dynamodb.NewTableExistsWaiter(api).Wait(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(table)}, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	s := DynamoStore{API: api, Table: table}
+	// Admission begins at epoch zero in the fixture.
+	control := maintenance.Key(maintenance.Control)
+	control["admission_open"] = &types.AttributeValueMemberBOOL{Value: true}
+	control["admission_epoch"] = maintenance.N(0)
+	if _, err := api.PutItem(ctx, &dynamodb.PutItemInput{TableName: &table, Item: control}); err != nil {
+		t.Fatal(err)
+	}
+	s := DynamoStore{API: api, Table: table, LifecycleTable: table}
 	request := func(pr, n int, auto bool) Request {
 		return Request{RepositoryID: 1, PullNumber: pr, RunID: fmt.Sprintf("run%013d", n), Head: fmt.Sprintf("%040x", n), Base: fmt.Sprintf("%040x", 1000), Automatic: auto, Limit: 2}
 	}
@@ -209,5 +217,13 @@ func TestDynamoAdmissionAndCoverage(t *testing.T) {
 	}
 	if _, err := s.Admit(ctx, manualEmpty); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDynamoAdmissionRequiresLifecycleTable(t *testing.T) {
+	store := DynamoStore{Table: "review-history"}
+	request := Request{RepositoryID: 42, PullNumber: 7, RunID: "abcdefghijklmnop"}
+	if _, err := store.Admit(t.Context(), request); err == nil || err.Error() != "review admission requires the lifecycle table" {
+		t.Fatalf("unfenced admission error: %v", err)
 	}
 }

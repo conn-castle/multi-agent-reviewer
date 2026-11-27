@@ -20,10 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
-const (
-	TaskResultSchema   = "publish-result.v2"
-	taskResultSchemaV1 = "publish-result.v1"
-)
+const TaskResultSchema = "publish-result.v2"
 
 var finalizedAtFormat = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$`)
 
@@ -126,34 +123,21 @@ func DecodeTaskResult(body []byte, run string, generation int64, redrive int32) 
 	if !exactResultFields(fields, reflect.TypeFor[TaskResult]()) {
 		return r, failure.New("publish result has an unexpected field or object shape")
 	}
-	var schema string
-	if err := json.Unmarshal(fields["schema_version"], &schema); err != nil {
-		return r, failure.New("publish result schema is invalid")
+	var wire taskResultV2
+	if err := manifests.DecodeJSON(body, &wire); err != nil {
+		return r, failure.Wrap("publish result JSON is invalid", err)
 	}
-	switch schema {
-	case TaskResultSchema:
-		var v2 taskResultV2
-		if err := manifests.DecodeJSON(body, &v2); err != nil {
-			return r, failure.Wrap("publish result JSON is invalid", err)
+	r = wire.TaskResult
+	r.GitHubReviewID = wire.GitHubReviewID
+	if rawID := fields["github_review_id"]; rawID != nil {
+		var id string
+		if err := json.Unmarshal(rawID, &id); err != nil ||
+			r.GitHubReviewID <= 0 || id != strconv.FormatInt(r.GitHubReviewID, 10) {
+			return r, failure.New("publish result review ID must be a canonical positive decimal string")
 		}
-		r = v2.TaskResult
-		r.GitHubReviewID = v2.GitHubReviewID
-		if rawID := fields["github_review_id"]; rawID != nil {
-			var id string
-			if err := json.Unmarshal(rawID, &id); err != nil ||
-				r.GitHubReviewID <= 0 || id != strconv.FormatInt(r.GitHubReviewID, 10) {
-				return r, failure.New("publish result review ID must be a canonical positive decimal string")
-			}
-		}
-	case taskResultSchemaV1:
-		if err := manifests.DecodeJSON(body, &r); err != nil {
-			return r, failure.Wrap("publish result JSON is invalid", err)
-		}
-	default:
-		return r, failure.New("publish result identity or schema is invalid")
 	}
 	if !artifacts.ValidID(run) || generation < 0 || redrive < 0 ||
-		r.SchemaVersion != schema || r.RunID != run || r.Generation != generation || r.RedriveCount != redrive {
+		r.SchemaVersion != TaskResultSchema || r.RunID != run || r.Generation != generation || r.RedriveCount != redrive {
 		return r, failure.New("publish result identity or schema is invalid")
 	}
 	// Zero is a valid identity component, but omission and null are invalid.
@@ -164,13 +148,13 @@ func DecodeTaskResult(body []byte, run string, generation int64, redrive int32) 
 	}
 	recorded := r.HistoryRunID != ""
 	hasReview := r.GitHubReviewID > 0
-	fixtureReview := schema == TaskResultSchema && r.Fixture && recorded
+	fixtureReview := r.Fixture && recorded
 	if logctx.Token(r.Classification) == "" || r.GitHubReviewID < 0 ||
 		recorded && r.HistoryRunID != run || r.Marker != "" && r.Marker != MarkerLine(run) ||
 		hasReview && (r.Marker == "" || r.Fixture && !fixtureReview) {
 		return r, failure.New("publish result facts are invalid")
 	}
-	if schema == TaskResultSchema && recorded {
+	if recorded {
 		var at string
 		if r.FinalizedAt == nil || r.FinalizedAt.IsZero() || r.FinalizedAt.Year() == 0 ||
 			json.Unmarshal(fields["finalized_at"], &at) != nil || !finalizedAtFormat.MatchString(at) {
@@ -179,7 +163,7 @@ func DecodeTaskResult(body []byte, run string, generation int64, redrive int32) 
 	} else if fields["finalized_at"] != nil {
 		return r, failure.New("publish result has an unexpected finalization time")
 	}
-	if schema == TaskResultSchema && recorded && hasReview {
+	if recorded && hasReview {
 		if !validPublicationURL(r.GitHubReviewURL) || r.PublisherLogin == "" {
 			return r, failure.New("recorded review identity is incomplete")
 		}
@@ -270,12 +254,7 @@ func WriteTaskResult(ctx context.Context, store artifacts.Store, bucket string, 
 
 func sameTaskFacts(existing, next TaskResult) bool {
 	prior, current := existing.TaskFacts, next.TaskFacts
-	if existing.SchemaVersion == taskResultSchemaV1 {
-		current.GitHubReviewURL, current.PublisherLogin = "", ""
-		if prior.Fixture {
-			current.GitHubReviewID = 0
-		}
-	} else if prior.FinalizedAt != nil && prior.GitHubReviewID > 0 &&
+	if prior.FinalizedAt != nil && prior.GitHubReviewID > 0 &&
 		(current.FinalizedAt == nil || !prior.FinalizedAt.Equal(*current.FinalizedAt)) {
 		return false
 	}

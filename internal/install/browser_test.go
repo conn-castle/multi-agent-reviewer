@@ -22,8 +22,9 @@ func TestBootstrapCompletionRequiresExactOwnedInventory(t *testing.T) {
 	f.resources = []cfntypes.StackResourceSummary{{LogicalResourceId: aws.String("Management1234ABCD"), ResourceType: aws.String("AWS::Lambda::Function")}, {LogicalResourceId: aws.String("ManagementFunctionUrl1234ABCD"), ResourceType: aws.String("AWS::Lambda::Url")}}
 	raw, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Management1234ABCD": map[string]string{"Type": "AWS::Lambda::Function"}, "ManagementFunctionUrl1234ABCD": map[string]string{"Type": "AWS::Lambda::Url"}}})
 	c := &bootstrapCloud{resources: f, release: testNew, template: raw}
-	if err := c.validateCompletion(context.Background(), stack, "other"); err == nil {
-		t.Fatal("cross-release bootstrap completion accepted")
+	var problem *Error
+	if err := c.validateCompletion(context.Background(), stack, testOther); !errors.As(err, &problem) || problem.Reason != "bootstrap_release_mismatch" {
+		t.Fatalf("expected exact bootstrap release refusal: %v", err)
 	}
 	f.resources = append(f.resources, cfntypes.StackResourceSummary{LogicalResourceId: aws.String("ReviewMachine1234ABCD"), ResourceType: aws.String("AWS::StepFunctions::StateMachine")})
 	if err := c.validateCompletion(context.Background(), stack, testNew); err == nil {
@@ -117,7 +118,7 @@ func TestBrowserSetupResumesExactReleaseWithoutCreatingResources(t *testing.T) {
 				}
 				params = fmt.Sprintf(`<Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member>%s</Parameters>`, id, params)
 				w.Header().Set("Content-Type", "text/xml")
-				fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>%s</StackStatus><CreationTime>2026-10-16T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags>%s<Outputs>`, stackName, stackName, status, b.ID(), params)
+				fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>%s</StackStatus><CreationTime>2026-10-16T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags>%s<Outputs>`, stackName, stackName, status, params)
 				for key, value := range outputs {
 					fmt.Fprintf(w, "<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>", key, value)
 				}
@@ -145,16 +146,6 @@ func TestBrowserSetupResumesExactReleaseWithoutCreatingResources(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestBrowserCompletionRejectsCompleteInstallationWithoutLegacyFallback(t *testing.T) {
-	c := &bootstrapCloud{release: testNew}
-	for _, id := range []string{"release", "another", "another-bootstrap"} {
-		stack := &cfntypes.Stack{Tags: []cfntypes.Tag{{Key: aws.String("mar:release-id"), Value: aws.String(id)}}}
-		if err := c.validateCompletion(context.Background(), stack, testNew); err == nil {
-			t.Fatalf("non-bootstrap release %s accepted as setup completion", id)
-		}
 	}
 }
 
@@ -261,17 +252,14 @@ func TestBrowserCompletionJoinPreservesEndpointsAndReportsRollback(t *testing.T)
 
 func TestBrowserAttachmentTargetsMustBeNewApplicationSecrets(t *testing.T) {
 	for _, tc := range []struct {
-		name, bootstrapType, bootstrapWriter         string
-		binding                                      any
-		allowed, noBootstrap, noAttachment, rotation bool
+		name, bootstrapType, bootstrapWriter string
+		binding                              any
+		allowed, noAttachment, rotation      bool
 	}{
 		{name: "direct Ref to new secret", binding: map[string]any{"Ref": "NewSecret"}, allowed: true},
-		{name: "no bootstrap external attachment", binding: "external-secret", noBootstrap: true},
-		{name: "no bootstrap local new secret", binding: map[string]any{"Ref": "NewSecret"}, noBootstrap: true, allowed: true},
 		{name: "bootstrap external attachment only", bootstrapWriter: "AWS::SecretsManager::SecretTargetAttachment", noAttachment: true},
 		{name: "bootstrap rotation only", bootstrapWriter: "AWS::SecretsManager::RotationSchedule", noAttachment: true},
 		{name: "application rotation with bootstrap", rotation: true, noAttachment: true},
-		{name: "application rotation without bootstrap", rotation: true, noAttachment: true, noBootstrap: true},
 		{name: "external secret name", binding: "external-secret"},
 		{name: "parameter Ref", binding: map[string]any{"Ref": "GitHubAppId"}},
 		{name: "non-secret resource", binding: map[string]any{"Ref": "Task"}},
@@ -287,7 +275,7 @@ func TestBrowserAttachmentTargetsMustBeNewApplicationSecrets(t *testing.T) {
 			if err := json.Unmarshal(b.ApplicationTemplate, &app); err != nil {
 				t.Fatal(err)
 			}
-			if err := json.Unmarshal(applicationTemplate(releaseParameters), &boot); err != nil {
+			if err := json.Unmarshal(b.BootstrapTemplate, &boot); err != nil {
 				t.Fatal(err)
 			}
 			resources := app["Resources"].(map[string]any)
@@ -309,9 +297,7 @@ func TestBrowserAttachmentTargetsMustBeNewApplicationSecrets(t *testing.T) {
 				boot["Resources"].(map[string]any)["NewSecret"] = map[string]any{"Type": tc.bootstrapType}
 			}
 			b.ApplicationTemplate, _ = json.Marshal(app)
-			if !tc.noBootstrap {
-				b.BootstrapTemplate, _ = json.Marshal(boot)
-			}
+			b.BootstrapTemplate, _ = json.Marshal(boot)
 			if tc.bootstrapType != "" {
 				// This inventory is legitimate; only the attachment target proof fails.
 				f := newUpdateCloud()

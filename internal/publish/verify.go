@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -78,12 +77,6 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 		if err := linkProvider(req, run, ref, provider); err != nil {
 			return verified{}, err
 		}
-		if provider.NativeOutput != nil && native == nil {
-			native, err = retainedBytes(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID), findings.NativeBodyLimitBytes)
-			if err != nil {
-				return verified{}, err
-			}
-		}
 		if provider.RecordedBy == "orchestration" {
 			launchRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity(*provider.LaunchEvidence), maxManifestBytes)
 			if err != nil {
@@ -122,22 +115,10 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 		return verified{}, s3OrVerify(&objectFailure{path: ref.Path, cause: artifacts.ErrIntegrity}, "consolidation attempt manifest could not be verified")
 	}
 	norm := commit.Manifest
-	legacy := ref.Path == manifests.ConsolidationAttemptPath(norm.ConsolidationAttemptID)
 	if err := linkConsolidation(req, run, providers, norm); err != nil {
 		return verified{}, err
 	}
 	out.Consolidation = &norm
-	if legacy {
-		if err := attestVersioned(ctx, store, req, norm.Instruction, manifests.ConsolidationInstructionPath(norm.ConsolidationAttemptID)); err != nil {
-			return verified{}, err
-		}
-		if err := attestVersioned(ctx, store, req, norm.OutputSchema, manifests.ConsolidationSchemaPath(norm.ConsolidationAttemptID)); err != nil {
-			return verified{}, err
-		}
-		if err := attestRetained(ctx, store, req, norm.CallLog, manifests.ConsolidationCallLogPath(norm.ConsolidationAttemptID)); err != nil {
-			return verified{}, err
-		}
-	}
 	var reviewerByFinding map[string]string
 	if norm.Input != nil {
 		reviewerByFinding, err = verifyNormalizations(ctx, store, req, run, providers, natives, norm)
@@ -152,7 +133,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if norm.Outcome != "success" {
 		return out, nil
 	}
-	out.Warnings, err = verifyWarnings(ctx, store, req, norm, reviewerByFinding, commit.Warnings)
+	out.Warnings, err = verifyWarnings(req, norm, reviewerByFinding, commit.Warnings)
 	if err != nil {
 		return verified{}, err
 	}
@@ -160,16 +141,6 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 		return verified{}, fail("verify", "successful consolidation attempt is missing output")
 	}
 	normalized := commit.Output
-	if legacy {
-		normalized, err = getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
-			Path:      manifests.ConsolidationOutputPath(norm.ConsolidationAttemptID),
-			SizeBytes: norm.ConsolidatedOutput.SizeBytes,
-			SHA256:    norm.ConsolidatedOutput.SHA256,
-		}, findings.OutputLimitBytes)
-		if err != nil {
-			return verified{}, s3OrVerify(err, "consolidated output could not be verified")
-		}
-	}
 	if reviewer.ContainsCredential(normalized) {
 		return verified{}, fail("verify", "consolidated output contained a credential and was discarded")
 	}
@@ -193,9 +164,6 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 // reviewer outcomes without rewriting it: one COMMENT publication that names
 // every unavailable reviewer.
 func requireCurrentReview(review findings.Review, run prepare.Manifest, providers []manifests.ProviderAttempt) error {
-	if review.Event != findings.EventComment {
-		return fail("verify", "consolidated output is not a COMMENT review")
-	}
 	for _, provider := range providers {
 		if provider.Outcome == "success" && provider.NativeOutput != nil {
 			continue
@@ -313,7 +281,7 @@ func linkConsolidation(req Request, run prepare.Manifest, providers []manifests.
 	if norm.RunID != req.RunID {
 		return fail("verify", "consolidation attempt does not match the run")
 	}
-	if req.ConsolidationAttempt == nil || !manifests.IsConsolidateCommit(req.ConsolidationAttempt.Path, norm.ConsolidationAttemptID) {
+	if req.ConsolidationAttempt == nil || req.ConsolidationAttempt.Path != manifests.ConsolidateResultPath(norm.ConsolidationAttemptID) {
 		return fail("verify", "consolidation attempt path does not match the attempt identity")
 	}
 	if run.Settings != nil {
@@ -366,7 +334,7 @@ func linkConsolidation(req Request, run prepare.Manifest, providers []manifests.
 		if item.NativeOutput == nil {
 			return fail("verify", "consolidation attempt is missing native output identity")
 		}
-		wantNative := manifests.NativeSourcePath(ref.Attempt.Path, provider.Provider, provider.ProviderAttemptID)
+		wantNative := ref.Attempt.Path
 		if item.NativeOutput.Path != wantNative ||
 			item.NativeOutput.SHA256 != provider.NativeOutput.SHA256 ||
 			item.NativeOutput.SizeBytes != provider.NativeOutput.SizeBytes {
@@ -433,36 +401,6 @@ func verifyNormalizations(ctx context.Context, store artifacts.Store, req Reques
 		}
 		key := m.ReviewerKey()
 		output := commit.Findings
-		if ref.Path == manifests.NormalizationAttemptPath(key, m.ConsolidationAttemptID) {
-			objectPath := func(name string) string { return manifests.NormalizationPath(key, m.ConsolidationAttemptID, name) }
-			if err := attestVersioned(ctx, store, req, m.Instruction, objectPath(manifests.NormalizationInstructionName)); err != nil {
-				return nil, err
-			}
-			if err := attestRetained(ctx, store, req, m.CallLog, objectPath(manifests.NormalizationCallLogName)); err != nil {
-				return nil, err
-			}
-			if e := m.ExecutionEvidence; e != nil && e.SHA256 != "" {
-				ref := manifests.ObjectIdentity{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}
-				var body bytes.Buffer
-				parts := strings.HasPrefix(e.Path, objectPath(agentoutput.Folder))
-				var dest io.Writer = io.Discard
-				if parts {
-					dest = &body
-				}
-				if err := getVerified(ctx, store, req.Bucket, req.RunID, ref, dest); err != nil {
-					return nil, s3OrVerify(err, "normalization execution evidence could not be verified")
-				}
-				if parts {
-					if err := agentoutput.VerifyTerminal(e.Path, body.Bytes(), e.Complete); err != nil {
-						return nil, failCause("verify", "normalization execution evidence is invalid", err)
-					}
-				}
-			}
-			output, err = retainedBytes(ctx, store, req, m.NormalizationOutput, objectPath(manifests.NormalizationOutputName), findings.OutputLimitBytes)
-			if err != nil {
-				return nil, err
-			}
-		}
 		normalized, err := findings.ValidateNormalizationForInstruction(providerSource(run, provider, natives[i]), output, m.Instruction.Version)
 		if err != nil {
 			return nil, fail("verify", "normalization output failed revalidation")
@@ -480,14 +418,7 @@ func verifyNormalizations(ctx context.Context, store artifacts.Store, req Reques
 // verifyWarnings attests the protected fidelity warnings and links every
 // warning to a verified finding, its reviewer normalization and a verified
 // published-group representative. Warnings stay advisory.
-func verifyWarnings(ctx context.Context, store artifacts.Store, req Request, norm manifests.ConsolidationAttempt, findings map[string]string, raw []byte) ([]manifests.FidelityWarningRecord, error) {
-	if raw == nil {
-		var err error
-		raw, err = retainedBytes(ctx, store, req, norm.Warnings, manifests.ConsolidationWarningsPath(norm.ConsolidationAttemptID), manifests.MaxWarningsBytes)
-		if err != nil {
-			return nil, err
-		}
-	}
+func verifyWarnings(req Request, norm manifests.ConsolidationAttempt, findings map[string]string, raw []byte) ([]manifests.FidelityWarningRecord, error) {
 	if raw == nil {
 		return nil, fail("verify", "successful consolidation attempt is missing fidelity warnings")
 	}
@@ -531,59 +462,6 @@ func ValidateWarningLinks(w manifests.FidelityWarningRecord, normalizations map[
 
 func sameObject(link manifests.LinkedObject, ident manifests.ObjectIdentity) bool {
 	return link.Path == ident.Path && link.SizeBytes == ident.SizeBytes && link.SHA256 == ident.SHA256
-}
-
-func attestRetained(ctx context.Context, store artifacts.Store, req Request, obj *manifests.RetainedObject, path string) error {
-	if obj == nil {
-		return nil
-	}
-	if obj.Path != lastPath(path) {
-		return fail("verify", "retained output path is invalid")
-	}
-	if err := getDiscard(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
-		Path: path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256,
-	}); err != nil {
-		return s3OrVerify(err, "retained output could not be verified")
-	}
-	return nil
-}
-
-// retainedBytes verifies and returns an optional retained object; nil means
-// the manifest references no object (required presence is checked by callers).
-func retainedBytes(ctx context.Context, store artifacts.Store, req Request, obj *manifests.RetainedObject, path string, maxSize int64) ([]byte, error) {
-	if obj == nil {
-		return nil, nil
-	}
-	if obj.Path != lastPath(path) {
-		return nil, fail("verify", "retained output path is invalid")
-	}
-	body, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{Path: path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256}, maxSize)
-	if err != nil {
-		return nil, s3OrVerify(err, "retained output could not be verified")
-	}
-	return body, nil
-}
-
-func attestVersioned(ctx context.Context, store artifacts.Store, req Request, obj *manifests.VersionedObject, path string) error {
-	if obj == nil {
-		return nil
-	}
-	if obj.Path != lastPath(path) {
-		return fail("verify", "versioned artifact path is invalid")
-	}
-	if err := getDiscard(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
-		Path: path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256,
-	}); err != nil {
-		return s3OrVerify(err, "versioned artifact could not be verified")
-	}
-	return nil
-}
-
-func lastPath(path string) string {
-	if i := strings.LastIndex(path, "/"); i >= 0 {
-		return path[i+1:]
-	}
-	return path
 }
 
 func runArtifact(run prepare.Manifest, path string) (manifests.ObjectIdentity, error) {
@@ -633,10 +511,6 @@ type objectFailure struct {
 
 func (e *objectFailure) Error() string { return e.cause.Error() }
 func (e *objectFailure) Unwrap() error { return e.cause }
-
-func getDiscard(ctx context.Context, store artifacts.Store, bucket, runID string, ident manifests.ObjectIdentity) error {
-	return getVerified(ctx, store, bucket, runID, ident, io.Discard)
-}
 
 func getVerified(ctx context.Context, store artifacts.Store, bucket, runID string, ident manifests.ObjectIdentity, dest io.Writer) error {
 	key, err := artifacts.RunKey(runID, ident.Path)

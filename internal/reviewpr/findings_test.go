@@ -309,13 +309,9 @@ func TestAllFailedProvidersSkipConsolidationAndStillPublish(t *testing.T) {
 		t.Fatalf("all-failed classification=%q outcome=%q", result.Publish.Classification, result.Publish.Outcome)
 	}
 	store := env.Store.(*memoryStore)
-	for _, key := range []string{
-		"runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz",
-		"runs/abcdefghijklmnop/normalization/aggregatenorm000/model-input",
-	} {
-		if _, ok := store.objects[key]; ok {
-			t.Fatalf("skipped normalization uploaded %s", key)
-		}
+	key := "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz"
+	if _, ok := store.objects[key]; ok {
+		t.Fatalf("skipped normalization uploaded %s", key)
 	}
 }
 
@@ -786,8 +782,7 @@ func TestConsolidationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	extKey, normKey := prefix+extPath, prefix+normPath
 	var got []string
 	for _, key := range ordered.keys {
-		if key == reviewKey || strings.HasPrefix(key, prefix+"normalize/") || strings.HasPrefix(key, prefix+"consolidate/") ||
-			strings.HasPrefix(key, prefix+"extraction/") || strings.HasPrefix(key, prefix+"normalization/") {
+		if key == reviewKey || strings.HasPrefix(key, prefix+"normalize/") || strings.HasPrefix(key, prefix+"consolidate/") {
 			got = append(got, key)
 		}
 	}
@@ -944,7 +939,7 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 	runID := "abcdefghijklmnop"
 	head := strings.Repeat("b", 40)
 	got, err := renderPreview(runID, head, findings.Review{
-		Event:           findings.EventRequestChanges,
+		Event:           findings.EventComment,
 		OverallMarkdown: "Please fix the widget.",
 		InlineComments: []findings.InlineComment{{
 			Body: "Rename this.",
@@ -965,7 +960,7 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 
 func TestPreviewOmitsFileCommentSection(t *testing.T) {
 	got, err := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{
-		Event:           findings.EventRequestChanges,
+		Event:           findings.EventComment,
 		OverallMarkdown: "Check previous navigation in ReviewDetail.",
 	})
 	if err != nil {
@@ -981,7 +976,7 @@ func TestPreviewOmitsFileCommentSection(t *testing.T) {
 
 func TestPreviewQuotesControlCharactersInPath(t *testing.T) {
 	got, err := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{
-		Event:           findings.EventApprove,
+		Event:           findings.EventComment,
 		OverallMarkdown: "Looks good.",
 		InlineComments: []findings.InlineComment{{
 			Body: "Check this.", Path: "odd\nname.go", Line: 1, Side: findings.SideRight,
@@ -997,7 +992,7 @@ func TestPreviewQuotesControlCharactersInPath(t *testing.T) {
 
 func TestPreviewReportsRenderFailure(t *testing.T) {
 	logs := captureLogs(t)
-	review := findings.Review{Event: findings.EventApprove, OverallMarkdown: "Looks good."}
+	review := findings.Review{Event: findings.EventComment, OverallMarkdown: "Looks good."}
 	_, renderErr := renderPreview("abcdefghijklmnop", "not-a-commit", review)
 	if renderErr == nil {
 		t.Fatal("invalid head rendered")

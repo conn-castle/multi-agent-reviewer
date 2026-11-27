@@ -237,8 +237,7 @@ approve SES production access, or change DNS.
    parameter; Amplify does not retain the token. Supply credentials through
    protected files, never command arguments, chat, or tracked files. An
    IAM-capable CloudFormation deployment is required. Verify the resulting App's
-   `repositoryCloneMethod` is `TOKEN`; `SSH` means the legacy deploy-key path
-   and fails qualification.
+   `repositoryCloneMethod` is `TOKEN`.
 5. Add the SES DKIM DNS records, confirm that the identity is verified, and
    check the region's SES account status. In the SES sandbox, the recipient
    must also be verified. Contact messages go to `contact@conncastle.com` by

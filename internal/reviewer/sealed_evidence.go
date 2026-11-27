@@ -168,7 +168,7 @@ func (s *sealedCapture) add(record agentoutput.ScreenedRecord) {
 
 func (c *evidenceCapture) writeSealed(ctx context.Context, name string, body []byte, digest string) error {
 	if c.cfg.Store == nil {
-		return c.writeContext(ctx, name, body, digest)
+		return c.writeLocal(name, body)
 	}
 	ctx, cancel := context.WithTimeout(ctx, evidencePutTimeout(len(body)))
 	defer cancel()
@@ -203,8 +203,7 @@ func (c *evidenceCapture) retainSealed() {
 	if c.cfg.Store == nil {
 		body, err := json.Marshal(c.sealed.result)
 		if err == nil {
-			_, digest := artifacts.HashBytes(body)
-			err = c.writeContext(c.ctx, LocalCaptureFile, body, digest)
+			err = c.writeLocal(LocalCaptureFile, body)
 		}
 		if err != nil {
 			c.storageFailed = true

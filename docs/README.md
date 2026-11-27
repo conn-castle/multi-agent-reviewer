@@ -15,7 +15,7 @@ the current software; proposed behavior is labeled separately.
 | Restore a limited provider and resume a review             | [Recovery](installation.md#recover-an-eligible-usage-limit-failure) |
 | Understand a failed or slow run                            | [Diagnostics](review-evidence.md)                                   |
 
-- [Browser updates](browser-upgrades.md) — the six update steps, failure handling, backups and the one-time switch for older installations.
+- [Browser updates](browser-upgrades.md) — the six update steps, failure handling, and backups.
 
 ## Understand and develop MAR
 
@@ -48,9 +48,8 @@ maps those remaining delivery and validation gates; the
 [licensing API specification](licensing-api.md) distinguishes implemented
 linking and trial storage from remaining Stripe access states and review admission.
 
-[Data design](data-design.md) is the agreed target for what MAR keeps as data,
-what it logs, and how review history becomes queryable. It is not yet
-implemented.
+[Data design](data-design.md) describes what MAR retains, what it logs, and
+how it makes review history queryable.
 
 ## Historical evidence
 

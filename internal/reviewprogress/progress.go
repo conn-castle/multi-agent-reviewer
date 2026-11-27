@@ -184,6 +184,9 @@ func (s DynamoStore) Lookup(ctx context.Context, repo int64, pr int, run string)
 }
 
 func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
+	if s.LifecycleTable == "" {
+		return Admission{}, failure.New("review admission requires the lifecycle table")
+	}
 	if r.RepositoryID < 1 || r.PullNumber < 1 || r.RunID == "" || r.Limit < 0 {
 		return Admission{}, failure.New("review admission request is invalid")
 	}
@@ -253,14 +256,12 @@ func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 			}
 			items = append(items, p)
 		}
-		if s.LifecycleTable != "" {
-			items = append(items, maintenance.CheckEpoch(s.LifecycleTable, r.LifecycleEpoch))
-		}
+		items = append(items, maintenance.CheckEpoch(s.LifecycleTable, r.LifecycleEpoch))
 		_, err = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
 		if err == nil {
 			return admissionResult(a)
 		}
-		if s.LifecycleTable != "" && conflict(err) {
+		if conflict(err) {
 			out, readErr := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.LifecycleTable), Key: maintenance.Key(maintenance.Control), ConsistentRead: aws.Bool(true)})
 			if readErr != nil {
 				return Admission{}, classFailure("lifecycle admission could not be read", ErrStorage, readErr)

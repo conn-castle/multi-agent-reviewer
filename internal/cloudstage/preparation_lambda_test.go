@@ -26,7 +26,7 @@ import (
 )
 
 func TestPreparationFallsBackOnlyForRealLocalPreuploadCapacity(t *testing.T) {
-	for _, kind := range []string{"capacity", "interrupted snapshot", "existing result", "legacy commit", "legacy partial", "ordinary", "stderr", "cancelled"} {
+	for _, kind := range []string{"capacity", "interrupted snapshot", "existing result", "ordinary", "stderr", "cancelled"} {
 		t.Run(kind, func(t *testing.T) {
 			usePrepareWorkRoot(t)
 			store := &probingStore{memStore: &memStore{objects: map[string][]byte{}}}
@@ -70,10 +70,6 @@ func TestPreparationFallsBackOnlyForRealLocalPreuploadCapacity(t *testing.T) {
 				switch kind {
 				case "existing result":
 					store.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath] = []byte("existing")
-				case "legacy commit":
-					store.objects["runs/abcdefghijklmnop/run-manifest.json"] = []byte("existing")
-				case "legacy partial":
-					store.objects["runs/abcdefghijklmnop/diff.patch"] = []byte("partial")
 				}
 				return prepare.Result{}, err
 			}
@@ -98,7 +94,7 @@ func TestPreparationFallsBackOnlyForRealLocalPreuploadCapacity(t *testing.T) {
 // Exercise the fixture stage, not just the capacity classifier: the runner
 // returns the kernel's actual ENOSPC at each Git write boundary.
 func TestFixtureInitializationCapacityRequiresLiveAuthoritativeAbsence(t *testing.T) {
-	for _, kind := range []string{"readme", "init", "add", "commit", "partial", "ambiguous", "unprobed", "stopped", "cancelled", "permission", "timeout", "capacity_timeout", "stderr"} {
+	for _, kind := range []string{"readme", "init", "add", "commit", "ambiguous", "unprobed", "stopped", "cancelled", "permission", "timeout", "capacity_timeout", "stderr"} {
 		t.Run(kind, func(t *testing.T) {
 			memory, raw := useFixtureStorage(t)
 			store := &probingStore{memStore: memory}
@@ -112,11 +108,8 @@ func TestFixtureInitializationCapacityRequiresLiveAuthoritativeAbsence(t *testin
 					}
 					return nil
 				}}
-			if kind == "partial" {
-				store.objects["runs/abcdefghijklmnop/diff.patch"] = []byte("partial")
-			}
 			if kind == "ambiguous" {
-				store.probeErr = errors.New("artifact probe failed")
+				store.prepareProbeErr = errors.New("artifact probe failed")
 			}
 			if kind == "unprobed" {
 				// Hide the embedded exact-key probe capability.
@@ -191,31 +184,24 @@ func TestFixtureInitializationCapacityRequiresLiveAuthoritativeAbsence(t *testin
 }
 
 func TestReplayPreparationSettingsJSONRoundTrip(t *testing.T) {
-	for _, kind := range []string{"legacy_map", "instances"} {
-		t.Run(kind, func(t *testing.T) {
-			memory, _ := useFixtureStorage(t)
-			store := &probingStore{memStore: memory}
-			document := reviewsettings.Empty()
-			snapshot, err := document.Resolve(1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if kind == "instances" {
-				snapshot.Settings.Instances = snapshot.Settings.ReviewerInstances()
-
-			}
-			req := PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, Settings: &snapshot}
-			raw, err := json.Marshal(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := FixturePrepare(context.Background(), raw, Host{Store: store}); err != nil {
-				t.Fatal(err)
-			}
-			if replayed, err := ReplayPreparation(context.Background(), raw, Host{Store: store}); err != nil || !replayed {
-				t.Fatalf("valid %s round trip: replayed=%t err=%v", kind, replayed, err)
-			}
-		})
+	memory, _ := useFixtureStorage(t)
+	store := &probingStore{memStore: memory}
+	document := reviewsettings.Empty()
+	snapshot, err := document.Resolve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Settings.Instances = snapshot.Settings.ReviewerInstances()
+	req := PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, Settings: &snapshot}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FixturePrepare(context.Background(), raw, Host{Store: store}); err != nil {
+		t.Fatal(err)
+	}
+	if replayed, err := ReplayPreparation(context.Background(), raw, Host{Store: store}); err != nil || !replayed {
+		t.Fatalf("settings round trip: replayed=%t err=%v", replayed, err)
 	}
 }
 

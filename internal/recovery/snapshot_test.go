@@ -89,7 +89,7 @@ func snapshotCheckFIFO(t *testing.T, f *fixture) (*githubState, func(string)) {
 		},
 	}
 	count := 0
-	hook := webhook.Handler{InstallationID: 8, Secret: func(context.Context) ([]byte, error) {
+	hook := webhook.Handler{Lifecycle: openWebhookLifecycle(), InstallationID: 8, Secret: func(context.Context) ([]byte, error) {
 		return []byte("synthetic-webhook-secret"), nil
 	}, Resume: func(ctx context.Context, action reviewstatus.CheckActionRequest) error {
 		count++
@@ -112,7 +112,6 @@ func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		missing     bool
-		legacy      bool
 		claimed     bool
 		patchFails  bool
 		read, probe error
@@ -130,14 +129,10 @@ func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
 		{name: "failed probe", missing: true, read: denied, probe: transient, wantProbes: 1},
 		{name: "transient read", missing: true, read: transient},
 		{name: "bad checksum", read: artifacts.ErrIntegrity},
-		{name: "legacy checkout absent", legacy: true, missing: true, read: notFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
-			key := artifacts.RunPrefix(runID) + "/checkout.tar.gz"
-			if !tc.legacy {
-				key = f.bundlePreparation(t)
-			}
+			key := f.snapshotKey(t)
 			store := &snapshotFault{memory: f.s, key: key}
 			f.controller.Store = store
 			gh, click := snapshotCheckFIFO(t, f)
@@ -217,7 +212,7 @@ func TestAgedExecutionStillClearsExpiredSnapshotAction(t *testing.T) {
 	for _, latest := range []bool{false, true} {
 		t.Run(fmt.Sprintf("latest-recovery=%t", latest), func(t *testing.T) {
 			f := newFixture(t)
-			key := f.bundlePreparation(t)
+			key := f.snapshotKey(t)
 			gh, click := snapshotCheckFIFO(t, f)
 			if latest {
 				click("initial-recovery")
@@ -243,7 +238,7 @@ func TestAgedExecutionStillClearsExpiredSnapshotAction(t *testing.T) {
 
 func TestClaimedResumeUsesSnapshotProbeAndIgnoresCheckProse(t *testing.T) {
 	f := newFixture(t)
-	key := f.bundlePreparation(t)
+	key := f.snapshotKey(t)
 	store := &snapshotFault{memory: f.s, key: key}
 	f.controller.Store = store
 	gh, click := snapshotCheckFIFO(t, f)
@@ -268,7 +263,7 @@ func TestClaimedResumeUsesSnapshotProbeAndIgnoresCheckProse(t *testing.T) {
 
 func TestResumeAtGitHubSummaryLimitClearsActionAndConsumesDelivery(t *testing.T) {
 	f := newFixture(t)
-	key := f.bundlePreparation(t)
+	key := f.snapshotKey(t)
 	delete(f.s.objects, key)
 	gh, click := snapshotCheckFIFO(t, f)
 	gh.normalizePatch = true
@@ -290,7 +285,7 @@ func TestResumeAtGitHubSummaryLimitClearsActionAndConsumesDelivery(t *testing.T)
 
 func TestSnapshotExpiryDuringOfferAndStageReplay(t *testing.T) {
 	f := newFixture(t)
-	key := f.bundlePreparation(t)
+	key := f.snapshotKey(t)
 	delete(f.s.objects, key)
 	store := &snapshotFault{memory: f.s, key: key, readErr: &smithy.GenericAPIError{Code: "NoSuchKey"}}
 	f.controller.Store = store

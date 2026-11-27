@@ -66,13 +66,13 @@ func TestDisplayNameUsesConfiguredLabelAndEscapesMarkdown(t *testing.T) {
 	if !strings.Contains(fallback, "opus-low") {
 		t.Fatalf("fallback=%q", fallback)
 	}
-	legacy := ProviderSource{Provider: reviewer.Claude, Model: "opus"}.DisplayName()
-	if legacy != "Claude · opus" {
-		t.Fatalf("legacy=%q", legacy)
+	standalone := ProviderSource{Provider: reviewer.Claude, Model: "opus"}.DisplayName()
+	if standalone != "Claude · opus" {
+		t.Fatalf("standalone=%q", standalone)
 	}
-	hostedLegacy := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "claude", Label: "claude", Reasoning: "high", ReviewIntensity: "medium"}.DisplayName()
-	if hostedLegacy != "Claude · opus · high reasoning · medium review" || strings.Contains(hostedLegacy, " · claude · ") {
-		t.Fatalf("hosted legacy=%q", hostedLegacy)
+	providerLabel := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "claude", Label: "claude", Reasoning: "high", ReviewIntensity: "medium"}.DisplayName()
+	if providerLabel != "Claude · opus · high reasoning · medium review" || strings.Contains(providerLabel, " · claude · ") {
+		t.Fatalf("provider label=%q", providerLabel)
 	}
 }
 

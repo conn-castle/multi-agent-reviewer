@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"slices"
-	"strings"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -41,10 +39,6 @@ func (id NormalizationIdentity) Validate() error {
 		return fmt.Errorf("Normalize identity is invalid")
 	}
 	return nil
-}
-
-func (id NormalizationIdentity) path(name string) string {
-	return manifests.NormalizationPath(id.ReviewerKey(), id.ConsolidationAttemptID, name)
 }
 
 // NormalizationWork is the verified input to Normalize. Only
@@ -159,7 +153,7 @@ func normalizationInput(run LoadedRun, provider LoadedProviderAttempt) manifests
 
 func nativeIdentity(provider LoadedProviderAttempt) LinkedObject {
 	return LinkedObject{
-		Path:      manifests.NativeSourcePath(provider.ManifestPath, provider.Provider, provider.AttemptID),
+		Path:      provider.ManifestPath,
 		SizeBytes: provider.Manifest.NativeOutput.SizeBytes,
 		SHA256:    provider.Manifest.NativeOutput.SHA256,
 	}
@@ -332,7 +326,7 @@ func writeNormalizationResult(ctx context.Context, store artifacts.Store, bucket
 	raw, err := doc.EncodeCommit(ctx)
 	result.Manifest, result.Err = doc.Manifest, runErr
 	if err == nil {
-		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(ctx, store, bucket, result.Identity.RunID, manifests.NormalizationAttemptPath(result.Identity.ReviewerKey(), result.Identity.ConsolidationAttemptID), result.ManifestPath, raw)
+		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(ctx, store, bucket, result.Identity.RunID, result.ManifestPath, raw)
 	}
 	if err != nil {
 		result.Findings = nil
@@ -347,25 +341,7 @@ func writeNormalizationResult(ctx context.Context, store artifacts.Store, bucket
 	return result
 }
 
-func putFindingsResult(ctx context.Context, store artifacts.Store, bucket, runID, legacyPath, path string, raw []byte) (int64, string, error) {
-	legacyKey, err := artifacts.RunKey(runID, legacyPath)
-	if err != nil {
-		return 0, "", err
-	}
-	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, legacyKey)
-	if err == nil && !probed {
-		_, err = readProviderCommit(ctx, store, bucket, runID, legacyPath, artifacts.MaxManifestBytes)
-		found = err == nil
-		if errors.Is(err, ErrMissing) {
-			err = nil
-		}
-	}
-	if err != nil {
-		return 0, "", fmt.Errorf("check for a historical commit: %w", err)
-	}
-	if found {
-		return 0, "", fmt.Errorf("%w: historical commit already exists at %s", ErrInvalidFindingsCommit, legacyPath)
-	}
+func putFindingsResult(ctx context.Context, store artifacts.Store, bucket, runID, path string, raw []byte) (int64, string, error) {
 	key, err := artifacts.RunKey(runID, path)
 	if err != nil {
 		return 0, "", err
@@ -570,7 +546,7 @@ func LoadNormalizationCompletion(ctx context.Context, store artifacts.Store, buc
 	return loadNormalization(ctx, store, bucket, run, provider, consolidationAttemptID, normalizeWorkerResult)
 }
 
-// LoadNormalizationProgress keeps legacy artifact checks and reads only the
+// LoadNormalizationProgress reads only the
 // manifest prefix of a new result for branch status.
 func LoadNormalizationProgress(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, consolidationAttemptID string) (LoadedNormalization, error) {
 	return loadNormalization(ctx, store, bucket, run, provider, consolidationAttemptID, normalizeProgressManifest)
@@ -630,7 +606,7 @@ func loadNormalization(ctx context.Context, store artifacts.Store, bucket string
 	}
 	path, size, sum := ref.Path, ref.SizeBytes, ref.SHA256
 	m := docResult.Manifest
-	legacy := path == manifests.NormalizationAttemptPath(id.ReviewerKey(), consolidationAttemptID)
+
 	// A manifest bound to the verified provider attempt carries its canonical
 	// reviewer identity exactly, as downstream readers compare it literally.
 	if !sameNormalizationIdentity(m, id) || m.Input != nil && m.ReviewerID != id.ReviewerID {
@@ -654,47 +630,14 @@ func loadNormalization(ctx context.Context, store artifacts.Store, bucket string
 			return invalid(err)
 		}
 	}
-	if legacy {
-		for _, obj := range []*RetainedObject{m.CallLog, versionedAsRetained(m.Instruction)} {
-			if obj != nil {
-				if _, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: id.path(obj.Path), SizeBytes: obj.SizeBytes, SHA256: obj.SHA256}, findings.CallLogLimitBytes); err != nil {
-					return unreadable("normalization "+obj.Path, err)
-				}
-			}
-		}
-		if e := m.ExecutionEvidence; e != nil {
-			parts := strings.HasPrefix(e.Path, id.path(agentoutput.Folder))
-			if e.Complete || (parts && e.SHA256 != "") {
-				limit := int64(artifacts.MaxManifestBytes)
-				if parts {
-					limit = agentoutput.MaxObjectBytes
-				}
-				body, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}, limit)
-				if err != nil {
-					return unreadable("Normalize execution evidence", err)
-				}
-				if parts {
-					if err := agentoutput.VerifyTerminal(e.Path, body, e.Complete); err != nil {
-						return invalid(err)
-					}
-				}
-			}
-		}
-	}
 	loaded := LoadedNormalization{Identity: id, Manifest: m, ManifestPath: path, ManifestSize: size, ManifestSHA256: sum}
 	if kind != normalizeWorkerResult && m.Outcome != "success" {
 		return loaded, &NormalizationLoadError{ReviewerKey: id.ReviewerKey(), Reason: NormalizationNotOK, Classification: reviewer.Classification(m.Classification), Err: fmt.Errorf("Normalize failed: %s", m.Classification)}
 	}
-	if m.Outcome != "success" || (!legacy && kind == normalizeProgressManifest) {
+	if m.Outcome != "success" || kind == normalizeProgressManifest {
 		return loaded, nil
 	}
 	doc := docResult.Findings
-	if legacy {
-		doc, err = getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: id.path(m.NormalizationOutput.Path), SizeBytes: m.NormalizationOutput.SizeBytes, SHA256: m.NormalizationOutput.SHA256}, findings.ModelInputLimitBytes)
-		if err != nil {
-			return unreadable("Normalize findings", err)
-		}
-	}
 	if reviewer.ContainsCredential(doc) {
 		return invalid(fmt.Errorf("Normalize findings contain a credential"))
 	}
@@ -710,11 +653,4 @@ func loadNormalization(ctx context.Context, store artifacts.Store, bucket string
 		return invalid(fmt.Errorf("Normalize findings failed revalidation: %w", err))
 	}
 	return LoadedNormalization{Identity: id, Manifest: m, ManifestPath: path, ManifestSize: size, ManifestSHA256: sum, Findings: findings}, nil
-}
-
-func versionedAsRetained(obj *VersionedObject) *RetainedObject {
-	if obj == nil {
-		return nil
-	}
-	return &RetainedObject{Path: obj.Path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256}
 }

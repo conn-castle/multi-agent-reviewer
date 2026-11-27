@@ -26,7 +26,7 @@ import (
 
 func fixtureBundle() install.Bundle {
 	params := map[string]any{}
-	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
+	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId", "CatalogURL"} {
 		params[key] = map[string]string{"Type": "String"}
 	}
 	params["LogLevel"] = map[string]string{"Type": "String", "Default": "INFO"}
@@ -41,12 +41,12 @@ func fixtureBundle() install.Bundle {
 		params[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
 	app := mustJSON(map[string]any{"Parameters": params, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Function": map[string]string{"Type": "AWS::Lambda::Function"}}})
-	b := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: app}
+	b := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: app, BootstrapTemplate: app}
 	for _, p := range install.NativeTargets {
 		b.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
 	}
-	b.LifecycleTemplate = json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"},"ControllerDigest":{"Type":"String"},"LogLevel":{"Type":"String","Default":"INFO"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Table":{"Type":"AWS::DynamoDB::Table"}}}`)
-	b.Schema = "schema1"
+	b.LifecycleTemplate = json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"},"CatalogURL":{"Type":"String"},"ControllerDigest":{"Type":"String"},"LogLevel":{"Type":"String","Default":"INFO"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Table":{"Type":"AWS::DynamoDB::Table"}}}`)
+	b.Schema = strings.Repeat("1", 64)
 	return b
 }
 
@@ -124,7 +124,7 @@ func localStore(t *testing.T) (Store, *dynamodb.Client) {
 		}
 	})
 	s := Store{API: api, Table: table}
-	b := Binding{OwnerLogin: "owner", Account: "111122223333", Region: "us-east-1", OwnerID: 1, AppID: 2, InstallationID: 3, AppStack: "app", AssetsStack: "assets", Origin: "https://lifecycle.test", Installed: strings.Repeat("c", 64), Version: "v1.0.0", Schema: "schema1"}
+	b := Binding{OwnerLogin: "owner", Account: "111122223333", Region: "us-east-1", OwnerID: 1, AppID: 2, InstallationID: 3, AppStack: "app", AssetsStack: "assets", Origin: "https://lifecycle.test", Installed: strings.Repeat("c", 64), Version: "v1.0.0", Schema: strings.Repeat("1", 64)}
 	if e = s.Initialize(ctx, b); e != nil {
 		t.Fatal(e)
 	}
@@ -347,11 +347,5 @@ func TestInitializedZeroEpochCannotAdmitAfterFirstMaintenance(t *testing.T) {
 	delayed.LifecycleEpoch = reopened.AdmissionEpoch
 	if _, err := progress.Admit(ctx, delayed); err != nil {
 		t.Fatalf("current epoch rejected: %v", err)
-	}
-	disabled := reviewprogress.DynamoStore{API: api, Table: s.Table}
-	delayed.RunID = "lifecycle-disabled"
-	delayed.LifecycleEpoch = 0
-	if _, err := disabled.Admit(ctx, delayed); err != nil {
-		t.Fatalf("disabled lifecycle compatibility lost: %v", err)
 	}
 }

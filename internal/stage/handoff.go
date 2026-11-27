@@ -10,7 +10,6 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
@@ -21,7 +20,6 @@ type LoadedRun struct {
 	Size     int64
 	SHA256   string
 	Raw      []byte
-	bundled  bool
 	diff     []byte
 }
 
@@ -32,29 +30,18 @@ const SnapshotUnavailableFailure = "SnapshotUnavailable"
 
 var ErrSnapshotUnavailable = failure.New("The saved code snapshot is no longer available. Start a new review to review the current pull request.")
 
-func (run LoadedRun) artifactKey(artifact prepare.Artifact) (string, error) {
-	if run.bundled && artifact.Path == "checkout.tar.gz" {
-		return artifacts.SnapshotKey(run.Manifest.RunID, artifact.SHA256)
-	}
-	return artifacts.RunKey(run.Manifest.RunID, artifact.Path)
-}
-
-// VerifyArtifacts checks the linked snapshot and, for legacy runs, the diff.
+// VerifyArtifacts checks the linked snapshot and requires a verified embedded diff.
 func (run LoadedRun) VerifyArtifacts(ctx context.Context, store artifacts.Store, bucket string) error {
-	for _, artifact := range run.Manifest.Artifacts {
-		if run.bundled && artifact.Path == "diff.patch" {
-			if run.diff == nil {
-				return failure.New("Prepare result diff was not loaded for verification")
-			}
-			continue
-		}
-		key, err := run.artifactKey(artifact)
-		if err != nil {
-			return err
-		}
-		if err := store.GetVerified(ctx, bucket, key, io.Discard, artifact.SizeBytes, artifact.SHA256); err != nil {
-			return run.snapshotReadError(ctx, store, bucket, key, artifact, err)
-		}
+	if run.diff == nil {
+		return failure.New("Prepare result diff was not loaded for verification")
+	}
+	snapshot, _ := artifactByPath(run.Manifest.Artifacts, "checkout.tar.gz")
+	key, err := artifacts.SnapshotKey(run.Manifest.RunID, snapshot.SHA256)
+	if err != nil {
+		return err
+	}
+	if err := store.GetVerified(ctx, bucket, key, io.Discard, snapshot.SizeBytes, snapshot.SHA256); err != nil {
+		return snapshotReadError(ctx, store, bucket, key, err)
 	}
 	return nil
 }
@@ -62,11 +49,8 @@ func (run LoadedRun) VerifyArtifacts(ctx context.Context, store artifacts.Store,
 // CheckSnapshotAvailable probes the current bundled checkout without reading its
 // body. The Prepare replay and reviewer tasks still verify the pinned bytes.
 func (run LoadedRun) CheckSnapshotAvailable(ctx context.Context, store artifacts.Store, bucket string) error {
-	if !run.bundled {
-		return nil
-	}
 	checkout, _ := artifactByPath(run.Manifest.Artifacts, "checkout.tar.gz")
-	key, err := run.artifactKey(checkout)
+	key, err := artifacts.SnapshotKey(run.Manifest.RunID, checkout.SHA256)
 	if err != nil {
 		return err
 	}
@@ -83,8 +67,8 @@ func (run LoadedRun) CheckSnapshotAvailable(ctx context.Context, store artifacts
 	return nil
 }
 
-func (run LoadedRun) snapshotReadError(ctx context.Context, store artifacts.Store, bucket, key string, artifact prepare.Artifact, readErr error) error {
-	if !run.bundled || artifact.Path != "checkout.tar.gz" || ctx.Err() != nil {
+func snapshotReadError(ctx context.Context, store artifacts.Store, bucket, key string, readErr error) error {
+	if ctx.Err() != nil {
 		return readErr
 	}
 	var api smithy.APIError
@@ -97,16 +81,6 @@ func (run LoadedRun) snapshotReadError(ctx context.Context, store artifacts.Stor
 		return ErrSnapshotUnavailable
 	}
 	return readErr
-}
-
-func (run LoadedRun) loadDiff(ctx context.Context, store artifacts.Store, bucket string, pin LinkedObject) ([]byte, error) {
-	if run.bundled {
-		if run.diff == nil {
-			return nil, failure.New("Prepare result diff was not loaded")
-		}
-		return run.diff, nil
-	}
-	return getVerifiedRunBytes(ctx, store, bucket, run.Manifest.RunID, pin, findings.DiffLimitBytes)
 }
 
 // ConsumePrepared verifies the manifest and downloads only the reviewer checkout archive.
@@ -146,28 +120,24 @@ func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest str
 			_ = os.RemoveAll(dest)
 		}
 	}()
-	for _, art := range loaded.Manifest.Artifacts {
-		if art.Path != "checkout.tar.gz" {
-			continue
-		}
-		artKey, err := loaded.artifactKey(art)
-		if err != nil {
-			return err
-		}
-		path := filepath.Join(dest, filepath.FromSlash(art.Path))
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-		if err != nil {
-			return failure.New("provider input " + art.Path + " could not be created")
-		}
-		getErr := artifacts.ReadVerified(ctx, store, bucket, artKey, file, art.SizeBytes, art.SHA256)
-		closeErr := file.Close()
-		if getErr != nil {
-			_ = os.Remove(path)
-			return loaded.snapshotReadError(ctx, store, bucket, artKey, art, getErr)
-		}
-		if closeErr != nil {
-			return failure.New("provider input " + art.Path + " could not be written")
-		}
+	art, _ := artifactByPath(loaded.Manifest.Artifacts, "checkout.tar.gz")
+	artKey, err := artifacts.SnapshotKey(loaded.Manifest.RunID, art.SHA256)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dest, filepath.FromSlash(art.Path))
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return failure.New("provider input " + art.Path + " could not be created")
+	}
+	getErr := artifacts.ReadVerified(ctx, store, bucket, artKey, file, art.SizeBytes, art.SHA256)
+	closeErr := file.Close()
+	if getErr != nil {
+		_ = os.Remove(path)
+		return snapshotReadError(ctx, store, bucket, artKey, getErr)
+	}
+	if closeErr != nil {
+		return failure.New("provider input " + art.Path + " could not be written")
 	}
 	success = true
 	return nil

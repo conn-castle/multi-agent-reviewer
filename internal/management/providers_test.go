@@ -215,35 +215,11 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 		ready                 bool
 		failure               string
 		message               string
-		rosterMessage         string
 		incomplete, truncated bool
 		repositories          []Repository
 		total                 int
-		rosterRepositoryID    int64
 	}{
 		{name: "default disabled Muse", connected: []string{"codex", "claude", "antigravity", "grok"}, ready: true},
-		{name: "legacy defaults exceed reviewer limit", configure: func(d *reviewsettings.Document) {
-			d.Defaults.Instances = instances(11, 0)
-		}, connected: []string{"codex"}, message: "Too many reviewers are enabled for installation defaults"},
-		{name: "legacy repository exceeds reviewer limit", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: instances(11, 0)}
-		}, connected: []string{"codex", "claude", "antigravity", "grok"}, message: "Too many reviewers are enabled for acme/widget (ID 1)", rosterRepositoryID: 1},
-		{name: "oversized defaults reported once across inheriting repositories", configure: func(d *reviewsettings.Document) {
-			d.Defaults.Instances = instances(11, 0)
-		}, connected: []string{"codex"}, message: "Too many reviewers are enabled for installation defaults", repositories: []Repository{{ID: 1, Name: "acme/widget"}, {ID: 2, Name: "acme/second"}}},
-		{name: "truncated listed overrides cannot hide oversized inherited defaults", configure: func(d *reviewsettings.Document) {
-			d.Defaults.Instances = instances(11, 0)
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: instances(1, 0)}
-		}, connected: []string{"codex"}, incomplete: true, truncated: true, message: "Too many reviewers are enabled for installation defaults"},
-		{name: "truncated stale override cannot hide oversized inherited defaults", configure: func(d *reviewsettings.Document) {
-			d.Defaults.Instances = instances(11, 0)
-			for _, repository := range truncatedRepositories {
-				d.Repositories[fmt.Sprint(repository.ID)] = reviewsettings.Override{Name: repository.Name, Instances: instances(1, 0)}
-			}
-			// The hidden authorized repository (ID 1001) inherits defaults;
-			// this inaccessible override makes the stored count equal Total.
-			d.Repositories[fmt.Sprint(MaxListedRepositories+2)] = reviewsettings.Override{Name: "acme/stale", Instances: instances(1, 0)}
-		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, message: "Too many reviewers are enabled for installation defaults"},
 		{name: "truncated stale override does not prove enabled default inheritance", configure: func(d *reviewsettings.Document) {
 			d.Defaults.Instances = instances(1, 0)
 			for _, repository := range truncatedRepositories {
@@ -261,15 +237,8 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 			// One unlisted override cannot cover both hidden authorized repositories.
 			d.Repositories[fmt.Sprint(MaxListedRepositories+3)] = reviewsettings.Override{Name: "acme/stale", Instances: []reviewsettings.Instance{}}
 		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, total: MaxListedRepositories + 2, ready: true},
-		{name: "oversized unlisted override names feasible recovery", configure: func(d *reviewsettings.Document) {
-			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(11, 0)}
-		}, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, message: "Too many reviewers are enabled for unlisted repositories: acme/unlisted (ID 2)", rosterRepositoryID: 2},
 		{name: "reviewer limit with disabled extra instances", configure: func(d *reviewsettings.Document) {
 			d.Defaults.Instances = instances(10, 2)
-		}, connected: []string{"codex"}, ready: true},
-		{name: "authorized override replaces oversized defaults", configure: func(d *reviewsettings.Document) {
-			d.Defaults.Instances = instances(11, 0)
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: instances(1, 0)}
 		}, connected: []string{"codex"}, ready: true},
 		{name: "all reviewers disabled", configure: disableAll, connected: []string{"codex"}, message: "Enable at least one reviewer"},
 		{name: "empty installation reviewer list", configure: func(d *reviewsettings.Document) {
@@ -347,30 +316,6 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 			muse.Enabled = true
 			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: []reviewsettings.Instance{{ID: "muse", Label: "Muse", Provider: "muse", Reviewer: muse}}}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
-		{name: "stale repository override names recovery", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
-			d.Defaults.Instances = []reviewsettings.Instance{{ID: "grok-one", Label: "Grok", Provider: "grok", Reviewer: d.Defaults.Instances[3].Reviewer}}
-
-		}, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair"},
-		{name: "resolve failure does not hide oversized defaults", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
-			d.Defaults.Instances = instances(11, 0)
-		}, connected: []string{"codex"}, repositories: []Repository{{ID: 1, Name: "acme/widget"}, {ID: 2, Name: "acme/second"}}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for installation defaults. Open review settings and disable or remove reviewers"},
-		{name: "resolve failure does not hide oversized listed override", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
-			d.Defaults.Instances = instances(1, 0)
-			d.Repositories["2"] = reviewsettings.Override{Name: "acme/second", Instances: instances(11, 0)}
-		}, connected: []string{"codex"}, repositories: []Repository{{ID: 1, Name: "acme/widget"}, {ID: 2, Name: "acme/second"}}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for acme/second (ID 2). Open review settings and disable or remove reviewers", rosterRepositoryID: 2},
-		{name: "resolve failure does not hide oversized unlisted override", configure: func(d *reviewsettings.Document) {
-			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
-			d.Defaults.Instances = instances(1, 0)
-			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(11, 0)}
-		}, connected: []string{"codex"}, incomplete: true, truncated: true, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for unlisted repositories: acme/unlisted (ID 2). Limit the GitHub App to fewer repositories", rosterRepositoryID: 2},
-		{name: "unauthorized stale override does not block readiness", configure: func(d *reviewsettings.Document) {
-			d.Repositories["2"] = reviewsettings.Override{Name: "acme/old", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}}
-			d.Defaults.Instances = []reviewsettings.Instance{{ID: "grok-one", Label: "Grok", Provider: "grok", Reviewer: d.Defaults.Instances[3].Reviewer}}
-
-		}, connected: []string{"codex", "grok"}, ready: true},
 		{name: "settings storage unavailable", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "load"},
 		{name: "settings not configured", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "missing"},
 		{name: "invalid settings", configure: func(d *reviewsettings.Document) { d.Defaults.Normalize.Model = "" }, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "invalid"},
@@ -432,7 +377,6 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 				return InstallationStatus{Total: total, Repositories: repositories, Incomplete: tc.incomplete, Truncated: tc.truncated}, nil
 			}
 			cookie := f.login(t)
-			logs := captureLogs(t)
 			w := f.request("GET", "/", nil, cookie)
 			body := w.Body.String()
 			if w.Code != 200 || strings.Contains(body, "Review providers connected") != tc.ready {
@@ -447,78 +391,10 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 			if tc.message != "" && (!strings.Contains(body, tc.message) || strings.Contains(body, "Review settings could not be checked")) {
 				t.Fatalf("missing actionable settings guidance %q: %s", tc.message, body)
 			}
-			if tc.rosterMessage != "" {
-				if !strings.Contains(body, tc.rosterMessage) {
-					t.Fatalf("resolve failure hid roster guidance %q", tc.rosterMessage)
-				}
-				assertFields(t, logs.find("management_operation_failed", "settings_roster"), map[string]any{
-					"level": "ERROR", "repository_id": int(tc.rosterRepositoryID), "response_status": 200,
-				})
-			}
-			if strings.HasPrefix(tc.message, "Review settings need attention") {
-				assertFields(t, logs.find("management_operation_failed", "settings_resolve"), map[string]any{
-					"level": "ERROR", "repository_id": 1, "repository": "acme/widget", "response_status": 200,
-				})
-			}
-			if strings.HasPrefix(tc.message, "Too many reviewers") {
-				assertFields(t, logs.find("management_operation_failed", "settings_roster"), map[string]any{
-					"level": "ERROR", "repository_id": int(tc.rosterRepositoryID), "response_status": 200,
-				})
-				if tc.rosterRepositoryID == 2 {
-					if !strings.Contains(body, "Limit the GitHub App to fewer repositories") || !strings.Contains(body, "ask your AWS operator to repair") {
-						t.Fatal("unlisted oversized roster recovery cannot be followed")
-					}
-				} else if !strings.Contains(body, "Open review settings and disable or remove reviewers") {
-					t.Fatal("oversized roster did not explain dashboard recovery")
-				}
-				if tc.rosterRepositoryID == 0 && strings.Contains(body, "Too many reviewers are enabled for acme/") {
-					t.Fatal("inheriting repositories obscured oversized defaults")
-				}
-			}
+
 		})
 	}
 }
-
-func TestWorkspaceReadinessWarningsHaveStableOrder(t *testing.T) {
-	for _, kind := range []string{"resolve", "unlisted roster", "defaults and unlisted rosters"} {
-		t.Run(kind, func(t *testing.T) {
-			f, _ := connectionFixture(t)
-			doc := reviewsettings.Empty()
-			var oversized []reviewsettings.Instance
-			for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
-				oversized = append(oversized, reviewsettings.Instance{ID: fmt.Sprintf("codex-%d", i), Label: fmt.Sprintf("Codex %d", i), Provider: "codex", Reviewer: doc.Defaults.Instances[0].Reviewer})
-			}
-			doc.Defaults.Instances = oversized[:1]
-			if kind == "defaults and unlisted rosters" {
-				doc.Defaults.Instances = oversized
-			}
-			for _, id := range []string{"2", "3", "10"} {
-				override := reviewsettings.Override{Name: "acme/repo-" + id, Instances: oversized}
-				if kind == "resolve" {
-					override.Instances = nil
-					override.NormalizeFields = &reviewsettings.AgentSelectionOverride{Agent: stringRef("claude")}
-				}
-				doc.Repositories[id] = override
-			}
-			f.h.Settings = &settingsMemory{doc: doc}
-			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
-				return InstallationStatus{Total: MaxListedRepositories + 1, Repositories: []Repository{{ID: 1, Name: "acme/widget"}}, Incomplete: true, Truncated: true}, nil
-			}
-			cookie := f.login(t)
-			// Warnings retain repository-key order across page reloads, including
-			// lexicographic ordering of IDs 10 and 2, as in settings validation.
-			for range 20 {
-				w := f.request("GET", "/", nil, cookie)
-				body := w.Body.String()
-				if w.Code != 200 || strings.Contains(body, "Review providers connected") || !strings.Contains(body, "acme/repo-10 (ID 10), acme/repo-2 (ID 2), acme/repo-3 (ID 3)") {
-					t.Fatalf("status=%d: warning order changed for %s", w.Code, kind)
-				}
-			}
-		})
-	}
-}
-
-func stringRef(value string) *string { return &value }
 
 // The first action follows what the installation actually lacks. Reading
 // progress must not create approvals, delete handoff material or start logins.

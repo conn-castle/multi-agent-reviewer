@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"os"
@@ -496,7 +497,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 			foundManifest = true
 			foundBody = stored.NativeOutput != nil
 		}
-		if strings.Contains(key, "/extraction/claude/") {
+		if strings.HasPrefix(key, "runs/abcdefghijklmnop/normalize/claude/") {
 			t.Errorf("failed native review started Normalize: %s", key)
 		}
 	}
@@ -651,8 +652,9 @@ func TestContainerFailureCannotBecomeSuccessFromOutputFile(t *testing.T) {
 	if result.Attempts[0].Manifest.ContainerExitCode == nil || *result.Attempts[0].Manifest.ContainerExitCode != 137 {
 		t.Fatalf("container exit code was lost: %+v", result.Attempts[0].Manifest)
 	}
-	if _, ok := store.objects["runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/native-output"]; ok {
-		t.Fatal("failed provider uploaded a native output")
+	stored := decodeStored(t, store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", manifests.DecodeReviewResult)
+	if stored.NativeOutput != nil || stored.Manifest.NativeOutput != nil {
+		t.Fatal("failed Review result retained native bytes")
 	}
 	if _, statErr := os.Stat(filepath.Join(result.RunDir, "providers", reviewer.Codex, "output", "native-output")); !os.IsNotExist(statErr) {
 		t.Fatal("failed provider left its output in the local run")
@@ -697,8 +699,9 @@ func TestMutatedCheckoutCannotBecomeSuccessfulAttempt(t *testing.T) {
 	if result.Attempts[0].Manifest.CheckoutIntegrity != "mutated" || result.Attempts[0].Manifest.NativeOutput != nil {
 		t.Fatalf("mutated attempt manifest=%+v", result.Attempts[0].Manifest)
 	}
-	if _, ok := store.objects["runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/native-output"]; ok {
-		t.Fatal("mutated attempt uploaded a native output")
+	stored := decodeStored(t, store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", manifests.DecodeReviewResult)
+	if stored.NativeOutput != nil || stored.Manifest.NativeOutput != nil {
+		t.Fatal("failed Review result retained native bytes")
 	}
 	if _, statErr := os.Stat(filepath.Join(result.RunDir, "providers", reviewer.Codex, "output", "native-output")); !os.IsNotExist(statErr) {
 		t.Fatal("mutated attempt left its output in the local run")
@@ -794,9 +797,6 @@ func TestCredentialRejectedAttemptKeepsDigestOnly(t *testing.T) {
 	attempt := result.Attempts[0]
 	if attempt.Manifest.NativeOutput != nil || attempt.Manifest.DiscardedNativeOutput == nil {
 		t.Fatalf("manifest=%+v", attempt.Manifest)
-	}
-	if _, ok := store.objects["runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/native-output"]; ok {
-		t.Fatal("credential body was uploaded")
 	}
 	stored := decodeStored(t, store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", manifests.DecodeReviewResult)
 	if len(stored.NativeOutput) != 0 || stored.Manifest.DiscardedNativeOutput == nil {
@@ -1210,12 +1210,14 @@ func (c *corruptAfterUpload) GetExact(ctx context.Context, bucket, key string, d
 	return c.inner.GetExact(ctx, bucket, key, dest, maxBytes)
 }
 
-func TestReviewerDownloadsOnlyCheckoutFromHistoricalManifest(t *testing.T) {
+func TestReviewerDownloadsOnlyCheckoutFromPrepareResult(t *testing.T) {
 	for _, local := range []bool{false, true} {
 		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {
 			store := newMemoryStore()
 			body := []byte("verified checkout archive")
 			size, sum := artifacts.HashBytes(body)
+			diff := []byte("diff")
+			diffSize, diffSum := artifacts.HashBytes(diff)
 			manifest := prepare.Manifest{
 				SchemaVersion: prepare.RunManifestSchema, RunID: "abcdefghijklmnop",
 				Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 3,
@@ -1223,8 +1225,7 @@ func TestReviewerDownloadsOnlyCheckoutFromHistoricalManifest(t *testing.T) {
 				SelectedReviewers: []string{"codex"}, PreparedAt: "2026-09-04T04:00:00Z",
 				Artifacts: []prepare.Artifact{
 					{Path: "checkout.tar.gz", SizeBytes: size, SHA256: sum},
-					{Path: "diff.patch", SizeBytes: 4, SHA256: strings.Repeat("d", 64)},
-					{Path: "context/reviews.json", SizeBytes: 4, SHA256: strings.Repeat("e", 64)},
+					{Path: "diff.patch", SizeBytes: diffSize, SHA256: diffSum},
 				},
 			}
 			raw, err := json.Marshal(manifest)
@@ -1232,10 +1233,13 @@ func TestReviewerDownloadsOnlyCheckoutFromHistoricalManifest(t *testing.T) {
 				t.Fatal(err)
 			}
 			manifestSize, manifestSum := artifacts.HashBytes(raw)
-			// The diff and old context objects are deliberately unavailable. Neither
-			// is a reviewer input; attempting to download either must fail this test.
-			store.objects["runs/abcdefghijklmnop/run-manifest.json"] = raw
-			store.objects["runs/abcdefghijklmnop/checkout.tar.gz"] = body
+			// The reviewer downloads the verified checkout and leaves the embedded diff behind.
+			store.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath] = testevidence.Preparation(t, raw, diff)
+			snapshot, err := artifacts.SnapshotKey(manifest.RunID, sum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.objects[snapshot] = body
 			dest := filepath.Join(t.TempDir(), "input")
 			if local {
 				err = stage.ConsumePrepared(context.Background(), store, "bucket", dest, prepare.Result{
@@ -1264,6 +1268,8 @@ func TestReviewerDownloadsOnlyCheckoutFromHistoricalManifest(t *testing.T) {
 func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 	store := newMemoryStore()
 	runID := "abcdefghijklmnop"
+	diff := []byte("diff")
+	diffSize, diffSum := artifacts.HashBytes(diff)
 	manifestData := prepare.Manifest{
 		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             runID,
@@ -1276,7 +1282,7 @@ func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 		PreparedAt:        time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC).Format(time.RFC3339),
 		Artifacts: []prepare.Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 12, SHA256: strings.Repeat("c", 64)},
-			{Path: "diff.patch", SizeBytes: 4, SHA256: strings.Repeat("d", 64)},
+			{Path: "diff.patch", SizeBytes: diffSize, SHA256: diffSum},
 		},
 	}
 	rawManifest, err := json.Marshal(manifestData)
@@ -1284,8 +1290,7 @@ func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifestSum := sha256.Sum256(rawManifest)
-	manifestKey, _ := artifacts.ManifestKey(runID)
-	_ = store.PutImmutable(context.Background(), "bucket", manifestKey, bytes.NewReader(rawManifest), int64(len(rawManifest)), hex.EncodeToString(manifestSum[:]), "application/json")
+	store.objects[artifacts.RunPrefix(runID)+"/"+artifacts.PrepareResultPath] = testevidence.Preparation(t, rawManifest, diff)
 
 	dest := filepath.Join(t.TempDir(), "consumed-input")
 	prepared := prepare.Result{

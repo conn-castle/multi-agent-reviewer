@@ -32,17 +32,20 @@ import (
 )
 
 func TestGitHubPhaseResumesSameReleaseBeforeAndAfterCompletion(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		t.Run(fmt.Sprintf("lifecycle=%t", enabled), func(t *testing.T) { testGitHubPhaseRetry(t, enabled) })
-	}
+	testGitHubPhase(t, false)
 }
 
-func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
+func TestGitHubPhaseExitsAtAppApprovalWithLifecycleConfigured(t *testing.T) {
+	testGitHubPhase(t, true)
+}
+
+func testGitHubPhase(t *testing.T, appApproval bool) {
+	t.Helper()
 	parameters := map[string]any{"ReleaseID": map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}}
-	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"} {
+	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId", "CatalogURL"} {
 		parameters[key] = map[string]string{"Type": "String"}
 	}
-	bundle := install.Bundle{Version: "v1.2.3", Images: map[string]string{}, PreparedImages: map[string]string{}, NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID()}
+	bundle := install.Bundle{Schema: strings.Repeat("a", 64), Version: "v1.2.3", Images: map[string]string{}, PreparedImages: map[string]string{}, NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID()}
 	for _, target := range install.Targets {
 		bundle.Images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
 		parts := strings.Split(target, "-")
@@ -56,9 +59,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 	}
 	template, _ := json.Marshal(map[string]any{"Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}})
 	bundle.AssetsTemplate, bundle.ApplicationTemplate, bundle.BootstrapTemplate = template, template, template
-	if lifecycleEnabled {
-		bundle.LifecycleTemplate = template
-	}
+	bundle.LifecycleTemplate = template
 	raw, _ := json.Marshal(bundle)
 	release := bundle.ID()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -77,17 +78,19 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 	}
 
 	var store lifecycle.Store
-	var api *dynamodb.Client
-	dynamoEndpoint := os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")
-	if lifecycleEnabled {
+	var dynamoEndpoint string
+	table := "configured-lifecycle"
+	if !appApproval {
+		dynamoEndpoint = os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")
+		table = fmt.Sprintf("mar-browser-test-%d", time.Now().UnixNano())
+
 		if dynamoEndpoint == "" {
 			t.Skip("set MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT to a disposable loopback DynamoDB service")
 		}
 		if !strings.HasPrefix(dynamoEndpoint, "http://127.0.0.1:") {
 			t.Fatal("DynamoDB test endpoint must be loopback")
 		}
-		api = dynamodb.NewFromConfig(aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("synthetic", "synthetic", "")}, func(o *dynamodb.Options) { o.BaseEndpoint = aws.String(dynamoEndpoint) })
-		table := fmt.Sprintf("mar-pr137-browser-test-%d", time.Now().UnixNano())
+		api := dynamodb.NewFromConfig(aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("synthetic", "synthetic", "")}, func(o *dynamodb.Options) { o.BaseEndpoint = aws.String(dynamoEndpoint) })
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_, err = api.CreateTable(ctx, &dynamodb.CreateTableInput{TableName: aws.String(table), BillingMode: dt.BillingModePayPerRequest, KeySchema: []dt.KeySchemaElement{{AttributeName: aws.String("pk"), KeyType: dt.KeyTypeHash}, {AttributeName: aws.String("sk"), KeyType: dt.KeyTypeRange}}, AttributeDefinitions: []dt.AttributeDefinition{{AttributeName: aws.String("pk"), AttributeType: dt.ScalarAttributeTypeS}, {AttributeName: aws.String("sk"), AttributeType: dt.ScalarAttributeTypeS}}})
@@ -102,15 +105,18 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 			}
 		})
 		store = lifecycle.Store{API: api, Table: table}
-		controls, _ := json.Marshal(lifecycleOutput{URL: "https://lifecycle.example", Table: table, Cache: "cache", Key: "key", ControllerDigest: strings.Repeat("c", 64), Replay: "replay"})
-		values["/multi-agent-reviewer/lifecycle/outputs"] = string(controls)
-		values[management.ConfigParameter] = `{"client_id":"client","client_secret":"synthetic","owner":{"id":77,"login":"approved-admin","type":"User"},"generation":"` + strings.Repeat("g", 43) + `"}`
-		values[management.OutputsParameter] = `{"url":"https://dashboard.example"}`
+	}
+	controls, _ := json.Marshal(lifecycleOutput{URL: "https://lifecycle.example", Table: table, Cache: "cache", Key: "key", ControllerDigest: strings.Repeat("c", 64), Replay: "replay"})
+	values["/multi-agent-reviewer/lifecycle/outputs"] = string(controls)
+	values[management.ConfigParameter] = `{"client_id":"client","client_secret":"synthetic","owner":{"id":77,"login":"approved-admin","type":"User"},"generation":"` + strings.Repeat("g", 43) + `"}`
+	values[management.OutputsParameter] = `{"url":"https://dashboard.example"}`
+	if appApproval {
+		for _, name := range []string{githubonboarding.PrivateKeyParameter, githubonboarding.WebhookSecretParameter, management.ConfigParameter} {
+			delete(values, name)
+		}
 	}
 	var mu sync.Mutex
 	phase := "bootstrap"
-	appConfigured := true
-	stackReads := 0
 	sourceDrift := false
 	completionMode := ""
 	completionReads := 0
@@ -118,6 +124,11 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		target := r.Header.Get("X-Amz-Target")
+		if appApproval && strings.HasPrefix(target, "DynamoDB") {
+			t.Error("App approval reached lifecycle binding")
+			w.WriteHeader(400)
+			return
+		}
 		if strings.HasPrefix(target, "AmazonSSM.") {
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 			var request struct {
@@ -173,14 +184,13 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 		case "GetCallerIdentity":
 			fmt.Fprint(w, `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:role/fixture</Arn><UserId>fixture</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
 		case "DescribeChangeSet":
-			fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><ChangeSetId>native-completion</ChangeSetId><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><Status>CREATE_COMPLETE</Status><ExecutionStatus>EXECUTE_IN_PROGRESS</ExecutionStatus><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags></DescribeChangeSetResult></DescribeChangeSetResponse>`, release, release)
+			fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><ChangeSetId>native-completion</ChangeSetId><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><Status>CREATE_COMPLETE</Status><ExecutionStatus>EXECUTE_IN_PROGRESS</ExecutionStatus><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags></DescribeChangeSetResult></DescribeChangeSetResponse>`, release)
 		case "GetTemplate":
 			fmt.Fprint(w, `<GetTemplateResponse><GetTemplateResult><TemplateBody>{"Resources":{"Endpoint":{"Type":"AWS::Lambda::Function"}}}</TemplateBody></GetTemplateResult></GetTemplateResponse>`)
 		case "ListStackResources":
 			fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries><member><LogicalResourceId>Endpoint</LogicalResourceId><ResourceType>AWS::Lambda::Function</ResourceType><PhysicalResourceId>retained-function</PhysicalResourceId></member></StackResourceSummaries></ListStackResourcesResult></ListStackResourcesResponse>`)
 		case "DescribeStacks":
-			stackReads++
-			if lifecycleEnabled && strings.Contains(r.Form.Get("StackName"), "MarAssets") {
+			if strings.Contains(r.Form.Get("StackName"), "MarAssets") {
 				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MarAssets</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>bucket</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release)
 				return
 			}
@@ -191,8 +201,8 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 			if phase != "" {
 				output += `<member><OutputKey>InstallPhase</OutputKey><OutputValue>` + phase + `</OutputValue></member>`
 			}
-			response := fmt.Sprintf(`<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>GitHubAppId</ParameterKey><ParameterValue>123</ParameterValue></member><member><ParameterKey>GitHubInstallationId</ParameterKey><ParameterValue>456</ParameterValue></member></Parameters><Outputs>%s<member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://dashboard.example/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, release, output)
-			if !appConfigured {
+			response := fmt.Sprintf(`<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>GitHubAppId</ParameterKey><ParameterValue>123</ParameterValue></member><member><ParameterKey>GitHubInstallationId</ParameterKey><ParameterValue>456</ParameterValue></member></Parameters><Outputs>%s<member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://dashboard.example/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, output)
+			if appApproval {
 				response = strings.ReplaceAll(response, "<ParameterValue>123</ParameterValue>", "<ParameterValue>0</ParameterValue>")
 				response = strings.ReplaceAll(response, "<ParameterValue>456</ParameterValue>", "<ParameterValue>0</ParameterValue>")
 			}
@@ -235,50 +245,35 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	t.Setenv("AWS_ENDPOINT_URL", server.URL)
 	t.Setenv("AWS_MAX_ATTEMPTS", "1")
-	if lifecycleEnabled {
-		t.Setenv("AWS_ENDPOINT_URL_DYNAMODB", dynamoEndpoint)
-	}
+	t.Setenv("AWS_ENDPOINT_URL_DYNAMODB", dynamoEndpoint)
 	t.Setenv("MAR_INSTALL_EXECUTION", "")
 	t.Setenv("CODEBUILD_BUILD_ID", "")
 	endpoint, _ := url.Parse(server.URL)
 	original := http.DefaultTransport
 	http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
 		dynamoURL, _ := url.Parse(dynamoEndpoint)
-		if r.URL.Host != endpoint.Host && (!lifecycleEnabled || r.URL.Host != dynamoURL.Host) {
+		if r.URL.Host != endpoint.Host && (appApproval || r.URL.Host != dynamoURL.Host) {
 			return nil, fmt.Errorf("fixture refuses external request to %s", r.URL.Host)
 		}
 		return original.RoundTrip(r)
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
-	if !lifecycleEnabled {
-		mu.Lock()
-		appConfigured = false
-		credentials := make(map[string]string)
-		for _, name := range []string{githubonboarding.PrivateKeyParameter, githubonboarding.WebhookSecretParameter, management.ConfigParameter} {
-			credentials[name] = values[name]
-			delete(values, name)
-		}
-		mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if appApproval {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		err := Run(ctx, Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "github", CacheBucket: "control-cache"})
-		cancel()
 		mu.Lock()
+		defer mu.Unlock()
 		var progress githubonboarding.BrowserProgress
 		decodeErr := json.Unmarshal([]byte(values[githubonboarding.SetupPrefix+"progress"]), &progress)
-		connected := values[githubonboarding.SetupPrefix+"github-connected"]
-		appConfigured = true
-		for name, value := range credentials {
-			values[name] = value
+		if err != nil || decodeErr != nil || progress.Phase != string(githubonboarding.AwaitingAppApproval) ||
+			progress.Release != release || values[githubonboarding.SetupPrefix+"onboarding"] == "" ||
+			values[githubonboarding.SetupPrefix+"github-connected"] != "" {
+			t.Fatalf("wrong App approval checkpoint: phase=%s errors=%v / %v", progress.Phase, err, decodeErr)
 		}
-		mu.Unlock()
-		if err != nil || decodeErr != nil || progress.Phase != string(githubonboarding.AwaitingAppApproval) || connected != "" {
-			t.Fatalf("worker must exit successfully at App approval: phase=%s connected=%t errors=%v/%v", progress.Phase, connected != "", err, decodeErr)
-		}
+		return
 	}
-	phases := []string{"bootstrap", ""}
-	if lifecycleEnabled {
-		phases = []string{"bootstrap", "join-stable", "join-ManagementUrl", "join-WebhookUrl", "join-ManagementAuthTable", "join-ready-drift", "complete", "history", "held", "drift"}
-	}
+	phases := []string{"bootstrap", "join-stable", "join-ManagementUrl", "join-WebhookUrl", "join-ManagementAuthTable", "join-ready-drift", "complete", "history", "held", "drift"}
 	var retained lifecycle.State
 	for _, nextPhase := range phases {
 		if strings.HasPrefix(nextPhase, "join-") {
@@ -318,7 +313,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 			mu.Unlock()
 			continue
 		}
-		if lifecycleEnabled && nextPhase == "complete" {
+		if nextPhase == "complete" {
 			prior, e := store.Read(context.Background())
 			if e != nil {
 				t.Fatal(e)
@@ -335,7 +330,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 				t.Fatal(e)
 			}
 		}
-		if lifecycleEnabled && (nextPhase == "history" || nextPhase == "held") {
+		if nextPhase == "history" || nextPhase == "held" {
 			prior, e := store.Read(context.Background())
 			if e != nil {
 				t.Fatal(e)
@@ -354,7 +349,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 				t.Fatal(e)
 			}
 		}
-		if lifecycleEnabled && nextPhase != "bootstrap" {
+		if nextPhase != "bootstrap" {
 			var e error
 			retained, e = store.Read(context.Background())
 			if e != nil {
@@ -363,7 +358,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 		}
 		mu.Lock()
 		phase = nextPhase
-		if lifecycleEnabled && nextPhase != "bootstrap" {
+		if nextPhase != "bootstrap" {
 			phase = ""
 			sourceDrift = nextPhase == "drift"
 			var controls lifecycleOutput
@@ -383,7 +378,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 		} else if err != nil {
 			t.Fatalf("github phase with InstallPhase=%q: %v", nextPhase, err)
 		}
-		if lifecycleEnabled && nextPhase != "bootstrap" {
+		if nextPhase != "bootstrap" {
 			after, e := store.Read(context.Background())
 			if e != nil {
 				t.Fatal(e)
@@ -404,7 +399,7 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 				}
 			}
 			if nextPhase == "history" || nextPhase == "held" || nextPhase == "drift" {
-				history, e := api.GetItem(context.Background(), &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: maintenance.Key("operation/retained-operation"), ConsistentRead: aws.Bool(true)})
+				history, e := store.API.GetItem(context.Background(), &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: maintenance.Key("operation/retained-operation"), ConsistentRead: aws.Bool(true)})
 				if e != nil || len(history.Item) == 0 {
 					t.Fatalf("operation history lost: %v", e)
 				}
@@ -424,9 +419,6 @@ func testGitHubPhaseRetry(t *testing.T, lifecycleEnabled bool) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !lifecycleEnabled && stackReads != 3 {
-		t.Fatalf("expected App preparation, native bootstrap and completed retry reads, got %d", stackReads)
-	}
 	if values[githubonboarding.PrivateKeyParameter] != privateKey {
 		t.Fatal("retry overwrote existing GitHub credentials")
 	}

@@ -70,7 +70,7 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 		{"unreconciled cause", "blocked", `[` + branch(0, "recorded", "recorded") + `,` + unreconciledTimeout + `]`, [][5]string{{"recorded", "recorded"}, {"unreconciled", "skipped_native_failure", "", "", "States.Timeout"}}, true},
 		{"unreconciled cause needs unreconciled", "blocked", `[` + with(branch(0, "recorded", "recorded"), "unreconciled_error", "States.Timeout") + `,` + with(branch(1, "unreconciled", "skipped_native_failure"), "unreconciled_error", "not a name") + `]`, [][5]string{{"invalid", "invalid", "invalid_unreconciled_error"}, {"invalid", "invalid", "invalid_unreconciled_error"}}, true},
 		{"missing", "blocked", `[` + branch(0, "recorded", "recorded") + `]`, [][5]string{{"recorded", "recorded"}, {"missing", "missing"}}, true},
-		{"legacy boolean", "blocked", `[true,false]`, [][5]string{{"invalid", "invalid", "undecodable"}, {"invalid", "invalid", "undecodable"}}, true},
+		{"bare booleans", "blocked", `[true,false]`, [][5]string{{"invalid", "invalid", "undecodable"}, {"invalid", "invalid", "undecodable"}}, true},
 		{"swapped identity", "blocked", `[` + branch(1, "recorded", "recorded") + `,` + branch(0, "recorded", "recorded") + `]`, [][5]string{{"invalid", "invalid", "identity_mismatch"}, {"invalid", "invalid", "identity_mismatch"}}, true},
 		// The gate checks only type, count and reconciliation; a passed decision
 		// with an instance the reporter rejects is still a contract failure.
@@ -132,7 +132,7 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			for i, want := range tc.want {
 				got := instances[i]
 				work := h.input.Providers[i]
-				normalizeKey := artifacts.RunPrefix(runID) + "/" + manifests.NormalizationAttemptPath(work.ReviewerKey(), normID)
+				normalizeKey := artifacts.RunPrefix(runID) + "/" + manifests.NormalizeResultPath(work.ReviewerKey(), normID)
 				if i == 0 && committedNormalizeKey != "" {
 					normalizeKey = committedNormalizeKey
 				}
@@ -322,7 +322,7 @@ func TestJoinRetainsInvalidReviewAndValidSibling(t *testing.T) {
 	}
 	if instances[0].Reconciliation != "invalid" || instances[0].InvalidReason != "invalid_review_result" ||
 		instances[0].Manifest != "runs/"+runID+"/"+path || instances[1].Reconciliation != "recorded" ||
-		instances[1].Manifest != "runs/"+runID+"/"+manifests.ProviderAttemptPath(second.Provider, second.ProviderAttemptID) {
+		instances[1].Manifest != "runs/"+runID+"/"+manifests.ReviewResultPath(second.Provider, second.ReviewerKey(), second.ProviderAttemptID) {
 		t.Fatalf("join outcomes changed: %s", raw)
 	}
 }

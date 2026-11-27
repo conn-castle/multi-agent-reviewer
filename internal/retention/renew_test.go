@@ -78,7 +78,7 @@ func TestRenewalResumesByVersionAndSendsSignedChecksummedComplianceRequests(t *t
 			switch prefix + marker {
 			case "runs/:":
 				fmt.Fprint(w, "<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>runs/a</NextKeyMarker><NextVersionIdMarker>marker</NextVersionIdMarker>"+
-					version("runs/0/checkout.tar.gz", "legacy", cutoff.Add(-time.Second), true)+
+					version("runs/0/prepare/result.json.gz", "before-cutoff", cutoff.Add(-time.Second), true)+
 					version("runs/a", "noncurrent", cutoff, false)+
 					"<DeleteMarker><Key>runs/a</Key><VersionId>marker</VersionId><LastModified>"+nowString(cutoff)+"</LastModified><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>")
 			case "runs/runs/a:marker":

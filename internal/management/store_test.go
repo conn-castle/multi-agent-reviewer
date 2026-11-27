@@ -327,7 +327,7 @@ func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
 		name, reason, message, code string
 		err                         error
 	}{
-		{"absent", "outputs_missing", "install a release with management support", "", &ssmtypes.ParameterNotFound{Message: aws.String("raw-ssm-message")}},
+		{"absent", "outputs_missing", "check the application stack and its Parameter Store outputs", "", &ssmtypes.ParameterNotFound{Message: aws.String("raw-ssm-message")}},
 		{"throttled", "outputs_read_failed", "management deployment outputs could not be read (ThrottlingException); retry the saved browser setup", "ThrottlingException", &smithy.GenericAPIError{Code: "ThrottlingException", Message: "raw-ssm-message"}},
 		{"denied", "outputs_read_failed", "management deployment outputs could not be read (AccessDeniedException); retry the saved browser setup", "AccessDeniedException", &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-ssm-message"}},
 	} {

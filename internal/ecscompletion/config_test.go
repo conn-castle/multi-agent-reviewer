@@ -129,8 +129,7 @@ func TestStopOnlyTasksRejectInvalidAllowlists(t *testing.T) {
 			}
 		})
 	}
-	// An environment from before the allowlist existed configures no log-only family.
-	if got, err := DecodeStopOnlyTasks(nil, stopOnlyCluster); err != nil || got != nil {
+	if got, err := DecodeStopOnlyTasks(nil, stopOnlyCluster); err == nil || got != nil {
 		t.Fatalf("missing allowlist: %+v %v", got, err)
 	}
 }

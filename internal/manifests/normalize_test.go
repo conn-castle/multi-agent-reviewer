@@ -1,7 +1,9 @@
 package manifests
 
 import (
+	"bytes"
 	"encoding/json"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"strings"
 	"testing"
 
@@ -16,21 +18,21 @@ func validNormalization() NormalizationAttempt {
 		ProviderAttemptID: "claudeattempt001", ConsolidationAttemptID: "normattempt00001",
 		Input: &NormalizationInput{
 			RunManifest:     LinkedObject{Path: "run-manifest.json", SizeBytes: 10, SHA256: sum},
-			ProviderAttempt: LinkedObject{Path: ProviderAttemptPath(reviewer.Claude, "claudeattempt001"), SizeBytes: 10, SHA256: sum},
-			Source:          LinkedObject{Path: ProviderOutputPath(reviewer.Claude, "claudeattempt001"), SizeBytes: 10, SHA256: sum},
+			ProviderAttempt: LinkedObject{Path: ReviewResultPath(reviewer.Claude, "claude-medium", "claudeattempt001"), SizeBytes: 10, SHA256: sum},
+			Source:          LinkedObject{Path: ReviewResultPath(reviewer.Claude, "claude-medium", "claudeattempt001"), SizeBytes: 10, SHA256: sum},
 		},
 		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "success", Classification: "success",
 		StartedAt: "2026-09-22T12:00:00Z", CompletedAt: "2026-09-22T12:01:00Z", ElapsedMS: 60000,
 		Instruction:         &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: sum, Version: findings.NormalizationInstructionVersion},
 		NormalizationOutput: &RetainedObject{Path: NormalizationOutputName, SizeBytes: 4, SHA256: sum},
 		CallLog:             &RetainedObject{Path: NormalizationCallLogName, SizeBytes: 4, SHA256: sum},
-		ExecutionEvidence:   &reviewer.EvidenceReference{Path: "extraction/claude-medium/normattempt00001/evidence/call-01/index.json", SizeBytes: 4, SHA256: sum, Complete: true},
+		ExecutionEvidence:   &reviewer.EvidenceReference{Path: NormalizeResultPath("claude-medium", "normattempt00001"), Complete: true},
 	}
 }
 
 func TestNormalizationManifestRequiresCompleteVerifiedLinkage(t *testing.T) {
 	encode := func(m NormalizationAttempt) []byte { raw, _ := json.Marshal(m); return raw }
-	if _, err := DecodeNormalizationAttempt(encode(validNormalization())); err != nil {
+	if _, err := readNormalizeManifestFixture(t, encode(validNormalization())); err != nil {
 		t.Fatalf("valid success rejected: %v", err)
 	}
 	for _, tc := range []struct {
@@ -44,14 +46,14 @@ func TestNormalizationManifestRequiresCompleteVerifiedLinkage(t *testing.T) {
 		{"success without instruction", func(m *NormalizationAttempt) { m.Instruction = nil }},
 		{"stale instruction version", func(m *NormalizationAttempt) { m.Instruction.Version = "source-extraction.v4" }},
 		{"source from another attempt", func(m *NormalizationAttempt) {
-			m.Input.Source.Path = ProviderOutputPath(reviewer.Claude, "otherattempt0001")
+			m.Input.Source.Path = ReviewResultPath(reviewer.Claude, "claude-medium", "otherattempt0001")
 		}},
 		{"empty source", func(m *NormalizationAttempt) { m.Input.Source.SizeBytes = 0 }},
 		{"evidence in provider prefix", func(m *NormalizationAttempt) {
-			m.ExecutionEvidence.Path = "providers/claude/review/claudeattempt001/evidence/native/index.json"
+			m.ExecutionEvidence.Path = ReviewResultPath(reviewer.Claude, "claude-medium", "claudeattempt001")
 		}},
 		{"evidence of another reviewer", func(m *NormalizationAttempt) {
-			m.ExecutionEvidence.Path = "extraction/claude/normattempt00001/evidence/call-01/index.json"
+			m.ExecutionEvidence.Path = NormalizeResultPath("claude", "normattempt00001")
 		}},
 		{"invalid reviewer instance", func(m *NormalizationAttempt) { m.ReviewerID = "Claude Medium" }},
 		{"failed output retained", func(m *NormalizationAttempt) { m.Outcome, m.Classification = "failed", string(reviewer.InvalidOutput) }},
@@ -75,7 +77,7 @@ func TestNormalizationManifestRequiresCompleteVerifiedLinkage(t *testing.T) {
 				tc.mut(&m)
 				raw = encode(m)
 			}
-			if _, err := DecodeNormalizationAttempt(raw); err == nil {
+			if _, err := readNormalizeManifestFixture(t, raw); err == nil {
 				t.Fatal("invalid Normalize manifest accepted")
 			}
 		})
@@ -84,7 +86,7 @@ func TestNormalizationManifestRequiresCompleteVerifiedLinkage(t *testing.T) {
 	early := validNormalization()
 	early.Input, early.Model, early.Reasoning, early.Instruction, early.NormalizationOutput, early.CallLog, early.ExecutionEvidence = nil, "", "", nil, nil, nil, nil
 	early.Outcome, early.Classification = "failed", string(ClassificationArtifactTransfer)
-	if _, err := DecodeNormalizationAttempt(encode(early)); err != nil {
+	if _, err := readNormalizeManifestFixture(t, encode(early)); err != nil {
 		t.Fatalf("early failure rejected: %v", err)
 	}
 }
@@ -93,9 +95,9 @@ func TestNormalizationLaunchEvidenceLinkage(t *testing.T) {
 	m := validNormalization()
 	m.Outcome, m.Classification, m.RecordedBy = "failed", string(reviewer.LaunchFailed), "orchestration"
 	m.Instruction, m.NormalizationOutput, m.CallLog, m.ExecutionEvidence = nil, nil, nil, nil
-	m.LaunchEvidence = &LinkedObject{Path: NormalizationPath(m.ReviewerKey(), m.ConsolidationAttemptID, NormalizationLaunchEvidenceName), SizeBytes: 10, SHA256: strings.Repeat("b", 64)}
+	m.LaunchEvidence = &LinkedObject{Path: NormalizePrefix(m.ReviewerKey(), m.ConsolidationAttemptID) + "/" + NormalizationLaunchEvidenceName, SizeBytes: 10, SHA256: strings.Repeat("b", 64)}
 	raw, _ := json.Marshal(m)
-	if _, err := DecodeNormalizationAttempt(raw); err != nil {
+	if _, err := readNormalizeManifestFixture(t, raw); err != nil {
 		t.Fatalf("orchestration failure rejected: %v", err)
 	}
 	evidence := NormalizationLaunchEvidence{
@@ -122,7 +124,7 @@ func TestNormalizationLaunchEvidenceLinkage(t *testing.T) {
 func TestFidelityWarningsKeepVerifiableIdentities(t *testing.T) {
 	doc := FidelityWarnings{SchemaVersion: FidelityWarningsSchema, RunID: "abcdefghijklmnop", ConsolidationAttemptID: "normattempt00001", Warnings: []FidelityWarningRecord{{
 		FindingID: "claude-medium-entry-2", ReviewerID: "claude-medium", Provider: reviewer.Claude, ProviderAttemptID: "claudeattempt001",
-		Normalization:       LinkedObject{Path: NormalizationAttemptPath("claude-medium", "normattempt00001"), SizeBytes: 10, SHA256: strings.Repeat("c", 64)},
+		Normalization:       LinkedObject{Path: NormalizeResultPath("claude-medium", "normattempt00001"), SizeBytes: 10, SHA256: strings.Repeat("c", 64)},
 		GroupRepresentative: "codex-entry-1", Selected: false, Reason: "drops the stated precondition",
 	}}}
 	raw, _ := json.Marshal(doc)
@@ -133,7 +135,7 @@ func TestFidelityWarningsKeepVerifiableIdentities(t *testing.T) {
 		"selected mismatch": func(d *FidelityWarnings) { d.Warnings[0].Selected = true },
 		"empty reason":      func(d *FidelityWarnings) { d.Warnings[0].Reason = " " },
 		"foreign normalization result": func(d *FidelityWarnings) {
-			d.Warnings[0].Normalization.Path = NormalizationAttemptPath("codex", "normattempt00001")
+			d.Warnings[0].Normalization.Path = NormalizeResultPath("codex", "normattempt00001")
 		},
 		"missing warnings":    func(d *FidelityWarnings) { d.Warnings = nil },
 		"credential reason":   func(d *FidelityWarnings) { d.Warnings[0].Reason = "ghp_" + strings.Repeat("A", 36) },
@@ -167,20 +169,20 @@ func TestConsolidationV7LinksNormalizationsOfSuccessfulSources(t *testing.T) {
 			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 1, SHA256: sum},
 			Providers: []ConsolidationProviderInput{{
 				ReviewerID: "claude-medium", Provider: reviewer.Claude, ProviderAttemptID: "claudeattempt001",
-				AttemptManifest: LinkedObject{Path: ProviderAttemptPath(reviewer.Claude, "claudeattempt001"), SizeBytes: 1, SHA256: sum},
-				NativeOutput:    &LinkedObject{Path: ProviderOutputPath(reviewer.Claude, "claudeattempt001"), SizeBytes: 1, SHA256: sum},
-				Normalization:   &LinkedObject{Path: NormalizationAttemptPath("claude-medium", "normattempt00001"), SizeBytes: 1, SHA256: sum},
+				AttemptManifest: LinkedObject{Path: ReviewResultPath(reviewer.Claude, "claude-medium", "claudeattempt001"), SizeBytes: 1, SHA256: sum},
+				NativeOutput:    &LinkedObject{Path: ReviewResultPath(reviewer.Claude, "claude-medium", "claudeattempt001"), SizeBytes: 1, SHA256: sum},
+				Normalization:   &LinkedObject{Path: NormalizeResultPath("claude-medium", "normattempt00001"), SizeBytes: 1, SHA256: sum},
 			}},
 		},
 	}
 	raw, _ := json.Marshal(m)
-	if _, err := DecodeConsolidationAttempt(raw); err != nil {
+	if _, err := readConsolidationManifestFixture(t, raw); err != nil {
 		t.Fatalf("valid v7 rejected: %v", err)
 	}
 	for name, mut := range map[string]func(*ConsolidationAttempt){
 		"successful source without normalization": func(m *ConsolidationAttempt) { m.Input.Providers[0].Normalization = nil },
 		"normalization of another attempt": func(m *ConsolidationAttempt) {
-			m.Input.Providers[0].Normalization.Path = NormalizationAttemptPath("claude-medium", "othernorm0000001")
+			m.Input.Providers[0].Normalization.Path = NormalizeResultPath("claude-medium", "othernorm0000001")
 		},
 		"success without warnings": func(m *ConsolidationAttempt) { m.Warnings = nil },
 
@@ -197,9 +199,14 @@ func TestConsolidationV7LinksNormalizationsOfSuccessfulSources(t *testing.T) {
 			_ = json.Unmarshal(raw, &bad)
 			mut(&bad)
 			raw, _ = json.Marshal(bad)
-			if _, err := DecodeConsolidationAttempt(raw); err == nil {
+			if _, err := readConsolidationManifestFixture(t, raw); err == nil {
 				t.Fatal("invalid v7 manifest accepted")
 			}
 		})
 	}
+}
+
+func readNormalizeManifestFixture(t *testing.T, raw []byte) (NormalizationAttempt, error) {
+	t.Helper()
+	return ReadNormalizeManifest(bytes.NewReader(testevidence.ManifestPrefix(t, NormalizeResultSchema, json.RawMessage(raw))))
 }

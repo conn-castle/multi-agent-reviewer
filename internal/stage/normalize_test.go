@@ -2,11 +2,13 @@ package stage
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,6 +25,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 const (
@@ -146,8 +150,13 @@ func seedRun(t *testing.T, store *memStore, natives ...nativeFixture) []Provider
 // seedRunWithSettings is seedRun with frozen run settings.
 func seedRunWithSettings(t *testing.T, store *memStore, settings *reviewsettings.Snapshot, natives ...nativeFixture) []ProviderAttemptIdentity {
 	t.Helper()
-	diffSize, diffSum := store.put(t, "diff.patch", []byte(testDiff))
-	tarSize, tarSum := store.put(t, "checkout.tar.gz", []byte("checkout"))
+	diffSize, diffSum := artifacts.HashBytes([]byte(testDiff))
+	tarSize, tarSum := artifacts.HashBytes([]byte("checkout"))
+	snapshot, err := artifacts.SnapshotKey(testRun, tarSum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.objects[snapshot] = []byte("checkout")
 	var providers []string
 	for _, n := range natives {
 		providers = append(providers, n.provider)
@@ -164,7 +173,8 @@ func seedRunWithSettings(t *testing.T, store *memStore, settings *reviewsettings
 	if err != nil {
 		t.Fatal(err)
 	}
-	runSize, runSum := store.put(t, "run-manifest.json", rawRun)
+	runSize, runSum := artifacts.HashBytes(rawRun)
+	store.put(t, artifacts.PrepareResultPath, testevidence.Preparation(t, rawRun, []byte(testDiff)))
 	var ids []ProviderAttemptIdentity
 	for i, n := range natives {
 		attempt := "attempt00000000" + string(rune('1'+i))
@@ -175,14 +185,18 @@ func seedRunWithSettings(t *testing.T, store *memStore, settings *reviewsettings
 			m.Outcome, m.Classification = "failed", string(reviewer.NativeFailed)
 		} else {
 			m.Outcome, m.Classification = "success", string(reviewer.Success)
-			size, sum := store.put(t, manifests.ProviderOutputPath(n.provider, attempt), []byte(n.body))
-			m.NativeOutput = &RetainedObject{Path: "native-output", SizeBytes: size, SHA256: sum}
+			size, sum := artifacts.HashBytes([]byte(n.body))
+			m.NativeOutput = &RetainedObject{SizeBytes: size, SHA256: sum}
 		}
-		raw, err := EncodeAttempt(m)
+		var native []byte
+		if n.body != "" {
+			native = []byte(n.body)
+		}
+		raw, err := manifests.EncodeReviewResult(manifests.ReviewResult{Manifest: m, NativeOutput: native, Measurements: telemetry.UnstartedMeasurements()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		store.put(t, manifests.ProviderAttemptPath(n.provider, attempt), raw)
+		store.put(t, manifests.ReviewResultPath(n.provider, n.provider, attempt), raw)
 		ids = append(ids, ProviderAttemptIdentity{Provider: n.provider, AttemptID: attempt})
 	}
 	return ids
@@ -191,14 +205,18 @@ func seedRunWithSettings(t *testing.T, store *memStore, settings *reviewsettings
 // agent is the controlled model: it writes normalization documents over the
 // exact native bytes and one-finding-per-group selections.
 type agent struct {
-	comments map[string]string // passage => normalized comment; others are context
-	warn     string            // finding ID suffix to flag
-	evidence string            // override the call reference for mismatch tests
-	capture  *reviewer.StepCapture
-	fail     error
+	comments   map[string]string // passage => normalized comment; others are context
+	warn       string            // finding ID suffix to flag
+	evidence   string            // override the call reference for mismatch tests
+	capture    *reviewer.StepCapture
+	fail       error
+	rejectCall func()
 }
 
 func (a agent) Run(ctx context.Context, req findings.Request) error {
+	if a.rejectCall != nil {
+		a.rejectCall()
+	}
 	if a.fail != nil {
 		return a.fail
 	}
@@ -314,28 +332,6 @@ func storedConsolidateResult(t *testing.T, store *memStore) manifests.Consolidat
 	return r
 }
 
-// legacyNormalizeFixture lays out a result as separate historical fixture
-// objects so legacy verification still exercises missing and corrupt links.
-func legacyNormalizeFixture(t *testing.T, store *memStore, result NormalizationResult) manifests.NormalizationAttempt {
-	t.Helper()
-	doc := storedNormalizeResult(t, store, result.ManifestPath)
-	delete(store.objects, store.key(result.ManifestPath))
-	m := doc.Manifest
-	write := func(name string, body []byte) (int64, string) {
-		return store.put(t, manifests.NormalizationPath(m.ReviewerKey(), testNorm, name), body)
-	}
-	write(m.Instruction.Path, doc.Instruction)
-	write(m.CallLog.Path, doc.CallLog)
-	write(m.NormalizationOutput.Path, doc.Findings)
-	capture, _ := json.Marshal(doc.Capture.Metadata)
-	ev := "evidence/call-01/index.json"
-	size, hash := write(ev, capture)
-	m.ExecutionEvidence = &reviewer.EvidenceReference{Path: manifests.NormalizationPath(m.ReviewerKey(), testNorm, ev), SizeBytes: size, SHA256: hash, Complete: doc.Capture.Metadata.Complete, Gap: doc.Capture.Metadata.Gap}
-	raw, _ := json.Marshal(m)
-	write("manifest.json", raw)
-	return m
-}
-
 func group(t *testing.T, store artifacts.Store, ids []ProviderAttemptIdentity, a agent) ConsolidateResult {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", "..", "schemas"))
@@ -386,18 +382,13 @@ func TestIndependentNormalizationsFeedOneConsolidationPublication(t *testing.T) 
 	if claude.Status != manifests.NormalizationRecorded || claude.Err != nil || len(claude.Findings) != 0 {
 		t.Fatalf("zero-finding Normalize status=%s findings=%d err=%v", claude.Status, len(claude.Findings), claude.Err)
 	}
-	for _, key := range store.keysUnder("providers/") {
-		if strings.Contains(key, "/extraction") {
-			t.Fatalf("Normalize wrote into the provider prefix: %s", key)
-		}
-	}
 	model, reasoning := normalizeModelSelection(prepare.Manifest{})
 	for _, r := range []NormalizationResult{codex, claude} {
 		m := r.Manifest
 		if m.Model != model || m.Reasoning != reasoning {
 			t.Fatalf("Normalize did not record the frozen Normalize selection: %s/%s", m.Model, m.Reasoning)
 		}
-		if m.Input == nil || m.Input.Source.Path != manifests.ProviderOutputPath(m.Provider, m.ProviderAttemptID) {
+		if m.Input == nil || m.Input.Source.Path != manifests.ReviewResultPath(m.Provider, m.ReviewerKey(), m.ProviderAttemptID) {
 			t.Fatalf("Normalize is not linked to its native source: %+v", m.Input)
 		}
 		if _, err := manifests.DecodeNormalizeResult(store.objects[store.key(r.ManifestPath)]); err != nil {
@@ -463,8 +454,9 @@ func TestConsolidationBlocksPublicationWithoutVerifiedNormalization(t *testing.T
 		}, ClassificationArtifactTransfer, "failed verification"},
 		{"corrupt normalization document", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
-			m := legacyNormalizeFixture(t, store, r)
-			store.objects[store.key(manifests.NormalizationPath(m.ReviewerKey(), testNorm, m.NormalizationOutput.Path))] = []byte(`{"version":"tampered"}`)
+			doc := storedNormalizeResult(t, store, r.ManifestPath)
+			doc.Findings = []byte(`{"version":"tampered"}`)
+			store.objects[store.key(r.ManifestPath)] = testevidence.Gzip(t, doc)
 		}, ClassificationArtifactTransfer, "failed verification"},
 		{"manifest linked to another source", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
@@ -478,10 +470,13 @@ func TestConsolidationBlocksPublicationWithoutVerifiedNormalization(t *testing.T
 		}, ClassificationArtifactTransfer, "not linked to the run, provider attempt and source"},
 		{"manifest from another model", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
-			m := legacyNormalizeFixture(t, store, r)
-			m.Model = "other-model"
-			raw, _ := json.Marshal(m)
-			store.objects[store.key(manifests.NormalizationAttemptPath(m.ReviewerKey(), testNorm))] = raw
+			doc := storedNormalizeResult(t, store, r.ManifestPath)
+			doc.Manifest.Model = "other-model"
+			doc.Capture.Metadata.Model = "other-model"
+			for i := range doc.Capture.Calls {
+				doc.Capture.Calls[i].Metadata.Model = "other-model"
+			}
+			store.objects[store.key(r.ManifestPath)] = testevidence.Gzip(t, doc)
 		}, ClassificationArtifactTransfer, "model differs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -535,7 +530,7 @@ func TestConsolidationNamesEveryFailedNormalization(t *testing.T) {
 func TestInvalidNativeSourceIsNotAZeroFindingReview(t *testing.T) {
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview})
-	delete(store.objects, store.key(manifests.ProviderOutputPath(reviewer.Codex, ids[0].AttemptID)))
+	delete(store.objects, store.key(manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, ids[0].AttemptID)))
 	r := normalize(t, store, ids[0], reviewAgent)
 	if r.Status != manifests.NormalizationFailed || !NormalizationCommitted(r) || reviewer.Classify(r.Err) != ClassificationArtifactTransfer || r.Manifest.Input != nil || r.Findings != nil {
 		t.Fatalf("missing native source did not fail explicitly: status=%s err=%v manifest=%+v", r.Status, r.Err, r.Manifest)
@@ -654,28 +649,23 @@ func TestNormalizationEvidenceMustStayInNormalizationPrefix(t *testing.T) {
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview})
 	a := reviewAgent
-	a.evidence = manifests.ProviderAttemptPath(reviewer.Codex, ids[0].AttemptID)
+	a.evidence = manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, "otherattempt0001")
 	r := normalize(t, store, ids[0], a)
 	if r.Status != manifests.NormalizationFailed || reviewer.Classify(r.Err) != ClassificationArtifactTransfer || r.Manifest.NormalizationOutput != nil {
 		t.Fatalf("foreign evidence reference accepted: %+v", r)
 	}
 }
 
-// Role policies mirror the IAM contract in stage-contract.md: normalization
-// reads its run snapshot, provider completion and native source and writes
-// only its normalization prefix; consolidation reads those plus normalization results and the
-// diff and writes only its normalization prefix.
+// Normalize reads Prepare and Review results. Consolidate also reads
+// Normalize results. Each stage writes only its own result.
 func TestStageRolesNeedOnlyTheirDeclaredObjects(t *testing.T) {
 	runKey := func(rel string) string { return artifacts.RunPrefix(testRun) + "/" + rel }
 	providerObject := func(key string) bool {
-		ok, _ := path.Match(runKey("providers/*/review/*/manifest.json"), key)
-		native, _ := path.Match(runKey("providers/*/review/*/native-output"), key)
-		result, _ := path.Match(runKey("review/*/*/*/result.json.gz"), key)
-		return ok || native || result
+		ok, _ := path.Match(runKey("review/*/*/*/result.json.gz"), key)
+		return ok
 	}
 	normalizationRead := func(key string) bool {
-		legacyManifest, _ := path.Match(runKey("extraction/*/"+testNorm+"/manifest.json"), key)
-		return key == runKey("run-manifest.json") || key == runKey(artifacts.PrepareResultPath) || providerObject(key) || legacyManifest
+		return key == runKey(artifacts.PrepareResultPath) || providerObject(key)
 	}
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, claudeProse})
@@ -689,7 +679,7 @@ func TestStageRolesNeedOnlyTheirDeclaredObjects(t *testing.T) {
 		}
 	}
 	store.canRead = func(key string) bool {
-		return normalizationRead(key) || key == runKey("diff.patch") || key == runKey(manifests.ConsolidationAttemptPath(testNorm)) || strings.HasPrefix(key, runKey("extraction/")) || strings.HasPrefix(key, runKey("normalize/"))
+		return normalizationRead(key) || key == runKey(manifests.ConsolidateResultPath(testNorm)) || strings.HasPrefix(key, runKey("normalize/"))
 	}
 	store.canWrite = func(key string) bool { return key == runKey(manifests.ConsolidateResultPath(testNorm)) }
 	if result := group(t, store, ids, reviewAgent); result.Err != nil || result.Review == nil {
@@ -702,7 +692,7 @@ func TestStageRolesNeedOnlyTheirDeclaredObjects(t *testing.T) {
 	fresh := newMemStore()
 	ids = seedRun(t, fresh, nativeFixture{reviewer.Codex, codexReview})
 	normalize(t, fresh, ids[0], reviewAgent)
-	fresh.canRead = func(key string) bool { return !strings.HasPrefix(key, runKey("extraction/")) }
+	fresh.canRead = func(key string) bool { return !strings.HasPrefix(key, runKey("normalize/")) }
 	result := group(t, fresh, ids, reviewAgent)
 	if result.Review != nil || result.Err == nil {
 		t.Fatal("Consolidate published without verifying the Normalize")
@@ -807,10 +797,9 @@ func TestLoadNormalizationBindsRetainedDocumentToInstructionVersion(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := legacyNormalizeFixture(t, base, committed)
-	docPath := manifests.NormalizationPath(reviewer.Codex, testNorm, manifests.NormalizationOutputName)
+	result := storedNormalizeResult(t, base, committed.ManifestPath)
 	var current findings.FindingDocument
-	if err := json.Unmarshal(base.objects[base.key(docPath)], &current); err != nil {
+	if err := json.Unmarshal(result.Findings, &current); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -818,22 +807,19 @@ func TestLoadNormalizationBindsRetainedDocumentToInstructionVersion(t *testing.T
 		valid                       bool
 	}{
 		{"current v9/v5", findings.NormalizationInstructionVersion, findings.NormalizationSchemaVersion, true},
-		{"current instruction with legacy document", findings.NormalizationInstructionVersion, "source-extraction.v4", false},
+		{"current instruction with unsupported document schema", findings.NormalizationInstructionVersion, "source-extraction.v4", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newMemStore()
 			for k, v := range base.objects {
 				store.objects[k] = v
 			}
-			m := legacy
+			commit := result
+			m := &commit.Manifest
 			instruction := *m.Instruction
 			output := *m.NormalizationOutput
 			m.Instruction, m.NormalizationOutput = &instruction, &output
 			m.Instruction.Version = tc.instruction
-			if tc.instruction != findings.NormalizationInstructionVersion {
-				body := []byte("retained extraction " + tc.instruction + " instruction fixture")
-				m.Instruction.SizeBytes, m.Instruction.SHA256 = store.put(t, manifests.NormalizationPath(reviewer.Codex, testNorm, manifests.NormalizationInstructionName), body)
-			}
 			doc := current
 			doc.Version = tc.document
 			doc.Selections = append([]findings.FindingSelection(nil), current.Selections...)
@@ -843,9 +829,13 @@ func TestLoadNormalizationBindsRetainedDocumentToInstructionVersion(t *testing.T
 				}
 			}
 			raw, _ := json.Marshal(doc)
-			m.NormalizationOutput.SizeBytes, m.NormalizationOutput.SHA256 = store.put(t, docPath, raw)
-			manifest, _ := json.Marshal(m)
-			store.put(t, manifests.NormalizationAttemptPath(reviewer.Codex, testNorm), manifest)
+			commit.Findings = raw
+			m.NormalizationOutput.SizeBytes, m.NormalizationOutput.SHA256 = artifacts.HashBytes(raw)
+			body, err := manifests.EncodeNormalizeResult(commit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.put(t, committed.ManifestPath, body)
 			loaded, err := LoadNormalization(context.Background(), store, testBucket, run, providers[0], testNorm)
 			if tc.valid {
 				if err != nil || len(loaded.Findings) != 2 {
@@ -944,13 +934,10 @@ func TestNormalizationNamesMissingProviderInputs(t *testing.T) {
 		deny       bool
 	}{
 		{name: "provider manifest", want: "provider completion manifest is missing", remove: func(s *memStore, id ProviderAttemptIdentity) string {
-			return s.key(manifests.ProviderAttemptPath(id.Provider, id.AttemptID))
-		}},
-		{name: "native source", want: "native source is missing", remove: func(s *memStore, id ProviderAttemptIdentity) string {
-			return s.key(manifests.ProviderOutputPath(id.Provider, id.AttemptID))
+			return s.key(manifests.ReviewResultPath(id.Provider, id.Provider, id.AttemptID))
 		}},
 		{name: "denied native source", want: "provider completion or native source could not be verified", deny: true, remove: func(s *memStore, id ProviderAttemptIdentity) string {
-			return s.key(manifests.ProviderOutputPath(id.Provider, id.AttemptID))
+			return s.key(manifests.ReviewResultPath(id.Provider, id.Provider, id.AttemptID))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -973,28 +960,6 @@ func TestNormalizationNamesMissingProviderInputs(t *testing.T) {
 	}
 }
 
-// A credential-bearing native source is withheld before any model call and
-// the committed manifest keeps credential_detected, identifying the withheld
-// source by its hash.
-func TestCredentialBearingSourceCommitsCredentialDetected(t *testing.T) {
-	store := newMemStore()
-	body := "The fixture leaks ghp_" + strings.Repeat("A", 36) + " in its config.\n\nAn empty list causes a panic in F."
-	if !reviewer.ContainsCredential([]byte(body)) {
-		t.Fatal("test source does not contain a detectable credential")
-	}
-	ids := seedRun(t, store, nativeFixture{reviewer.Codex, body})
-	r := normalize(t, store, ids[0], agent{fail: errors.New("model must not be called")})
-	if !NormalizationCommitted(r) || r.Manifest.Classification != string(reviewer.CredentialDetected) || r.Manifest.Outcome != "failed" {
-		t.Fatalf("manifest=%+v err=%v", r.Manifest, r.Err)
-	}
-	if d := r.Manifest.DiscardedNormalization; d == nil || d.SHA256 != sha([]byte(body)) || d.Reason != string(reviewer.CredentialDetected) {
-		t.Fatalf("discarded Normalize=%+v", r.Manifest.DiscardedNormalization)
-	}
-	if _, err := manifests.DecodeNormalizeResult(store.objects[store.key(r.ManifestPath)]); err != nil {
-		t.Fatalf("committed manifest is invalid: %v", err)
-	}
-}
-
 // The stage boundary must deliver the frozen tuple for each operation, even
 // when the raw reviewer, Normalize agent and Consolidate agent are different providers.
 type selectedStageAgent struct {
@@ -1013,7 +978,7 @@ func (a selectedStageAgent) Run(ctx context.Context, req findings.Request) error
 	a.calls[req.Operation]++
 	fixture := reviewAgent
 	if req.Operation == findings.OpNormalize {
-		fixture.evidence = manifests.NormalizationPath(reviewer.Grok, testNorm, "evidence/call-01/index.json")
+		fixture.evidence = manifests.NormalizeResultPath(reviewer.Grok, testNorm)
 	}
 	fixture.evidence = ""
 	fixture.capture = a.capture
@@ -1164,5 +1129,177 @@ func TestLaunchFailureChecksOnlyExistingManifest(t *testing.T) {
 	got, err := RecordNormalizationLaunchFailure(t.Context(), store, fixedNow, f)
 	if err != nil || got.Status != manifests.NormalizationRecorded || store.prefixReads != 1 {
 		t.Fatalf("existing result status=%q prefix reads=%d error=%v", got.Status, store.prefixReads, err)
+	}
+}
+
+const fixtureCredential = "synthetic-test-password"
+
+func credentialSourceVariants() []struct{ name, source, safe string } {
+	escaped := `"url": "postgres:\/\/admin:` + fixtureCredential + `@db"`
+	return []struct{ name, source, safe string }{
+		{"escaped", "Finding.\n\n" + escaped, "Finding.\n\n" + strings.Repeat("x", len(escaped))},
+		{"credential first", escaped + "\n\nFinding.", strings.Repeat("x", len(escaped)) + "\n\nFinding."},
+	}
+}
+
+func captureCredentialTestLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	prior := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prior) })
+	return &logs
+}
+
+func assertCredentialNotRetained(t *testing.T, logs *bytes.Buffer, store *memStore, sourceKey string) {
+	t.Helper()
+	if strings.Contains(logs.String(), fixtureCredential) {
+		t.Error("credential found in stage logs")
+	}
+	// The deliberately seeded Review is the input under test.
+	for key, raw := range store.objects {
+		if key == sourceKey {
+			continue
+		}
+		if bytes.HasPrefix(raw, []byte{0x1f, 0x8b}) {
+			z, err := gzip.NewReader(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err = io.ReadAll(z)
+			if err := errors.Join(err, z.Close()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if bytes.Contains(raw, []byte(fixtureCredential)) {
+			t.Errorf("credential found in stored object %s", key)
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) == nil {
+			for field, encoded := range fields {
+				var member []byte
+				if json.Unmarshal(encoded, &member) == nil && bytes.Contains(member, []byte(fixtureCredential)) {
+					t.Errorf("credential found in stored object %s member %s", key, field)
+				}
+			}
+		}
+	}
+}
+
+func TestFindingsStagesRejectReviewResultContainingPlainCredential(t *testing.T) {
+	logs := captureCredentialTestLogs(t)
+	store := newMemStore()
+	ids := seedRun(t, store, nativeFixture{reviewer.Codex, "Finding."})
+	id := ids[0]
+	key := store.key(manifests.ReviewResultPath(id.Provider, manifests.ReviewerKey(id.Provider, id.ReviewerID), id.AttemptID))
+	review, err := manifests.DecodeReviewResult(store.objects[key])
+	if err != nil {
+		t.Fatal(err)
+	}
+	review.NativeOutput = []byte("Finding.\n\npostgres://admin:" + fixtureCredential + "@db")
+	review.Manifest.NativeOutput.SizeBytes, review.Manifest.NativeOutput.SHA256 = artifacts.HashBytes(review.NativeOutput)
+	// Build a stored object with an exact pin to exercise the reader's
+	// credential screening. The Review writer refuses these bytes.
+	if _, err := manifests.EncodeReviewResult(review); err == nil {
+		t.Fatal("Review writer accepted the plain credential")
+	}
+	var raw bytes.Buffer
+	z := gzip.NewWriter(&raw)
+	if err := errors.Join(json.NewEncoder(z).Encode(review), z.Close()); err != nil {
+		t.Fatal(err)
+	}
+	store.objects[key] = raw.Bytes()
+	model := agent{rejectCall: func() { t.Fatal("model must not be called") }}
+
+	normalized := normalize(t, store, id, model)
+	doc := storedNormalizeResult(t, store, normalized.ManifestPath)
+	if doc.Manifest.Outcome != "failed" || doc.Manifest.Classification != string(ClassificationArtifactTransfer) ||
+		doc.Findings != nil || doc.Capture != nil {
+		t.Fatalf("Normalize did not refuse the invalid Review result: %+v", doc.Manifest)
+	}
+	consolidated := group(t, store, ids, model)
+	var rejected *reviewer.Error
+	if !errors.As(consolidated.Err, &rejected) || rejected.Classification != ClassificationArtifactTransfer ||
+		consolidated.ManifestSHA256 != "" || consolidated.Review != nil {
+		t.Fatalf("Consolidate did not refuse the invalid Review result: %v", consolidated.Err)
+	}
+	assertCredentialNotRetained(t, logs, store, key)
+}
+
+func TestNormalizeCommitsHashForWithheldCredentialSource(t *testing.T) {
+	for _, variant := range credentialSourceVariants() {
+		t.Run(variant.name, func(t *testing.T) {
+			body := variant.source
+
+			logs := captureCredentialTestLogs(t)
+			store := newMemStore()
+			ids := seedRun(t, store, nativeFixture{reviewer.Codex, body})
+			result := normalize(t, store, ids[0], agent{rejectCall: func() { t.Fatal("model must not be called") }})
+			if !NormalizationCommitted(result) {
+				t.Fatalf("manifest=%+v err=%v", result.Manifest, result.Err)
+			}
+			committed, err := manifests.DecodeNormalizeResult(store.objects[store.key(result.ManifestPath)])
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest := committed.Manifest
+			discarded := manifest.DiscardedNormalization
+			if manifest.Outcome != "failed" || manifest.Classification != string(reviewer.CredentialDetected) ||
+				discarded == nil || discarded.SHA256 != sha([]byte(body)) || discarded.Reason != string(reviewer.CredentialDetected) ||
+				len(committed.Findings) != 0 || committed.Capture != nil {
+				t.Fatalf("credential source was not withheld: manifest=%+v, findings=%d, capture=%v", manifest, len(committed.Findings), committed.Capture != nil)
+			}
+			sourceKey := store.key(manifests.ReviewResultPath(ids[0].Provider, manifests.ReviewerKey(ids[0].Provider, ids[0].ReviewerID), ids[0].AttemptID))
+			assertCredentialNotRetained(t, logs, store, sourceKey)
+		})
+	}
+}
+
+func TestConsolidateWithholdsCredentialFoundWhenRecheckingSource(t *testing.T) {
+	for _, variant := range credentialSourceVariants() {
+		t.Run(variant.name, func(t *testing.T) {
+			safe, withheld := variant.safe, variant.source
+			logs := captureCredentialTestLogs(t)
+			store := newMemStore()
+			ids := seedRun(t, store, nativeFixture{reviewer.Codex, safe})
+			result := normalize(t, store, ids[0], agent{comments: map[string]string{"Finding.": "### Finding\n\nA concern."}})
+			norm := storedNormalizeResult(t, store, result.ManifestPath)
+
+			path := manifests.ReviewResultPath(ids[0].Provider, manifests.ReviewerKey(ids[0].Provider, ids[0].ReviewerID), ids[0].AttemptID)
+			key := store.key(path)
+			review, err := manifests.DecodeReviewResult(store.objects[key])
+			if err != nil {
+				t.Fatal(err)
+			}
+			review.NativeOutput = []byte(withheld)
+			size, hash := artifacts.HashBytes(review.NativeOutput)
+			review.Manifest.NativeOutput = &manifests.RetainedObject{SizeBytes: size, SHA256: hash}
+			raw, err := manifests.EncodeReviewResult(review)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.objects[key] = raw
+			norm.Manifest.Input.ProviderAttempt.SizeBytes, norm.Manifest.Input.ProviderAttempt.SHA256 = artifacts.HashBytes(raw)
+			norm.Manifest.Input.Source.SizeBytes, norm.Manifest.Input.Source.SHA256 = size, hash
+			raw, err = manifests.EncodeNormalizeResult(norm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.objects[store.key(result.ManifestPath)] = raw
+
+			consolidated := group(t, store, ids, agent{rejectCall: func() { t.Fatal("model must not be called") }})
+			var rejected *reviewer.Error
+			if !errors.As(consolidated.Err, &rejected) || rejected.Classification != reviewer.CredentialDetected ||
+				rejected.Phase != "consolidate" || rejected.DiscardedSHA256 != hash {
+				t.Fatalf("source recheck did not refuse credential: %v", consolidated.Err)
+			}
+			commit := storedConsolidateResult(t, store)
+			discarded := commit.Manifest.DiscardedConsolidatedOutput
+			if discarded == nil || discarded.SHA256 != hash || discarded.Reason != string(reviewer.CredentialDetected) ||
+				commit.Output != nil || consolidated.Review != nil {
+				t.Fatalf("consolidation did not commit withholding: %+v", commit.Manifest)
+			}
+			assertCredentialNotRetained(t, logs, store, key)
+		})
 	}
 }

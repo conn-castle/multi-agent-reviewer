@@ -197,12 +197,12 @@ class Controls(unittest.TestCase):
                     self.assertEqual(before, self.aws.parameters)
                     self.assertEqual(starts, self.aws.starts)
 
-    def test_account_wide_legacy_installation_blocks_new_controls_and_permission_failure_is_explicit(self):
+    def test_account_wide_existing_installation_blocks_new_controls_and_permission_failure_is_explicit(self):
         self.aws.describe_regions = lambda **kwargs: {"Regions": [{"RegionName":"us-east-1"},{"RegionName":"us-east-2"}]}
         original_client=self.starter.boto3.client
         def client(service, **kwargs):
             if service == "cloudformation" and kwargs.get("region_name") == "us-east-2":
-                return types.SimpleNamespace(describe_stacks=lambda **kwargs:{"Stacks":[{"StackId":"arn:aws:cloudformation:us-east-2:123456789012:stack/MultiAgentReviewer/legacy"}]})
+                return types.SimpleNamespace(describe_stacks=lambda **kwargs:{"Stacks":[{"StackId":"arn:aws:cloudformation:us-east-2:123456789012:stack/MultiAgentReviewer/existing"}]})
             return self.aws
         with patch.object(self.starter.boto3,"client",side_effect=client):
             self.starter.handler(self.event,None)

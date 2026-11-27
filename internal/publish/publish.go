@@ -477,7 +477,7 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 		model, reasoning, _ := v.Run.AttemptSelection(provider)
 		commit := req.ProviderAttempts[i].Attempt
 		native := retainedMeta(provider.NativeOutput)
-		if native.Size != nil && native.Path == "" {
+		if native.Size != nil {
 			native.Path = commit.Path
 		}
 		providerAttempt, err := attemptRow(req.RunID, provider.Provider, provider.ReviewerKey(), "provider", provider.ProviderAttemptID, provider.Outcome, provider.Classification, model, reasoning, provider.StartedAt, provider.CompletedAt, provider.ElapsedMS, commit, native, discardedMeta(provider.DiscardedNativeOutput))

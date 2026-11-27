@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -21,7 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
-func TestEncodeExecutionReusesExistingInput(t *testing.T) {
+func TestEncodeExecutionRetainsCompactSchedule(t *testing.T) {
 	store := &recordingStore{objects: map[string][]byte{}}
 	first, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"})
 	if err != nil {
@@ -36,140 +35,27 @@ func TestEncodeExecutionReusesExistingInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	second := first
-	second.ConsolidationAttemptID = "otherattempt0001"
-	raw2, err := EncodeExecution(context.Background(), second, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if store.puts != 2 || len(store.objects) != 1 || !bytes.Equal(raw1, raw2) {
-		t.Fatalf("existing input was not reused puts=%d objects=%d", store.puts, len(store.objects))
-	}
 	var got ExecutionInput
-	if err := json.Unmarshal(raw2, &got); err != nil || got.StoredInput == nil || got.Settings != nil {
+	if err := json.Unmarshal(raw1, &got); err != nil || got.StoredInput == nil || got.Settings != nil {
 		t.Fatalf("compact payload=%+v err=%v", got, err)
 	}
 	if got.StageAgents == nil || got.StageAgents.Normalize != "claude" || got.StageAgents.Consolidate != "codex" {
 		t.Fatal("compact execution lost independent agent routing")
 	}
-	if bytes.Contains(raw2, []byte(`"path"`)) {
+	if bytes.Contains(raw1, []byte(`"path"`)) {
 		t.Fatal("fixed-name input repeats its path")
 	}
 }
 
-func TestEncodeExecutionRejectsExistingDescriptorFromAnotherOrigin(t *testing.T) {
-	for _, field := range []string{"repository", "pull", "bucket", "automatic", "nested"} {
-		t.Run(field, func(t *testing.T) {
-			store := &recordingStore{objects: map[string][]byte{}}
-			input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			stored := input
-			switch field {
-			case "repository":
-				stored.Repository = "another/repo"
-			case "pull":
-				stored.PullNumber++
-			case "bucket":
-				stored.Bucket = "another-bucket"
-			case "automatic":
-				stored.Automatic = !stored.Automatic
-			case "nested":
-				stored.StoredInput = &manifests.FixedObjectIdentity{}
-			}
-			body, err := json.Marshal(stored)
-			if err != nil {
-				t.Fatal(err)
-			}
-			key, err := artifacts.RunKey(input.RunID, cloudstage.StoredInputPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store.objects[key] = body
-			want := "existing execution input does not match this delivery"
-			if field == "nested" {
-				want = "existing execution input nests a stored input reference"
-			}
-			if _, err := EncodeExecution(context.Background(), input, store); failure.Message(err) != want {
-				t.Fatalf("conflicting descriptor error = %v, want %q", err, want)
-			}
-			if _, _, err := ReuseStoredExecution(context.Background(), store, input); failure.Message(err) != want {
-				t.Fatalf("reuse of conflicting descriptor error = %v, want %q", err, want)
-			}
-		})
-	}
-}
-
-func TestEncodeExecutionReusesInputAfterConditionalConflict(t *testing.T) {
-	store := &recordingStore{objects: map[string][]byte{}, conflict: true, missingGets: 2}
-	first, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	first.RunID = "abcdefghijklmnop"
-	raw1, err := EncodeExecution(context.Background(), first, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second := first
-	second.ConsolidationAttemptID = "otherattempt0001"
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	raw2, err := EncodeExecution(ctx, second, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if store.puts != 2 || store.gets < 3 || len(store.objects) != 1 || !bytes.Equal(raw1, raw2) {
-		t.Fatalf("conflict did not reuse winner puts=%d gets=%d objects=%d", store.puts, store.gets, len(store.objects))
-	}
-}
-
-func TestEncodeExecutionWaitsForConflictingWriterWithoutTreatingDenialAsAbsence(t *testing.T) {
-	store := &recordingStore{objects: map[string][]byte{}, conflict: true}
-	first, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw1, err := EncodeExecution(context.Background(), first, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second := first
-	second.ConsolidationAttemptID = "otherattempt0001"
-	store.hidden = 2
-	raw2, err := EncodeExecution(context.Background(), second, store)
-	if err != nil || !bytes.Equal(raw1, raw2) || store.hidden != 0 {
-		t.Fatalf("conflict under scoped listing did not reuse winner: err=%v hidden=%d", err, store.hidden)
-	}
-}
-
 type recordingStore struct {
-	objects     map[string][]byte
-	puts        int
-	gets        int
-	conflict    bool
-	missingGets int
-	// hidden models a concurrent writer's object that is not yet visible under
-	// prefix-scoped ListBucket: the probe reports it absent and GetObject is 403.
-	hidden int
+	objects map[string][]byte
+	puts    int
 }
 
 func (s *recordingStore) HeadBucket(context.Context, string) error { return nil }
-func (s *recordingStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	if s.hidden > 0 {
-		s.hidden--
-		return false, nil
-	}
-	_, ok := s.objects[key]
-	return ok, nil
-}
 func (s *recordingStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha, _ string) error {
 	s.puts++
 	if _, ok := s.objects[key]; ok {
-		if s.conflict {
-			return artifacts.ErrConditionalConflict
-		}
 		return artifacts.ErrAlreadyExists
 	}
 	raw, err := io.ReadAll(body)
@@ -196,14 +82,6 @@ func (s *recordingStore) GetVerified(_ context.Context, _, key string, dest io.W
 	return err
 }
 func (s *recordingStore) GetExact(_ context.Context, _, key string, dest io.Writer, max int64) (int64, string, error) {
-	s.gets++
-	if s.hidden > 0 {
-		return 0, "", &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
-	}
-	if s.missingGets > 0 {
-		s.missingGets--
-		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
-	}
 	raw, ok := s.objects[key]
 	if !ok {
 		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
@@ -229,11 +107,7 @@ func TestAdmittedRosterFitsWorkflowStateAfterWorstCaseResults(t *testing.T) {
 			id := fmt.Sprintf("r%063d", i) // the longest valid instance ID
 			d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: id, Label: "Antigravity", Provider: "antigravity", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gemini-3.8-flash-low", Reasoning: "low"}}})
 		}
-		snapshot, err := d.Resolve(42)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return snapshot
+		return reviewsettings.Snapshot{RepositoryID: 42, Settings: d.Defaults}
 	}
 	roster := func(n int) ExecutionInput {
 		snapshot := settings(n)
@@ -256,8 +130,8 @@ func TestAdmittedRosterFitsWorkflowStateAfterWorstCaseResults(t *testing.T) {
 	if !errors.Is(err, reviewsettings.ErrTooManyReviewers) || failure.Message(err) != "11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; disable or remove reviewers in review settings" {
 		t.Fatalf("over-limit roster error = %v", err)
 	}
-	if rejected.puts != 0 || rejected.gets != 0 || len(rejected.objects) != 0 {
-		t.Fatalf("over-limit roster touched storage: puts=%d gets=%d", rejected.puts, rejected.gets)
+	if rejected.puts != 0 || len(rejected.objects) != 0 {
+		t.Fatalf("over-limit roster touched storage: puts=%d", rejected.puts)
 	}
 	low := reviewsettings.MaxEnabledReviewers
 	raw, err := EncodeExecution(context.Background(), roster(low), &recordingStore{objects: map[string][]byte{}})
@@ -311,35 +185,6 @@ func TestEncodeExecutionRejectsScheduleOverStateQuotaBeforeStoring(t *testing.T)
 	}
 }
 
-// A delivery input stored before the roster limit existed is refused on
-// redelivery like a new one, instead of starting an over-limit workflow.
-func TestReuseStoredExecutionRefusesInputStoredOverTheRosterLimit(t *testing.T) {
-	d := reviewsettings.Empty()
-	d.Defaults.Instances = []reviewsettings.Instance{}
-	for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
-		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%02d", i), Label: "Codex", Provider: "codex", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}})
-	}
-	snapshot, err := d.Resolve(42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stored := ExecutionInput{Automatic: true, RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Settings: &snapshot}
-	body, err := json.Marshal(stored)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := artifacts.RunKey(stored.RunID, cloudstage.StoredInputPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := &recordingStore{objects: map[string][]byte{key: body}}
-	probe := ExecutionInput{Automatic: true, RunID: stored.RunID, Repository: stored.Repository, PullNumber: stored.PullNumber, Bucket: stored.Bucket}
-	raw, exists, err := ReuseStoredExecution(context.Background(), store, probe)
-	if !exists || raw != nil || !errors.Is(err, reviewsettings.ErrTooManyReviewers) || failure.Message(err) != "11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; disable or remove reviewers in review settings" {
-		t.Fatalf("raw=%s exists=%v err=%v", raw, exists, err)
-	}
-}
-
 // worstBranchResult fills every field of the reporting type at its maximum, so
 // a field added to BranchResult is covered or fails here.
 func worstBranchResult(t *testing.T, p cloudstage.ProviderWork) reviewstatus.BranchResult {
@@ -369,17 +214,11 @@ func worstBranchResult(t *testing.T, p cloudstage.ProviderWork) reviewstatus.Bra
 	return result
 }
 
-// Storage failures keep the allowlisted service diagnosis reachable, so the
-// webhook can tell a redeliverable outage from a rejected input.
+// Descriptor writes preserve the safe storage diagnosis.
 func TestStoredInputStorageFailuresNameTheStepAndKeepServiceDetails(t *testing.T) {
 	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"})
 	if err != nil {
 		t.Fatal(err)
-	}
-	denied := artifacts.ServiceFailure(context.Background(), "S3", "ListObjectsV2", "runs/x", &smithy.GenericAPIError{Code: "AccessDenied", Message: "raw-service-text"})
-	_, _, err = ReuseStoredExecution(context.Background(), &failingStore{recordingStore: recordingStore{objects: map[string][]byte{}}, existsErr: denied}, input)
-	if details, ok := artifacts.ServiceDetails(err); failure.Message(err) != "existing execution input could not be checked" || !ok || details.Code != "AccessDenied" || strings.Contains(err.Error(), "raw-service-text") {
-		t.Fatalf("existence failure = %v", err)
 	}
 	putDenied := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/x", &smithy.GenericAPIError{Code: "AccessDenied", Message: "raw-service-text"})
 	_, err = EncodeExecution(context.Background(), input, &failingStore{recordingStore: recordingStore{objects: map[string][]byte{}}, putErr: putDenied})
@@ -390,11 +229,7 @@ func TestStoredInputStorageFailuresNameTheStepAndKeepServiceDetails(t *testing.T
 
 type failingStore struct {
 	recordingStore
-	existsErr, putErr error
-}
-
-func (s *failingStore) ExactObjectExists(context.Context, string, string) (bool, error) {
-	return false, s.existsErr
+	putErr error
 }
 
 func (s *failingStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha, contentType string) error {
@@ -402,4 +237,19 @@ func (s *failingStore) PutImmutable(ctx context.Context, bucket, key string, bod
 		return s.putErr
 	}
 	return s.recordingStore.PutImmutable(ctx, bucket, key, body, size, sha, contentType)
+}
+
+func TestEncodeExecutionReportsImmutableWriteConflicts(t *testing.T) {
+	for _, conflict := range []error{artifacts.ErrAlreadyExists, artifacts.ErrConditionalConflict} {
+		t.Run(conflict.Error(), func(t *testing.T) {
+			input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := EncodeExecution(t.Context(), input, &failingStore{putErr: conflict})
+			if body != nil || !errors.Is(err, conflict) || failure.Message(err) != "execution input could not be stored" {
+				t.Fatalf("body=%q, error=%v", body, err)
+			}
+		})
+	}
 }

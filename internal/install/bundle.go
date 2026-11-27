@@ -21,19 +21,19 @@ var publicAliasPattern = regexp.MustCompile(`^[a-z][a-z0-9]+([._-][a-z0-9]+)*$`)
 var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 type Bundle struct {
-	NativeWorkerSHA     string            `json:"native_worker_sha256,omitempty"`
-	NativeTools         NativeRecipe      `json:"native_tools,omitzero"`
-	NativeRecipe        string            `json:"native_recipe,omitempty"`
-	PreparedImages      map[string]string `json:"prepared_images,omitempty"`
+	NativeWorkerSHA     string            `json:"native_worker_sha256"`
+	NativeTools         NativeRecipe      `json:"native_tools"`
+	NativeRecipe        string            `json:"native_recipe"`
+	PreparedImages      map[string]string `json:"prepared_images"`
 	Version             string            `json:"version"`
 	Images              map[string]string `json:"images"`
 	AssetsTemplate      json.RawMessage   `json:"assets_template"`
 	ApplicationTemplate json.RawMessage   `json:"application_template"`
-	BootstrapTemplate   json.RawMessage   `json:"bootstrap_template,omitempty"`
-	LifecycleTemplate   json.RawMessage   `json:"lifecycle_template,omitempty"`
+	BootstrapTemplate   json.RawMessage   `json:"bootstrap_template"`
+	LifecycleTemplate   json.RawMessage   `json:"lifecycle_template"`
 	// Schema is the SHA-256 of the release's history database schema. Updates
 	// only install releases whose schema equals the installed one.
-	Schema string `json:"schema,omitempty"`
+	Schema string `json:"schema"`
 }
 
 // DecodeBundle validates release image pins and stack parameter contracts before
@@ -47,6 +47,9 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 }
 
 func (b Bundle) validate() error {
+	if !digestPattern.MatchString("sha256:" + b.Schema) {
+		return fail("release_invalid", "release schema must be a 64-character lowercase SHA-256", nil)
+	}
 	if !versionPattern.MatchString(b.Version) || len(b.Images) != len(Targets) {
 		return fail("release_invalid", fmt.Sprintf("release must have a version and exactly %d images", len(Targets)), nil)
 	}
@@ -63,7 +66,7 @@ func (b Bundle) validate() error {
 		source := b.Images[target]
 		publicAlias, ok := publicImageAlias(source, target)
 		if !ok || (alias != "" && alias != publicAlias) {
-			return fail("release_invalid", fmt.Sprintf("release image %s must be canonical public.ecr.aws/<alias>/mar/%s@sha256:<digest> with one shared alias; old releases require an operator-reviewed restart/migration", target, target), nil)
+			return fail("release_invalid", fmt.Sprintf("release image %s must be canonical public.ecr.aws/<alias>/mar/%s@sha256:<digest> with one shared alias", target, target), nil)
 		}
 		alias = publicAlias
 	}
@@ -74,33 +77,32 @@ func (b Bundle) validate() error {
 }
 
 func (b Bundle) validateTemplates() error {
-	templates := map[string]json.RawMessage{"assets": b.AssetsTemplate, "application": b.ApplicationTemplate}
-	if len(b.LifecycleTemplate) > 0 {
-		templates["lifecycle"] = b.LifecycleTemplate
-	}
-	if len(b.BootstrapTemplate) > 0 {
-		templates["bootstrap"] = b.BootstrapTemplate
+	templates := map[string]json.RawMessage{
+		"assets": b.AssetsTemplate, "application": b.ApplicationTemplate,
+		"lifecycle": b.LifecycleTemplate, "bootstrap": b.BootstrapTemplate,
 	}
 	for label, raw := range templates {
 		if err := validateReleaseContract(raw); err != nil {
 			return fail("release_invalid", fmt.Sprintf("release %s template has an invalid ReleaseID contract", label), err)
 		}
-		var t struct{ Resources map[string]json.RawMessage }
+		var t struct {
+			Resources  map[string]json.RawMessage
+			Parameters map[string]json.RawMessage
+		}
 		if json.Unmarshal(raw, &t) != nil || len(t.Resources) == 0 {
 			return fail("release_invalid", fmt.Sprintf("release has no valid %s CloudFormation template", label), nil)
 		}
-	}
-	// BrowserPhase submits these parameter names; a template that does not declare
-	// each one would fail only after images were copied.
-	for _, label := range []string{"application", "bootstrap"} {
-		if len(templates[label]) == 0 {
+		if label == "assets" {
 			continue
 		}
-		var application struct{ Parameters map[string]json.RawMessage }
-		_ = json.Unmarshal(templates[label], &application)
-		for _, key := range applicationParameterKeys() {
-			if _, ok := application.Parameters[key]; !ok {
-				return fail("release_invalid", fmt.Sprintf("release %s template does not declare the %s parameter", label, key), nil)
+		if _, ok := t.Parameters["CatalogURL"]; !ok {
+			return fail("release_invalid", fmt.Sprintf("release %s template does not declare CatalogURL", label), nil)
+		}
+		if label == "application" || label == "bootstrap" {
+			for _, key := range applicationParameterKeys() {
+				if _, ok := t.Parameters[key]; !ok {
+					return fail("release_invalid", fmt.Sprintf("release %s template does not declare the %s parameter", label, key), nil)
+				}
 			}
 		}
 	}
@@ -116,7 +118,7 @@ func validateAttachmentSecrets(application, bootstrap json.RawMessage) error {
 			Properties map[string]json.RawMessage
 		}
 	}
-	if json.Unmarshal(application, &app) != nil || (len(bootstrap) > 0 && json.Unmarshal(bootstrap, &boot) != nil) {
+	if json.Unmarshal(application, &app) != nil || json.Unmarshal(bootstrap, &boot) != nil {
 		return fail("release_invalid", "release secret attachment template structure is invalid", nil)
 	}
 	for id, resource := range boot.Resources {

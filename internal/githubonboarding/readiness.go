@@ -79,9 +79,9 @@ func awsOutage(err error) bool {
 	return d.HTTPStatus >= 500 || d.Transport == "timeout" || d.Transport == "dns"
 }
 
-// recoveryStep points the operator at the documented GitHub connection
-// recovery, without offering a second App creation.
-const recoveryStep = "Open installation progress and inspect the GitHub connection recovery diagnostics (see docs/installation.md). Preserve the existing App and credentials."
+// recoveryStep directs operators to the GitHub diagnostics on installation
+// progress and reminds them to preserve the existing App and credentials.
+const recoveryStep = "Open installation progress and inspect the GitHub connection diagnostics. Preserve the existing App and credentials."
 
 // ReadinessAction is the step that unblocks a readiness failure, written for
 // the administrator reading the management page.
@@ -105,7 +105,7 @@ func (e *Error) ReadinessAction() string {
 		return "Reload this page."
 	case "github_rejected":
 		if e.HTTPStatus == 401 || e.HTTPStatus == 404 {
-			return "GitHub no longer accepts this App or its installation. If it was deleted or uninstalled, ask your AWS operator to reconnect GitHub (see GitHub connection recovery in docs/installation.md); otherwise retry shortly."
+			return "GitHub no longer accepts this App or its installation. If it was deleted or uninstalled, ask your AWS operator to reconnect GitHub; otherwise retry shortly."
 		}
 	case "github_unavailable":
 		return "GitHub is not responding. Reload this page in a few minutes; if it persists, check githubstatus.com."

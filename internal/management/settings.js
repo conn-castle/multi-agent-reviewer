@@ -2,19 +2,7 @@
 
 (() => {
 const form = document.getElementById("review-settings-form");
-if (!form) {
-  // Canceled submission and restored pages must release the removal guard.
-  let removing = false;
-  window.addEventListener("pageshow", () => { removing = false; });
-  document.getElementById("remove-overrides-form")?.addEventListener("submit", event => {
-    if (event.defaultPrevented) return;
-    if (removing || !window.confirm("Remove all repository overrides and inherit every installation setting?")) { event.preventDefault(); return; }
-    removing = true;
-    setTimeout(() => { if (event.defaultPrevented) removing = false; }, 0);
-  });
-  document.querySelector(".settings-notice.error")?.focus();
-  return;
-}
+if (!form) return;
 const catalog = Object.fromEntries([...document.querySelectorAll("[data-options-provider]")].map(block => [block.dataset.optionsProvider, Object.fromEntries([...block.querySelectorAll("select")].map(select => [select.dataset.optionsKind, [...select.options].map(option => option.value)]))]));
 const fieldsValue = (fields) => [...fields.querySelectorAll("input[name],select[name]")].map(input => input.type === "checkbox" ? input.checked : input.value);
 // Inactive custom inputs stay in place for inheritance restore-by-index, but

@@ -92,6 +92,9 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 	if !ok || task.TaskDefinition == "" {
 		return failure.New("hosted auth task is not configured for " + provider + "; update this installation")
 	}
+	if outputs.LifecycleTable == "" || clients.Barrier == nil {
+		return failure.New("hosted auth requires the lifecycle table; check the installation outputs")
+	}
 	reason = "active_auth_check_failed"
 	if err := rejectActiveAuth(ctx, clients.ECS, outputs); err != nil {
 		return err
@@ -154,12 +157,7 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 		},
 	}
 	logctx.Phase(ctx, "launch_sign_in_task", "command", "hosted-auth")
-	var run *ecs.RunTaskOutput
-	if outputs.LifecycleTable != "" {
-		run, err = (maintenance.Store{API: clients.Barrier, Table: outputs.LifecycleTable}).RunTask(ctx, clients.ECS, request)
-	} else {
-		run, err = clients.ECS.RunTask(ctx, request)
-	}
+	run, err := (maintenance.Store{API: clients.Barrier, Table: outputs.LifecycleTable}).RunTask(ctx, clients.ECS, request)
 	if err != nil {
 		return serviceFailure(ctx, "hosted auth task could not be started", "ECS", "RunTask", task.TaskDefinition, err)
 	}

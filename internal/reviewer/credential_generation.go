@@ -15,8 +15,8 @@ import (
 
 const credentialGenerationFile = ".mar-current"
 
-// ResolveCredentials pins an invocation to one credential generation. A legacy
-// store remains readable until its first disconnect; no credentials are copied.
+// ResolveCredentials pins an invocation to one credential generation. A store
+// without a generation marker uses its root directory until its first disconnect.
 // Native writers receive this real directory, never a mutable current symlink.
 func ResolveCredentials(root string) (string, error) {
 	if err := requireRealDir(root); err != nil {

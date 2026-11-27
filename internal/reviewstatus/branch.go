@@ -1,7 +1,6 @@
 package reviewstatus
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -257,11 +255,9 @@ type normalizationState struct {
 	manifest *manifests.NormalizationAttempt
 }
 
-// deriveNormalization applies the one canonical rule: native failure skips
-// normalization; otherwise only a record that passes stage.LoadNormalization is
-// recorded. Missing, failed, invalid or uncommitted records are failed. A
-// storage failure while reading the record is an error, so the report is
-// retried instead of recording a failed Normalize attempt.
+// deriveNormalization reports the outcome from the verified manifest prefix.
+// Consolidate and Publish revalidate the embedded findings separately. Native
+// failure skips Normalize. A storage read failure makes reporting retryable.
 func (r Reporter) deriveNormalization(ctx context.Context, bucket string, run stage.LoadedRun, p cloudstage.ProviderWork, consolidationAttemptID string) (normalizationState, error) {
 	if r.Evidence == nil {
 		return normalizationState{}, failure.New("artifact store is not configured")
@@ -324,7 +320,7 @@ func (r Reporter) fidelityWarnings(ctx context.Context, bucket string, m manifes
 	if r.Evidence == nil {
 		return manifests.FidelityWarnings{}, "artifact_transfer_failed", failure.New("fidelity warnings could not be read: artifact store is not configured")
 	}
-	commit, ref, err := stage.LoadConsolidateWarnings(ctx, r.Evidence, bucket, m.RunID, m.ConsolidationAttemptID)
+	commit, _, err := stage.LoadConsolidateWarnings(ctx, r.Evidence, bucket, m.RunID, m.ConsolidationAttemptID)
 	if errors.Is(err, stage.ErrMissing) {
 		return manifests.FidelityWarnings{}, "missing_outcome", nil
 	}
@@ -334,37 +330,8 @@ func (r Reporter) fidelityWarnings(ctx context.Context, bucket string, m manifes
 	if err != nil {
 		return manifests.FidelityWarnings{}, "artifact_transfer_failed", err
 	}
-	if ref.Path == manifests.ConsolidateResultPath(m.ConsolidationAttemptID) {
-		doc, err := manifests.DecodeFidelityWarnings(commit.Warnings)
-		if err != nil || doc.RunID != m.RunID || doc.ConsolidationAttemptID != m.ConsolidationAttemptID {
-			return manifests.FidelityWarnings{}, "invalid_manifest", nil
-		}
-		return doc, "success", nil
-	}
-	key, err := artifacts.RunKey(m.RunID, manifests.ConsolidationWarningsPath(m.ConsolidationAttemptID))
-	if err != nil || m.Warnings.Path != manifests.ConsolidationWarningsName {
-		return manifests.FidelityWarnings{}, "invalid_manifest", nil
-	}
-	// Under a prefix-conditioned ListBucket grant, S3 answers an absent key's
-	// GetObject with 403, so absence is proven by the exact-key probe first.
-	// A denied probe is a failure, never absence.
-	found, probed, err := artifacts.ProbeExists(ctx, r.Evidence, bucket, key)
-	if err != nil {
-		return manifests.FidelityWarnings{}, "artifact_transfer_failed", err
-	}
-	if probed && !found {
-		return manifests.FidelityWarnings{}, "missing_outcome", nil
-	}
-	var raw bytes.Buffer
-	size, sum, err := r.Evidence.GetExact(ctx, bucket, key, &raw, manifests.MaxWarningsBytes)
-	if artifacts.IsNotFound(err) {
-		return manifests.FidelityWarnings{}, "missing_outcome", nil
-	}
-	if err != nil {
-		return manifests.FidelityWarnings{}, "artifact_transfer_failed", err
-	}
-	doc, err := manifests.DecodeFidelityWarnings(raw.Bytes())
-	if err != nil || size != m.Warnings.SizeBytes || sum != m.Warnings.SHA256 || doc.RunID != m.RunID || doc.ConsolidationAttemptID != m.ConsolidationAttemptID {
+	doc, err := manifests.DecodeFidelityWarnings(commit.Warnings)
+	if err != nil || doc.RunID != m.RunID || doc.ConsolidationAttemptID != m.ConsolidationAttemptID {
 		return manifests.FidelityWarnings{}, "invalid_manifest", nil
 	}
 	return doc, "success", nil

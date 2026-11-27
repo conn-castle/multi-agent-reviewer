@@ -75,7 +75,7 @@ func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func
 	if !ok {
 		return nil, testAPIError{code: "NoSuchKey", status: 404}
 	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(body))}, nil
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(body)), ContentLength: aws.Int64(int64(len(body)))}, nil
 }
 
 func (f *fakeS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -138,11 +138,11 @@ func TestHandleRawRecordsWorkCutOffByTheHandlerDeadline(t *testing.T) {
 	}{
 		{name: "production store read hangs", store: func(m *memoryStore, e Event) (artifacts.Store, func() string) {
 			client := newFakeS3(m.objects)
-			client.stall = "runs/" + e.RunID + "/run-manifest.json"
+			client.stall = "runs/" + e.RunID + "/" + artifacts.PrepareResultPath
 			return &artifacts.S3{Client: client}, func() string { return diagnosticIn(t, client.objects) }
 		}, service: map[string]any{"aws_service": "S3", "aws_operation": "GetObject", "transport": "timeout"}},
 		{name: "store returns the bare context error", store: func(m *memoryStore, e Event) (artifacts.Store, func() string) {
-			return stallingStore{memoryStore: m, key: "runs/" + e.RunID + "/run-manifest.json"}, func() string { return retainedDiagnostic(t, m) }
+			return stallingStore{memoryStore: m, key: "runs/" + e.RunID + "/" + artifacts.PrepareResultPath}, func() string { return retainedDiagnostic(t, m) }
 		}, service: map[string]any{"transport": "timeout"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -278,7 +278,7 @@ func TestServiceFailuresRemainErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			memory, event := fixture(t)
 			client := newFakeS3(memory.objects)
-			key := "runs/" + event.RunID + "/run-manifest.json"
+			key := "runs/" + event.RunID + "/" + artifacts.PrepareResultPath
 			client.getErr[key] = tc.err
 			logs := captureReconcileLogs(t)
 			if _, err := invokeLambda(context.Background(), Reconciler{Store: &artifacts.S3{Client: client}, ECR: fakeECR{}}, event); err == nil {

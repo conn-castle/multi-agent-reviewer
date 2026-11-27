@@ -820,7 +820,7 @@ test("backups run with the configured backup role into the retained update vault
   ).toEqual([expect.stringMatching(/^ReplaySchedule/)]);
 });
 
-test("guarded deployment covers the notification role and application IAM namespace", () => {
+test("guarded deployment covers application and lifecycle IAM namespaces", () => {
   const { assets, application } = release();
   const deployment = deploymentStatements();
   const notifications = Object.values(assets.Resources).find(
@@ -879,10 +879,7 @@ test("guarded deployment covers the notification role and application IAM namesp
     "iam:UntagRole",
     "iam:PassRole",
   ]) {
-    expect({ action, allowed: permits(deployment, action, arn) }).toEqual({
-      action,
-      allowed: true,
-    });
+    expect(permits(deployment, action, arn)).toBe(false);
     // Preserve the existing application namespace contract.
     expect(
       permits(
@@ -1008,12 +1005,44 @@ test.each([
       "lambda:DeleteFunction",
     ],
   },
+  {
+    type: "AWS::IAM::Role",
+    logicalId:
+      "BucketNotificationsHandler050a0587b7544547bf325f094a3db834RoleB6FB88EC",
+    arn: "arn:aws:iam::111122223333:role/MarAssets-BucketNotificationsHandler050a0587b754454-E40w3wCFULFl",
+    unrelated: "arn:aws:iam::111122223333:role/MarAssets-Unrelated",
+    actions: [
+      "iam:GetRole",
+      "iam:ListRolePolicies",
+      "iam:GetRolePolicy",
+      "iam:ListRoleTags",
+      "iam:ListAttachedRolePolicies",
+      "iam:TagRole",
+      "iam:UntagRole",
+    ],
+    forbidden: [
+      "iam:DeleteRole",
+      "iam:PutRolePolicy",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:PassRole",
+    ],
+  },
 ])(
   "$type assets tag updates have provider reads without unrelated access",
   ({ type, logicalId, arn, unrelated, actions: required, forbidden }) => {
-    const { assets } = release();
+    const { assets, application } = release();
     expect(assets.Resources[logicalId].Type).toBe(type);
-    const deployment = deploymentStatements();
+    const role =
+      application.Outputs.AssetsDeploymentRoleArn.Value["Fn::GetAtt"][0];
+    const deployment = policiesFor(application.Resources, role).map(
+      (statement) => ({
+        ...statement,
+        Resource: literal(statement.Resource, {
+          ArtifactsBucket: "marassets-artifacts82dd59a1-4ukiglzx4ptw",
+          ImageRepositoryName: "marassets-images2d38c313-hhbc6nnijfp4",
+        }),
+      }),
+    );
     for (const action of required) {
       expect({
         type,
@@ -1029,9 +1058,10 @@ test.each([
             arn.replace("111122223333", "444455556666"),
           ),
         ).toBe(false);
-        expect(
-          permits(deployment, action, arn.replace("us-east-1", "us-west-2")),
-        ).toBe(false);
+        if (type !== "AWS::IAM::Role")
+          expect(
+            permits(deployment, action, arn.replace("us-east-1", "us-west-2")),
+          ).toBe(false);
       }
     }
     for (const action of forbidden)
@@ -1049,6 +1079,33 @@ test.each([
     }
   },
 );
+
+test("application deployment can manage the imported bucket policy and Lambda image policy", () => {
+  const deployment = deploymentStatements();
+  const bucket = "arn:aws:s3:::marassets-artifacts82dd59a1-4ukiglzx4ptw";
+  for (const action of [
+    "s3:GetBucketPolicy",
+    "s3:PutBucketPolicy",
+    "s3:DeleteBucketPolicy",
+  ])
+    expect(permits(deployment, action, bucket)).toBe(true);
+  for (const action of [
+    "s3:PutBucketNotification",
+    "s3:PutBucketTagging",
+    "s3:PutBucketVersioning",
+  ])
+    expect(permits(deployment, action, bucket)).toBe(false);
+  const repository =
+    "arn:aws:ecr:us-east-1:111122223333:repository/marassets-images2d38c313-hhbc6nnijfp4";
+  for (const action of ["ecr:GetRepositoryPolicy", "ecr:SetRepositoryPolicy"])
+    expect(permits(deployment, action, repository)).toBe(true);
+  for (const action of [
+    "ecr:PutImage",
+    "ecr:PutImageTagMutability",
+    "ecr:TagResource",
+  ])
+    expect(permits(deployment, action, repository)).toBe(false);
+});
 
 // Current changed application resources and independent provider contracts.
 // Physical IDs are observed examples; account/region match literal()'s fixture.
@@ -1279,13 +1336,13 @@ test("every actual application machine is covered by native observers, receipt e
       execution = `arn:aws:states:us-east-1:111122223333:execution:${name}:run`;
     for (const fn of ["PhaseWorker", "Failure"]) {
       const role = resources[fn].Properties.Role["Fn::GetAtt"][0];
-      for (const action of [
-        "states:DescribeExecution",
-        "states:GetExecutionHistory",
-      ])
-        expect(permits(policiesFor(resources, role), action, execution)).toBe(
-          true,
-        );
+      const statements = policiesFor(resources, role);
+      expect(permits(statements, "states:DescribeExecution", execution)).toBe(
+        true,
+      );
+      expect(permits(statements, "states:GetExecutionHistory", execution)).toBe(
+        false,
+      );
     }
     expect(prefixes.some((prefix: string) => machine.startsWith(prefix))).toBe(
       true,
@@ -1476,40 +1533,6 @@ test("helper response-loss discovery authorizes ListTasks only for bound applica
     ).toBe(false);
     expect(permits(list, "ecs:ListTasks", "*")).toBe(false);
   }
-});
-
-test("workflow drain can read protected stop proof without granting writes or unrelated listing", () => {
-  const resources = template().Resources as Record<string, any>;
-  const worker = Object.values(resources).find(
-    (r) =>
-      r.Type === "AWS::Lambda::Function" &&
-      r.Properties.Environment.Variables.MAR_HANDLER_MODE ===
-        "lifecycle-worker",
-  )!;
-  const statements = policiesFor(
-    resources,
-    worker.Properties.Role["Fn::GetAtt"][0],
-  );
-  const stopGrants = statements.filter(
-    (s: any) =>
-      s.Effect === "Allow" &&
-      JSON.stringify(s.Resource).includes("ecs-stopped/"),
-  );
-  expect(stopGrants).toHaveLength(1);
-  expect(actions(stopGrants[0])).toEqual(["s3:GetObject"]);
-  expect([stopGrants[0].Resource].flat()).toEqual([
-    "arn:aws:s3:::marassets-*/ecs-stopped/*.json",
-  ]);
-  const listing = statements.filter(
-    (s: any) =>
-      s.Effect === "Allow" &&
-      actions(s).includes("s3:ListBucket") &&
-      [s.Resource].flat().includes("arn:aws:s3:::marassets-*"),
-  );
-  expect(listing).toHaveLength(1);
-  expect(listing[0].Condition).toEqual({
-    StringLike: { "s3:prefix": "ecs-stopped/*.json" },
-  });
 });
 
 const workflow = () =>
@@ -2183,8 +2206,6 @@ test("the pause and check steps count reviews with the read-only history login",
   const value = JSON.stringify(outputs.Properties.Value);
   expect(value).toContain("historyCluster");
   expect(value).toContain("historyReaderSecret");
-  expect(value).not.toContain("lifecycleEFS");
-  expect(value).not.toContain("lifecycleFixtureDefinitions");
 });
 
 test("the update worker can read the templates it uploads for CloudFormation", () => {
@@ -2288,8 +2309,8 @@ const assetsVaultName = (
     [assets.Outputs.Bucket.Value.Ref]: bucket,
   });
 
-test("review-file backup scheduling is retired and the existing vault is retained", () => {
-  const { assets, application } = release();
+test("retains the review-file backup vault and backup cleanup permissions", () => {
+  const { assets } = release();
   const [vaultId] = assets.Outputs.ReviewBackupVaultName.Value["Fn::GetAtt"];
   const vault = assets.Resources[vaultId];
   const vaultName = assetsVaultName(assets, vaultId);
@@ -2316,9 +2337,6 @@ test("review-file backup scheduling is retired and the existing vault is retaine
   expect(assets.Outputs.ReviewBackupVaultName.Value).toEqual({
     "Fn::GetAtt": [vaultId, "BackupVaultName"],
   });
-  for (const id of Object.keys(application.Resources)) {
-    expect(id).not.toMatch(/^(ReviewFilesBackupPlan|AWSBackupS3Role)/);
-  }
   for (const [type, action, id] of [
     ["backup-plan", "DeleteBackupPlan", "0a1b2c3d-1111-2222-3333-444455556666"],
     [

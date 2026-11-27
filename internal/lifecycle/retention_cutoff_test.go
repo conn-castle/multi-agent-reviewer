@@ -16,67 +16,21 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/retention"
 )
 
-func TestReviewRetentionCutoffKeepsEarlierHistoryWhenCutoverIsAmbiguous(t *testing.T) {
-	floor := time.Date(2026, 11, 25, 4, 34, 0, 0, time.UTC)
-	now := floor.Add(30 * 24 * time.Hour)
-	transition := floor.Add(12 * time.Hour)
-	proven := Operation{Target: Candidate{Version: "v0.1.0-alpha.52"}, Created: transition.Add(-time.Hour), Updated: transition,
-		Phase: "complete", Step: "resume", Quiesced: true}
-	failed := proven
-	failed.Created, failed.Updated, failed.Phase = floor, transition.Add(-2*time.Hour), "failed"
-	unproven := proven
-	unproven.Quiesced = false
-	predates := proven
-	predates.Created, predates.Updated = floor.Add(-2*time.Hour), floor.Add(-time.Hour)
-	for _, row := range []struct {
-		name       string
-		operations []Operation
-		cutoff     time.Time
-	}{
-		{"operator update without history", nil, floor},
-		{"quiesced alpha.52", []Operation{proven}, transition},
-		{"unproven local alpha.52", []Operation{unproven}, floor},
-		{"failed earlier alpha.52 then retry", []Operation{proven, failed}, floor},
-		{"record predating first deployment", []Operation{predates}, floor},
-		{"Assets committed before saved progress", []Operation{{
-			Target: Candidate{Version: "v0.1.0-alpha.54"}, Created: now.Add(-48 * time.Hour),
-			Updated: now.Add(-24 * time.Hour), Phase: "failed", Step: "apply", Quiesced: true,
-			Changes: []StackChange{{Stack: "MarAssets", State: "executing"}},
-		}}, floor},
-		{"first activation on later release", []Operation{{
-			Target: Candidate{Version: "v0.1.0-alpha.55"}, Created: now.Add(-48 * time.Hour),
-			Updated: now.Add(-24 * time.Hour), Phase: "failed", Step: "apply", Quiesced: true,
-			Changes: []StackChange{{Stack: "MarAssets", State: "updated"}},
-		}}, floor},
-	} {
-		t.Run(row.name, func(t *testing.T) {
-			if cutoff := reviewRetentionCutoff(now, row.operations); !cutoff.Equal(row.cutoff) {
-				t.Fatalf("cutoff %v, want %v", cutoff, row.cutoff)
-			}
-		})
-	}
-}
-
-func TestReviewRetentionCutoffProvisionsFromRetainedDeploymentRecords(t *testing.T) {
+func TestReviewRetentionCutoffCreatesFloorAndPreservesStoredCutoff(t *testing.T) {
 	store, client := localStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC()
-	alpha52 := alpha52FirstDeployment.Add(time.Minute)
-	if err := store.Record(ctx, "operation/retention-fixture", Operation{
-		Target: Candidate{Version: "v0.1.0-alpha.52"}, Quiesced: true, Phase: "complete", Step: "resume",
-		Created: alpha52.Add(-time.Hour), Updated: alpha52,
-	}, nil); err != nil {
-		t.Fatal(err)
-	}
 	a := &AWS{Store: store}
 	event := cfn.Event{RequestType: cfn.RequestCreate, ResourceType: retentionCutoffResource, StackID: "app"}
 	id, attrs, err := a.SchemaProvision(ctx, event)
-	if err != nil || attrs["Cutoff"] != alpha52.Format(time.RFC3339) || attrs["Activated"] == attrs["Cutoff"] {
+	if err != nil || attrs["Cutoff"] != "2026-11-25T04:34:00Z" || attrs["Activated"] == attrs["Cutoff"] {
 		t.Fatalf("provisioned attributes %v, ID %q, error %v", attrs, id, err)
 	}
+	// An update preserves the cutoff recorded by the installation.
+	id = "mar-review-retention/2026-11-25T06:00:00Z/2026-11-25T04:35:00Z"
 	event.RequestType, event.PhysicalResourceID = cfn.RequestUpdate, id
 	updated, next, err := a.SchemaProvision(ctx, event)
-	if err != nil || updated != id || next["Cutoff"] != attrs["Cutoff"] || next["Activated"] != attrs["Activated"] {
+	if err != nil || updated != id || next["Cutoff"] != "2026-11-25T04:35:00Z" || next["Activated"] != "2026-11-25T06:00:00Z" {
 		t.Fatalf("update changed the cutoff: attributes %v, ID %q, error %v", next, updated, err)
 	}
 	checkpoint := retention.Store{API: client, Table: store.Table}
@@ -96,7 +50,7 @@ func TestReviewRetentionCutoffProvisionsFromRetainedDeploymentRecords(t *testing
 	}
 	// The first invocation owns the item. A concurrent invocation must return
 	// before calling S3, even though this checkpoint is inside an active scan.
-	worker := retention.Worker{Checkpoints: checkpoint, Cutoff: alpha52, Now: func() time.Time { return now }}
+	worker := retention.Worker{Checkpoints: checkpoint, Cutoff: reviewRetentionFloor, Now: func() time.Time { return now }}
 	if err := worker.Run(ctx); err != nil {
 		t.Fatalf("overlapping renewal: %v", err)
 	}

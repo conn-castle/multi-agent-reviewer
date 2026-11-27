@@ -58,12 +58,12 @@ type Request struct {
 	State         string    `json:"state"`
 	Owner         string    `json:"owner"`
 	OwnerType     string    `json:"owner_type"`
-	OwnerID       int64     `json:"owner_id,omitempty"`
+	OwnerID       int64     `json:"owner_id"`
 	Admin         string    `json:"admin"`
-	AdminID       int64     `json:"admin_id,omitempty"`
+	AdminID       int64     `json:"admin_id"`
 	AppName       string    `json:"app_name"`
 	ManagementURL string    `json:"management_url"`
-	LifecycleURL  string    `json:"lifecycle_url,omitempty"`
+	LifecycleURL  string    `json:"lifecycle_url"`
 	WebhookURL    string    `json:"webhook_url"`
 	ExpiresAt     time.Time `json:"expires_at"`
 }
@@ -607,7 +607,7 @@ func (r Request) wellFormed() bool {
 	if r.OwnerID <= 0 || r.AdminID <= 0 || !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
 		return false
 	}
-	for _, raw := range []string{r.ManagementURL, r.WebhookURL} {
+	for _, raw := range []string{r.ManagementURL, r.WebhookURL, r.LifecycleURL} {
 		u, err := url.Parse(raw)
 		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			return false
@@ -633,9 +633,9 @@ func permissions() map[string]string {
 }
 
 func (r Request) manifest() map[string]any {
-	callbacks := []string{strings.TrimRight(r.ManagementURL, "/") + "/auth/callback"}
-	if r.LifecycleURL != "" {
-		callbacks = append(callbacks, strings.TrimRight(r.LifecycleURL, "/")+"/auth/callback")
+	callbacks := []string{
+		strings.TrimRight(r.ManagementURL, "/") + "/auth/callback",
+		strings.TrimRight(r.LifecycleURL, "/") + "/auth/callback",
 	}
 	return map[string]any{
 		"name": r.AppName, "url": r.ManagementURL, "hook_attributes": map[string]any{"url": r.WebhookURL, "active": true},

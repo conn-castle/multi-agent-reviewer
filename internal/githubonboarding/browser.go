@@ -107,8 +107,7 @@ type BrowserSetup struct {
 	Status     func(context.Context) (BuildStatus, error)
 	// Final serves the full management function after the final AWS update
 	// replaces bootstrap: the same progress view, read-only, until and after
-	// AWS reports completion. Installations without setup records keep
-	// going to the dashboard.
+	// AWS reports completion.
 	Final bool
 }
 
@@ -471,7 +470,12 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.ErrorContext(r.Context(), "browser_setup_failed", errorAttrs(err)...)
 		p.Message = "Installation state could not be checked. Retry shortly; if it persists, inspect the setup logs in AWS."
 		var typed *Error
-		if errors.As(err, &typed) && typed.Reason == "setup_build_busy" {
+		switch {
+		case errors.Is(err, management.ErrInstallationIdentityMissing):
+			p.Message = management.ErrInstallationIdentityMissing.Error()
+		case errors.Is(err, management.ErrInstallationProgressMissing):
+			p.Message = management.ErrInstallationProgressMissing.Error()
+		case errors.As(err, &typed) && typed.Reason == "setup_build_busy":
 			p.Message = "Another installation start is being recorded. Refresh status and retry this same step."
 		}
 		p.Retry = r.Method == http.MethodGet
@@ -497,7 +501,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := ReadSetup(r.Context(), h.Parameters, "progress", &p.Progress); err != nil {
 		if errors.Is(err, management.ErrMissing) && h.Final {
-			http.Redirect(w, r, "/", 303)
+			failed(management.ErrInstallationProgressMissing)
 			return
 		}
 		if errors.Is(err, management.ErrMissing) {
@@ -653,6 +657,9 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := ReadSetup(r.Context(), h.Parameters, "identity", &p.Identity); err != nil {
+		if errors.Is(err, management.ErrMissing) {
+			err = management.ErrInstallationIdentityMissing
+		}
 		failed(err)
 		return
 	}
@@ -750,7 +757,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// This page is authorized by the setup cookie, so an expired
 			// request may still resume its saved App; offer never offers
 			// creation for one. Its approved bindings must match exactly.
-			if err != nil || !req.wellFormed() || req.OwnerType != p.Owner.Type || !strings.EqualFold(req.Owner, p.Owner.Login) || !strings.EqualFold(req.Admin, p.Identity.Admin.Login) || (req.OwnerID > 0 && req.OwnerID != p.Owner.ID) || (req.AdminID > 0 && req.AdminID != p.Identity.Admin.ID) {
+			if err != nil || !req.wellFormed() || req.OwnerType != p.Owner.Type || !strings.EqualFold(req.Owner, p.Owner.Login) || !strings.EqualFold(req.Admin, p.Identity.Admin.Login) || req.OwnerID != p.Owner.ID || req.AdminID != p.Identity.Admin.ID {
 				slog.ErrorContext(r.Context(), "browser_setup_failed", errorAttrs(fail("onboarding_request_mismatch", "GitHub setup request does not match the approved installation", err))...)
 				p.Message = "The saved GitHub setup request doesn’t match this installation’s approved GitHub account and administrator, so MAR won’t continue it. Inspect the setup logs in AWS before retrying; don’t create another App."
 				p.Definitive = true

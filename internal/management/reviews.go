@@ -1,7 +1,6 @@
 package management
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -706,21 +705,6 @@ func (h Handler) workspacePulls(w http.ResponseWriter, r *http.Request) {
 	}{pulls})
 }
 
-func (s *ReviewService) verified(ctx context.Context, run string, id manifests.ObjectIdentity, limit int64) ([]byte, error) {
-	if id.SizeBytes < 1 || id.SizeBytes > limit {
-		return nil, errors.New("review artifact exceeds its limit")
-	}
-	key, err := artifacts.RunKey(run, id.Path)
-	if err != nil {
-		return nil, err
-	}
-	var body bytes.Buffer
-	if err := s.Artifacts.GetVerified(ctx, s.Bucket, key, &body, id.SizeBytes, id.SHA256); err != nil {
-		return nil, err
-	}
-	return body.Bytes(), nil
-}
-
 func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
 		workspaceError(r, w, 405, "method_not_allowed", "Method not allowed.")
@@ -786,7 +770,7 @@ func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if published.AttributionErr != nil {
 		operationFailed(r.Context(), 503, "review_attribution_unavailable", published.AttributionErr, "run_id", id)
-		detail.Message = "The published review is available, but its consolidation evidence could not be verified, so source attribution and the total finding count are unavailable. Some findings may appear only in the review summary. This is expected for older runs; open GitHub for publication details."
+		detail.Message = "The published review is available, but its consolidation evidence could not be verified, so source attribution and the total finding count are unavailable. Some findings may appear only in the review summary. Open GitHub for publication details."
 	} else {
 		detail.Message = "Findings and source agreement come from the run’s verified consolidation evidence. Source panels show the original native reviews. Open GitHub for published inline context and recovery actions."
 	}
@@ -829,7 +813,7 @@ func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Recor
 	loaded, err := stage.LoadRunManifest(ctx, s.Artifacts, s.Bucket, id)
 	if err == nil {
 		out.Manifest = loaded.Manifest
-		if rec.Run.RunManifestPath != stage.LegacyManifestPath || loaded.Size != rec.Run.RunManifestSize ||
+		if rec.Run.RunManifestPath != stage.RunManifestMemberPath || loaded.Size != rec.Run.RunManifestSize ||
 			loaded.SHA256 != rec.Run.RunManifestSHA256 || out.Manifest.Repository.ID != rec.Run.RepositoryID {
 			err = errors.New("run manifest identity differs from history")
 		}
@@ -850,23 +834,12 @@ func (s *ReviewService) verifiedFindings(ctx context.Context, rec postgres.Recor
 	if err == nil && (ref != (manifests.ObjectIdentity{Path: attempt.ManifestPath, SizeBytes: attempt.ManifestSize, SHA256: attempt.ManifestSHA256}) || norm.ConsolidatedOutput == nil) {
 		err = errors.New("consolidation identity mismatch")
 	}
-	if err == nil {
-		if ref.Path == manifests.ConsolidationAttemptPath(attempt.AttemptID) {
-			output := norm.ConsolidatedOutput
-			raw, err = s.verified(ctx, id, manifests.ObjectIdentity{Path: manifests.ConsolidationOutputPath(attempt.AttemptID), SizeBytes: output.SizeBytes, SHA256: output.SHA256}, findings.OutputLimitBytes)
-		}
-	}
 	var review findings.Review
 	if err == nil {
 		review, err = findings.RevalidateAttempt(raw, findings.Attribution{AttemptID: attempt.AttemptID})
 	}
 	if err != nil {
 		return out, err
-	}
-	if ref.Path == manifests.ConsolidationAttemptPath(attempt.AttemptID) {
-		if err := s.readHistoricalConsolidationCalls(ctx, id, norm, &calls); err != nil {
-			calls.err = err
-		}
 	}
 	evidence, attributionErr := calls.result(norm)
 	if attributionErr == nil {

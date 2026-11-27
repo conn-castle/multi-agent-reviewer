@@ -7,8 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path"
-	"regexp"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -23,11 +22,11 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 // projectionVersion is bumped whenever a merged change can alter rows for
 // unchanged sources, so every run is projected again on the next load.
-const projectionVersion = 11
+const projectionVersion = 17
 
 // Load creates or checks the index, projects each run, and reports committed
 // coverage for this sweep. Each run is committed independently.
@@ -144,25 +143,23 @@ func project(ctx context.Context, source directory, run string, keys []string) *
 	slots := map[int64]map[slot][]*launch{}
 	for _, g := range generations {
 		x := p.generations[g]
-		p.verifyLayout(x)
+		p.verifyDeployment(x)
 		slices.SortFunc(x.ends, func(a, b endRecord) int { return int(a.redrive) - int(b.redrive) })
 		slots[g] = p.collectHistory(g, x)
 		p.expectEnd(g, x)
 	}
-	p.readLegacyExecutions(generations, attempts)
 	p.projectPublish(keys, slots)
 	used := map[string]bool{}
 	for _, g := range generations {
 		x := p.generations[g]
 		if g == 0 {
-			p.admissionOnly = endedAtAdmission(x) || x.usesLegacyEvidence() &&
+			p.admissionOnly = endedAtAdmission(x) ||
 				p.admission.outcome != "" && p.admission.outcome != "accepted"
 		}
 		p.addLaunchEvidence(g, x, slots[g], attempts)
 		p.projectExecution(g, x)
 		p.projectSteps(g, x, slots[g], attempts, used)
 	}
-	p.projectLegacySteps(generations, attempts, used)
 	for _, rel := range slices.Sorted(maps.Keys(attempts)) {
 		a := attempts[rel]
 		if a.reason != "" {
@@ -171,19 +168,9 @@ func project(ctx context.Context, source directory, run string, keys []string) *
 		if !used[rel] && p.attemptHasEnd(a) {
 			p.issue(p.key(rel), ambiguous)
 		}
-		p.probeAttemptFiles(a)
 	}
 	p.checkSealedParts(keys, attempts)
-	p.reportUnindexed(keys)
 	p.projectReview()
-	for i := range p.issues {
-		issue := &p.issues[i]
-		if rel, ok := strings.CutPrefix(issue.Key, p.prefix); ok {
-			if current := stepPath(rel); current != rel {
-				issue.SourceKey, issue.Key = issue.Key, p.key(current)
-			}
-		}
-	}
 	return p
 }
 
@@ -194,35 +181,10 @@ func (p *projection) expectEnd(g int64, x *execution) {
 	key := recorder.ExecutionEndKey(p.run, g, 0)
 	if _, known := p.objects[key]; !known {
 		_, reason := p.read(key, recorder.MaxExecutionEndBytes)
-		if reason == missing && x.usesLegacyEvidence() {
-			x.endReason = layout
-			return
-		}
 		p.issue(key, firstText(reason, invalid))
 	}
 	if g == p.latest {
 		p.pending[key] = true
-	}
-}
-
-var nativeChunk = regexp.MustCompile(`^[0-9]{6,}-[a-zA-Z0-9_.-]+$`)
-
-func (p *projection) reportUnindexed(keys []string) {
-	indices := map[string]bool{}
-	for _, key := range keys {
-		if path.Base(key) == "index.json" && !p.source.unsafe[key] {
-			indices[path.Dir(key)] = true
-		}
-	}
-	for _, key := range keys {
-		prefix, tail, ok := strings.Cut(key, "/evidence/")
-		if !ok || attemptKind(strings.TrimPrefix(prefix, p.prefix)+"/manifest.json") == "" ||
-			p.source.unsafe[key] || indices[path.Dir(key)] || !nativeChunk.MatchString(path.Base(tail)) {
-			continue
-		}
-		// The name proves presence. The body is outside this projection.
-		p.objects[key] = object{reason: layout}
-		p.issue(key, layout)
 	}
 }
 
