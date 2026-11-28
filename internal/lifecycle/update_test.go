@@ -912,7 +912,7 @@ func TestInterruptedUpdateReopensOnlyBeforeApply(t *testing.T) {
 	}
 }
 
-func TestStartRequiresOwnerCurrentPageAndSameSchema(t *testing.T) {
+func TestStartRequiresOwnerCurrentPageAndValidSchema(t *testing.T) {
 	h := newHarness(t)
 	st := h.state()
 	ready := Readiness(st, h.target)
@@ -922,10 +922,10 @@ func TestStartRequiresOwnerCurrentPageAndSameSchema(t *testing.T) {
 	if e := h.controller().Start(context.Background(), 1, "stale", h.target); !errors.Is(e, ErrStale) {
 		t.Fatalf("stale page started an update: %v", e)
 	}
-	other := h.target
-	other.Schema = strings.Repeat("2", 64)
-	if e := h.controller().Start(context.Background(), 1, Readiness(st, other), other); e == nil || !strings.Contains(e.Error(), "changes the database schema") {
-		t.Fatalf("schema change accepted: %v", e)
+	invalid := h.target
+	invalid.Schema = "schema0"
+	if e := h.controller().Start(context.Background(), 1, Readiness(st, invalid), invalid); e == nil || !strings.Contains(e.Error(), "invalid database schema") {
+		t.Fatalf("invalid schema accepted: %v", e)
 	}
 	if len(h.sfn.inputs) != 0 {
 		t.Fatal("a refused start launched the workflow")

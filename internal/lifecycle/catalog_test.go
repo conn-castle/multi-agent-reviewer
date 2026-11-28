@@ -50,28 +50,55 @@ func release(version, schema string, withdrawn bool) publishedRelease {
 	return publishedRelease{bundle: b, payload: raw, entry: CatalogEntry{Version: version, BundleID: b.ID(), Withdrawn: withdrawn, Release: ObjectRef{SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(raw))}, Worker: ObjectRef{URL: "https://releases.test/worker", SHA256: b.NativeWorkerSHA, Bytes: 100}}}
 }
 
-func TestCatalogOffersNewestReleaseWithTheInstalledSchema(t *testing.T) {
+func TestCatalogOffersSteppingStoneReleasesAndValidatesSchemas(t *testing.T) {
 	ctx := context.Background()
-	installed := Binding{Installed: strings.Repeat("c", 64), Schema: strings.Repeat("1", 64)}
+	schema1 := strings.Repeat("1", 64)
+	schema2 := strings.Repeat("2", 64)
+	installed := Binding{Installed: strings.Repeat("c", 64), Schema: schema1}
 
-	// The newest non-withdrawn release is offered, even from an older install.
-	_, c := catalogServer(t, Protocol, release("v1.3.0", strings.Repeat("1", 64), true), release("v1.2.0", strings.Repeat("1", 64), false), release("v1.1.0", strings.Repeat("1", 64), false))
+	// From an older install absent from the catalog, offer the oldest non-withdrawn
+	// stepping-stone release first, then advance sequentially while skipping withdrawn.
+	_, c := catalogServer(t, Protocol, release("v1.3.0", schema1, true), release("v1.2.0", schema1, false), release("v1.1.0", schema1, false))
 	target, e := c.Latest(ctx, installed)
-	if e != nil || target.Version != "v1.2.0" || target.Schema != strings.Repeat("1", 64) {
-		t.Fatalf("wrong release offered: %+v %v", target, e)
+	if e != nil || target.Version != "v1.1.0" || target.Schema != schema1 {
+		t.Fatalf("first stepping-stone release wrong: %+v %v", target, e)
 	}
 	if _, e = c.Bundle(ctx, target); e != nil {
 		t.Fatalf("accepted release could not be fetched again: %v", e)
 	}
 	installed.Installed = target.BundleID
+	target, e = c.Latest(ctx, installed)
+	if e != nil || target.Version != "v1.2.0" || target.Schema != schema1 {
+		t.Fatalf("second stepping-stone release wrong: %+v %v", target, e)
+	}
+	installed.Installed = target.BundleID
 	if _, e = c.Latest(ctx, installed); !errors.Is(e, ErrUpToDate) {
-		t.Fatalf("installed newest release not reported up to date: %v", e)
+		t.Fatalf("installed newest non-withdrawn release not reported up to date: %v", e)
 	}
 
-	// A newest release with another schema is refused, without falling back.
-	_, c = catalogServer(t, Protocol, release("v2.0.0", strings.Repeat("2", 64), false), release("v1.2.0", strings.Repeat("1", 64), false))
-	if _, e = c.Latest(ctx, Binding{Installed: strings.Repeat("c", 64), Schema: strings.Repeat("1", 64)}); e == nil || !strings.Contains(e.Error(), "changes the database schema") {
-		t.Fatalf("schema change offered: %v", e)
+	// Stepping-stone through R1 (same schema) before R2 (cross-schema) without skipping R1.
+	r2 := release("v2.0.0", schema2, false)
+	r1 := release("v1.5.0", schema1, false)
+	alpha := release("v1.4.0", schema1, false)
+	_, c = catalogServer(t, Protocol, r2, r1, alpha)
+	target, e = c.Latest(ctx, Binding{Installed: alpha.entry.BundleID, Schema: schema1})
+	if e != nil || target.Version != "v1.5.0" {
+		t.Fatalf("did not offer R1 stepping-stone before R2: %+v %v", target, e)
+	}
+	target, e = c.Latest(ctx, Binding{Installed: r1.entry.BundleID, Schema: schema1})
+	if e != nil || target.Version != "v2.0.0" || target.Schema != schema2 {
+		t.Fatalf("cross-schema transition from R1 to R2 refused: %+v %v", target, e)
+	}
+
+	// Invalid non-64-hex installed schema is rejected.
+	if _, e = c.Latest(ctx, Binding{Installed: strings.Repeat("c", 64), Schema: "schema0"}); e == nil || !strings.Contains(e.Error(), "invalid database schema") {
+		t.Fatalf("invalid installed schema accepted: %v", e)
+	}
+
+	// When all entries are withdrawn (and installed release is not in catalog), fail with no release published.
+	_, c = catalogServer(t, Protocol, release("v1.3.0", schema1, true))
+	if _, e = c.Latest(ctx, Binding{Installed: strings.Repeat("c", 64), Schema: schema1}); e == nil || !strings.Contains(e.Error(), "no release is published") {
+		t.Fatalf("withdrawn-only catalog offered: %v", e)
 	}
 }
 

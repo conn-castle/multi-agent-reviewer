@@ -13,6 +13,7 @@ import {
   Licensing,
   hash,
   scopes,
+  type BillingLicense,
   type Keys,
   type Delivery,
 } from "../lib/licensing.ts";
@@ -867,4 +868,369 @@ test("partial slow link cleanup resumes from authoritative revoked-key state wit
     "expired",
   );
   assert.equal((await store.list("license-maintenance")).length, 0);
+});
+
+test("GET /api/license and POST /api/license/trial-start cover all 8 license states and billing validation", async (t) => {
+  t.mock.method(console, "error", () => {});
+  let now = Date.parse("2026-10-11T04:00:00Z");
+  const store = new LicenseStore(database().client, "fixture", () => now);
+  const accountId = "11111111-1111-4111-8111-111111111111";
+  const ownerId = "owner-1";
+  const secret = "mar_key_fixture_secret";
+  const installationId = "22222222-2222-4222-8222-222222222222";
+  const linkId = "33333333-3333-4333-8333-333333333333";
+  const keyId = "key-fixture";
+  const key = {
+    id: keyId,
+    subject: ownerId,
+    scopes: [...scopes],
+    claims: {
+      mar_link_id: linkId,
+      mar_installation_id: installationId,
+      mar_account_id: accountId,
+    },
+    revoked: false,
+    expired: false,
+  };
+  let installationUse: "commercial" | "noncommercial" = "commercial";
+  const seedInstallation = async (use: "commercial" | "noncommercial") => {
+    installationUse = use;
+    const existing = await store.get(`installation/${installationId}`);
+    await store.save([
+      change(
+        `installation/${installationId}`,
+        {
+          id: installationId,
+          label: "Fixture",
+          account: accountId,
+          owner: ownerId,
+          status: "connected",
+          use,
+          createdAt: "2026-10-10T00:00:00Z",
+          keyId,
+          keyHash: hash(secret),
+        },
+        existing,
+      ),
+    ]);
+  };
+  await seedInstallation("commercial");
+  await store.save([
+    change(`license-key/${hash(secret)}`, {
+      installation: installationId,
+      account: accountId,
+      owner: ownerId,
+      link: linkId,
+      keyId,
+      status: "active",
+    }),
+  ]);
+
+  let billingCalls = 0;
+  let billingImpl: (id: string) => Promise<BillingLicense | null> = async () =>
+    null;
+
+  const service = new Licensing({
+    store,
+    now: () => now,
+    origin: "https://multiagentreviewer.com",
+    account: async (id) => ({
+      id,
+      owner: ownerId,
+      email: "owner@example.com",
+      revision: 0,
+      createdAt: "2026-10-10T00:00:00Z",
+    }),
+    billing: async (id) => {
+      billingCalls++;
+      return billingImpl(id);
+    },
+    delivery: {} as Delivery,
+    keys: {
+      verify: async (token: string) => {
+        if (token !== secret) throw Error("bad token");
+        return key;
+      },
+      get: async (id: string) => (id === keyId ? key : null),
+    } as unknown as Keys,
+  });
+
+  const callLicense = () =>
+    handleLicense(
+      new Request("https://multiagentreviewer.com/api/license", {
+        method: "GET",
+        headers: { authorization: `Bearer ${secret}` },
+      }),
+      async () => service,
+    );
+
+  const callTrialStart = (operationId: string, startedAt: string) =>
+    handleLicense(
+      new Request("https://multiagentreviewer.com/api/license/trial-start", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secret}`,
+          "content-type": "application/json",
+          "idempotency-key": operationId,
+        },
+        body: JSON.stringify({ started_at: startedAt }),
+      }),
+      async () => service,
+    );
+
+  // 1. noncommercial skips billing
+  await seedInstallation("noncommercial");
+  billingImpl = async () => ({
+    status: "paid",
+    paid_through: "2026-11-09T12:00:00Z",
+    licensed_github_ids: [583231],
+  });
+  let res = await callLicense();
+  assert.equal(res.status, 200);
+  let body = await res.json();
+  assert.equal(billingCalls, 0);
+  assert.deepEqual(Object.keys(body).sort(), ["account_id", "status", "use"]);
+  assert.deepEqual(body, {
+    account_id: accountId,
+    use: "noncommercial",
+    status: "noncommercial",
+  });
+
+  // 2. commercial with billing returning null -> trial_not_started -> trial_active -> trial_expired
+  await seedInstallation("commercial");
+  billingImpl = async () => null;
+  res = await callLicense();
+  assert.equal(res.status, 200);
+  body = await res.json();
+  assert.deepEqual(Object.keys(body).sort(), ["account_id", "status", "use"]);
+  assert.deepEqual(body, {
+    account_id: accountId,
+    use: "commercial",
+    status: "trial_not_started",
+  });
+
+  res = await callTrialStart(
+    "44444444-4444-4444-8444-444444444444",
+    "2026-10-11T04:00:00Z",
+  );
+  assert.equal(res.status, 200);
+  body = await res.json();
+  assert.deepEqual(Object.keys(body).sort(), [
+    "account_id",
+    "status",
+    "trial_ends_at",
+    "trial_started_at",
+    "use",
+  ]);
+  assert.deepEqual(body, {
+    account_id: accountId,
+    use: "commercial",
+    status: "trial_active",
+    trial_started_at: "2026-10-11T04:00:00.000Z",
+    trial_ends_at: "2026-10-25T04:00:00.000Z",
+  });
+
+  now = Date.parse("2026-10-25T04:00:01Z");
+  res = await callLicense();
+  assert.equal(res.status, 200);
+  body = await res.json();
+  assert.deepEqual(Object.keys(body).sort(), [
+    "account_id",
+    "status",
+    "trial_ends_at",
+    "trial_started_at",
+    "use",
+  ]);
+  assert.equal(body.status, "trial_expired");
+
+  // 3. All 4 billing states emit exact minimal keys
+  const billingCases: Array<{
+    input: BillingLicense;
+    expectedKeys: string[];
+    expectedBody: Record<string, unknown>;
+  }> = [
+    {
+      input: {
+        status: "paid",
+        paid_through: "2026-11-09T12:00:00Z",
+        licensed_github_ids: [583231, 100001],
+      },
+      expectedKeys: [
+        "account_id",
+        "licensed_github_ids",
+        "paid_through",
+        "status",
+        "use",
+      ],
+      expectedBody: {
+        account_id: accountId,
+        use: "commercial",
+        status: "paid",
+        paid_through: "2026-11-09T12:00:00Z",
+        licensed_github_ids: [583231, 100001],
+      },
+    },
+    {
+      input: {
+        status: "payment_recovery",
+        recovery_ends_at: "2026-11-23T12:00:00Z",
+        licensed_github_ids: [583231],
+      },
+      expectedKeys: [
+        "account_id",
+        "licensed_github_ids",
+        "recovery_ends_at",
+        "status",
+        "use",
+      ],
+      expectedBody: {
+        account_id: accountId,
+        use: "commercial",
+        status: "payment_recovery",
+        recovery_ends_at: "2026-11-23T12:00:00Z",
+        licensed_github_ids: [583231],
+      },
+    },
+    {
+      input: {
+        status: "payment_paused",
+        recovery_ends_at: "2026-11-23T12:00:00Z",
+      },
+      expectedKeys: ["account_id", "recovery_ends_at", "status", "use"],
+      expectedBody: {
+        account_id: accountId,
+        use: "commercial",
+        status: "payment_paused",
+        recovery_ends_at: "2026-11-23T12:00:00Z",
+      },
+    },
+    {
+      input: {
+        status: "subscription_expired",
+        paid_through: "2026-11-09T12:00:00Z",
+      },
+      expectedKeys: ["account_id", "paid_through", "status", "use"],
+      expectedBody: {
+        account_id: accountId,
+        use: "commercial",
+        status: "subscription_expired",
+        paid_through: "2026-11-09T12:00:00Z",
+      },
+    },
+  ];
+  for (const tc of billingCases) {
+    billingImpl = async () => tc.input;
+    res = await callLicense();
+    assert.equal(res.status, 200);
+    body = await res.json();
+    assert.deepEqual(Object.keys(body).sort(), tc.expectedKeys);
+    assert.deepEqual(body, tc.expectedBody);
+  }
+
+  // 4. POST /api/license/trial-start succeeds when billing returns paid
+  billingImpl = async () => ({
+    status: "paid",
+    paid_through: "2026-11-09T12:00:00Z",
+    licensed_github_ids: [583231],
+  });
+  res = await callTrialStart(
+    "55555555-5555-4555-8555-555555555555",
+    "2026-10-12T04:00:00Z",
+  );
+  assert.equal(res.status, 200);
+  body = await res.json();
+  assert.equal(body.status, "paid");
+
+  // 5. billing throwing -> 503 licensing_unavailable
+  billingImpl = async () => {
+    throw new Error("billing outage");
+  };
+  res = await callLicense();
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error, "licensing_unavailable");
+
+  // 6. invalid billing fields -> 503 licensing_unavailable
+  const invalidPayloads: BillingLicense[] = [
+    {
+      status: "paid",
+      paid_through: "not-a-timestamp",
+      licensed_github_ids: [1],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-02-31T12:00:00Z",
+      licensed_github_ids: [1],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-02-29T12:00:00Z",
+      licensed_github_ids: [1],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-04-31T12:00:00Z",
+      licensed_github_ids: [1],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-02-28T24:00:00Z",
+      licensed_github_ids: [1],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-11-09T12:00:00+25:00",
+      licensed_github_ids: [1],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-11-09T12:00:00Z",
+      licensed_github_ids: [0],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-11-09T12:00:00Z",
+      licensed_github_ids: [-5],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-11-09T12:00:00Z",
+      licensed_github_ids: [42, 42],
+    },
+    {
+      status: "payment_paused",
+      recovery_ends_at: "2026-11-23",
+    },
+  ];
+  for (const invalidPayload of invalidPayloads) {
+    billingImpl = async () => invalidPayload;
+    res = await callLicense();
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error, "licensing_unavailable");
+  }
+
+  // 7. valid leap-day and non-UTC RFC 3339 offset timestamps succeed -> 200
+  const validTimestampPayloads: BillingLicense[] = [
+    {
+      status: "paid",
+      paid_through: "2024-02-29T12:00:00Z",
+      licensed_github_ids: [1],
+    },
+    {
+      status: "paid",
+      paid_through: "2026-11-09T12:00:00+05:30",
+      licensed_github_ids: [1],
+    },
+  ];
+  for (const validPayload of validTimestampPayloads) {
+    billingImpl = async () => validPayload;
+    res = await callLicense();
+    assert.equal(res.status, 200);
+    body = await res.json();
+    assert.deepEqual(body, {
+      account_id: accountId,
+      use: "commercial",
+      ...validPayload,
+    });
+  }
+  assert.ok(installationUse === "commercial");
 });

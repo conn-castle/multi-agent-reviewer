@@ -178,10 +178,23 @@ test('public bases retain ordinary notice inheritance and checksum-pinned remain
 
 test('canonical infrastructure has observed immutable repository subject and only exact push repositories', () => {
   const template = JSON.parse(fs.readFileSync('infrastructure/ecr-public-publisher.json', 'utf8'));
+  assert.deepEqual(template.Parameters, {
+    AccountsTableArn: {
+      Type: 'String',
+      AllowedPattern: 'arn:aws:dynamodb:us-east-1:555566667777:table/[A-Za-z0-9_.-]+',
+      Description: 'Existing website Accounts table, verified before deployment.',
+    },
+    StarterBucketName: {
+      Type: 'String',
+      AllowedPattern: '[a-z0-9][a-z0-9-]{1,61}[a-z0-9]',
+      Description: 'Existing installation-distribution Downloads bucket; never replace or clear.',
+    },
+  });
   // A new resource or attached policy expands the reviewed publisher boundary.
   assert.deepEqual(Object.fromEntries(Object.entries(template.Resources).map(([name, resource]) => [name, resource.Type])), {
     ...Object.fromEntries(targets.map((_, i) => [`Repository${i}`, 'AWS::ECR::PublicRepository'])),
     PublisherRole: 'AWS::IAM::Role',
+    ReleaseWithdrawalRole: 'AWS::IAM::Role',
     PackageReaderRole: 'AWS::IAM::Role',
     GitHubOIDC: 'AWS::IAM::OIDCProvider',
     ArtifactBucket: 'AWS::S3::Bucket',
@@ -206,7 +219,9 @@ test('canonical infrastructure has observed immutable repository subject and onl
   assert.deepEqual(provider.Properties, { Url: 'https://token.actions.githubusercontent.com', ClientIdList: ['sts.amazonaws.com'] });
   assert.deepEqual(trust.Principal, { Federated: { Ref: 'GitHubOIDC' } });
   assert.equal(trust.Condition.StringEquals['token.actions.githubusercontent.com:aud'], 'sts.amazonaws.com');
-  assert.equal(trust.Condition.StringLike['token.actions.githubusercontent.com:sub'], 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*');
+  assert.deepEqual(trust.Condition.StringLike['token.actions.githubusercontent.com:sub'], [
+    'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*',
+  ]);
   const statements = role.Policies[0].PolicyDocument.Statement;
   assert.equal(statements.length, 3);
   assert.deepEqual(statements[0], {
@@ -229,15 +244,54 @@ test('canonical infrastructure has observed immutable repository subject and onl
     Resource: targets.map(t => `arn:aws:ecr-public::555566667777:repository/mar/${t}`),
   });
   assert.doesNotMatch(JSON.stringify(role), /CreateRepository|Delete|SetRepositoryPolicy|job_workflow_ref/);
+
+  assert.deepEqual(template.Resources.ReleaseWithdrawalRole, {
+    Type: 'AWS::IAM::Role',
+    DeletionPolicy: 'Retain',
+    UpdateReplacePolicy: 'Retain',
+    Properties: {
+      RoleName: 'MarReleaseWithdrawal',
+      MaxSessionDuration: 3600,
+      AssumeRolePolicyDocument: {
+        Version: '2012-10-17',
+        Statement: [{
+          Effect: 'Allow',
+          Principal: { Federated: { Ref: 'GitHubOIDC' } },
+          Action: 'sts:AssumeRoleWithWebIdentity',
+          Condition: {
+            StringEquals: {
+              'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+              'token.actions.githubusercontent.com:sub': 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/heads/main',
+            },
+          },
+        }],
+      },
+      Policies: [{
+        PolicyName: 'WithdrawReservedReleaseCatalog',
+        PolicyDocument: {
+          Version: '2012-10-17',
+          Statement: [{
+            Effect: 'Allow',
+            Action: ['dynamodb:GetItem', 'dynamodb:PutItem'],
+            Resource: { Ref: 'AccountsTableArn' },
+            Condition: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['release-catalog'] } },
+          }],
+        },
+      }],
+    },
+  });
+  assert.deepEqual(template.Outputs.AccountsTableArn.Value, { Ref: 'AccountsTableArn' });
+  assert.deepEqual(template.Outputs.StarterBucketName.Value, { Ref: 'StarterBucketName' });
+  assert.deepEqual(template.Outputs.ReleaseWithdrawalRoleArn.Value, { 'Fn::GetAtt': ['ReleaseWithdrawalRole', 'Arn'] });
 });
 
-test('package reader trusts only the immutable environment subject and grants token reads only', () => {
+test('package reader trusts only the immutable environment subject and grants read-only base and release artifact access', () => {
   const template = JSON.parse(fs.readFileSync('infrastructure/ecr-public-publisher.json', 'utf8'));
   const subject = 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:environment:release-package-reader';
   assert.deepEqual(template.Resources.PackageReaderRole, {
-    Type: 'AWS::IAM::Role', DeletionPolicy: 'Retain', UpdateReplacePolicy: 'Retain',
+    Type: 'AWS::IAM::Role',
     Properties: {
-      RoleName: 'MarECRPublicPackageReader', MaxSessionDuration: 3600,
+      RoleName: 'MarECRPublicReader', MaxSessionDuration: 3600,
       AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [{
         Effect: 'Allow', Principal: { Federated: { Ref: 'GitHubOIDC' } }, Action: 'sts:AssumeRoleWithWebIdentity',
         Condition: { StringEquals: {
@@ -245,15 +299,22 @@ test('package reader trusts only the immutable environment subject and grants to
           'token.actions.githubusercontent.com:sub': subject,
         } },
       }] },
-      Policies: [{ PolicyName: 'ReadPublicBases', PolicyDocument: { Version: '2012-10-17', Statement: [{
-        Effect: 'Allow', Action: ['ecr-public:GetAuthorizationToken', 'sts:GetServiceBearerToken'], Resource: '*',
-      }] } }],
+      Policies: [{ PolicyName: 'ReadPublicBases', PolicyDocument: { Version: '2012-10-17', Statement: [
+        { Effect: 'Allow', Action: ['ecr-public:GetAuthorizationToken', 'sts:GetServiceBearerToken'], Resource: '*' },
+        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: 'arn:aws:cloudformation:us-east-1:555566667777:stack/mar-ecr-public-publisher/*' },
+        { Effect: 'Allow', Action: 's3:GetObject', Resource: { 'Fn::Sub': '${ArtifactBucket.Arn}/releases/*' } },
+        { Effect: 'Allow', Action: 's3:ListBucket', Resource: { 'Fn::GetAtt': ['ArtifactBucket', 'Arn'] } },
+      ] } }],
     },
   });
+  assert.doesNotMatch(JSON.stringify(template.Resources.PackageReaderRole), /PutObject|Delete|PutImage|qualification|AccountsTableArn|StarterBucketName/);
   assert.deepEqual(template.Outputs.PackageReaderRoleArn.Value, { 'Fn::GetAtt': ['PackageReaderRole', 'Arn'] });
-  const publisherSubject = template.Resources.PublisherRole.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringLike['token.actions.githubusercontent.com:sub'];
-  const pattern = new RegExp('^' + publisherSubject.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*') + '$');
+  const publisherSub = template.Resources.PublisherRole.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringLike['token.actions.githubusercontent.com:sub'];
+  const publisherSubjects = Array.isArray(publisherSub) ? publisherSub : [publisherSub];
+  assert.equal(publisherSubjects.length, 1);
+  const pattern = new RegExp('^' + publisherSubjects[0].replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*') + '$');
   assert.equal(pattern.test(subject), false, 'environment reader can assume publisher');
+  assert.equal(pattern.test(template.Resources.ReleaseWithdrawalRole.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals['token.actions.githubusercontent.com:sub']), false, 'main branch withdrawal role can assume publisher');
   assert.equal(pattern.test('repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v1.2.3'), true);
 });
 

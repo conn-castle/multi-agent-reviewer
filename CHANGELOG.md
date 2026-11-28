@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes to Multi-Agent Reviewer are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Repository governance baseline (`LICENSE`, `SECURITY.md`, `CHANGELOG.md`, and GitHub issue/PR templates).
+- Commercial v1 launch-readiness work in progress.
+
+## [0.1.0-alpha.55] - 2026-11-27
+
+Pre-launch internal alpha baseline across `v0.1.0-alpha.1`–`v0.1.0-alpha.55`.
+
+### Summary of Alpha Milestones
+- **Pipeline & container isolation (`v0.1.0-alpha.1`–`v0.1.0-alpha.2`, 2026-09-07):** Initial private installer alpha, workflow-token package verification, and isolated container stages.
+- **Browser installer, ECR Public & self-updates (`v0.1.0-alpha.3`–`v0.1.0-alpha.48`, 2026-10-31 to 2026-11-20):** Browser-based AWS installation and qualification, ECR Public image distribution, six-step self-update lifecycle with recovery, AWS Backup integration, and event-driven update orchestration.
+- **Observability, backup & artifact baseline (`v0.1.0-alpha.49`–`v0.1.0-alpha.55`, 2026-11-23 to 2026-11-27):** Structured 30-day CloudWatch logging, per-step result and stop evidence files, ongoing review artifact backup, S3 Object Lock and 14-day snapshot expiry baseline, and `v0.1.0-alpha.55` release packaging.

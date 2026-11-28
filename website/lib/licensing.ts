@@ -71,14 +71,47 @@ export type AccountTrial = {
   trial_started_at?: string;
   trial_ends_at?: string;
 };
-export type License = {
-  account_id: string;
-  use: "commercial" | "noncommercial";
-  status:
-    "noncommercial" | "trial_not_started" | "trial_active" | "trial_expired";
-  trial_started_at?: string;
-  trial_ends_at?: string;
-};
+export type BillingLicense =
+  | {
+      status: "paid";
+      paid_through: string;
+      licensed_github_ids: number[];
+    }
+  | {
+      status: "payment_recovery";
+      recovery_ends_at: string;
+      licensed_github_ids: number[];
+    }
+  | {
+      status: "payment_paused";
+      recovery_ends_at: string;
+    }
+  | {
+      status: "subscription_expired";
+      paid_through: string;
+    };
+export type License =
+  | {
+      account_id: string;
+      use: "noncommercial";
+      status: "noncommercial";
+    }
+  | {
+      account_id: string;
+      use: "commercial";
+      status: "trial_not_started";
+    }
+  | {
+      account_id: string;
+      use: "commercial";
+      status: "trial_active" | "trial_expired";
+      trial_started_at: string;
+      trial_ends_at: string;
+    }
+  | ({
+      account_id: string;
+      use: "commercial";
+    } & BillingLicense);
 export type ProviderKey = {
   id: string;
   subject: string;
@@ -105,6 +138,7 @@ export type LicensingDependencies = {
   keys: Keys;
   delivery: Delivery;
   account(id: string): Promise<AccountRecord>;
+  billing?(accountId: string): Promise<BillingLicense | null>;
   now(): number;
   origin: string;
 };
@@ -135,6 +169,97 @@ const busy = (): never =>
     "key_delivery_interrupted",
     "Private key delivery could not be confirmed. Start a new connection in your AWS dashboard.",
   );
+
+const rfc3339Pattern =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+
+function assertRfc3339(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new Error("Invalid billing license deadline.");
+  }
+  const match = rfc3339Pattern.exec(value);
+  if (!match || !Number.isFinite(Date.parse(value))) {
+    throw new Error("Invalid billing license deadline.");
+  }
+  const [, y, m, d, hh, mm, ss, tzHour, tzMinute] = match;
+  const year = Number(y);
+  const month = Number(m);
+  const day = Number(d);
+  const hour = Number(hh);
+  const minute = Number(mm);
+  const second = Number(ss);
+  const calendar = new Date(
+    Date.UTC(year, month - 1, day, hour, minute, second),
+  );
+  if (
+    calendar.getUTCFullYear() !== year ||
+    calendar.getUTCMonth() + 1 !== month ||
+    calendar.getUTCDate() !== day ||
+    calendar.getUTCHours() !== hour ||
+    calendar.getUTCMinutes() !== minute ||
+    calendar.getUTCSeconds() !== second
+  ) {
+    throw new Error("Invalid billing license deadline.");
+  }
+  if (tzHour !== undefined && (Number(tzHour) > 23 || Number(tzMinute) > 59)) {
+    throw new Error("Invalid billing license deadline.");
+  }
+  return value;
+}
+
+function assertGitHubIds(value: unknown): number[] {
+  if (!Array.isArray(value)) {
+    throw new Error("Invalid billing GitHub account assignments.");
+  }
+  const seen = new Set<number>();
+  for (const id of value) {
+    if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) {
+      throw new Error("Invalid billing GitHub account assignments.");
+    }
+    seen.add(id);
+  }
+  return [...value];
+}
+
+function formatBillingLicense(
+  accountId: string,
+  billing: BillingLicense,
+): License {
+  switch (billing.status) {
+    case "paid":
+      return {
+        account_id: accountId,
+        use: "commercial",
+        status: "paid",
+        paid_through: assertRfc3339(billing.paid_through),
+        licensed_github_ids: assertGitHubIds(billing.licensed_github_ids),
+      };
+    case "payment_recovery":
+      return {
+        account_id: accountId,
+        use: "commercial",
+        status: "payment_recovery",
+        recovery_ends_at: assertRfc3339(billing.recovery_ends_at),
+        licensed_github_ids: assertGitHubIds(billing.licensed_github_ids),
+      };
+    case "payment_paused":
+      return {
+        account_id: accountId,
+        use: "commercial",
+        status: "payment_paused",
+        recovery_ends_at: assertRfc3339(billing.recovery_ends_at),
+      };
+    case "subscription_expired":
+      return {
+        account_id: accountId,
+        use: "commercial",
+        status: "subscription_expired",
+        paid_through: assertRfc3339(billing.paid_through),
+      };
+    default:
+      throw new Error("Invalid billing license status.");
+  }
+}
 
 function assertInstallationRecord(value: Installation) {
   if (
@@ -784,10 +909,24 @@ export class Licensing {
       );
     if (use === "noncommercial")
       return { account_id: account.id, use, status: "noncommercial" };
+    const billing = this.deps.billing
+      ? await this.deps.billing(account.id)
+      : null;
+    if (billing) return formatBillingLicense(account.id, billing);
+    const trial = await this.accountTrial(account.id);
+    if (trial.status === "trial_not_started") {
+      return {
+        account_id: account.id,
+        use: "commercial",
+        status: "trial_not_started",
+      };
+    }
     return {
       account_id: account.id,
       use: "commercial",
-      ...(await this.accountTrial(account.id)),
+      status: trial.status,
+      trial_started_at: trial.trial_started_at!,
+      trial_ends_at: trial.trial_ends_at!,
     };
   }
   async trial(

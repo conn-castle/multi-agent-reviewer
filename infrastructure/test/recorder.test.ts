@@ -14,8 +14,8 @@ const productionContext = JSON.parse(
 // the IAM grants for Prepare, Review, Normalize, Consolidate, and Publish results.
 // Regenerate them only for an intended change outside the recorder.
 const baseline = {
-  default: "1f957acec06956f7ac80b1d07b1262e656ef72917c71a97f7e119eb399cafe5e",
-  canary: "5230376f91750db9b81c44aa31bbafbebb45eb41e4c338569fd4d4f21f957111",
+  default: "00eecc1c5795c876ee0ef5863da333444b7de7e0cc42a91e416f4a83ee55ecc1",
+  canary: "bc650ff2f0b8b971070792eca4442a9b6c8ef4a1f528fd666ea09510b83b532b",
 };
 
 function synth(canary: boolean) {

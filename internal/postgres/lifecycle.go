@@ -84,6 +84,23 @@ func recordSchema(ctx context.Context, tx pgx.Tx) error {
 	return e
 }
 
+// forwardMigratedFrom reports whether the database records a forward schema
+// migration starting from priorSource in mar_schema_migrations.
+func forwardMigratedFrom(ctx context.Context, tx pgx.Tx, priorSource string) (bool, error) {
+	var tableName *string
+	if e := tx.QueryRow(ctx, `SELECT to_regclass('public.mar_schema_migrations')::text`).Scan(&tableName); e != nil {
+		return false, e
+	}
+	if tableName == nil {
+		return false, nil
+	}
+	var exists bool
+	if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mar_schema_migrations WHERE source_sha256=$1)`, priorSource).Scan(&exists); e != nil {
+		return false, e
+	}
+	return exists, nil
+}
+
 // ReadLifecycleSchema reads only the ledger and catalog in a readonly
 // transaction; it never calls Open, OpenWithResume or initializeSchema.
 func ReadLifecycleSchema(ctx context.Context, databaseURL string) (InstalledSchema, error) {
@@ -111,7 +128,10 @@ func ReadLifecycleSchema(ctx context.Context, databaseURL string) (InstalledSche
 		return b, e
 	}
 	if b.Schema != SchemaSourceID() {
-		return b, errors.New("the database schema differs from this release's schema; MAR updates never change the database schema, so install a release with the installed schema")
+		migrated, me := forwardMigratedFrom(ctx, tx, SchemaSourceID())
+		if me != nil || !migrated {
+			return b, errors.New("the database schema differs from this release's schema; MAR updates never change the database schema, so install a release with the installed schema")
+		}
 	}
 	if b.Catalog != recorded {
 		return b, errors.New("installed schema is unknown or has drifted from its ledger")
@@ -123,9 +143,6 @@ func ReadLifecycleSchema(ctx context.Context, databaseURL string) (InstalledSche
 // An empty expected source permits only an actually empty database. Existing
 // unversioned databases are never adopted by probing or by the first review.
 func InitializeLifecycleSchema(ctx context.Context, databaseURL, expectedSource, expectedCatalog string) error {
-	if expectedSource != "" && expectedSource != SchemaSourceID() {
-		return errors.New("no schema migration is registered for this source; existing schema and ledger were not changed")
-	}
 	cfg, e := parseConfig(databaseURL)
 	if e != nil {
 		return e
@@ -162,6 +179,18 @@ func InitializeLifecycleSchema(ctx context.Context, databaseURL, expectedSource,
 		}
 		if source != expectedSource || recorded != expectedCatalog || actual != expectedCatalog {
 			return errors.New("source schema changed before qualified maintenance initialization")
+		}
+		if expectedSource != SchemaSourceID() {
+			migrated, me := forwardMigratedFrom(ctx, tx, SchemaSourceID())
+			if me != nil {
+				return me
+			}
+			if !migrated {
+				return errors.New("no schema migration is registered for this source; existing schema and ledger were not changed")
+			}
+			// Database was already forward-migrated from this release's schema;
+			// preserve the newer schema and ledger without applying older DDL.
+			return tx.Commit(ctx)
 		}
 	}
 	if _, e = tx.Exec(ctx, schemaSQL); e != nil {

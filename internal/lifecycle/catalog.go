@@ -124,25 +124,37 @@ func (c Catalog) Document(ctx context.Context) (CatalogDocument, error) {
 	return doc, nil
 }
 
-// Latest offers the newest non-withdrawn release. It never falls back to an
-// older entry: an installation either moves to the newest release or stays.
+// Latest offers the oldest non-withdrawn stepping-stone release newer than
+// b.Installed (or the oldest non-withdrawn release if b.Installed is absent from
+// the catalog), so installations never skip intermediate releases.
 func (c Catalog) Latest(ctx context.Context, b Binding) (Candidate, error) {
 	doc, e := c.Document(ctx)
 	if e != nil {
 		return Candidate{}, e
 	}
-	for _, entry := range doc.Entries {
-		if entry.Withdrawn {
+	installedIdx := -1
+	for i, entry := range doc.Entries {
+		if entry.BundleID == b.Installed {
+			installedIdx = i
+			break
+		}
+	}
+	search := doc.Entries
+	if installedIdx >= 0 {
+		search = doc.Entries[:installedIdx]
+	}
+	for i := len(search) - 1; i >= 0; i-- {
+		if search[i].Withdrawn {
 			continue
 		}
-		if entry.BundleID == b.Installed {
-			return Candidate{}, ErrUpToDate
-		}
-		target, _, e := c.Load(ctx, entry)
+		target, _, e := c.Load(ctx, search[i])
 		if e != nil {
 			return Candidate{}, e
 		}
 		return target, target.Compatible(b.Schema)
+	}
+	if installedIdx >= 0 {
+		return Candidate{}, ErrUpToDate
 	}
 	return Candidate{}, errors.New("no release is published")
 }
@@ -174,10 +186,11 @@ func (c Catalog) Bundle(ctx context.Context, target Candidate) (install.Bundle, 
 	return bundle, e
 }
 
-// Compatible enforces the same-schema rule: updates never migrate the database.
+// Compatible requires valid 64-character lowercase SHA-256 schema identities
+// on both the installed database and the candidate release.
 func (c Candidate) Compatible(installedSchema string) error {
-	if installedSchema == "" || c.Schema != installedSchema {
-		return fmt.Errorf("release %s changes the database schema; updates only install releases with the same schema", c.Version)
+	if !hashPattern.MatchString(installedSchema) || !hashPattern.MatchString(c.Schema) {
+		return fmt.Errorf("release %s has an invalid database schema", c.Version)
 	}
 	return nil
 }

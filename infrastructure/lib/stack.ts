@@ -275,6 +275,8 @@ export class ReviewerStack extends cdk.Stack {
       [
         "ecr:DescribeRepositories",
         "ecr:GetLifecyclePolicy",
+        "ecr:PutLifecyclePolicy",
+        "ecr:DeleteLifecyclePolicy",
         "ecr:GetRepositoryPolicy",
         "ecr:SetRepositoryPolicy",
         "ecr:PutImageScanningConfiguration",

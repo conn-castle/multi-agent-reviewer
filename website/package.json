@@ -28,7 +28,8 @@
     "@clerk/nextjs": "7.9.10",
     "next": "16.4.2",
     "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react-dom": "19.3.0",
+    "stripe": "23.2.0"
   },
   "devDependencies": {
     "@types/node": "24.19.0",

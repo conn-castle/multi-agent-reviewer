@@ -1,6 +1,18 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
   "Description": "MAR vendor publisher: retained repositories and private immutable artifacts behind CloudFront OAC. Contains no release images.",
+  "Parameters": {
+    "AccountsTableArn": {
+      "Type": "String",
+      "AllowedPattern": "arn:aws:dynamodb:us-east-1:555566667777:table/[A-Za-z0-9_.-]+",
+      "Description": "Existing website Accounts table, verified before deployment."
+    },
+    "StarterBucketName": {
+      "Type": "String",
+      "AllowedPattern": "[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",
+      "Description": "Existing installation-distribution Downloads bucket; never replace or clear."
+    }
+  },
   "Rules": {
     "PublisherDestination": {
       "Assertions": [
@@ -91,7 +103,9 @@
                   "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
                 },
                 "StringLike": {
-                  "token.actions.githubusercontent.com:sub": "repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*"
+                  "token.actions.githubusercontent.com:sub": [
+                    "repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*"
+                  ]
                 }
               }
             }
@@ -158,6 +172,68 @@
                   "Resource": [
                     { "Fn::Sub": "${ArtifactBucket.Arn}/releases/*" }
                   ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+                  "Resource": { "Ref": "AccountsTableArn" },
+                  "Condition": {
+                    "ForAllValues:StringEquals": {
+                      "dynamodb:LeadingKeys": ["release-catalog"]
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": ["s3:GetObject", "s3:PutObject"],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::${StarterBucketName}/bootstrap/*/starter.json"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "ReleaseWithdrawalRole": {
+      "Type": "AWS::IAM::Role",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "RoleName": "MarReleaseWithdrawal",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": { "Federated": { "Ref": "GitHubOIDC" } },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+                  "token.actions.githubusercontent.com:sub": "repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/heads/main"
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "WithdrawReservedReleaseCatalog",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+                  "Resource": { "Ref": "AccountsTableArn" },
+                  "Condition": {
+                    "ForAllValues:StringEquals": {
+                      "dynamodb:LeadingKeys": ["release-catalog"]
+                    }
+                  }
                 }
               ]
             }
@@ -167,10 +243,8 @@
     },
     "PackageReaderRole": {
       "Type": "AWS::IAM::Role",
-      "DeletionPolicy": "Retain",
-      "UpdateReplacePolicy": "Retain",
       "Properties": {
-        "RoleName": "MarECRPublicPackageReader",
+        "RoleName": "MarECRPublicReader",
         "MaxSessionDuration": 3600,
         "AssumeRolePolicyDocument": {
           "Version": "2012-10-17",
@@ -201,6 +275,21 @@
                     "sts:GetServiceBearerToken"
                   ],
                   "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "cloudformation:DescribeStacks",
+                  "Resource": "arn:aws:cloudformation:us-east-1:555566667777:stack/mar-ecr-public-publisher/*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:GetObject",
+                  "Resource": { "Fn::Sub": "${ArtifactBucket.Arn}/releases/*" }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:ListBucket",
+                  "Resource": { "Fn::GetAtt": ["ArtifactBucket", "Arn"] }
                 }
               ]
             }
@@ -321,10 +410,19 @@
     }
   },
   "Outputs": {
+    "AccountsTableArn": {
+      "Value": { "Ref": "AccountsTableArn" }
+    },
+    "StarterBucketName": {
+      "Value": { "Ref": "StarterBucketName" }
+    },
     "PackageReaderRoleArn": {
       "Value": { "Fn::GetAtt": ["PackageReaderRole", "Arn"] }
     },
     "PublisherRoleArn": { "Value": { "Fn::GetAtt": ["PublisherRole", "Arn"] } },
+    "ReleaseWithdrawalRoleArn": {
+      "Value": { "Fn::GetAtt": ["ReleaseWithdrawalRole", "Arn"] }
+    },
     "AliasVerification": {
       "Value": "Read DescribeRegistries in account 555566667777; configure its actual ACTIVE alias as MAR_ECR_PUBLIC_ALIAS. No alias is asserted by this template."
     },

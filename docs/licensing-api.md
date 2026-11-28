@@ -1,9 +1,13 @@
 # Customer-installation licensing API
 
-Status: installation linking and original trial storage are deployed and
-qualified, as recorded in the [account and installation plan](account-and-installation-plan.md).
-Stripe access states and customer-side review admission remain future work;
-their payment, outage-grace and admission paths still require qualification.
+Status: the Commercial v1 licensing contract—installation linking, original trial
+storage, all eight `GET /api/license` states, Stripe billing projection
+semantics, customer-side outage-grace cache rules, review-admission boundaries,
+and the cached `GET /api/releases/latest` version check—is frozen for
+Commercial v1. Installation linking and original trial storage are deployed and
+qualified as recorded in the [account and installation plan](account-and-installation-plan.md);
+billing, customer-side review admission, and cached version checks remain
+subject to their respective qualification gates before launch.
 
 The licensing flow was approved on 2026-10-09. The user clarified that the existing
 approvals stand; writing this specification does not create a new approval
@@ -13,9 +17,10 @@ gate. The account-management UI and commercial policies are approved in
 
 ## What crosses the boundary
 
-The installation makes five kinds of outbound HTTPS request to
-`https://multiagentreviewer.com`. Our website gets no AWS role and makes no
-inbound connection to customer AWS.
+The installation makes outbound HTTPS requests to
+`https://multiagentreviewer.com` across these licensing and release-catalog
+operations. Our website gets no AWS role and makes no inbound connection to
+customer AWS.
 
 | Operation | Installation sends | Our service returns |
 | --- | --- | --- |
@@ -24,6 +29,7 @@ inbound connection to customer AWS.
 | `GET /api/license` | Installation key in the Authorization header; no body | Account ID, this installation’s commercial/non-commercial declaration, access state, relevant deadlines, and licensed numeric GitHub account IDs when assignments apply |
 | `POST /api/license/trial-start` | Installation key, random idempotency key and first commercial review's start time | The same license response, with the account's original trial dates |
 | `POST /api/license/installation` | Installation key with `installation:write`; installed GitHub account ID/login/type and public dashboard origin | `{accepted: true}` |
+| `GET /api/releases/latest` | Unauthenticated GET; no body | `{protocol, latest}` (`version` and `bundle_id` of the newest non-withdrawn release, or `null`) |
 
 No `/v1` prefix, custom OAuth service, pairing-completion endpoint, or per-PR
 licensing request is needed. Clerk authenticates website users and manages
@@ -266,7 +272,8 @@ attempt claim and revoke unused keys; do not report approval until delivery
 state is durable. Concurrent approval/claim/cleanup requests must not produce
 two active replacement keys or revoke a completed connection. These linking failure
 cases are covered by the qualification recorded in the account and installation
-plan. Billing and customer-side admission require their own qualification.
+plan. Billing and customer-side admission follow the frozen Commercial v1
+contract and must pass their qualification gates before launch.
 
 Clerk keys are created without physical expiration, with names unique to the
 pairing attempt. MAR enforces the delivery deadline before accepting a pending
@@ -425,6 +432,58 @@ still requires a confirmed service response; a local pending trial timestamp
 does not authorize an installation that was never connected. Review-start
 requests are bounded so an outage does not leave work hanging indefinitely.
 
+### Customer-side outage-grace cache
+
+Customer AWS persists its local licensing cache in `ManagementAuth`
+(`MAR_AUTH_TABLE`) under partition key `pk = "licensing"` and sort key
+`sk = "cache"` as a JSON string in the `data` attribute, separate from
+`sk = "state"` (connection state) and `sk = "lock"` (connection lease). The
+`sk = "cache"` record **omits any DynamoDB TTL (`expires`)** so an extended
+service outage never silently expires cached licensing state or reopens a
+denied installation.
+
+Canonical `sk = "cache"` JSON record shape:
+
+```json
+{
+  "installation_id": "<uuid>",
+  "key_attempt": "<uuid>",
+  "outcome": "license",
+  "license": {
+    "account_id": "<uuid>",
+    "use": "commercial",
+    "status": "paid",
+    "paid_through": "2026-11-09T12:00:00Z",
+    "licensed_github_ids": [583231]
+  },
+  "denial": {
+    "http_status": 403,
+    "code": "installation_disconnected",
+    "recorded_at": "2026-10-09T17:03:00Z"
+  },
+  "pending_trial_start": {
+    "operation_id": "<uuid>",
+    "started_at": "2026-10-09T17:03:00Z"
+  },
+  "updated_at": "2026-10-09T17:03:00Z",
+  "last_outage_at": "2026-10-09T17:05:00Z"
+}
+```
+
+(`license` is present when `outcome == "license"` and omitted when
+`outcome == "denied"`; `denial` is present when `outcome == "denied"` and
+omitted when `outcome == "license"`; `pending_trial_start` and `last_outage_at`
+are omitted when unset.)
+
+Exact state-transition rules:
+
+- **Never connected or unlinked (`sk = "state"` absent, `Connection == "unlinked"`, or no prior `sk = "cache"` with `outcome == "license"`):** Zero outage grace. Require a confirmed HTTP `200` `License` response; a local `pending_trial_start` never authorizes an installation that has never connected.
+- **Transient errors (transport/network failure, timeout, HTTP `429`, HTTP `5xx` including `503`, missing `Cache-Control: no-store`, invalid/oversized JSON, or failed `License` schema validation):** Preserve `sk = "cache"` (`outcome`, `license`, `denial`, `pending_trial_start`) unchanged (optionally updating `last_outage_at`). If `Connection == "connected"` and `outcome == "license"`, evaluate the cached `license`: `noncommercial` and `trial_active` allow; `trial_not_started` allows and durably records `pending_trial_start` before agent work for retry on recovery; `paid` and `payment_recovery` allow only if the PR author's numeric GitHub ID is in `licensed_github_ids` or the author is locally verified genuine Dependabot; `trial_expired`, `payment_paused`, and `subscription_expired` deny. If `outcome == "denied"` or `Connection == "disconnected"`, deny.
+- **Explicit `401` / `403` denials (`invalid_installation_key`, `invalid_credentials`, `installation_disconnected`, `installation_scope_required`):** Immediately overwrite `sk = "cache"` with `outcome: "denied"` and `denial: { http_status, code, recorded_at }`, clearing `license`. Subsequent outages never bypass a recorded denial.
+- **Explicit `409 use_required` on `GET /api/license`:** Classified as an explicit installation-configuration denial (not a transient outage): immediately record/overwrite `sk = "cache"` with `outcome: "denied"` and `denial: { http_status: 409, code: "use_required", recorded_at }`, clearing `license` rather than retaining prior `outcome: "license"` outage grace. Subsequent outages never bypass this recorded denial; clearing it requires owner configuration (yielding a subsequent `200` `License`) or reconnection.
+- **Explicit `200` valid `License`:** Verify `license.account_id` matches the connected `state.AccountID`, then immediately overwrite `sk = "cache"` with `outcome: "license"` and `license`, clearing `denial`. If `pending_trial_start` is set and `use == "commercial"` and `status == "trial_not_started"`, flush `POST /api/license/trial-start` using the saved `operation_id` (`Idempotency-Key`) and `started_at`, then overwrite `sk = "cache"` with the returned `License` and clear `pending_trial_start` (also clear `pending_trial_start` if `use == "noncommercial"` or if the server returns `409 commercial_use_required`).
+- **Reconnect:** When the owner completes a new connection (`200` `License` with a new `key_attempt`), refresh `sk = "cache"` with `outcome: "license"` and the new `key_attempt`, clearing any prior `denial`.
+
 Owner notifications and six-hour outage reminders run centrally; they require
 no customer-side reporting endpoint. After recovery, refresh normal eligibility.
 Running reviews finish. Dashboard/history remain accessible. Resume uses the
@@ -453,10 +512,10 @@ keys. The guide says secrets cannot be recovered, while the
 and installed SDK expose that operation. This contract deliberately does not
 depend on secret retrieval. Live key creation/verification/revocation, private
 delivery and lost-response recovery were qualified for the deployed linking
-slice on 2026-10-10, as recorded in the implementation plan. Billing and review
-admission remain separate implementation and qualification work. Installed-account
-display metadata has local API and browser regression coverage; its new scope
-and reporting path still require deployment qualification.
+slice on 2026-10-10, as recorded in the implementation plan. The Commercial v1
+contract is frozen; billing, customer-side review admission, cached release
+version checks, and installed-account display metadata deployment must pass
+their respective qualification gates before launch.
 
 Recheck installed SDK behavior and the configured Clerk application when
 changing or deploying a new credential flow. Clerk API keys have usage pricing and plan limits;
@@ -476,6 +535,38 @@ substantive changes to those boundaries or user behavior do. Production
 qualification must cover the four public
 boundaries, expiry/denial, lost responses, concurrent connections, cross-account
 authorization and secret exposure; a mockup cannot establish those guarantees.
+
+## Cached release version check
+
+`GET /api/releases/latest` is an unauthenticated, read-only machine endpoint on
+`https://multiagentreviewer.com` used by customer AWS installations to check for
+a newer release without downloading the full release catalog or `release.json`.
+
+- **Success (`200 OK`):** `Content-Type: application/json`,
+  `Cache-Control: public, max-age=300, s-maxage=300`:
+  ```json
+  {
+    "protocol": "mar-lifecycle/2",
+    "latest": {
+      "version": "<tag>",
+      "bundle_id": "<64-hex-sha256>"
+    }
+  }
+  ```
+  `latest` is `null` when `MAR_UPGRADE_CATALOG` is unset/empty or when all
+  entries have `withdrawn: true`; otherwise it is the newest non-withdrawn
+  catalog entry (`version` and `bundle_id` only).
+- **Invalid catalog (`503 Service Unavailable`):** `Cache-Control: no-store`
+  when `MAR_UPGRADE_CATALOG` is malformed JSON, has a non-matching `protocol`,
+  or has a non-array `entries` field.
+- **Routing and caching requirements:** Omit `export const dynamic = "force-dynamic"`
+  on the route handler so CDN/edge caching honors the 300-second `Cache-Control`
+  header once launched; allow only exact `pathname === "/api/releases/latest"`
+  in `website/proxy.ts` (`machineRequest`), leaving `MAR_WEBSITE_COMING_SOON`
+  preview headers enforced when coming-soon mode is enabled. Customer AWS
+  metadata polling checks `GET /api/releases/latest` first and skips fetching
+  `/api/releases` and `release.json` whenever `latest === null` or
+  `latest.bundle_id === installed_bundle_id`.
 
 
 ## Temporary download renewal

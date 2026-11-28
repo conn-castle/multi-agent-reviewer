@@ -102,3 +102,63 @@ func TestLifecycleSchemaProbeNamesAnotherReleasesSchema(t *testing.T) {
 		t.Fatalf("another release's schema was not named: %v", e)
 	}
 }
+
+func TestLifecycleToleratesForwardMigratedDatabaseAndRejectsDrift(t *testing.T) {
+	databaseURL, owner, _ := readerDatabase(t, false)
+	ctx := context.Background()
+	if e := InitializeLifecycleSchema(ctx, databaseURL, "", ""); e != nil {
+		t.Fatal(e)
+	}
+	r2Source := strings.Repeat("b", 64)
+	if _, e := owner.Exec(ctx, `CREATE TABLE mar_schema_migrations (source_sha256 text PRIMARY KEY)`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := owner.Exec(ctx, `INSERT INTO mar_schema_migrations(source_sha256) VALUES($1)`, SchemaSourceID()); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := owner.Exec(ctx, `ALTER TABLE review_runs DROP CONSTRAINT review_runs_github_commit_matches_head`); e != nil {
+		t.Fatal(e)
+	}
+	tx, e := owner.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	migratedCatalog, e := catalogFingerprint(ctx, tx)
+	_ = tx.Rollback(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e := owner.Exec(ctx, `UPDATE mar_schema_ledger SET source_sha256=$1, catalog_sha256=$2 WHERE version=1`, r2Source, migratedCatalog); e != nil {
+		t.Fatal(e)
+	}
+
+	t.Setenv("MAR_LIFECYCLE_TABLE", "lifecycle-table")
+	got, e := ReadLifecycleSchema(ctx, databaseURL)
+	if e != nil || got.Schema != r2Source || got.Catalog != migratedCatalog {
+		t.Fatalf("forward-migrated ReadLifecycleSchema failed: %+v %v", got, e)
+	}
+	db, e := Open(ctx, databaseURL)
+	if e != nil {
+		t.Fatalf("forward-migrated Open/checkLifecycleSchema failed: %v", e)
+	}
+	db.Close()
+	if e := InitializeLifecycleSchema(ctx, databaseURL, r2Source, migratedCatalog); e != nil {
+		t.Fatalf("forward-migrated InitializeLifecycleSchema failed: %v", e)
+	}
+	if e := ProvisionLifecycleReader(ctx, databaseURL, "synthetic-reader-password-1234", r2Source, migratedCatalog, false); e != nil {
+		t.Fatalf("forward-migrated ProvisionLifecycleReader failed: %v", e)
+	}
+	afterProvision, e := ReadLifecycleSchema(ctx, databaseURL)
+	if e != nil || afterProvision.Schema != r2Source {
+		t.Fatalf("forward-migrated ledger overwritten by ProvisionLifecycleReader: %+v %v", afterProvision, e)
+	}
+	if _, e := owner.Exec(ctx, `ALTER TABLE review_runs ADD COLUMN unexpected text`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := ReadLifecycleSchema(ctx, databaseURL); e == nil {
+		t.Fatal("unrecorded drift on forward-migrated DB was accepted by ReadLifecycleSchema")
+	}
+	if _, e := Open(ctx, databaseURL); e == nil {
+		t.Fatal("unrecorded drift on forward-migrated DB was accepted by Open/checkLifecycleSchema")
+	}
+}

@@ -375,10 +375,28 @@ test("retained template preserves original identity/trust/ECR scope and enforces
       Action: ["s3:PutObject", "s3:GetObject"],
       Resource: [{ "Fn::Sub": "${ArtifactBucket.Arn}/releases/*" }],
     },
+    {
+      Effect: "Allow",
+      Action: ["dynamodb:GetItem", "dynamodb:PutItem"],
+      Resource: { Ref: "AccountsTableArn" },
+      Condition: {
+        "ForAllValues:StringEquals": {
+          "dynamodb:LeadingKeys": ["release-catalog"],
+        },
+      },
+    },
+    {
+      Effect: "Allow",
+      Action: ["s3:GetObject", "s3:PutObject"],
+      Resource: {
+        "Fn::Sub":
+          "arn:${AWS::Partition}:s3:::${StarterBucketName}/bootstrap/*/starter.json",
+      },
+    },
   ]);
   assert.doesNotMatch(
     JSON.stringify(statements),
-    /Delete|ListBucket|qualification|cloudfront:|iam:/,
+    /Delete|ListBucket|qualification|cloudfront:|iam:|Scan|Query|BatchWrite/,
   );
 });
 test("destination refuses unstable stacks, wrong account/region, duplicate/missing outputs and non-CDN hosts", () => {

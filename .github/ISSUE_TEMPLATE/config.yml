@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Disclosure)
+    url: https://github.com/conn-castle/multi-agent-reviewer/security/advisories/new
+    about: Do not open public issues for security vulnerabilities. Follow SECURITY.md to report privately.
+  - name: Account, Billing, or Private Support
+    url: https://multiagentreviewer.com/contact
+    about: Questions about licensing, billing, account access, or private installations.
+  - name: Documentation
+    url: https://multiagentreviewer.com/docs
+    about: Installation, upgrade, architecture, and troubleshooting guides.

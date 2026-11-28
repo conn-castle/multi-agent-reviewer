@@ -53,3 +53,6 @@
 # Python test/runtime bytecode is generated locally.
 __pycache__/
 *.py[cod]
+
+# Playwright default test output directory.
+test-results/

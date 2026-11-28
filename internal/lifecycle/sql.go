@@ -67,10 +67,10 @@ func RunSQL(ctx context.Context, a *AWS, getenv func(string) string) error {
 }
 
 // schemaWindow allows schema initialization during first installation, the
-// Update step of an update, or a plain CloudFormation update by the operator
-// while no update is running.
+// Apply or Check step of an update, or a plain CloudFormation update by the
+// operator while no update is running.
 func schemaWindow(st State) error {
-	if st.Binding.Setup || st.Operation == nil || st.Operation.Phase != "running" || st.Operation.Step == "apply" {
+	if st.Binding.Setup || st.Operation == nil || st.Operation.Phase != "running" || st.Operation.Step == "apply" || st.Operation.Step == "check" {
 		return nil
 	}
 	return errors.New("schema initialization is not allowed while an update is in its " + stepLabel(st.Operation.Step) + " step")

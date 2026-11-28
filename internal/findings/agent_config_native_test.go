@@ -87,7 +87,7 @@ func TestAllDispatchAgentsReachNativeWithIsolatedSharedCredentials(t *testing.T)
 			case reviewer.Claude:
 				binary, version, check = "claude", "2.1.296", `test -r "$CLAUDE_CONFIG_DIR/.credentials.json"`
 			case reviewer.Antigravity:
-				binary, version, check = "agy", "1.3.3", `test -r "$JETSKI_APP_DATA_DIR/antigravity-oauth-token"`
+				binary, version, check = "agy", strings.Split(install.EmbeddedNativeRecipe().Providers[reviewer.Antigravity].Version, "-")[0], `test -r "$JETSKI_APP_DATA_DIR/antigravity-oauth-token"`
 			case reviewer.Grok:
 				binary, version, check = "grok", "1.0.52", `test -r "$GROK_AUTH_PATH"`
 			case reviewer.Muse:
@@ -320,7 +320,7 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 				credentialEnv = "CLAUDE_CODE_OAUTH_TOKEN"
 				req.Model = "claude-sonnet-4-6"
 			case reviewer.Antigravity:
-				writeFile(t, cfg.AuthSource, "antigravity-oauth-token", `{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}}`)
+				writeFile(t, cfg.AuthSource, "antigravity-oauth-token", `{"auth_method":"consumer","token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}`)
 				credentialEnv = "JETSKI_APP_DATA_DIR"
 				req.Model, req.Reasoning = "gemini-3.8-flash-high", "high"
 			case reviewer.Muse:
@@ -439,7 +439,11 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 								continue
 							}
 						}
-						if !strings.Contains(string(args), req.Model) {
+						if agent == reviewer.Antigravity {
+							if !strings.Contains(string(args), "acp\x00--stdio\x00") || !strings.Contains(string(args), "--gemini_dir=") {
+								continue
+							}
+						} else if !strings.Contains(string(args), req.Model) {
 							continue
 						}
 						observed = true
@@ -478,11 +482,15 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 				}
 			}
 			var retained struct {
-				Launch bool   `json:"provider_launch_intent"`
-				State  string `json:"state"`
+				Launch            bool   `json:"provider_launch_intent"`
+				State             string `json:"state"`
+				ProviderSessionID string `json:"provider_session_id,omitempty"`
 			}
 			if err != nil || json.Unmarshal(record, &retained) != nil || !retained.Launch || (retained.State != "failed" && retained.State != "cancelled") {
 				t.Fatalf("missing terminal native launch evidence: %s %v", record, err)
+			}
+			if agent == reviewer.Antigravity && retained.ProviderSessionID == "" {
+				t.Fatalf("missing Antigravity provider_session_id in terminal record: %s", record)
 			}
 			for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
 				body, err := os.ReadFile(filepath.Join(filepath.Dir(records[0]), name))
@@ -502,6 +510,13 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 					if strings.Contains(lower, rejection) {
 						logDiagnostic("native CLI rejection", body)
 						t.Fatalf("native CLI rejected AL arguments in %s: %s", name, rejection)
+					}
+				}
+				if agent == reviewer.Antigravity && name == "provider.stdout" {
+					stdout := string(body)
+					if !strings.Contains(stdout, `"agentInfo":{"name":"Antigravity ACP Server"`) || !strings.Contains(stdout, `"sessionId":`) || !strings.Contains(stdout, req.Model) {
+						logDiagnostic("native ACP stdout", body)
+						t.Fatalf("Antigravity ACP stdout missing initialize/session/model proof")
 					}
 				}
 			}

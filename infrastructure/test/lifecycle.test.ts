@@ -970,17 +970,14 @@ test.each([
     actions: [
       "ecr:DescribeRepositories",
       "ecr:GetLifecyclePolicy",
+      "ecr:PutLifecyclePolicy",
+      "ecr:DeleteLifecyclePolicy",
       "ecr:GetRepositoryPolicy",
       "ecr:ListTagsForResource",
       "ecr:TagResource",
       "ecr:UntagResource",
     ],
-    forbidden: [
-      "ecr:PutLifecyclePolicy",
-      "ecr:DeleteLifecyclePolicy",
-      "ecr:DeleteRepository",
-      "ecr:BatchDeleteImage",
-    ],
+    forbidden: ["ecr:DeleteRepository", "ecr:BatchDeleteImage"],
   },
   {
     type: "AWS::Lambda::Function",
@@ -2583,9 +2580,10 @@ test("the deployment role reaches resources under the names CloudFormation gives
       [requested]: foreign["aws:cloudformation:stack-id"],
     }),
   ).toBe(false);
-  // No resource-level form exists for these, so they stay withheld.
-  for (const action of ["logs:PutResourcePolicy", "logs:DeleteResourcePolicy"])
-    expect(permits(deployment, action, "*")).toBe(false);
+  // Resource policies still cannot be created or modified; only deletion is
+  // allowed so the bridge release can remove legacy resource policies.
+  expect(permits(deployment, "logs:PutResourcePolicy", "*")).toBe(false);
+  expect(permits(deployment, "logs:DeleteResourcePolicy", "*")).toBe(true);
 });
 
 test("settings have point-in-time recovery and saved CLI credentials are backed up daily for 30 days", () => {

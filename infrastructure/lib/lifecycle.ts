@@ -893,6 +893,7 @@ export class LifecycleStack extends cdk.Stack {
       ],
       [
         parameter("hosted/*"),
+        parameter("license/*"),
         parameter("management/outputs"),
         parameter("lifecycle/outputs"),
         parameter("lifecycle/cache"),
@@ -1086,6 +1087,7 @@ export class LifecycleStack extends cdk.Stack {
         "s3:PutBucketVersioning",
         "s3:PutEncryptionConfiguration",
         "s3:PutBucketNotification",
+        "s3:PutLifecycleConfiguration",
       ],
       [cache.bucketArn],
     );
@@ -1128,9 +1130,24 @@ export class LifecycleStack extends cdk.Stack {
         "logs:DescribeLogGroups",
         "logs:DescribeIndexPolicies",
         "logs:DescribeResourcePolicies",
+        "logs:DeleteResourcePolicy",
         "ecs:DescribeTaskDefinition",
+        "cloudwatch:DescribeAlarms",
       ],
       ["*"],
+    );
+    allow(
+      [
+        "cloudwatch:PutMetricAlarm",
+        "cloudwatch:DeleteAlarms",
+        "cloudwatch:TagResource",
+        "cloudwatch:ListTagsForResource",
+        "cloudwatch:UntagResource",
+      ],
+      [
+        arn("cloudwatch", "alarm:MultiAgentReviewer-*"),
+        ...lifecycleNames("cloudwatch", "alarm:"),
+      ],
     );
     // Preserve the existing EC2 mutation scope within this account and region.
     allow(

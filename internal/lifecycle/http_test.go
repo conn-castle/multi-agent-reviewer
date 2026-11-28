@@ -134,7 +134,7 @@ func TestUpdatePageExplainsWhyNoUpdateIsAvailable(t *testing.T) {
 	}
 	refused := h.target.Compatible("schema0")
 	body := h.get(t, h.page(refused), "/")
-	if !strings.Contains(body, "changes the database schema") || strings.Contains(body, "Start update") {
+	if !strings.Contains(body, "invalid database schema") || strings.Contains(body, "Start update") {
 		t.Fatal("schema refusal not shown")
 	}
 	if w := h.post(t, h.page(refused), "start", 1); w.Code != 409 || len(h.sfn.inputs) != 0 {

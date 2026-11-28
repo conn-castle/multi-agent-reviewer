@@ -1,0 +1,88 @@
+Multi-Agent Reviewer Source-Available License
+
+Copyright (c) 2026 Conn Castle Studios
+https://conncastlestudios.com
+https://multiagentreviewer.com
+
+This Multi-Agent Reviewer Source-Available License ("License") governs your
+access to and use of the Multi-Agent Reviewer software and accompanying
+documentation ("Software") provided by Conn Castle Studios ("Licensor"). By
+inspecting, copying, modifying, installing, or running the Software, you agree
+to the terms of this License.
+
+1. Definitions
+
+- "Installation" means a single deployment of the Software (such as a single AWS
+  account installation).
+- "Non-Commercial Use" means use of the Software solely for personal,
+  educational, open-source, or non-profit projects with no commercial purpose.
+  Eligibility is evaluated per Installation: any Installation that reviews any
+  commercial repository is deemed Commercial Use in its entirety.
+- "Commercial Use" means any use of the Software other than Non-Commercial Use,
+  including evaluating or reviewing repositories for a business, organization,
+  paid product, client engagement, or revenue-generating or commercial-purpose
+  activity, regardless of revenue level (there is no revenue threshold or
+  pre-revenue exception).
+
+2. Permitted Non-Commercial Use (Free)
+
+Subject to your compliance with this License, Licensor grants you a
+non-exclusive, worldwide, royalty-free, non-transferable, non-sublicensable
+license to inspect, copy, modify, and self-host the Software in your own AWS
+account (and run supported local development/qualification workflows) solely for
+Non-Commercial Use, provided that you retain all copyright notices, this License
+text, and all third-party attribution notices in `docs/redistribution/`.
+
+Source visibility does not grant open-source rights as defined by the Open
+Source Initiative; Commercial Use is governed exclusively by Section 3.
+
+3. Commercial Use (Paid License or Trial Required)
+
+Commercial Use of the Software requires either:
+(a) an active 14-day commercial free trial, or
+(b) an active paid commercial license,
+
+obtained through https://multiagentreviewer.com and governed by the Commercial
+Terms of Service at https://multiagentreviewer.com/terms. Commercial licenses are
+billed per GitHub account that authors commercial pull requests reviewed by the
+Software (whether human, agent, or automation account), counted once across
+repositories and linked AWS installations. Read-only viewers and genuine
+GitHub Dependabot pull requests do not require a paid seat.
+
+4. Restrictions
+
+Except as expressly authorized in writing by Licensor, you may not:
+(a) redistribute, resell, sublicense, rent, lease, or offer the Software (or any
+    modified version of it) as a hosted, managed, or multi-tenant service for
+    third parties;
+(b) bypass, disable, tamper with, or circumvent license verification, trial
+    enforcement, or usage-accounting mechanisms of the Software; or
+(c) remove, obscure, or alter any copyright notice, this License, or any
+    third-party notices included in `docs/redistribution/`.
+
+5. Third-Party Components and Upstream AI Providers
+
+Third-party open-source dependencies and bundled utilities documented under
+`docs/redistribution/` (including `/usr/share/doc/mar/third-party` in built
+images) remain subject to their own respective licenses.
+
+Upstream AI provider CLIs and services (such as Codex, Claude, Antigravity,
+Grok, and Muse) are acquired separately inside your AWS account and remain
+subject to their respective provider licenses, subscriptions, usage limits, and
+terms of service. This License grants no rights to any third-party AI provider
+software or service.
+
+6. Disclaimer of Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT.
+
+7. Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL LICENSOR
+OR ITS CONTRIBUTORS BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
+CONSEQUENTIAL, OR PUNITIVE DAMAGES, OR ANY LOSS OF DATA, PROFITS, REVENUE, OR
+BUSINESS INTERRUPTION, ARISING OUT OF OR IN CONNECTION WITH THIS LICENSE OR THE
+USE OR INABILITY TO USE THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGES.

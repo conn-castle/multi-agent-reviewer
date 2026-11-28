@@ -62,8 +62,12 @@ func ProvisionLifecycleReader(ctx context.Context, url, password, source, catalo
 	if e != nil {
 		return e
 	}
-	if _, e = tx.Exec(ctx, `UPDATE mar_schema_ledger SET catalog_sha256=$1 WHERE version=1 AND source_sha256=$2`, fingerprint, SchemaSourceID()); e != nil {
+	tag, e := tx.Exec(ctx, `UPDATE mar_schema_ledger SET catalog_sha256=$1 WHERE version=1`, fingerprint)
+	if e != nil {
 		return e
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("known schema ledger is missing; cannot record catalog fingerprint")
 	}
 	return tx.Commit(ctx)
 }
@@ -91,8 +95,14 @@ func (db *DB) checkLifecycleSchema(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	if source != SchemaSourceID() || expected != actual {
+	if expected != actual {
 		return errSchemaIncompatible
+	}
+	if source != SchemaSourceID() {
+		migrated, me := forwardMigratedFrom(ctx, tx, SchemaSourceID())
+		if me != nil || !migrated {
+			return errSchemaIncompatible
+		}
 	}
 	return tx.Commit(ctx)
 }

@@ -21,7 +21,7 @@ import (
 // agentLayerVersion is the only release the offline findings agent may run.
 // AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
 // CI installer, and generated dispatch project must carry this same release.
-const agentLayerVersion = "1.4.0"
+const agentLayerVersion = "1.5.0"
 
 const dispatchRunsDir = ".agent-layer/state/runs"
 

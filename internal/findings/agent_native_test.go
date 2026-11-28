@@ -3,12 +3,15 @@ package findings
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -116,41 +119,123 @@ func TestAntigravityDispatchFindsSharedCredentialsAndContinuesBothStages(t *test
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}
-	script := `#!/bin/sh
-set -eu
-gemini=
-if [ "${1:-}" = --version ]; then echo '1.3.3'; exit; fi
-model=
-resume=false
-session=11111111-1111-4111-8111-111111111111
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --gemini_dir=*) gemini=${1#--gemini_dir=};;
-    --model) shift; model=$1;;
-    --conversation) resume=true; shift; session=$1;;
-    --effort) exit 51;;
-  esac
-  shift
-done
-test "$model" = claude-opus-5-5-high
-test "$JETSKI_APP_DATA_DIR" = "$gemini/antigravity-cli"
-test -L "$gemini/antigravity-cli/antigravity-oauth-token"
-grep -q synthetic-native-token "$gemini/antigravity-cli/antigravity-oauth-token"
-test -z "${AWS_ACCESS_KEY_ID:-}"
-if [ "$resume" = true ]; then
-  test "$(cat "$gemini/session-marker")" = "$session"
-  if [ -n "${MAR_FINDINGS_SOURCE:-}" ]; then
-    printf '%s\n' '{"kind":"finding","start_index":0,"end_index":12,"body":"First issue.","comment":"### First issue\n\nFirst issue."}' | reviewer findings add >&2
-    reviewer findings finish >&2
-  else
-    printf '%s\n' '{"members":["codex-entry-1"],"representative":"codex-entry-1","rationale":"Only finding."}' | reviewer groups add >&2
-    reviewer groups finish >&2
-  fi
-else
-  printf '%s' "$session" > "$gemini/session-marker"
-fi
-printf '{"event":"result","result":{"status":"SUCCESS","conversation_id":"%s","response":"Chat is diagnostic only.","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n' "$session"
-`
+	version := strings.Split(install.EmbeddedNativeRecipe().Providers[reviewer.Antigravity].Version, "-")[0]
+	script := fmt.Sprintf(`#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+VERSION = %q
+
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print(VERSION)
+    sys.exit(0)
+
+if len(argv) < 2 or argv[0] != "acp" or argv[1] != "--stdio":
+    sys.exit(52)
+
+gemini = ""
+skip_perms = False
+for arg in argv[2:]:
+    flag = arg.split("=", 1)[0]
+    if flag in ("--effort", "--reasoning-effort", "--model", "--conversation"):
+        sys.exit(51)
+    if arg.startswith("--gemini_dir="):
+        gemini = arg[len("--gemini_dir="):]
+    elif arg == "--dangerously-skip-permissions":
+        skip_perms = True
+
+if not gemini or not skip_perms:
+    sys.exit(52)
+
+if os.environ.get("JETSKI_APP_DATA_DIR") != gemini + "/antigravity-cli":
+    sys.exit(53)
+token_path = os.path.join(gemini, "antigravity-cli", "antigravity-oauth-token")
+if not os.path.islink(token_path):
+    sys.exit(54)
+with open(token_path, "r", encoding="utf-8") as fh:
+    if "synthetic-native-token" not in fh.read():
+        sys.exit(55)
+if os.environ.get("AWS_ACCESS_KEY_ID"):
+    sys.exit(56)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+initialized = False
+session = ""
+resumed = False
+model_set = False
+marker_path = os.path.join(gemini, "session-marker")
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method", "")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if req_id is None:
+        continue
+    if method == "initialize":
+        initialized = True
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": VERSION},
+            },
+        })
+    elif method == "session/new":
+        session = "11111111-1111-4111-8111-111111111111"
+        resumed = False
+        with open(marker_path, "w", encoding="utf-8") as fh:
+            fh.write(session)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session}})
+    elif method == "session/resume":
+        session = params.get("sessionId", "")
+        with open(marker_path, "r", encoding="utf-8") as fh:
+            if fh.read() != session or not session:
+                sys.exit(57)
+        resumed = True
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session}})
+    elif method == "session/set_model":
+        if not session or params.get("sessionId") != session or params.get("modelId") != "claude-opus-5-5-high":
+            sys.exit(58)
+        model_set = True
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        if not initialized or not session or not model_set or params.get("sessionId") != session:
+            sys.exit(59)
+        if resumed:
+            if os.environ.get("MAR_FINDINGS_SOURCE"):
+                finding = '{"kind":"finding","start_index":0,"end_index":12,"body":"First issue.","comment":"### First issue\\n\\nFirst issue."}\n'
+                subprocess.run(["reviewer", "findings", "add"], input=finding, text=True, stdout=sys.stderr, check=True)
+                subprocess.run(["reviewer", "findings", "finish"], stdout=sys.stderr, check=True)
+            else:
+                group = '{"members":["codex-entry-1"],"representative":"codex-entry-1","rationale":"Only finding."}\n'
+                subprocess.run(["reviewer", "groups", "add"], input=group, text=True, stdout=sys.stderr, check=True)
+                subprocess.run(["reviewer", "groups", "finish"], stdout=sys.stderr, check=True)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Chat is diagnostic only."},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    else:
+        sys.exit(60)
+`, version)
 	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
